@@ -26,7 +26,7 @@ type CreateInstance = unsafe extern "system" fn(*const Guid, *const Guid, *mut *
 /// `COMPUSHADY_DXC_iunknown_slots()` if a DXC build needs it.
 fn iunknown_slots() -> usize {
     static SLOTS: OnceLock<usize> = OnceLock::new();
-    *SLOTS.get_or_init(|| std::env::var("COMPUSHADY_DXC_iunknown_slots()").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
+    *SLOTS.get_or_init(|| std::env::var("COMPUSHADY_DXC_IUNKNOWN_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 
 #[cfg(windows)]
@@ -170,6 +170,8 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
                 "-fvk-s-shift", "3072", "0",
                 "-fvk-use-dx-layout",
                 "-fvk-use-scalar-layout",
+                // SM 6.6 ResourceDescriptorHeap (see compushady::SPIRV_RESOURCE_HEAP_BINDING)
+                "-fvk-bind-resource-heap", "4096", "0",
             ] {
                 args.push(a.into());
             }

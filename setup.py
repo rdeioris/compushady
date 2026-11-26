@@ -52,6 +52,15 @@ def native_library():
     return os.path.join(HERE, "target", "release", NATIVE)
 
 
+def default_dxc_dir():
+    """third_party/dxc/<host> as filled by scripts/fetch_dxc.py, if present."""
+    machine = platform.machine().lower()
+    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
+    name = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(SYSTEM, "")
+    path = os.path.join(HERE, "third_party", "dxc", "{0}-{1}".format(name, arch))
+    return path if os.path.isdir(path) else None
+
+
 class BuildPyWithNative(build_py):
     def run(self):
         build_py.run(self)
@@ -59,7 +68,7 @@ class BuildPyWithNative(build_py):
         if not os.path.isdir(lib_dir):
             os.makedirs(lib_dir)
         shutil.copy(native_library(), os.path.join(lib_dir, NATIVE))
-        dxc_dir = os.environ.get("COMPUSHADY_DXC_DIR")
+        dxc_dir = os.environ.get("COMPUSHADY_DXC_DIR") or default_dxc_dir()
         if dxc_dir:
             for name in DXC_LIBS:
                 path = os.path.join(dxc_dir, name)

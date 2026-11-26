@@ -9,3 +9,4 @@ __pycache__/
 !legacy/**
 /.venv
 *.pdb
+/third_party/

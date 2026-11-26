@@ -6,6 +6,7 @@
 mod compute;
 mod format;
 mod resource;
+mod swapchain;
 
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,10 +19,12 @@ use crate::{Error, Result};
 
 pub(crate) use resource::{VulkanHeap, VulkanResource};
 
-struct Instance {
-    _entry: ash::Entry,
-    instance: ash::Instance,
+pub(crate) struct Instance {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
     debug: bool,
+    /// VK_KHR_surface and at least one platform surface extension are enabled.
+    pub surfaces: bool,
 }
 
 static DEBUG_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -101,9 +104,30 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
             flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
         }
-        for name in [ash::khr::get_physical_device_properties2::NAME] {
+        for name in [ash::khr::get_physical_device_properties2::NAME, ash::ext::swapchain_colorspace::NAME] {
             if has(name) {
                 extensions.push(name.as_ptr());
+            }
+        }
+        // Every window system surface the loader offers (as the legacy backend did), so any
+        // window can be used later without recreating the instance.
+        let mut surfaces = false;
+        if has(ash::khr::surface::NAME) {
+            for name in [
+                ash::khr::win32_surface::NAME,
+                ash::khr::android_surface::NAME,
+                ash::khr::xlib_surface::NAME,
+                ash::khr::xcb_surface::NAME,
+                ash::khr::wayland_surface::NAME,
+                ash::ext::metal_surface::NAME,
+            ] {
+                if has(name) {
+                    extensions.push(name.as_ptr());
+                    surfaces = true;
+                }
+            }
+            if surfaces {
+                extensions.push(ash::khr::surface::NAME.as_ptr());
             }
         }
         let app = vk::ApplicationInfo::default()
@@ -129,7 +153,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             // Failure only means no messages are collected.
             let _ = loader.create_debug_utils_messenger(&info, None);
         }
-        Ok(Instance { _entry: entry, instance, debug })
+        Ok(Instance { entry, instance, debug, surfaces })
     }
 }
 
@@ -154,6 +178,8 @@ pub(crate) struct Logical {
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub features: vk::PhysicalDeviceFeatures,
     pub bindless: bool,
+    pub swapchain: bool,
+    pub family: u32,
 }
 
 pub struct VulkanDevice {
@@ -217,6 +243,10 @@ impl VulkanDevice {
             if has(ash::khr::portability_subset::NAME) {
                 extensions.push(ash::khr::portability_subset::NAME.as_ptr());
             }
+            let swapchain = self.instance.surfaces && has(ash::khr::swapchain::NAME);
+            if swapchain {
+                extensions.push(ash::khr::swapchain::NAME.as_ptr());
+            }
             let bindless = mutable && indexing;
 
             let families = i.get_physical_device_queue_family_properties(self.physical);
@@ -271,6 +301,8 @@ impl VulkanDevice {
                 mem_props,
                 features,
                 bindless,
+                swapchain,
+                family,
             })
         }
     }
@@ -377,7 +409,7 @@ impl DeviceImpl for VulkanDevice {
             push_constants: true,
             typed_buffers: true,
             texture1d: true,
-            swapchain: false,
+            swapchain: l.as_ref().is_some_and(|l| l.swapchain),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -398,6 +430,16 @@ impl DeviceImpl for VulkanDevice {
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
     }
+    unsafe fn create_swapchain(
+        &self,
+        display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+        desc: &SwapchainDesc,
+    ) -> Result<Arc<dyn super::SwapchainImpl>> {
+        let logical = self.logical()?;
+        Ok(Arc::new(unsafe { swapchain::VulkanSwapchain::new(self.instance.clone(), self.physical, logical, display, window, desc)? }))
+    }
+
     fn debug_messages(&self) -> Vec<String> {
         if !self.instance.debug {
             return Vec::new();

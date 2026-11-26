@@ -90,6 +90,23 @@ pub trait DeviceImpl: Send + Sync {
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }
+    /// # Safety
+    /// The handles must be valid and outlive the swapchain.
+    unsafe fn create_swapchain(
+        &self,
+        _display: raw_window_handle::RawDisplayHandle,
+        _window: raw_window_handle::RawWindowHandle,
+        _desc: &SwapchainDesc,
+    ) -> Result<Arc<dyn SwapchainImpl>> {
+        Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
+    }
+}
+
+pub trait SwapchainImpl: Send + Sync {
+    /// Current size of the swapchain images.
+    fn size(&self) -> (u32, u32);
+    /// Copy (or convert) `texture` at `(x, y)` of the next image and present it.
+    fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()>;
 }
 
 /// What a resource is, as seen by the core (bounds checks, Python properties).

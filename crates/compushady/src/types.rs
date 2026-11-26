@@ -191,6 +191,10 @@ pub enum BindingClass {
     Sampler,
 }
 
+/// SPIR-V binding (set 0) of the SM 6.6 `ResourceDescriptorHeap` array in bindless pipelines.
+/// Element `i` is CBV `i`, `bindless + i` SRV `i`, `2 * bindless + i` UAV `i`.
+pub const SPIRV_RESOURCE_HEAP_BINDING: u32 = 4096;
+
 impl BindingClass {
     /// Base binding index used in SPIR-V (`-fvk-*-shift`), shared by every compushady compiler.
     pub const fn spirv_base(self) -> u32 {
@@ -200,5 +204,23 @@ impl BindingClass {
             BindingClass::Uav => 2048,
             BindingClass::Sampler => 3072,
         }
+    }
+}
+
+/// Options of a swapchain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapchainDesc {
+    /// Wanted format; when the surface does not support it a compatible one is chosen and
+    /// `present` converts (blits) instead of copying.
+    pub format: Format,
+    pub num_buffers: u32,
+    /// Used only when the window system does not dictate the size.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for SwapchainDesc {
+    fn default() -> Self {
+        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0 }
     }
 }

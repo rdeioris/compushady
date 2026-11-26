@@ -22,7 +22,8 @@ mod types;
 use std::sync::{Arc, Mutex};
 
 pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
-use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
+use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
+pub use raw_window_handle;
 pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
 pub use error::{Error, Result};
 pub use format::Format;
@@ -182,6 +183,45 @@ impl Device {
         keep.extend(srv);
         keep.extend(uav);
         Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+    }
+}
+
+impl Device {
+    /// Create a swapchain presenting to a window.
+    ///
+    /// # Safety
+    /// `display` and `window` must be valid handles that outlive the swapchain.
+    pub unsafe fn create_swapchain(
+        &self,
+        display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+        desc: SwapchainDesc,
+    ) -> Result<Swapchain> {
+        if desc.format.pixel_size().is_none() {
+            return Err(Error::Value("invalid pixel format".into()));
+        }
+        Ok(Swapchain { inner: unsafe { self.inner.create_swapchain(display, window, &desc)? } })
+    }
+}
+
+/// Presents textures to a window.
+pub struct Swapchain {
+    inner: Arc<dyn SwapchainImpl>,
+}
+
+impl Swapchain {
+    pub fn width(&self) -> u32 {
+        self.inner.size().0
+    }
+    pub fn height(&self) -> u32 {
+        self.inner.size().1
+    }
+    /// Copy `texture` to the next image at `(x, y)` (clipped) and present it.
+    pub fn present(&self, texture: &Resource, x: u32, y: u32) -> Result<()> {
+        if texture.info().texture.is_none_or(|t| t.dimension != TextureDimension::D2) {
+            return Err(Error::Value("Expected a Texture2D object".into()));
+        }
+        self.inner.present(texture.inner.as_ref(), x, y)
     }
 }
 

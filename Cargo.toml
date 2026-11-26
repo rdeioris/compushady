@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/compushady", "crates/compushady-shaders", "crates/compushady-capi"]
+members = ["crates/compushady", "crates/compushady-shaders", "crates/compushady-capi", "examples/android-mandelbrot"]
 
 [workspace.package]
 version = "1.0.0-alpha.1"
@@ -18,6 +18,8 @@ compushady-shaders = { path = "crates/compushady-shaders", version = "1.0.0-alph
 naga = { version = "30", features = ["wgsl-in", "glsl-in", "spv-in", "spv-out", "hlsl-out", "msl-out", "wgsl-out"] }
 wgpu = { version = "30", default-features = false }
 ash = "0.38"
+ash-window = "0.13"
+raw-window-handle = "0.6"
 libloading = "0.9"
 pollster = "1"
 thiserror = "2"

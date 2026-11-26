@@ -9,6 +9,7 @@ use super::resource::{Kind, VulkanResource};
 use super::{Logical, vkerr};
 use crate::backend::{ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
+use crate::types::SPIRV_RESOURCE_HEAP_BINDING;
 use crate::{Error, Result};
 
 pub struct VulkanSampler {
@@ -206,6 +207,15 @@ impl VulkanCompute {
                     flags.push(partially);
                 }
             }
+            // SM 6.6 ResourceDescriptorHeap: one mutable array mirroring every slot.
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(SPIRV_RESOURCE_HEAP_BINDING)
+                    .descriptor_count(desc.bindless * 3)
+                    .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+                    .stage_flags(stage),
+            );
+            flags.push(partially);
         }
         for (i, _) in samplers.iter().enumerate() {
             let binding = BindingClass::Sampler.spirv_base() + i as u32;
@@ -258,7 +268,7 @@ impl VulkanCompute {
 
         let mut counts: HashMap<vk::DescriptorType, u32> = HashMap::new();
         for b in &bindings {
-            *counts.entry(b.descriptor_type).or_default() += 1;
+            *counts.entry(b.descriptor_type).or_default() += b.descriptor_count;
         }
         let pool_sizes: Vec<_> = counts.iter().map(|(t, n)| vk::DescriptorPoolSize { ty: *t, descriptor_count: *n }).collect();
         let pool_lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES); pool_sizes.len()];
@@ -344,6 +354,16 @@ impl VulkanCompute {
             }
         }
         unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
+        if self.bindless > 0 {
+            let slot = match class {
+                BindingClass::Cbv => 0,
+                BindingClass::Srv => 1,
+                BindingClass::Uav => 2,
+                BindingClass::Sampler => return Ok(()),
+            };
+            let heap = write.dst_binding(SPIRV_RESOURCE_HEAP_BINDING).dst_array_element(slot * self.bindless + index);
+            unsafe { self.logical.device.update_descriptor_sets(&[heap], &[]) };
+        }
         Ok(())
     }
 

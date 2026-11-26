@@ -14,12 +14,14 @@ categories = ["graphics", "rendering::graphics-api"]
 
 [features]
 default = ["vulkan", "wgpu"]
-vulkan = ["dep:ash"]
+vulkan = ["dep:ash", "dep:ash-window"]
 wgpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 thiserror.workspace = true
 log.workspace = true
 ash = { workspace = true, optional = true }
+ash-window = { workspace = true, optional = true }
+raw-window-handle.workspace = true
 wgpu = { workspace = true, optional = true, features = ["wgsl", "spirv", "naga-ir", "std", "dx12", "metal", "vulkan", "webgpu"] }
 pollster = { workspace = true, optional = true }

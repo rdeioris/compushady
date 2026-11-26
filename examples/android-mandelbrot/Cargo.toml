@@ -1,0 +1,22 @@
+[package]
+name = "compushady-android-mandelbrot"
+description = "Minimal Android app: an animated Mandelbrot computed by an HLSL compute shader with compushady"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "mandelbrot"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+compushady = { workspace = true, features = ["vulkan"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+log.workspace = true
+
+[build-dependencies]
+# HLSL -> SPIR-V happens on the host at build time (DXC has no Android build yet).
+compushady = { workspace = true }
+compushady-shaders = { workspace = true, features = ["dxc"] }
