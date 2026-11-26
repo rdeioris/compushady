@@ -1,0 +1,747 @@
+//! C ABI of compushady.
+//!
+//! The Python module drives this library through `ctypes`, which keeps one binary working on
+//! every CPython from 3.6 on (and releases the GIL around every call). C/C++ hosts can use it too.
+//!
+//! Conventions:
+//! - Objects are opaque pointers created by `cs_*_create*`/`cs_compile_*` and released with the
+//!   matching `cs_*_free`. Resources keep what they need alive internally.
+//! - Every fallible function returns a status (`CS_OK` = 0, otherwise one of the `CS_ERROR_*`
+//!   codes); the message is available from `cs_last_error()` on the same thread.
+//! - Strings are UTF-8, NUL terminated.
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::slice;
+
+use compushady as cs;
+use compushady::{BackendKind, BackendOptions};
+
+pub const CS_OK: i32 = 0;
+pub const CS_ERROR_BUFFER: i32 = 1;
+pub const CS_ERROR_TEXTURE1D: i32 = 2;
+pub const CS_ERROR_TEXTURE2D: i32 = 3;
+pub const CS_ERROR_TEXTURE3D: i32 = 4;
+pub const CS_ERROR_SAMPLER: i32 = 5;
+pub const CS_ERROR_HEAP: i32 = 6;
+pub const CS_ERROR_VALUE: i32 = 7;
+pub const CS_ERROR_UNSUPPORTED: i32 = 8;
+pub const CS_ERROR_BACKEND: i32 = 9;
+pub const CS_ERROR_UNKNOWN_BACKEND: i32 = 10;
+pub const CS_ERROR_COMPILER: i32 = 11;
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn set_error(code: i32, msg: String) -> i32 {
+    let msg = CString::new(msg.replace('\0', " ")).unwrap_or_default();
+    LAST_ERROR.with(|e| *e.borrow_mut() = msg);
+    code
+}
+
+fn fail(e: cs::Error) -> i32 {
+    let code = match &e {
+        cs::Error::Buffer(_) => CS_ERROR_BUFFER,
+        cs::Error::Texture1D(_) => CS_ERROR_TEXTURE1D,
+        cs::Error::Texture2D(_) => CS_ERROR_TEXTURE2D,
+        cs::Error::Texture3D(_) => CS_ERROR_TEXTURE3D,
+        cs::Error::Sampler(_) => CS_ERROR_SAMPLER,
+        cs::Error::Heap(_) => CS_ERROR_HEAP,
+        cs::Error::Value(_) => CS_ERROR_VALUE,
+        cs::Error::Unsupported(_) => CS_ERROR_UNSUPPORTED,
+        cs::Error::Backend(_) => CS_ERROR_BACKEND,
+        cs::Error::UnknownBackend(_) => CS_ERROR_UNKNOWN_BACKEND,
+    };
+    set_error(code, e.to_string())
+}
+
+fn fail_shader(e: compushady_shaders::Error) -> i32 {
+    match e {
+        compushady_shaders::Error::Compiler(m) => set_error(CS_ERROR_COMPILER, m),
+        compushady_shaders::Error::Unsupported(m) => set_error(CS_ERROR_UNSUPPORTED, m),
+    }
+}
+
+/// Run `f`, turning panics and errors into status codes.
+fn guard(f: impl FnOnce() -> Result<(), i32>) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(())) => CS_OK,
+        Ok(Err(code)) => code,
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            set_error(CS_ERROR_BACKEND, format!("internal error (panic): {msg}"))
+        }
+    }
+}
+
+trait Check<T> {
+    fn check(self) -> Result<T, i32>;
+}
+impl<T> Check<T> for cs::Result<T> {
+    fn check(self) -> Result<T, i32> {
+        self.map_err(fail)
+    }
+}
+
+unsafe fn str_arg<'a>(p: *const c_char) -> Result<&'a str, i32> {
+    if p.is_null() {
+        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL string".into()));
+    }
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| set_error(CS_ERROR_VALUE, "string is not valid UTF-8".into()))
+}
+
+unsafe fn bytes_arg<'a>(p: *const u8, len: usize) -> &'a [u8] {
+    if p.is_null() || len == 0 { &[] } else { unsafe { slice::from_raw_parts(p, len) } }
+}
+
+unsafe fn bytes_mut_arg<'a>(p: *mut u8, len: usize) -> &'a mut [u8] {
+    if p.is_null() || len == 0 { &mut [] } else { unsafe { slice::from_raw_parts_mut(p, len) } }
+}
+
+unsafe fn out<T>(dst: *mut *mut T, value: T) -> Result<(), i32> {
+    if dst.is_null() {
+        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL output pointer".into()));
+    }
+    unsafe { *dst = Box::into_raw(Box::new(value)) };
+    Ok(())
+}
+
+unsafe fn obj<'a, T>(p: *const T) -> Result<&'a T, i32> {
+    unsafe { p.as_ref() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "unexpected NULL object".into()))
+}
+
+unsafe fn free<T>(p: *mut T) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Library
+
+static VERSION: &CStr = match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {
+    Ok(v) => v,
+    Err(_) => c"",
+};
+
+/// Library version.
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_version() -> *const c_char {
+    VERSION.as_ptr()
+}
+
+/// Message of the last error raised on this thread (valid until the next failing call).
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_last_error() -> *const c_char {
+    LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// Release a string returned by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+fn owned_string(s: String) -> *mut c_char {
+    CString::new(s.replace('\0', " ")).unwrap_or_default().into_raw()
+}
+
+/// Comma separated names of the backends in this build (free with `cs_string_free`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_available_backends() -> *mut c_char {
+    owned_string(BackendKind::available().iter().map(|b| b.name()).collect::<Vec<_>>().join(","))
+}
+
+/// The platform's preferred backend name (free with `cs_string_free`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_default_backend() -> *mut c_char {
+    owned_string(BackendKind::platform_default().name().to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Devices
+
+pub struct CsDeviceList(Vec<cs::Device>);
+pub struct CsDevice(cs::Device);
+
+#[repr(C)]
+pub struct CsDeviceInfo {
+    pub name: [c_char; 256],
+    pub dedicated_video_memory: u64,
+    pub dedicated_system_memory: u64,
+    pub shared_system_memory: u64,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub is_hardware: u32,
+    pub is_discrete: u32,
+    pub shader_binary_type: u32,
+}
+
+/// Enumerate the devices of `backend` ("vulkan", "d3d12", "metal", "wgpu").
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_list_create(backend: *const c_char, debug: u32, list: *mut *mut CsDeviceList) -> i32 {
+    guard(|| {
+        let name = unsafe { str_arg(backend)? };
+        let kind = BackendKind::from_name(name)
+            .filter(|k| BackendKind::available().contains(k))
+            .ok_or_else(|| set_error(CS_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
+        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0 }).check()?;
+        unsafe { out(list, CsDeviceList(devices)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_list_len(list: *const CsDeviceList) -> u32 {
+    unsafe { list.as_ref() }.map_or(0, |l| l.0.len() as u32)
+}
+
+/// A new handle to the `index`-th device of the list (free with `cs_device_free`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_list_get(list: *const CsDeviceList, index: u32, device: *mut *mut CsDevice) -> i32 {
+    guard(|| {
+        let list = unsafe { obj(list)? };
+        let d = list.0.get(index as usize).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid device index {index}")))?;
+        unsafe { out(device, CsDevice(d.clone())) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_list_free(list: *mut CsDeviceList) {
+    unsafe { free(list) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_free(device: *mut CsDevice) {
+    unsafe { free(device) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_info(device: *const CsDevice, info: *mut CsDeviceInfo) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL info".into()))?;
+        let i = d.0.info();
+        info.name = [0; 256];
+        for (dst, src) in info.name.iter_mut().zip(i.name.bytes().take(255)) {
+            *dst = src as c_char;
+        }
+        info.dedicated_video_memory = i.dedicated_video_memory;
+        info.dedicated_system_memory = i.dedicated_system_memory;
+        info.shared_system_memory = i.shared_system_memory;
+        info.vendor_id = i.vendor_id;
+        info.device_id = i.device_id;
+        info.is_hardware = i.is_hardware as u32;
+        info.is_discrete = i.is_discrete as u32;
+        info.shader_binary_type = d.0.shader_binary_type() as u32;
+        Ok(())
+    })
+}
+
+/// Backend name of a device (static string).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_backend(device: *const CsDevice) -> *const c_char {
+    match unsafe { device.as_ref() }.map(|d| d.0.backend()) {
+        Some(BackendKind::Vulkan) => c"vulkan".as_ptr(),
+        Some(BackendKind::D3D12) => c"d3d12".as_ptr(),
+        Some(BackendKind::Metal) => c"metal".as_ptr(),
+        Some(BackendKind::Wgpu) => c"wgpu".as_ptr(),
+        None => c"".as_ptr(),
+    }
+}
+
+/// Pending debug messages, newline separated (free with `cs_string_free`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_debug_messages(device: *const CsDevice) -> *mut c_char {
+    owned_string(unsafe { device.as_ref() }.map(|d| d.0.debug_messages().join("\n")).unwrap_or_default())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Heaps, resources, samplers
+
+pub struct CsHeap(cs::Heap);
+pub struct CsResource(cs::Resource);
+pub struct CsSampler(cs::Sampler);
+
+fn heap_type(v: u32, err: fn(String) -> cs::Error) -> Result<cs::HeapType, i32> {
+    cs::HeapType::from_u32(v).ok_or_else(|| fail(err(format!("Invalid heap type: {v}"))))
+}
+
+unsafe fn heap_arg(heap: *const CsHeap, offset: u64) -> Option<(cs::Heap, u64)> {
+    unsafe { heap.as_ref() }.map(|h| (h.0.clone(), offset))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_heap(device: *const CsDevice, heap_type_id: u32, size: u64, heap: *mut *mut CsHeap) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let h = d.0.create_heap(heap_type(heap_type_id, cs::Error::Heap)?, size).check()?;
+        unsafe { out(heap, CsHeap(h)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_heap_info(heap: *const CsHeap, heap_type: *mut u32, size: *mut u64) -> i32 {
+    guard(|| {
+        let h = unsafe { obj(heap)? };
+        unsafe {
+            if let Some(t) = heap_type.as_mut() {
+                *t = h.0.heap_type() as u32;
+            }
+            if let Some(s) = size.as_mut() {
+                *s = h.0.size();
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_heap_free(heap: *mut CsHeap) {
+    unsafe { free(heap) }
+}
+
+/// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_buffer(
+    device: *const CsDevice,
+    heap_type_id: u32,
+    size: u64,
+    stride: u32,
+    format: u32,
+    heap: *const CsHeap,
+    heap_offset: u64,
+    sparse: u32,
+    resource: *mut *mut CsResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let desc = cs::BufferDesc {
+            size,
+            heap_type: heap_type(heap_type_id, cs::Error::Buffer)?,
+            stride,
+            format: (format > 0).then_some(cs::Format(format)),
+            sparse: sparse != 0,
+        };
+        let heap = unsafe { heap_arg(heap, heap_offset) };
+        let r = d.0.create_buffer_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
+        unsafe { out(resource, CsResource(r)) }
+    })
+}
+
+/// Create a texture. `dimension` is 1, 2 or 3; `heap` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_texture(
+    device: *const CsDevice,
+    dimension: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    slices: u32,
+    format: u32,
+    heap: *const CsHeap,
+    heap_offset: u64,
+    sparse: u32,
+    resource: *mut *mut CsResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let mut desc = match dimension {
+            1 => cs::TextureDesc::d1(width, cs::Format(format)),
+            2 => cs::TextureDesc::d2(width, height, cs::Format(format)),
+            3 => cs::TextureDesc::d3(width, height, depth, cs::Format(format)),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid texture dimension {dimension}"))),
+        };
+        desc.slices = slices;
+        desc.sparse = sparse != 0;
+        let heap = unsafe { heap_arg(heap, heap_offset) };
+        let r = d.0.create_texture_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
+        unsafe { out(resource, CsResource(r)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_free(resource: *mut CsResource) {
+    unsafe { free(resource) }
+}
+
+#[repr(C)]
+pub struct CsResourceInfo {
+    pub size: u64,
+    pub heap_size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub slices: u32,
+    pub row_pitch: u32,
+    pub stride: u32,
+    pub heap_type: u32,
+    pub is_buffer: u32,
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+    pub tiles_z: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub tile_depth: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_info(resource: *const CsResource, info: *mut CsResourceInfo) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL info".into()))?;
+        let i = r.0.info();
+        let t = r.0.tiles();
+        *info = CsResourceInfo {
+            size: i.size,
+            heap_size: i.heap_size,
+            width: i.width(),
+            height: i.height(),
+            depth: i.depth(),
+            slices: i.slices(),
+            row_pitch: i.row_pitch,
+            stride: i.buffer.map_or(0, |b| b.stride),
+            heap_type: i.heap_type as u32,
+            is_buffer: i.is_buffer() as u32,
+            tiles_x: t.tiles_x,
+            tiles_y: t.tiles_y,
+            tiles_z: t.tiles_z,
+            tile_width: t.tile_width,
+            tile_height: t.tile_height,
+            tile_depth: t.tile_depth,
+        };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_upload(resource: *const CsResource, data: *const u8, len: usize, offset: u64) -> i32 {
+    guard(|| unsafe { obj(resource)? }.0.upload(unsafe { bytes_arg(data, len) }, offset).check())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_upload2d(resource: *const CsResource, data: *const u8, len: usize, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> i32 {
+    guard(|| unsafe { obj(resource)? }.0.upload2d(unsafe { bytes_arg(data, len) }, pitch, width, height, bytes_per_pixel).check())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_upload_chunked(resource: *const CsResource, data: *const u8, len: usize, stride: u32, filler: *const u8, filler_len: usize) -> i32 {
+    guard(|| {
+        unsafe { obj(resource)? }
+            .0
+            .upload_chunked(unsafe { bytes_arg(data, len) }, stride, unsafe { bytes_arg(filler, filler_len) })
+            .check()
+    })
+}
+
+/// Read `size` bytes at `offset` into `dst` (`size == 0` reads to the end; `dst_len` must fit).
+/// `written` receives the number of bytes copied.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_readback(resource: *const CsResource, size: u64, offset: u64, dst: *mut u8, dst_len: usize, written: *mut usize) -> i32 {
+    guard(|| {
+        let data = unsafe { obj(resource)? }.0.readback(size, offset).check()?;
+        let dst = unsafe { bytes_mut_arg(dst, dst_len) };
+        if dst.len() < data.len() {
+            return Err(set_error(CS_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
+        }
+        dst[..data.len()].copy_from_slice(&data);
+        if let Some(w) = unsafe { written.as_mut() } {
+            *w = data.len();
+        }
+        Ok(())
+    })
+}
+
+/// Read into `dst` up to its length or the end of the resource.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_readback_into(resource: *const CsResource, dst: *mut u8, dst_len: usize, offset: u64) -> i32 {
+    guard(|| unsafe { obj(resource)? }.0.readback_into(unsafe { bytes_mut_arg(dst, dst_len) }, offset).check())
+}
+
+/// Read rows laid out with `pitch` into `dst` (must hold `width * height * bytes_per_pixel`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_readback2d(resource: *const CsResource, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32, dst: *mut u8, dst_len: usize) -> i32 {
+    guard(|| {
+        let data = unsafe { obj(resource)? }.0.readback2d(pitch, width, height, bytes_per_pixel).check()?;
+        let dst = unsafe { bytes_mut_arg(dst, dst_len) };
+        if dst.len() < data.len() {
+            return Err(set_error(CS_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
+        }
+        dst[..data.len()].copy_from_slice(&data);
+        Ok(())
+    })
+}
+
+#[repr(C)]
+pub struct CsCopyRegion {
+    pub size: u64,
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_z: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub dst_z: u32,
+    pub src_slice: u32,
+    pub dst_slice: u32,
+}
+
+/// GPU copy; `region` may be NULL (whole resource).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_copy_to(src: *const CsResource, dst: *const CsResource, region: *const CsCopyRegion) -> i32 {
+    guard(|| {
+        let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
+        let r = match unsafe { region.as_ref() } {
+            Some(r) => cs::CopyRegion {
+                size: r.size,
+                src_offset: r.src_offset,
+                dst_offset: r.dst_offset,
+                width: r.width,
+                height: r.height,
+                depth: r.depth,
+                src_x: r.src_x,
+                src_y: r.src_y,
+                src_z: r.src_z,
+                dst_x: r.dst_x,
+                dst_y: r.dst_y,
+                dst_z: r.dst_z,
+                src_slice: r.src_slice,
+                dst_slice: r.dst_slice,
+            },
+            None => cs::CopyRegion::default(),
+        };
+        s.0.copy_to(&d.0, &r).check()
+    })
+}
+
+/// Map a tile of a sparse resource to `heap` at `heap_offset` (NULL heap unmaps it).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_bind_tile(resource: *const CsResource, x: u32, y: u32, z: u32, heap: *const CsHeap, heap_offset: u64, slice: u32) -> i32 {
+    guard(|| {
+        let heap = unsafe { heap_arg(heap, heap_offset) };
+        unsafe { obj(resource)? }.0.bind_tile(x, y, z, heap.as_ref().map(|(h, o)| (h, *o)), slice).check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_sampler(
+    device: *const CsDevice,
+    address_mode_u: u32,
+    address_mode_v: u32,
+    address_mode_w: u32,
+    filter_min: u32,
+    filter_mag: u32,
+    sampler: *mut *mut CsSampler,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let address = |m: u32| match m {
+            0 => Ok(cs::AddressMode::Wrap),
+            1 => Ok(cs::AddressMode::Mirror),
+            2 => Ok(cs::AddressMode::Clamp),
+            _ => Err(fail(cs::Error::Sampler(format!("invalid address mode {m}")))),
+        };
+        let filter = |f: u32| match f {
+            0 => Ok(cs::Filter::Point),
+            1 => Ok(cs::Filter::Linear),
+            _ => Err(fail(cs::Error::Sampler(format!("invalid filter {f}")))),
+        };
+        let desc = cs::SamplerDesc {
+            address_mode_u: address(address_mode_u)?,
+            address_mode_v: address(address_mode_v)?,
+            address_mode_w: address(address_mode_w)?,
+            filter_min: filter(filter_min)?,
+            filter_mag: filter(filter_mag)?,
+        };
+        let s = d.0.create_sampler(desc).check()?;
+        unsafe { out(sampler, CsSampler(s)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_sampler_free(sampler: *mut CsSampler) {
+    unsafe { free(sampler) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compute
+
+pub struct CsCompute(cs::Compute);
+
+unsafe fn handles<'a, T>(p: *const *const T, n: u32) -> Result<Vec<&'a T>, i32> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if p.is_null() {
+        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL array".into()));
+    }
+    unsafe { slice::from_raw_parts(p, n as usize) }.iter().map(|h| unsafe { obj(*h) }).collect()
+}
+
+/// Create a compute pipeline. `binary_type` is the blob's `ShaderBinaryType`; `entry_point` may
+/// be NULL (taken from the blob); `workgroup_size` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_compute(
+    device: *const CsDevice,
+    code: *const u8,
+    code_len: usize,
+    binary_type: u32,
+    entry_point: *const c_char,
+    workgroup_size: *const u32,
+    cbv: *const *const CsResource,
+    cbv_count: u32,
+    srv: *const *const CsResource,
+    srv_count: u32,
+    uav: *const *const CsResource,
+    uav_count: u32,
+    samplers: *const *const CsSampler,
+    samplers_count: u32,
+    push_size: u32,
+    bindless: u32,
+    compute: *mut *mut CsCompute,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let entry_point = if entry_point.is_null() { None } else { Some(unsafe { str_arg(entry_point)? }.to_string()) };
+        let workgroup_size = if workgroup_size.is_null() {
+            [0; 3]
+        } else {
+            let w = unsafe { slice::from_raw_parts(workgroup_size, 3) };
+            [w[0], w[1], w[2]]
+        };
+        let blob = cs::ShaderBlob { binary_type, code: unsafe { bytes_arg(code, code_len) }.to_vec(), entry_point, workgroup_size };
+        let cbv: Vec<&cs::Resource> = unsafe { handles(cbv, cbv_count)? }.into_iter().map(|r| &r.0).collect();
+        let srv: Vec<&cs::Resource> = unsafe { handles(srv, srv_count)? }.into_iter().map(|r| &r.0).collect();
+        let uav: Vec<&cs::Resource> = unsafe { handles(uav, uav_count)? }.into_iter().map(|r| &r.0).collect();
+        let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
+        let c = d
+            .0
+            .create_compute(&blob, cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless })
+            .check()?;
+        unsafe { out(compute, CsCompute(c)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compute_free(compute: *mut CsCompute) {
+    unsafe { free(compute) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compute_dispatch(compute: *const CsCompute, x: u32, y: u32, z: u32, push: *const u8, push_len: usize) -> i32 {
+    guard(|| unsafe { obj(compute)? }.0.dispatch(x, y, z, unsafe { bytes_arg(push, push_len) }).check())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compute_dispatch_indirect(compute: *const CsCompute, args: *const CsResource, offset: u64, push: *const u8, push_len: usize) -> i32 {
+    guard(|| {
+        let (c, a) = unsafe { (obj(compute)?, obj(args)?) };
+        c.0.dispatch_indirect(&a.0, offset, unsafe { bytes_arg(push, push_len) }).check()
+    })
+}
+
+/// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compute_bind(compute: *const CsCompute, class: u32, index: u32, resource: *const CsResource) -> i32 {
+    guard(|| {
+        let (c, r) = unsafe { (obj(compute)?, obj(resource)?) };
+        match class {
+            0 => c.0.bind_cbv(index, &r.0),
+            1 => c.0.bind_srv(index, &r.0),
+            2 => c.0.bind_uav(index, &r.0),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid binding class {class}"))),
+        }
+        .check()
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shader compilers
+
+pub struct CsShader {
+    blob: cs::ShaderBlob,
+    entry: CString,
+}
+
+unsafe fn shader_out(shader: *mut *mut CsShader, r: compushady_shaders::Result<cs::ShaderBlob>) -> Result<(), i32> {
+    let blob = r.map_err(fail_shader)?;
+    let entry = CString::new(blob.entry_point.clone().unwrap_or_default()).unwrap_or_default();
+    unsafe { out(shader, CsShader { blob, entry }) }
+}
+
+/// Compile HLSL (DXC) for `binary_type`. `target` is a profile such as "cs_6_0".
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compile_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, binary_type: u32, shader: *mut *mut CsShader) -> i32 {
+    guard(|| {
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let (s, e, tg) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
+        unsafe { shader_out(shader, compushady_shaders::hlsl(s, e, tg, t)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compile_wgsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CsShader) -> i32 {
+    guard(|| {
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        unsafe { shader_out(shader, compushady_shaders::wgsl(s, e, t)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compile_glsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CsShader) -> i32 {
+    guard(|| {
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        unsafe { shader_out(shader, compushady_shaders::glsl(s, e, t)) }
+    })
+}
+
+/// Access a compiled shader: code bytes, binary type, entry point and workgroup size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_shader_info(
+    shader: *const CsShader,
+    code: *mut *const u8,
+    code_len: *mut usize,
+    binary_type: *mut u32,
+    entry_point: *mut *const c_char,
+    workgroup_size: *mut u32,
+) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(shader)? };
+        unsafe {
+            if let Some(c) = code.as_mut() {
+                *c = s.blob.code.as_ptr();
+            }
+            if let Some(l) = code_len.as_mut() {
+                *l = s.blob.code.len();
+            }
+            if let Some(b) = binary_type.as_mut() {
+                *b = s.blob.binary_type as u32;
+            }
+            if let Some(e) = entry_point.as_mut() {
+                *e = if s.blob.entry_point.is_some() { s.entry.as_ptr() } else { ptr::null() };
+            }
+            if !workgroup_size.is_null() {
+                slice::from_raw_parts_mut(workgroup_size, 3).copy_from_slice(&s.blob.workgroup_size);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_shader_free(shader: *mut CsShader) {
+    unsafe { free(shader) }
+}

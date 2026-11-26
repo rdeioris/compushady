@@ -1,0 +1,111 @@
+//! WGSL/GLSL front ends and SPIR-V/HLSL/MSL back ends through naga, with compushady's binding model.
+//!
+//! WGSL and GLSL resources keep whatever `@group/@binding` the author wrote; compushady assigns
+//! them, in binding order, to the CBV/SRV/UAV/sampler slots passed to `Compute` (as the legacy
+//! `compushady_naga` did): `var<uniform>` → CBV, read-only storage buffers and sampled textures →
+//! SRV, writable storage buffers/textures → UAV, samplers → sampler.
+
+use naga::back::spv;
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::{AddressSpace, ImageClass, Module, ResourceBinding, ShaderStage, StorageAccess, TypeInner};
+
+use compushady::BindingClass;
+
+use crate::{Error, Result};
+
+pub fn parse_wgsl(source: &str) -> Result<Module> {
+    naga::front::wgsl::parse_str(source).map_err(|e| Error::Compiler(e.emit_to_string(source)))
+}
+
+pub fn parse_glsl(source: &str) -> Result<Module> {
+    let mut frontend = naga::front::glsl::Frontend::default();
+    frontend
+        .parse(&naga::front::glsl::Options::from(ShaderStage::Compute), source)
+        .map_err(|e| Error::Compiler(e.emit_to_string(source)))
+}
+
+pub fn parse_spirv(words: &[u8]) -> Result<Module> {
+    naga::front::spv::parse_u8_slice(words, &naga::front::spv::Options::default()).map_err(|e| Error::Compiler(format!("{e}")))
+}
+
+/// Class of a global resource, `None` for non-resources.
+pub fn binding_class(module: &Module, var: &naga::GlobalVariable) -> Option<BindingClass> {
+    match var.space {
+        AddressSpace::Uniform => Some(BindingClass::Cbv),
+        AddressSpace::Storage { access } => Some(if access.contains(StorageAccess::STORE) { BindingClass::Uav } else { BindingClass::Srv }),
+        AddressSpace::Handle => {
+            let mut ty = &module.types[var.ty].inner;
+            if let TypeInner::BindingArray { base, .. } = ty {
+                ty = &module.types[*base].inner;
+            }
+            match ty {
+                TypeInner::Sampler { .. } => Some(BindingClass::Sampler),
+                TypeInner::Image { class: ImageClass::Storage { access, .. }, .. } => {
+                    Some(if access.contains(StorageAccess::STORE) { BindingClass::Uav } else { BindingClass::Srv })
+                }
+                TypeInner::Image { .. } => Some(BindingClass::Srv),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Reassign every resource to `@group(0) @binding(base + index)` (index per class, in the
+/// author's `(group, binding)` order).
+pub fn remap_to_compushady(module: &mut Module) {
+    let mut vars: Vec<_> = module
+        .global_variables
+        .iter()
+        .filter_map(|(h, v)| Some((h, binding_class(module, v)?, v.binding.clone()?)))
+        .collect();
+    vars.sort_by_key(|(_, _, b)| (b.group, b.binding));
+    let mut counters = [0u32; 4];
+    for (handle, class, _) in vars {
+        let slot = match class {
+            BindingClass::Cbv => 0,
+            BindingClass::Srv => 1,
+            BindingClass::Uav => 2,
+            BindingClass::Sampler => 3,
+        };
+        let binding = class.spirv_base() + counters[slot];
+        counters[slot] += 1;
+        module.global_variables.get_mut(handle).binding = Some(ResourceBinding { group: 0, binding });
+    }
+}
+
+pub fn validate(module: &Module) -> Result<naga::valid::ModuleInfo> {
+    Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(module)
+        .map_err(|e| Error::Compiler(format!("{:?}", e.into_inner())))
+}
+
+fn compute_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::EntryPoint> {
+    module
+        .entry_points
+        .iter()
+        .find(|e| e.stage == ShaderStage::Compute && e.name == entry_point)
+        .or_else(|| module.entry_points.iter().find(|e| e.stage == ShaderStage::Compute && entry_point == "main" && module.entry_points.len() == 1))
+        .ok_or_else(|| Error::Compiler(format!("compute entry point '{entry_point}' not found")))
+}
+
+/// SPIR-V for a single compute entry point. Returns `(spirv, entry name, workgroup size)`.
+pub fn to_spirv(module: &Module, entry_point: &str) -> Result<(Vec<u8>, String, [u32; 3])> {
+    let info = validate(module)?;
+    let ep = compute_entry(module, entry_point)?;
+    let options = spv::Options {
+        lang_version: (1, 3),
+        flags: spv::WriterFlags::empty(),
+        ..Default::default()
+    };
+    let pipeline = spv::PipelineOptions { shader_stage: ShaderStage::Compute, entry_point: ep.name.clone() };
+    let words = spv::write_vec(module, &info, &options, Some(&pipeline)).map_err(|e| Error::Compiler(format!("{e}")))?;
+    let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    Ok((bytes, ep.name.clone(), ep.workgroup_size))
+}
+
+/// WGSL text for a module (used by the wgpu/WebGPU path and for debugging).
+pub fn to_wgsl(module: &Module) -> Result<String> {
+    let info = validate(module)?;
+    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| Error::Compiler(format!("{e}")))
+}

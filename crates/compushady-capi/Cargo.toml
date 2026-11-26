@@ -1,0 +1,19 @@
+[package]
+name = "compushady-capi"
+description = "C ABI of compushady (used by the Python module through ctypes, usable from C/C++)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# The shared library shipped inside the Python package (compushady/lib/).
+name = "compushady_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+compushady = { workspace = true, features = ["vulkan", "wgpu"] }
+compushady-shaders = { workspace = true, features = ["naga", "dxc"] }

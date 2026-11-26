@@ -1,0 +1,11 @@
+/target
+__pycache__/
+*.pyc
+*.egg-info/
+/build/
+/dist/
+*.pyd
+*.so
+!legacy/**
+/.venv
+*.pdb

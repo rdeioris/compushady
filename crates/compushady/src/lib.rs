@@ -1,0 +1,415 @@
+//! # compushady
+//!
+//! Run GPU compute shaders with a tiny API on Vulkan, D3D12, Metal and WebGPU (via wgpu).
+//!
+//! ```no_run
+//! use compushady::*;
+//! let device = Device::best(BackendKind::platform_default())?;
+//! let staging = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Upload, ..Default::default() })?;
+//! let readback = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Readback, ..Default::default() })?;
+//! staging.upload(b"hello!!!", 0)?;
+//! staging.copy_to(&readback, &CopyRegion::default())?;
+//! assert_eq!(readback.readback(0, 0)?, b"hello!!!");
+//! # Ok::<(), compushady::Error>(())
+//! ```
+
+pub mod backend;
+mod copy;
+mod error;
+pub mod format;
+mod types;
+
+use std::sync::{Arc, Mutex};
+
+pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
+use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
+pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
+pub use error::{Error, Result};
+pub use format::Format;
+pub use types::*;
+
+/// A GPU.
+#[derive(Clone)]
+pub struct Device {
+    inner: Arc<dyn DeviceImpl>,
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device").field("backend", &self.backend()).field("info", self.info()).finish()
+    }
+}
+
+impl Device {
+    /// All devices exposed by a backend.
+    pub fn discover(kind: BackendKind) -> Result<Vec<Device>> {
+        Self::discover_with(kind, BackendOptions::default())
+    }
+
+    pub fn discover_with(kind: BackendKind, options: BackendOptions) -> Result<Vec<Device>> {
+        Ok(backend::discover(kind, options)?.into_iter().map(|inner| Device { inner }).collect())
+    }
+
+    /// The device compushady picks by default: hardware first, then discrete, then most video memory.
+    pub fn best(kind: BackendKind) -> Result<Device> {
+        Self::pick_best(Self::discover(kind)?)
+    }
+
+    pub fn pick_best(devices: Vec<Device>) -> Result<Device> {
+        devices
+            .into_iter()
+            .max_by_key(|d| {
+                let i = d.info();
+                (i.is_hardware, i.is_discrete, i.dedicated_video_memory)
+            })
+            .ok_or_else(|| Error::Backend("no GPU device found".into()))
+    }
+
+    pub fn backend(&self) -> BackendKind {
+        self.inner.backend()
+    }
+    pub fn info(&self) -> &DeviceInfo {
+        self.inner.info()
+    }
+    pub fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    pub fn shader_binary_type(&self) -> ShaderBinaryType {
+        self.inner.shader_binary_type()
+    }
+    pub fn debug_messages(&self) -> Vec<String> {
+        self.inner.debug_messages()
+    }
+
+    pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {
+        if size == 0 {
+            return Err(Error::Heap("zero size heap".into()));
+        }
+        Ok(Heap { inner: self.inner.create_heap(heap_type, size)? })
+    }
+
+    pub fn create_buffer(&self, desc: BufferDesc) -> Result<Buffer> {
+        self.create_buffer_placed(desc, None)
+    }
+
+    /// Create a buffer placed in `heap` at `offset` (or self-allocated with `None`).
+    pub fn create_buffer_placed(&self, desc: BufferDesc, heap: Option<(&Heap, u64)>) -> Result<Buffer> {
+        if desc.size == 0 {
+            return Err(Error::Buffer("zero size buffer".into()));
+        }
+        if let Some(format) = desc.format {
+            if format.pixel_size().is_none() {
+                return Err(Error::Buffer("invalid pixel format".into()));
+            }
+        }
+        if let Some((h, _)) = heap {
+            if h.heap_type() != desc.heap_type {
+                return Err(Error::Buffer("Unsupported heap type".into()));
+            }
+        }
+        let inner = self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
+        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()) })
+    }
+
+    pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture> {
+        self.create_texture_placed(desc, None)
+    }
+
+    pub fn create_texture_placed(&self, desc: TextureDesc, heap: Option<(&Heap, u64)>) -> Result<Texture> {
+        if desc.width == 0 {
+            return Err(Error::Value("invalid width".into()));
+        }
+        if desc.height == 0 {
+            return Err(Error::Value("invalid height".into()));
+        }
+        if desc.depth == 0 {
+            return Err(Error::Value("invalid depth".into()));
+        }
+        if desc.slices == 0 {
+            return Err(Error::Value("invalid number of slices".into()));
+        }
+        if desc.format.pixel_size().is_none() {
+            return Err(Error::Value("invalid pixel format".into()));
+        }
+        if let Some((h, _)) = heap {
+            if h.heap_type() != HeapType::Default {
+                let msg = "Unsupported heap type".to_string();
+                return Err(match desc.dimension {
+                    TextureDimension::D1 => Error::Texture1D(msg),
+                    TextureDimension::D2 => Error::Texture2D(msg),
+                    TextureDimension::D3 => Error::Texture3D(msg),
+                });
+            }
+        }
+        let inner = self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
+        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()) })
+    }
+
+    pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
+        Ok(Sampler { inner: self.inner.create_sampler(&desc)? })
+    }
+
+    pub fn create_compute(&self, shader: &ShaderBlob, desc: ComputeDesc<'_>) -> Result<Compute> {
+        if desc.push_size % 4 != 0 {
+            return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
+        }
+        if desc.bindless > 0 {
+            for (name, n) in [("CBVs", desc.cbv.len()), ("SRVs", desc.srv.len()), ("UAVs", desc.uav.len())] {
+                if n > desc.bindless as usize {
+                    return Err(Error::Value(format!(
+                        "Invalid number of initial {name} ({n}) for bindless Compute Pipeline (max: {})",
+                        desc.bindless
+                    )));
+                }
+            }
+        }
+        let cbv: Vec<_> = desc.cbv.iter().map(|r| r.inner.clone()).collect();
+        let srv: Vec<_> = desc.srv.iter().map(|r| r.inner.clone()).collect();
+        let uav: Vec<_> = desc.uav.iter().map(|r| r.inner.clone()).collect();
+        let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
+        let inner = self.inner.create_compute(
+            shader,
+            &backend::ComputeDescImpl {
+                cbv: &cbv,
+                srv: &srv,
+                uav: &uav,
+                samplers: &samplers,
+                push_size: desc.push_size,
+                bindless: desc.bindless,
+            },
+        )?;
+        let mut keep = cbv;
+        keep.extend(srv);
+        keep.extend(uav);
+        Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+    }
+}
+
+/// A block of memory resources can be placed into.
+#[derive(Clone)]
+pub struct Heap {
+    inner: Arc<dyn HeapImpl>,
+}
+
+impl Heap {
+    pub fn heap_type(&self) -> HeapType {
+        self.inner.heap_type()
+    }
+    pub fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+/// A buffer or a texture.
+#[derive(Clone)]
+pub struct Resource {
+    inner: Arc<dyn ResourceImpl>,
+    _heap: Option<Heap>,
+}
+
+/// Buffers and textures share one type; these aliases document intent.
+pub type Buffer = Resource;
+pub type Texture = Resource;
+
+impl Resource {
+    pub fn info(&self) -> &ResourceInfo {
+        self.inner.info()
+    }
+    pub fn size(&self) -> u64 {
+        self.info().size
+    }
+    pub fn heap_size(&self) -> u64 {
+        self.info().heap_size
+    }
+    pub fn row_pitch(&self) -> u32 {
+        self.info().row_pitch
+    }
+
+    fn check_host_visible(&self) -> Result<()> {
+        if self.info().heap_type == HeapType::Default {
+            return Err(Error::Value("resource is not CPU visible (use HEAP_UPLOAD or HEAP_READBACK)".into()));
+        }
+        Ok(())
+    }
+
+    /// Copy `data` into an upload buffer at `offset`.
+    pub fn upload(&self, data: &[u8], offset: u64) -> Result<()> {
+        self.check_host_visible()?;
+        if offset + data.len() as u64 > self.size() {
+            return Err(Error::Value(format!(
+                "supplied buffer is bigger than resource size: (offset {offset}) {} (expected no more than {})",
+                data.len(),
+                self.size()
+            )));
+        }
+        self.inner.write(offset, data)
+    }
+
+    /// Upload tightly packed rows into a buffer laid out with `pitch` bytes per row.
+    pub fn upload2d(&self, data: &[u8], pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<()> {
+        self.check_host_visible()?;
+        for (dst, range) in copy::layout_2d(data, pitch, width, height, bytes_per_pixel, self.size()) {
+            let end = (dst + range.len() as u64).min(self.size());
+            if dst >= end {
+                break;
+            }
+            self.inner.write(dst, &data[range.start..range.start + (end - dst) as usize])?;
+        }
+        Ok(())
+    }
+
+    /// Upload `data` split in `stride` sized elements, appending `filler` after each one.
+    pub fn upload_chunked(&self, data: &[u8], stride: u32, filler: &[u8]) -> Result<()> {
+        self.check_host_visible()?;
+        if stride == 0 {
+            return Err(Error::Value("invalid stride".into()));
+        }
+        let elements = data.len() / stride as usize;
+        let total = data.len() + elements * filler.len();
+        if total as u64 > self.size() {
+            return Err(Error::Value(format!(
+                "supplied buffer is bigger than resource size: {total} (expected no more than {})",
+                self.size()
+            )));
+        }
+        let mut out = Vec::with_capacity(total);
+        for chunk in data.chunks_exact(stride as usize) {
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(filler);
+        }
+        self.inner.write(0, &out)
+    }
+
+    /// Read `size` bytes at `offset` (`size == 0` reads up to the end).
+    pub fn readback(&self, size: u64, offset: u64) -> Result<Vec<u8>> {
+        self.check_host_visible()?;
+        let size = if size == 0 { self.size().saturating_sub(offset) } else { size };
+        if offset + size > self.size() {
+            return Err(Error::Value(format!(
+                "requested buffer out of bounds: (offset {offset}) {size} (expected no more than {})",
+                self.size()
+            )));
+        }
+        let mut out = vec![0u8; size as usize];
+        self.inner.read(offset, &mut out)?;
+        Ok(out)
+    }
+
+    /// Read into `out` (up to its length or the end of the resource).
+    pub fn readback_into(&self, out: &mut [u8], offset: u64) -> Result<()> {
+        self.check_host_visible()?;
+        if offset > self.size() {
+            return Err(Error::Value(format!(
+                "requested buffer out of bounds: {offset} (expected no more than {})",
+                self.size()
+            )));
+        }
+        let n = (out.len() as u64).min(self.size() - offset) as usize;
+        self.inner.read(offset, &mut out[..n])
+    }
+
+    /// Read rows laid out with `pitch` bytes into a tightly packed vector.
+    pub fn readback2d(&self, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<Vec<u8>> {
+        self.check_host_visible()?;
+        if size_by_pitch(pitch as u64, width as u64, height as u64, 1, bytes_per_pixel as u64) > self.size() {
+            return Err(Error::Value(format!(
+                "requested buffer out of bounds: {} (expected no more than {})",
+                pitch as u64 * height as u64,
+                self.size()
+            )));
+        }
+        let row = (width * bytes_per_pixel) as usize;
+        let mut out = vec![0u8; row * height as usize];
+        for y in 0..height as usize {
+            self.inner.read(pitch as u64 * y as u64, &mut out[y * row..(y + 1) * row])?;
+        }
+        Ok(out)
+    }
+
+    /// GPU copy to another resource (buffer↔buffer, buffer↔texture, texture↔texture).
+    pub fn copy_to(&self, dst: &Resource, region: &CopyRegion) -> Result<()> {
+        let resolved = resolve_copy(self.info(), dst.info(), region)?;
+        self.inner.copy_to(dst.inner.as_ref(), &resolved)
+    }
+
+    pub fn tiles(&self) -> TileInfo {
+        self.inner.tiles()
+    }
+
+    /// Map (or unmap with `None`) a tile of a sparse resource to heap memory.
+    pub fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Heap, u64)>, slice: u32) -> Result<()> {
+        self.inner.bind_tile(x, y, z, heap.map(|(h, o)| (&h.inner, o)), slice)
+    }
+
+    pub fn backend_impl(&self) -> &Arc<dyn ResourceImpl> {
+        &self.inner
+    }
+}
+
+#[derive(Clone)]
+pub struct Sampler {
+    inner: Arc<dyn SamplerImpl>,
+}
+
+/// Resources and options of a compute pipeline.
+#[derive(Default, Clone, Copy)]
+pub struct ComputeDesc<'a> {
+    pub cbv: &'a [&'a Resource],
+    pub srv: &'a [&'a Resource],
+    pub uav: &'a [&'a Resource],
+    pub samplers: &'a [&'a Sampler],
+    pub push_size: u32,
+    pub bindless: u32,
+}
+
+/// A compute pipeline with its bound resources.
+pub struct Compute {
+    inner: Arc<dyn ComputeImpl>,
+    push_size: u32,
+    keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
+    _samplers: Vec<Arc<dyn SamplerImpl>>,
+}
+
+impl Compute {
+    fn check_push(&self, push: &[u8]) -> Result<()> {
+        if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
+            return Err(Error::Value(format!(
+                "Invalid push buffer size ({}): must be a multiple of 4 and no more than {}",
+                push.len(),
+                self.push_size
+            )));
+        }
+        Ok(())
+    }
+
+    /// Run the shader on an `x * y * z` grid of thread groups and wait for completion.
+    pub fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        self.check_push(push)?;
+        self.inner.dispatch(x, y, z, push)
+    }
+
+    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
+    pub fn dispatch_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        self.check_push(push)?;
+        if !args.info().is_buffer() || offset + 12 > args.size() {
+            return Err(Error::Value("invalid indirect buffer or offset".into()));
+        }
+        self.inner.dispatch_indirect(args.inner.as_ref(), offset, push)
+    }
+
+    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Cbv, index, r)
+    }
+    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Srv, index, r)
+    }
+    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Uav, index, r)
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.inner.bind(class, index, &r.inner)?;
+        self.keep_alive.lock().unwrap().push(r.inner.clone());
+        Ok(())
+    }
+}

@@ -1,0 +1,4 @@
+[build-system]
+# Kept minimal so old pip/setuptools (Python 3.6) can build from source too; see setup.py.
+requires = ["setuptools>=40.8", "wheel"]
+build-backend = "setuptools.build_meta"

@@ -1,0 +1,190 @@
+//! The interface every GPU backend implements.
+//!
+//! Backends deal only with GPU work; argument validation that is identical everywhere
+//! (copy bounds, 2D upload layouts, descriptor counts) lives in the core crate.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use crate::types::*;
+use crate::{Result, copy::ResolvedCopy};
+
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
+#[cfg(feature = "wgpu")]
+pub mod wgpu;
+
+/// Identifies a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    Vulkan,
+    D3D12,
+    Metal,
+    Wgpu,
+}
+
+impl BackendKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            BackendKind::Vulkan => "vulkan",
+            BackendKind::D3D12 => "d3d12",
+            BackendKind::Metal => "metal",
+            BackendKind::Wgpu => "wgpu",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "vulkan" => Some(Self::Vulkan),
+            "d3d12" => Some(Self::D3D12),
+            "metal" => Some(Self::Metal),
+            "wgpu" | "webgpu" => Some(Self::Wgpu),
+            _ => None,
+        }
+    }
+
+    /// Backends compiled into this build.
+    pub fn available() -> Vec<BackendKind> {
+        #[allow(unused_mut)]
+        let mut v = Vec::new();
+        #[cfg(feature = "vulkan")]
+        v.push(BackendKind::Vulkan);
+        #[cfg(feature = "wgpu")]
+        v.push(BackendKind::Wgpu);
+        v
+    }
+
+    /// The platform's preferred backend among the available ones.
+    pub fn platform_default() -> BackendKind {
+        let available = Self::available();
+        let preferred: &[BackendKind] = if cfg!(target_arch = "wasm32") {
+            &[BackendKind::Wgpu]
+        } else if cfg!(target_os = "windows") {
+            &[BackendKind::D3D12, BackendKind::Vulkan, BackendKind::Wgpu]
+        } else if cfg!(target_vendor = "apple") {
+            &[BackendKind::Metal, BackendKind::Vulkan, BackendKind::Wgpu]
+        } else {
+            &[BackendKind::Vulkan, BackendKind::Wgpu]
+        };
+        preferred.iter().copied().find(|b| available.contains(b)).unwrap_or(available[0])
+    }
+}
+
+/// Global backend switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackendOptions {
+    /// Enable validation layers / debug messages.
+    pub debug: bool,
+}
+
+pub trait DeviceImpl: Send + Sync {
+    fn backend(&self) -> BackendKind;
+    fn info(&self) -> &DeviceInfo;
+    fn capabilities(&self) -> Capabilities;
+    fn shader_binary_type(&self) -> ShaderBinaryType;
+    fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
+    fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
+    fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
+    fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>>;
+    fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>>;
+    fn debug_messages(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// What a resource is, as seen by the core (bounds checks, Python properties).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceInfo {
+    /// `None` for buffers.
+    pub texture: Option<TextureDesc>,
+    pub buffer: Option<BufferDesc>,
+    /// Logical size in bytes (as exposed by `.size`).
+    pub size: u64,
+    /// Bytes actually allocated (`.heap_size`).
+    pub heap_size: u64,
+    pub row_pitch: u32,
+    pub heap_type: HeapType,
+}
+
+impl ResourceInfo {
+    pub fn is_buffer(&self) -> bool {
+        self.buffer.is_some()
+    }
+    pub fn width(&self) -> u32 {
+        self.texture.map_or(0, |t| t.width)
+    }
+    pub fn height(&self) -> u32 {
+        self.texture.map_or(0, |t| t.height)
+    }
+    pub fn depth(&self) -> u32 {
+        self.texture.map_or(0, |t| t.depth)
+    }
+    pub fn slices(&self) -> u32 {
+        self.texture.map_or(1, |t| t.slices)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileInfo {
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+    pub tiles_z: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub tile_depth: u32,
+}
+
+pub trait ResourceImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn info(&self) -> &ResourceInfo;
+    /// Write `data` at `offset` of a CPU visible (upload) resource. Bounds already checked.
+    fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
+    /// Read `out.len()` bytes at `offset` of a CPU visible (readback) resource. Bounds already checked.
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;
+    /// Run a validated copy.
+    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()>;
+    fn tiles(&self) -> TileInfo {
+        TileInfo::default()
+    }
+    fn bind_tile(&self, _x: u32, _y: u32, _z: u32, _heap: Option<(&Arc<dyn HeapImpl>, u64)>, _slice: u32) -> Result<()> {
+        Err(crate::Error::Unsupported("sparse resources".into()))
+    }
+}
+
+pub trait HeapImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    fn heap_type(&self) -> HeapType;
+    fn size(&self) -> u64;
+}
+
+pub trait SamplerImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+pub struct ComputeDescImpl<'a> {
+    pub cbv: &'a [Arc<dyn ResourceImpl>],
+    pub srv: &'a [Arc<dyn ResourceImpl>],
+    pub uav: &'a [Arc<dyn ResourceImpl>],
+    pub samplers: &'a [Arc<dyn SamplerImpl>],
+    pub push_size: u32,
+    /// Number of bindless slots per class (0 = classic binding).
+    pub bindless: u32,
+}
+
+pub trait ComputeImpl: Send + Sync {
+    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()>;
+    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()>;
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+}
+
+/// Enumerate the devices of a backend.
+pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
+    let _ = options;
+    match kind {
+        #[cfg(feature = "vulkan")]
+        BackendKind::Vulkan => vulkan::discover(options),
+        #[cfg(feature = "wgpu")]
+        BackendKind::Wgpu => self::wgpu::discover(options),
+        other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
+    }
+}

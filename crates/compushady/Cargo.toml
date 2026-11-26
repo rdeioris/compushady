@@ -1,0 +1,25 @@
+[package]
+name = "compushady"
+description = "Run GPU compute (and graphics) shaders on D3D12, Vulkan, Metal and WebGPU with a tiny API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
+categories = ["graphics", "rendering::graphics-api"]
+
+[features]
+default = ["vulkan", "wgpu"]
+vulkan = ["dep:ash"]
+wgpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+ash = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true, features = ["wgsl", "spirv", "naga-ir", "std", "dx12", "metal", "vulkan", "webgpu"] }
+pollster = { workspace = true, optional = true }

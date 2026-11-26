@@ -1,0 +1,482 @@
+use std::any::Any;
+use std::sync::Arc;
+
+use ash::vk;
+
+use super::format::vk_format;
+use super::{Logical, vkerr};
+use crate::backend::{HeapImpl, ResourceImpl, ResourceInfo, TileInfo};
+use crate::copy::ResolvedCopy;
+use crate::types::*;
+use crate::{Error, Result};
+
+pub struct VulkanHeap {
+    pub(crate) logical: Arc<Logical>,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) heap_type: HeapType,
+    pub(crate) size: u64,
+}
+
+impl VulkanHeap {
+    pub fn new(logical: Arc<Logical>, heap_type: HeapType, size: u64) -> Result<Self> {
+        let index = logical.memory_type(u32::MAX, heap_type)?;
+        let memory = unsafe {
+            logical
+                .device
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index), None)
+        }
+        .map_err(|e| Error::Heap(format!("unable to create vulkan Heap memory: {e}")))?;
+        Ok(Self { logical, memory, heap_type, size })
+    }
+}
+
+impl Drop for VulkanHeap {
+    fn drop(&mut self) {
+        unsafe { self.logical.device.free_memory(self.memory, None) };
+    }
+}
+
+impl HeapImpl for VulkanHeap {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn heap_type(&self) -> HeapType {
+        self.heap_type
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+pub(crate) enum Kind {
+    Buffer { buffer: vk::Buffer, view: vk::BufferView },
+    Image { image: vk::Image, view: vk::ImageView, extent: vk::Extent3D, format: vk::Format },
+}
+
+pub struct VulkanResource {
+    pub(crate) logical: Arc<Logical>,
+    pub(crate) kind: Kind,
+    /// Memory owned by this resource (null when placed in a heap or sparse).
+    owned_memory: vk::DeviceMemory,
+    memory: vk::DeviceMemory,
+    offset: u64,
+    info: ResourceInfo,
+    tiles: TileInfo,
+    _heap: Option<Arc<dyn HeapImpl>>,
+}
+
+fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
+    heap.as_any().downcast_ref::<VulkanHeap>().ok_or_else(|| Error::Value("Expected a vulkan Heap object".into()))
+}
+
+fn texture_error(dim: TextureDimension, msg: String) -> Error {
+    match dim {
+        TextureDimension::D1 => Error::Texture1D(msg),
+        TextureDimension::D2 => Error::Texture2D(msg),
+        TextureDimension::D3 => Error::Texture3D(msg),
+    }
+}
+
+impl VulkanResource {
+    pub fn new_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
+        let d = &logical.device;
+        let sparse_supported = logical.features.sparse_binding != 0 && logical.queue_sparse;
+        if desc.sparse && !sparse_supported {
+            return Err(Error::Value("sparse resources are not supported".into()));
+        }
+        let format = match desc.format {
+            Some(f) => Some(vk_format(f).ok_or_else(|| Error::Buffer("invalid pixel format".into()))?),
+            None => None,
+        };
+        let mut info = vk::BufferCreateInfo::default()
+            .size(desc.size)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .usage(
+                vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            );
+        if desc.sparse {
+            info = info.flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::SPARSE_ALIASED);
+        }
+        let buffer = unsafe { d.create_buffer(&info, None) }.map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer: {e}")))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let mut res = Self {
+            logical: logical.clone(),
+            kind: Kind::Buffer { buffer, view: vk::BufferView::null() },
+            owned_memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            info: ResourceInfo {
+                texture: None,
+                buffer: Some(*desc),
+                size: desc.size,
+                heap_size: req.size,
+                row_pitch: 0,
+                heap_type: desc.heap_type,
+            },
+            tiles: TileInfo::default(),
+            _heap: None,
+        };
+        if desc.sparse {
+            res.tiles = TileInfo {
+                tile_width: req.alignment as u32,
+                tile_height: 1,
+                tile_depth: 1,
+                tiles_x: req.size.div_ceil(req.alignment) as u32,
+                tiles_y: 1,
+                tiles_z: 1,
+            };
+        } else {
+            res.attach_memory(req, desc.heap_type, heap, Error::Buffer)?;
+            unsafe { d.bind_buffer_memory(buffer, res.memory, res.offset) }
+                .map_err(|e| Error::Buffer(format!("unable to bind vulkan Buffer memory: {e}")))?;
+        }
+        if let Some(format) = format {
+            let view = unsafe {
+                d.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).range(vk::WHOLE_SIZE), None)
+            }
+            .map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer View: {e}")))?;
+            res.kind = Kind::Buffer { buffer, view };
+        }
+        Ok(res)
+    }
+
+    fn attach_memory(
+        &mut self,
+        req: vk::MemoryRequirements,
+        heap_type: HeapType,
+        heap: Option<(&Arc<dyn HeapImpl>, u64)>,
+        err: fn(String) -> Error,
+    ) -> Result<()> {
+        if let Some((heap_arc, offset)) = heap {
+            let h = heap_of(heap_arc)?;
+            if !Arc::ptr_eq(&h.logical, &self.logical) {
+                return Err(err("Cannot use heap from a different device".into()));
+            }
+            if h.heap_type != heap_type {
+                return Err(err("Unsupported heap type".into()));
+            }
+            if offset + req.size > h.size {
+                return Err(err(format!(
+                    "supplied heap is not big enough for the resource size: (offset {offset}) {} (required {})",
+                    h.size, req.size
+                )));
+            }
+            self.memory = h.memory;
+            self.offset = offset;
+            self._heap = Some(heap_arc.clone());
+        } else {
+            let index = self.logical.memory_type(req.memory_type_bits, heap_type)?;
+            let memory = unsafe {
+                self.logical
+                    .device
+                    .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), None)
+            }
+            .map_err(|e| err(format!("unable to allocate vulkan memory: {e}")))?;
+            self.owned_memory = memory;
+            self.memory = memory;
+            self.offset = 0;
+        }
+        Ok(())
+    }
+
+    pub fn new_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
+        let d = &logical.device;
+        let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let sparse_supported = logical.features.sparse_binding != 0 && logical.queue_sparse;
+        if desc.sparse && !sparse_supported {
+            return Err(Error::Value("sparse resources are not supported".into()));
+        }
+        let (image_type, view_type) = match desc.dimension {
+            TextureDimension::D1 => (vk::ImageType::TYPE_1D, if desc.slices > 1 { vk::ImageViewType::TYPE_1D_ARRAY } else { vk::ImageViewType::TYPE_1D }),
+            TextureDimension::D2 => (vk::ImageType::TYPE_2D, if desc.slices > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D }),
+            TextureDimension::D3 => (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D),
+        };
+        let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
+        let mut info = vk::ImageCreateInfo::default()
+            .image_type(image_type)
+            .format(format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(desc.slices)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if desc.sparse {
+            info = info.flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED);
+        }
+        let err = |m: String| texture_error(desc.dimension, m);
+        let image = unsafe { d.create_image(&info, None) }.map_err(|e| err(format!("unable to create vulkan Image: {e}")))?;
+        let req = unsafe { d.get_image_memory_requirements(image) };
+        let pixel = desc.format.pixel_size().unwrap();
+        let row_pitch = desc.width * pixel;
+        let size = match desc.dimension {
+            TextureDimension::D1 => row_pitch as u64,
+            TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
+            TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
+        };
+        let mut res = Self {
+            logical: logical.clone(),
+            kind: Kind::Image { image, view: vk::ImageView::null(), extent, format },
+            owned_memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: req.size, row_pitch, heap_type: HeapType::Default },
+            tiles: TileInfo::default(),
+            _heap: None,
+        };
+        if desc.sparse {
+            let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
+            if let Some(r) = reqs.iter().find(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR)) {
+                let g = r.format_properties.image_granularity;
+                res.tiles = TileInfo {
+                    tile_width: g.width,
+                    tile_height: g.height,
+                    tile_depth: g.depth,
+                    tiles_x: desc.width.div_ceil(g.width),
+                    tiles_y: desc.height.div_ceil(g.height),
+                    tiles_z: desc.depth.div_ceil(g.depth),
+                };
+            }
+        } else {
+            let e: fn(String) -> Error = match desc.dimension {
+                TextureDimension::D1 => Error::Texture1D,
+                TextureDimension::D2 => Error::Texture2D,
+                TextureDimension::D3 => Error::Texture3D,
+            };
+            res.attach_memory(req, HeapType::Default, heap, e)?;
+            unsafe { d.bind_image_memory(image, res.memory, res.offset) }.map_err(|e| err(format!("unable to bind vulkan Image memory: {e}")))?;
+        }
+        let view = unsafe {
+            d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(view_type)
+                    .format(format)
+                    .subresource_range(color_range(0, desc.slices)),
+                None,
+            )
+        }
+        .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
+        res.kind = Kind::Image { image, view, extent, format };
+        // Images live in GENERAL layout between operations (as in the legacy backend).
+        logical.submit(|d, cmd| unsafe {
+            let barrier = vk::ImageMemoryBarrier::default()
+                .image(image)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .subresource_range(color_range(0, desc.slices));
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        })?;
+        Ok(res)
+    }
+
+    pub(crate) fn buffer(&self) -> Option<vk::Buffer> {
+        match self.kind {
+            Kind::Buffer { buffer, .. } => Some(buffer),
+            _ => None,
+        }
+    }
+
+    fn map<R>(&self, f: impl FnOnce(*mut u8) -> R) -> Result<R> {
+        if self.memory == vk::DeviceMemory::null() {
+            return Err(Error::Value("resource has no memory bound".into()));
+        }
+        let d = &self.logical.device;
+        let ptr = unsafe { d.map_memory(self.memory, self.offset, self.info.size, vk::MemoryMapFlags::empty()) }
+            .map_err(|e| Error::Backend(format!("Unable to Map VkDeviceMemory: {e}")))?;
+        let r = f(ptr as *mut u8);
+        unsafe { d.unmap_memory(self.memory) };
+        Ok(r)
+    }
+}
+
+pub(crate) fn color_range(base_layer: u32, layers: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .base_mip_level(0)
+        .level_count(1)
+        .base_array_layer(base_layer)
+        .layer_count(layers)
+}
+
+fn layers(slice: u32) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(0).base_array_layer(slice).layer_count(1)
+}
+
+fn transition(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, slice: u32, from: vk::ImageLayout, to: vk::ImageLayout) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .image(image)
+        .old_layout(from)
+        .new_layout(to)
+        .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        .subresource_range(color_range(slice, 1));
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        )
+    };
+}
+
+impl Drop for VulkanResource {
+    fn drop(&mut self) {
+        let d = &self.logical.device;
+        unsafe {
+            let _ = d.queue_wait_idle(self.logical.queue);
+            match self.kind {
+                Kind::Buffer { buffer, view } => {
+                    if view != vk::BufferView::null() {
+                        d.destroy_buffer_view(view, None);
+                    }
+                    d.destroy_buffer(buffer, None);
+                }
+                Kind::Image { image, view, .. } => {
+                    if view != vk::ImageView::null() {
+                        d.destroy_image_view(view, None);
+                    }
+                    d.destroy_image(image, None);
+                }
+            }
+            if self.owned_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.owned_memory, None);
+            }
+        }
+    }
+}
+
+impl ResourceImpl for VulkanResource {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn info(&self) -> &ResourceInfo {
+        &self.info
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
+        self.map(|ptr| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()) })
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.map(|ptr| unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), out.len()) })
+    }
+
+    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        let dst = dst
+            .as_any()
+            .downcast_ref::<VulkanResource>()
+            .ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
+        let copy = *copy;
+        self.logical.submit(|d, cmd| unsafe {
+            match (copy, &self.kind, &dst.kind) {
+                (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
+                    d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
+                }
+                (ResolvedCopy::BufferToTexture { src_offset, dst_slice }, Kind::Buffer { buffer, .. }, Kind::Image { image, extent, .. }) => {
+                    transition(d, cmd, *image, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let region = vk::BufferImageCopy::default().buffer_offset(src_offset).image_subresource(layers(dst_slice)).image_extent(*extent);
+                    d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                    transition(d, cmd, *image, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                }
+                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice }, Kind::Image { image, extent, .. }, Kind::Buffer { buffer, .. }) => {
+                    transition(d, cmd, *image, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    let region = vk::BufferImageCopy::default().buffer_offset(dst_offset).image_subresource(layers(src_slice)).image_extent(*extent);
+                    d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
+                    transition(d, cmd, *image, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                }
+                (ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice }, Kind::Image { image: s, .. }, Kind::Image { image: t, .. }) => {
+                    let same = s == t;
+                    transition(d, cmd, *s, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    if !(same && src_slice == dst_slice) {
+                        transition(d, cmd, *t, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    }
+                    let dst_layout = if same && src_slice == dst_slice { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
+                    let region = vk::ImageCopy::default()
+                        .src_subresource(layers(src_slice))
+                        .src_offset(vk::Offset3D { x: src[0] as i32, y: src[1] as i32, z: src[2] as i32 })
+                        .dst_subresource(layers(dst_slice))
+                        .dst_offset(vk::Offset3D { x: to[0] as i32, y: to[1] as i32, z: to[2] as i32 })
+                        .extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
+                    d.cmd_copy_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, dst_layout, &[region]);
+                    transition(d, cmd, *s, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                    if !(same && src_slice == dst_slice) {
+                        transition(d, cmd, *t, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                    }
+                }
+                _ => unreachable!("resolve_copy guarantees matching kinds"),
+            }
+        })
+    }
+
+    fn tiles(&self) -> TileInfo {
+        self.tiles
+    }
+
+    fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Arc<dyn HeapImpl>, u64)>, slice: u32) -> Result<()> {
+        let t = self.tiles;
+        if t.tiles_x == 0 {
+            return Err(Error::Value("resource is not sparse".into()));
+        }
+        if x >= t.tiles_x || y >= t.tiles_y || z >= t.tiles_z || slice >= self.info.slices() {
+            return Err(Error::Value(format!("invalid tile ({x}, {y}, {z}) slice {slice}")));
+        }
+        let (memory, memory_offset) = match heap {
+            Some((h, offset)) => {
+                let h = heap_of(h)?;
+                if h.heap_type != HeapType::Default && self.info.texture.is_some() {
+                    return Err(Error::Value("Unsupported heap type".into()));
+                }
+                (h.memory, offset)
+            }
+            None => (vk::DeviceMemory::null(), 0),
+        };
+        let d = &self.logical.device;
+        let fence = self.logical.fence;
+        let _cmd = self.logical.cmd.lock().unwrap();
+        unsafe {
+            match self.kind {
+                Kind::Buffer { buffer, .. } => {
+                    let tile = t.tile_width as u64;
+                    let binds = [vk::SparseMemoryBind::default().resource_offset(x as u64 * tile).size(tile).memory(memory).memory_offset(memory_offset)];
+                    let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
+                    let info = [vk::BindSparseInfo::default().buffer_binds(&buffer_binds)];
+                    d.queue_bind_sparse(self.logical.queue, &info, fence).map_err(vkerr)?;
+                }
+                Kind::Image { image, .. } => {
+                    let binds = [vk::SparseImageMemoryBind::default()
+                        .subresource(vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: slice })
+                        .offset(vk::Offset3D { x: (x * t.tile_width) as i32, y: (y * t.tile_height) as i32, z: (z * t.tile_depth) as i32 })
+                        .extent(vk::Extent3D { width: t.tile_width, height: t.tile_height, depth: t.tile_depth })
+                        .memory(memory)
+                        .memory_offset(memory_offset)];
+                    let image_binds = [vk::SparseImageMemoryBindInfo::default().image(image).binds(&binds)];
+                    let info = [vk::BindSparseInfo::default().image_binds(&image_binds)];
+                    d.queue_bind_sparse(self.logical.queue, &info, fence).map_err(vkerr)?;
+                }
+            }
+            d.wait_for_fences(&[fence], true, u64::MAX).map_err(vkerr)?;
+            d.reset_fences(&[fence]).map_err(vkerr)?;
+        }
+        Ok(())
+    }
+}

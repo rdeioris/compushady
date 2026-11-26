@@ -1,0 +1,561 @@
+"""ctypes bindings to the compushady native library (Rust, see crates/compushady-capi).
+
+ctypes keeps one binary compatible with every CPython from 3.6 on and releases the GIL during
+each call. The classes here mirror the objects of the legacy C extension modules
+(``Device.create_buffer``, resource ``upload``/``readback``/``copy_to``...), which the public
+``compushady`` package wraps.
+"""
+import ctypes
+import os
+import platform
+import sys
+
+__all__ = [
+    "Backend",
+    "Device",
+    "Resource",
+    "Heap",
+    "Sampler",
+    "Compute",
+    "Shader",
+    "compile_hlsl",
+    "compile_wgsl",
+    "compile_glsl",
+    "available_backends",
+    "default_backend",
+    "lib_dir",
+]
+
+lib_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
+
+
+def _library_name():
+    system = platform.system()
+    if system == "Windows":
+        return "compushady_native.dll"
+    if system == "Darwin":
+        return "libcompushady_native.dylib"
+    return "libcompushady_native.so"
+
+
+def _load():
+    name = _library_name()
+    candidates = []
+    if os.environ.get("COMPUSHADY_NATIVE_LIB"):
+        candidates.append(os.environ["COMPUSHADY_NATIVE_LIB"])
+    candidates.append(os.path.join(lib_dir, name))
+    # source checkouts: the cargo build output
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for profile in ("release", "debug"):
+        candidates.append(os.path.join(root, "target", profile, name))
+    for path in candidates:
+        if os.path.isfile(path):
+            # DXC and friends live next to the native library
+            os.environ.setdefault("COMPUSHADY_LIB_DIR", lib_dir)
+            return ctypes.CDLL(path)
+    raise ImportError(
+        "unable to find the compushady native library ({0}); searched: {1}".format(
+            name, ", ".join(candidates)
+        )
+    )
+
+
+_lib = _load()
+
+_c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+_vp = ctypes.c_void_p
+
+
+class _DeviceInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char * 256),
+        ("dedicated_video_memory", ctypes.c_uint64),
+        ("dedicated_system_memory", ctypes.c_uint64),
+        ("shared_system_memory", ctypes.c_uint64),
+        ("vendor_id", ctypes.c_uint32),
+        ("device_id", ctypes.c_uint32),
+        ("is_hardware", ctypes.c_uint32),
+        ("is_discrete", ctypes.c_uint32),
+        ("shader_binary_type", ctypes.c_uint32),
+    ]
+
+
+class _ResourceInfo(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint64),
+        ("heap_size", ctypes.c_uint64),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("depth", ctypes.c_uint32),
+        ("slices", ctypes.c_uint32),
+        ("row_pitch", ctypes.c_uint32),
+        ("stride", ctypes.c_uint32),
+        ("heap_type", ctypes.c_uint32),
+        ("is_buffer", ctypes.c_uint32),
+        ("tiles_x", ctypes.c_uint32),
+        ("tiles_y", ctypes.c_uint32),
+        ("tiles_z", ctypes.c_uint32),
+        ("tile_width", ctypes.c_uint32),
+        ("tile_height", ctypes.c_uint32),
+        ("tile_depth", ctypes.c_uint32),
+    ]
+
+
+class _CopyRegion(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint64),
+        ("src_offset", ctypes.c_uint64),
+        ("dst_offset", ctypes.c_uint64),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("depth", ctypes.c_uint32),
+        ("src_x", ctypes.c_uint32),
+        ("src_y", ctypes.c_uint32),
+        ("src_z", ctypes.c_uint32),
+        ("dst_x", ctypes.c_uint32),
+        ("dst_y", ctypes.c_uint32),
+        ("dst_z", ctypes.c_uint32),
+        ("src_slice", ctypes.c_uint32),
+        ("dst_slice", ctypes.c_uint32),
+    ]
+
+
+def _sig(name, argtypes, restype=ctypes.c_int32):
+    f = getattr(_lib, name)
+    f.argtypes = argtypes
+    f.restype = restype
+    return f
+
+
+_u32, _u64, _usize, _cstr = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_char_p
+_out = ctypes.POINTER(_vp)
+
+_sig("cs_version", [], _cstr)
+_sig("cs_last_error", [], _cstr)
+_sig("cs_string_free", [_vp], None)
+_sig("cs_available_backends", [], _vp)
+_sig("cs_default_backend", [], _vp)
+_sig("cs_device_list_create", [_cstr, _u32, _out])
+_sig("cs_device_list_len", [_vp], _u32)
+_sig("cs_device_list_get", [_vp, _u32, _out])
+_sig("cs_device_list_free", [_vp], None)
+_sig("cs_device_free", [_vp], None)
+_sig("cs_device_info", [_vp, ctypes.POINTER(_DeviceInfo)])
+_sig("cs_device_backend", [_vp], _cstr)
+_sig("cs_device_debug_messages", [_vp], _vp)
+_sig("cs_device_create_heap", [_vp, _u32, _u64, _out])
+_sig("cs_heap_info", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
+_sig("cs_heap_free", [_vp], None)
+_sig("cs_device_create_buffer", [_vp, _u32, _u64, _u32, _u32, _vp, _u64, _u32, _out])
+_sig("cs_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u32, _vp, _u64, _u32, _out])
+_sig("cs_resource_free", [_vp], None)
+_sig("cs_resource_info", [_vp, ctypes.POINTER(_ResourceInfo)])
+_sig("cs_resource_upload", [_vp, _vp, _usize, _u64])
+_sig("cs_resource_upload2d", [_vp, _vp, _usize, _u32, _u32, _u32, _u32])
+_sig("cs_resource_upload_chunked", [_vp, _vp, _usize, _u32, _vp, _usize])
+_sig("cs_resource_readback", [_vp, _u64, _u64, _vp, _usize, ctypes.POINTER(_usize)])
+_sig("cs_resource_readback_into", [_vp, _vp, _usize, _u64])
+_sig("cs_resource_readback2d", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
+_sig("cs_resource_copy_to", [_vp, _vp, ctypes.POINTER(_CopyRegion)])
+_sig("cs_resource_bind_tile", [_vp, _u32, _u32, _u32, _vp, _u64, _u32])
+_sig("cs_device_create_sampler", [_vp, _u32, _u32, _u32, _u32, _u32, _out])
+_sig("cs_sampler_free", [_vp], None)
+_sig(
+    "cs_device_create_compute",
+    [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_u32)]
+    + [ctypes.POINTER(_vp), _u32] * 4
+    + [_u32, _u32, _out],
+)
+_sig("cs_compute_free", [_vp], None)
+_sig("cs_compute_dispatch", [_vp, _u32, _u32, _u32, _vp, _usize])
+_sig("cs_compute_dispatch_indirect", [_vp, _vp, _u64, _vp, _usize])
+_sig("cs_compute_bind", [_vp, _u32, _u32, _vp])
+_sig("cs_compile_hlsl", [_cstr, _cstr, _cstr, _u32, _out])
+_sig("cs_compile_wgsl", [_cstr, _cstr, _u32, _out])
+_sig("cs_compile_glsl", [_cstr, _cstr, _u32, _out])
+_sig(
+    "cs_shader_info",
+    [_vp, ctypes.POINTER(_c_u8_p), ctypes.POINTER(_usize), ctypes.POINTER(_u32), ctypes.POINTER(_cstr), ctypes.POINTER(_u32)],
+)
+_sig("cs_shader_free", [_vp], None)
+
+__version__ = _lib.cs_version().decode("utf8")
+
+_EXCEPTIONS = {
+    1: "BufferException",
+    2: "Texture1DException",
+    3: "Texture2DException",
+    4: "Texture3DException",
+    5: "SamplerException",
+    6: "HeapException",
+    10: "UnknownBackend",
+}
+
+
+def _raise(code):
+    message = (_lib.cs_last_error() or b"").decode("utf8", "replace")
+    if code in _EXCEPTIONS:
+        import compushady
+
+        raise getattr(compushady, _EXCEPTIONS[code])(message)
+    if code in (7, 11):
+        raise ValueError(message)
+    if code == 8:
+        raise NotImplementedError("unsupported: " + message)
+    raise Exception(message)
+
+
+def _check(code):
+    if code != 0:
+        _raise(code)
+
+
+def _take_string(ptr):
+    if not ptr:
+        return ""
+    try:
+        return ctypes.cast(ptr, _cstr).value.decode("utf8", "replace")
+    finally:
+        _lib.cs_string_free(ptr)
+
+
+def _readable(data):
+    """(pointer, length, keepalive) for any bytes-like object."""
+    if isinstance(data, bytes):
+        return ctypes.cast(ctypes.c_char_p(data), _vp), len(data), data
+    view = memoryview(data)
+    if view.format != "B" or view.ndim != 1:
+        view = view.cast("B")
+    if view.readonly:
+        data = view.tobytes()
+        return ctypes.cast(ctypes.c_char_p(data), _vp), len(data), data
+    array = (ctypes.c_char * view.nbytes).from_buffer(view)
+    return ctypes.cast(array, _vp), view.nbytes, (view, array)
+
+
+def _writable(data):
+    view = memoryview(data)
+    if view.format != "B" or view.ndim != 1:
+        view = view.cast("B")
+    if view.readonly:
+        raise ValueError("expected a writable buffer")
+    array = (ctypes.c_char * view.nbytes).from_buffer(view)
+    return ctypes.cast(array, _vp), view.nbytes, (view, array)
+
+
+class _Handle(object):
+    _free = None
+
+    def __init__(self, handle):
+        self._as_parameter_ = handle
+
+    def __del__(self):
+        handle = getattr(self, "_as_parameter_", None)
+        if handle and self._free is not None:
+            try:
+                self._free(handle)
+            except Exception:  # interpreter shutdown
+                pass
+            self._as_parameter_ = None
+
+
+def _create(fn, *args):
+    out = _vp()
+    _check(fn(*(args + (ctypes.byref(out),))))
+    return out.value
+
+
+def available_backends():
+    names = _take_string(_lib.cs_available_backends())
+    return [n for n in names.split(",") if n]
+
+
+def default_backend():
+    return _take_string(_lib.cs_default_backend())
+
+
+class Backend(object):
+    """A backend, mirroring the legacy ``compushady.backends.<name>`` extension modules."""
+
+    def __init__(self, name):
+        self.name = name
+        self._debug = False
+        self._devices = None
+
+    def enable_debug(self):
+        self._debug = True
+
+    def get_discovered_devices(self):
+        if self._devices is None:
+            handle = _create(_lib.cs_device_list_create, self.name.encode("utf8"), 1 if self._debug else 0)
+            try:
+                count = _lib.cs_device_list_len(handle)
+                self._devices = [
+                    Device(_create(_lib.cs_device_list_get, handle, i)) for i in range(count)
+                ]
+            finally:
+                _lib.cs_device_list_free(handle)
+        return list(self._devices)
+
+    def get_shader_binary_type(self):
+        devices = self.get_discovered_devices()
+        return devices[0].shader_binary_type if devices else 1
+
+
+class Device(_Handle):
+    _free = _lib.cs_device_free
+
+    def __init__(self, handle):
+        _Handle.__init__(self, handle)
+        info = _DeviceInfo()
+        _check(_lib.cs_device_info(self, ctypes.byref(info)))
+        self.name = info.name.decode("utf8", "replace")
+        self.dedicated_video_memory = info.dedicated_video_memory
+        self.dedicated_system_memory = info.dedicated_system_memory
+        self.shared_system_memory = info.shared_system_memory
+        self.vendor_id = info.vendor_id
+        self.device_id = info.device_id
+        self.is_hardware = bool(info.is_hardware)
+        self.is_discrete = bool(info.is_discrete)
+        self.shader_binary_type = info.shader_binary_type
+        self.backend = _lib.cs_device_backend(self).decode("utf8")
+
+    def __repr__(self):
+        return "<compushady.Device '{0}' ({1})>".format(self.name, self.backend)
+
+    def get_debug_messages(self):
+        messages = _take_string(_lib.cs_device_debug_messages(self))
+        return [m for m in messages.split("\n") if m]
+
+    def create_heap(self, heap_type, size):
+        return Heap(_create(_lib.cs_device_create_heap, self, heap_type, size))
+
+    def create_buffer(self, heap_type, size, stride=0, format=0, heap=None, heap_offset=0, sparse=False):
+        handle = _create(
+            _lib.cs_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, 1 if sparse else 0
+        )
+        return Resource(handle, heap)
+
+    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse):
+        handle = _create(
+            _lib.cs_device_create_texture,
+            self,
+            dimension,
+            width,
+            height,
+            depth,
+            slices,
+            format,
+            heap,
+            heap_offset,
+            1 if sparse else 0,
+        )
+        return Resource(handle, heap)
+
+    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False):
+        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse)
+
+    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False):
+        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse)
+
+    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False):
+        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse)
+
+    def create_sampler(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag):
+        return Sampler(
+            _create(_lib.cs_device_create_sampler, self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag)
+        )
+
+    def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0):
+        code, length, keep = _readable(shader)
+        binary_type = getattr(shader, "binary_type", None)
+        if binary_type is None:
+            binary_type = self.shader_binary_type
+        entry_point = getattr(shader, "entry_point", None)
+        workgroup = getattr(shader, "workgroup_size", None) or (0, 0, 0)
+        workgroup_array = (_u32 * 3)(*workgroup)
+
+        def handles(items):
+            items = list(items)
+            return (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items]), len(items)
+
+        lists = [handles(cbv), handles(srv), handles(uav), handles(samplers)]
+        args = []
+        for array, count in lists:
+            args += [ctypes.cast(array, ctypes.POINTER(_vp)), count]
+        handle = _create(
+            _lib.cs_device_create_compute,
+            self,
+            code,
+            length,
+            binary_type,
+            entry_point.encode("utf8") if entry_point else None,
+            workgroup_array,
+            *(tuple(args) + (push_size, bindless))
+        )
+        compute = Compute(handle)
+        compute._keep = [list(cbv), list(srv), list(uav), list(samplers)]
+        return compute
+
+    def create_swapchain(self, *args, **kwargs):
+        raise NotImplementedError("Swapchain is not available yet in compushady 1.0 alpha")
+
+
+class Heap(_Handle):
+    _free = _lib.cs_heap_free
+
+    @property
+    def size(self):
+        size = _u64()
+        _check(_lib.cs_heap_info(self, None, ctypes.byref(size)))
+        return size.value
+
+    @property
+    def heap_type(self):
+        heap_type = _u32()
+        _check(_lib.cs_heap_info(self, ctypes.byref(heap_type), None))
+        return heap_type.value
+
+
+class Sampler(_Handle):
+    _free = _lib.cs_sampler_free
+
+
+class Resource(_Handle):
+    _free = _lib.cs_resource_free
+
+    def __init__(self, handle, heap=None):
+        _Handle.__init__(self, handle)
+        self._heap = heap
+        self._info = _ResourceInfo()
+        _check(_lib.cs_resource_info(self, ctypes.byref(self._info)))
+        for field, _ in _ResourceInfo._fields_:
+            setattr(self, field, getattr(self._info, field))
+
+    def upload(self, data, offset=0):
+        ptr, length, keep = _readable(data)
+        _check(_lib.cs_resource_upload(self, ptr, length, offset))
+
+    def upload2d(self, data, pitch, width, height, bytes_per_pixel):
+        ptr, length, keep = _readable(data)
+        _check(_lib.cs_resource_upload2d(self, ptr, length, pitch, width, height, bytes_per_pixel))
+
+    def upload_chunked(self, data, stride, filler):
+        ptr, length, keep = _readable(data)
+        fptr, flength, fkeep = _readable(filler)
+        _check(_lib.cs_resource_upload_chunked(self, ptr, length, stride, fptr, flength))
+
+    def readback(self, size=0, offset=0):
+        wanted = size if size else max(self.size - offset, 0)
+        out = ctypes.create_string_buffer(max(wanted, 1))
+        written = _usize()
+        _check(_lib.cs_resource_readback(self, size, offset, out, wanted, ctypes.byref(written)))
+        return out.raw[: written.value]
+
+    def readback_to_buffer(self, buffer, offset=0):
+        ptr, length, keep = _writable(buffer)
+        _check(_lib.cs_resource_readback_into(self, ptr, length, offset))
+
+    def readback2d(self, pitch, width, height, bytes_per_pixel):
+        wanted = width * height * bytes_per_pixel
+        out = ctypes.create_string_buffer(max(wanted, 1))
+        _check(_lib.cs_resource_readback2d(self, pitch, width, height, bytes_per_pixel, out, wanted))
+        return out.raw[:wanted]
+
+    def copy_to(
+        self,
+        destination,
+        size=0,
+        src_offset=0,
+        dst_offset=0,
+        width=0,
+        height=0,
+        depth=0,
+        src_x=0,
+        src_y=0,
+        src_z=0,
+        dst_x=0,
+        dst_y=0,
+        dst_z=0,
+        src_slice=0,
+        dst_slice=0,
+    ):
+        region = _CopyRegion(
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice
+        )
+        _check(_lib.cs_resource_copy_to(self, destination, ctypes.byref(region)))
+
+    def bind_tile(self, x, y, z, heap=None, heap_offset=0, slice=0):
+        _check(_lib.cs_resource_bind_tile(self, x, y, z, heap, heap_offset, slice))
+
+
+class Compute(_Handle):
+    _free = _lib.cs_compute_free
+
+    def dispatch(self, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.cs_compute_dispatch(self, x, y, z, ptr, length))
+
+    def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.cs_compute_dispatch_indirect(self, indirect_buffer, offset, ptr, length))
+
+    def _bind(self, cls, index, resource):
+        _check(_lib.cs_compute_bind(self, cls, index, resource))
+        self._keep.append([resource])
+
+    def bind_cbv(self, index, resource):
+        self._bind(0, index, resource)
+
+    def bind_srv(self, index, resource):
+        self._bind(1, index, resource)
+
+    def bind_uav(self, index, resource):
+        self._bind(2, index, resource)
+
+
+class Shader(bytes):
+    """A compiled shader (``bytes``) with ``entry_point``, ``workgroup_size`` and ``binary_type``."""
+
+    entry_point = None
+    workgroup_size = (0, 0, 0)
+    binary_type = None
+
+
+def _shader(handle):
+    try:
+        code = _c_u8_p()
+        length = _usize()
+        binary_type = _u32()
+        entry = _cstr()
+        workgroup = (_u32 * 3)()
+        _check(
+            _lib.cs_shader_info(
+                handle, ctypes.byref(code), ctypes.byref(length), ctypes.byref(binary_type), ctypes.byref(entry), workgroup
+            )
+        )
+        blob = Shader(ctypes.string_at(code, length.value))
+        blob.binary_type = binary_type.value
+        blob.entry_point = entry.value.decode("utf8") if entry.value else None
+        blob.workgroup_size = tuple(workgroup)
+        return blob
+    finally:
+        _lib.cs_shader_free(handle)
+
+
+def compile_hlsl(source, entry_point, binary_type, target="cs_6_0"):
+    return _shader(
+        _create(_lib.cs_compile_hlsl, source.encode("utf8"), entry_point.encode("utf8"), target.encode("utf8"), binary_type)
+    )
+
+
+def compile_wgsl(source, entry_point, binary_type):
+    return _shader(_create(_lib.cs_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+
+
+def compile_glsl(source, entry_point, binary_type):
+    return _shader(_create(_lib.cs_compile_glsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+
+
+if sys.version_info < (3, 6):  # pragma: no cover
+    raise ImportError("compushady requires Python 3.6 or newer")

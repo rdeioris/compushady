@@ -1,0 +1,407 @@
+//! Vulkan backend (ash). Port of the legacy `vulkan.cpp`, same binding model:
+//! one descriptor set, CBVs at binding 0.., SRVs at 1024.., UAVs at 2048.., samplers at 3072..
+//! Every operation is recorded, submitted and waited for (synchronous API); the async layer
+//! will build on the same submit/fence split.
+
+mod compute;
+mod format;
+mod resource;
+
+use std::ffi::{CStr, c_void};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use ash::vk;
+
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
+use crate::types::*;
+use crate::{Error, Result};
+
+pub(crate) use resource::{VulkanHeap, VulkanResource};
+
+struct Instance {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    debug: bool,
+}
+
+static DEBUG_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static INSTANCE: OnceLock<std::result::Result<Arc<Instance>, String>> = OnceLock::new();
+
+unsafe extern "system" fn debug_callback(
+    _severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user: *mut c_void,
+) -> vk::Bool32 {
+    unsafe {
+        if !data.is_null() && !(*data).p_message.is_null() {
+            let msg = CStr::from_ptr((*data).p_message).to_string_lossy().into_owned();
+            DEBUG_MESSAGES.lock().unwrap().push(msg);
+        }
+    }
+    vk::FALSE
+}
+
+fn instance(options: BackendOptions) -> Result<Arc<Instance>> {
+    INSTANCE
+        .get_or_init(|| unsafe { create_instance(options.debug) }.map(Arc::new))
+        .clone()
+        .map_err(Error::Backend)
+}
+
+/// Load the Vulkan loader. On Apple platforms the default search path no longer includes
+/// `/usr/local/lib` (or Homebrew), so the usual install locations and MoltenVK are tried too.
+unsafe fn load_entry() -> std::result::Result<ash::Entry, String> {
+    let first = match unsafe { ash::Entry::load() } {
+        Ok(entry) => return Ok(entry),
+        Err(e) => e.to_string(),
+    };
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(sdk) = std::env::var_os("VULKAN_SDK") {
+        let sdk = std::path::PathBuf::from(sdk);
+        candidates.push(sdk.join("lib").join("libvulkan.dylib"));
+        candidates.push(sdk.join("lib").join("libvulkan.so.1"));
+    }
+    if cfg!(target_vendor = "apple") {
+        for dir in ["/usr/local/lib", "/opt/homebrew/lib"] {
+            candidates.push(std::path::Path::new(dir).join("libvulkan.dylib"));
+            candidates.push(std::path::Path::new(dir).join("libvulkan.1.dylib"));
+        }
+        for dir in ["/usr/local/lib", "/opt/homebrew/lib"] {
+            candidates.push(std::path::Path::new(dir).join("libMoltenVK.dylib"));
+        }
+    }
+    for path in candidates.iter().filter(|p| p.is_file()) {
+        if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
+            return Ok(entry);
+        }
+    }
+    Err(format!("unable to load the Vulkan loader: {first}"))
+}
+
+unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> {
+    unsafe {
+        let entry = load_entry()?;
+        let available_layers = entry.enumerate_instance_layer_properties().unwrap_or_default();
+        let validation = c"VK_LAYER_KHRONOS_validation";
+        let mut layers = Vec::new();
+        if debug && available_layers.iter().any(|l| l.layer_name_as_c_str() == Ok(validation)) {
+            layers.push(validation.as_ptr());
+        }
+        let available_ext = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+        let has = |name: &CStr| available_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+        let mut extensions = Vec::new();
+        let mut debug_utils = false;
+        if debug && has(ash::ext::debug_utils::NAME) {
+            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
+            debug_utils = true;
+        }
+        let mut flags = vk::InstanceCreateFlags::empty();
+        if has(ash::khr::portability_enumeration::NAME) {
+            extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
+            flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+        }
+        for name in [ash::khr::get_physical_device_properties2::NAME] {
+            if has(name) {
+                extensions.push(name.as_ptr());
+            }
+        }
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"compushady")
+            .engine_name(c"compushady")
+            .api_version(vk::API_VERSION_1_2);
+        let info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_layer_names(&layers)
+            .enabled_extension_names(&extensions)
+            .flags(flags);
+        let instance = entry.create_instance(&info, None).map_err(|e| format!("unable to create vulkan instance: {e}"))?;
+        if debug_utils {
+            let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(debug_callback));
+            // Failure only means no messages are collected.
+            let _ = loader.create_debug_utils_messenger(&info, None);
+        }
+        Ok(Instance { _entry: entry, instance, debug })
+    }
+}
+
+pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
+    let instance = instance(options)?;
+    let physical = unsafe { instance.instance.enumerate_physical_devices() }
+        .map_err(|e| Error::Backend(format!("unable to enumerate vulkan devices: {e}")))?;
+    Ok(physical
+        .into_iter()
+        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd)) as Arc<dyn DeviceImpl>)
+        .collect())
+}
+
+/// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
+pub(crate) struct Logical {
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub queue_sparse: bool,
+    pub pool: vk::CommandPool,
+    pub cmd: Mutex<vk::CommandBuffer>,
+    pub fence: vk::Fence,
+    pub mem_props: vk::PhysicalDeviceMemoryProperties,
+    pub features: vk::PhysicalDeviceFeatures,
+    pub bindless: bool,
+}
+
+pub struct VulkanDevice {
+    instance: Arc<Instance>,
+    physical: vk::PhysicalDevice,
+    info: DeviceInfo,
+    logical: OnceLock<std::result::Result<Arc<Logical>, String>>,
+}
+
+impl VulkanDevice {
+    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice) -> Self {
+        let i = &instance.instance;
+        let props = unsafe { i.get_physical_device_properties(physical) };
+        let mem = unsafe { i.get_physical_device_memory_properties(physical) };
+        let mut dedicated = 0u64;
+        let mut shared = 0u64;
+        for heap in &mem.memory_heaps[..mem.memory_heap_count as usize] {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                dedicated += heap.size;
+            } else {
+                shared += heap.size;
+            }
+        }
+        let is_discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+        let info = DeviceInfo {
+            name: props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            dedicated_video_memory: if is_discrete { dedicated } else { 0 },
+            dedicated_system_memory: 0,
+            shared_system_memory: if is_discrete { shared } else { shared + dedicated },
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
+            is_discrete,
+        };
+        Self { instance, physical, info, logical: OnceLock::new() }
+    }
+
+    pub(crate) fn logical(&self) -> Result<Arc<Logical>> {
+        self.logical
+            .get_or_init(|| unsafe { self.create_logical() }.map(Arc::new))
+            .clone()
+            .map_err(Error::Backend)
+    }
+
+    unsafe fn create_logical(&self) -> std::result::Result<Logical, String> {
+        unsafe {
+            let i = &self.instance.instance;
+            let features = i.get_physical_device_features(self.physical);
+            let mem_props = i.get_physical_device_memory_properties(self.physical);
+            let available = i.enumerate_device_extension_properties(self.physical).unwrap_or_default();
+            let has = |name: &CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+            let mut extensions = Vec::new();
+            let mutable = has(ash::ext::mutable_descriptor_type::NAME);
+            let indexing = has(ash::ext::descriptor_indexing::NAME);
+            if mutable {
+                extensions.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+            }
+            if indexing {
+                extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
+            }
+            if has(ash::khr::portability_subset::NAME) {
+                extensions.push(ash::khr::portability_subset::NAME.as_ptr());
+            }
+            let bindless = mutable && indexing;
+
+            let families = i.get_physical_device_queue_family_properties(self.physical);
+            let family = families
+                .iter()
+                .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+                .or_else(|| families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
+                .ok_or("no compute queue")? as u32;
+            let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+
+            let priorities = [1.0f32];
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+            let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
+            let mut indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+                .descriptor_binding_partially_bound(true)
+                .runtime_descriptor_array(true)
+                .descriptor_binding_uniform_buffer_update_after_bind(true)
+                .descriptor_binding_sampled_image_update_after_bind(true)
+                .descriptor_binding_storage_image_update_after_bind(true)
+                .descriptor_binding_storage_buffer_update_after_bind(true)
+                .descriptor_binding_uniform_texel_buffer_update_after_bind(true)
+                .descriptor_binding_storage_texel_buffer_update_after_bind(true);
+            let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
+            if bindless {
+                features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
+                info = info.push_next(&mut features2);
+            } else {
+                info = info.enabled_features(&features);
+            }
+            let device = i.create_device(self.physical, &info, None).map_err(|e| format!("Unable to create vulkan device: {e}"))?;
+            let queue = device.get_device_queue(family, 0);
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .map_err(|e| format!("unable to create vulkan Command Pool: {e}"))?;
+            let cmd = device
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
+                .map_err(|e| format!("unable to create vulkan Command Buffer: {e}"))?[0];
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            Ok(Logical {
+                device,
+                queue,
+                queue_sparse,
+                pool,
+                cmd: Mutex::new(cmd),
+                fence,
+                mem_props,
+                features,
+                bindless,
+            })
+        }
+    }
+}
+
+impl Logical {
+    /// Record with `f`, submit and wait. A full memory barrier is recorded before and after so
+    /// consecutive operations (and host reads) always observe previous writes.
+    pub fn submit(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
+        let cmd = self.cmd.lock().unwrap();
+        unsafe {
+            let d = &self.device;
+            d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
+            d.begin_command_buffer(*cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(vkerr)?;
+            full_barrier(d, *cmd);
+            f(d, *cmd);
+            let host = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            d.cmd_pipeline_barrier(
+                *cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[host],
+                &[],
+                &[],
+            );
+            d.end_command_buffer(*cmd).map_err(vkerr)?;
+            let cmds = [*cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            d.queue_submit(self.queue, &submit, self.fence).map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))?;
+            d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
+            d.reset_fences(&[self.fence]).map_err(vkerr)?;
+        }
+        Ok(())
+    }
+
+    pub fn memory_type(&self, bits: u32, heap_type: HeapType) -> Result<u32> {
+        let wanted: &[vk::MemoryPropertyFlags] = match heap_type {
+            HeapType::Default => &[vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty()],
+            HeapType::Upload => &[vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT],
+            HeapType::Readback => &[
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ],
+        };
+        let types = &self.mem_props.memory_types[..self.mem_props.memory_type_count as usize];
+        for flags in wanted {
+            if let Some(i) = types.iter().enumerate().position(|(i, t)| bits & (1 << i) != 0 && t.property_flags.contains(*flags)) {
+                return Ok(i as u32);
+            }
+        }
+        Err(Error::Backend("no compatible vulkan memory type".into()))
+    }
+}
+
+pub(crate) unsafe fn full_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
+    let barrier = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
+        );
+    }
+}
+
+pub(crate) fn vkerr(e: vk::Result) -> Error {
+    Error::Backend(format!("vulkan error: {e}"))
+}
+
+impl Drop for Logical {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+impl DeviceImpl for VulkanDevice {
+    fn backend(&self) -> BackendKind {
+        BackendKind::Vulkan
+    }
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn capabilities(&self) -> Capabilities {
+        let l = self.logical().ok();
+        Capabilities {
+            heaps: true,
+            sparse: l.as_ref().is_some_and(|l| l.features.sparse_binding != 0 && l.queue_sparse),
+            bindless: l.as_ref().is_some_and(|l| l.bindless),
+            push_constants: true,
+            typed_buffers: true,
+            texture1d: true,
+            swapchain: false,
+        }
+    }
+    fn shader_binary_type(&self) -> ShaderBinaryType {
+        ShaderBinaryType::Spirv
+    }
+    fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>> {
+        Ok(Arc::new(VulkanHeap::new(self.logical()?, heap_type, size)?))
+    }
+    fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::new_buffer(self.logical()?, desc, heap)?))
+    }
+    fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::new_texture(self.logical()?, desc, heap)?))
+    }
+    fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
+    }
+    fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
+        Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
+    }
+    fn debug_messages(&self) -> Vec<String> {
+        if !self.instance.debug {
+            return Vec::new();
+        }
+        std::mem::take(&mut *DEBUG_MESSAGES.lock().unwrap())
+    }
+}

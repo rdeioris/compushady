@@ -12,6 +12,7 @@ SHADER_BINARY_TYPE_SPIRV = 1
 SHADER_BINARY_TYPE_DXBC = 2
 SHADER_BINARY_TYPE_MSL = 3
 SHADER_BINARY_TYPE_GLSL = 4
+SHADER_BINARY_TYPE_WGSL = 5
 
 SAMPLER_FILTER_POINT = 0
 SAMPLER_FILTER_LINEAR = 1
@@ -50,6 +51,14 @@ class HeapException(Exception):
 
 
 _backend = None
+
+
+def available_backends():
+    """Names of the backends compiled into this build."""
+    from compushady._native import available_backends as _available
+
+    return _available()
+
 _discovered_devices = None
 _current_device = None
 
@@ -62,9 +71,16 @@ def get_backend():
 
     global _backend
     if _backend is None:
-        _backend = importlib.import_module(
-            "compushady.backends.{0}".format(config.wanted_backend)
-        )
+        try:
+            _backend = importlib.import_module(
+                "compushady.backends.{0}".format(config.wanted_backend)
+            )
+        except ImportError:
+            raise UnknownBackend(
+                "backend '{0}' is not available (available: {1})".format(
+                    config.wanted_backend, ", ".join(available_backends())
+                )
+            )
         if config.debug:
             _backend.enable_debug()
             atexit.register(debug_callback)

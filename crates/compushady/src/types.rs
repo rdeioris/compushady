@@ -1,0 +1,204 @@
+use crate::format::Format;
+
+/// Where a resource's memory lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum HeapType {
+    /// GPU memory (fastest for shaders, not CPU visible).
+    #[default]
+    Default = 0,
+    /// CPU memory optimized for writing and copying to the GPU (staging).
+    Upload = 1,
+    /// CPU memory optimized for reading back GPU results.
+    Readback = 2,
+}
+
+impl HeapType {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Default),
+            1 => Some(Self::Upload),
+            2 => Some(Self::Readback),
+            _ => None,
+        }
+    }
+}
+
+/// The kind of shader blob a backend consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum ShaderBinaryType {
+    Dxil = 0,
+    Spirv = 1,
+    Dxbc = 2,
+    Msl = 3,
+    Glsl = 4,
+    Wgsl = 5,
+}
+
+impl ShaderBinaryType {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            0 => Self::Dxil,
+            1 => Self::Spirv,
+            2 => Self::Dxbc,
+            3 => Self::Msl,
+            4 => Self::Glsl,
+            5 => Self::Wgsl,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum Filter {
+    #[default]
+    Point = 0,
+    Linear = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum AddressMode {
+    #[default]
+    Wrap = 0,
+    Mirror = 1,
+    Clamp = 2,
+}
+
+/// Information about a GPU (fields match the historical Python `Device` object).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub dedicated_video_memory: u64,
+    pub dedicated_system_memory: u64,
+    pub shared_system_memory: u64,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub is_hardware: bool,
+    pub is_discrete: bool,
+}
+
+/// Optional features a device may expose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Capabilities {
+    pub heaps: bool,
+    pub sparse: bool,
+    pub bindless: bool,
+    pub push_constants: bool,
+    pub typed_buffers: bool,
+    pub texture1d: bool,
+    pub swapchain: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureDimension {
+    D1,
+    D2,
+    D3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferDesc {
+    pub size: u64,
+    pub heap_type: HeapType,
+    /// Structured buffer element size (0 = raw/byte address buffer).
+    pub stride: u32,
+    /// Typed buffer format (`None` = untyped).
+    pub format: Option<Format>,
+    pub sparse: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureDesc {
+    pub dimension: TextureDimension,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub slices: u32,
+    pub format: Format,
+    pub sparse: bool,
+}
+
+impl TextureDesc {
+    pub fn d1(width: u32, format: Format) -> Self {
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false }
+    }
+    pub fn d2(width: u32, height: u32, format: Format) -> Self {
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false }
+    }
+    pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false }
+    }
+    pub fn with_slices(mut self, slices: u32) -> Self {
+        self.slices = slices;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SamplerDesc {
+    pub address_mode_u: AddressMode,
+    pub address_mode_v: AddressMode,
+    pub address_mode_w: AddressMode,
+    pub filter_min: Filter,
+    pub filter_mag: Filter,
+}
+
+/// Arguments of `copy_to`. All-zero means "the whole resource" (as in the Python API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CopyRegion {
+    pub size: u64,
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_z: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub dst_z: u32,
+    pub src_slice: u32,
+    pub dst_slice: u32,
+}
+
+/// A compiled shader ready for a backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderBlob {
+    pub binary_type: ShaderBinaryType,
+    pub code: Vec<u8>,
+    /// Entry point name (`None` = take it from the blob when possible).
+    pub entry_point: Option<String>,
+    /// `numthreads`, needed by backends that do not embed it (MSL).
+    pub workgroup_size: [u32; 3],
+}
+
+impl ShaderBlob {
+    pub fn spirv(code: Vec<u8>) -> Self {
+        Self { binary_type: ShaderBinaryType::Spirv, code, entry_point: None, workgroup_size: [0; 3] }
+    }
+}
+
+/// Descriptor class (HLSL register space naming: b, t, u, s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindingClass {
+    Cbv,
+    Srv,
+    Uav,
+    Sampler,
+}
+
+impl BindingClass {
+    /// Base binding index used in SPIR-V (`-fvk-*-shift`), shared by every compushady compiler.
+    pub const fn spirv_base(self) -> u32 {
+        match self {
+            BindingClass::Cbv => 0,
+            BindingClass::Srv => 1024,
+            BindingClass::Uav => 2048,
+            BindingClass::Sampler => 3072,
+        }
+    }
+}
