@@ -190,6 +190,28 @@ _sig("cs_resource_copy_to_submit", [_vp, _vp, ctypes.POINTER(_CopyRegion), _out]
 _sig("cs_fence_is_done", [_vp], _u32)
 _sig("cs_fence_wait", [_vp])
 _sig("cs_fence_free", [_vp], None)
+_sig("cs_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
+_sig("cs_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
+_sig("cs_blas_free", [_vp], None)
+_sig("cs_device_create_tlas", [_vp, _u32, _out])
+_sig(
+    "cs_tlas_build",
+    [_vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), _u32],
+)
+_sig("cs_tlas_resource", [_vp, _out])
+_sig("cs_tlas_free", [_vp], None)
+_sig(
+    "cs_device_create_raytracer",
+    [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_cstr), _u32]
+    + [ctypes.POINTER(_cstr)] * 3
+    + [_u32, ctypes.POINTER(_cstr), _u32, _u32, _u32, _u32]
+    + [ctypes.POINTER(_vp), _u32] * 4
+    + [_u32, _out],
+)
+_sig("cs_raytracer_free", [_vp], None)
+_sig("cs_raytracer_dispatch_rays", [_vp, _u32, _u32, _u32, _vp, _usize])
+_sig("cs_raytracer_dispatch_rays_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("cs_raytracer_bind", [_vp, _u32, _u32, _vp])
 if hasattr(_lib, "cs_metal_create_layer"):
     _sig("cs_metal_create_layer", [_vp], _vp)
 
@@ -423,6 +445,84 @@ class Device(_Handle):
         compute._keep = [list(cbv), list(srv), list(uav), list(samplers)]
         return compute
 
+    def create_blas_triangles(self, vertices, vertex_count, vertex_stride=12, vertex_offset=0, indices=None, index_count=0):
+        blas = Blas(
+            _create(_lib.cs_device_create_blas_triangles, self, vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count)
+        )
+        blas._keep = [vertices, indices]
+        return blas
+
+    def create_blas_aabbs(self, aabbs, count, stride=24, offset=0):
+        blas = Blas(_create(_lib.cs_device_create_blas_aabbs, self, aabbs, offset, stride, count))
+        blas._keep = [aabbs]
+        return blas
+
+    def create_tlas(self, max_instances):
+        return Tlas(_create(_lib.cs_device_create_tlas, self, max_instances))
+
+    def create_raytracer(
+        self,
+        shader,
+        raygen="main",
+        miss=(),
+        hit_groups=(),
+        callable=(),
+        max_payload_size=16,
+        max_attribute_size=8,
+        max_recursion=1,
+        cbv=(),
+        srv=(),
+        uav=(),
+        samplers=(),
+        push_size=0,
+    ):
+        """``hit_groups``: (closest_hit, any_hit, intersection) tuples, None for unused."""
+        code, length, keep = _readable(shader)
+        binary_type = getattr(shader, "binary_type", None)
+        if binary_type is None:
+            binary_type = self.shader_binary_type
+
+        def names(items):
+            items = [i.encode("utf8") if i else None for i in items]
+            return (_cstr * max(len(items), 1))(*items), len(items)
+
+        hit_groups = [tuple(g) + (None,) * (3 - len(g)) for g in hit_groups]
+        miss_array, miss_count = names(miss)
+        closest, hit_count = names([g[0] for g in hit_groups])
+        any_hit, _ = names([g[1] for g in hit_groups])
+        intersection, _ = names([g[2] for g in hit_groups])
+        callable_array, callable_count = names(callable)
+
+        def handles(items):
+            items = list(items)
+            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
+            return [ctypes.cast(array, ctypes.POINTER(_vp)), len(items)]
+
+        args = handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
+        handle = _create(
+            _lib.cs_device_create_raytracer,
+            self,
+            code,
+            length,
+            binary_type,
+            raygen.encode("utf8"),
+            miss_array,
+            miss_count,
+            closest,
+            any_hit,
+            intersection,
+            hit_count,
+            callable_array,
+            callable_count,
+            max_payload_size,
+            max_attribute_size,
+            max_recursion,
+            *(tuple(args) + (push_size,))
+        )
+        raytracer = RayTracer(handle)
+        raytracer._keep = [list(cbv), list(srv), list(uav), list(samplers)]
+        return raytracer
+
     def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0):
         """``window_handle`` as the legacy module took it: an HWND (int) on Windows, a
         ``(display, window)`` X11 tuple on Linux, or an explicit ``(kind, display, window)``
@@ -583,6 +683,56 @@ class Compute(_Handle):
 
     def _bind(self, cls, index, resource):
         _check(_lib.cs_compute_bind(self, cls, index, resource))
+        self._keep.append([resource])
+
+    def bind_cbv(self, index, resource):
+        self._bind(0, index, resource)
+
+    def bind_srv(self, index, resource):
+        self._bind(1, index, resource)
+
+    def bind_uav(self, index, resource):
+        self._bind(2, index, resource)
+
+
+class Blas(_Handle):
+    _free = _lib.cs_blas_free
+
+
+class Tlas(_Handle):
+    _free = _lib.cs_tlas_free
+
+    def resource(self):
+        """The TLAS as a ``Resource``, to bind as an SRV."""
+        resource = Resource(_create(_lib.cs_tlas_resource, self))
+        resource._tlas = self
+        return resource
+
+    def build(self, instances):
+        """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group) tuples."""
+        count = len(instances)
+        blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
+        transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
+        ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
+        masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
+        hit_groups = (_u32 * max(count, 1))(*[i[4] for i in instances])
+        _check(_lib.cs_tlas_build(self, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, count))
+        self._blases = [i[0] for i in instances]
+
+
+class RayTracer(_Handle):
+    _free = _lib.cs_raytracer_free
+
+    def dispatch_rays(self, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.cs_raytracer_dispatch_rays(self, x, y, z, ptr, length))
+
+    def dispatch_rays_submit(self, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        return Fence(_create(_lib.cs_raytracer_dispatch_rays_submit, self, x, y, z, ptr, length))
+
+    def _bind(self, cls, index, resource):
+        _check(_lib.cs_raytracer_bind(self, cls, index, resource))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):

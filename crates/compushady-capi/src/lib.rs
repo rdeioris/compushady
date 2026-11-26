@@ -945,3 +945,236 @@ pub unsafe extern "C" fn cs_fence_wait(fence: *const CsFence) -> i32 {
 pub unsafe extern "C" fn cs_fence_free(fence: *mut CsFence) {
     unsafe { free(fence) }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Ray tracing: acceleration structures and ray tracing pipelines
+
+pub struct CsBlas(cs::Blas);
+pub struct CsTlas(cs::Tlas);
+pub struct CsRayTracer(cs::RayTracer);
+
+/// A BLAS of triangles: 3 x f32 positions every `vertex_stride` bytes; `indices` (u32) may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_blas_triangles(
+    device: *const CsDevice,
+    vertices: *const CsResource,
+    vertex_offset: u64,
+    vertex_stride: u32,
+    vertex_count: u32,
+    indices: *const CsResource,
+    index_count: u32,
+    blas: *mut *mut CsBlas,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let v = unsafe { obj(vertices)? };
+        let i = if indices.is_null() { None } else { Some(&unsafe { obj(indices)? }.0) };
+        let b = d
+            .0
+            .create_blas(&[cs::BlasGeometry::Triangles { vertices: &v.0, vertex_offset, vertex_stride, vertex_count, indices: i, index_count }])
+            .check()?;
+        unsafe { out(blas, CsBlas(b)) }
+    })
+}
+
+/// A BLAS of procedural boxes: 6 x f32 (min xyz, max xyz) every `stride` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_blas_aabbs(device: *const CsDevice, aabbs: *const CsResource, offset: u64, stride: u32, count: u32, blas: *mut *mut CsBlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let a = unsafe { obj(aabbs)? };
+        let b = d.0.create_blas(&[cs::BlasGeometry::Aabbs { aabbs: &a.0, offset, stride, count }]).check()?;
+        unsafe { out(blas, CsBlas(b)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_blas_free(blas: *mut CsBlas) {
+    unsafe { free(blas) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_tlas(device: *const CsDevice, max_instances: u32, tlas: *mut *mut CsTlas) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(device)? }.0.create_tlas(max_instances).check()?;
+        unsafe { out(tlas, CsTlas(t)) }
+    })
+}
+
+/// Rebuild a TLAS from `count` instances: `transforms` holds 12 floats (row-major 3x4) per
+/// instance; `masks` and `hit_groups` may be NULL (0xff and 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_tlas_build(
+    tlas: *const CsTlas,
+    blases: *const *const CsBlas,
+    transforms: *const f32,
+    ids: *const u32,
+    masks: *const u8,
+    hit_groups: *const u32,
+    count: u32,
+) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(tlas)? };
+        let blases = unsafe { handles(blases, count)? };
+        let n = count as usize;
+        if n > 0 && (transforms.is_null() || ids.is_null()) {
+            return Err(set_error(CS_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
+        }
+        let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
+        let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
+        let masks = if masks.is_null() { None } else { Some(unsafe { slice::from_raw_parts(masks, n) }) };
+        let hit_groups = if hit_groups.is_null() { None } else { Some(unsafe { slice::from_raw_parts(hit_groups, n) }) };
+        let instances: Vec<cs::TlasInstance<'_>> = (0..n)
+            .map(|i| {
+                let m = &transforms[i * 12..i * 12 + 12];
+                let mut instance =
+                    cs::TlasInstance::new(&blases[i].0, [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]], ids[i]);
+                if let Some(masks) = masks {
+                    instance.mask = masks[i];
+                }
+                if let Some(hit_groups) = hit_groups {
+                    instance.hit_group = hit_groups[i];
+                }
+                instance
+            })
+            .collect();
+        t.0.build(&instances).check()
+    })
+}
+
+/// The TLAS as a resource (to bind as an SRV); free it with `cs_resource_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_tlas_resource(tlas: *const CsTlas, resource: *mut *mut CsResource) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(tlas)? };
+        unsafe { out(resource, CsResource(t.0.resource().clone())) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_tlas_free(tlas: *mut CsTlas) {
+    unsafe { free(tlas) }
+}
+
+unsafe fn names<'a>(p: *const *const c_char, n: u32) -> Result<Vec<Option<&'a str>>, i32> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if p.is_null() {
+        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL name array".into()));
+    }
+    unsafe { slice::from_raw_parts(p, n as usize) }.iter().map(|s| if s.is_null() { Ok(None) } else { unsafe { str_arg(*s) }.map(Some) }).collect()
+}
+
+/// Create a ray tracing pipeline from a shader library. `hit_closest`, `hit_any` and
+/// `hit_intersection` hold `hit_count` entry point names each (NULL entries: unused).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_raytracer(
+    device: *const CsDevice,
+    code: *const u8,
+    code_len: usize,
+    binary_type: u32,
+    raygen: *const c_char,
+    miss: *const *const c_char,
+    miss_count: u32,
+    hit_closest: *const *const c_char,
+    hit_any: *const *const c_char,
+    hit_intersection: *const *const c_char,
+    hit_count: u32,
+    callable: *const *const c_char,
+    callable_count: u32,
+    max_payload_size: u32,
+    max_attribute_size: u32,
+    max_recursion: u32,
+    cbv: *const *const CsResource,
+    cbv_count: u32,
+    srv: *const *const CsResource,
+    srv_count: u32,
+    uav: *const *const CsResource,
+    uav_count: u32,
+    samplers: *const *const CsSampler,
+    samplers_count: u32,
+    push_size: u32,
+    raytracer: *mut *mut CsRayTracer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let blob = cs::ShaderBlob { binary_type, code: unsafe { bytes_arg(code, code_len) }.to_vec(), entry_point: None, workgroup_size: [0; 3] };
+        let raygen = unsafe { str_arg(raygen)? };
+        let miss: Vec<&str> = unsafe { names(miss, miss_count)? }.into_iter().map(|m| m.unwrap_or_default()).collect();
+        let callable: Vec<&str> = unsafe { names(callable, callable_count)? }.into_iter().map(|c| c.unwrap_or_default()).collect();
+        let closest = unsafe { names(hit_closest, hit_count)? };
+        let any = unsafe { names(hit_any, hit_count)? };
+        let intersection = unsafe { names(hit_intersection, hit_count)? };
+        let hit_groups: Vec<cs::HitGroup<'_>> = (0..hit_count as usize)
+            .map(|i| cs::HitGroup { closest_hit: closest[i], any_hit: any[i], intersection: intersection[i] })
+            .collect();
+        let cbv: Vec<&cs::Resource> = unsafe { handles(cbv, cbv_count)? }.into_iter().map(|r| &r.0).collect();
+        let srv: Vec<&cs::Resource> = unsafe { handles(srv, srv_count)? }.into_iter().map(|r| &r.0).collect();
+        let uav: Vec<&cs::Resource> = unsafe { handles(uav, uav_count)? }.into_iter().map(|r| &r.0).collect();
+        let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
+        let r = d
+            .0
+            .create_raytracer(
+                &blob,
+                cs::RayTracerDesc {
+                    raygen,
+                    miss: &miss,
+                    hit_groups: &hit_groups,
+                    callable: &callable,
+                    max_payload_size,
+                    max_attribute_size,
+                    max_recursion,
+                    cbv: &cbv,
+                    srv: &srv,
+                    uav: &uav,
+                    samplers: &samplers,
+                    push_size,
+                },
+            )
+            .check()?;
+        unsafe { out(raytracer, CsRayTracer(r)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_raytracer_free(raytracer: *mut CsRayTracer) {
+    unsafe { free(raytracer) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_raytracer_dispatch_rays(raytracer: *const CsRayTracer, x: u32, y: u32, z: u32, push: *const u8, push_len: usize) -> i32 {
+    guard(|| unsafe { obj(raytracer)? }.0.dispatch_rays(x, y, z, unsafe { bytes_arg(push, push_len) }).check())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_raytracer_dispatch_rays_submit(
+    raytracer: *const CsRayTracer,
+    x: u32,
+    y: u32,
+    z: u32,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let f = unsafe { obj(raytracer)? }.0.dispatch_rays_submit(x, y, z, unsafe { bytes_arg(push, push_len) }).check()?;
+        unsafe { out(fence, CsFence(f)) }
+    })
+}
+
+/// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_raytracer_bind(raytracer: *const CsRayTracer, class: u32, index: u32, resource: *const CsResource) -> i32 {
+    guard(|| {
+        let (t, r) = unsafe { (obj(raytracer)?, obj(resource)?) };
+        match class {
+            0 => t.0.bind_cbv(index, &r.0),
+            1 => t.0.bind_srv(index, &r.0),
+            2 => t.0.bind_uav(index, &r.0),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid binding class {class}"))),
+        }
+        .check()
+    })
+}

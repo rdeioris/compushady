@@ -468,3 +468,170 @@ class Compute:
 
 
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
+
+
+# ---------------------------------------------------------------------------------------------
+# Ray tracing (the API of the legacy ``raytracer`` branch, extended)
+
+SHADER_TARGET_TYPE_CS = 0
+SHADER_TARGET_TYPE_LIB = 1
+
+IDENTITY = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+
+class BLAS:
+    """Bottom level acceleration structure: triangles from a vertex buffer (3 floats at the
+    start of every ``vertex_stride`` bytes) and an optional uint32 index buffer, or, with
+    ``aabbs``, procedural boxes (6 floats: min xyz, max xyz)."""
+
+    def __init__(
+        self,
+        vertex_buffer=None,
+        index_buffer=None,
+        vertex_stride=None,
+        vertex_count=None,
+        index_count=None,
+        vertex_offset=0,
+        aabbs=None,
+        aabb_count=None,
+        aabb_stride=24,
+        device=None,
+    ):
+        self.device = device if device else get_current_device()
+        if aabbs is not None:
+            count = aabb_count if aabb_count is not None else aabbs.size // aabb_stride
+            self.handle = self.device.create_blas_aabbs(aabbs.handle, count, aabb_stride)
+            return
+        if vertex_stride is None:
+            vertex_stride = vertex_buffer.handle.stride or 12
+        if vertex_count is None:
+            vertex_count = (vertex_buffer.size - vertex_offset) // vertex_stride
+        if index_buffer is not None and index_count is None:
+            index_count = index_buffer.size // 4
+        self.handle = self.device.create_blas_triangles(
+            vertex_buffer.handle,
+            vertex_count,
+            vertex_stride,
+            vertex_offset,
+            index_buffer.handle if index_buffer is not None else None,
+            index_count or 0,
+        )
+
+
+class TLASInstance:
+    """A BLAS placed in a TLAS: ``transform`` is a row-major 3x4 matrix (12 floats),
+    ``id`` is ``InstanceID()``, ``hit_group`` the offset of its hit groups in a RayTracer."""
+
+    def __init__(self, blas, transform=IDENTITY, id=0, mask=0xFF, hit_group=0):
+        self.blas = blas
+        self.transform = tuple(transform)
+        if len(self.transform) != 12:
+            raise ValueError("a TLAS instance transform is 12 floats (row-major 3x4)")
+        self.id = id
+        self.mask = mask
+        self.hit_group = hit_group
+
+
+class TLAS(Resource):
+    """Top level acceleration structure, bound as an SRV (``RaytracingAccelerationStructure``).
+    ``instances`` is a BLAS, or a list of BLAS / TLASInstance."""
+
+    def __init__(self, instances=None, max_instances=None, device=None):
+        self.device = device if device else get_current_device()
+        instances = self._instances(instances)
+        if max_instances is None:
+            max_instances = max(len(instances), 1)
+        self.tlas = self.device.create_tlas(max_instances)
+        self.handle = self.tlas.resource()
+        if instances:
+            self.build(instances)
+
+    @staticmethod
+    def _instances(instances):
+        if instances is None:
+            return []
+        if isinstance(instances, (BLAS, TLASInstance)):
+            instances = [instances]
+        return [i if isinstance(i, TLASInstance) else TLASInstance(i) for i in instances]
+
+    def build(self, instances):
+        """Rebuild with new instances (no more than ``max_instances``)."""
+        self.tlas.build(
+            [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group) for i in self._instances(instances)]
+        )
+
+
+class HitGroup:
+    """Shaders run when a ray hits: a closest hit and/or any hit shader, plus an intersection
+    shader for procedural (AABB) geometry."""
+
+    def __init__(self, closest_hit=None, any_hit=None, intersection=None):
+        self.closest_hit = closest_hit
+        self.any_hit = any_hit
+        self.intersection = intersection
+
+
+class RayTracer:
+    """A ray tracing pipeline from a shader library (``hlsl.compile(source,
+    target_type=SHADER_TARGET_TYPE_LIB)``): ``raygen`` launched by ``dispatch_rays``,
+    ``miss`` shaders (``MissShaderIndex``), ``hit_groups`` (names of closest hit shaders or
+    HitGroup objects) and ``callable`` shaders (``CallShader`` index)."""
+
+    def __init__(
+        self,
+        shader,
+        cbv=[],
+        srv=[],
+        uav=[],
+        samplers=[],
+        raygen="main",
+        miss=[],
+        hit_groups=[],
+        callable=[],
+        max_payload_size=16,
+        max_attribute_size=8,
+        max_recursion=1,
+        push_size=0,
+        device=None,
+    ):
+        self.device = device if device else get_current_device()
+        groups = []
+        for g in hit_groups:
+            if isinstance(g, HitGroup):
+                groups.append((g.closest_hit, g.any_hit, g.intersection))
+            else:
+                groups.append((g, None, None))
+        self.handle = self.device.create_raytracer(
+            shader,
+            raygen=raygen,
+            miss=list(miss),
+            hit_groups=groups,
+            callable=list(callable),
+            max_payload_size=max_payload_size,
+            max_attribute_size=max_attribute_size,
+            max_recursion=max_recursion,
+            cbv=[resource.handle for resource in cbv],
+            srv=[resource.handle for resource in srv],
+            uav=[resource.handle for resource in uav],
+            samplers=[sampler.handle for sampler in samplers],
+            push_size=push_size,
+        )
+
+    def dispatch_rays(self, x, y, z, push=None):
+        self.handle.dispatch_rays(x, y, z, push if push else b"")
+
+    def dispatch_rays_submit(self, x, y, z, push=None):
+        """Queue ``dispatch_rays`` without waiting; returns a ``Fence``."""
+        return self.handle.dispatch_rays_submit(x, y, z, push if push is not None else b"")
+
+    async def dispatch_rays_async(self, x, y, z, push=None):
+        await self.dispatch_rays_submit(x, y, z, push)
+
+    def bind_cbv(self, index, cbv):
+        self.handle.bind_cbv(index, cbv.handle)
+
+    def bind_srv(self, index, srv):
+        self.handle.bind_srv(index, srv.handle)
+
+    def bind_uav(self, index, uav):
+        self.handle.bind_uav(index, uav.handle)
