@@ -43,6 +43,9 @@ impl Device {
     /// A graphics pipeline from a vertex and a pixel shader ([`Shader`](crate::Shader)s, compiled
     /// for this device, or precompiled blobs).
     pub fn create_rasterizer(&self, vs: &impl ShaderSource, ps: &impl ShaderSource, desc: RasterizerDesc<'_>) -> Result<Rasterizer> {
+        if !self.capabilities().rasterizer {
+            return Err(Error::Unsupported(format!("graphics pipelines (Rasterizer) on the {} backend", self.backend().name())));
+        }
         if desc.rtv.is_empty() && desc.dsv.is_none() {
             return Err(Error::Value("a Rasterizer needs at least one render target or a depth target".into()));
         }

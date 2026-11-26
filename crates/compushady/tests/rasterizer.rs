@@ -68,6 +68,9 @@ fn depth_test_and_push_constants() {
 #[test]
 fn rasterizer_validation() {
     for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
         let a = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
         let b = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
         let blob = ShaderBlob { code: vec![], binary_type: device.shader_binary_type(), entry_point: None, workgroup_size: [1; 3] };

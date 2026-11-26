@@ -291,7 +291,7 @@ impl ResourceImpl for VulkanAccelerationStructure {
             let desc = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix },
                 instance_custom_index_and_mask: vk::Packed24_8::new(inst.id & 0x00ff_ffff, inst.mask),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(inst.hit_group & 0x00ff_ffff, flags.as_raw() as u8),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: blas.address },
             };
             unsafe { std::ptr::write_unaligned((state.instances.mapped as *mut vk::AccelerationStructureInstanceKHR).add(i), desc) };

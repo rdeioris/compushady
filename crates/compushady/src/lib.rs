@@ -19,6 +19,7 @@ mod error;
 mod fence;
 pub mod format;
 mod rasterizer;
+mod raytracer;
 pub mod shaders;
 mod types;
 
@@ -32,6 +33,7 @@ pub use error::{Error, Result};
 pub use fence::{Fence, GpuFuture};
 pub use format::Format;
 pub use rasterizer::{Rasterizer, RasterizerDesc};
+pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
 pub use shaders::{Shader, ShaderSource};
 pub use types::*;
 
@@ -274,13 +276,16 @@ pub struct TlasInstance<'a> {
     pub id: u32,
     /// Matched against the ray's instance mask.
     pub mask: u8,
+    /// Offset of this instance's hit groups in a [`RayTracer`]'s `hit_groups` (24 bits;
+    /// ignored by inline ray queries).
+    pub hit_group: u32,
 }
 
 impl<'a> TlasInstance<'a> {
     pub const IDENTITY: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
 
     pub fn new(blas: &'a Blas, transform: [[f32; 4]; 3], id: u32) -> Self {
-        Self { blas, transform, id, mask: 0xff }
+        Self { blas, transform, id, mask: 0xff, hit_group: 0 }
     }
 }
 
@@ -308,7 +313,7 @@ impl Tlas {
         }
         let list: Vec<backend::TlasInstanceImpl<'_>> = instances
             .iter()
-            .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, opaque: false })
+            .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, hit_group: i.hit_group & 0xff_ffff, opaque: false })
             .collect();
         self.resource.inner.build_tlas(&list)
     }

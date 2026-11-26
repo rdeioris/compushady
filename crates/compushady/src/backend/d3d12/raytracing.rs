@@ -18,7 +18,7 @@ use crate::copy::ResolvedCopy;
 use crate::types::{BufferDesc, HeapType};
 use crate::{Error, Result};
 
-fn buffer(logical: &Logical, size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
+pub(crate) fn buffer(logical: &Logical, size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -38,7 +38,7 @@ fn buffer(logical: &Logical, size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESO
     Ok(resource.unwrap())
 }
 
-fn device5(logical: &Logical) -> Result<ID3D12Device5> {
+pub(crate) fn device5(logical: &Logical) -> Result<ID3D12Device5> {
     logical.device.cast::<ID3D12Device5>().map_err(|_| Error::Unsupported("ray tracing (ID3D12Device5)".into()))
 }
 
@@ -260,7 +260,7 @@ impl ResourceImpl for D3d12AccelerationStructure {
             let desc = D3D12_RAYTRACING_INSTANCE_DESC {
                 Transform: transform,
                 _bitfield1: (inst.id & 0x00ff_ffff) | ((inst.mask as u32) << 24),
-                _bitfield2: if inst.opaque { (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE.0 as u32) << 24 } else { 0 },
+                _bitfield2: (inst.hit_group & 0x00ff_ffff) | if inst.opaque { (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE.0 as u32) << 24 } else { 0 },
                 AccelerationStructure: blas.gpu_address(),
             };
             unsafe { std::ptr::write_unaligned((state.mapped as *mut D3D12_RAYTRACING_INSTANCE_DESC).add(i), desc) };

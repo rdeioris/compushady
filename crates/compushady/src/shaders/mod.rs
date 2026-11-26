@@ -155,7 +155,8 @@ pub fn compile_hlsl(source: &str, entry_point: &str, profile: &str, binary_type:
             other => return Err(unsupported("HLSL", other)),
         };
         let code = dxc::compile(source, entry_point, profile, output, &[])?;
-        Ok(ShaderBlob { binary_type, code, entry_point: Some(entry_point.to_string()), workgroup_size: [0; 3] })
+        let entry_point = (!profile.starts_with("lib_")).then(|| entry_point.to_string());
+        Ok(ShaderBlob { binary_type, code, entry_point, workgroup_size: [0; 3] })
     }
     #[cfg(not(feature = "dxc"))]
     {

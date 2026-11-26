@@ -104,6 +104,9 @@ pub trait DeviceImpl: Send + Sync {
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }
+    fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
+        Err(crate::Error::Unsupported(format!("ray tracing pipelines on the {} backend", self.backend().name())))
+    }
     fn create_blas(&self, _geometry: &[BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
@@ -139,6 +142,8 @@ pub struct TlasInstanceImpl<'a> {
     /// `InstanceID()` in shaders (24 bits).
     pub id: u32,
     pub mask: u8,
+    /// Hit group offset of the instance in a ray tracing pipeline's shader binding table.
+    pub hit_group: u32,
     /// Treat every geometry as opaque.
     pub opaque: bool,
 }
@@ -254,6 +259,21 @@ pub struct ComputeDescImpl<'a> {
     pub push_size: u32,
     /// Number of bindless slots per class (0 = classic binding).
     pub bindless: u32,
+}
+
+pub struct RayTracerDescImpl<'a> {
+    pub raygen: &'a str,
+    pub miss: &'a [&'a str],
+    pub hit_groups: &'a [crate::HitGroup<'a>],
+    pub max_payload_size: u32,
+    pub max_attribute_size: u32,
+    pub max_recursion: u32,
+    pub bindings: ComputeDescImpl<'a>,
+}
+
+pub trait RayTracerImpl: Send + Sync {
+    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>>;
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
 }
 
 pub trait ComputeImpl: Send + Sync {

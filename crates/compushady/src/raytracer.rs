@@ -1,0 +1,169 @@
+//! Ray tracing pipelines (the `RayTracer` of the legacy `raytracer` branch): a shader library
+//! with a ray generation shader, miss shaders and hit groups, launched over a grid of rays with
+//! `dispatch_rays`. Rays are traced with `TraceRay` against a [`Tlas`](crate::Tlas) bound as an
+//! SRV, as for inline ray queries.
+//!
+//! The shader binding table is built for you: one record per shader, in the order of the
+//! description. `TraceRay`'s `MissShaderIndex` picks among `miss`, and its
+//! `RayContributionToHitGroupIndex` (plus `MultiplierForGeometryContributionToHitGroupIndex` x
+//! geometry index, plus the instance's contribution, 0) picks among `hit_groups`.
+
+use std::sync::{Arc, Mutex};
+
+use crate::backend::{self, RayTracerImpl, ResourceImpl, SamplerImpl};
+use crate::fence::{Fence, GpuFuture};
+use crate::shaders::ShaderSource;
+use crate::{BindingClass, Device, Error, Resource, Result, Sampler};
+
+/// Shaders run when a ray hits an instance: at least a closest hit or an any hit shader;
+/// `intersection` makes it a procedural (AABB) hit group.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct HitGroup<'a> {
+    pub closest_hit: Option<&'a str>,
+    pub any_hit: Option<&'a str>,
+    pub intersection: Option<&'a str>,
+}
+
+impl<'a> HitGroup<'a> {
+    /// A triangle hit group with only a closest hit shader.
+    pub fn closest_hit(name: &'a str) -> Self {
+        Self { closest_hit: Some(name), ..Default::default() }
+    }
+}
+
+/// Entry points, limits and resources of a [`RayTracer`].
+#[derive(Clone, Copy)]
+pub struct RayTracerDesc<'a> {
+    /// The `[shader("raygeneration")]` entry point.
+    pub raygen: &'a str,
+    /// `[shader("miss")]` entry points (`MissShaderIndex` of `TraceRay`).
+    pub miss: &'a [&'a str],
+    /// Hit groups (`RayContributionToHitGroupIndex` of `TraceRay`).
+    pub hit_groups: &'a [HitGroup<'a>],
+    /// Largest ray payload, in bytes.
+    pub max_payload_size: u32,
+    /// Largest hit attributes, in bytes (8: triangle barycentrics).
+    pub max_attribute_size: u32,
+    /// How deep `TraceRay` may nest (1: only the ray generation shader traces).
+    pub max_recursion: u32,
+    pub cbv: &'a [&'a Resource],
+    pub srv: &'a [&'a Resource],
+    pub uav: &'a [&'a Resource],
+    pub samplers: &'a [&'a Sampler],
+    pub push_size: u32,
+}
+
+impl Default for RayTracerDesc<'_> {
+    fn default() -> Self {
+        Self {
+            raygen: "raygen",
+            miss: &[],
+            hit_groups: &[],
+            max_payload_size: 16,
+            max_attribute_size: 8,
+            max_recursion: 1,
+            cbv: &[],
+            srv: &[],
+            uav: &[],
+            samplers: &[],
+            push_size: 0,
+        }
+    }
+}
+
+/// A ray tracing pipeline with its shader binding table and bound resources.
+pub struct RayTracer {
+    inner: Arc<dyn RayTracerImpl>,
+    push_size: u32,
+    keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
+    _samplers: Vec<Arc<dyn SamplerImpl>>,
+}
+
+impl Device {
+    /// A ray tracing pipeline from a shader library (HLSL `lib_6_3` or later; a
+    /// [`Shader`](crate::Shader) compiled for this device, or a precompiled blob).
+    pub fn create_raytracer(&self, library: &impl ShaderSource, desc: RayTracerDesc<'_>) -> Result<RayTracer> {
+        if !self.capabilities().raytracing_pipeline {
+            return Err(Error::Unsupported(format!("ray tracing pipelines on {}", self.info().name)));
+        }
+        if desc.raygen.is_empty() {
+            return Err(Error::Value("a RayTracer needs a ray generation shader".into()));
+        }
+        if desc.push_size % 4 != 0 {
+            return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
+        }
+        if desc.max_recursion == 0 || desc.max_recursion > 31 {
+            return Err(Error::Value(format!("max_recursion must be between 1 and 31 ({} given)", desc.max_recursion)));
+        }
+        for g in desc.hit_groups {
+            if g.closest_hit.is_none() && g.any_hit.is_none() && g.intersection.is_none() {
+                return Err(Error::Value("an empty hit group".into()));
+            }
+        }
+        let library = library.blob_for(self.shader_binary_type())?;
+        let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
+        let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
+        let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
+        let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
+        let inner = self.inner.create_raytracer(
+            &library,
+            &backend::RayTracerDescImpl {
+                raygen: desc.raygen,
+                miss: desc.miss,
+                hit_groups: desc.hit_groups,
+                max_payload_size: desc.max_payload_size,
+                max_attribute_size: desc.max_attribute_size,
+                max_recursion: desc.max_recursion,
+                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0 },
+            },
+        )?;
+        let mut keep = cbv;
+        keep.extend(srv);
+        keep.extend(uav);
+        Ok(RayTracer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+    }
+}
+
+impl RayTracer {
+    fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+        let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
+        v.extend(self.keep_alive.lock().unwrap().iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v.extend(self._samplers.iter().map(|s| Arc::new(s.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v
+    }
+
+    /// Launch `x * y * z` rays (one ray generation invocation each) and wait.
+    pub fn dispatch_rays(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        self.dispatch_rays_submit(x, y, z, push)?.wait()
+    }
+
+    /// Queue `dispatch_rays` without waiting.
+    pub fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
+            return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
+        }
+        let fence = self.inner.dispatch_rays_submit(x, y, z, push)?;
+        Ok(Fence::new(fence, self.keep()))
+    }
+
+    /// `dispatch_rays` as a future.
+    pub fn dispatch_rays_async(&self, x: u32, y: u32, z: u32, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.dispatch_rays_submit(x, y, z, push))
+    }
+
+    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Cbv, index, r)
+    }
+    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Srv, index, r)
+    }
+    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Uav, index, r)
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.inner.bind(class, index, r.backend_impl())?;
+        self.keep_alive.lock().unwrap().push(r.backend_impl().clone());
+        Ok(())
+    }
+}

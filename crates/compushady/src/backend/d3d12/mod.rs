@@ -292,6 +292,8 @@ impl DeviceImpl for D3d12Device {
             texture1d: true,
             swapchain: true,
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
+            raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
+            rasterizer: true,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -314,6 +316,13 @@ impl DeviceImpl for D3d12Device {
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
         Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, vs, ps, desc)?))
+    }
+    fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (DXR) on this device".into()));
+        }
+        Ok(Arc::new(compute::D3d12Compute::new_raytracing(logical, library, desc)?))
     }
     fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;

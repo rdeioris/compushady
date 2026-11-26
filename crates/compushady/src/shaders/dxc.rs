@@ -200,7 +200,12 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         }
         let compiler = Com(compiler);
 
-        let mut args: Vec<String> = vec!["-E".into(), entry_point.into(), "-T".into(), target.into()];
+        let mut args: Vec<String> = if target.starts_with("lib_") {
+            // Libraries export every [shader("...")] entry point.
+            vec!["-T".into(), target.into()]
+        } else {
+            vec!["-E".into(), entry_point.into(), "-T".into(), target.into()]
+        };
         if output != DxcOutput::Dxil {
             for a in [
                 "-spirv",

@@ -92,6 +92,10 @@ pub struct Capabilities {
     pub swapchain: bool,
     /// Hardware ray tracing: acceleration structures and inline ray queries (`RayQuery`).
     pub raytracing: bool,
+    /// Ray tracing pipelines ([`RayTracer`](crate::RayTracer): raygen/miss/hit shaders, `TraceRay`).
+    pub raytracing_pipeline: bool,
+    /// Graphics pipelines ([`Rasterizer`](crate::Rasterizer)).
+    pub rasterizer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

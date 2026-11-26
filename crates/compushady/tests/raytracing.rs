@@ -79,3 +79,81 @@ fn ray_query_hits() {
         assert!(tlas.resource().copy_to(&out, &CopyRegion::default()).is_err());
     }
 }
+
+// Ray tracing pipeline: each instance picks its hit group (the shader writes which one ran),
+// misses go to the miss shader.
+const LIBRARY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+
+struct Payload { float value; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint i = DispatchRaysIndex().x;
+    float3 origins[3] = { float3(0.25, 5, 0.25), float3(50.25, 5, 0.25), float3(-50, 5, 0) };
+    RayDesc ray;
+    ray.Origin = origins[i];
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload payload;
+    payload.value = 0;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    result[i] = payload.value;
+}
+
+[shader("miss")]
+void miss(inout Payload payload) { payload.value = -1; }
+
+[shader("closesthit")]
+void first(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { payload.value = 100 + InstanceID() + RayTCurrent() / 10; }
+
+[shader("closesthit")]
+void second(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { payload.value = 200 + InstanceID() + RayTCurrent() / 10; }
+"#;
+
+#[test]
+fn ray_tracing_pipeline() {
+    if !shaders::dxc::available() {
+        eprintln!("DXC not available, skipping");
+        return;
+    }
+    for backend in BackendKind::available() {
+        let Ok(device) = Device::best(backend) else { continue };
+        if !device.capabilities().raytracing_pipeline {
+            eprintln!("{}: no ray tracing pipelines, skipping", backend.name());
+            continue;
+        }
+        let tri = gpu_buffer(&device, &floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
+        let blas = device
+            .create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_count: 0 }])
+            .unwrap();
+        let tlas = device.create_tlas(2).unwrap();
+        let far = [[1.0, 0.0, 0.0, 50.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 3), TlasInstance { hit_group: 1, ..TlasInstance::new(&blas, far, 4) }]).unwrap();
+        let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let rt = device
+            .create_raytracer(
+                &shaders::hlsl(LIBRARY, "", "lib_6_3"),
+                RayTracerDesc {
+                    raygen: "raygen",
+                    miss: &["miss"],
+                    hit_groups: &[HitGroup::closest_hit("first"), HitGroup::closest_hit("second")],
+                    srv: &[tlas.resource()],
+                    uav: &[&out],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        rt.dispatch_rays(3, 1, 1, &[]).unwrap();
+        out.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(r, vec![103.5, 204.5, -1.0], "{}", backend.name());
+        // unknown entry points are reported
+        let bad = device.create_raytracer(&shaders::hlsl(LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "nope", srv: &[tlas.resource()], uav: &[&out], ..Default::default() });
+        assert!(bad.is_err(), "{}", backend.name());
+    }
+}

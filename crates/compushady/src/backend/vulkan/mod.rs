@@ -206,6 +206,10 @@ pub(crate) struct Logical {
     /// device addresses and the acceleration structure entry points are loaded.
     pub raytracing: bool,
     pub accel: Option<ash::khr::acceleration_structure::Device>,
+    /// Ray tracing pipelines (VK_KHR_ray_tracing_pipeline), with the shader group handle
+    /// (size, alignment, table base alignment).
+    pub rt_pipeline: Option<ash::khr::ray_tracing_pipeline::Device>,
+    pub rt_handle: (u32, u32, u32),
     pub scratch_alignment: u64,
 }
 
@@ -332,6 +336,21 @@ impl VulkanDevice {
                     extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
                 }
             }
+            let rt_pipeline = raytracing && has(ash::khr::ray_tracing_pipeline::NAME) && {
+                let mut p = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut p);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                p.ray_tracing_pipeline != 0
+            };
+            let rt_handle = if rt_pipeline {
+                extensions.push(ash::khr::ray_tracing_pipeline::NAME.as_ptr());
+                let mut props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                (props.shader_group_handle_size, props.shader_group_handle_alignment, props.shader_group_base_alignment)
+            } else {
+                (0, 0, 0)
+            };
             let scratch_alignment = if raytracing {
                 let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
@@ -374,6 +393,7 @@ impl VulkanDevice {
             let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
             let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
+            let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
@@ -383,6 +403,9 @@ impl VulkanDevice {
             }
             if raytracing {
                 features2 = features2.push_next(&mut accel_features).push_next(&mut ray_query_features).push_next(&mut address_features);
+            }
+            if rt_pipeline {
+                features2 = features2.push_next(&mut rt_pipeline_features);
             }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
             if bindless || timeline || raytracing {
@@ -411,6 +434,7 @@ impl VulkanDevice {
                 None
             };
             let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
+            let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -430,6 +454,8 @@ impl VulkanDevice {
                 family,
                 raytracing,
                 accel,
+                rt_pipeline,
+                rt_handle,
                 scratch_alignment,
             })
         }
@@ -639,6 +665,8 @@ impl DeviceImpl for VulkanDevice {
             texture1d: true,
             swapchain: l.as_ref().is_some_and(|l| l.swapchain),
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
+            raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
+            rasterizer: true,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -661,6 +689,13 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, vs, ps, desc)?))
+    }
+    fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
+        let logical = self.logical()?;
+        if logical.rt_pipeline.is_none() {
+            return Err(Error::Unsupported("ray tracing pipelines (VK_KHR_ray_tracing_pipeline) on this device".into()));
+        }
+        Ok(Arc::new(compute::VulkanCompute::new_raytracing(logical, library, desc)?))
     }
     fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;

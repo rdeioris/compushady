@@ -8,7 +8,7 @@ use ash::vk;
 use super::raytracing::VulkanAccelerationStructure;
 use super::resource::{Kind, VulkanResource, aspect, range};
 use super::{Logical, VulkanFence, vkerr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::types::SPIRV_RESOURCE_HEAP_BINDING;
 use crate::{Error, Result};
@@ -61,6 +61,29 @@ impl SamplerImpl for VulkanSampler {
 }
 
 /// Name of the first GLCompute `OpEntryPoint` of a SPIR-V module.
+/// Names of every `OpEntryPoint` of a module.
+pub fn spirv_entry_points(words: &[u32]) -> Vec<String> {
+    let mut names = Vec::new();
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return names;
+    }
+    let mut offset = 5;
+    while offset < words.len() {
+        let (opcode, size) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        if size == 0 || offset + size > words.len() {
+            break;
+        }
+        if opcode == 15 && size > 3 {
+            let bytes: Vec<u8> = words[offset + 3..offset + size].iter().flat_map(|w| w.to_le_bytes()).collect();
+            if let Some(end) = bytes.iter().position(|b| *b == 0) {
+                names.push(String::from_utf8_lossy(&bytes[..end]).into_owned());
+            }
+        }
+        offset += size;
+    }
+    names
+}
+
 /// Name of the first `OpEntryPoint` of an execution model (0 vertex, 4 fragment, 5 compute).
 pub fn spirv_entry_point_of(words: &[u32], model: u32) -> Option<String> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
@@ -247,7 +270,30 @@ pub struct VulkanCompute {
     stages: vk::ShaderStageFlags,
     /// Render pass and targets of a graphics pipeline (Rasterizer).
     graphics: Option<Graphics>,
+    bind_point: vk::PipelineBindPoint,
+    /// Shader binding table of a ray tracing pipeline (RayTracer).
+    sbt: Option<ShaderBindingTable>,
 }
+
+/// Every ray tracing stage (descriptors and push constants are visible to all of them).
+const RT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::RAYGEN_KHR.as_raw()
+        | vk::ShaderStageFlags::MISS_KHR.as_raw()
+        | vk::ShaderStageFlags::CLOSEST_HIT_KHR.as_raw()
+        | vk::ShaderStageFlags::ANY_HIT_KHR.as_raw()
+        | vk::ShaderStageFlags::INTERSECTION_KHR.as_raw()
+        | vk::ShaderStageFlags::CALLABLE_KHR.as_raw(),
+);
+
+struct ShaderBindingTable {
+    _buffer: super::raytracing::RawBuffer,
+    raygen: vk::StridedDeviceAddressRegionKHR,
+    miss: vk::StridedDeviceAddressRegionKHR,
+    hit: vk::StridedDeviceAddressRegionKHR,
+}
+
+unsafe impl Send for ShaderBindingTable {}
+unsafe impl Sync for ShaderBindingTable {}
 
 struct Graphics {
     render_pass: vk::RenderPass,
@@ -424,6 +470,110 @@ impl VulkanCompute {
         result
     }
 
+    /// A ray tracing pipeline from a SPIR-V library (every entry point in one module).
+    pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
+        let rt = logical.rt_pipeline.clone().unwrap();
+        let words: Vec<u32> = library.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let exported = spirv_entry_points(&words);
+        let wanted = std::iter::once(desc.raygen)
+            .chain(desc.miss.iter().copied())
+            .chain(desc.hit_groups.iter().flat_map(|g| [g.closest_hit, g.any_hit, g.intersection].into_iter().flatten()));
+        for name in wanted {
+            if !exported.iter().any(|e| e == name) {
+                return Err(Error::Value(format!("shader '{name}' not found in the library")));
+            }
+        }
+        // The raygen entry point names the module's first stage; the closure adds the others.
+        let raygen = ShaderBlob { entry_point: Some(desc.raygen.to_string()), ..library.clone() };
+        let mut group_count = 0u32;
+        let mut compute = Self::build(logical.clone(), &[(&raygen, vk::ShaderStageFlags::RAYGEN_KHR)], &desc.bindings, None, |_, layout, stage_infos| {
+            let module = stage_infos[0].module;
+            let mut names: Vec<CString> = Vec::new();
+            let mut stages: Vec<(vk::ShaderStageFlags, usize)> = Vec::new();
+            let mut add = |names: &mut Vec<CString>, stage: vk::ShaderStageFlags, name: &str| -> Result<u32> {
+                names.push(CString::new(name).map_err(|_| Error::Value("invalid entry point".into()))?);
+                stages.push((stage, names.len() - 1));
+                Ok(stages.len() as u32 - 1)
+            };
+            let general = |shader: u32| {
+                vk::RayTracingShaderGroupCreateInfoKHR::default()
+                    .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+                    .general_shader(shader)
+                    .closest_hit_shader(vk::SHADER_UNUSED_KHR)
+                    .any_hit_shader(vk::SHADER_UNUSED_KHR)
+                    .intersection_shader(vk::SHADER_UNUSED_KHR)
+            };
+            let mut groups = vec![general(add(&mut names, vk::ShaderStageFlags::RAYGEN_KHR, desc.raygen)?)];
+            for m in desc.miss {
+                groups.push(general(add(&mut names, vk::ShaderStageFlags::MISS_KHR, m)?));
+            }
+            for g in desc.hit_groups {
+                let mut opt = |stage, name: Option<&str>| -> Result<u32> { name.map_or(Ok(vk::SHADER_UNUSED_KHR), |n| add(&mut names, stage, n)) };
+                let closest = opt(vk::ShaderStageFlags::CLOSEST_HIT_KHR, g.closest_hit)?;
+                let any = opt(vk::ShaderStageFlags::ANY_HIT_KHR, g.any_hit)?;
+                let intersection = opt(vk::ShaderStageFlags::INTERSECTION_KHR, g.intersection)?;
+                groups.push(
+                    vk::RayTracingShaderGroupCreateInfoKHR::default()
+                        .ty(if g.intersection.is_some() {
+                            vk::RayTracingShaderGroupTypeKHR::PROCEDURAL_HIT_GROUP
+                        } else {
+                            vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP
+                        })
+                        .general_shader(vk::SHADER_UNUSED_KHR)
+                        .closest_hit_shader(closest)
+                        .any_hit_shader(any)
+                        .intersection_shader(intersection),
+                );
+            }
+            let stage_infos: Vec<_> =
+                stages.iter().map(|(s, n)| vk::PipelineShaderStageCreateInfo::default().stage(*s).module(module).name(&names[*n])).collect();
+            group_count = groups.len() as u32;
+            let info = vk::RayTracingPipelineCreateInfoKHR::default()
+                .stages(&stage_infos)
+                .groups(&groups)
+                .max_pipeline_ray_recursion_depth(desc.max_recursion)
+                .layout(layout);
+            unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), vk::PipelineCache::null(), &[info], None) }
+                .map(|p| p[0])
+                .map_err(|(_, e)| Error::Value(format!("Unable to create Ray Tracing Pipeline: {e}")))
+        })?;
+
+        // Shader binding table: raygen | miss... | hit groups..., each region aligned to the
+        // table base alignment, records to the handle alignment.
+        let (handle_size, handle_alignment, base_alignment) = logical.rt_handle;
+        let handles = unsafe { rt.get_ray_tracing_shader_group_handles(compute.pipeline, 0, group_count, (group_count * handle_size) as usize) }
+            .map_err(|e| Error::Backend(format!("unable to get shader group handles: {e}")))?;
+        let stride = (handle_size as u64).next_multiple_of(handle_alignment as u64);
+        let base = base_alignment as u64;
+        let raygen_size = stride.next_multiple_of(base);
+        let miss_offset = raygen_size;
+        let miss_size = stride * desc.miss.len() as u64;
+        let hit_offset = miss_offset + miss_size.next_multiple_of(base);
+        let hit_size = stride * desc.hit_groups.len() as u64;
+        let buffer = super::raytracing::RawBuffer::new(&logical, hit_offset + hit_size, vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR, true)?;
+        let mut offsets = vec![0u64];
+        offsets.extend((0..desc.miss.len() as u64).map(|i| miss_offset + stride * i));
+        offsets.extend((0..desc.hit_groups.len() as u64).map(|i| hit_offset + stride * i));
+        for (g, offset) in offsets.iter().enumerate() {
+            let h = &handles[g * handle_size as usize..][..handle_size as usize];
+            unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), buffer.mapped.add(*offset as usize), h.len()) };
+        }
+        let region = |offset: u64, stride: u64, size: u64| {
+            if size == 0 {
+                vk::StridedDeviceAddressRegionKHR::default()
+            } else {
+                vk::StridedDeviceAddressRegionKHR { device_address: buffer.address + offset, stride, size }
+            }
+        };
+        compute.sbt = Some(ShaderBindingTable {
+            raygen: region(0, raygen_size, raygen_size),
+            miss: region(miss_offset, stride, miss_size),
+            hit: region(hit_offset, stride, hit_size),
+            _buffer: buffer,
+        });
+        Ok(compute)
+    }
+
     fn build(
         logical: Arc<Logical>,
         shaders: &[(&ShaderBlob, vk::ShaderStageFlags)],
@@ -443,6 +593,7 @@ impl VulkanCompute {
             let model = match *stage {
                 vk::ShaderStageFlags::VERTEX => 0,
                 vk::ShaderStageFlags::FRAGMENT => 4,
+                vk::ShaderStageFlags::RAYGEN_KHR => 5313,
                 _ => 5,
             };
             let entry = match &shader.entry_point {
@@ -476,7 +627,14 @@ impl VulkanCompute {
             .map(|s| s.as_any().downcast_ref::<VulkanSampler>().ok_or_else(|| Error::Value("Expected a vulkan Sampler object".into())))
             .collect::<Result<_>>()?;
 
-        let stage = if graphics.is_some() { vk::ShaderStageFlags::ALL_GRAPHICS } else { vk::ShaderStageFlags::COMPUTE };
+        let ray_tracing = shaders.iter().any(|(_, s)| *s == vk::ShaderStageFlags::RAYGEN_KHR);
+        let (stage, bind_point) = if graphics.is_some() {
+            (vk::ShaderStageFlags::ALL_GRAPHICS, vk::PipelineBindPoint::GRAPHICS)
+        } else if ray_tracing {
+            (RT_STAGES, vk::PipelineBindPoint::RAY_TRACING_KHR)
+        } else {
+            (vk::ShaderStageFlags::COMPUTE, vk::PipelineBindPoint::COMPUTE)
+        };
         let mut bindings = Vec::new();
         let mut flags = Vec::new();
         let mut mutable_lists = Vec::new();
@@ -646,6 +804,8 @@ impl VulkanCompute {
             types: Mutex::new(types),
             stages: stage,
             graphics,
+            bind_point,
+            sbt: None,
         };
         for (i, r) in cbv.iter().enumerate() {
             compute.write_descriptor(BindingClass::Cbv, i as u32, r)?;
@@ -738,7 +898,7 @@ impl VulkanCompute {
 
     /// Record and submit; returns the timeline value of the work (see `Logical::submit_async`).
     fn record(&self, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
-        let point = if self.graphics.is_some() { vk::PipelineBindPoint::GRAPHICS } else { vk::PipelineBindPoint::COMPUTE };
+        let point = self.bind_point;
         self.logical.submit_async(|d, cmd| unsafe {
             d.cmd_bind_pipeline(cmd, point, self.pipeline);
             d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[self.set], &[]);
@@ -800,6 +960,23 @@ impl ComputeImpl for VulkanCompute {
             self.logical.wait_idle();
             return self.write_accel(index, a);
         }
+        let r = as_vk(resource)?;
+        self.logical.wait_idle();
+        self.write_descriptor(class, index, r)
+    }
+}
+
+impl RayTracerImpl for VulkanCompute {
+    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let sbt = self.sbt.as_ref().unwrap();
+        let rt = self.logical.rt_pipeline.as_ref().unwrap();
+        let value = self.record(push, |_, cmd| unsafe {
+            rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &vk::StridedDeviceAddressRegionKHR::default(), x, y, z);
+        })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         let r = as_vk(resource)?;
         self.logical.wait_idle();
         self.write_descriptor(class, index, r)

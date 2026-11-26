@@ -3,6 +3,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::RECT;
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -10,7 +11,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_
 use super::raytracing::D3d12AccelerationStructure;
 use super::resource::{D3d12Resource, transition};
 use super::{D3d12Fence, Logical, hr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -117,7 +118,7 @@ impl SamplerImpl for D3d12Sampler {
 pub struct D3d12Compute {
     logical: Arc<Logical>,
     root_signature: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+    pipeline: Pipeline,
     resources_heap: Option<ID3D12DescriptorHeap>,
     samplers_heap: Option<ID3D12DescriptorHeap>,
     push_slot: u32,
@@ -131,6 +132,21 @@ pub struct D3d12Compute {
     explicit: Mutex<Vec<(BindingClass, u32, ID3D12Resource)>>,
     /// Render and depth targets of a graphics pipeline (Rasterizer).
     graphics: Option<Graphics>,
+}
+
+enum Pipeline {
+    State(ID3D12PipelineState),
+    /// A ray tracing state object and its shader table (upload heap): the ray generation
+    /// record, the miss records and the hit group records, at these offsets.
+    RayTracing { state: ID3D12StateObject, table: ID3D12Resource, miss: (u64, u64), hit: (u64, u64) },
+}
+
+/// Shader table layout: records of one shader identifier, tables aligned to 64 bytes.
+const RECORD: u64 = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES as u64;
+const TABLE_ALIGNMENT: u64 = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT as u64;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 struct Graphics {
@@ -195,7 +211,7 @@ impl D3d12Compute {
             };
             let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
             let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
-            pipeline.map_err(|e| Error::Value(format!("Unable to create Compute Pipeline State: {e}")))
+            pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Compute Pipeline State: {e}")))
         })
     }
 
@@ -320,7 +336,87 @@ impl D3d12Compute {
             };
             let pipeline = unsafe { d.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pso_desc) };
             let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
-            pipeline.map_err(|e| Error::Value(format!("Unable to create Graphics Pipeline State: {e}")))
+            pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Graphics Pipeline State: {e}")))
+        })
+    }
+
+    /// A ray tracing pipeline (DXR state object) from a DXIL library.
+    pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
+        let device5 = super::raytracing::device5(&logical)?;
+        let table_logical = logical.clone();
+        Self::build(logical, &[library], &desc.bindings, None, move |_, root_signature| {
+            let names: Vec<String> = (0..desc.hit_groups.len()).map(|i| format!("compushady_hit_group_{i}")).collect();
+            let wide_names: Vec<Vec<u16>> = names.iter().map(|n| wide(n)).collect();
+            let imports: Vec<[Option<Vec<u16>>; 3]> =
+                desc.hit_groups.iter().map(|g| [g.closest_hit.map(wide), g.any_hit.map(wide), g.intersection.map(wide)]).collect();
+            let pcwstr = |w: &Option<Vec<u16>>| w.as_ref().map_or(windows::core::PCWSTR::null(), |w| windows::core::PCWSTR(w.as_ptr()));
+            let hit_descs: Vec<D3D12_HIT_GROUP_DESC> = imports
+                .iter()
+                .zip(&wide_names)
+                .map(|(i, name)| D3D12_HIT_GROUP_DESC {
+                    HitGroupExport: windows::core::PCWSTR(name.as_ptr()),
+                    Type: if i[2].is_some() { D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE } else { D3D12_HIT_GROUP_TYPE_TRIANGLES },
+                    ClosestHitShaderImport: pcwstr(&i[0]),
+                    AnyHitShaderImport: pcwstr(&i[1]),
+                    IntersectionShaderImport: pcwstr(&i[2]),
+                })
+                .collect();
+            let dxil = D3D12_DXIL_LIBRARY_DESC {
+                DXILLibrary: D3D12_SHADER_BYTECODE { pShaderBytecode: library.code.as_ptr() as *const _, BytecodeLength: library.code.len() },
+                NumExports: 0,
+                pExports: std::ptr::null_mut(),
+            };
+            let global = D3D12_GLOBAL_ROOT_SIGNATURE { pGlobalRootSignature: unsafe { std::mem::transmute_copy(root_signature) } };
+            let shader_config = D3D12_RAYTRACING_SHADER_CONFIG { MaxPayloadSizeInBytes: desc.max_payload_size, MaxAttributeSizeInBytes: desc.max_attribute_size };
+            let pipeline_config = D3D12_RAYTRACING_PIPELINE_CONFIG { MaxTraceRecursionDepth: desc.max_recursion };
+            let sub = |t, p: *const std::ffi::c_void| D3D12_STATE_SUBOBJECT { Type: t, pDesc: p };
+            let mut subobjects = vec![
+                sub(D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &dxil as *const _ as *const _),
+                sub(D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &global as *const _ as *const _),
+                sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shader_config as *const _ as *const _),
+                sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipeline_config as *const _ as *const _),
+            ];
+            subobjects.extend(hit_descs.iter().map(|h| sub(D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, h as *const _ as *const _)));
+            let state_desc = D3D12_STATE_OBJECT_DESC {
+                Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
+                NumSubobjects: subobjects.len() as u32,
+                pSubobjects: subobjects.as_ptr(),
+            };
+            let state = unsafe { device5.CreateStateObject::<ID3D12StateObject>(&state_desc) };
+            let _: ManuallyDrop<Option<ID3D12RootSignature>> = global.pGlobalRootSignature;
+            let state = state.map_err(|e| Error::Value(format!("Unable to create Ray Tracing State Object: {e}")))?;
+
+            // Shader table: raygen | miss... | hit groups...
+            let properties: ID3D12StateObjectProperties = state.cast().map_err(|e| Error::Backend(format!("ID3D12StateObjectProperties: {e}")))?;
+            let identifier = |name: &str| -> Result<*const u8> {
+                let w = wide(name);
+                let id = unsafe { properties.GetShaderIdentifier(windows::core::PCWSTR(w.as_ptr())) };
+                if id.is_null() {
+                    return Err(Error::Value(format!("shader '{name}' not found in the library")));
+                }
+                Ok(id as *const u8)
+            };
+            let miss_offset = TABLE_ALIGNMENT;
+            let miss_size = RECORD * desc.miss.len() as u64;
+            let hit_offset = (miss_offset + miss_size).next_multiple_of(TABLE_ALIGNMENT);
+            let hit_size = RECORD * desc.hit_groups.len() as u64;
+            let mut records: Vec<(u64, *const u8)> = vec![(0, identifier(desc.raygen)?)];
+            for (i, m) in desc.miss.iter().enumerate() {
+                records.push((miss_offset + RECORD * i as u64, identifier(m)?));
+            }
+            for (i, n) in names.iter().enumerate() {
+                records.push((hit_offset + RECORD * i as u64, identifier(n)?));
+            }
+            let table = super::raytracing::buffer(&table_logical, hit_offset + hit_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                table.Map(0, None, Some(&mut mapped)).map_err(hr("Unable to map the shader table"))?;
+                for (offset, id) in records {
+                    std::ptr::copy_nonoverlapping(id, (mapped as *mut u8).add(offset as usize), RECORD as usize);
+                }
+                table.Unmap(0, None);
+            }
+            Ok(Pipeline::RayTracing { state, table, miss: (miss_offset, miss_size), hit: (hit_offset, hit_size) })
         })
     }
 
@@ -329,7 +425,7 @@ impl D3d12Compute {
         shaders: &[&ShaderBlob],
         desc: &ComputeDescImpl<'_>,
         graphics: Option<Graphics>,
-        pipeline: impl FnOnce(&ID3D12Device, &ID3D12RootSignature) -> Result<ID3D12PipelineState>,
+        pipeline: impl FnOnce(&ID3D12Device, &ID3D12RootSignature) -> Result<Pipeline>,
     ) -> Result<Self> {
         for shader in shaders {
             if shader.binary_type != ShaderBinaryType::Dxil && shader.binary_type != ShaderBinaryType::Dxbc {
@@ -629,7 +725,13 @@ impl D3d12Compute {
             if !before.is_empty() {
                 list.ResourceBarrier(&before);
             }
-            list.SetPipelineState(&self.pipeline);
+            match &self.pipeline {
+                Pipeline::State(p) => list.SetPipelineState(p),
+                Pipeline::RayTracing { state, .. } => {
+                    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
+                    list4.SetPipelineState1(state);
+                }
+            }
             let heaps: Vec<Option<ID3D12DescriptorHeap>> = [&self.resources_heap, &self.samplers_heap].into_iter().filter_map(|h| h.clone().map(Some)).collect();
             if !heaps.is_empty() {
                 list.SetDescriptorHeaps(&heaps);
@@ -721,6 +823,32 @@ impl ComputeImpl for D3d12Compute {
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         let _ = self.bindless;
         self.write_any(class, index, resource)
+    }
+}
+
+impl RayTracerImpl for D3d12Compute {
+    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let Pipeline::RayTracing { table, miss, hit, .. } = &self.pipeline else { unreachable!() };
+        let base = unsafe { table.GetGPUVirtualAddress() };
+        let desc = D3D12_DISPATCH_RAYS_DESC {
+            RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: base, SizeInBytes: RECORD },
+            MissShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE { StartAddress: if miss.1 > 0 { base + miss.0 } else { 0 }, SizeInBytes: miss.1, StrideInBytes: RECORD },
+            HitGroupTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE { StartAddress: if hit.1 > 0 { base + hit.0 } else { 0 }, SizeInBytes: hit.1, StrideInBytes: RECORD },
+            CallableShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+            Width: x,
+            Height: y,
+            Depth: z,
+        };
+        let value = self.record(push, |list| unsafe {
+            if let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() {
+                list4.DispatchRays(&desc);
+            }
+        })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.write_view(class, index, as_d3d12(resource)?)
     }
 }
 
