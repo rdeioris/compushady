@@ -11,15 +11,19 @@ homepage.workspace = true
 keywords = ["shader", "hlsl", "wgsl", "spirv", "dxc"]
 
 [features]
-default = ["naga", "dxc"]
+default = ["naga", "dxc", "spirv-cross"]
 naga = ["dep:naga"]
 dxc = ["dep:libloading"]
+# SPIR-V -> MSL (Metal) and GLSL through SPIRV-Cross (built from source by the crate):
+# keeps typed buffers and the legacy Metal binding layout.
+spirv-cross = ["dep:spirv-cross2"]
 
 [dependencies]
 compushady.workspace = true
 naga = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 thiserror.workspace = true
+spirv-cross2 = { version = "0.7", optional = true, default-features = false, features = ["msl", "glsl"] }
 
 [dev-dependencies]
 compushady = { workspace = true, features = ["vulkan", "wgpu"] }

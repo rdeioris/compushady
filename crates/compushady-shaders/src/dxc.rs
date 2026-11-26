@@ -147,6 +147,9 @@ pub enum DxcOutput {
     Dxil,
     /// SPIR-V with compushady's binding shifts (t+1024, u+2048, s+3072).
     Spirv,
+    /// SPIR-V for SPIRV-Cross (MSL/GLSL): as `Spirv` but with DXC's inferred storage image
+    /// formats (GLSL needs them; the legacy module produced exactly this).
+    SpirvInferredFormats,
 }
 
 /// Compile HLSL with DXC. `target` is a profile such as `cs_6_0`.
@@ -154,6 +157,9 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     // Newer-DXC flags: an older DXC that reports one as unknown gets it dropped and the
     // compile retried (the features they enable are then not available).
     let mut optional: Vec<&[&str]> = Vec::new();
+    if output == DxcOutput::SpirvInferredFormats {
+        optional.push(&["-fvk-bind-resource-heap", "4096", "0"]);
+    }
     if output == DxcOutput::Spirv {
         // RWTexture2D<float4> & co. take the format of the bound view (as D3D12 does) instead of
         // an inferred Rgba32f that mismatches 8 bit textures.
@@ -187,7 +193,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         let compiler = Com(compiler);
 
         let mut args: Vec<String> = vec!["-E".into(), entry_point.into(), "-T".into(), target.into()];
-        if output == DxcOutput::Spirv {
+        if output != DxcOutput::Dxil {
             for a in [
                 "-spirv",
                 "-fvk-auto-shift-bindings",

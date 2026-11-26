@@ -183,8 +183,10 @@ _sig("cs_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32,
 _sig("cs_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
 _sig("cs_swapchain_present", [_vp, _vp, _u32, _u32])
 _sig("cs_swapchain_free", [_vp], None)
+if hasattr(_lib, "cs_metal_create_layer"):
+    _sig("cs_metal_create_layer", [_vp], _vp)
 
-_WINDOW_KINDS = {"win32": 1, "xlib": 2, "wayland": 3, "android": 4, "xcb": 5, "drm": 6}
+_WINDOW_KINDS = {"win32": 1, "xlib": 2, "wayland": 3, "android": 4, "xcb": 5, "drm": 6, "appkit": 7}
 
 __version__ = _lib.cs_version().decode("utf8")
 
@@ -270,6 +272,16 @@ def _create(fn, *args):
     out = _vp()
     _check(fn(*(args + (ctypes.byref(out),))))
     return out.value
+
+
+def create_metal_layer(window_or_view):
+    """A CAMetalLayer attached to an NSWindow's content view or an NSView (macOS)."""
+    if not hasattr(_lib, "cs_metal_create_layer"):
+        raise NotImplementedError("CAMetalLayers exist only on Apple platforms")
+    layer = _lib.cs_metal_create_layer(window_or_view)
+    if not layer:
+        raise ValueError("unable to attach a CAMetalLayer to {0!r}".format(window_or_view))
+    return layer
 
 
 def available_backends():
@@ -417,6 +429,9 @@ class Device(_Handle):
             kind, (display, window) = _WINDOW_KINDS["xlib"], window_handle
         elif platform.system() == "Windows":
             kind, display, window = _WINDOW_KINDS["win32"], 0, window_handle
+        elif platform.system() == "Darwin":
+            # a CAMetalLayer (``backends.metal.create_metal_layer``) or an NSView
+            kind, display, window = _WINDOW_KINDS["appkit"], 0, window_handle
         else:
             raise ValueError("unsupported window handle {0!r}".format(window_handle))
         if display is None:

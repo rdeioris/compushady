@@ -759,6 +759,8 @@ pub const CS_WINDOW_XCB: u32 = 5;
 /// Straight to a display through DRM/KMS (Linux, no X11/Wayland): `display` = the DRM card fd,
 /// or -1 for the first card with a connected output; `window` = plane (0: primary).
 pub const CS_WINDOW_DRM: u32 = 6;
+/// macOS/iOS: `window` = an NSView/UIView or a CAMetalLayer.
+pub const CS_WINDOW_APPKIT: u32 = 7;
 
 /// Create a swapchain for a native window.
 ///
@@ -807,6 +809,10 @@ pub unsafe extern "C" fn cs_device_create_swapchain(
                 RawDisplayHandle::Drm(DrmDisplayHandle::new(display as isize as i32)),
                 RawWindowHandle::Drm(DrmWindowHandle::new(window as u32)),
             ),
+            CS_WINDOW_APPKIT => (
+                RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
+                RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr(window, "view")?)),
+            ),
             CS_WINDOW_ANDROID => (
                 RawDisplayHandle::Android(AndroidDisplayHandle::new()),
                 RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(ptr(window, "window")?)),
@@ -848,4 +854,15 @@ pub unsafe extern "C" fn cs_swapchain_present(swapchain: *const CsSwapchain, tex
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cs_swapchain_free(swapchain: *mut CsSwapchain) {
     unsafe { free(swapchain) }
+}
+
+/// A CAMetalLayer attached to an NSWindow's content view or to an NSView (the legacy
+/// `compushady.backends.metal.create_metal_layer`). NULL on failure.
+#[cfg(target_vendor = "apple")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_metal_create_layer(window_or_view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    match catch_unwind(AssertUnwindSafe(|| unsafe { cs::backend::metal::create_metal_layer(window_or_view) })) {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
 }

@@ -1,0 +1,115 @@
+//! SPIR-V -> MSL / GLSL through SPIRV-Cross, with the legacy compushady Metal binding layout.
+//!
+//! Resources are sorted per class (CBV 0.., SRV 1024.., UAV 2048.., samplers 3072..) and get
+//! sequential Metal indices in that order: buffers (uniform/storage) `[[buffer(n)]]`, images and
+//! texel buffers `[[texture(n)]]`, samplers `[[sampler(n)]]`; push constants take the buffer index
+//! after the last buffer. The Metal backend binds resources in the same order.
+
+use spirv_cross2::compile::CompilableTarget;
+use spirv_cross2::compile::msl::{BindTarget, MslVersion, ResourceBinding};
+use spirv_cross2::reflect::{DecorationValue, ExecutionModeArguments, ResourceType};
+use spirv_cross2::targets::{Glsl, Msl};
+use spirv_cross2::{Compiler, Module, spirv};
+
+use crate::{Error, Result};
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Compiler(format!("SPIRV-Cross: {e}"))
+}
+
+fn words(spirv: &[u8]) -> Result<Vec<u32>> {
+    if spirv.len() % 4 != 0 {
+        return Err(Error::Compiler("SPIR-V size is not a multiple of 4".into()));
+    }
+    Ok(spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Buffer,
+    Texture,
+    Sampler,
+}
+
+/// MSL source, its (cleansed) compute entry point name and threadgroup size.
+pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
+    let words = words(spirv)?;
+    let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
+    let resources = compiler.shader_resources().map_err(err)?;
+    let mut found: Vec<(u32, Kind)> = Vec::new();
+    for (ty, kind) in [
+        (ResourceType::UniformBuffer, Kind::Buffer),
+        (ResourceType::StorageBuffer, Kind::Buffer),
+        (ResourceType::StorageImage, Kind::Texture),
+        (ResourceType::SampledImage, Kind::Texture),
+        (ResourceType::SeparateImage, Kind::Texture),
+        (ResourceType::SeparateSamplers, Kind::Sampler),
+    ] {
+        for r in resources.resources_for_type(ty).map_err(err)? {
+            if let Some(DecorationValue::Literal(binding)) = compiler.decoration(r.id, spirv::Decoration::Binding).map_err(err)? {
+                found.push((binding, kind));
+            }
+        }
+    }
+    let has_push = resources.resources_for_type(ResourceType::PushConstant).map_err(err)?.next().is_some();
+    found.sort_by_key(|(b, _)| *b);
+    let (mut buffer, mut texture, mut sampler) = (0u32, 0u32, 0u32);
+    let mut targets = Vec::new();
+    // Per class (the sort keeps CBV < SRV < UAV < sampler), buffers and textures counted apart.
+    for (binding, kind) in found {
+        let target = match kind {
+            Kind::Buffer => {
+                buffer += 1;
+                BindTarget { buffer: buffer - 1, texture: 0, sampler: 0, count: None }
+            }
+            Kind::Texture => {
+                texture += 1;
+                BindTarget { buffer: 0, texture: texture - 1, sampler: 0, count: None }
+            }
+            Kind::Sampler => {
+                sampler += 1;
+                BindTarget { buffer: 0, texture: 0, sampler: sampler - 1, count: None }
+            }
+        };
+        targets.push((binding, target));
+    }
+    for (binding, target) in &targets {
+        compiler
+            .add_resource_binding(spirv::ExecutionModel::GLCompute, ResourceBinding::Qualified { set: 0, binding: *binding }, target)
+            .map_err(err)?;
+    }
+    if has_push {
+        let target = BindTarget { buffer, texture: 0, sampler: 0, count: None };
+        compiler.add_resource_binding(spirv::ExecutionModel::GLCompute, ResourceBinding::PushConstantBuffer, &target).map_err(err)?;
+    }
+    let workgroup = match compiler.execution_mode_arguments(spirv::ExecutionMode::LocalSize).map_err(err)? {
+        Some(ExecutionModeArguments::LocalSize { x, y, z }) => [x, y, z],
+        _ => [1, 1, 1],
+    };
+    let name = compiler
+        .entry_points()
+        .map_err(err)?
+        .find(|e| e.execution_model == spirv::ExecutionModel::GLCompute)
+        .map(|e| e.name.to_string())
+        .ok_or_else(|| Error::Compiler("no compute entry point in the SPIR-V".into()))?;
+    let mut options = Msl::options();
+    options.version = MslVersion::new(2, 3, 0);
+    // Typed buffers (Buffer<T>/RWBuffer<T>) as real Metal texture buffers.
+    options.texture_buffer_native = true;
+    let msl = compiler.compile(&options).map_err(err)?;
+    // The MSL name of the entry point is only known once compiled ("main" becomes "main0").
+    let entry = msl
+        .cleansed_entry_point_name(name.as_str(), spirv::ExecutionModel::GLCompute)
+        .map_err(err)?
+        .map(|s| s.to_string())
+        .unwrap_or(name);
+    Ok((msl.to_string(), entry, workgroup))
+}
+
+/// GLSL source (SPIRV-Cross defaults, as the legacy `dxc.compile(..., SHADER_BINARY_TYPE_GLSL)`).
+pub fn to_glsl(spirv: &[u8]) -> Result<String> {
+    let words = words(spirv)?;
+    let compiler = Compiler::<Glsl>::new(Module::from_words(&words)).map_err(err)?;
+    let options = Glsl::options();
+    Ok(compiler.compile(&options).map_err(err)?.to_string())
+}

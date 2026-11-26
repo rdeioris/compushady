@@ -1,0 +1,194 @@
+//! Metal backend (objc2-metal). Port of the legacy `metal.m`.
+//!
+//! Binding model (as the legacy backend, and as `compushady-shaders` lays out the MSL it
+//! generates): CBVs, then SRVs, then UAVs take sequential Metal *buffer* indices when they are
+//! buffers and sequential *texture* indices when they are textures (typed buffers are texture
+//! buffers); samplers take sequential sampler indices; push constants are `setBytes` at the
+//! buffer index after the last buffer. In bindless mode slot `i` of every class is bound at
+//! Metal index `i`. Every operation is committed and waited for (synchronous API).
+
+mod compute;
+mod resource;
+mod swapchain;
+
+pub use swapchain::create_metal_layer;
+
+use std::sync::{Arc, Mutex};
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::*;
+
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
+use crate::types::*;
+use crate::{Error, Format, Result};
+
+pub(crate) type MtlDevice = ProtocolObject<dyn MTLDevice>;
+
+pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
+    use MTLPixelFormat as P;
+    Some(match f {
+        Format::R32G32B32A32_FLOAT => P::RGBA32Float,
+        Format::R32G32B32A32_UINT => P::RGBA32Uint,
+        Format::R32G32B32A32_SINT => P::RGBA32Sint,
+        Format::R16G16B16A16_FLOAT => P::RGBA16Float,
+        Format::R16G16B16A16_UNORM => P::RGBA16Unorm,
+        Format::R16G16B16A16_UINT => P::RGBA16Uint,
+        Format::R16G16B16A16_SNORM => P::RGBA16Snorm,
+        Format::R16G16B16A16_SINT => P::RGBA16Sint,
+        Format::R32G32_FLOAT => P::RG32Float,
+        Format::R32G32_UINT => P::RG32Uint,
+        Format::R32G32_SINT => P::RG32Sint,
+        Format::R10G10B10A2_UNORM => P::RGB10A2Unorm,
+        Format::R10G10B10A2_UINT => P::RGB10A2Uint,
+        Format::R8G8B8A8_UNORM => P::RGBA8Unorm,
+        Format::R8G8B8A8_UNORM_SRGB => P::RGBA8Unorm_sRGB,
+        Format::R8G8B8A8_UINT => P::RGBA8Uint,
+        Format::R8G8B8A8_SNORM => P::RGBA8Snorm,
+        Format::R8G8B8A8_SINT => P::RGBA8Sint,
+        Format::R16G16_FLOAT => P::RG16Float,
+        Format::R16G16_UNORM => P::RG16Unorm,
+        Format::R16G16_UINT => P::RG16Uint,
+        Format::R16G16_SNORM => P::RG16Snorm,
+        Format::R16G16_SINT => P::RG16Sint,
+        Format::D32_FLOAT => P::Depth32Float,
+        Format::R32_FLOAT => P::R32Float,
+        Format::R32_UINT => P::R32Uint,
+        Format::R32_SINT => P::R32Sint,
+        Format::R8G8_UNORM => P::RG8Unorm,
+        Format::R8G8_UINT => P::RG8Uint,
+        Format::R8G8_SNORM => P::RG8Snorm,
+        Format::R8G8_SINT => P::RG8Sint,
+        Format::R16_FLOAT => P::R16Float,
+        Format::R16_UNORM => P::R16Unorm,
+        Format::R16_UINT => P::R16Uint,
+        Format::R16_SNORM => P::R16Snorm,
+        Format::R16_SINT => P::R16Sint,
+        Format::R8_UNORM => P::R8Unorm,
+        Format::R8_UINT => P::R8Uint,
+        Format::R8_SNORM => P::R8Snorm,
+        Format::R8_SINT => P::R8Sint,
+        Format::B8G8R8A8_UNORM => P::BGRA8Unorm,
+        Format::B8G8R8A8_UNORM_SRGB => P::BGRA8Unorm_sRGB,
+        _ => return None,
+    })
+}
+
+pub(crate) fn storage_options(heap_type: HeapType) -> MTLResourceOptions {
+    match heap_type {
+        HeapType::Default => MTLResourceOptions::StorageModePrivate,
+        HeapType::Upload | HeapType::Readback => MTLResourceOptions::StorageModeShared,
+    }
+}
+
+pub fn discover(_options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
+    let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let all = MTLCopyAllDevices();
+        for d in all.iter() {
+            devices.push(Arc::new(MetalDevice::new(d)));
+        }
+    }
+    if devices.is_empty() {
+        if let Some(d) = MTLCreateSystemDefaultDevice() {
+            devices.push(Arc::new(MetalDevice::new(d)));
+        }
+    }
+    Ok(devices)
+}
+
+pub(crate) struct Gpu {
+    pub device: Retained<MtlDevice>,
+    pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// Serializes command submission (the API is synchronous).
+    pub lock: Mutex<()>,
+}
+
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+impl Gpu {
+    /// A command buffer, recorded by `f`, committed and waited for.
+    pub fn submit(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let cb = self.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+        f(&cb)?;
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(e) = cb.error() {
+            return Err(Error::Backend(format!("Metal command buffer failed: {}", e.localizedDescription())));
+        }
+        Ok(())
+    }
+}
+
+pub struct MetalDevice {
+    gpu: Arc<Gpu>,
+    info: DeviceInfo,
+}
+
+unsafe impl Send for MetalDevice {}
+unsafe impl Sync for MetalDevice {}
+
+impl MetalDevice {
+    fn new(device: Retained<MtlDevice>) -> Self {
+        let unified = device.hasUnifiedMemory();
+        let working_set = device.recommendedMaxWorkingSetSize();
+        #[cfg(target_os = "macos")]
+        let (low_power, removable) = (device.isLowPower(), device.isRemovable());
+        #[cfg(not(target_os = "macos"))]
+        let (low_power, removable) = (false, false);
+        let info = DeviceInfo {
+            name: device.name().to_string(),
+            dedicated_video_memory: if unified { 0 } else { working_set },
+            dedicated_system_memory: 0,
+            shared_system_memory: if unified { working_set } else { 0 },
+            vendor_id: 0x106b,
+            device_id: device.registryID() as u32,
+            is_hardware: true,
+            // Apple silicon is integrated but compushady always preferred it: report what Metal says.
+            is_discrete: !unified && !low_power || removable,
+        };
+        let queue = device.newCommandQueue().expect("Metal command queue");
+        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()) }), info }
+    }
+}
+
+impl DeviceImpl for MetalDevice {
+    fn backend(&self) -> BackendKind {
+        BackendKind::Metal
+    }
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true }
+    }
+    fn shader_binary_type(&self) -> ShaderBinaryType {
+        ShaderBinaryType::Msl
+    }
+    fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>> {
+        Ok(Arc::new(resource::MetalHeap::new(self.gpu.clone(), heap_type, size)?))
+    }
+    fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::MetalResource::new_buffer(self.gpu.clone(), desc, heap)?))
+    }
+    fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::MetalResource::new_texture(self.gpu.clone(), desc, heap)?))
+    }
+    fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
+    }
+    fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
+        Ok(Arc::new(compute::MetalCompute::new(self.gpu.clone(), shader, desc)?))
+    }
+    unsafe fn create_swapchain(
+        &self,
+        _display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+        desc: &SwapchainDesc,
+    ) -> Result<Arc<dyn SwapchainImpl>> {
+        Ok(Arc::new(unsafe { swapchain::MetalSwapchain::new(self.gpu.clone(), window, desc)? }))
+    }
+}

@@ -32,6 +32,10 @@ windows = { version = "0.62", features = [
 ] }
 libloading = "0.9"
 drm = "0.15"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+objc2-quartz-core = "0.3"
 libc = "0.2"
 pollster = "1"
 thiserror = "2"

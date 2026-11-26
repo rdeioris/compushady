@@ -11,6 +11,8 @@ use crate::{Result, copy::ResolvedCopy};
 
 #[cfg(all(feature = "d3d12", windows))]
 pub mod d3d12;
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub mod metal;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 #[cfg(feature = "wgpu")]
@@ -51,6 +53,8 @@ impl BackendKind {
         let mut v = Vec::new();
         #[cfg(all(feature = "d3d12", windows))]
         v.push(BackendKind::D3D12);
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        v.push(BackendKind::Metal);
         #[cfg(feature = "vulkan")]
         v.push(BackendKind::Vulkan);
         #[cfg(feature = "wgpu")]
@@ -206,6 +210,8 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         BackendKind::Vulkan => vulkan::discover(options),
         #[cfg(all(feature = "d3d12", windows))]
         BackendKind::D3D12 => d3d12::discover(options),
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        BackendKind::Metal => metal::discover(options),
         #[cfg(feature = "wgpu")]
         BackendKind::Wgpu => self::wgpu::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
