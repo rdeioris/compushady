@@ -2,13 +2,14 @@ use std::any::Any;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::resource::{D3d12Resource, transition};
 use super::{D3d12Fence, Logical, hr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -127,6 +128,30 @@ pub struct D3d12Compute {
     declared: Vec<(BindingClass, u32, u32, Declared)>,
     /// Bound textures that need explicit transitions: (class, index, resource).
     explicit: Mutex<Vec<(BindingClass, u32, ID3D12Resource)>>,
+    /// Render and depth targets of a graphics pipeline (Rasterizer).
+    graphics: Option<Graphics>,
+}
+
+struct Graphics {
+    rtv_heap: Option<ID3D12DescriptorHeap>,
+    dsv_heap: Option<ID3D12DescriptorHeap>,
+    rtv: Vec<ID3D12Resource>,
+    dsv: Option<ID3D12Resource>,
+    width: u32,
+    height: u32,
+}
+
+impl Graphics {
+    fn rtv_handles(&self, logical: &Logical) -> Vec<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let Some(heap) = &self.rtv_heap else { return Vec::new() };
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let inc = unsafe { logical.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        (0..self.rtv.len()).map(|i| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * inc }).collect()
+    }
+
+    fn dsv_handle(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.dsv_heap.as_ref().map(|h| unsafe { h.GetCPUDescriptorHandleForHeapStart() })
+    }
 }
 
 unsafe impl Send for D3d12Compute {}
@@ -159,8 +184,156 @@ fn table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
 
 impl D3d12Compute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
-        if shader.binary_type != ShaderBinaryType::Dxil && shader.binary_type != ShaderBinaryType::Dxbc {
-            return Err(Error::Value(format!("the d3d12 backend expects DXIL/DXBC shaders, got {:?}", shader.binary_type)));
+        Self::build(logical, &[shader], desc, None, |d, root_signature| {
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.code.as_ptr() as *const _, BytecodeLength: shader.code.len() },
+                NodeMask: 0,
+                CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+                Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+            };
+            let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
+            let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
+            pipeline.map_err(|e| Error::Value(format!("Unable to create Compute Pipeline State: {e}")))
+        })
+    }
+
+    /// A graphics pipeline: VS + PS, triangle lists, no vertex input.
+    pub fn new_graphics(logical: Arc<Logical>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+        let rtv: Vec<&D3d12Resource> = desc.rtv.iter().map(as_d3d12).collect::<Result<_>>()?;
+        let dsv: Option<&D3d12Resource> = desc.dsv.map(as_d3d12).transpose()?;
+        let d = &logical.device;
+        let first = rtv.first().copied().or(dsv).unwrap();
+        let tex = first.info().texture.unwrap();
+        let rtv_heap = if rtv.is_empty() {
+            None
+        } else {
+            let heap: ID3D12DescriptorHeap = unsafe {
+                d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: rtv.len() as u32, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 })
+            }
+            .map_err(hr("Unable to create Heap Descriptor for RTV"))?;
+            Some(heap)
+        };
+        let dsv_heap = if dsv.is_none() {
+            None
+        } else {
+            let heap: ID3D12DescriptorHeap = unsafe {
+                d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 })
+            }
+            .map_err(hr("Unable to create Heap Descriptor for DSV"))?;
+            Some(heap)
+        };
+        let graphics = Graphics {
+            rtv_heap,
+            dsv_heap,
+            rtv: rtv.iter().map(|r| r.resource.clone()).collect(),
+            dsv: dsv.map(|r| r.resource.clone()),
+            width: tex.width,
+            height: tex.height,
+        };
+        for (r, handle) in rtv.iter().zip(graphics.rtv_handles(&logical)) {
+            if r.info().texture.is_some_and(|t| t.format.is_depth()) {
+                return Err(Error::Value("depth textures cannot be render targets".into()));
+            }
+            unsafe { d.CreateRenderTargetView(&r.resource, None, handle) };
+        }
+        if let (Some(r), Some(handle)) = (dsv, graphics.dsv_handle()) {
+            let t = r.info().texture.unwrap();
+            let view = if t.slices > 1 {
+                D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: t.slices } },
+                }
+            } else {
+                D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
+                }
+            };
+            unsafe { d.CreateDepthStencilView(&r.resource, Some(&view), handle) };
+        }
+        let rtv_formats: Vec<_> = rtv.iter().map(|r| r.format).collect();
+        let wireframe = desc.wireframe;
+        let ccw = desc.ccw;
+        let has_depth = dsv.is_some();
+        Self::build(logical.clone(), &[vs, ps], &desc.bindings, Some(graphics), move |d, root_signature| {
+            let blend_target = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: false.into(),
+                LogicOpEnable: false.into(),
+                SrcBlend: D3D12_BLEND_ONE,
+                DestBlend: D3D12_BLEND_ZERO,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_ZERO,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                LogicOp: D3D12_LOGIC_OP_NOOP,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let stencil_op = D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilPassOp: D3D12_STENCIL_OP_KEEP,
+                StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            };
+            let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+            formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
+            let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.code.as_ptr() as *const _, BytecodeLength: vs.code.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.code.as_ptr() as *const _, BytecodeLength: ps.code.len() },
+                BlendState: D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: false.into(), RenderTarget: [blend_target; 8] },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: if wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
+                    CullMode: D3D12_CULL_MODE_BACK,
+                    FrontCounterClockwise: ccw.into(),
+                    DepthBias: 0,
+                    DepthBiasClamp: 0.0,
+                    SlopeScaledDepthBias: 0.0,
+                    DepthClipEnable: true.into(),
+                    MultisampleEnable: false.into(),
+                    AntialiasedLineEnable: false.into(),
+                    ForcedSampleCount: 0,
+                    ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+                },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: has_depth.into(),
+                    DepthWriteMask: if has_depth { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
+                    DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                    StencilEnable: false.into(),
+                    StencilReadMask: 0xff,
+                    StencilWriteMask: 0xff,
+                    FrontFace: stencil_op,
+                    BackFace: stencil_op,
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: rtv_formats.len() as u32,
+                RTVFormats: formats,
+                DSVFormat: if has_depth { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let pipeline = unsafe { d.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pso_desc) };
+            let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
+            pipeline.map_err(|e| Error::Value(format!("Unable to create Graphics Pipeline State: {e}")))
+        })
+    }
+
+    fn build(
+        logical: Arc<Logical>,
+        shaders: &[&ShaderBlob],
+        desc: &ComputeDescImpl<'_>,
+        graphics: Option<Graphics>,
+        pipeline: impl FnOnce(&ID3D12Device, &ID3D12RootSignature) -> Result<ID3D12PipelineState>,
+    ) -> Result<Self> {
+        for shader in shaders {
+            if shader.binary_type != ShaderBinaryType::Dxil && shader.binary_type != ShaderBinaryType::Dxbc {
+                return Err(Error::Value(format!("the d3d12 backend expects DXIL/DXBC shaders, got {:?}", shader.binary_type)));
+            }
         }
         if desc.bindless > 0 && !logical.bindless {
             return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
@@ -267,16 +440,7 @@ impl D3d12Compute {
             None
         };
 
-        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: unsafe { std::mem::transmute_copy(&root_signature) },
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.code.as_ptr() as *const _, BytecodeLength: shader.code.len() },
-            NodeMask: 0,
-            CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-        };
-        let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
-        let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
-        let pipeline = pipeline.map_err(|e| Error::Value(format!("Unable to create Compute Pipeline State: {e}")))?;
+        let pipeline = pipeline(d, &root_signature)?;
 
         let compute = Self {
             logical: logical.clone(),
@@ -288,8 +452,9 @@ impl D3d12Compute {
             push_size: desc.push_size,
             bindless: desc.bindless,
             counts,
-            declared: dxil_bindings(&shader.code),
+            declared: shaders.iter().flat_map(|s| dxil_bindings(&s.code)).collect(),
             explicit: Mutex::new(Vec::new()),
+            graphics,
         };
         for (class, list) in [(BindingClass::Cbv, &cbv), (BindingClass::Srv, &srv), (BindingClass::Uav, &uav)] {
             for (i, r) in list.iter().enumerate() {
@@ -348,6 +513,26 @@ impl D3d12Compute {
                         };
                         d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
                     }
+                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
+                        // Typeless (R32) depth texture: read as R32_FLOAT.
+                        let t = r.info().texture.unwrap();
+                        let desc = if t.slices > 1 {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: t.slices, ..Default::default() } },
+                            }
+                        } else {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                            }
+                        };
+                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
+                    }
                     None => d.CreateShaderResourceView(&r.resource, None, handle),
                 },
                 BindingClass::Uav => match buffer {
@@ -367,6 +552,9 @@ impl D3d12Compute {
                             },
                         };
                         d.CreateUnorderedAccessView(&r.resource, None, Some(&desc), handle);
+                    }
+                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
+                        return Err(Error::Value("depth textures cannot be UAVs".into()));
                     }
                     None => d.CreateUnorderedAccessView(&r.resource, None, None, handle),
                 },
@@ -388,9 +576,18 @@ impl D3d12Compute {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
         let explicit = self.explicit.lock().unwrap().clone();
-        let state = |c: BindingClass| if c == BindingClass::Uav { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
-        let before: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, D3D12_RESOURCE_STATE_COMMON, state(*c))).collect();
-        let after: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, state(*c), D3D12_RESOURCE_STATE_COMMON)).collect();
+        let srv_state = if self.graphics.is_some() { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+        let state = |c: BindingClass| if c == BindingClass::Uav { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { srv_state };
+        let mut before: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, D3D12_RESOURCE_STATE_COMMON, state(*c))).collect();
+        let mut after: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, state(*c), D3D12_RESOURCE_STATE_COMMON)).collect();
+        if let Some(g) = &self.graphics {
+            let targets = g.rtv.iter().map(|r| (r, D3D12_RESOURCE_STATE_RENDER_TARGET)).chain(g.dsv.iter().map(|r| (r, D3D12_RESOURCE_STATE_DEPTH_WRITE)));
+            for (r, s) in targets {
+                before.push(transition(r, D3D12_RESOURCE_STATE_COMMON, s));
+                after.push(transition(r, s, D3D12_RESOURCE_STATE_COMMON));
+            }
+        }
+        let graphics = self.graphics.as_ref();
         self.logical.submit_async(|list| unsafe {
             if !before.is_empty() {
                 list.ResourceBarrier(&before);
@@ -400,14 +597,37 @@ impl D3d12Compute {
             if !heaps.is_empty() {
                 list.SetDescriptorHeaps(&heaps);
             }
-            list.SetComputeRootSignature(&self.root_signature);
-            let mut param = 0;
-            for heap in [&self.resources_heap, &self.samplers_heap].into_iter().flatten() {
-                list.SetComputeRootDescriptorTable(param, heap.GetGPUDescriptorHandleForHeapStart());
-                param += 1;
-            }
-            if !push.is_empty() {
-                list.SetComputeRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+            if let Some(g) = graphics {
+                list.SetGraphicsRootSignature(&self.root_signature);
+                let mut param = 0;
+                for heap in [&self.resources_heap, &self.samplers_heap].into_iter().flatten() {
+                    list.SetGraphicsRootDescriptorTable(param, heap.GetGPUDescriptorHandleForHeapStart());
+                    param += 1;
+                }
+                if !push.is_empty() {
+                    list.SetGraphicsRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                }
+                let rtvs = g.rtv_handles(&self.logical);
+                let dsv = g.dsv_handle();
+                list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    if rtvs.is_empty() { None } else { Some(rtvs.as_ptr()) },
+                    false,
+                    dsv.as_ref().map(|h| h as *const _),
+                );
+                list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: g.width as f32, Height: g.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: g.width as i32, bottom: g.height as i32 }]);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            } else {
+                list.SetComputeRootSignature(&self.root_signature);
+                let mut param = 0;
+                for heap in [&self.resources_heap, &self.samplers_heap].into_iter().flatten() {
+                    list.SetComputeRootDescriptorTable(param, heap.GetGPUDescriptorHandleForHeapStart());
+                    param += 1;
+                }
+                if !push.is_empty() {
+                    list.SetComputeRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                }
             }
             f(list);
             if !after.is_empty() {
@@ -463,6 +683,32 @@ impl ComputeImpl for D3d12Compute {
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         let _ = self.bindless;
+        self.write_view(class, index, as_d3d12(resource)?)
+    }
+}
+
+impl RasterizerImpl for D3d12Compute {
+    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let value = self.record(push, |list| unsafe { list.DrawInstanced(vertex_count, instance_count, first_vertex, first_instance) })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
+    }
+
+    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
+        let g = self.graphics.as_ref().unwrap();
+        let rtvs = g.rtv_handles(&self.logical);
+        let dsv = g.dsv_handle();
+        let value = self.record(&[], |list| unsafe {
+            for h in &rtvs {
+                list.ClearRenderTargetView(*h, &color, None);
+            }
+            if let Some(h) = dsv {
+                list.ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None);
+            }
+        })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.write_view(class, index, as_d3d12(resource)?)
     }
 }

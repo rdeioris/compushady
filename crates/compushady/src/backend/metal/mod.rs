@@ -1,6 +1,6 @@
 //! Metal backend (objc2-metal). Port of the legacy `metal.m`.
 //!
-//! Binding model (as the legacy backend, and as `compushady-shaders` lays out the MSL it
+//! Binding model (as the legacy backend, and as `compushady::shaders` lays out the MSL it
 //! generates): CBVs, then SRVs, then UAVs take sequential Metal *buffer* indices when they are
 //! buffers and sequential *texture* indices when they are textures (typed buffers are texture
 //! buffers); samplers take sequential sampler indices; push constants are `setBytes` at the

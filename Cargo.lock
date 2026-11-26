@@ -338,7 +338,6 @@ version = "1.0.0-alpha.1"
 dependencies = [
  "ash",
  "ash-window",
- "compushady-shaders",
  "drm",
  "libc",
  "libloading 0.9.1",
@@ -350,6 +349,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pollster",
  "raw-window-handle",
+ "spirv-cross2",
  "thiserror 2.0.21",
  "wgpu",
  "windows",
@@ -363,7 +363,6 @@ dependencies = [
  "android-activity",
  "android_logger",
  "compushady",
- "compushady-shaders",
  "log",
 ]
 
@@ -372,19 +371,6 @@ name = "compushady-capi"
 version = "1.0.0-alpha.1"
 dependencies = [
  "compushady",
- "compushady-shaders",
-]
-
-[[package]]
-name = "compushady-shaders"
-version = "1.0.0-alpha.1"
-dependencies = [
- "compushady",
- "libloading 0.9.1",
- "naga",
- "pollster",
- "spirv-cross2",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -392,7 +378,6 @@ name = "compushady-wasm"
 version = "1.0.0-alpha.1"
 dependencies = [
  "compushady",
- "compushady-shaders",
  "js-sys",
  "raw-window-handle",
  "wasm-bindgen",

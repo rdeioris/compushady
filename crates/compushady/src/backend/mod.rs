@@ -98,6 +98,9 @@ pub trait DeviceImpl: Send + Sync {
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>>;
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>>;
+    fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        Err(crate::Error::Unsupported(format!("graphics pipelines (Rasterizer) on the {} backend", self.backend().name())))
+    }
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }
@@ -235,6 +238,24 @@ pub trait ComputeImpl: Send + Sync {
     }
 }
 
+/// Targets and state of a graphics pipeline (validated by the core: same-size 2D textures,
+/// at most 8 render targets, a depth format for `dsv`).
+pub struct RasterizerDescImpl<'a> {
+    pub rtv: &'a [Arc<dyn ResourceImpl>],
+    pub dsv: Option<&'a Arc<dyn ResourceImpl>>,
+    pub bindings: ComputeDescImpl<'a>,
+    pub wireframe: bool,
+    pub ccw: bool,
+}
+
+pub trait RasterizerImpl: Send + Sync {
+    /// Queue a draw of a triangle list (no vertex buffers: vertex shaders use SV_VertexID).
+    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>>;
+    /// Queue a clear of the render targets to `color` and of the depth target to `depth`.
+    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>>;
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+}
+
 /// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.
 pub trait FenceImpl: Send + Sync {
     /// Non blocking: has the work completed?
@@ -262,6 +283,11 @@ impl FenceImpl for SignaledFence {
 
 /// Enumerate the devices of a backend.
 pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
+    // Device enumeration is serialized: NVIDIA's Vulkan driver (with the validation layer) can
+    // crash in vkGetPhysicalDeviceProperties2 when two threads enumerate the same instance at
+    // once (seen through wgpu's adapter enumeration). It runs once per program: no cost.
+    static DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serialized = DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
     let _ = options;
     match kind {
         #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]

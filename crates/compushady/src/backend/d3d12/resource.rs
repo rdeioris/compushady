@@ -3,7 +3,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Logical, dxgi_format, hr};
 use crate::backend::{HeapImpl, ResourceImpl, ResourceInfo, TileInfo};
@@ -79,6 +79,13 @@ unsafe impl Sync for D3d12Resource {}
 /// Borrow a COM pointer into a descriptor struct field without touching its refcount.
 pub(crate) fn weak(r: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
     unsafe { std::mem::transmute_copy(r) }
+}
+
+/// Whether `format` can be a render target on this device.
+fn supports_render_target(logical: &Logical, format: DXGI_FORMAT) -> bool {
+    let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    let ok = unsafe { logical.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut data as *mut _ as *mut _, std::mem::size_of_val(&data) as u32) };
+    ok.is_ok() && (data.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) != 0
 }
 
 /// Transition `resource` (all subresources) between two states.
@@ -213,10 +220,17 @@ impl D3d12Resource {
             TextureDimension::D2 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, desc.slices),
             TextureDimension::D3 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, desc.depth),
         };
-        let mut flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if !desc.sparse && !desc.format.is_depth() {
+        let depth = desc.format.is_depth();
+        // Depth textures are typeless (R32), so they can be both depth targets and SRVs
+        // (viewed as R32_FLOAT); they cannot be UAVs nor simultaneous-access.
+        let (format, resource_format) = if depth { (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS) } else { (format, format) };
+        let mut flags = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+        if !desc.sparse && !depth {
             // Lets COMMON textures be implicitly promoted to UNORDERED_ACCESS (and back).
             flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+            if desc.dimension != TextureDimension::D3 && supports_render_target(&logical, format) {
+                flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            }
         }
         let rdesc = D3D12_RESOURCE_DESC {
             Dimension: dimension,
@@ -225,7 +239,7 @@ impl D3d12Resource {
             Height: desc.height,
             DepthOrArraySize: depth_or_array as u16,
             MipLevels: 1,
-            Format: format,
+            Format: resource_format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: if desc.sparse { D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
             Flags: flags,

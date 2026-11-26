@@ -24,6 +24,9 @@ pub enum Error {
     /// The feature exists in compushady but not on this backend/device.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// A shader failed to compile (the message is the compiler's).
+    #[error("{0}")]
+    Compiler(String),
     /// A backend/driver failure.
     #[error("{0}")]
     Backend(String),

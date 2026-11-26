@@ -26,7 +26,7 @@ struct Surface {
 
 struct App {
     device: Device,
-    shader: ShaderBlob,
+    shader: Shader,
     surface: Option<Surface>,
     start: Instant,
     frames: u64,
@@ -121,7 +121,7 @@ fn main() -> Result<()> {
     let backend = arg("--backend").and_then(|b| BackendKind::from_name(&b)).unwrap_or_else(BackendKind::platform_default);
     let device = Device::best(backend)?;
     println!("{} on {}", backend.name(), device.info().name);
-    let shader = compushady_shaders::hlsl(SHADER, "main", "cs_6_0", device.shader_binary_type()).map_err(|e| Error::Value(e.to_string()))?;
+    let shader = shaders::hlsl(SHADER, "main", "cs_6_0");
     if args.iter().any(|a| a == "--kms") {
         return run_kms(&device, &shader, arg("--frames").and_then(|f| f.parse().ok()).unwrap_or(600));
     }
@@ -146,7 +146,7 @@ fn main() -> Result<()> {
 }
 
 /// Present straight to the display through DRM/KMS: no window system at all.
-fn run_kms(device: &Device, shader: &ShaderBlob, frames: u64) -> Result<()> {
+fn run_kms(device: &Device, shader: &Shader, frames: u64) -> Result<()> {
     use compushady::raw_window_handle::{DrmDisplayHandle, DrmWindowHandle, RawDisplayHandle, RawWindowHandle};
     // fd -1: the first DRM card with a connected output; plane 0: the CRTC's primary plane.
     let display = RawDisplayHandle::Drm(DrmDisplayHandle::new(-1));

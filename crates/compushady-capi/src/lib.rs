@@ -56,14 +56,15 @@ fn fail(e: cs::Error) -> i32 {
         cs::Error::Unsupported(_) => CS_ERROR_UNSUPPORTED,
         cs::Error::Backend(_) => CS_ERROR_BACKEND,
         cs::Error::UnknownBackend(_) => CS_ERROR_UNKNOWN_BACKEND,
+        cs::Error::Compiler(_) => CS_ERROR_COMPILER,
     };
     set_error(code, e.to_string())
 }
 
-fn fail_shader(e: compushady_shaders::Error) -> i32 {
+fn fail_shader(e: cs::Error) -> i32 {
     match e {
-        compushady_shaders::Error::Compiler(m) => set_error(CS_ERROR_COMPILER, m),
-        compushady_shaders::Error::Unsupported(m) => set_error(CS_ERROR_UNSUPPORTED, m),
+        cs::Error::Compiler(m) => set_error(CS_ERROR_COMPILER, m),
+        other => fail(other),
     }
 }
 
@@ -674,7 +675,7 @@ pub struct CsShader {
     entry: CString,
 }
 
-unsafe fn shader_out(shader: *mut *mut CsShader, r: compushady_shaders::Result<cs::ShaderBlob>) -> Result<(), i32> {
+unsafe fn shader_out(shader: *mut *mut CsShader, r: cs::Result<cs::ShaderBlob>) -> Result<(), i32> {
     let blob = r.map_err(fail_shader)?;
     let entry = CString::new(blob.entry_point.clone().unwrap_or_default()).unwrap_or_default();
     unsafe { out(shader, CsShader { blob, entry }) }
@@ -686,7 +687,7 @@ pub unsafe extern "C" fn cs_compile_hlsl(source: *const c_char, entry_point: *co
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e, tg) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
-        unsafe { shader_out(shader, compushady_shaders::hlsl(s, e, tg, t)) }
+        unsafe { shader_out(shader, cs::shaders::compile_hlsl(s, e, tg, t)) }
     })
 }
 
@@ -695,7 +696,7 @@ pub unsafe extern "C" fn cs_compile_wgsl(source: *const c_char, entry_point: *co
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
-        unsafe { shader_out(shader, compushady_shaders::wgsl(s, e, t)) }
+        unsafe { shader_out(shader, cs::shaders::compile_wgsl(s, e, t)) }
     })
 }
 
@@ -704,7 +705,7 @@ pub unsafe extern "C" fn cs_compile_glsl(source: *const c_char, entry_point: *co
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
-        unsafe { shader_out(shader, compushady_shaders::glsl(s, e, t)) }
+        unsafe { shader_out(shader, cs::shaders::compile_glsl(s, e, t)) }
     })
 }
 

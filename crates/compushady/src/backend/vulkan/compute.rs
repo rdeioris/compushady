@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
-use super::resource::{Kind, VulkanResource};
+use super::resource::{Kind, VulkanResource, aspect, range};
 use super::{Logical, VulkanFence, vkerr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::types::SPIRV_RESOURCE_HEAP_BINDING;
 use crate::{Error, Result};
@@ -60,7 +60,8 @@ impl SamplerImpl for VulkanSampler {
 }
 
 /// Name of the first GLCompute `OpEntryPoint` of a SPIR-V module.
-pub fn spirv_entry_point(words: &[u32]) -> Option<String> {
+/// Name of the first `OpEntryPoint` of an execution model (0 vertex, 4 fragment, 5 compute).
+pub fn spirv_entry_point_of(words: &[u32], model: u32) -> Option<String> {
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return None;
     }
@@ -71,7 +72,7 @@ pub fn spirv_entry_point(words: &[u32]) -> Option<String> {
         if size == 0 {
             return None;
         }
-        if opcode == 15 && offset + size <= words.len() && words[offset + 1] == 5 && size > 3 {
+        if opcode == 15 && offset + size <= words.len() && words[offset + 1] == model && size > 3 {
             let bytes: Vec<u8> = words[offset + 3..offset + size].iter().flat_map(|w| w.to_le_bytes()).collect();
             let end = bytes.iter().position(|b| *b == 0)?;
             return String::from_utf8(bytes[..end].to_vec()).ok();
@@ -231,7 +232,7 @@ fn descriptor_type(r: &VulkanResource, class: BindingClass) -> vk::DescriptorTyp
 
 pub struct VulkanCompute {
     logical: Arc<Logical>,
-    module: vk::ShaderModule,
+    modules: Vec<vk::ShaderModule>,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
@@ -241,6 +242,19 @@ pub struct VulkanCompute {
     bindless: u32,
     /// Descriptor type per binding (non-bindless pipelines must keep types stable).
     types: Mutex<HashMap<u32, vk::DescriptorType>>,
+    /// Stages that see descriptors and push constants.
+    stages: vk::ShaderStageFlags,
+    /// Render pass and targets of a graphics pipeline (Rasterizer).
+    graphics: Option<Graphics>,
+}
+
+struct Graphics {
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    width: u32,
+    height: u32,
+    rtv: Vec<(vk::Image, vk::Format)>,
+    dsv: Option<(vk::Image, vk::Format)>,
 }
 
 /// Types a bindless SRV/UAV slot can hold. One union list is used for every slot: drivers and
@@ -257,20 +271,188 @@ const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
 
 impl VulkanCompute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
-        if shader.binary_type != ShaderBinaryType::Spirv {
-            return Err(Error::Value(format!("the vulkan backend expects SPIR-V shaders, got {:?}", shader.binary_type)));
+        Self::build(logical, &[(shader, vk::ShaderStageFlags::COMPUTE)], desc, None, |d, layout, stages| {
+            unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stages[0]).layout(layout)], None) }
+                .map(|p| p[0])
+                .map_err(|(_, e)| Error::Value(format!("Unable to create Compute Pipeline: {e}")))
+        })
+    }
+
+    /// A graphics pipeline: VS + PS, triangle lists, no vertex input. The viewport has a
+    /// negative height, so clip space is y-up as in D3D (and the same HLSL works everywhere).
+    pub fn new_graphics(logical: Arc<Logical>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+        let rtv: Vec<&VulkanResource> = desc.rtv.iter().map(as_vk).collect::<Result<_>>()?;
+        let dsv: Option<&VulkanResource> = desc.dsv.map(as_vk).transpose()?;
+        let image = |r: &VulkanResource| match r.kind {
+            Kind::Image { image, view, format, .. } => Ok((image, view, format)),
+            _ => Err(Error::Value("render and depth targets must be textures".into())),
+        };
+        let rtv: Vec<_> = rtv.iter().map(|r| image(r)).collect::<Result<_>>()?;
+        let dsv = dsv.map(image).transpose()?;
+        for (_, _, format) in &rtv {
+            if aspect(*format) != vk::ImageAspectFlags::COLOR || !logical.format_features(*format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+                return Err(Error::Value(format!("{format:?} cannot be a render target")));
+            }
+        }
+        let first = desc.rtv.first().or(desc.dsv).unwrap();
+        let (width, height) = (first.info().width(), first.info().height());
+
+        let d = &logical.device;
+        let general = vk::ImageLayout::GENERAL;
+        let mut attachments: Vec<vk::AttachmentDescription> = rtv
+            .iter()
+            .map(|(_, _, format)| {
+                vk::AttachmentDescription::default()
+                    .format(*format)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(general)
+                    .final_layout(general)
+            })
+            .collect();
+        let color_refs: Vec<_> = (0..rtv.len() as u32).map(|i| vk::AttachmentReference { attachment: i, layout: general }).collect();
+        let depth_ref = vk::AttachmentReference { attachment: rtv.len() as u32, layout: general };
+        if let Some((_, _, format)) = dsv {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(format)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(general)
+                    .final_layout(general),
+            );
+        }
+        let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_refs);
+        if dsv.is_some() {
+            subpass = subpass.depth_stencil_attachment(&depth_ref);
+        }
+        let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+        let dependencies = [
+            vk::SubpassDependency {
+                src_subpass: vk::SUBPASS_EXTERNAL,
+                dst_subpass: 0,
+                src_stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
+                dst_stage_mask: vk::PipelineStageFlags::ALL_GRAPHICS,
+                src_access_mask: vk::AccessFlags::MEMORY_WRITE,
+                dst_access_mask: all,
+                dependency_flags: vk::DependencyFlags::empty(),
+            },
+            vk::SubpassDependency {
+                src_subpass: 0,
+                dst_subpass: vk::SUBPASS_EXTERNAL,
+                src_stage_mask: vk::PipelineStageFlags::ALL_GRAPHICS,
+                dst_stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
+                src_access_mask: vk::AccessFlags::MEMORY_WRITE,
+                dst_access_mask: all,
+                dependency_flags: vk::DependencyFlags::empty(),
+            },
+        ];
+        let subpasses = [subpass];
+        let render_pass = unsafe {
+            d.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None)
+        }
+        .map_err(|e| Error::Value(format!("Unable to create Render Pass: {e}")))?;
+        let views: Vec<vk::ImageView> = rtv.iter().map(|t| t.1).chain(dsv.iter().map(|t| t.1)).collect();
+        let framebuffer = match unsafe {
+            d.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(render_pass).attachments(&views).width(width).height(height).layers(1), None)
+        } {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { d.destroy_render_pass(render_pass, None) };
+                return Err(Error::Value(format!("Unable to create Framebuffer: {e}")));
+            }
+        };
+        let graphics = Graphics {
+            render_pass,
+            framebuffer,
+            width,
+            height,
+            rtv: rtv.iter().map(|t| (t.0, t.2)).collect(),
+            dsv: dsv.map(|t| (t.0, t.2)),
+        };
+        let color_count = rtv.len();
+        let has_depth = dsv.is_some();
+        let (wireframe, ccw) = (desc.wireframe, desc.ccw);
+        let stages = [(vs, vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)];
+        let result = Self::build(logical.clone(), &stages, &desc.bindings, Some(graphics), |d, layout, stages| {
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewports = [vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }];
+            let scissors = [vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } }];
+            let viewport = vk::PipelineViewportStateCreateInfo::default().viewports(&viewports).scissors(&scissors);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(if wireframe { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+                .cull_mode(vk::CullModeFlags::BACK)
+                .front_face(if ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(has_depth)
+                .depth_write_enable(has_depth)
+                .depth_compare_op(vk::CompareOp::LESS);
+            let blend_attachments = vec![vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA); color_count];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth)
+                .color_blend_state(&blend)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
+                .map(|p| p[0])
+                .map_err(|(_, e)| Error::Value(format!("Unable to create Graphics Pipeline: {e}")))
+        });
+        if result.is_err() {
+            unsafe {
+                d.destroy_framebuffer(framebuffer, None);
+                d.destroy_render_pass(render_pass, None);
+            }
+        }
+        result
+    }
+
+    fn build(
+        logical: Arc<Logical>,
+        shaders: &[(&ShaderBlob, vk::ShaderStageFlags)],
+        desc: &ComputeDescImpl<'_>,
+        graphics: Option<Graphics>,
+        pipeline: impl FnOnce(&ash::Device, vk::PipelineLayout, &[vk::PipelineShaderStageCreateInfo]) -> Result<vk::Pipeline>,
+    ) -> Result<Self> {
+        let mut sources = Vec::new();
+        for (shader, stage) in shaders {
+            if shader.binary_type != ShaderBinaryType::Spirv {
+                return Err(Error::Value(format!("the vulkan backend expects SPIR-V shaders, got {:?}", shader.binary_type)));
+            }
+            if shader.code.len() % 4 != 0 {
+                return Err(Error::Value("Invalid SPIR-V Shader (size not a multiple of 4)".into()));
+            }
+            let words: Vec<u32> = shader.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let model = match *stage {
+                vk::ShaderStageFlags::VERTEX => 0,
+                vk::ShaderStageFlags::FRAGMENT => 4,
+                _ => 5,
+            };
+            let entry = match &shader.entry_point {
+                Some(e) => e.clone(),
+                None => spirv_entry_point_of(&words, model).ok_or_else(|| Error::Value(format!("Invalid SPIR-V Shader, expected a {stage:?} OpEntryPoint")))?,
+            };
+            sources.push((words, entry, *stage));
         }
         if desc.bindless > 0 && !logical.bindless {
             return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
         }
-        if shader.code.len() % 4 != 0 {
-            return Err(Error::Value("Invalid SPIR-V Shader (size not a multiple of 4)".into()));
-        }
-        let mut words: Vec<u32> = shader.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let entry = match &shader.entry_point {
-            Some(e) => e.clone(),
-            None => spirv_entry_point(&words).ok_or_else(|| Error::Value("Invalid SPIR-V Shader, expected a GLCompute OpEntryPoint".into()))?,
-        };
 
         let cbv: Vec<&VulkanResource> = desc.cbv.iter().map(as_vk).collect::<Result<_>>()?;
         let srv: Vec<&VulkanResource> = desc.srv.iter().map(as_vk).collect::<Result<_>>()?;
@@ -281,7 +463,7 @@ impl VulkanCompute {
             .map(|s| s.as_any().downcast_ref::<VulkanSampler>().ok_or_else(|| Error::Value("Expected a vulkan Sampler object".into())))
             .collect::<Result<_>>()?;
 
-        let stage = vk::ShaderStageFlags::COMPUTE;
+        let stage = if graphics.is_some() { vk::ShaderStageFlags::ALL_GRAPHICS } else { vk::ShaderStageFlags::COMPUTE };
         let mut bindings = Vec::new();
         let mut flags = Vec::new();
         let mut mutable_lists = Vec::new();
@@ -338,23 +520,25 @@ impl VulkanCompute {
 
         // Storage images take the format of the texture bound to them, whatever the compiler
         // inferred (old DXC: Rgba32f for RWTexture2D<float4>); drivers do not convert.
-        if desc.bindless == 0 {
-            for (i, r) in uav.iter().enumerate() {
-                if let Kind::Image { format, .. } = r.kind {
-                    if let Some(patched) = patch_storage_format(&words, BindingClass::Uav.spirv_base() + i as u32, format, logical.features.shader_storage_image_read_without_format != 0) {
-                        words = patched;
+        for (words, _, _) in sources.iter_mut() {
+            if desc.bindless == 0 {
+                for (i, r) in uav.iter().enumerate() {
+                    if let Kind::Image { format, .. } = r.kind {
+                        if let Some(patched) = patch_storage_format(words, BindingClass::Uav.spirv_base() + i as u32, format, logical.features.shader_storage_image_read_without_format != 0) {
+                            *words = patched;
+                        }
                     }
                 }
             }
-        }
 
         // BGRA8 storage images need NonReadable when the device cannot read unknown formats.
-        if logical.features.shader_storage_image_read_without_format == 0 {
-            for (i, r) in uav.iter().enumerate() {
-                if let Kind::Image { format, .. } = r.kind {
-                    if format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB {
-                        if let Some(patched) = patch_non_readable(&words, BindingClass::Uav.spirv_base() + i as u32) {
-                            words = patched;
+            if logical.features.shader_storage_image_read_without_format == 0 {
+                for (i, r) in uav.iter().enumerate() {
+                    if let Kind::Image { format, .. } = r.kind {
+                        if format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB {
+                            if let Some(patched) = patch_non_readable(words, BindingClass::Uav.spirv_base() + i as u32) {
+                                *words = patched;
+                            }
                         }
                     }
                 }
@@ -362,8 +546,18 @@ impl VulkanCompute {
         }
 
         let d = &logical.device;
-        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
-            .map_err(|e| Error::Value(format!("Unable to create Shader Module: {e}")))?;
+        let mut modules = Vec::new();
+        for (words, _, _) in &sources {
+            match unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) } {
+                Ok(m) => modules.push(m),
+                Err(e) => {
+                    for m in modules {
+                        unsafe { d.destroy_shader_module(m, None) };
+                    }
+                    return Err(Error::Value(format!("Unable to create Shader Module: {e}")));
+                }
+            }
+        }
 
         let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         let mut mutable_info = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&mutable_lists);
@@ -398,14 +592,28 @@ impl VulkanCompute {
             pl_info = pl_info.push_constant_ranges(&ranges);
         }
         let layout = unsafe { d.create_pipeline_layout(&pl_info, None) }.map_err(vkerr)?;
-        let entry_c = CString::new(entry).map_err(|_| Error::Value("invalid entry point".into()))?;
-        let stage_info = vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(&entry_c);
-        let pipeline = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage_info).layout(layout)], None) }
-            .map_err(|(_, e)| Error::Value(format!("Unable to create Compute Pipeline: {e}")))?[0];
+        let names: Vec<CString> = sources.iter().map(|(_, e, _)| CString::new(e.as_str())).collect::<std::result::Result<_, _>>().map_err(|_| Error::Value("invalid entry point".into()))?;
+        let stage_infos: Vec<_> =
+            sources.iter().zip(&modules).zip(&names).map(|(((_, _, s), m), n)| vk::PipelineShaderStageCreateInfo::default().stage(*s).module(*m).name(n)).collect();
+        let pipeline = pipeline(d, layout, &stage_infos);
+        let pipeline = match pipeline {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    d.destroy_pipeline_layout(layout, None);
+                    d.destroy_descriptor_pool(pool, None);
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    for m in modules {
+                        d.destroy_shader_module(m, None);
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         let compute = Self {
             logical: logical.clone(),
-            module,
+            modules,
             set_layout,
             pool,
             set,
@@ -414,6 +622,8 @@ impl VulkanCompute {
             push_size: desc.push_size,
             bindless: desc.bindless,
             types: Mutex::new(types),
+            stages: stage,
+            graphics,
         };
         for (class, list) in [(BindingClass::Cbv, &cbv), (BindingClass::Srv, &srv), (BindingClass::Uav, &uav)] {
             for (i, r) in list.iter().enumerate() {
@@ -479,11 +689,12 @@ impl VulkanCompute {
 
     /// Record and submit; returns the timeline value of the work (see `Logical::submit_async`).
     fn record(&self, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
+        let point = if self.graphics.is_some() { vk::PipelineBindPoint::GRAPHICS } else { vk::PipelineBindPoint::COMPUTE };
         self.logical.submit_async(|d, cmd| unsafe {
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+            d.cmd_bind_pipeline(cmd, point, self.pipeline);
+            d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[self.set], &[]);
             if !push.is_empty() && self.push_size > 0 {
-                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+                d.cmd_push_constants(cmd, self.layout, self.stages, 0, push);
             }
             f(d, cmd);
         })
@@ -499,7 +710,13 @@ impl Drop for VulkanCompute {
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
-            d.destroy_shader_module(self.module, None);
+            for m in &self.modules {
+                d.destroy_shader_module(*m, None);
+            }
+            if let Some(g) = &self.graphics {
+                d.destroy_framebuffer(g.framebuffer, None);
+                d.destroy_render_pass(g.render_pass, None);
+            }
         }
     }
 }
@@ -533,6 +750,41 @@ impl ComputeImpl for VulkanCompute {
     }
 }
 
+impl RasterizerImpl for VulkanCompute {
+    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let g = self.graphics.as_ref().unwrap();
+        let value = self.record(push, |d, cmd| unsafe {
+            let begin = vk::RenderPassBeginInfo::default()
+                .render_pass(g.render_pass)
+                .framebuffer(g.framebuffer)
+                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
+            d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
+            d.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
+            d.cmd_end_render_pass(cmd);
+        })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
+    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
+        let g = self.graphics.as_ref().unwrap();
+        let value = self.logical.submit_async(|d, cmd| unsafe {
+            for (image, format) in &g.rtv {
+                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: color }, &[range(*format, 0, vk::REMAINING_ARRAY_LAYERS)]);
+            }
+            if let Some((image, format)) = g.dsv {
+                d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range(format, 0, vk::REMAINING_ARRAY_LAYERS)]);
+            }
+        })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        let r = as_vk(resource)?;
+        self.logical.wait_idle();
+        self.write_descriptor(class, index, r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +795,6 @@ mod tests {
         let mut words = vec![0x0723_0203, 0x0001_0000, 0, 2, 0];
         let name = u32::from_le_bytes(*b"main");
         words.extend_from_slice(&[(5 << 16) | 15, 5, 1, name, 0]);
-        assert_eq!(spirv_entry_point(&words).as_deref(), Some("main"));
+        assert_eq!(spirv_entry_point_of(&words, 5).as_deref(), Some("main"));
     }
 }

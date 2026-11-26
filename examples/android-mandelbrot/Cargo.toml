@@ -18,5 +18,4 @@ log.workspace = true
 
 [build-dependencies]
 # HLSL -> SPIR-V happens on the host at build time (DXC has no Android build yet).
-compushady = { workspace = true }
-compushady-shaders = { workspace = true, features = ["dxc"] }
+compushady = { workspace = true, features = ["dxc"] }

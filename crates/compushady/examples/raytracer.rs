@@ -54,7 +54,7 @@ struct Surface {
 
 struct App {
     device: Device,
-    shader: ShaderBlob,
+    shader: Shader,
     size: (u32, u32),
     surface: Option<Surface>,
     start: Instant,
@@ -172,7 +172,7 @@ fn main() -> Result<()> {
         .unwrap_or((1280, 720));
     let device = Device::best(backend)?;
     println!("Mandelbulb Observatory: {} on {}", backend.name(), device.info().name);
-    let shader = compushady_shaders::hlsl(SHADER, "main", "cs_6_0", device.shader_binary_type()).map_err(|e| Error::Value(e.to_string()))?;
+    let shader = shaders::hlsl(SHADER, "main", "cs_6_0");
     let mut app = App {
         device,
         shader,

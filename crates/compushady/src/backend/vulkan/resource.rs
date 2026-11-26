@@ -215,6 +215,17 @@ impl VulkanResource {
             TextureDimension::D3 => (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D),
         };
         let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
+        let features = logical.format_features(format);
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        if desc.format.is_depth() {
+            // Depth textures: depth targets and SRVs (no storage).
+            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        } else {
+            usage |= vk::ImageUsageFlags::STORAGE;
+            if !desc.sparse && desc.dimension != TextureDimension::D3 && features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            }
+        }
         let mut info = vk::ImageCreateInfo::default()
             .image_type(image_type)
             .format(format)
@@ -223,7 +234,7 @@ impl VulkanResource {
             .array_layers(desc.slices)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         if desc.sparse {
@@ -277,7 +288,7 @@ impl VulkanResource {
                     .image(image)
                     .view_type(view_type)
                     .format(format)
-                    .subresource_range(color_range(0, desc.slices)),
+                    .subresource_range(range(format, 0, desc.slices)),
                 None,
             )
         }
@@ -290,7 +301,7 @@ impl VulkanResource {
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .subresource_range(color_range(0, desc.slices));
+                .subresource_range(range(format, 0, desc.slices));
             d.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -333,18 +344,31 @@ pub(crate) fn color_range(base_layer: u32, layers: u32) -> vk::ImageSubresourceR
         .layer_count(layers)
 }
 
-fn layers(slice: u32) -> vk::ImageSubresourceLayers {
-    vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(0).base_array_layer(slice).layer_count(1)
+/// Aspect of the images of `format` (depth formats: DEPTH).
+pub(crate) fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    match format {
+        vk::Format::D32_SFLOAT | vk::Format::D16_UNORM | vk::Format::X8_D24_UNORM_PACK32 => vk::ImageAspectFlags::DEPTH,
+        _ => vk::ImageAspectFlags::COLOR,
+    }
 }
 
-fn transition(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, slice: u32, from: vk::ImageLayout, to: vk::ImageLayout) {
+pub(crate) fn range(format: vk::Format, base_layer: u32, layers: u32) -> vk::ImageSubresourceRange {
+    color_range(base_layer, layers).aspect_mask(aspect(format))
+}
+
+fn layers(format: vk::Format, slice: u32) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default().aspect_mask(aspect(format)).mip_level(0).base_array_layer(slice).layer_count(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transition(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, format: vk::Format, slice: u32, from: vk::ImageLayout, to: vk::ImageLayout) {
     let barrier = vk::ImageMemoryBarrier::default()
         .image(image)
         .old_layout(from)
         .new_layout(to)
         .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-        .subresource_range(color_range(slice, 1));
+        .subresource_range(range(format, slice, 1));
     unsafe {
         d.cmd_pipeline_barrier(
             cmd,
@@ -413,35 +437,35 @@ impl ResourceImpl for VulkanResource {
                 (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
                     d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
                 }
-                (ResolvedCopy::BufferToTexture { src_offset, dst_slice }, Kind::Buffer { buffer, .. }, Kind::Image { image, extent, .. }) => {
-                    transition(d, cmd, *image, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                    let region = vk::BufferImageCopy::default().buffer_offset(src_offset).image_subresource(layers(dst_slice)).image_extent(*extent);
+                (ResolvedCopy::BufferToTexture { src_offset, dst_slice }, Kind::Buffer { buffer, .. }, Kind::Image { image, extent, format, .. }) => {
+                    transition(d, cmd, *image, *format, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let region = vk::BufferImageCopy::default().buffer_offset(src_offset).image_subresource(layers(*format, dst_slice)).image_extent(*extent);
                     d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-                    transition(d, cmd, *image, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                    transition(d, cmd, *image, *format, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
-                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice }, Kind::Image { image, extent, .. }, Kind::Buffer { buffer, .. }) => {
-                    transition(d, cmd, *image, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                    let region = vk::BufferImageCopy::default().buffer_offset(dst_offset).image_subresource(layers(src_slice)).image_extent(*extent);
+                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice }, Kind::Image { image, extent, format, .. }, Kind::Buffer { buffer, .. }) => {
+                    transition(d, cmd, *image, *format, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    let region = vk::BufferImageCopy::default().buffer_offset(dst_offset).image_subresource(layers(*format, src_slice)).image_extent(*extent);
                     d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
-                    transition(d, cmd, *image, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                    transition(d, cmd, *image, *format, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
-                (ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice }, Kind::Image { image: s, .. }, Kind::Image { image: t, .. }) => {
+                (ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice }, Kind::Image { image: s, format: sf, .. }, Kind::Image { image: t, format: tf, .. }) => {
                     let same = s == t;
-                    transition(d, cmd, *s, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    transition(d, cmd, *s, *sf, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                     if !(same && src_slice == dst_slice) {
-                        transition(d, cmd, *t, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                        transition(d, cmd, *t, *tf, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                     }
                     let dst_layout = if same && src_slice == dst_slice { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
                     let region = vk::ImageCopy::default()
-                        .src_subresource(layers(src_slice))
+                        .src_subresource(layers(*sf, src_slice))
                         .src_offset(vk::Offset3D { x: src[0] as i32, y: src[1] as i32, z: src[2] as i32 })
-                        .dst_subresource(layers(dst_slice))
+                        .dst_subresource(layers(*tf, dst_slice))
                         .dst_offset(vk::Offset3D { x: to[0] as i32, y: to[1] as i32, z: to[2] as i32 })
                         .extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
                     d.cmd_copy_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, dst_layout, &[region]);
-                    transition(d, cmd, *s, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                    transition(d, cmd, *s, *sf, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
                     if !(same && src_slice == dst_slice) {
-                        transition(d, cmd, *t, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                        transition(d, cmd, *t, *tf, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                     }
                 }
                 _ => unreachable!("resolve_copy guarantees matching kinds"),

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/compushady", "crates/compushady-shaders", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot"]
+members = ["crates/compushady", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot"]
 
 [workspace.package]
 version = "1.0.0-alpha.1"
@@ -13,7 +13,6 @@ homepage = "https://github.com/rdeioris/compushady"
 
 [workspace.dependencies]
 compushady = { path = "crates/compushady", version = "1.0.0-alpha.1", default-features = false }
-compushady-shaders = { path = "crates/compushady-shaders", version = "1.0.0-alpha.1", default-features = false }
 # Same majors as shadewire, so naga modules and wgpu types are shared.
 naga = { version = "30", features = ["wgsl-in", "glsl-in", "spv-in", "spv-out", "hlsl-out", "msl-out", "wgsl-out"] }
 wgpu = { version = "30", default-features = false }

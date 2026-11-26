@@ -17,7 +17,7 @@ fn main() {
         unsafe { std::env::set_var("COMPUSHADY_DXC_PATH", dxc) };
     }
     let source = std::fs::read_to_string("src/mandelbrot.hlsl").unwrap();
-    let blob = compushady_shaders::hlsl(&source, "main", "cs_6_0", compushady::ShaderBinaryType::Spirv)
+    let blob = compushady::shaders::compile_hlsl(&source, "main", "cs_6_0", compushady::ShaderBinaryType::Spirv)
         .unwrap_or_else(|e| panic!("HLSL compilation failed (run scripts/fetch_dxc.py or set COMPUSHADY_DXC_PATH): {e}"));
     std::fs::write(out, blob.code).unwrap();
 }

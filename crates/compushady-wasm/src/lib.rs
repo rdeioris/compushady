@@ -149,13 +149,13 @@ impl Device {
 
     #[wasm_bindgen(js_name = compileWgsl)]
     pub fn compile_wgsl(&self, source: &str, entry_point: &str) -> Result<Shader, JsError> {
-        let blob = compushady_shaders::wgsl(source, entry_point, self.inner.shader_binary_type()).map_err(js_err)?;
+        let blob = cs::shaders::compile_wgsl(source, entry_point, self.inner.shader_binary_type()).map_err(js_err)?;
         Ok(Shader { blob })
     }
 
     #[wasm_bindgen(js_name = compileGlsl)]
     pub fn compile_glsl(&self, source: &str, entry_point: &str) -> Result<Shader, JsError> {
-        let blob = compushady_shaders::glsl(source, entry_point, self.inner.shader_binary_type()).map_err(js_err)?;
+        let blob = cs::shaders::compile_glsl(source, entry_point, self.inner.shader_binary_type()).map_err(js_err)?;
         Ok(Shader { blob })
     }
 }

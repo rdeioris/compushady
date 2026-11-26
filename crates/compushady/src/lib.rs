@@ -18,6 +18,8 @@ mod copy;
 mod error;
 mod fence;
 pub mod format;
+mod rasterizer;
+pub mod shaders;
 mod types;
 
 use std::sync::{Arc, Mutex};
@@ -29,6 +31,8 @@ pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
 pub use error::{Error, Result};
 pub use fence::{Fence, GpuFuture};
 pub use format::Format;
+pub use rasterizer::{Rasterizer, RasterizerDesc};
+pub use shaders::{Shader, ShaderSource};
 pub use types::*;
 
 /// A GPU.
@@ -166,7 +170,10 @@ impl Device {
         Ok(Sampler { inner: self.inner.create_sampler(&desc)? })
     }
 
-    pub fn create_compute(&self, shader: &ShaderBlob, desc: ComputeDesc<'_>) -> Result<Compute> {
+    /// A compute pipeline. `shader` is a [`Shader`] (compiled for this device, cached) or a
+    /// precompiled [`ShaderBlob`].
+    pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
+        let shader = &*shader.blob_for(self.shader_binary_type())?;
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
         }

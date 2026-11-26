@@ -13,7 +13,7 @@ keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
 categories = ["graphics", "rendering::graphics-api"]
 
 [features]
-default = ["vulkan", "d3d12", "metal", "wgpu", "kms"]
+default = ["vulkan", "d3d12", "metal", "wgpu", "kms", "dxc", "naga", "spirv-cross"]
 vulkan = ["dep:ash", "dep:ash-window"]
 # naga's WGSL/SPIR-V front ends are needed for reflection (wgpu leaves them out on the web).
 wgpu = ["dep:wgpu", "dep:pollster", "dep:naga"]
@@ -24,6 +24,13 @@ metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quar
 # Present straight to a display through DRM/KMS (no X11/Wayland), with GBM loaded at run time.
 # Only effective on Linux.
 kms = ["vulkan", "dep:drm", "dep:libc", "dep:libloading"]
+# Shader compilers (compushady::shaders). HLSL through DXC, loaded at run time:
+dxc = ["dep:libloading"]
+# WGSL and GLSL (and SPIR-V/HLSL/WGSL output) through naga:
+naga = ["dep:naga"]
+# SPIR-V -> MSL (Metal) and GLSL through SPIRV-Cross (built from source by the crate):
+# keeps typed buffers and the legacy Metal binding layout.
+spirv-cross = ["dep:spirv-cross2"]
 
 [dependencies]
 thiserror.workspace = true
@@ -32,6 +39,8 @@ raw-window-handle.workspace = true
 wgpu = { workspace = true, optional = true, features = ["wgsl", "spirv", "naga-ir", "std", "dx12", "metal", "vulkan", "webgpu"] }
 pollster = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }
+spirv-cross2 = { version = "0.7", optional = true, default-features = false, features = ["msl", "glsl"] }
 
 # Vulkan is not available in browsers.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -45,7 +54,6 @@ wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-a
 [target.'cfg(target_os = "linux")'.dependencies]
 drm = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
-libloading = { workspace = true, optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = { workspace = true, optional = true }
@@ -57,5 +65,4 @@ objc2-quartz-core = { workspace = true, optional = true }
 windows = { workspace = true, optional = true }
 
 [dev-dependencies]
-compushady-shaders = { workspace = true, features = ["dxc", "naga", "spirv-cross"] }
 winit = "0.30"

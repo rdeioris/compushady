@@ -1,0 +1,230 @@
+//! Shaders: HLSL (DXC), WGSL and GLSL (naga), MSL and precompiled blobs.
+//!
+//! The usual entry points return a [`Shader`]: the source, compiled for a device when a
+//! pipeline is created (and cached per binary format), so one `Shader` works on every backend:
+//!
+//! ```no_run
+//! # use compushady::*;
+//! # let device = Device::best(BackendKind::platform_default())?;
+//! # let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM))?;
+//! let shader = shaders::hlsl("RWTexture2D<float4> t : register(u0); [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) { t[id.xy] = 1; }", "main", "cs_6_0");
+//! let compute = device.create_compute(&shader, ComputeDesc { uav: &[&target], ..Default::default() })?;
+//! # Ok::<(), compushady::Error>(())
+//! ```
+//!
+//! [`Shader::compile`] (or `compile_hlsl` & co.) compiles eagerly, for a given
+//! [`ShaderBinaryType`]: to catch errors early, or offline (build scripts) where there is no
+//! device. Resources follow compushady's binding model (CBV `b#`, SRV `t#`, UAV `u#`, sampler
+//! `s#`; WGSL/GLSL resources are assigned to those slots in binding order).
+
+#[cfg(feature = "dxc")]
+pub mod dxc;
+#[cfg(feature = "naga")]
+pub mod naga_compile;
+#[cfg(feature = "spirv-cross")]
+pub mod spirv_cross_compile;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::{Error, Result, ShaderBinaryType, ShaderBlob};
+
+#[allow(dead_code)]
+fn unsupported(lang: &str, target: ShaderBinaryType) -> Error {
+    Error::Unsupported(format!("{lang} to {target:?} (not available in this build)"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    Hlsl { source: String, entry_point: String, profile: String },
+    Wgsl { source: String, entry_point: String },
+    Glsl { source: String, entry_point: String },
+    /// Already compiled (or MSL source): used as is, for its own binary format only.
+    Blob(ShaderBlob),
+}
+
+/// A shader as written: compiled for each device's binary format when first needed.
+#[derive(Clone)]
+pub struct Shader {
+    source: Arc<Source>,
+    cache: Arc<Mutex<HashMap<ShaderBinaryType, Arc<ShaderBlob>>>>,
+}
+
+impl std::fmt::Debug for Shader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &*self.source {
+            Source::Hlsl { entry_point, profile, .. } => format!("HLSL {entry_point} ({profile})"),
+            Source::Wgsl { entry_point, .. } => format!("WGSL {entry_point}"),
+            Source::Glsl { entry_point, .. } => format!("GLSL {entry_point}"),
+            Source::Blob(b) => format!("{:?} blob", b.binary_type),
+        };
+        f.debug_struct("Shader").field("source", &kind).finish()
+    }
+}
+
+impl Shader {
+    fn new(source: Source) -> Self {
+        Self { source: Arc::new(source), cache: Arc::default() }
+    }
+
+    /// The compiled blob for `target`, compiling it on first use.
+    pub fn compile(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
+        if let Some(blob) = self.cache.lock().unwrap().get(&target) {
+            return Ok(blob.clone());
+        }
+        let blob = Arc::new(match &*self.source {
+            Source::Hlsl { source, entry_point, profile } => compile_hlsl(source, entry_point, profile, target)?,
+            Source::Wgsl { source, entry_point } => compile_wgsl(source, entry_point, target)?,
+            Source::Glsl { source, entry_point } => compile_glsl(source, entry_point, target)?,
+            Source::Blob(b) if b.binary_type == target => b.clone(),
+            Source::Blob(b) => {
+                return Err(Error::Value(format!("this shader is a precompiled {:?} blob; the device needs {target:?}", b.binary_type)));
+            }
+        });
+        self.cache.lock().unwrap().insert(target, blob.clone());
+        Ok(blob)
+    }
+}
+
+impl From<ShaderBlob> for Shader {
+    fn from(blob: ShaderBlob) -> Self {
+        Shader::new(Source::Blob(blob))
+    }
+}
+
+/// Anything a pipeline can be created from: a [`Shader`] (compiled for the device) or a
+/// precompiled [`ShaderBlob`] (used as is).
+pub trait ShaderSource {
+    fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>>;
+}
+
+impl ShaderSource for Shader {
+    fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
+        self.compile(target)
+    }
+}
+
+impl ShaderSource for ShaderBlob {
+    fn blob_for(&self, _target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
+        // A backend that cannot take this format reports it at pipeline creation.
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// HLSL source: `profile` is a DXC target such as `cs_6_0` (stage and shader model).
+pub fn hlsl(source: impl Into<String>, entry_point: &str, profile: &str) -> Shader {
+    Shader::new(Source::Hlsl { source: source.into(), entry_point: entry_point.into(), profile: profile.into() })
+}
+
+/// WGSL source.
+pub fn wgsl(source: impl Into<String>, entry_point: &str) -> Shader {
+    Shader::new(Source::Wgsl { source: source.into(), entry_point: entry_point.into() })
+}
+
+/// GLSL compute shader source.
+pub fn glsl(source: impl Into<String>, entry_point: &str) -> Shader {
+    Shader::new(Source::Glsl { source: source.into(), entry_point: entry_point.into() })
+}
+
+/// Metal Shading Language source (Metal only); `workgroup_size` is its threadgroup size.
+pub fn msl(source: impl Into<String>, entry_point: &str, workgroup_size: [u32; 3]) -> Shader {
+    let source: String = source.into();
+    Shader::from(ShaderBlob { binary_type: ShaderBinaryType::Msl, code: source.into_bytes(), entry_point: Some(entry_point.into()), workgroup_size })
+}
+
+/// Precompiled SPIR-V (bindings in compushady's model).
+pub fn spirv(code: Vec<u8>) -> Shader {
+    Shader::from(ShaderBlob::spirv(code))
+}
+
+// ---------------------------------------------------------------- eager compilation
+
+/// Compile HLSL for `binary_type` now.
+pub fn compile_hlsl(source: &str, entry_point: &str, profile: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
+    #[cfg(feature = "dxc")]
+    {
+        let output = match binary_type {
+            ShaderBinaryType::Dxil => dxc::DxcOutput::Dxil,
+            ShaderBinaryType::Spirv => dxc::DxcOutput::Spirv,
+            // MSL and GLSL: through SPIR-V and SPIRV-Cross (as the legacy module did).
+            #[cfg(feature = "spirv-cross")]
+            ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {
+                let spirv = dxc::compile(source, entry_point, profile, dxc::DxcOutput::SpirvInferredFormats, &[])?;
+                return from_spirv(spirv, binary_type, "HLSL");
+            }
+            other => return Err(unsupported("HLSL", other)),
+        };
+        let code = dxc::compile(source, entry_point, profile, output, &[])?;
+        Ok(ShaderBlob { binary_type, code, entry_point: Some(entry_point.to_string()), workgroup_size: [0; 3] })
+    }
+    #[cfg(not(feature = "dxc"))]
+    {
+        let _ = (source, entry_point, profile);
+        Err(unsupported("HLSL", binary_type))
+    }
+}
+
+/// Compile WGSL for `binary_type` now.
+pub fn compile_wgsl(source: &str, entry_point: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
+    #[cfg(feature = "naga")]
+    {
+        from_module(naga_compile::parse_wgsl(source)?, entry_point, binary_type, "WGSL")
+    }
+    #[cfg(not(feature = "naga"))]
+    {
+        let _ = (source, entry_point);
+        Err(unsupported("WGSL", binary_type))
+    }
+}
+
+/// Compile a GLSL compute shader for `binary_type` now.
+pub fn compile_glsl(source: &str, entry_point: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
+    #[cfg(feature = "naga")]
+    {
+        from_module(naga_compile::parse_glsl(source)?, entry_point, binary_type, "GLSL")
+    }
+    #[cfg(not(feature = "naga"))]
+    {
+        let _ = (source, entry_point);
+        Err(unsupported("GLSL", binary_type))
+    }
+}
+
+/// SPIR-V in compushady's binding model to MSL (with entry point and threadgroup size) or GLSL.
+#[cfg(feature = "spirv-cross")]
+fn from_spirv(spirv: Vec<u8>, binary_type: ShaderBinaryType, lang: &str) -> Result<ShaderBlob> {
+    match binary_type {
+        ShaderBinaryType::Msl => {
+            let (msl, entry, workgroup_size) = spirv_cross_compile::to_msl(&spirv)?;
+            Ok(ShaderBlob { binary_type, code: msl.into_bytes(), entry_point: Some(entry), workgroup_size })
+        }
+        ShaderBinaryType::Glsl => {
+            let glsl = spirv_cross_compile::to_glsl(&spirv)?;
+            Ok(ShaderBlob { binary_type, code: glsl.into_bytes(), entry_point: None, workgroup_size: [0; 3] })
+        }
+        other => Err(unsupported(lang, other)),
+    }
+}
+
+#[cfg(feature = "naga")]
+fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderBinaryType, lang: &str) -> Result<ShaderBlob> {
+    naga_compile::remap_to_compushady(&mut module);
+    match binary_type {
+        ShaderBinaryType::Spirv => {
+            let (code, entry, workgroup_size) = naga_compile::to_spirv(&module, entry_point)?;
+            Ok(ShaderBlob { binary_type, code, entry_point: Some(entry), workgroup_size })
+        }
+        #[cfg(feature = "dxc")]
+        ShaderBinaryType::Dxil => {
+            let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl(&module, entry_point)?;
+            let code = dxc::compile(&hlsl, &entry, "cs_6_0", dxc::DxcOutput::Dxil, &[])?;
+            Ok(ShaderBlob { binary_type, code, entry_point: Some(entry), workgroup_size })
+        }
+        #[cfg(feature = "spirv-cross")]
+        ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {
+            let (spirv, _, _) = naga_compile::to_spirv(&module, entry_point)?;
+            from_spirv(spirv, binary_type, lang)
+        }
+        other => Err(unsupported(lang, other)),
+    }
+}

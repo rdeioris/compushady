@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Format, Result};
 
@@ -301,6 +301,9 @@ impl DeviceImpl for D3d12Device {
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::D3d12Compute::new(self.logical()?, shader, desc)?))
+    }
+    fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, vs, ps, desc)?))
     }
     unsafe fn create_swapchain(
         &self,

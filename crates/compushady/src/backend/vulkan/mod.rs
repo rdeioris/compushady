@@ -179,6 +179,8 @@ struct Inflight {
 /// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
 pub(crate) struct Logical {
     pub device: ash::Device,
+    pub instance: Arc<Instance>,
+    pub physical: vk::PhysicalDevice,
     pub queue: vk::Queue,
     pub queue_sparse: bool,
     pub pool: vk::CommandPool,
@@ -360,6 +362,8 @@ impl VulkanDevice {
             };
             Ok(Logical {
                 device,
+                instance: self.instance.clone(),
+                physical: self.physical,
                 queue,
                 queue_sparse,
                 pool,
@@ -426,6 +430,11 @@ impl Logical {
 
     /// Record with `f` and submit without waiting; returns the timeline value signaled when the
     /// work completes. Without timeline semaphores it runs synchronously (value 0).
+    /// Features of `format` with optimal tiling.
+    pub fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        unsafe { self.instance.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features
+    }
+
     pub fn submit_async(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
         let Some(timeline) = self.timeline else {
             self.submit(f)?;
@@ -594,6 +603,9 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
+    }
+    fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
+        Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, vs, ps, desc)?))
     }
     unsafe fn create_swapchain(
         &self,

@@ -1,10 +1,9 @@
 use compushady::*;
 
 fn devices() -> Vec<Device> {
-    BackendKind::available()
-        .into_iter()
-        .filter_map(|b| Device::best(b).ok())
-        .collect()
+    // COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal|wgpu restricts the tests to one backend.
+    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)).filter_map(|b| Device::best(b).ok()).collect()
 }
 
 #[test]

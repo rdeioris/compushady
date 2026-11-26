@@ -1,0 +1,157 @@
+//! Graphics pipelines: a vertex and a pixel shader drawing triangles into render targets
+//! (the `rasterizer2` API of the legacy module).
+//!
+//! There is no vertex input layout: vertex shaders fetch what they need from SRVs by
+//! `SV_VertexID` / `SV_InstanceID` (or generate it), as compute shaders do. Triangles are a
+//! list, back faces are culled (clockwise is front unless `ccw`), the viewport is the size of
+//! the render targets.
+
+use std::sync::{Arc, Mutex};
+
+use crate::backend::{self, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::fence::{Fence, GpuFuture};
+use crate::shaders::ShaderSource;
+use crate::{BindingClass, Device, Error, Resource, Result, Sampler, Texture};
+
+/// Targets, resources and state of a [`Rasterizer`].
+#[derive(Default, Clone, Copy)]
+pub struct RasterizerDesc<'a> {
+    /// Render targets (`SV_Target0..`), 2D textures of the same size (up to 8).
+    pub rtv: &'a [&'a Texture],
+    /// Optional depth target (a `D32_FLOAT` texture): depth testing (less) and writing.
+    pub dsv: Option<&'a Texture>,
+    pub cbv: &'a [&'a Resource],
+    pub srv: &'a [&'a Resource],
+    pub uav: &'a [&'a Resource],
+    pub samplers: &'a [&'a Sampler],
+    pub push_size: u32,
+    /// Draw triangle edges only.
+    pub wireframe: bool,
+    /// Counter-clockwise triangles are front facing.
+    pub ccw: bool,
+}
+
+/// A graphics pipeline with its targets and bound resources.
+pub struct Rasterizer {
+    inner: Arc<dyn RasterizerImpl>,
+    push_size: u32,
+    keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
+    _samplers: Vec<Arc<dyn SamplerImpl>>,
+}
+
+impl Device {
+    /// A graphics pipeline from a vertex and a pixel shader ([`Shader`](crate::Shader)s, compiled
+    /// for this device, or precompiled blobs).
+    pub fn create_rasterizer(&self, vs: &impl ShaderSource, ps: &impl ShaderSource, desc: RasterizerDesc<'_>) -> Result<Rasterizer> {
+        if desc.rtv.is_empty() && desc.dsv.is_none() {
+            return Err(Error::Value("a Rasterizer needs at least one render target or a depth target".into()));
+        }
+        if desc.rtv.len() > 8 {
+            return Err(Error::Value(format!("at most 8 render targets ({} given)", desc.rtv.len())));
+        }
+        if desc.push_size % 4 != 0 {
+            return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
+        }
+        let size = |t: &Texture| (t.info().width(), t.info().height());
+        let mut targets: Vec<&Texture> = desc.rtv.to_vec();
+        targets.extend(desc.dsv);
+        for t in &targets {
+            if t.info().texture.is_none() {
+                return Err(Error::Value("render and depth targets must be textures".into()));
+            }
+        }
+        if targets.iter().any(|t| size(t) != size(targets[0])) {
+            return Err(Error::Value("render and depth targets must have the same size".into()));
+        }
+        if let Some(d) = desc.dsv {
+            if !d.info().texture.is_some_and(|t| t.format.is_depth()) {
+                return Err(Error::Value("the depth target needs a depth format (D32_FLOAT)".into()));
+            }
+        }
+        let vs = vs.blob_for(self.shader_binary_type())?;
+        let ps = ps.blob_for(self.shader_binary_type())?;
+        let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();
+        let dsv = desc.dsv.map(|r| r.backend_impl().clone());
+        let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
+        let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
+        let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
+        let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
+        let inner = self.inner.create_rasterizer(
+            &vs,
+            &ps,
+            &backend::RasterizerDescImpl {
+                rtv: &rtv,
+                dsv: dsv.as_ref(),
+                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0 },
+                wireframe: desc.wireframe,
+                ccw: desc.ccw,
+            },
+        )?;
+        let mut keep = rtv;
+        keep.extend(dsv);
+        keep.extend(cbv);
+        keep.extend(srv);
+        keep.extend(uav);
+        Ok(Rasterizer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+    }
+}
+
+impl Rasterizer {
+    fn check_push(&self, push: &[u8]) -> Result<()> {
+        if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
+            return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
+        }
+        Ok(())
+    }
+
+    fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+        let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
+        v.extend(self.keep_alive.lock().unwrap().iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v.extend(self._samplers.iter().map(|s| Arc::new(s.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v
+    }
+
+    /// Draw `vertex_count` vertices (a triangle list) `instance_count` times and wait.
+    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
+        self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?.wait()
+    }
+
+    /// Queue a draw without waiting.
+    pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence> {
+        self.check_push(push)?;
+        let fence = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?;
+        Ok(Fence::new(fence, self.keep()))
+    }
+
+    /// `draw` as a future.
+    pub fn draw_async(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push))
+    }
+
+    /// Clear the render targets to `color` and the depth target to 1.0, then wait.
+    pub fn clear(&self, color: [f32; 4]) -> Result<()> {
+        self.clear_submit(color)?.wait()
+    }
+
+    /// Queue a clear without waiting.
+    pub fn clear_submit(&self, color: [f32; 4]) -> Result<Fence> {
+        let fence = self.inner.clear_submit(color, 1.0)?;
+        Ok(Fence::new(fence, self.keep()))
+    }
+
+    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Cbv, index, r)
+    }
+    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Srv, index, r)
+    }
+    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<()> {
+        self.bind(BindingClass::Uav, index, r)
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.inner.bind(class, index, r.backend_impl())?;
+        self.keep_alive.lock().unwrap().push(r.backend_impl().clone());
+        Ok(())
+    }
+}

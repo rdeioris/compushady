@@ -9,7 +9,7 @@ use naga::back::spv;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{AddressSpace, ImageClass, Module, ResourceBinding, ShaderStage, StorageAccess, TypeInner};
 
-use compushady::BindingClass;
+use crate::BindingClass;
 
 use crate::{Error, Result};
 

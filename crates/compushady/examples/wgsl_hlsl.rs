@@ -7,8 +7,8 @@ fn main() {
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) { textureStore(o, id.xy, textureSampleLevel(t, s, vec2<f32>(0.0), 0.0)); }"
             .to_string()
     });
-    let mut module = compushady_shaders::naga_compile::parse_wgsl(&src).unwrap();
-    compushady_shaders::naga_compile::remap_to_compushady(&mut module);
-    let (hlsl, entry, _) = compushady_shaders::naga_compile::to_hlsl(&module, "main").unwrap();
+    let mut module = compushady::shaders::naga_compile::parse_wgsl(&src).unwrap();
+    compushady::shaders::naga_compile::remap_to_compushady(&mut module);
+    let (hlsl, entry, _) = compushady::shaders::naga_compile::to_hlsl(&module, "main").unwrap();
     println!("// entry: {entry}\n{hlsl}");
 }

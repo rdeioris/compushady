@@ -1,10 +1,12 @@
 use compushady::*;
 
 fn devices() -> Vec<Device> {
-    BackendKind::available().into_iter().filter_map(|b| Device::best(b).ok()).collect()
+    // COMPUSHADY_TEST_BACKEND=vulkan|d3d12|metal|wgpu restricts the tests to one backend.
+    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)).filter_map(|b| Device::best(b).ok()).collect()
 }
 
-fn run_fill(device: &Device, shader: &ShaderBlob, stride: u32) -> Vec<u32> {
+fn run_fill(device: &Device, shader: &Shader, stride: u32) -> Vec<u32> {
     let uav = device.create_buffer(BufferDesc { size: 16, stride, ..Default::default() }).unwrap();
     let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
     let compute = device.create_compute(shader, ComputeDesc { uav: &[&uav], ..Default::default() }).unwrap();
@@ -16,32 +18,28 @@ fn run_fill(device: &Device, shader: &ShaderBlob, stride: u32) -> Vec<u32> {
 #[test]
 fn wgsl_fill() {
     for device in devices() {
-        let shader = compushady_shaders::wgsl(
+        let shader = shaders::wgsl(
             "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
              @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) { out[id.x] = id.x * 2u + 1u; }",
             "main",
-            device.shader_binary_type(),
-        )
-        .unwrap();
+        );
         assert_eq!(run_fill(&device, &shader, 4), vec![1, 3, 5, 7], "{:?}", device.backend());
     }
 }
 
 #[test]
 fn hlsl_fill() {
-    if !compushady_shaders::dxc::available() {
+    if !shaders::dxc::available() {
         eprintln!("DXC not available, skipping");
         return;
     }
     for device in devices() {
-        let shader = compushady_shaders::hlsl(
+        let shader = shaders::hlsl(
             "RWStructuredBuffer<uint> buf : register(u0);
              [numthreads(1,1,1)] void main(uint3 tid : SV_DispatchThreadID) { buf[tid.x] = tid.x + 10; }",
             "main",
             "cs_6_0",
-            device.shader_binary_type(),
-        )
-        .unwrap();
+        );
         assert_eq!(run_fill(&device, &shader, 4), vec![10, 11, 12, 13], "{:?}", device.backend());
     }
 }
@@ -51,13 +49,11 @@ fn hlsl_fill() {
 #[test]
 fn async_queue() {
     for device in devices() {
-        let shader = compushady_shaders::wgsl(
+        let shader = shaders::wgsl(
             "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
              @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) { out[id.x] += 1u; }",
             "main",
-            device.shader_binary_type(),
-        )
-        .unwrap();
+        );
         let uav = device.create_buffer(BufferDesc { size: 16, stride: 4, ..Default::default() }).unwrap();
         let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
         let compute = device.create_compute(&shader, ComputeDesc { uav: &[&uav], ..Default::default() }).unwrap();
