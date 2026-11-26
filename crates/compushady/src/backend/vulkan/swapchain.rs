@@ -292,7 +292,8 @@ impl SwapchainImpl for VulkanSwapchain {
             let presented = self.loader.queue_present(self.logical.queue, &present);
             d.wait_for_fences(&[self.logical.fence], true, u64::MAX).map_err(vkerr)?;
             d.reset_fences(&[self.logical.fence]).map_err(vkerr)?;
-            self.logical.wait_idle();
+            // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
+            let _ = d.queue_wait_idle(self.logical.queue);
             drop(cmd);
             match presented {
                 // SUBOPTIMAL is only a hint: Android reports it on every present when the
