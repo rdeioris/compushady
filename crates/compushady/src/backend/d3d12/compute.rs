@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
+use super::raytracing::D3d12AccelerationStructure;
 use super::resource::{D3d12Resource, transition};
 use super::{D3d12Fence, Logical, hr};
 use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
@@ -339,7 +340,11 @@ impl D3d12Compute {
             return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
         }
         let cbv: Vec<&D3d12Resource> = desc.cbv.iter().map(as_d3d12).collect::<Result<_>>()?;
-        let srv: Vec<&D3d12Resource> = desc.srv.iter().map(as_d3d12).collect::<Result<_>>()?;
+        for r in desc.srv.iter() {
+            if r.as_any().downcast_ref::<D3d12AccelerationStructure>().is_none() {
+                as_d3d12(r)?;
+            }
+        }
         let uav: Vec<&D3d12Resource> = desc.uav.iter().map(as_d3d12).collect::<Result<_>>()?;
         for r in &cbv {
             if !r.is_buffer() {
@@ -347,7 +352,7 @@ impl D3d12Compute {
             }
         }
 
-        let counts = if desc.bindless > 0 { [desc.bindless; 3] } else { [cbv.len() as u32, srv.len() as u32, uav.len() as u32] };
+        let counts = if desc.bindless > 0 { [desc.bindless; 3] } else { [cbv.len() as u32, desc.srv.len() as u32, uav.len() as u32] };
         let volatile = if desc.bindless > 0 { D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE } else { D3D12_DESCRIPTOR_RANGE_FLAG_NONE };
         let mut ranges = Vec::new();
         for (kind, n) in [(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, counts[0]), (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, counts[1]), (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, counts[2])] {
@@ -456,12 +461,44 @@ impl D3d12Compute {
             explicit: Mutex::new(Vec::new()),
             graphics,
         };
-        for (class, list) in [(BindingClass::Cbv, &cbv), (BindingClass::Srv, &srv), (BindingClass::Uav, &uav)] {
-            for (i, r) in list.iter().enumerate() {
-                compute.write_view(class, i as u32, r)?;
-            }
+        for (i, r) in cbv.iter().enumerate() {
+            compute.write_view(BindingClass::Cbv, i as u32, r)?;
+        }
+        for (i, r) in desc.srv.iter().enumerate() {
+            compute.write_any(BindingClass::Srv, i as u32, r)?;
+        }
+        for (i, r) in uav.iter().enumerate() {
+            compute.write_view(BindingClass::Uav, i as u32, r)?;
         }
         Ok(compute)
+    }
+
+    /// A view of any resource: acceleration structures (TLAS, SRV only) or buffers/textures.
+    fn write_any(&self, class: BindingClass, index: u32, r: &Arc<dyn ResourceImpl>) -> Result<()> {
+        let Some(accel) = r.as_any().downcast_ref::<D3d12AccelerationStructure>() else {
+            return self.write_view(class, index, as_d3d12(r)?);
+        };
+        if class != BindingClass::Srv {
+            return Err(Error::Value("acceleration structures can only be bound as SRVs".into()));
+        }
+        if index >= self.counts[1] {
+            return Err(Error::Value(format!("Invalid bind index {index} (max: {})", self.counts[1] as i64 - 1)));
+        }
+        self.explicit.lock().unwrap().retain(|(c, i, _)| !(*c == class && *i == index));
+        let heap = self.resources_heap.as_ref().unwrap();
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + ((self.counts[0] + index) * self.logical.cbv_srv_uav_increment) as usize,
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: accel.gpu_address() },
+            },
+        };
+        unsafe { self.logical.device.CreateShaderResourceView(None, Some(&desc), handle) };
+        Ok(())
     }
 
     fn write_view(&self, class: BindingClass, index: u32, r: &D3d12Resource) -> Result<()> {
@@ -683,7 +720,7 @@ impl ComputeImpl for D3d12Compute {
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         let _ = self.bindless;
-        self.write_view(class, index, as_d3d12(resource)?)
+        self.write_any(class, index, resource)
     }
 }
 

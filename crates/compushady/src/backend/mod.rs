@@ -104,6 +104,12 @@ pub trait DeviceImpl: Send + Sync {
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }
+    fn create_blas(&self, _geometry: &[BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
+    }
+    fn create_tlas(&self, _max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
+    }
     /// # Safety
     /// The handles must be valid and outlive the swapchain.
     unsafe fn create_swapchain(
@@ -114,6 +120,27 @@ pub trait DeviceImpl: Send + Sync {
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
     }
+}
+
+/// Geometry of a bottom level acceleration structure (buffers in GPU memory).
+pub enum BlasGeometryImpl<'a> {
+    /// `vertex_count` positions (3 x f32 at the start of each `vertex_stride` element), with an
+    /// optional u32 index buffer of `index_count` entries.
+    Triangles { vertices: &'a dyn ResourceImpl, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a dyn ResourceImpl>, index_count: u32 },
+    /// `count` axis aligned boxes (6 x f32: min xyz, max xyz) for procedural primitives.
+    Aabbs { aabbs: &'a dyn ResourceImpl, offset: u64, stride: u32, count: u32 },
+}
+
+/// One instance of a TLAS build.
+pub struct TlasInstanceImpl<'a> {
+    pub blas: &'a Arc<dyn ResourceImpl>,
+    /// Row-major 3x4 object-to-world transform.
+    pub transform: [[f32; 4]; 3],
+    /// `InstanceID()` in shaders (24 bits).
+    pub id: u32,
+    pub mask: u8,
+    /// Treat every geometry as opaque.
+    pub opaque: bool,
 }
 
 pub trait SwapchainImpl: Send + Sync {
@@ -199,6 +226,13 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     fn bind_tile(&self, _x: u32, _y: u32, _z: u32, _heap: Option<(&Arc<dyn HeapImpl>, u64)>, _slice: u32) -> Result<()> {
         Err(crate::Error::Unsupported("sparse resources".into()))
+    }
+    fn is_acceleration_structure(&self) -> bool {
+        false
+    }
+    /// Rebuild a TLAS from `instances` (TLAS resources only).
+    fn build_tlas(&self, _instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        Err(crate::Error::Value("not a TLAS".into()))
     }
 }
 

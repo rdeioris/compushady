@@ -3,6 +3,7 @@
 //! on implicit state promotion/decay between submissions.
 
 mod compute;
+mod raytracing;
 mod resource;
 mod swapchain;
 
@@ -84,6 +85,8 @@ pub(crate) struct Logical {
     pub dispatch_signature: ID3D12CommandSignature,
     pub tiled_resources: bool,
     pub bindless: bool,
+    /// DXR tier 1.1 (inline ray queries).
+    pub raytracing: bool,
 }
 
 // COM objects are free threaded in D3D12; submissions are serialized by `state`.
@@ -247,11 +250,17 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut shader_model as *mut _ as *mut _, std::mem::size_of_val(&shader_model) as u32)
                 .is_ok()
                 && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let raytracing = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &mut options5 as *mut _ as *mut _, std::mem::size_of_val(&options5) as u32)
+                .is_ok()
+                && options5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 sampler_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
                 tiled_resources: options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
+                raytracing,
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
                 info_queue,
@@ -282,6 +291,7 @@ impl DeviceImpl for D3d12Device {
             typed_buffers: true,
             texture1d: true,
             swapchain: true,
+            raytracing: l.as_ref().is_some_and(|l| l.raytracing),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -304,6 +314,20 @@ impl DeviceImpl for D3d12Device {
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
         Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, vs, ps, desc)?))
+    }
+    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
+        }
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, geometry)?))
+    }
+    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
+        }
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, max_instances)?))
     }
     unsafe fn create_swapchain(
         &self,

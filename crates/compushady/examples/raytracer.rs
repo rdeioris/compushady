@@ -4,7 +4,7 @@
 //! The camera glides between viewpoints; at each one it holds and time freezes, so the path
 //! tracer accumulates samples until the image converges, then the world moves on.
 //!
-//!     cargo run --release -p compushady --example raytracer -- [--backend d3d12|vulkan] [--seconds N] [--size WxH]
+//!     cargo run --release -p compushady --example raytracer -- [--backend d3d12|vulkan] [--seconds N] [--size WxH] [--headless SECONDS [--out frame.ppm]]
 
 use std::time::Instant;
 
@@ -84,6 +84,14 @@ impl App {
             self.accumulated = 0;
         }
         let t = self.start.elapsed().as_secs_f32();
+        let s = self.surface.take().unwrap();
+        let result = self.frame(&s.compute, t, w, h).and_then(|_| s.swapchain.present(&s.output, 0, 0));
+        self.surface = Some(s);
+        result
+    }
+
+    /// One frame at wall time `t`: camera for `t`, then the path tracer dispatch.
+    fn frame(&mut self, compute: &Compute, t: f32, w: u32, h: u32) -> Result<()> {
         let (cam, aperture, scene_time, holding) = choreography(t);
         // Moving: a short exponential average (motion trails, little noise). Holding: true
         // progressive accumulation, 1/n weights.
@@ -102,9 +110,7 @@ impl App {
         for v in [cam[0], cam[1], cam[2], blend, 0.0, 1.3, 0.0, aperture] {
             push.extend_from_slice(&v.to_le_bytes());
         }
-        let s = self.surface.as_ref().unwrap();
-        s.compute.dispatch(w.div_ceil(8), h.div_ceil(8), 1, &push)?;
-        s.swapchain.present(&s.output, 0, 0)
+        compute.dispatch(w.div_ceil(8), h.div_ceil(8), 1, &push)
     }
 }
 
@@ -163,6 +169,34 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Off-screen run (no window system, no vsync): the choreography on a simulated 60 Hz clock
+/// for `seconds`, as fast as the GPU goes; the last frame can be saved as a binary PPM.
+fn run_headless(app: &mut App, seconds: f32, out: Option<String>) -> Result<()> {
+    let (w, h) = app.size;
+    let (accum, output, compute) = app.targets(w, h)?;
+    let frames = (seconds * 60.0) as u32;
+    let start = Instant::now();
+    for frame in 0..frames {
+        let t = frame as f32 / 60.0;
+        app.frame(&compute, t, w, h)?;
+    }
+    let elapsed = start.elapsed().as_secs_f32();
+    println!("headless {w}x{h}: {frames} frames in {elapsed:.2} s = {:.1} fps (GPU bound, no vsync)", frames as f32 / elapsed);
+    if let Some(path) = out {
+        let rb = app.device.create_buffer(BufferDesc { size: output.size(), heap_type: HeapType::Readback, ..Default::default() })?;
+        output.copy_to(&rb, &CopyRegion::default())?;
+        let rgba = rb.readback2d(output.row_pitch(), w, h, 4)?;
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in rgba.chunks_exact(4) {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        std::fs::write(&path, ppm).map_err(|e| Error::Value(e.to_string()))?;
+        println!("saved {path}");
+    }
+    drop(accum);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -184,6 +218,9 @@ fn main() -> Result<()> {
         frames: 0,
         report: Instant::now(),
     };
+    if let Some(seconds) = arg("--headless").and_then(|s| s.parse().ok()) {
+        return run_headless(&mut app, seconds, arg("--out"));
+    }
     EventLoop::new().expect("event loop").run_app(&mut app).expect("run");
     if let Some(s) = app.surface.take() {
         drop(s.compute);

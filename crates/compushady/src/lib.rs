@@ -248,6 +248,102 @@ impl Swapchain {
     }
 }
 
+/// Geometry of a [`Blas`]; buffers live in GPU memory (`HeapType::Default`).
+pub enum BlasGeometry<'a> {
+    /// Triangles: positions are 3 x f32 at the start of each `vertex_stride` bytes element;
+    /// `indices` (u32) are optional.
+    Triangles { vertices: &'a Buffer, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a Buffer>, index_count: u32 },
+    /// Procedural primitives: `count` boxes of 6 x f32 (min xyz, max xyz) every `stride` bytes.
+    /// Shaders intersect them themselves (`CANDIDATE_PROCEDURAL_PRIMITIVE` in a `RayQuery`).
+    Aabbs { aabbs: &'a Buffer, offset: u64, stride: u32, count: u32 },
+}
+
+/// Bottom level acceleration structure: geometry, built once.
+#[derive(Clone)]
+pub struct Blas {
+    inner: Arc<dyn ResourceImpl>,
+}
+
+/// An instance of a [`Blas`] in a [`Tlas`].
+#[derive(Clone)]
+pub struct TlasInstance<'a> {
+    pub blas: &'a Blas,
+    /// Row-major 3x4 object-to-world transform.
+    pub transform: [[f32; 4]; 3],
+    /// `InstanceID()` in shaders (24 bits).
+    pub id: u32,
+    /// Matched against the ray's instance mask.
+    pub mask: u8,
+}
+
+impl<'a> TlasInstance<'a> {
+    pub const IDENTITY: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
+    pub fn new(blas: &'a Blas, transform: [[f32; 4]; 3], id: u32) -> Self {
+        Self { blas, transform, id, mask: 0xff }
+    }
+}
+
+/// Top level acceleration structure: instances of BLASes, rebuilt with [`Tlas::build`] (every
+/// frame if things move). Bind it as an SRV ([`Tlas::resource`]) and trace with `RayQuery`.
+#[derive(Clone)]
+pub struct Tlas {
+    resource: Resource,
+    max_instances: u32,
+}
+
+impl Tlas {
+    pub fn max_instances(&self) -> u32 {
+        self.max_instances
+    }
+
+    /// The TLAS as a resource, to put in a compute pipeline's SRVs.
+    pub fn resource(&self) -> &Resource {
+        &self.resource
+    }
+
+    pub fn build(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
+        if instances.len() as u32 > self.max_instances {
+            return Err(Error::Value(format!("{} instances, the TLAS holds at most {}", instances.len(), self.max_instances)));
+        }
+        let list: Vec<backend::TlasInstanceImpl<'_>> = instances
+            .iter()
+            .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, opaque: false })
+            .collect();
+        self.resource.inner.build_tlas(&list)
+    }
+}
+
+impl Device {
+    pub fn create_blas(&self, geometry: &[BlasGeometry<'_>]) -> Result<Blas> {
+        if geometry.is_empty() {
+            return Err(Error::Value("a BLAS needs at least one geometry".into()));
+        }
+        let list: Vec<backend::BlasGeometryImpl<'_>> = geometry
+            .iter()
+            .map(|g| match *g {
+                BlasGeometry::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count } => backend::BlasGeometryImpl::Triangles {
+                    vertices: vertices.inner.as_ref(),
+                    vertex_offset,
+                    vertex_stride,
+                    vertex_count,
+                    indices: indices.map(|i| i.inner.as_ref()),
+                    index_count,
+                },
+                BlasGeometry::Aabbs { aabbs, offset, stride, count } => backend::BlasGeometryImpl::Aabbs { aabbs: aabbs.inner.as_ref(), offset, stride, count },
+            })
+            .collect();
+        Ok(Blas { inner: self.inner.create_blas(&list)? })
+    }
+
+    pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
+        if max_instances == 0 {
+            return Err(Error::Value("a TLAS needs room for at least one instance".into()));
+        }
+        Ok(Tlas { resource: Resource { inner: self.inner.create_tlas(max_instances)?, _heap: None }, max_instances })
+    }
+}
+
 /// A block of memory resources can be placed into.
 #[derive(Clone)]
 pub struct Heap {
@@ -406,6 +502,9 @@ impl Resource {
 
     /// GPU copy to another resource (buffer↔buffer, buffer↔texture, texture↔texture).
     pub fn copy_to(&self, dst: &Resource, region: &CopyRegion) -> Result<()> {
+        if self.inner.is_acceleration_structure() || dst.inner.is_acceleration_structure() {
+            return Err(Error::Value("acceleration structures cannot be copied".into()));
+        }
         let resolved = resolve_copy(self.info(), dst.info(), region)?;
         self.inner.copy_to(dst.inner.as_ref(), &resolved)
     }

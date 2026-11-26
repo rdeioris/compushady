@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
+use super::raytracing::VulkanAccelerationStructure;
 use super::resource::{Kind, VulkanResource, aspect, range};
 use super::{Logical, VulkanFence, vkerr};
 use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
@@ -455,7 +456,19 @@ impl VulkanCompute {
         }
 
         let cbv: Vec<&VulkanResource> = desc.cbv.iter().map(as_vk).collect::<Result<_>>()?;
-        let srv: Vec<&VulkanResource> = desc.srv.iter().map(as_vk).collect::<Result<_>>()?;
+        // SRVs can also be TLASes (inline ray tracing): those take an acceleration structure
+        // descriptor; `srv` keeps buffers/textures, `accels` the TLASes, both by SRV index.
+        let mut srv: Vec<(u32, &VulkanResource)> = Vec::new();
+        let mut accels: Vec<(u32, &VulkanAccelerationStructure)> = Vec::new();
+        for (i, r) in desc.srv.iter().enumerate() {
+            match r.as_any().downcast_ref::<VulkanAccelerationStructure>() {
+                Some(a) => accels.push((i as u32, a)),
+                None => srv.push((i as u32, as_vk(r)?)),
+            }
+        }
+        if desc.bindless > 0 && !accels.is_empty() {
+            return Err(Error::Unsupported("acceleration structures in bindless pipelines".into()));
+        }
         let uav: Vec<&VulkanResource> = desc.uav.iter().map(as_vk).collect::<Result<_>>()?;
         let samplers: Vec<&VulkanSampler> = desc
             .samplers
@@ -470,13 +483,22 @@ impl VulkanCompute {
         let mut types = HashMap::new();
 
         if desc.bindless == 0 {
-            for (class, list) in [(BindingClass::Cbv, &cbv), (BindingClass::Srv, &srv), (BindingClass::Uav, &uav)] {
-                for (i, r) in list.iter().enumerate() {
-                    let binding = class.spirv_base() + i as u32;
-                    let t = descriptor_type(r, class);
-                    types.insert(binding, t);
-                    bindings.push(vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_count(1).descriptor_type(t).stage_flags(stage));
-                }
+            let mut slots: Vec<(u32, vk::DescriptorType)> = Vec::new();
+            for (i, r) in cbv.iter().enumerate() {
+                slots.push((BindingClass::Cbv.spirv_base() + i as u32, descriptor_type(r, BindingClass::Cbv)));
+            }
+            for (i, r) in &srv {
+                slots.push((BindingClass::Srv.spirv_base() + i, descriptor_type(r, BindingClass::Srv)));
+            }
+            for (i, _) in &accels {
+                slots.push((BindingClass::Srv.spirv_base() + i, vk::DescriptorType::ACCELERATION_STRUCTURE_KHR));
+            }
+            for (i, r) in uav.iter().enumerate() {
+                slots.push((BindingClass::Uav.spirv_base() + i as u32, descriptor_type(r, BindingClass::Uav)));
+            }
+            for (binding, t) in slots {
+                types.insert(binding, t);
+                bindings.push(vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_count(1).descriptor_type(t).stage_flags(stage));
             }
         } else {
             let partially = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
@@ -625,10 +647,17 @@ impl VulkanCompute {
             stages: stage,
             graphics,
         };
-        for (class, list) in [(BindingClass::Cbv, &cbv), (BindingClass::Srv, &srv), (BindingClass::Uav, &uav)] {
-            for (i, r) in list.iter().enumerate() {
-                compute.write_descriptor(class, i as u32, r)?;
-            }
+        for (i, r) in cbv.iter().enumerate() {
+            compute.write_descriptor(BindingClass::Cbv, i as u32, r)?;
+        }
+        for (i, r) in &srv {
+            compute.write_descriptor(BindingClass::Srv, *i, r)?;
+        }
+        for (i, a) in &accels {
+            compute.write_accel(*i, a)?;
+        }
+        for (i, r) in uav.iter().enumerate() {
+            compute.write_descriptor(BindingClass::Uav, i as u32, r)?;
         }
         for (i, s) in samplers.iter().enumerate() {
             let info = [vk::DescriptorImageInfo::default().sampler(s.sampler)];
@@ -640,6 +669,26 @@ impl VulkanCompute {
             unsafe { d.update_descriptor_sets(&[write], &[]) };
         }
         Ok(compute)
+    }
+
+    /// A TLAS at SRV `index`.
+    fn write_accel(&self, index: u32, a: &VulkanAccelerationStructure) -> Result<()> {
+        let binding = BindingClass::Srv.spirv_base() + index;
+        match self.types.lock().unwrap().get(&binding) {
+            Some(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) => {}
+            Some(_) => return Err(Error::Value(format!("incompatible resource for binding {binding}"))),
+            None => return Err(Error::Value(format!("invalid binding index {index}"))),
+        }
+        let handles = [a.handle];
+        let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
+        let mut write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(binding)
+            .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .push_next(&mut accel);
+        write.descriptor_count = 1;
+        unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
+        Ok(())
     }
 
     fn write_descriptor(&self, class: BindingClass, index: u32, r: &VulkanResource) -> Result<()> {
@@ -743,8 +792,15 @@ impl ComputeImpl for VulkanCompute {
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        let r = as_vk(resource)?;
         // Wait for in-flight work using the set before updating it.
+        if let Some(a) = resource.as_any().downcast_ref::<VulkanAccelerationStructure>() {
+            if class != BindingClass::Srv {
+                return Err(Error::Value("acceleration structures can only be bound as SRVs".into()));
+            }
+            self.logical.wait_idle();
+            return self.write_accel(index, a);
+        }
+        let r = as_vk(resource)?;
         self.logical.wait_idle();
         self.write_descriptor(class, index, r)
     }

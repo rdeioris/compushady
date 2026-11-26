@@ -167,6 +167,14 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
         // SM 6.6 ResourceDescriptorHeap (see compushady::SPIRV_RESOURCE_HEAP_BINDING)
         optional.push(&["-fvk-bind-resource-heap", "4096", "0"]);
     }
+    // Inline ray tracing in SPIR-V needs SPIR-V 1.4+ (VK_KHR_ray_query): target Vulkan 1.2, but
+    // only for shaders that use it, so the rest keeps running on Vulkan 1.1 devices.
+    let ray_query = output != DxcOutput::Dxil && (source.contains("RayQuery") || source.contains("RaytracingAccelerationStructure"));
+    let mut extra: Vec<&str> = extra_args.to_vec();
+    if ray_query && !extra.iter().any(|a| a.starts_with("-fspv-target-env")) {
+        extra.push("-fspv-target-env=vulkan1.2");
+    }
+    let extra_args = &extra[..];
     loop {
         let flags: Vec<&str> = optional.iter().flat_map(|f| f.iter().copied()).collect();
         match compile_with(source, entry_point, target, output, extra_args, &flags) {

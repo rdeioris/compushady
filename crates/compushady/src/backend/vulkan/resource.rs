@@ -20,6 +20,11 @@ pub struct VulkanHeap {
     pub(crate) allocated: u64,
 }
 
+/// Memory of ray tracing devices is device-addressable (buffers feed acceleration structures).
+fn address_flags<'a>(logical: &Logical, info: vk::MemoryAllocateInfo<'a>, flags: &'a mut vk::MemoryAllocateFlagsInfo<'a>) -> vk::MemoryAllocateInfo<'a> {
+    if logical.raytracing { info.push_next(flags) } else { info }
+}
+
 impl VulkanHeap {
     pub fn new(logical: Arc<Logical>, heap_type: HeapType, size: u64) -> Result<Self> {
         // Some drivers need more memory than a buffer's size (v3dv: +256 bytes): allocate what a
@@ -37,10 +42,11 @@ impl VulkanHeap {
             Err(_) => size,
         };
         let index = logical.memory_type(u32::MAX, heap_type)?;
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let memory = unsafe {
             logical
                 .device
-                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(allocated).memory_type_index(index), None)
+                .allocate_memory(&address_flags(&logical, vk::MemoryAllocateInfo::default().allocation_size(allocated).memory_type_index(index), &mut flags_info), None)
         }
         .map_err(|e| Error::Heap(format!("unable to create vulkan Heap memory: {e}")))?;
         Ok(Self { logical, memory, heap_type, size, allocated })
@@ -115,7 +121,12 @@ impl VulkanResource {
                     | vk::BufferUsageFlags::STORAGE_BUFFER
                     | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
                     | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
-                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | if logical.raytracing && !desc.sparse {
+                        vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                    } else {
+                        vk::BufferUsageFlags::empty()
+                    },
             );
         if desc.sparse {
             info = info.flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::SPARSE_ALIASED);
@@ -189,10 +200,11 @@ impl VulkanResource {
             self._heap = Some(heap_arc.clone());
         } else {
             let index = self.logical.memory_type(req.memory_type_bits, heap_type)?;
+            let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let memory = unsafe {
                 self.logical
                     .device
-                    .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), None)
+                    .allocate_memory(&address_flags(&self.logical, vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), &mut flags_info), None)
             }
             .map_err(|e| err(format!("unable to allocate vulkan memory: {e}")))?;
             self.owned_memory = memory;

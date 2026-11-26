@@ -92,6 +92,12 @@ fn dxc_path() -> Option<String> {
     candidates.into_iter().find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
+/// wgpu crashes when adapters are enumerated or devices created from several threads at once
+/// (DX12 + DXC loading, seen as intermittent access violations in parallel tests): both are
+/// serialized. Using devices concurrently is fine.
+#[cfg(not(target_arch = "wasm32"))]
+static SETUP: Mutex<()> = Mutex::new(());
+
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -100,6 +106,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let _setup = SETUP.lock().unwrap_or_else(|e| e.into_inner());
         let adapters = block_on(instance(options).enumerate_adapters(wgpu::Backends::all()));
         Ok(adapters.into_iter().map(|a| Arc::new(WgpuDevice::new(a)) as Arc<dyn DeviceImpl>).collect())
     }
@@ -291,6 +298,8 @@ impl WgpuDevice {
             .get_or_init(|| {
                 #[cfg(target_arch = "wasm32")]
                 return Err("devices of browsers come from Device::request_async".to_string());
+                #[cfg(not(target_arch = "wasm32"))]
+                let _setup = SETUP.lock().unwrap_or_else(|e| e.into_inner());
                 #[cfg(not(target_arch = "wasm32"))]
                 block_on(open(&self.adapter)).or_else(|e| match fxc_twin(&self.adapter) {
                     // D3D12 device creation fails with an unusable DXC: retry with FXC.

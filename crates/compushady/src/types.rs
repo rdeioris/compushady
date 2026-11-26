@@ -90,6 +90,8 @@ pub struct Capabilities {
     pub typed_buffers: bool,
     pub texture1d: bool,
     pub swapchain: bool,
+    /// Hardware ray tracing: acceleration structures and inline ray queries (`RayQuery`).
+    pub raytracing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

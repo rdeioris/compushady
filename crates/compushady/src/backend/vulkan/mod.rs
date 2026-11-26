@@ -5,6 +5,7 @@
 
 mod compute;
 mod format;
+mod raytracing;
 #[cfg(all(feature = "kms", target_os = "linux"))]
 mod kms;
 mod resource;
@@ -201,6 +202,11 @@ pub(crate) struct Logical {
     #[allow(dead_code)]
     pub dmabuf_import: bool,
     pub family: u32,
+    /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
+    /// device addresses and the acceleration structure entry points are loaded.
+    pub raytracing: bool,
+    pub accel: Option<ash::khr::acceleration_structure::Device>,
+    pub scratch_alignment: u64,
 }
 
 pub struct VulkanDevice {
@@ -297,6 +303,44 @@ impl VulkanDevice {
             }
             let bindless = mutable && indexing;
 
+            // Inline ray tracing: the extensions, then the features they gate.
+            let api = i.get_physical_device_properties(self.physical).api_version;
+            let vulkan12 = vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 2;
+            let rt_extensions = [ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME, ash::khr::deferred_host_operations::NAME];
+            let raytracing = vulkan12 && indexing && rt_extensions.iter().all(|n| has(n)) && {
+                let mut a = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut q = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                let mut b = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a).push_next(&mut q).push_next(&mut b);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                a.acceleration_structure != 0 && q.ray_query != 0 && b.buffer_device_address != 0
+            };
+            if raytracing {
+                for name in rt_extensions {
+                    extensions.push(name.as_ptr());
+                }
+                if has(ash::khr::buffer_device_address::NAME) {
+                    extensions.push(ash::khr::buffer_device_address::NAME.as_ptr());
+                }
+                if has(ash::khr::spirv_1_4::NAME) {
+                    extensions.push(ash::khr::spirv_1_4::NAME.as_ptr());
+                }
+                if has(ash::khr::shader_float_controls::NAME) {
+                    extensions.push(ash::khr::shader_float_controls::NAME.as_ptr());
+                }
+                if !bindless && !extensions.contains(&ash::ext::descriptor_indexing::NAME.as_ptr()) {
+                    extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
+                }
+            }
+            let scratch_alignment = if raytracing {
+                let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                props.min_acceleration_structure_scratch_offset_alignment as u64
+            } else {
+                0
+            };
+
             let families = i.get_physical_device_queue_family_properties(self.physical);
             let family = families
                 .iter()
@@ -327,6 +371,9 @@ impl VulkanDevice {
                 t.timeline_semaphore != 0
             };
             let mut timeline_features = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+            let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+            let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
@@ -334,8 +381,11 @@ impl VulkanDevice {
             if timeline {
                 features2 = features2.push_next(&mut timeline_features);
             }
+            if raytracing {
+                features2 = features2.push_next(&mut accel_features).push_next(&mut ray_query_features).push_next(&mut address_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline {
+            if bindless || timeline || raytracing {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -360,6 +410,7 @@ impl VulkanDevice {
             } else {
                 None
             };
+            let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -377,6 +428,9 @@ impl VulkanDevice {
                 swapchain,
                 dmabuf_import,
                 family,
+                raytracing,
+                accel,
+                scratch_alignment,
             })
         }
     }
@@ -584,6 +638,7 @@ impl DeviceImpl for VulkanDevice {
             typed_buffers: true,
             texture1d: true,
             swapchain: l.as_ref().is_some_and(|l| l.swapchain),
+            raytracing: l.as_ref().is_some_and(|l| l.raytracing),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -606,6 +661,20 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, vs, ps, desc)?))
+    }
+    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) on this device".into()));
+        }
+        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_blas(logical, geometry)?))
+    }
+    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) on this device".into()));
+        }
+        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_tlas(logical, max_instances)?))
     }
     unsafe fn create_swapchain(
         &self,

@@ -187,7 +187,7 @@ impl DeviceImpl for MetalDevice {
         &self.info
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true }
+        Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: false }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
