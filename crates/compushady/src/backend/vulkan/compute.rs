@@ -290,6 +290,7 @@ struct ShaderBindingTable {
     raygen: vk::StridedDeviceAddressRegionKHR,
     miss: vk::StridedDeviceAddressRegionKHR,
     hit: vk::StridedDeviceAddressRegionKHR,
+    callable: vk::StridedDeviceAddressRegionKHR,
 }
 
 unsafe impl Send for ShaderBindingTable {}
@@ -477,7 +478,8 @@ impl VulkanCompute {
         let exported = spirv_entry_points(&words);
         let wanted = std::iter::once(desc.raygen)
             .chain(desc.miss.iter().copied())
-            .chain(desc.hit_groups.iter().flat_map(|g| [g.closest_hit, g.any_hit, g.intersection].into_iter().flatten()));
+            .chain(desc.hit_groups.iter().flat_map(|g| [g.closest_hit, g.any_hit, g.intersection].into_iter().flatten()))
+            .chain(desc.callable.iter().copied());
         for name in wanted {
             if !exported.iter().any(|e| e == name) {
                 return Err(Error::Value(format!("shader '{name}' not found in the library")));
@@ -525,6 +527,9 @@ impl VulkanCompute {
                         .intersection_shader(intersection),
                 );
             }
+            for c in desc.callable {
+                groups.push(general(add(&mut names, vk::ShaderStageFlags::CALLABLE_KHR, c)?));
+            }
             let stage_infos: Vec<_> =
                 stages.iter().map(|(s, n)| vk::PipelineShaderStageCreateInfo::default().stage(*s).module(module).name(&names[*n])).collect();
             group_count = groups.len() as u32;
@@ -550,10 +555,13 @@ impl VulkanCompute {
         let miss_size = stride * desc.miss.len() as u64;
         let hit_offset = miss_offset + miss_size.next_multiple_of(base);
         let hit_size = stride * desc.hit_groups.len() as u64;
-        let buffer = super::raytracing::RawBuffer::new(&logical, hit_offset + hit_size, vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR, true)?;
+        let callable_offset = hit_offset + hit_size.next_multiple_of(base);
+        let callable_size = stride * desc.callable.len() as u64;
+        let buffer = super::raytracing::RawBuffer::new(&logical, callable_offset + callable_size, vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR, true)?;
         let mut offsets = vec![0u64];
         offsets.extend((0..desc.miss.len() as u64).map(|i| miss_offset + stride * i));
         offsets.extend((0..desc.hit_groups.len() as u64).map(|i| hit_offset + stride * i));
+        offsets.extend((0..desc.callable.len() as u64).map(|i| callable_offset + stride * i));
         for (g, offset) in offsets.iter().enumerate() {
             let h = &handles[g * handle_size as usize..][..handle_size as usize];
             unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), buffer.mapped.add(*offset as usize), h.len()) };
@@ -569,6 +577,7 @@ impl VulkanCompute {
             raygen: region(0, raygen_size, raygen_size),
             miss: region(miss_offset, stride, miss_size),
             hit: region(hit_offset, stride, hit_size),
+            callable: region(callable_offset, stride, callable_size),
             _buffer: buffer,
         });
         Ok(compute)
@@ -971,7 +980,7 @@ impl RayTracerImpl for VulkanCompute {
         let sbt = self.sbt.as_ref().unwrap();
         let rt = self.logical.rt_pipeline.as_ref().unwrap();
         let value = self.record(push, |_, cmd| unsafe {
-            rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &vk::StridedDeviceAddressRegionKHR::default(), x, y, z);
+            rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &sbt.callable, x, y, z);
         })?;
         Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
     }

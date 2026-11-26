@@ -169,7 +169,9 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     }
     // Inline ray tracing in SPIR-V needs SPIR-V 1.4+ (VK_KHR_ray_query): target Vulkan 1.2, but
     // only for shaders that use it, so the rest keeps running on Vulkan 1.1 devices.
-    let ray_query = output != DxcOutput::Dxil && (source.contains("RayQuery") || source.contains("RaytracingAccelerationStructure"));
+    // Ray tracing libraries (lib_*) need it too.
+    let ray_query = output != DxcOutput::Dxil
+        && (target.starts_with("lib_") || source.contains("RayQuery") || source.contains("RaytracingAccelerationStructure"));
     let mut extra: Vec<&str> = extra_args.to_vec();
     if ray_query && !extra.iter().any(|a| a.starts_with("-fspv-target-env")) {
         extra.push("-fspv-target-env=vulkan1.2");

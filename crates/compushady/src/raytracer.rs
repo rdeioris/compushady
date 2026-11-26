@@ -6,7 +6,8 @@
 //! The shader binding table is built for you: one record per shader, in the order of the
 //! description. `TraceRay`'s `MissShaderIndex` picks among `miss`, and its
 //! `RayContributionToHitGroupIndex` (plus `MultiplierForGeometryContributionToHitGroupIndex` x
-//! geometry index, plus the instance's contribution, 0) picks among `hit_groups`.
+//! geometry index, plus the instance's [`TlasInstance::hit_group`](crate::TlasInstance))
+//! picks among `hit_groups`, and `CallShader`'s index picks among `callable`.
 
 use std::sync::{Arc, Mutex};
 
@@ -40,7 +41,9 @@ pub struct RayTracerDesc<'a> {
     pub miss: &'a [&'a str],
     /// Hit groups (`RayContributionToHitGroupIndex` of `TraceRay`).
     pub hit_groups: &'a [HitGroup<'a>],
-    /// Largest ray payload, in bytes.
+    /// `[shader("callable")]` entry points (the index of `CallShader`).
+    pub callable: &'a [&'a str],
+    /// Largest ray payload or callable parameter, in bytes.
     pub max_payload_size: u32,
     /// Largest hit attributes, in bytes (8: triangle barycentrics).
     pub max_attribute_size: u32,
@@ -59,6 +62,7 @@ impl Default for RayTracerDesc<'_> {
             raygen: "raygen",
             miss: &[],
             hit_groups: &[],
+            callable: &[],
             max_payload_size: 16,
             max_attribute_size: 8,
             max_recursion: 1,
@@ -111,6 +115,7 @@ impl Device {
                 raygen: desc.raygen,
                 miss: desc.miss,
                 hit_groups: desc.hit_groups,
+                callable: desc.callable,
                 max_payload_size: desc.max_payload_size,
                 max_attribute_size: desc.max_attribute_size,
                 max_recursion: desc.max_recursion,

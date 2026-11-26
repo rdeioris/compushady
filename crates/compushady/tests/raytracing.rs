@@ -157,3 +157,49 @@ fn ray_tracing_pipeline() {
         assert!(bad.is_err(), "{}", backend.name());
     }
 }
+
+// Callable shaders: CallShader(i) runs callable i.
+const CALLABLE_LIBRARY: &str = r#"
+RWStructuredBuffer<float> result : register(u0);
+
+struct Params { float value; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint i = DispatchRaysIndex().x;
+    Params p;
+    p.value = i;
+    CallShader(i, p);
+    result[i] = p.value;
+}
+
+[shader("callable")] void times_ten(inout Params p) { p.value *= 10; }
+[shader("callable")] void plus_hundred(inout Params p) { p.value += 100; }
+[shader("callable")] void negate(inout Params p) { p.value = -p.value; }
+"#;
+
+#[test]
+fn callable_shaders() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for backend in BackendKind::available() {
+        let Ok(device) = Device::best(backend) else { continue };
+        if !device.capabilities().raytracing_pipeline {
+            continue;
+        }
+        let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let rt = device
+            .create_raytracer(
+                &shaders::hlsl(CALLABLE_LIBRARY, "", "lib_6_3"),
+                RayTracerDesc { raygen: "raygen", callable: &["times_ten", "plus_hundred", "negate"], uav: &[&out], ..Default::default() },
+            )
+            .unwrap();
+        rt.dispatch_rays(3, 1, 1, &[]).unwrap();
+        out.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(r, vec![0.0, 101.0, -2.0], "{}", backend.name());
+    }
+}

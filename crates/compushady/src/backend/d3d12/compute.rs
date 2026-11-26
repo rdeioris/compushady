@@ -138,7 +138,7 @@ enum Pipeline {
     State(ID3D12PipelineState),
     /// A ray tracing state object and its shader table (upload heap): the ray generation
     /// record, the miss records and the hit group records, at these offsets.
-    RayTracing { state: ID3D12StateObject, table: ID3D12Resource, miss: (u64, u64), hit: (u64, u64) },
+    RayTracing { state: ID3D12StateObject, table: ID3D12Resource, miss: (u64, u64), hit: (u64, u64), callable: (u64, u64) },
 }
 
 /// Shader table layout: records of one shader identifier, tables aligned to 64 bytes.
@@ -400,6 +400,8 @@ impl D3d12Compute {
             let miss_size = RECORD * desc.miss.len() as u64;
             let hit_offset = (miss_offset + miss_size).next_multiple_of(TABLE_ALIGNMENT);
             let hit_size = RECORD * desc.hit_groups.len() as u64;
+            let callable_offset = (hit_offset + hit_size).next_multiple_of(TABLE_ALIGNMENT);
+            let callable_size = RECORD * desc.callable.len() as u64;
             let mut records: Vec<(u64, *const u8)> = vec![(0, identifier(desc.raygen)?)];
             for (i, m) in desc.miss.iter().enumerate() {
                 records.push((miss_offset + RECORD * i as u64, identifier(m)?));
@@ -407,7 +409,10 @@ impl D3d12Compute {
             for (i, n) in names.iter().enumerate() {
                 records.push((hit_offset + RECORD * i as u64, identifier(n)?));
             }
-            let table = super::raytracing::buffer(&table_logical, hit_offset + hit_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            for (i, c) in desc.callable.iter().enumerate() {
+                records.push((callable_offset + RECORD * i as u64, identifier(c)?));
+            }
+            let table = super::raytracing::buffer(&table_logical, callable_offset + callable_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             unsafe {
                 let mut mapped = std::ptr::null_mut();
                 table.Map(0, None, Some(&mut mapped)).map_err(hr("Unable to map the shader table"))?;
@@ -416,7 +421,7 @@ impl D3d12Compute {
                 }
                 table.Unmap(0, None);
             }
-            Ok(Pipeline::RayTracing { state, table, miss: (miss_offset, miss_size), hit: (hit_offset, hit_size) })
+            Ok(Pipeline::RayTracing { state, table, miss: (miss_offset, miss_size), hit: (hit_offset, hit_size), callable: (callable_offset, callable_size) })
         })
     }
 
@@ -828,13 +833,17 @@ impl ComputeImpl for D3d12Compute {
 
 impl RayTracerImpl for D3d12Compute {
     fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let Pipeline::RayTracing { table, miss, hit, .. } = &self.pipeline else { unreachable!() };
+        let Pipeline::RayTracing { table, miss, hit, callable, .. } = &self.pipeline else { unreachable!() };
         let base = unsafe { table.GetGPUVirtualAddress() };
         let desc = D3D12_DISPATCH_RAYS_DESC {
             RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: base, SizeInBytes: RECORD },
             MissShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE { StartAddress: if miss.1 > 0 { base + miss.0 } else { 0 }, SizeInBytes: miss.1, StrideInBytes: RECORD },
             HitGroupTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE { StartAddress: if hit.1 > 0 { base + hit.0 } else { 0 }, SizeInBytes: hit.1, StrideInBytes: RECORD },
-            CallableShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+            CallableShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+                StartAddress: if callable.1 > 0 { base + callable.0 } else { 0 },
+                SizeInBytes: callable.1,
+                StrideInBytes: RECORD,
+            },
             Width: x,
             Height: y,
             Depth: z,

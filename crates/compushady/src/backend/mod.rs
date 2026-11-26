@@ -265,6 +265,7 @@ pub struct RayTracerDescImpl<'a> {
     pub raygen: &'a str,
     pub miss: &'a [&'a str],
     pub hit_groups: &'a [crate::HitGroup<'a>],
+    pub callable: &'a [&'a str],
     pub max_payload_size: u32,
     pub max_attribute_size: u32,
     pub max_recursion: u32,
