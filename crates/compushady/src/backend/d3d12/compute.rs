@@ -1,0 +1,468 @@
+use std::any::Any;
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+
+use super::resource::{D3d12Resource, transition};
+use super::{Logical, hr};
+use crate::backend::{ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
+use crate::types::*;
+use crate::{Error, Result};
+
+/// Kind of a resource binding as declared by the shader (DXIL `PSV0` part).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declared {
+    Typed,
+    Raw,
+    Structured,
+    Other,
+}
+
+/// Read the resource bindings of a DXIL container from its PSV0 (pipeline state validation)
+/// part: `(class, register) -> kind`, for space 0. Unknown layouts yield an empty list.
+fn dxil_bindings(code: &[u8]) -> Vec<(BindingClass, u32, u32, Declared)> {
+    let u32_at = |o: usize| code.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mut out = Vec::new();
+    if code.get(0..4) != Some(b"DXBC") {
+        return out;
+    }
+    let Some(parts) = u32_at(28) else { return out };
+    for i in 0..parts as usize {
+        let Some(offset) = u32_at(32 + i * 4).map(|o| o as usize) else { return out };
+        if code.get(offset..offset + 4) != Some(b"PSV0") {
+            continue;
+        }
+        let data = offset + 8;
+        let Some(info_size) = u32_at(data) else { return out };
+        let mut cursor = data + 4 + info_size as usize;
+        let Some(count) = u32_at(cursor) else { return out };
+        cursor += 4;
+        if count == 0 {
+            return out;
+        }
+        let Some(entry_size) = u32_at(cursor).map(|v| v as usize) else { return out };
+        cursor += 4;
+        for _ in 0..count {
+            let (Some(kind), Some(space), Some(lower), Some(upper)) = (u32_at(cursor), u32_at(cursor + 4), u32_at(cursor + 8), u32_at(cursor + 12)) else {
+                return out;
+            };
+            cursor += entry_size;
+            if space != 0 {
+                continue;
+            }
+            let (class, declared) = match kind {
+                1 => (BindingClass::Sampler, Declared::Other),
+                2 => (BindingClass::Cbv, Declared::Other),
+                3 => (BindingClass::Srv, Declared::Typed),
+                4 => (BindingClass::Srv, Declared::Raw),
+                5 => (BindingClass::Srv, Declared::Structured),
+                6 => (BindingClass::Uav, Declared::Typed),
+                7 => (BindingClass::Uav, Declared::Raw),
+                8 | 9 => (BindingClass::Uav, Declared::Structured),
+                _ => continue,
+            };
+            out.push((class, lower, upper, declared));
+        }
+        return out;
+    }
+    out
+}
+
+pub struct D3d12Sampler {
+    desc: D3D12_SAMPLER_DESC,
+}
+
+impl D3d12Sampler {
+    pub fn new(desc: &SamplerDesc) -> Self {
+        let address = |m| match m {
+            AddressMode::Wrap => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressMode::Mirror => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+            AddressMode::Clamp => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        };
+        let mut filter = 0;
+        if desc.filter_min == Filter::Linear {
+            filter |= D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT.0;
+        }
+        if desc.filter_mag == Filter::Linear {
+            filter |= D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT.0;
+        }
+        Self {
+            desc: D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER(filter),
+                AddressU: address(desc.address_mode_u),
+                AddressV: address(desc.address_mode_v),
+                AddressW: address(desc.address_mode_w),
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: f32::MAX,
+            },
+        }
+    }
+}
+
+impl SamplerImpl for D3d12Sampler {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub struct D3d12Compute {
+    logical: Arc<Logical>,
+    root_signature: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    resources_heap: Option<ID3D12DescriptorHeap>,
+    samplers_heap: Option<ID3D12DescriptorHeap>,
+    push_slot: u32,
+    push_size: u32,
+    bindless: u32,
+    /// Descriptors per class in the heap (bindless: `bindless` each; otherwise the counts).
+    counts: [u32; 3],
+    /// Buffer view kinds declared by the shader.
+    declared: Vec<(BindingClass, u32, u32, Declared)>,
+    /// Bound textures that need explicit transitions: (class, index, resource).
+    explicit: Mutex<Vec<(BindingClass, u32, ID3D12Resource)>>,
+}
+
+unsafe impl Send for D3d12Compute {}
+unsafe impl Sync for D3d12Compute {}
+
+fn as_d3d12(r: &Arc<dyn ResourceImpl>) -> Result<&D3d12Resource> {
+    r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))
+}
+
+fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) -> D3D12_DESCRIPTOR_RANGE1 {
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        Flags: flags,
+        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    }
+}
+
+fn table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: ranges.len() as u32, pDescriptorRanges: ranges.as_ptr() },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+impl D3d12Compute {
+    pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
+        if shader.binary_type != ShaderBinaryType::Dxil && shader.binary_type != ShaderBinaryType::Dxbc {
+            return Err(Error::Value(format!("the d3d12 backend expects DXIL/DXBC shaders, got {:?}", shader.binary_type)));
+        }
+        if desc.bindless > 0 && !logical.bindless {
+            return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
+        }
+        let cbv: Vec<&D3d12Resource> = desc.cbv.iter().map(as_d3d12).collect::<Result<_>>()?;
+        let srv: Vec<&D3d12Resource> = desc.srv.iter().map(as_d3d12).collect::<Result<_>>()?;
+        let uav: Vec<&D3d12Resource> = desc.uav.iter().map(as_d3d12).collect::<Result<_>>()?;
+        for r in &cbv {
+            if !r.is_buffer() {
+                return Err(Error::Value("CBVs must be Buffers".into()));
+            }
+        }
+
+        let counts = if desc.bindless > 0 { [desc.bindless; 3] } else { [cbv.len() as u32, srv.len() as u32, uav.len() as u32] };
+        let volatile = if desc.bindless > 0 { D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE } else { D3D12_DESCRIPTOR_RANGE_FLAG_NONE };
+        let mut ranges = Vec::new();
+        for (kind, n) in [(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, counts[0]), (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, counts[1]), (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, counts[2])] {
+            if n > 0 {
+                ranges.push(range(kind, n, volatile));
+            }
+        }
+        let sampler_ranges: Vec<_> = if desc.samplers.is_empty() {
+            Vec::new()
+        } else {
+            vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, desc.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE)]
+        };
+        let mut params = Vec::new();
+        if !ranges.is_empty() {
+            params.push(table(&ranges));
+        }
+        if !sampler_ranges.is_empty() {
+            params.push(table(&sampler_ranges));
+        }
+        let push_slot = params.len() as u32;
+        if desc.push_size > 0 {
+            // Root constants follow the CBVs (b<number of CBVs>), as in the legacy backend.
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: cbv.len() as u32, RegisterSpace: 0, Num32BitValues: desc.push_size.div_ceil(4) },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+        let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: if desc.bindless > 0 { D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED } else { D3D12_ROOT_SIGNATURE_FLAG_NONE },
+                },
+            },
+        };
+        let d = &logical.device;
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&root_desc, &mut blob, Some(&mut error)) }.map_err(|e| {
+            let detail = error
+                .map(|b| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize())).into_owned() })
+                .unwrap_or_default();
+            Error::Backend(format!("Unable to serialize Versioned Root Signature: {e} {detail}"))
+        })?;
+        let blob = blob.unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+        let root_signature: ID3D12RootSignature = unsafe { d.CreateRootSignature(0, bytes) }.map_err(hr("Unable to create Root Signature"))?;
+
+        let total: u32 = counts.iter().sum();
+        let resources_heap: Option<ID3D12DescriptorHeap> = if total > 0 {
+            Some(
+                unsafe {
+                    d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: total,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                }
+                .map_err(hr("Unable to create Descriptor Heap"))?,
+            )
+        } else {
+            None
+        };
+        let samplers_heap: Option<ID3D12DescriptorHeap> = if !desc.samplers.is_empty() {
+            let heap: ID3D12DescriptorHeap = unsafe {
+                d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: desc.samplers.len() as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            }
+            .map_err(hr("Unable to create Sampler Descriptor Heap"))?;
+            let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+            for (i, s) in desc.samplers.iter().enumerate() {
+                let s = s.as_any().downcast_ref::<D3d12Sampler>().ok_or_else(|| Error::Value("Expected a d3d12 Sampler object".into()))?;
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * logical.sampler_increment as usize };
+                unsafe { d.CreateSampler(&s.desc, handle) };
+            }
+            Some(heap)
+        } else {
+            None
+        };
+
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root_signature) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.code.as_ptr() as *const _, BytecodeLength: shader.code.len() },
+            NodeMask: 0,
+            CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+        };
+        let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
+        let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
+        let pipeline = pipeline.map_err(|e| Error::Value(format!("Unable to create Compute Pipeline State: {e}")))?;
+
+        let compute = Self {
+            logical: logical.clone(),
+            root_signature,
+            pipeline,
+            resources_heap,
+            samplers_heap,
+            push_slot,
+            push_size: desc.push_size,
+            bindless: desc.bindless,
+            counts,
+            declared: dxil_bindings(&shader.code),
+            explicit: Mutex::new(Vec::new()),
+        };
+        for (class, list) in [(BindingClass::Cbv, &cbv), (BindingClass::Srv, &srv), (BindingClass::Uav, &uav)] {
+            for (i, r) in list.iter().enumerate() {
+                compute.write_view(class, i as u32, r)?;
+            }
+        }
+        Ok(compute)
+    }
+
+    fn write_view(&self, class: BindingClass, index: u32, r: &D3d12Resource) -> Result<()> {
+        {
+            let mut explicit = self.explicit.lock().unwrap();
+            explicit.retain(|(c, i, _)| !(*c == class && *i == index));
+            if r.explicit_states && class != BindingClass::Cbv {
+                explicit.push((class, index, r.resource.clone()));
+            }
+        }
+        let (slot, offset) = match class {
+            BindingClass::Cbv => (0, 0),
+            BindingClass::Srv => (1, self.counts[0]),
+            BindingClass::Uav => (2, self.counts[0] + self.counts[1]),
+            BindingClass::Sampler => return Err(Error::Value("samplers cannot be rebound".into())),
+        };
+        if index >= self.counts[slot] {
+            return Err(Error::Value(format!("Invalid bind index {index} (max: {})", self.counts[slot] as i64 - 1)));
+        }
+        let heap = self.resources_heap.as_ref().unwrap();
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + ((offset + index) * self.logical.cbv_srv_uav_increment) as usize,
+        };
+        let d = &self.logical.device;
+        let size = r.info().size;
+        let buffer = r.info().buffer;
+        unsafe {
+            match class {
+                BindingClass::Cbv => {
+                    if buffer.is_none() {
+                        return Err(Error::Value("Expected a Buffer object".into()));
+                    }
+                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: r.resource.GetGPUVirtualAddress(),
+                        SizeInBytes: size.next_multiple_of(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64) as u32,
+                    };
+                    d.CreateConstantBufferView(Some(&desc), handle);
+                }
+                BindingClass::Srv => match buffer {
+                    Some(b) => {
+                        let (format, elements, stride, flags) = buffer_view(r, &b, size, self.declared_kind(class, index));
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAGS(flags) },
+                            },
+                        };
+                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
+                    }
+                    None => d.CreateShaderResourceView(&r.resource, None, handle),
+                },
+                BindingClass::Uav => match buffer {
+                    Some(b) => {
+                        let (format, elements, stride, flags) = buffer_view(r, &b, size, self.declared_kind(class, index));
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    FirstElement: 0,
+                                    NumElements: elements,
+                                    StructureByteStride: stride,
+                                    CounterOffsetInBytes: 0,
+                                    Flags: D3D12_BUFFER_UAV_FLAGS(flags),
+                                },
+                            },
+                        };
+                        d.CreateUnorderedAccessView(&r.resource, None, Some(&desc), handle);
+                    }
+                    None => d.CreateUnorderedAccessView(&r.resource, None, None, handle),
+                },
+                BindingClass::Sampler => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    fn declared_kind(&self, class: BindingClass, index: u32) -> Option<Declared> {
+        if self.bindless > 0 {
+            return None;
+        }
+        self.declared.iter().find(|(c, lo, hi, _)| *c == class && index >= *lo && index <= *hi).map(|d| d.3)
+    }
+
+    fn record(&self, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+        if push.len() as u32 > self.push_size.next_multiple_of(4) {
+            return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
+        }
+        let explicit = self.explicit.lock().unwrap().clone();
+        let state = |c: BindingClass| if c == BindingClass::Uav { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+        let before: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, D3D12_RESOURCE_STATE_COMMON, state(*c))).collect();
+        let after: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, state(*c), D3D12_RESOURCE_STATE_COMMON)).collect();
+        self.logical.submit(|list| unsafe {
+            if !before.is_empty() {
+                list.ResourceBarrier(&before);
+            }
+            list.SetPipelineState(&self.pipeline);
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = [&self.resources_heap, &self.samplers_heap].into_iter().filter_map(|h| h.clone().map(Some)).collect();
+            if !heaps.is_empty() {
+                list.SetDescriptorHeaps(&heaps);
+            }
+            list.SetComputeRootSignature(&self.root_signature);
+            let mut param = 0;
+            for heap in [&self.resources_heap, &self.samplers_heap].into_iter().flatten() {
+                list.SetComputeRootDescriptorTable(param, heap.GetGPUDescriptorHandleForHeapStart());
+                param += 1;
+            }
+            if !push.is_empty() {
+                list.SetComputeRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+            }
+            f(list);
+            if !after.is_empty() {
+                list.ResourceBarrier(&after);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// (format, elements, stride, flags) of a buffer view: the kind the shader declares when known
+/// (from PSV0), otherwise guessed from the buffer (structured if it has a stride, typed if it has
+/// a format, raw otherwise).
+fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<Declared>) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32, u32, i32) {
+    let raw = (DXGI_FORMAT_R32_TYPELESS, (size / 4) as u32, 0, D3D12_BUFFER_SRV_FLAG_RAW.0);
+    match declared {
+        Some(Declared::Raw) => return raw,
+        Some(Declared::Structured) if b.stride > 0 => return (DXGI_FORMAT_UNKNOWN, (size / b.stride as u64) as u32, b.stride, 0),
+        _ => {}
+    }
+    if b.stride > 0 {
+        (DXGI_FORMAT_UNKNOWN, (size / b.stride as u64) as u32, b.stride, 0)
+    } else if let Some(f) = b.format {
+        (r.format, (size / f.pixel_size().unwrap() as u64) as u32, 0, 0)
+    } else {
+        // RAW flags have the same value for SRV and UAV.
+        raw
+    }
+}
+
+impl ComputeImpl for D3d12Compute {
+    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        self.record(push, |list| unsafe { list.Dispatch(x, y, z) })
+    }
+
+    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        let r = args.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?;
+        if !r.is_buffer() {
+            return Err(Error::Value("Expected a Buffer object".into()));
+        }
+        self.record(push, |list| unsafe { list.ExecuteIndirect(&self.logical.dispatch_signature, 1, &r.resource, offset, None, 0) })
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        let _ = self.bindless;
+        self.write_view(class, index, as_d3d12(resource)?)
+    }
+}
+
+// Keep the descriptor heap alive only through `self`; nothing else to release explicitly.
+impl Drop for D3d12Compute {
+    fn drop(&mut self) {
+        let _ = self.logical.flush();
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_send(_: Mutex<()>) {}

@@ -15,5 +15,5 @@ name = "compushady_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-compushady = { workspace = true, features = ["vulkan", "wgpu"] }
+compushady = { workspace = true, features = ["vulkan", "d3d12", "wgpu"] }
 compushady-shaders = { workspace = true, features = ["naga", "dxc"] }

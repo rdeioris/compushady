@@ -13,9 +13,11 @@ keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
 categories = ["graphics", "rendering::graphics-api"]
 
 [features]
-default = ["vulkan", "wgpu"]
+default = ["vulkan", "d3d12", "wgpu"]
 vulkan = ["dep:ash", "dep:ash-window"]
 wgpu = ["dep:wgpu", "dep:pollster"]
+# Only effective on Windows.
+d3d12 = ["dep:windows"]
 
 [dependencies]
 thiserror.workspace = true
@@ -25,3 +27,6 @@ ash-window = { workspace = true, optional = true }
 raw-window-handle.workspace = true
 wgpu = { workspace = true, optional = true, features = ["wgsl", "spirv", "naga-ir", "std", "dx12", "metal", "vulkan", "webgpu"] }
 pollster = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true }

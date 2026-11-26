@@ -9,6 +9,8 @@ use std::sync::Arc;
 use crate::types::*;
 use crate::{Result, copy::ResolvedCopy};
 
+#[cfg(all(feature = "d3d12", windows))]
+pub mod d3d12;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 #[cfg(feature = "wgpu")]
@@ -47,6 +49,8 @@ impl BackendKind {
     pub fn available() -> Vec<BackendKind> {
         #[allow(unused_mut)]
         let mut v = Vec::new();
+        #[cfg(all(feature = "d3d12", windows))]
+        v.push(BackendKind::D3D12);
         #[cfg(feature = "vulkan")]
         v.push(BackendKind::Vulkan);
         #[cfg(feature = "wgpu")]
@@ -200,6 +204,8 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
     match kind {
         #[cfg(feature = "vulkan")]
         BackendKind::Vulkan => vulkan::discover(options),
+        #[cfg(all(feature = "d3d12", windows))]
+        BackendKind::D3D12 => d3d12::discover(options),
         #[cfg(feature = "wgpu")]
         BackendKind::Wgpu => self::wgpu::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),

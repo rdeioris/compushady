@@ -109,3 +109,83 @@ pub fn to_wgsl(module: &Module) -> Result<String> {
     let info = validate(module)?;
     naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| Error::Compiler(format!("{e}")))
 }
+
+/// HLSL for a compute entry point, resources at `register(b#/t#/u#/s#)` in space 0 following
+/// compushady's slots. Returns `(hlsl, entry name in the HLSL, workgroup size)`.
+pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u32; 3])> {
+    use naga::back::hlsl;
+    let info = validate(module)?;
+    let ep = compute_entry(module, entry_point)?;
+    let mut binding_map = hlsl::BindingMap::default();
+    for (_, var) in module.global_variables.iter() {
+        if let Some(rb) = var.binding.clone() {
+            let register = match rb.binding {
+                b if b >= 3072 => b - 3072,
+                b if b >= 2048 => b - 2048,
+                b if b >= 1024 => b - 1024,
+                b => b,
+            };
+            binding_map.insert(rb, hlsl::BindTarget { space: 0, register, ..Default::default() });
+        }
+    }
+    // Push constants: compushady's D3D12 root constants live right after the CBVs.
+    let cbv_count = module.global_variables.iter().filter(|(_, v)| v.space == AddressSpace::Uniform).count() as u32;
+    let options = hlsl::Options {
+        shader_model: hlsl::ShaderModel::V6_0,
+        binding_map,
+        immediates_target: Some(hlsl::BindTarget { space: 0, register: cbv_count, ..Default::default() }),
+        ..Default::default()
+    };
+    let pipeline = hlsl::PipelineOptions { entry_point: Some((ShaderStage::Compute, ep.name.clone())) };
+    let mut out = String::new();
+    let reflection = hlsl::Writer::new(&mut out, &options, &pipeline)
+        .write(module, &info, None)
+        .map_err(|e| Error::Compiler(format!("{e}")))?;
+    let name = reflection
+        .entry_point_names
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Compiler("no entry point written".into()))?
+        .map_err(|e| Error::Compiler(format!("{e}")))?;
+    Ok((direct_samplers(&out), name, ep.workgroup_size))
+}
+
+/// naga declares samplers as entries of a 2048-wide sampler heap indexed through a per-group
+/// index buffer (wgpu's D3D12 model). compushady binds samplers at `register(s#)`, so turn
+/// `static const SamplerState x = nagaSamplerHeap[nagaGroup0SamplerIndexArray[N]];` into
+/// `SamplerState x : register(sN);` and drop the heap declarations.
+fn direct_samplers(hlsl: &str) -> String {
+    let mut out = String::with_capacity(hlsl.len());
+    for line in hlsl.lines() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("SamplerState nagaSamplerHeap[")
+            || trimmed.starts_with("SamplerComparisonState nagaComparisonSamplerHeap[")
+            || (trimmed.starts_with("StructuredBuffer<uint> nagaGroup") && trimmed.contains("SamplerIndexArray")))
+            && trimmed.ends_with(';')
+        {
+            continue;
+        }
+        if let Some(rewritten) = rewrite_sampler_alias(trimmed) {
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn rewrite_sampler_alias(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("static const ")?;
+    let (ty, rest) = rest.split_once(' ')?;
+    if ty != "SamplerState" && ty != "SamplerComparisonState" {
+        return None;
+    }
+    let (name, rest) = rest.split_once(" = ")?;
+    let index = rest.split("SamplerIndexArray[").nth(1)?.split(']').next()?;
+    index.parse::<u32>().ok()?;
+    if !rest.starts_with("naga") || !rest.ends_with("]];") {
+        return None;
+    }
+    Some(format!("{ty} {name} : register(s{index});"))
+}
