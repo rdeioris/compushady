@@ -53,6 +53,20 @@ impl Device {
         Ok(backend::discover(kind, options)?.into_iter().map(|inner| Device { inner }).collect())
     }
 
+    /// Open the best device of a backend without blocking: the only way to get a device in a
+    /// browser (WebGPU adapters and devices are requested asynchronously).
+    pub async fn request_async(kind: BackendKind) -> Result<Device> {
+        Self::request_async_with(kind, BackendOptions::default()).await
+    }
+
+    pub async fn request_async_with(kind: BackendKind, options: BackendOptions) -> Result<Device> {
+        #[cfg(feature = "wgpu")]
+        if kind == BackendKind::Wgpu {
+            return Ok(Device { inner: backend::wgpu::request(options).await? });
+        }
+        Self::pick_best(Self::discover_with(kind, options)?)
+    }
+
     /// The device compushady picks by default: hardware first, then discrete, then most video memory.
     pub fn best(kind: BackendKind) -> Result<Device> {
         Self::pick_best(Self::discover(kind)?)
@@ -335,6 +349,21 @@ impl Resource {
         let mut out = vec![0u8; size as usize];
         self.inner.read(offset, &mut out)?;
         Ok(out)
+    }
+
+    /// `readback` as a future: it never blocks the calling thread, so it also works in browsers.
+    pub fn readback_async(&self, size: u64, offset: u64) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send + 'static {
+        let pending = self.check_host_visible().and_then(|_| {
+            let size = if size == 0 { self.size().saturating_sub(offset) } else { size };
+            if offset + size > self.size() {
+                return Err(Error::Value(format!(
+                    "requested buffer out of bounds: (offset {offset}) {size} (expected no more than {})",
+                    self.size()
+                )));
+            }
+            Ok(self.inner.read_async(offset, size as usize))
+        });
+        async move { pending?.await }
     }
 
     /// Read into `out` (up to its length or the end of the resource).

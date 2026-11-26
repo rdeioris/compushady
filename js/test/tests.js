@@ -1,0 +1,255 @@
+// Browser tests of the compushady npm package (open test/index.html through a web server).
+import * as cs from '../compushady.js';
+
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+function assert(cond, message = 'assertion failed') {
+  if (!cond) throw new Error(message);
+}
+
+function assertEqual(a, b, message = '') {
+  const ja = JSON.stringify(Array.from(a));
+  const jb = JSON.stringify(Array.from(b));
+  if (ja !== jb) throw new Error(`${message} expected ${jb}, got ${ja}`);
+}
+
+async function assertRejects(fn, pattern) {
+  try {
+    await fn();
+  } catch (e) {
+    if (pattern && !pattern.test(String(e.message || e))) throw new Error(`unexpected error: ${e.message || e}`);
+    return;
+  }
+  throw new Error('expected an error');
+}
+
+const u32 = (bytes) => new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+const f32 = (bytes) => new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+
+test('device', async () => {
+  const device = cs.getCurrentDevice();
+  assert(device.name.length > 0, 'device name');
+  assert(device.backend === 'wgpu', `backend ${device.backend}`);
+});
+
+test('upload/copy/readback', async () => {
+  const up = new cs.Buffer(8, cs.HEAP_UPLOAD);
+  const rb = new cs.Buffer(8, cs.HEAP_READBACK);
+  up.upload('hello!!!');
+  up.copyTo(rb);
+  assert(new TextDecoder().decode(await rb.readback()) === 'hello!!!');
+  assertEqual(await rb.readback(2, 1), [101, 108], 'partial readback');
+});
+
+test('upload buffer readback (no GPU)', async () => {
+  const up = new cs.Buffer(4, cs.HEAP_UPLOAD);
+  up.upload(new Uint8Array([1, 2, 3, 4]));
+  assertEqual(await up.readback(), [1, 2, 3, 4]);
+});
+
+test('wgsl compute fill', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x * 2u; }`);
+  const b = new cs.Buffer(16, { stride: 4 });
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  const compute = new cs.Compute(shader, { uav: [b] });
+  compute.dispatch(4, 1, 1);
+  b.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [0, 2, 4, 6]);
+});
+
+test('glsl compute fill', async () => {
+  const shader = cs.glsl.compile(`#version 450
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Data { uint data[]; };
+void main() { data[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x + 100u; }`);
+  const b = new cs.Buffer(16);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  new cs.Compute(shader, { uav: [b] }).dispatch(4, 1, 1);
+  b.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [100, 101, 102, 103]);
+});
+
+test('cbv + srv + uav', async () => {
+  const shader = cs.wgsl.compile(`
+struct Config { add: u32, mul: u32 }
+@group(0) @binding(0) var<uniform> config: Config;
+@group(0) @binding(1) var<storage, read> input: array<u32>;
+@group(0) @binding(2) var<storage, read_write> output: array<u32>;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { output[id.x] = input[id.x] * config.mul + config.add; }`);
+  const up = new cs.Buffer(32, cs.HEAP_UPLOAD);
+  const config = new cs.Buffer(16);
+  const input = new cs.Buffer(16);
+  const output = new cs.Buffer(16);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  up.upload(new Uint32Array([5, 10, 0, 0, 1, 2, 3, 4]));
+  up.copyTo(config, { size: 16 });
+  up.copyTo(input, { size: 16, src_offset: 16 });
+  new cs.Compute(shader, { cbv: [config], srv: [input], uav: [output] }).dispatch(1, 1, 1);
+  output.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [15, 25, 35, 45]);
+});
+
+test('texture2d write + readback2d', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  textureStore(dst, id.xy, vec4<f32>(f32(id.x) / 255.0, f32(id.y) / 255.0, 1.0, 1.0));
+}`);
+  const t = new cs.Texture2D(3, 2, cs.R8G8B8A8_UNORM);
+  const rb = new cs.Buffer(t.size, cs.HEAP_READBACK);
+  new cs.Compute(shader, { uav: [t] }).dispatch(3, 2, 1);
+  t.copyTo(rb);
+  const pixels = await rb.readback2d(t.rowPitch, t.width, t.height, 4);
+  assertEqual(pixels, [0, 0, 255, 255, 1, 0, 255, 255, 2, 0, 255, 255, 0, 1, 255, 255, 1, 1, 255, 255, 2, 1, 255, 255]);
+});
+
+test('texture upload + sampler', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() { output[0] = textureSampleLevel(source, smp, vec2<f32>(0.5, 0.5), 0.0); }`);
+  const t = new cs.Texture2D(2, 2, cs.R32G32B32A32_FLOAT);
+  const up = new cs.Buffer(t.size, cs.HEAP_UPLOAD);
+  const px = new Float32Array([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]);
+  up.upload2d(px, t.rowPitch, 2, 2, 16);
+  up.copyTo(t);
+  const out = new cs.Buffer(16);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  const sampler = new cs.Sampler({ filter_min: cs.SAMPLER_FILTER_POINT, filter_mag: cs.SAMPLER_FILTER_POINT });
+  new cs.Compute(shader, { srv: [t], uav: [out], samplers: [sampler] }).dispatch(1, 1, 1);
+  out.copyTo(rb);
+  // Point sampling at the center picks texel (1, 1).
+  assertEqual(f32(await rb.readback()), [2, 2, 2, 2]);
+});
+
+test('texture3d and texture1d round trip', async () => {
+  for (const t of [new cs.Texture3D(4, 2, 2, cs.R8_UNORM), new cs.Texture1D(8, cs.R32_UINT)]) {
+    const up = new cs.Buffer(t.size, cs.HEAP_UPLOAD);
+    const rb = new cs.Buffer(t.size, cs.HEAP_READBACK);
+    // Rows are rowPitch (256) bytes apart: only the texels of each row round trip.
+    const row = t.width * (t instanceof cs.Texture3D ? 1 : 4);
+    const rows = t.size / t.rowPitch;
+    const data = Uint8Array.from({ length: t.size }, (_, i) => (i % t.rowPitch < row ? (i * 7) & 0xff : 0));
+    up.upload(data);
+    up.copyTo(t);
+    t.copyTo(rb);
+    assert(rows === (t instanceof cs.Texture3D ? 4 : 1), `rows ${rows}`);
+    assertEqual(await rb.readback(), data, t.constructor.name);
+  }
+});
+
+test('async: submit fences and await', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] += 1u; }`);
+  const b = new cs.Buffer(16);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  const compute = new cs.Compute(shader, { uav: [b] });
+  const fences = [];
+  for (let i = 0; i < 32; i++) fences.push(compute.dispatchSubmit(4, 1, 1));
+  await Promise.all([compute.dispatchAsync(4, 1, 1), compute.dispatchAsync(4, 1, 1)]);
+  const copy = b.copyToSubmit(rb);
+  await copy;
+  assert(copy.done, 'copy fence done');
+  assert(fences.every((f) => f.done), 'earlier fences done');
+  assertEqual(u32(await rb.readback()), [34, 34, 34, 34]);
+});
+
+test('dispatch indirect', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = 7u; }`);
+  const args = new cs.Buffer(12);
+  const up = new cs.Buffer(12, cs.HEAP_UPLOAD);
+  up.upload(new Uint32Array([3, 1, 1]));
+  up.copyTo(args);
+  const b = new cs.Buffer(16);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  await new cs.Compute(shader, { uav: [b] }).dispatchIndirectAsync(args);
+  b.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [7, 7, 7, 0]);
+});
+
+test('rebind uav', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main() { data[0] = 42u; }`);
+  const a = new cs.Buffer(4);
+  const b = new cs.Buffer(4);
+  const rb = new cs.Buffer(4, cs.HEAP_READBACK);
+  const compute = new cs.Compute(shader, { uav: [a] });
+  compute.bindUav(0, b);
+  compute.dispatch(1, 1, 1);
+  b.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [42]);
+});
+
+test('errors', async () => {
+  await assertRejects(() => cs.wgsl.compile('fn main( {'), /expected|error/i);
+  const rb = new cs.Buffer(4, cs.HEAP_READBACK);
+  await assertRejects(() => rb.readback(8), /out of bounds/);
+  await assertRejects(() => new cs.Buffer(0), /zero size/);
+  const b = new cs.Buffer(4);
+  await assertRejects(() => b.readback(), /CPU visible/);
+});
+
+async function presented(canvas) {
+  // The WebGPU canvas content is readable until the end of the current task.
+  const c2d = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');
+  c2d.drawImage(canvas, 0, 0);
+  return c2d.getImageData(0, 0, canvas.width, canvas.height).data;
+}
+
+for (const [label, format] of [['copy', cs.B8G8R8A8_UNORM], ['converting blit', cs.R8G8B8A8_UNORM]]) {
+  test(`swapchain present (${label})`, async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    document.getElementById('canvases').appendChild(canvas);
+    const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var dst: texture_storage_2d<${format === cs.B8G8R8A8_UNORM ? 'bgra8unorm' : 'rgba8unorm'}, write>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { textureStore(dst, id.xy, vec4<f32>(1.0, 0.5, 0.0, 1.0)); }`);
+    const t = new cs.Texture2D(8, 8, format);
+    new cs.Compute(shader, { uav: [t] }).dispatch(1, 1, 1);
+    const swapchain = new cs.Swapchain(canvas, cs.B8G8R8A8_UNORM);
+    assert(swapchain.width === 16 && swapchain.height === 16, 'swapchain size');
+    swapchain.present(t, 4, 4);
+    const px = await presented(canvas);
+    const at = (x, y) => Array.from(px.slice((y * 16 + x) * 4, (y * 16 + x) * 4 + 4));
+    const orange = at(6, 6);
+    assert(orange[0] === 255 && Math.abs(orange[1] - 128) <= 1 && orange[2] === 0, `inside: ${orange}`);
+  });
+}
+
+export async function run(log) {
+  const started = performance.now();
+  await cs.init();
+  log(`device: ${cs.getCurrentDevice().name}`);
+  let failed = 0;
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      const messages = cs.getCurrentDevice().debugMessages();
+      if (messages.length) throw new Error(`WebGPU validation: ${messages.join('; ')}`);
+      log(`ok   ${name}`);
+    } catch (e) {
+      failed++;
+      log(`FAIL ${name}: ${e.message || e}`);
+    }
+  }
+  const summary = `${tests.length - failed} passed, ${failed} failed in ${((performance.now() - started) / 1000).toFixed(2)}s`;
+  log(summary);
+  return { failed, summary };
+}

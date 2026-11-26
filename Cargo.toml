@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/compushady", "crates/compushady-shaders", "crates/compushady-capi", "examples/android-mandelbrot"]
+members = ["crates/compushady", "crates/compushady-shaders", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot"]
 
 [workspace.package]
 version = "1.0.0-alpha.1"
@@ -41,3 +41,11 @@ pollster = "1"
 thiserror = "2"
 log = "0.4"
 
+
+# The browser package (js/build.mjs): small and fast to download.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -4,7 +4,10 @@
 //! (copy bounds, 2D upload layouts, descriptor counts) lives in the core crate.
 
 use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Waker;
 
 use crate::types::*;
 use crate::{Result, copy::ResolvedCopy};
@@ -13,7 +16,7 @@ use crate::{Result, copy::ResolvedCopy};
 pub mod d3d12;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
-#[cfg(feature = "vulkan")]
+#[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
 pub mod vulkan;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
@@ -55,7 +58,7 @@ impl BackendKind {
         v.push(BackendKind::D3D12);
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         v.push(BackendKind::Metal);
-        #[cfg(feature = "vulkan")]
+        #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
         v.push(BackendKind::Vulkan);
         #[cfg(feature = "wgpu")]
         v.push(BackendKind::Wgpu);
@@ -159,6 +162,16 @@ pub struct TileInfo {
     pub tile_depth: u32,
 }
 
+/// A boxed future returned by backends.
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// `read` run immediately, as a future.
+pub fn read_now<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
+    let mut out = vec![0u8; len];
+    let r = resource.read(offset, &mut out).map(|_| out);
+    Box::pin(std::future::ready(r))
+}
+
 pub trait ResourceImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn info(&self) -> &ResourceInfo;
@@ -166,6 +179,11 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
     /// Read `out.len()` bytes at `offset` of a CPU visible (readback) resource. Bounds already checked.
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;
+    /// Read `len` bytes at `offset` without blocking the calling thread (required in browsers).
+    /// The default reads synchronously.
+    fn read_async(&self, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
+        read_now(self, offset, len)
+    }
     /// Run a validated copy.
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()>;
     /// Queue a validated copy without waiting for it. The default runs it synchronously.
@@ -223,6 +241,11 @@ pub trait FenceImpl: Send + Sync {
     fn is_done(&self) -> bool;
     /// Block until the work has completed (errors if the device was lost).
     fn wait(&self) -> Result<()>;
+    /// Wake `waker` on completion, if the backend can (returns `false` otherwise and futures
+    /// fall back to a thread blocking in `wait`). Wakes immediately when already done.
+    fn register_waker(&self, _waker: &Waker) -> bool {
+        false
+    }
 }
 
 /// A fence for work that already completed.
@@ -241,7 +264,7 @@ impl FenceImpl for SignaledFence {
 pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let _ = options;
     match kind {
-        #[cfg(feature = "vulkan")]
+        #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
         BackendKind::Vulkan => vulkan::discover(options),
         #[cfg(all(feature = "d3d12", windows))]
         BackendKind::D3D12 => d3d12::discover(options),

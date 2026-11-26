@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>compushady mandelbrot</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 14px system-ui, sans-serif; }
+  canvas { display: block; width: min(100vw, 100vh); height: min(100vw, 100vh); margin: 0 auto; }
+  #info { position: fixed; left: 12px; top: 8px; }
+</style>
+</head>
+<body>
+<div id="info">loading…</div>
+<canvas id="view" width="768" height="768"></canvas>
+<script type="module">
+  // The web twin of examples/mandlebrot.py: a compute shader writes a texture, the swapchain
+  // presents it to the canvas, a constant buffer animates it.
+  import * as compushady from '../compushady.js';
+
+  const info = document.getElementById('info');
+  try {
+    const device = await compushady.init();
+    info.textContent = `${device.name} (${device.backend})`;
+
+    const canvas = document.getElementById('view');
+    const target = new compushady.Texture2D(canvas.width, canvas.height, compushady.B8G8R8A8_UNORM);
+    const config = new compushady.Buffer(16, compushady.HEAP_UPLOAD);
+    const configFast = new compushady.Buffer(config.size);
+
+    const shader = compushady.wgsl.compile(`
+struct Config { multiplier: f32 }
+@group(0) @binding(0) var<uniform> config: Config;
+@group(0) @binding(1) var dst: texture_storage_2d<bgra8unorm, write>;
+
+fn mandelbrot(uv: vec2<f32>) -> f32 {
+    let max_iterations = 100u;
+    let c = (uv - 0.5) * 2.0 - vec2<f32>(1.0, 0.0);
+    var z = vec2<f32>(0.0, 0.0);
+    for (var i = 0u; i < max_iterations; i++) {
+        z = vec2<f32>(z.x * z.x - z.y * z.y, z.x * z.y * 2.0) + c;
+        if (length(z) > config.multiplier * 2.0) {
+            return f32(i) / f32(max_iterations);
+        }
+    }
+    return 1.0;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dst);
+    if (id.x >= size.x || id.y >= size.y) { return; }
+    let m = mandelbrot(vec2<f32>(id.xy) / vec2<f32>(size));
+    textureStore(dst, id.xy, vec4<f32>(m, 0.0, config.multiplier, 1.0));
+}`);
+
+    const compute = new compushady.Compute(shader, { cbv: [configFast], uav: [target] });
+    const swapchain = new compushady.Swapchain(canvas, compushady.B8G8R8A8_UNORM);
+
+    let multiplier = 0;
+    let frames = 0;
+    let last = performance.now();
+    const frame = (now) => {
+      config.upload(new Float32Array([Math.abs(Math.sin(multiplier))]));
+      config.copyTo(configFast);
+      compute.dispatch(Math.ceil(target.width / 8), Math.ceil(target.height / 8), 1);
+      swapchain.present(target);
+      multiplier += 0.02;
+      frames++;
+      if (now - last > 1000) {
+        info.textContent = `${device.name}: ${Math.round((frames * 1000) / (now - last))} fps`;
+        frames = 0;
+        last = now;
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  } catch (e) {
+    info.textContent = `error: ${e.message || e}`;
+    throw e;
+  }
+</script>
+</body>
+</html>

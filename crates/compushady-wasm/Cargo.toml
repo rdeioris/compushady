@@ -1,0 +1,24 @@
+[package]
+name = "compushady-wasm"
+description = "WebAssembly bindings of compushady (WebGPU through wgpu), packaged on npm as `compushady`"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# Shipped through npm (see js/), not crates.io.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+compushady = { workspace = true, features = ["wgpu"] }
+compushady-shaders = { workspace = true, features = ["naga"] }
+raw-window-handle.workspace = true
+wasm-bindgen = "0.2.127"
+wasm-bindgen-futures = "0.4.77"
+js-sys = "0.3.104"
+web-sys = { version = "0.3.104", features = ["console", "HtmlCanvasElement", "OffscreenCanvas"] }

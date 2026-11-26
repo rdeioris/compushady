@@ -1,0 +1,45 @@
+{
+  "name": "compushady",
+  "version": "1.0.0-alpha.1",
+  "description": "GPU compute in the browser (WebGPU) with compushady's tiny API: buffers, textures, WGSL/GLSL compute shaders, canvas swapchains",
+  "type": "module",
+  "main": "./compushady.js",
+  "types": "./compushady.d.ts",
+  "exports": {
+    ".": {
+      "types": "./compushady.d.ts",
+      "default": "./compushady.js"
+    },
+    "./formats": {
+      "types": "./formats.d.ts",
+      "default": "./formats.js"
+    },
+    "./dist/compushady_wasm_bg.wasm": "./dist/compushady_wasm_bg.wasm"
+  },
+  "files": [
+    "compushady.js",
+    "compushady.d.ts",
+    "formats.js",
+    "formats.d.ts",
+    "dist/compushady_wasm.js",
+    "dist/compushady_wasm.d.ts",
+    "dist/compushady_wasm_bg.wasm",
+    "dist/compushady_wasm_bg.wasm.d.ts",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "node build.mjs",
+    "build:debug": "node build.mjs --debug",
+    "prepack": "node build.mjs"
+  },
+  "keywords": ["gpu", "compute", "webgpu", "shader", "wgsl", "glsl", "wasm"],
+  "author": "Roberto De Ioris",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rdeioris/compushady.git",
+    "directory": "js"
+  },
+  "homepage": "https://github.com/rdeioris/compushady"
+}

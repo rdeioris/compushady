@@ -3,20 +3,39 @@
 //! It consumes SPIR-V that follows compushady's binding model and remaps it with naga to one
 //! bind group per class (0: CBV, 1: SRV, 2: UAV, 3: samplers). WebGPU limits apply: no heaps,
 //! no sparse resources, no typed (texel) buffers, 256-byte aligned texture row pitch.
+//!
+//! In browsers (wasm32) nothing may block: devices come from [`request`], readbacks go through
+//! `read_async`, fences complete from WebGPU callbacks, and the "synchronous" dispatch/copy calls
+//! only queue work (the queue runs it in order before any later readback).
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 use wgpu::naga;
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, SamplerImpl};
+use super::{
+    BackendKind, BackendOptions, BoxFuture, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, SamplerImpl,
+    SwapchainImpl,
+};
 use crate::copy::ResolvedCopy;
 use crate::types::*;
 use crate::{Error, Format, Result};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
+}
+
+/// Browsers cannot block: waits are skipped (the queue keeps the order) or refused.
+const WEB: bool = cfg!(target_arch = "wasm32");
+
+/// Wait for synchronous calls, natively; in browsers the work is only queued.
+fn finish(fence: Arc<dyn FenceImpl>) -> Result<()> {
+    if WEB { Ok(()) } else { fence.wait() }
 }
 
 static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
@@ -31,6 +50,7 @@ fn instance(options: BackendOptions) -> &'static wgpu::Instance {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         desc.backends = backends;
         desc.flags |= flags;
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
             // wgpu's `Auto` fails device creation when no DXC is on the search path: use the
             // DXC compushady itself uses when it can be located, FXC otherwise.
@@ -44,6 +64,7 @@ fn instance(options: BackendOptions) -> &'static wgpu::Instance {
 }
 
 /// The same D3D12 adapter seen through an instance that compiles with FXC.
+#[cfg(not(target_arch = "wasm32"))]
 fn fxc_twin(adapter: &wgpu::Adapter) -> Option<wgpu::Adapter> {
     static FXC: OnceLock<wgpu::Instance> = OnceLock::new();
     let info = adapter.get_info();
@@ -59,6 +80,7 @@ fn fxc_twin(adapter: &wgpu::Adapter) -> Option<wgpu::Adapter> {
     block_on(instance.enumerate_adapters(wgpu::Backends::DX12)).into_iter().find(|a| a.get_info() == info)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn dxc_path() -> Option<String> {
     let name = "dxcompiler.dll";
     let mut candidates = Vec::new();
@@ -71,8 +93,54 @@ fn dxc_path() -> Option<String> {
 }
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
-    let adapters = block_on(instance(options).enumerate_adapters(wgpu::Backends::all()));
-    Ok(adapters.into_iter().map(|a| Arc::new(WgpuDevice::new(a)) as Arc<dyn DeviceImpl>).collect())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = options;
+        Err(Error::Unsupported("enumerating devices in a browser: use Device::request_async".into()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let adapters = block_on(instance(options).enumerate_adapters(wgpu::Backends::all()));
+        Ok(adapters.into_iter().map(|a| Arc::new(WgpuDevice::new(a)) as Arc<dyn DeviceImpl>).collect())
+    }
+}
+
+/// Open the high performance adapter without blocking (the only way in browsers).
+pub async fn request(options: BackendOptions) -> Result<Arc<dyn DeviceImpl>> {
+    let adapter = instance(options)
+        .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })
+        .await
+        .map_err(|e| Error::Backend(format!("no WebGPU/wgpu adapter available: {e}")))?;
+    let device = WgpuDevice::new(adapter);
+    let gpu = open(&device.adapter).await.map_err(Error::Backend)?;
+    let _ = device.gpu.set(Ok(gpu));
+    Ok(Arc::new(device))
+}
+
+/// Create the wgpu device and queue of `adapter`.
+async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> {
+    let wanted = wgpu::Features::IMMEDIATES
+        | wgpu::Features::BGRA8UNORM_STORAGE
+        | wgpu::Features::FLOAT32_FILTERABLE
+        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        | wgpu::Features::SHADER_F16
+        | wgpu::Features::SHADER_INT64
+        | wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    let desc = wgpu::DeviceDescriptor {
+        label: Some("compushady"),
+        required_features: adapter.features() & wanted,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    };
+    let (device, queue) = adapter.request_device(&desc).await.map_err(|e| format!("unable to create wgpu device: {e}"))?;
+    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()) });
+    let weak = Arc::downgrade(&gpu);
+    gpu.device.on_uncaptured_error(Arc::new(move |e| {
+        if let Some(g) = weak.upgrade() {
+            g.errors.lock().unwrap().push(e.to_string());
+        }
+    }));
+    Ok(gpu)
 }
 
 pub(crate) struct Gpu {
@@ -84,6 +152,9 @@ pub(crate) struct Gpu {
 
 impl Gpu {
     fn wait(&self) -> Result<()> {
+        if WEB {
+            return Ok(());
+        }
         self.device
             .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
             .map(|_| ())
@@ -92,11 +163,20 @@ impl Gpu {
 
     /// Run `f` inside an error scope; validation errors become `Err`.
     fn checked<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let r = f();
-        match block_on(scope.pop()) {
-            Some(e) => Err(Error::Value(e.to_string())),
-            None => Ok(r),
+        // Error scopes resolve asynchronously in browsers: errors arrive through
+        // `on_uncaptured_error` (debug_messages) instead.
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(f())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let r = f();
+            match block_on(scope.pop()) {
+                Some(e) => Err(Error::Value(e.to_string())),
+                None => Ok(r),
+            }
         }
     }
 
@@ -107,10 +187,38 @@ impl Gpu {
             f(&mut encoder);
             gpu.queue.submit([encoder.finish()])
         })?;
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = done.clone();
-        gpu.queue.on_submitted_work_done(move || flag.store(true, std::sync::atomic::Ordering::Release));
-        Ok(Arc::new(WgpuFence { gpu: gpu.clone(), index, done }))
+        let state = Arc::new(Mutex::new(Signal::default()));
+        let signal = state.clone();
+        gpu.queue.on_submitted_work_done(move || signal.lock().unwrap().complete(Ok(())));
+        Ok(Arc::new(WgpuFence { gpu: gpu.clone(), index, state }))
+    }
+}
+
+/// A completion flag with the tasks waiting for it.
+struct Signal<T> {
+    result: Option<T>,
+    wakers: Vec<Waker>,
+}
+
+impl<T> Default for Signal<T> {
+    fn default() -> Self {
+        Self { result: None, wakers: Vec::new() }
+    }
+}
+
+impl<T> Signal<T> {
+    fn complete(&mut self, result: T) {
+        self.result = Some(result);
+        for w in self.wakers.drain(..) {
+            w.wake();
+        }
+    }
+    fn register(&mut self, waker: &Waker) {
+        if self.result.is_some() {
+            waker.wake_by_ref();
+        } else if !self.wakers.iter().any(|w| w.will_wake(waker)) {
+            self.wakers.push(waker.clone());
+        }
     }
 }
 
@@ -118,18 +226,32 @@ impl Gpu {
 struct WgpuFence {
     gpu: Arc<Gpu>,
     index: wgpu::SubmissionIndex,
-    done: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<Mutex<Signal<Result<()>>>>,
 }
 
 impl FenceImpl for WgpuFence {
     fn is_done(&self) -> bool {
-        if !self.done.load(std::sync::atomic::Ordering::Acquire) {
-            // Callbacks run from poll: give them a chance without blocking.
+        if !WEB && self.state.lock().unwrap().result.is_none() {
+            // Natively callbacks run from poll: give them a chance without blocking.
             let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         }
-        self.done.load(std::sync::atomic::Ordering::Acquire)
+        self.state.lock().unwrap().result.is_some()
+    }
+    fn register_waker(&self, waker: &Waker) -> bool {
+        // Natively nobody would poll the device for the callback: use the waiter thread.
+        if WEB {
+            self.state.lock().unwrap().register(waker);
+        }
+        WEB
     }
     fn wait(&self) -> Result<()> {
+        if WEB {
+            return if self.is_done() {
+                Ok(())
+            } else {
+                Err(Error::Unsupported("blocking on GPU work in a browser: await the fence instead".into()))
+            };
+        }
         self.gpu
             .device
             .poll(wgpu::PollType::Wait { submission_index: Some(self.index.clone()), timeout: None })
@@ -149,7 +271,12 @@ impl WgpuDevice {
         let a = adapter.get_info();
         let is_discrete = a.device_type == wgpu::DeviceType::DiscreteGpu;
         let info = DeviceInfo {
-            name: format!("{} ({:?})", a.name, a.backend),
+            // Browsers hide the adapter name (privacy): fall back to what they do report.
+            name: format!(
+                "{} ({:?})",
+                [&a.name, &a.driver, &a.driver_info].into_iter().find(|s| !s.is_empty()).map_or("WebGPU adapter", |s| s.as_str()),
+                a.backend
+            ),
             vendor_id: a.vendor,
             device_id: a.device,
             is_hardware: a.device_type != wgpu::DeviceType::Cpu,
@@ -162,38 +289,14 @@ impl WgpuDevice {
     fn gpu(&self) -> Result<Arc<Gpu>> {
         self.gpu
             .get_or_init(|| {
-                let features = self.adapter.features()
-                    & (wgpu::Features::IMMEDIATES
-                        | wgpu::Features::BGRA8UNORM_STORAGE
-                        | wgpu::Features::FLOAT32_FILTERABLE
-                        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-                        | wgpu::Features::SHADER_F16
-                        | wgpu::Features::SHADER_INT64
-                        | wgpu::Features::INDIRECT_FIRST_INSTANCE);
-                let request = |adapter: &wgpu::Adapter| {
-                    let desc = wgpu::DeviceDescriptor {
-                        label: Some("compushady"),
-                        required_features: adapter.features() & features,
-                        required_limits: adapter.limits(),
-                        ..Default::default()
-                    };
-                    block_on(adapter.request_device(&desc)).map(|(d, q)| (adapter.clone(), d, q))
-                };
-                let (adapter, device, queue) = request(&self.adapter)
-                    .or_else(|e| match fxc_twin(&self.adapter) {
-                        // D3D12 device creation fails with an unusable DXC: retry with FXC.
-                        Some(twin) => request(&twin),
-                        None => Err(e),
-                    })
-                    .map_err(|e| format!("unable to create wgpu device: {e}"))?;
-                let gpu = Arc::new(Gpu { device, queue, adapter, errors: Mutex::new(Vec::new()) });
-                let weak = Arc::downgrade(&gpu);
-                gpu.device.on_uncaptured_error(Arc::new(move |e| {
-                    if let Some(g) = weak.upgrade() {
-                        g.errors.lock().unwrap().push(e.to_string());
-                    }
-                }));
-                Ok(gpu)
+                #[cfg(target_arch = "wasm32")]
+                return Err("devices of browsers come from Device::request_async".to_string());
+                #[cfg(not(target_arch = "wasm32"))]
+                block_on(open(&self.adapter)).or_else(|e| match fxc_twin(&self.adapter) {
+                    // D3D12 device creation fails with an unusable DXC: retry with FXC.
+                    Some(twin) => block_on(open(&twin)),
+                    None => Err(e),
+                })
             })
             .clone()
             .map_err(Error::Backend)
@@ -429,6 +532,9 @@ impl ResourceImpl for WgpuResource {
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         match &self.kind {
+            Kind::Buffer { .. } if WEB && self.info.heap_type == HeapType::Readback => {
+                Err(Error::Unsupported("synchronous readback in a browser: use readback_async".into()))
+            }
             Kind::Buffer { buffer, alloc, shadow: None } => {
                 let a = offset & !(wgpu::MAP_ALIGNMENT - 1);
                 let b = (offset + out.len() as u64).next_multiple_of(4).min(*alloc).max(a + 4);
@@ -457,8 +563,23 @@ impl ResourceImpl for WgpuResource {
         }
     }
 
+    fn read_async(&self, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
+        match &self.kind {
+            // Natively the blocking map is as good (and needs no device polling).
+            Kind::Buffer { buffer, alloc, shadow: None } if WEB => {
+                let a = offset & !(wgpu::MAP_ALIGNMENT - 1);
+                let b = (offset + len as u64).next_multiple_of(4).min(*alloc).max(a + 4);
+                let state = Arc::new(Mutex::new(Signal::default()));
+                let signal = state.clone();
+                buffer.map_async(wgpu::MapMode::Read, a..b, move |r| signal.lock().unwrap().complete(r));
+                Box::pin(MapRead { state, buffer: buffer.clone(), range: (a, b), start: (offset - a) as usize, len })
+            }
+            _ => super::read_now(self, offset, len),
+        }
+    }
+
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
-        self.copy_to_submit(dst, copy)?.wait()
+        finish(self.copy_to_submit(dst, copy)?)
     }
 
     fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
@@ -515,6 +636,41 @@ impl ResourceImpl for WgpuResource {
             }
             _ => unreachable!("resolve_copy guarantees matching kinds"),
         })
+    }
+}
+
+/// A pending `map_async` read (browsers).
+struct MapRead {
+    state: Arc<Mutex<Signal<std::result::Result<(), wgpu::BufferAsyncError>>>>,
+    buffer: wgpu::Buffer,
+    range: (u64, u64),
+    start: usize,
+    len: usize,
+}
+
+impl Future for MapRead {
+    type Output = Result<Vec<u8>>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>>> {
+        let mut state = self.state.lock().unwrap();
+        match state.result.take() {
+            None => {
+                state.register(cx.waker());
+                Poll::Pending
+            }
+            Some(Err(e)) => Poll::Ready(Err(Error::Backend(format!("unable to map buffer: {e}")))),
+            Some(Ok(())) => {
+                drop(state);
+                let out = {
+                    let view = match self.buffer.get_mapped_range(self.range.0..self.range.1) {
+                        Ok(v) => v,
+                        Err(e) => return Poll::Ready(Err(Error::Backend(format!("{e:?}")))),
+                    };
+                    view[self.start..self.start + self.len].to_vec()
+                };
+                self.buffer.unmap();
+                Poll::Ready(Ok(out))
+            }
+        }
     }
 }
 
@@ -881,11 +1037,11 @@ impl WgpuCompute {
 
 impl ComputeImpl for WgpuCompute {
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.dispatch_submit(x, y, z, push)?.wait()
+        finish(self.dispatch_submit(x, y, z, push)?)
     }
 
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
-        self.dispatch_indirect_submit(args, offset, push)?.wait()
+        finish(self.dispatch_indirect_submit(args, offset, push)?)
     }
 
     fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
@@ -972,5 +1128,243 @@ impl DeviceImpl for WgpuDevice {
     }
     fn debug_messages(&self) -> Vec<String> {
         self.gpu().map(|g| std::mem::take(&mut *g.errors.lock().unwrap())).unwrap_or_default()
+    }
+
+    unsafe fn create_swapchain(
+        &self,
+        display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+        desc: &SwapchainDesc,
+    ) -> Result<Arc<dyn SwapchainImpl>> {
+        Ok(Arc::new(WgpuSwapchain::new(self.gpu()?, display, window, desc)?))
+    }
+}
+
+/// A wgpu surface (any native window, or a browser canvas). `present` copies the texture when
+/// the formats match and blits (converting) otherwise.
+pub struct WgpuSwapchain {
+    gpu: Arc<Gpu>,
+    window: raw_window_handle::RawWindowHandle,
+    surface: wgpu::Surface<'static>,
+    config: Mutex<wgpu::SurfaceConfiguration>,
+    blit: Mutex<Option<Blit>>,
+}
+
+// SAFETY: the window handle is only read (GetClientRect); the caller of `create_swapchain`
+// guarantees it outlives the swapchain.
+unsafe impl Send for WgpuSwapchain {}
+unsafe impl Sync for WgpuSwapchain {}
+
+struct Blit {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+}
+
+/// Current size of a native window, where the window system can be asked directly (Win32);
+/// elsewhere the size given at creation is kept.
+fn window_size(window: &raw_window_handle::RawWindowHandle) -> Option<(u32, u32)> {
+    match window {
+        #[cfg(all(windows, feature = "d3d12"))]
+        raw_window_handle::RawWindowHandle::Win32(h) => {
+            use windows::Win32::Foundation::{HWND, RECT};
+            let mut rect = RECT::default();
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(HWND(h.hwnd.get() as *mut _), &mut rect) }.ok()?;
+            Some(((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32))
+        }
+        _ => None,
+    }
+}
+
+const BLIT_WGSL: &str = r"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> offset: vec4<i32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(position.xy) - offset.xy;
+    let size = vec2<i32>(textureDimensions(src));
+    if (any(p < vec2<i32>(0)) || any(p >= size)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return textureLoad(src, p, 0);
+}
+";
+
+impl WgpuSwapchain {
+    fn new(gpu: Arc<Gpu>, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
+        let (width, height) = match (desc.width, desc.height, window_size(&window)) {
+            (0, _, Some(size)) | (_, 0, Some(size)) => size,
+            (0, _, None) | (_, 0, None) => return Err(Error::Value("the wgpu backend needs the swapchain width and height for this window".into())),
+            (w, h, _) => (w, h),
+        };
+        let surface = unsafe {
+            instance(BackendOptions::default())
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window })
+        }
+        .map_err(|e| Error::Backend(format!("unable to create wgpu surface: {e}")))?;
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let mut config = surface
+            .get_default_config(&gpu.adapter, width, height)
+            .ok_or_else(|| Error::Backend("the surface is not supported by this adapter".into()))?;
+        let wanted = wgpu_format(desc.format);
+        config.format = match wanted {
+            Some(f) if caps.formats.contains(&f) => f,
+            // Prefer a plain 8 bit format (conversion happens in `present`).
+            _ => caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+                .unwrap_or(config.format),
+        };
+        if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
+        config.present_mode = wgpu::PresentMode::Fifo;
+        config.desired_maximum_frame_latency = desc.num_buffers.saturating_sub(1).max(1);
+        surface.configure(&gpu.device, &config);
+        Ok(Self { gpu, window, surface, config: Mutex::new(config), blit: Mutex::new(None) })
+    }
+
+    fn blit(&self, format: wgpu::TextureFormat) -> Blit {
+        let device = &self.gpu.device;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compushady present"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("compushady present"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compushady present"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Blit { pipeline, layout, params }
+    }
+}
+
+impl SwapchainImpl for WgpuSwapchain {
+    fn size(&self) -> (u32, u32) {
+        let mut c = self.config.lock().unwrap();
+        // Follow window resizes, as the native swapchains do.
+        if let Some((w, h)) = window_size(&self.window) {
+            if (w, h) != (c.width, c.height) {
+                c.width = w;
+                c.height = h;
+                self.surface.configure(&self.gpu.device, &c);
+            }
+        }
+        (c.width, c.height)
+    }
+
+    fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()> {
+        let src = texture.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Texture object".into()))?;
+        let Kind::Texture { texture: src_texture, format: src_format, .. } = &src.kind else {
+            return Err(Error::Value("Expected a Texture2D object".into()));
+        };
+        SwapchainImpl::size(self);
+        let config = self.config.lock().unwrap().clone();
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.gpu.device, &config);
+                return Ok(());
+            }
+            other => return Err(Error::Backend(format!("unable to acquire the next swapchain image: {other:?}"))),
+        };
+        let t = src.info.texture.unwrap();
+        let copy = *src_format == config.format && config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        if copy {
+            let width = t.width.min(config.width.saturating_sub(x));
+            let height = t.height.min(config.height.saturating_sub(y));
+            if width > 0 && height > 0 {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: src_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: &frame.texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                );
+            }
+        } else {
+            let mut blit = self.blit.lock().unwrap();
+            let blit = blit.get_or_insert_with(|| self.blit(config.format));
+            let offset: [i32; 4] = [x as i32, y as i32, 0, 0];
+            let bytes: Vec<u8> = offset.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.gpu.queue.write_buffer(&blit.params, 0, &bytes);
+            // Slice 0 of arrays, as a plain 2D view.
+            let view = src_texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: 0,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            let group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &blit.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: blit.params.as_entire_binding() },
+                ],
+            });
+            let target = frame.texture.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("compushady present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&blit.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.gpu.checked(|| self.gpu.queue.submit([encoder.finish()]))?;
+        self.gpu.queue.present(frame);
+        Ok(())
     }
 }

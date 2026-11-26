@@ -1,0 +1,23 @@
+// Build the WebAssembly module into dist/: `node build.mjs` (needs the wasm32-unknown-unknown
+// target and a wasm-bindgen CLI matching the crate's wasm-bindgen version). `--debug` skips
+// optimizations; wasm-opt runs when it is on the PATH.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..');
+const debug = process.argv.includes('--debug');
+const profile = debug ? 'dev' : 'wasm-release';
+const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' });
+
+run('cargo', ['build', '--profile', profile, '--target', 'wasm32-unknown-unknown', '-p', 'compushady-wasm']);
+const wasm = path.join(root, 'target', 'wasm32-unknown-unknown', debug ? 'debug' : profile, 'compushady_wasm.wasm');
+const dist = path.join(here, 'dist');
+run('wasm-bindgen', ['--target', 'web', '--out-dir', dist, '--out-name', 'compushady_wasm', ...(debug ? ['--debug', '--keep-debug'] : []), wasm]);
+
+if (!debug && spawnSync('wasm-opt', ['--version']).status === 0) {
+  const out = path.join(dist, 'compushady_wasm_bg.wasm');
+  run('wasm-opt', ['-Os', '--enable-bulk-memory', '--enable-nontrapping-float-to-int', '--enable-sign-ext', '--enable-mutable-globals', out, '-o', out]);
+}
+console.log(`built ${dist}`);

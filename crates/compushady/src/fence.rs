@@ -3,7 +3,8 @@
 //! Every queued operation (`Compute::dispatch_submit`, `Resource::copy_to_submit`, ...) returns a
 //! [`Fence`]: poll it with [`Fence::is_done`], block with [`Fence::wait`], or `.await` it from any
 //! async runtime (it implements [`IntoFuture`]). Futures do not depend on a runtime: a single
-//! waiter thread blocks on pending fences and wakes the tasks waiting for them.
+//! waiter thread blocks on pending fences and wakes the tasks waiting for them (in browsers the
+//! WebGPU completion callbacks wake them instead, as there are no threads).
 //!
 //! Work runs in submission order on the device's queue, so a fence covers every earlier
 //! submission on the same device too.
@@ -92,8 +93,15 @@ impl Future for GpuFuture {
             State::Done => Poll::Ready(Ok(())),
             State::Failed(e) => Poll::Ready(Err(e)),
             State::Pending(fence, slot) => {
-                if slot.is_none() && fence.is_done() {
-                    return Poll::Ready(Ok(()));
+                if slot.is_none() {
+                    if fence.is_done() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    // Backends that signal completion themselves (WebGPU) need no waiter thread.
+                    if fence.inner.register_waker(cx.waker()) {
+                        self.state = State::Pending(fence, None);
+                        return Poll::Pending;
+                    }
                 }
                 let slot = match slot {
                     Some(slot) => {
