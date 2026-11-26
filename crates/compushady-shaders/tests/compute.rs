@@ -45,3 +45,28 @@ fn hlsl_fill() {
         assert_eq!(run_fill(&device, &shader, 4), vec![10, 11, 12, 13], "{:?}", device.backend());
     }
 }
+
+/// 64 dependent dispatches queued without waiting, then one awaited copy: ordering, in-flight
+/// command buffer recycling and fences must all work for the result to be 64.
+#[test]
+fn async_queue() {
+    for device in devices() {
+        let shader = compushady_shaders::wgsl(
+            "@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+             @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) { out[id.x] += 1u; }",
+            "main",
+            device.shader_binary_type(),
+        )
+        .unwrap();
+        let uav = device.create_buffer(BufferDesc { size: 16, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let compute = device.create_compute(&shader, ComputeDesc { uav: &[&uav], ..Default::default() }).unwrap();
+        let fences: Vec<Fence> = (0..64).map(|_| compute.dispatch_submit(4, 1, 1, &[]).unwrap()).collect();
+        pollster::block_on(uav.copy_to_async(&rb, &CopyRegion::default())).unwrap();
+        assert!(fences.iter().all(|f| f.is_done()), "{:?}: earlier fences must be done", device.backend());
+        let values: Vec<u32> = rb.readback(0, 0).unwrap().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(values, vec![64; 4], "{:?}", device.backend());
+        // A future for already finished work resolves at once.
+        pollster::block_on(fences.into_iter().last().unwrap()).unwrap();
+    }
+}

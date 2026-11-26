@@ -168,6 +168,11 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;
     /// Run a validated copy.
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()>;
+    /// Queue a validated copy without waiting for it. The default runs it synchronously.
+    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
+        self.copy_to(dst, copy)?;
+        Ok(Arc::new(SignaledFence))
+    }
     fn tiles(&self) -> TileInfo {
         TileInfo::default()
     }
@@ -200,6 +205,36 @@ pub trait ComputeImpl: Send + Sync {
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()>;
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()>;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Queue a dispatch without waiting for it. The default runs it synchronously.
+    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.dispatch(x, y, z, push)?;
+        Ok(Arc::new(SignaledFence))
+    }
+    /// Queue an indirect dispatch without waiting for it. The default runs it synchronously.
+    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.dispatch_indirect(args, offset, push)?;
+        Ok(Arc::new(SignaledFence))
+    }
+}
+
+/// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.
+pub trait FenceImpl: Send + Sync {
+    /// Non blocking: has the work completed?
+    fn is_done(&self) -> bool;
+    /// Block until the work has completed (errors if the device was lost).
+    fn wait(&self) -> Result<()>;
+}
+
+/// A fence for work that already completed.
+pub struct SignaledFence;
+
+impl FenceImpl for SignaledFence {
+    fn is_done(&self) -> bool {
+        true
+    }
+    fn wait(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Enumerate the devices of a backend.

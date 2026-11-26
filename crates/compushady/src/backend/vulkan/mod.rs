@@ -169,14 +169,28 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         .collect())
 }
 
+#[derive(Default)]
+struct Inflight {
+    value: u64,
+    pending: Vec<(u64, vk::CommandBuffer)>,
+    free: Vec<vk::CommandBuffer>,
+}
+
 /// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
 pub(crate) struct Logical {
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub queue_sparse: bool,
     pub pool: vk::CommandPool,
+    /// The command buffer of synchronous paths; its mutex also guards the command pool and the
+    /// queue (external synchronization), so every recording/submission takes it.
     pub cmd: Mutex<vk::CommandBuffer>,
     pub fence: vk::Fence,
+    /// Timeline semaphore of asynchronous submissions (`None`: device without timeline
+    /// semaphores, everything is synchronous).
+    timeline: Option<vk::Semaphore>,
+    /// Asynchronous submissions: last signaled value, command buffers in flight and free ones.
+    inflight: Mutex<Inflight>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub features: vk::PhysicalDeviceFeatures,
     pub bindless: bool,
@@ -301,10 +315,25 @@ impl VulkanDevice {
                 .descriptor_binding_storage_buffer_update_after_bind(true)
                 .descriptor_binding_uniform_texel_buffer_update_after_bind(true)
                 .descriptor_binding_storage_texel_buffer_update_after_bind(true);
+            // Timeline semaphores (Vulkan 1.2 core) drive asynchronous submissions.
+            let api = i.get_physical_device_properties(self.physical).api_version;
+            let timeline = vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 2;
+            let timeline = timeline && {
+                let mut t = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut t);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                t.timeline_semaphore != 0
+            };
+            let mut timeline_features = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
-            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
+            }
+            if timeline {
+                features2 = features2.push_next(&mut timeline_features);
+            }
+            let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
+            if bindless || timeline {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -323,12 +352,20 @@ impl VulkanDevice {
                 .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
                 .map_err(|e| format!("unable to create vulkan Command Buffer: {e}"))?[0];
             let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
+            let timeline = if timeline {
+                let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).ok()
+            } else {
+                None
+            };
             Ok(Logical {
                 device,
                 queue,
                 queue_sparse,
                 pool,
                 cmd: Mutex::new(cmd),
+                timeline,
+                inflight: Mutex::new(Inflight::default()),
                 fence,
                 mem_props,
                 features,
@@ -342,30 +379,17 @@ impl VulkanDevice {
 }
 
 impl Logical {
-    /// Record with `f`, submit and wait. A full memory barrier is recorded before and after so
-    /// consecutive operations (and host reads) always observe previous writes.
+    /// Record with `f`, submit and wait.
     pub fn submit(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
+        if self.timeline.is_some() {
+            let value = self.submit_async(f)?;
+            return self.wait_value(value);
+        }
         let cmd = self.cmd.lock().unwrap();
         unsafe {
             let d = &self.device;
             d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
-            d.begin_command_buffer(*cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                .map_err(vkerr)?;
-            full_barrier(d, *cmd);
-            f(d, *cmd);
-            let host = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(
-                *cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[host],
-                &[],
-                &[],
-            );
-            d.end_command_buffer(*cmd).map_err(vkerr)?;
+            Self::record(d, *cmd, f)?;
             let cmds = [*cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             d.queue_submit(self.queue, &submit, self.fence).map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))?;
@@ -373,6 +397,96 @@ impl Logical {
             d.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
         Ok(())
+    }
+
+    /// Begin, record with `f` between full memory barriers (consecutive operations and host
+    /// reads always observe previous writes), end.
+    unsafe fn record(d: &ash::Device, cmd: vk::CommandBuffer, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
+        unsafe {
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .map_err(vkerr)?;
+            full_barrier(d, cmd);
+            f(d, cmd);
+            let host = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[host],
+                &[],
+                &[],
+            );
+            d.end_command_buffer(cmd).map_err(vkerr)?;
+        }
+        Ok(())
+    }
+
+    /// Record with `f` and submit without waiting; returns the timeline value signaled when the
+    /// work completes. Without timeline semaphores it runs synchronously (value 0).
+    pub fn submit_async(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
+        let Some(timeline) = self.timeline else {
+            self.submit(f)?;
+            return Ok(0);
+        };
+        let _pool = self.cmd.lock().unwrap();
+        let d = &self.device;
+        let completed = unsafe { d.get_semaphore_counter_value(timeline) }.map_err(vkerr)?;
+        let mut inflight = self.inflight.lock().unwrap();
+        // Recycle command buffers whose work is done.
+        let (done, still): (Vec<_>, Vec<_>) = inflight.pending.drain(..).partition(|(v, _)| *v <= completed);
+        inflight.pending = still;
+        inflight.free.extend(done.into_iter().map(|(_, c)| c));
+        let cmd = match inflight.free.pop() {
+            Some(c) => {
+                unsafe { d.reset_command_buffer(c, vk::CommandBufferResetFlags::empty()) }.map_err(vkerr)?;
+                c
+            }
+            None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }
+                .map_err(vkerr)?[0],
+        };
+        if let Err(e) = unsafe { Self::record(d, cmd, f) } {
+            inflight.free.push(cmd);
+            return Err(e);
+        }
+        let value = inflight.value + 1;
+        let signal_values = [value];
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
+        let semaphores = [timeline];
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds).signal_semaphores(&semaphores).push_next(&mut timeline_info)];
+        if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
+            inflight.free.push(cmd);
+            return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
+        }
+        inflight.value = value;
+        inflight.pending.push((value, cmd));
+        Ok(value)
+    }
+
+    pub fn value_done(&self, value: u64) -> bool {
+        match self.timeline {
+            Some(t) => unsafe { self.device.get_semaphore_counter_value(t) }.is_ok_and(|v| v >= value),
+            None => true,
+        }
+    }
+
+    pub fn wait_value(&self, value: u64) -> Result<()> {
+        let Some(t) = self.timeline else { return Ok(()) };
+        let semaphores = [t];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(|e| Error::Backend(format!("waiting for the GPU: {e}")))
+    }
+
+    /// vkQueueWaitIdle with the queue's external synchronization.
+    pub fn wait_idle(&self) {
+        let _queue = self.cmd.lock().unwrap();
+        unsafe {
+            let _ = self.device.queue_wait_idle(self.queue);
+        }
     }
 
     pub fn memory_type(&self, bits: u32, heap_type: HeapType) -> Result<u32> {
@@ -391,6 +505,21 @@ impl Logical {
             }
         }
         Err(Error::Backend("no compatible vulkan memory type".into()))
+    }
+}
+
+/// Completion of an asynchronous Vulkan submission (a timeline semaphore value).
+pub(crate) struct VulkanFence {
+    pub logical: Arc<Logical>,
+    pub value: u64,
+}
+
+impl super::FenceImpl for VulkanFence {
+    fn is_done(&self) -> bool {
+        self.logical.value_done(self.value)
+    }
+    fn wait(&self) -> Result<()> {
+        self.logical.wait_value(self.value)
     }
 }
 
@@ -420,6 +549,9 @@ impl Drop for Logical {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.fence, None);
+            if let Some(t) = self.timeline {
+                self.device.destroy_semaphore(t, None);
+            }
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
         }

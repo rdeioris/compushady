@@ -381,6 +381,7 @@ dependencies = [
  "compushady",
  "libloading 0.9.1",
  "naga",
+ "pollster",
  "spirv-cross2",
  "thiserror 2.0.21",
 ]

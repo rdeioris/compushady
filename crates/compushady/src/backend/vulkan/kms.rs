@@ -577,7 +577,7 @@ impl Drop for KmsSwapchain {
         }
         let d = &self.logical.device;
         unsafe {
-            let _ = d.queue_wait_idle(self.logical.queue);
+            self.logical.wait_idle();
         }
         for b in std::mem::take(&mut self.buffers) {
             let _ = self.card.destroy_framebuffer(b.fb);

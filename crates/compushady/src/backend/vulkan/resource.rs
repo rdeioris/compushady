@@ -362,7 +362,7 @@ impl Drop for VulkanResource {
     fn drop(&mut self) {
         let d = &self.logical.device;
         unsafe {
-            let _ = d.queue_wait_idle(self.logical.queue);
+            self.logical.wait_idle();
             match self.kind {
                 Kind::Buffer { buffer, view } => {
                     if view != vk::BufferView::null() {
@@ -399,12 +399,16 @@ impl ResourceImpl for VulkanResource {
     }
 
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        self.copy_to_submit(dst, copy)?.wait()
+    }
+
+    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
         let dst = dst
             .as_any()
             .downcast_ref::<VulkanResource>()
             .ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
         let copy = *copy;
-        self.logical.submit(|d, cmd| unsafe {
+        let value = self.logical.submit_async(|d, cmd| unsafe {
             match (copy, &self.kind, &dst.kind) {
                 (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
                     d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
@@ -442,7 +446,8 @@ impl ResourceImpl for VulkanResource {
                 }
                 _ => unreachable!("resolve_copy guarantees matching kinds"),
             }
-        })
+        })?;
+        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value }))
     }
 
     fn tiles(&self) -> TileInfo {

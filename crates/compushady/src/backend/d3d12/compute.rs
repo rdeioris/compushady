@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
 use super::resource::{D3d12Resource, transition};
-use super::{Logical, hr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
+use super::{D3d12Fence, Logical, hr};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -383,7 +383,7 @@ impl D3d12Compute {
         self.declared.iter().find(|(c, lo, hi, _)| *c == class && index >= *lo && index <= *hi).map(|d| d.3)
     }
 
-    fn record(&self, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+    fn record(&self, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
         if push.len() as u32 > self.push_size.next_multiple_of(4) {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
@@ -391,7 +391,7 @@ impl D3d12Compute {
         let state = |c: BindingClass| if c == BindingClass::Uav { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
         let before: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, D3D12_RESOURCE_STATE_COMMON, state(*c))).collect();
         let after: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, state(*c), D3D12_RESOURCE_STATE_COMMON)).collect();
-        self.logical.submit(|list| unsafe {
+        self.logical.submit_async(|list| unsafe {
             if !before.is_empty() {
                 list.ResourceBarrier(&before);
             }
@@ -440,15 +440,25 @@ fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<De
 
 impl ComputeImpl for D3d12Compute {
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.record(push, |list| unsafe { list.Dispatch(x, y, z) })
+        self.dispatch_submit(x, y, z, push)?.wait()
+    }
+
+    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let value = self.record(push, |list| unsafe { list.Dispatch(x, y, z) })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
     }
 
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        self.dispatch_indirect_submit(args, offset, push)?.wait()
+    }
+
+    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let r = args.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?;
         if !r.is_buffer() {
             return Err(Error::Value("Expected a Buffer object".into()));
         }
-        self.record(push, |list| unsafe { list.ExecuteIndirect(&self.logical.dispatch_signature, 1, &r.resource, offset, None, 0) })
+        let value = self.record(push, |list| unsafe { list.ExecuteIndirect(&self.logical.dispatch_signature, 1, &r.resource, offset, None, 0) })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {

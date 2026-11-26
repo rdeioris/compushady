@@ -111,12 +111,36 @@ unsafe impl Sync for Gpu {}
 impl Gpu {
     /// A command buffer, recorded by `f`, committed and waited for.
     pub fn submit(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
+        use super::FenceImpl;
+        self.submit_async(f)?.wait()
+    }
+
+    /// A command buffer, recorded by `f` and committed without waiting.
+    pub fn submit_async(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<MetalFence> {
+        // Commits happen in order: one recording/commit at a time.
         let _guard = self.lock.lock().unwrap();
         let cb = self.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
         f(&cb)?;
         cb.commit();
-        cb.waitUntilCompleted();
-        if let Some(e) = cb.error() {
+        Ok(MetalFence { cb })
+    }
+}
+
+/// Completion of a committed Metal command buffer.
+pub(crate) struct MetalFence {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+unsafe impl Send for MetalFence {}
+unsafe impl Sync for MetalFence {}
+
+impl super::FenceImpl for MetalFence {
+    fn is_done(&self) -> bool {
+        matches!(self.cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+    }
+    fn wait(&self) -> Result<()> {
+        self.cb.waitUntilCompleted();
+        if let Some(e) = self.cb.error() {
             return Err(Error::Backend(format!("Metal command buffer failed: {}", e.localizedDescription())));
         }
         Ok(())

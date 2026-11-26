@@ -318,6 +318,10 @@ impl ResourceImpl for D3d12Resource {
     }
 
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        self.copy_to_submit(dst, copy)?.wait()
+    }
+
+    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
         let dst = dst.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?;
         let copy = *copy;
         let mut before = Vec::new();
@@ -332,7 +336,7 @@ impl ResourceImpl for D3d12Resource {
             before.push(transition(&dst.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
             after.push(transition(&dst.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
         }
-        self.logical.submit(|list| unsafe {
+        let value = self.logical.submit_async(|list| unsafe {
             if !before.is_empty() {
                 list.ResourceBarrier(&before);
             }
@@ -341,7 +345,8 @@ impl ResourceImpl for D3d12Resource {
                 list.ResourceBarrier(&after);
             }
             Ok(())
-        })
+        })?;
+        Ok(Arc::new(super::D3d12Fence { logical: self.logical.clone(), value }))
     }
 
     fn tiles(&self) -> TileInfo {

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use super::resource::{Kind, VulkanResource};
-use super::{Logical, vkerr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
+use super::{Logical, VulkanFence, vkerr};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::types::SPIRV_RESOURCE_HEAP_BINDING;
 use crate::{Error, Result};
@@ -477,8 +477,9 @@ impl VulkanCompute {
         Ok(())
     }
 
-    fn record(&self, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
-        self.logical.submit(|d, cmd| unsafe {
+    /// Record and submit; returns the timeline value of the work (see `Logical::submit_async`).
+    fn record(&self, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
+        self.logical.submit_async(|d, cmd| unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
             if !push.is_empty() && self.push_size > 0 {
@@ -493,7 +494,7 @@ impl Drop for VulkanCompute {
     fn drop(&mut self) {
         let d = &self.logical.device;
         unsafe {
-            let _ = d.queue_wait_idle(self.logical.queue);
+            self.logical.wait_idle();
             d.destroy_pipeline(self.pipeline, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_pool(self.pool, None);
@@ -505,19 +506,29 @@ impl Drop for VulkanCompute {
 
 impl ComputeImpl for VulkanCompute {
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.record(push, |d, cmd| unsafe { d.cmd_dispatch(cmd, x, y, z) })
+        self.dispatch_submit(x, y, z, push)?.wait()
     }
 
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        self.dispatch_indirect_submit(args, offset, push)?.wait()
+    }
+
+    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let value = self.record(push, |d, cmd| unsafe { d.cmd_dispatch(cmd, x, y, z) })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
+    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let r = args.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
         let buffer = r.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
-        self.record(push, |d, cmd| unsafe { d.cmd_dispatch_indirect(cmd, buffer, offset) })
+        let value = self.record(push, |d, cmd| unsafe { d.cmd_dispatch_indirect(cmd, buffer, offset) })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         let r = as_vk(resource)?;
         // Wait for in-flight work using the set before updating it.
-        unsafe { self.logical.device.queue_wait_idle(self.logical.queue) }.map_err(vkerr)?;
+        self.logical.wait_idle();
         self.write_descriptor(class, index, r)
     }
 }

@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
@@ -90,47 +90,97 @@ pub(crate) struct Logical {
 unsafe impl Send for Logical {}
 unsafe impl Sync for Logical {}
 
+/// Command allocators/lists: free ones and those in flight (with the fence value that frees them).
 struct Submission {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+    free: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    pending: Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     fence_value: u64,
 }
 
 impl Logical {
     /// Record with `f`, execute and wait for completion.
     pub fn submit(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<()> {
+        let value = self.submit_async(f)?;
+        self.wait_for(value)
+    }
+
+    /// Record with `f` and execute without waiting; returns the fence value signaled when done.
+    pub fn submit_async(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<u64> {
         let mut s = self.state.lock().unwrap();
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let (done, still): (Vec<_>, Vec<_>) = s.pending.drain(..).partition(|(v, _, _)| *v <= completed);
+        s.pending = still;
+        s.free.extend(done.into_iter().map(|(_, a, l)| (a, l)));
+        let (allocator, list) = match s.free.pop() {
+            Some(pair) => pair,
+            None => unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(hr("Unable to create Command Allocator"))?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(hr("Unable to create Command List"))?;
+                list.Close().map_err(hr("unable to close Command List"))?;
+                (allocator, list)
+            },
+        };
         unsafe {
-            s.allocator.Reset().map_err(hr("unable to reset Command Allocator"))?;
-            s.list.Reset(&s.allocator, None).map_err(hr("unable to reset Command List"))?;
+            allocator.Reset().map_err(hr("unable to reset Command Allocator"))?;
+            list.Reset(&allocator, None).map_err(hr("unable to reset Command List"))?;
         }
-        let recorded = f(&s.list);
-        unsafe { s.list.Close() }.map_err(hr("unable to close Command List"))?;
-        recorded?;
-        unsafe { self.queue.ExecuteCommandLists(&[Some(s.list.cast().unwrap())]) };
+        let recorded = f(&list);
+        let closed = unsafe { list.Close() }.map_err(hr("unable to close Command List"));
+        if let Err(e) = recorded.and(closed) {
+            s.free.push((allocator, list));
+            return Err(e);
+        }
+        unsafe { self.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]) };
         s.fence_value += 1;
-        self.wait_for(s.fence_value)
+        let value = s.fence_value;
+        unsafe { self.queue.Signal(&self.fence, value) }.map_err(hr("unable to signal Fence"))?;
+        s.pending.push((value, allocator, list));
+        Ok(value)
     }
 
     /// Signal the fence after the work already queued and wait for it.
     pub fn flush(&self) -> Result<()> {
-        let mut s = self.state.lock().unwrap();
-        s.fence_value += 1;
-        self.wait_for(s.fence_value)
+        let value = {
+            let mut s = self.state.lock().unwrap();
+            s.fence_value += 1;
+            unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(hr("unable to signal Fence"))?;
+            s.fence_value
+        };
+        self.wait_for(value)
     }
 
-    fn wait_for(&self, value: u64) -> Result<()> {
+    pub fn value_done(&self, value: u64) -> bool {
+        unsafe { self.fence.GetCompletedValue() >= value }
+    }
+
+    /// Block until the fence reaches `value` (a null event makes D3D12 wait, from any thread).
+    pub fn wait_for(&self, value: u64) -> Result<()> {
         unsafe {
-            self.queue.Signal(&self.fence, value).map_err(hr("unable to signal Fence"))?;
             if self.fence.GetCompletedValue() < value {
-                self.fence.SetEventOnCompletion(value, self.event).map_err(hr("unable to wait for Fence"))?;
-                WaitForSingleObject(self.event, INFINITE);
+                self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(hr("unable to wait for Fence"))?;
             }
         }
         if let Some(reason) = unsafe { self.device.GetDeviceRemovedReason() }.err() {
             return Err(Error::Backend(format!("D3D12 device removed: {reason}")));
         }
         Ok(())
+    }
+}
+
+/// Completion of an asynchronous D3D12 submission (a fence value).
+pub(crate) struct D3d12Fence {
+    pub logical: Arc<Logical>,
+    pub value: u64,
+}
+
+impl super::FenceImpl for D3d12Fence {
+    fn is_done(&self) -> bool {
+        self.logical.value_done(self.value)
+    }
+    fn wait(&self) -> Result<()> {
+        self.logical.wait_for(self.value)
     }
 }
 
@@ -209,7 +259,7 @@ impl D3d12Device {
                 queue,
                 fence,
                 event,
-                state: Mutex::new(Submission { allocator, list, fence_value: 0 }),
+                state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), fence_value: 0 }),
             })
         }
     }

@@ -18,6 +18,7 @@ __all__ = [
     "Sampler",
     "Compute",
     "Swapchain",
+    "Fence",
     "Shader",
     "compile_hlsl",
     "compile_wgsl",
@@ -183,6 +184,12 @@ _sig("cs_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32,
 _sig("cs_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
 _sig("cs_swapchain_present", [_vp, _vp, _u32, _u32])
 _sig("cs_swapchain_free", [_vp], None)
+_sig("cs_compute_dispatch_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("cs_compute_dispatch_indirect_submit", [_vp, _vp, _u64, _vp, _usize, _out])
+_sig("cs_resource_copy_to_submit", [_vp, _vp, ctypes.POINTER(_CopyRegion), _out])
+_sig("cs_fence_is_done", [_vp], _u32)
+_sig("cs_fence_wait", [_vp])
+_sig("cs_fence_free", [_vp], None)
 if hasattr(_lib, "cs_metal_create_layer"):
     _sig("cs_metal_create_layer", [_vp], _vp)
 
@@ -528,6 +535,29 @@ class Resource(_Handle):
         )
         _check(_lib.cs_resource_copy_to(self, destination, ctypes.byref(region)))
 
+    def copy_to_submit(
+        self,
+        destination,
+        size=0,
+        src_offset=0,
+        dst_offset=0,
+        width=0,
+        height=0,
+        depth=0,
+        src_x=0,
+        src_y=0,
+        src_z=0,
+        dst_x=0,
+        dst_y=0,
+        dst_z=0,
+        src_slice=0,
+        dst_slice=0,
+    ):
+        region = _CopyRegion(
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice
+        )
+        return Fence(_create(_lib.cs_resource_copy_to_submit, self, destination, ctypes.byref(region)))
+
     def bind_tile(self, x, y, z, heap=None, heap_offset=0, slice=0):
         _check(_lib.cs_resource_bind_tile(self, x, y, z, heap, heap_offset, slice))
 
@@ -542,6 +572,14 @@ class Compute(_Handle):
     def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
         _check(_lib.cs_compute_dispatch_indirect(self, indirect_buffer, offset, ptr, length))
+
+    def dispatch_submit(self, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        return Fence(_create(_lib.cs_compute_dispatch_submit, self, x, y, z, ptr, length))
+
+    def dispatch_indirect_submit(self, indirect_buffer, offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        return Fence(_create(_lib.cs_compute_dispatch_indirect_submit, self, indirect_buffer, offset, ptr, length))
 
     def _bind(self, cls, index, resource):
         _check(_lib.cs_compute_bind(self, cls, index, resource))
@@ -575,6 +613,33 @@ class Swapchain(_Handle):
 
     def present(self, resource, x=0, y=0):
         _check(_lib.cs_swapchain_present(self, resource, x, y))
+
+
+class Fence(_Handle):
+    """Completion of queued GPU work: ``done``, ``wait()``, or ``await fence`` (asyncio).
+
+    The work keeps running if the fence is dropped; it keeps the resources it uses alive."""
+
+    _free = _lib.cs_fence_free
+
+    @property
+    def done(self):
+        return bool(_lib.cs_fence_is_done(self))
+
+    def wait(self):
+        # ctypes releases the GIL while the native call blocks.
+        _check(_lib.cs_fence_wait(self))
+
+    def __await__(self):
+        if self.done:
+            return _completed().__await__()
+        import asyncio
+
+        return asyncio.get_event_loop().run_in_executor(None, self.wait).__await__()
+
+
+async def _completed():
+    return None
 
 
 class Shader(bytes):

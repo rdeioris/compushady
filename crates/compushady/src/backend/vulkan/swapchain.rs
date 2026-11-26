@@ -171,7 +171,7 @@ impl VulkanSwapchain {
         let swapchain = unsafe { self.loader.create_swapchain(&info, None) }.map_err(|e| Error::Backend(format!("unable to create Swapchain: {e}")))?;
         if state.swapchain != vk::SwapchainKHR::null() {
             unsafe {
-                let _ = self.logical.device.queue_wait_idle(self.logical.queue);
+                self.logical.wait_idle();
                 self.loader.destroy_swapchain(state.swapchain, None);
             }
         }
@@ -189,7 +189,7 @@ impl Drop for VulkanSwapchain {
         let d = &self.logical.device;
         let state = self.state.lock().unwrap();
         unsafe {
-            let _ = d.queue_wait_idle(self.logical.queue);
+            self.logical.wait_idle();
             self.loader.destroy_swapchain(state.swapchain, None);
             d.destroy_semaphore(self.acquired, None);
             d.destroy_semaphore(self.rendered, None);
@@ -292,7 +292,7 @@ impl SwapchainImpl for VulkanSwapchain {
             let presented = self.loader.queue_present(self.logical.queue, &present);
             d.wait_for_fences(&[self.logical.fence], true, u64::MAX).map_err(vkerr)?;
             d.reset_fences(&[self.logical.fence]).map_err(vkerr)?;
-            let _ = d.queue_wait_idle(self.logical.queue);
+            self.logical.wait_idle();
             drop(cmd);
             match presented {
                 // SUBOPTIMAL is only a hint: Android reports it on every present when the

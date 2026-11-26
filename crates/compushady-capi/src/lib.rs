@@ -866,3 +866,81 @@ pub unsafe extern "C" fn cs_metal_create_layer(window_or_view: *mut std::ffi::c_
         Err(_) => ptr::null_mut(),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Asynchronous submission
+
+/// Completion of queued GPU work (keeps what the work uses alive).
+pub struct CsFence(cs::Fence);
+
+/// Queue a dispatch without waiting; `fence` receives its completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compute_dispatch_submit(compute: *const CsCompute, x: u32, y: u32, z: u32, push: *const u8, push_len: usize, fence: *mut *mut CsFence) -> i32 {
+    guard(|| {
+        let f = unsafe { obj(compute)? }.0.dispatch_submit(x, y, z, unsafe { bytes_arg(push, push_len) }).check()?;
+        unsafe { out(fence, CsFence(f)) }
+    })
+}
+
+/// Queue an indirect dispatch without waiting.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_compute_dispatch_indirect_submit(
+    compute: *const CsCompute,
+    args: *const CsResource,
+    offset: u64,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let (c, a) = unsafe { (obj(compute)?, obj(args)?) };
+        let f = c.0.dispatch_indirect_submit(&a.0, offset, unsafe { bytes_arg(push, push_len) }).check()?;
+        unsafe { out(fence, CsFence(f)) }
+    })
+}
+
+/// Queue a GPU copy without waiting; `region` may be NULL (whole resource).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_copy_to_submit(src: *const CsResource, dst: *const CsResource, region: *const CsCopyRegion, fence: *mut *mut CsFence) -> i32 {
+    guard(|| {
+        let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
+        let r = match unsafe { region.as_ref() } {
+            Some(r) => cs::CopyRegion {
+                size: r.size,
+                src_offset: r.src_offset,
+                dst_offset: r.dst_offset,
+                width: r.width,
+                height: r.height,
+                depth: r.depth,
+                src_x: r.src_x,
+                src_y: r.src_y,
+                src_z: r.src_z,
+                dst_x: r.dst_x,
+                dst_y: r.dst_y,
+                dst_z: r.dst_z,
+                src_slice: r.src_slice,
+                dst_slice: r.dst_slice,
+            },
+            None => cs::CopyRegion::default(),
+        };
+        let f = s.0.copy_to_submit(&d.0, &r).check()?;
+        unsafe { out(fence, CsFence(f)) }
+    })
+}
+
+/// 1 when the work has completed, 0 otherwise (never blocks).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_fence_is_done(fence: *const CsFence) -> u32 {
+    unsafe { fence.as_ref() }.is_none_or(|f| f.0.is_done()) as u32
+}
+
+/// Block until the work has completed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_fence_wait(fence: *const CsFence) -> i32 {
+    guard(|| unsafe { obj(fence)? }.0.wait().check())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_fence_free(fence: *mut CsFence) {
+    unsafe { free(fence) }
+}

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use wgpu::naga;
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, ResourceInfo, SamplerImpl};
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, SamplerImpl};
 use crate::copy::ResolvedCopy;
 use crate::types::*;
 use crate::{Error, Format, Result};
@@ -100,13 +100,41 @@ impl Gpu {
         }
     }
 
-    fn submit(&self, f: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<()> {
-        self.checked(|| {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
+    /// Record with `f` and submit without waiting.
+    fn submit_async(gpu: &Arc<Gpu>, f: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<Arc<dyn FenceImpl>> {
+        let index = gpu.checked(|| {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
             f(&mut encoder);
-            self.queue.submit([encoder.finish()]);
+            gpu.queue.submit([encoder.finish()])
         })?;
-        self.wait()
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        gpu.queue.on_submitted_work_done(move || flag.store(true, std::sync::atomic::Ordering::Release));
+        Ok(Arc::new(WgpuFence { gpu: gpu.clone(), index, done }))
+    }
+}
+
+/// Completion of a wgpu submission.
+struct WgpuFence {
+    gpu: Arc<Gpu>,
+    index: wgpu::SubmissionIndex,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FenceImpl for WgpuFence {
+    fn is_done(&self) -> bool {
+        if !self.done.load(std::sync::atomic::Ordering::Acquire) {
+            // Callbacks run from poll: give them a chance without blocking.
+            let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        }
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn wait(&self) -> Result<()> {
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: Some(self.index.clone()), timeout: None })
+            .map(|_| ())
+            .map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))
     }
 }
 
@@ -430,9 +458,13 @@ impl ResourceImpl for WgpuResource {
     }
 
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        self.copy_to_submit(dst, copy)?.wait()
+    }
+
+    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
         let dst = dst.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))?;
         let copy = *copy;
-        self.gpu.submit(|enc| match (copy, &self.kind, &dst.kind) {
+        Gpu::submit_async(&self.gpu, |enc| match (copy, &self.kind, &dst.kind) {
             (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, alloc: sa, .. }, Kind::Buffer { buffer: t, alloc: ta, .. }) => {
                 // WebGPU copies 4-byte multiples; round up when both allocations allow it.
                 let mut size = size;
@@ -831,9 +863,9 @@ impl WgpuCompute {
         Ok(groups)
     }
 
-    fn run(&self, push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) -> Result<()> {
+    fn run(&self, push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) -> Result<Arc<dyn FenceImpl>> {
         let groups = self.bind_groups()?;
-        self.gpu.submit(|enc| {
+        Gpu::submit_async(&self.gpu, |enc| {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             for (i, g) in groups.iter().enumerate() {
@@ -849,10 +881,18 @@ impl WgpuCompute {
 
 impl ComputeImpl for WgpuCompute {
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.run(push, |p| p.dispatch_workgroups(x, y, z))
+        self.dispatch_submit(x, y, z, push)?.wait()
     }
 
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        self.dispatch_indirect_submit(args, offset, push)?.wait()
+    }
+
+    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.run(push, |p| p.dispatch_workgroups(x, y, z))
+    }
+
+    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let r = args.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))?;
         let Kind::Buffer { buffer, .. } = &r.kind else { return Err(Error::Value("indirect arguments must be a Buffer".into())) };
         self.run(push, |p| p.dispatch_workgroups_indirect(buffer, offset))

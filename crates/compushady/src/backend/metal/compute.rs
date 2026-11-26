@@ -9,7 +9,7 @@ use objc2_metal::*;
 
 use super::Gpu;
 use super::resource::MetalResource;
-use crate::backend::{ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -114,12 +114,12 @@ impl MetalCompute {
         })
     }
 
-    fn encode(&self, push: &[u8], f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>)) -> Result<()> {
+    fn encode(&self, push: &[u8], f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>)) -> Result<Arc<dyn FenceImpl>> {
         if push.len() as u32 > self.push_size {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
         let resources = self.resources.lock().unwrap().clone();
-        self.gpu.submit(|cb| {
+        let fence = self.gpu.submit_async(|cb| {
             let enc = cb.computeCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
             enc.setComputePipelineState(&self.pipeline);
             let (mut buffer_index, mut texture_index) = (0usize, 0usize);
@@ -151,16 +151,25 @@ impl MetalCompute {
             f(&enc);
             enc.endEncoding();
             Ok(())
-        })
+        })?;
+        Ok(Arc::new(fence))
     }
 }
 
 impl ComputeImpl for MetalCompute {
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.encode(push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x as usize, height: y as usize, depth: z as usize }, self.threads))
+        self.dispatch_submit(x, y, z, push)?.wait()
     }
 
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        self.dispatch_indirect_submit(args, offset, push)?.wait()
+    }
+
+    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.encode(push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x as usize, height: y as usize, depth: z as usize }, self.threads))
+    }
+
+    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
         let buffer = r.buffer.clone().ok_or_else(|| Error::Value("Expected a Buffer object".into()))?;
         self.encode(push, |enc| unsafe {

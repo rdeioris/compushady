@@ -16,6 +16,7 @@
 pub mod backend;
 mod copy;
 mod error;
+mod fence;
 pub mod format;
 mod types;
 
@@ -26,6 +27,7 @@ use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, Swap
 pub use raw_window_handle;
 pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
 pub use error::{Error, Result};
+pub use fence::{Fence, GpuFuture};
 pub use format::Format;
 pub use types::*;
 
@@ -372,6 +374,19 @@ impl Resource {
         self.inner.copy_to(dst.inner.as_ref(), &resolved)
     }
 
+    /// Queue a GPU copy without waiting: the returned [`Fence`] completes when it is done
+    /// (and keeps both resources alive until then).
+    pub fn copy_to_submit(&self, dst: &Resource, region: &CopyRegion) -> Result<Fence> {
+        let resolved = resolve_copy(self.info(), dst.info(), region)?;
+        let fence = self.inner.copy_to_submit(dst.inner.as_ref(), &resolved)?;
+        Ok(Fence::new(fence, vec![keep(self.inner.clone()), keep(dst.inner.clone())]))
+    }
+
+    /// `copy_to` as a future (works with any async runtime).
+    pub fn copy_to_async(&self, dst: &Resource, region: &CopyRegion) -> GpuFuture {
+        GpuFuture::from_result(self.copy_to_submit(dst, region))
+    }
+
     pub fn tiles(&self) -> TileInfo {
         self.inner.tiles()
     }
@@ -437,6 +452,43 @@ impl Compute {
         self.inner.dispatch_indirect(args.inner.as_ref(), offset, push)
     }
 
+    /// Queue a dispatch without waiting: the returned [`Fence`] completes when the GPU is done.
+    pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        self.check_push(push)?;
+        let fence = self.inner.dispatch_submit(x, y, z, push)?;
+        Ok(Fence::new(fence, self.keep()))
+    }
+
+    /// `dispatch` as a future (works with any async runtime).
+    pub fn dispatch_async(&self, x: u32, y: u32, z: u32, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.dispatch_submit(x, y, z, push))
+    }
+
+    /// Queue an indirect dispatch without waiting.
+    pub fn dispatch_indirect_submit(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<Fence> {
+        self.check_push(push)?;
+        if !args.info().is_buffer() || offset + 12 > args.size() {
+            return Err(Error::Value("invalid indirect buffer or offset".into()));
+        }
+        let fence = self.inner.dispatch_indirect_submit(args.inner.as_ref(), offset, push)?;
+        let mut keep_list = self.keep();
+        keep_list.push(keep(args.inner.clone()));
+        Ok(Fence::new(fence, keep_list))
+    }
+
+    /// `dispatch_indirect` as a future.
+    pub fn dispatch_indirect_async(&self, args: &Resource, offset: u64, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.dispatch_indirect_submit(args, offset, push))
+    }
+
+    /// The pipeline and everything bound to it, kept alive by a pending fence.
+    fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
+        let mut v = vec![keep(self.inner.clone())];
+        v.extend(self.keep_alive.lock().unwrap().iter().map(|r| keep(r.clone())));
+        v.extend(self._samplers.iter().map(|s| keep(s.clone())));
+        v
+    }
+
     pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {
         self.bind(BindingClass::Cbv, index, r)
     }
@@ -452,4 +504,8 @@ impl Compute {
         self.keep_alive.lock().unwrap().push(r.inner.clone());
         Ok(())
     }
+}
+
+fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Arc<dyn std::any::Any + Send + Sync> {
+    Arc::new(a)
 }

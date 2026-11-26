@@ -152,6 +152,14 @@ class Resource:
             dst_slice,
         )
 
+    def copy_to_submit(self, destination, **kwargs):
+        """Queue ``copy_to`` without waiting; returns a ``Fence``."""
+        return self.handle.copy_to_submit(destination.handle, **kwargs)
+
+    async def copy_to_async(self, destination, **kwargs):
+        """``copy_to`` as an asyncio coroutine."""
+        await self.copy_to_submit(destination, **kwargs)
+
     @property
     def size(self):
         return self.handle.size
@@ -435,6 +443,20 @@ class Compute:
             indirect_buffer.handle, offset, push if push else b""
         )
 
+    def dispatch_submit(self, x, y, z, push=None):
+        """Queue ``dispatch`` without waiting; returns a ``Fence`` (``wait()``, ``done``, ``await``)."""
+        return self.handle.dispatch_submit(x, y, z, push if push is not None else b"")
+
+    async def dispatch_async(self, x, y, z, push=None):
+        """``dispatch`` as an asyncio coroutine."""
+        await self.dispatch_submit(x, y, z, push)
+
+    def dispatch_indirect_submit(self, indirect_buffer, offset=0, push=None):
+        return self.handle.dispatch_indirect_submit(indirect_buffer.handle, offset, push if push is not None else b"")
+
+    async def dispatch_indirect_async(self, indirect_buffer, offset=0, push=None):
+        await self.dispatch_indirect_submit(indirect_buffer, offset, push)
+
     def bind_cbv(self, index, cbv):
         self.handle.bind_cbv(index, cbv.handle)
 
@@ -443,3 +465,6 @@ class Compute:
 
     def bind_uav(self, index, uav):
         self.handle.bind_uav(index, uav.handle)
+
+
+from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)

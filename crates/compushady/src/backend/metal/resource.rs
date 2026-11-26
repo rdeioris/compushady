@@ -221,9 +221,13 @@ impl ResourceImpl for MetalResource {
     }
 
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        self.copy_to_submit(dst, copy)?.wait()
+    }
+
+    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
         let dst = dst.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
         let copy = *copy;
-        self.gpu.submit(|cb| {
+        let fence = self.gpu.submit_async(|cb| {
             let blit = cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
             unsafe {
                 match copy {
@@ -283,6 +287,7 @@ impl ResourceImpl for MetalResource {
             }
             blit.endEncoding();
             Ok(())
-        })
+        })?;
+        Ok(Arc::new(fence))
     }
 }
