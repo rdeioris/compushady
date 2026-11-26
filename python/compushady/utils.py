@@ -1,6 +1,6 @@
 import platform
 from compushady import Swapchain
-from compushady.formats import B8G8R8A8_UNORM
+from compushady.formats import B8G8R8A8_UNORM, R8G8B8A8_UNORM
 
 
 def create_swapchain_from_glfw(window, format=B8G8R8A8_UNORM, num_buffers=3):
@@ -27,3 +27,11 @@ def load_image(filename):
 
     rgba = Image.open(filename).convert("RGBA")
     return (rgba.tobytes(), *rgba.size)
+
+
+def create_swapchain_kms(format=R8G8B8A8_UNORM, num_buffers=3, card_fd=-1, width=0, height=0):
+    """A swapchain presenting straight to a display through DRM/KMS (Linux console, no X11 or
+    Wayland), Vulkan backend. ``card_fd`` -1 picks the first DRM card with a connected output;
+    ``width``/``height`` 0 use the display's preferred mode. Only one program can drive the
+    display (DRM master) at a time."""
+    return Swapchain(("drm", card_fd, 0), format, num_buffers, width=width, height=height)

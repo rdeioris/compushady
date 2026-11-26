@@ -745,3 +745,107 @@ pub unsafe extern "C" fn cs_shader_info(
 pub unsafe extern "C" fn cs_shader_free(shader: *mut CsShader) {
     unsafe { free(shader) }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Swapchains
+
+pub struct CsSwapchain(cs::Swapchain);
+
+pub const CS_WINDOW_WIN32: u32 = 1;
+pub const CS_WINDOW_XLIB: u32 = 2;
+pub const CS_WINDOW_WAYLAND: u32 = 3;
+pub const CS_WINDOW_ANDROID: u32 = 4;
+pub const CS_WINDOW_XCB: u32 = 5;
+/// Straight to a display through DRM/KMS (Linux, no X11/Wayland): `display` = the DRM card fd,
+/// or -1 for the first card with a connected output; `window` = plane (0: primary).
+pub const CS_WINDOW_DRM: u32 = 6;
+
+/// Create a swapchain for a native window.
+///
+/// `kind` and handles: WIN32 (`window` = HWND), XLIB (`display` = Display*, `window` = Window),
+/// XCB (`display` = xcb_connection_t*, `window` = xcb_window_t), WAYLAND (`display` =
+/// wl_display*, `window` = wl_surface*), ANDROID (`window` = ANativeWindow*).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_swapchain(
+    device: *const CsDevice,
+    kind: u32,
+    display: usize,
+    window: usize,
+    format: u32,
+    num_buffers: u32,
+    width: u32,
+    height: u32,
+    swapchain: *mut *mut CsSwapchain,
+) -> i32 {
+    use std::ffi::c_void;
+    use std::num::{NonZeroIsize, NonZeroU32};
+    use std::ptr::NonNull;
+
+    use cs::raw_window_handle::*;
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let invalid = |what: &str| set_error(CS_ERROR_VALUE, format!("invalid {what} handle"));
+        let ptr = |v: usize, what: &str| NonNull::new(v as *mut c_void).ok_or_else(|| invalid(what));
+        let (display, window) = match kind {
+            CS_WINDOW_WIN32 => (
+                RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+                RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(window as isize).ok_or_else(|| invalid("window"))?)),
+            ),
+            CS_WINDOW_XLIB => (
+                RawDisplayHandle::Xlib(XlibDisplayHandle::new(Some(ptr(display, "display")?), 0)),
+                RawWindowHandle::Xlib(XlibWindowHandle::new(window as _)),
+            ),
+            CS_WINDOW_XCB => (
+                RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(ptr(display, "display")?), 0)),
+                RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(window as u32).ok_or_else(|| invalid("window"))?)),
+            ),
+            CS_WINDOW_WAYLAND => (
+                RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr(display, "display")?)),
+                RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr(window, "surface")?)),
+            ),
+            CS_WINDOW_DRM => (
+                RawDisplayHandle::Drm(DrmDisplayHandle::new(display as isize as i32)),
+                RawWindowHandle::Drm(DrmWindowHandle::new(window as u32)),
+            ),
+            CS_WINDOW_ANDROID => (
+                RawDisplayHandle::Android(AndroidDisplayHandle::new()),
+                RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(ptr(window, "window")?)),
+            ),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("unknown window kind {kind}"))),
+        };
+        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height };
+        // SAFETY: the caller guarantees the handles outlive the swapchain.
+        let s = unsafe { d.0.create_swapchain(display, window, desc) }.check()?;
+        unsafe { out(swapchain, CsSwapchain(s)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_swapchain_size(swapchain: *const CsSwapchain, width: *mut u32, height: *mut u32) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(swapchain)? };
+        unsafe {
+            if let Some(w) = width.as_mut() {
+                *w = s.0.width();
+            }
+            if let Some(h) = height.as_mut() {
+                *h = s.0.height();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Copy `texture` at (x, y) of the next image and present it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_swapchain_present(swapchain: *const CsSwapchain, texture: *const CsResource, x: u32, y: u32) -> i32 {
+    guard(|| {
+        let (s, t) = unsafe { (obj(swapchain)?, obj(texture)?) };
+        s.0.present(&t.0, x, y).check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_swapchain_free(swapchain: *mut CsSwapchain) {
+    unsafe { free(swapchain) }
+}

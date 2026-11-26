@@ -28,8 +28,11 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 libloading = "0.9"
+drm = "0.15"
+libc = "0.2"
 pollster = "1"
 thiserror = "2"
 log = "0.4"

@@ -17,6 +17,7 @@ __all__ = [
     "Heap",
     "Sampler",
     "Compute",
+    "Swapchain",
     "Shader",
     "compile_hlsl",
     "compile_wgsl",
@@ -178,6 +179,12 @@ _sig(
     [_vp, ctypes.POINTER(_c_u8_p), ctypes.POINTER(_usize), ctypes.POINTER(_u32), ctypes.POINTER(_cstr), ctypes.POINTER(_u32)],
 )
 _sig("cs_shader_free", [_vp], None)
+_sig("cs_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _out])
+_sig("cs_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
+_sig("cs_swapchain_present", [_vp, _vp, _u32, _u32])
+_sig("cs_swapchain_free", [_vp], None)
+
+_WINDOW_KINDS = {"win32": 1, "xlib": 2, "wayland": 3, "android": 4, "xcb": 5, "drm": 6}
 
 __version__ = _lib.cs_version().decode("utf8")
 
@@ -201,7 +208,7 @@ def _raise(code):
     if code in (7, 11):
         raise ValueError(message)
     if code == 8:
-        raise NotImplementedError("unsupported: " + message)
+        raise NotImplementedError(message)
     raise Exception(message)
 
 
@@ -397,8 +404,29 @@ class Device(_Handle):
         compute._keep = [list(cbv), list(srv), list(uav), list(samplers)]
         return compute
 
-    def create_swapchain(self, *args, **kwargs):
-        raise NotImplementedError("Swapchain is not available yet in compushady 1.0 alpha")
+    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0):
+        """``window_handle`` as the legacy module took it: an HWND (int) on Windows, a
+        ``(display, window)`` X11 tuple on Linux, or an explicit ``(kind, display, window)``
+        tuple with kind in "win32", "xlib", "xcb", "wayland", "android", "drm" (for "drm":
+        ``display`` is a DRM card fd or -1 for the first connected display, ``window`` the
+        plane, 0 for the primary one)."""
+        if isinstance(window_handle, tuple) and len(window_handle) == 3:
+            kind, display, window = window_handle
+            kind = _WINDOW_KINDS[kind]
+        elif isinstance(window_handle, tuple):
+            kind, (display, window) = _WINDOW_KINDS["xlib"], window_handle
+        elif platform.system() == "Windows":
+            kind, display, window = _WINDOW_KINDS["win32"], 0, window_handle
+        else:
+            raise ValueError("unsupported window handle {0!r}".format(window_handle))
+        if display is None:
+            display = 0
+        if display < 0:  # size_t argument: -1 travels as its two's complement
+            display &= (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
+        handle = _create(
+            _lib.cs_device_create_swapchain, self, kind, display, window or 0, format, num_buffers, width, height
+        )
+        return Swapchain(handle)
 
 
 class Heap(_Handle):
@@ -512,6 +540,26 @@ class Compute(_Handle):
 
     def bind_uav(self, index, resource):
         self._bind(2, index, resource)
+
+
+class Swapchain(_Handle):
+    _free = _lib.cs_swapchain_free
+
+    def _size(self):
+        width, height = _u32(), _u32()
+        _check(_lib.cs_swapchain_size(self, ctypes.byref(width), ctypes.byref(height)))
+        return width.value, height.value
+
+    @property
+    def width(self):
+        return self._size()[0]
+
+    @property
+    def height(self):
+        return self._size()[1]
+
+    def present(self, resource, x=0, y=0):
+        _check(_lib.cs_swapchain_present(self, resource, x, y))
 
 
 class Shader(bytes):

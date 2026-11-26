@@ -151,6 +151,32 @@ pub enum DxcOutput {
 
 /// Compile HLSL with DXC. `target` is a profile such as `cs_6_0`.
 pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str]) -> Result<Vec<u8>> {
+    // Newer-DXC flags: an older DXC that reports one as unknown gets it dropped and the
+    // compile retried (the features they enable are then not available).
+    let mut optional: Vec<&[&str]> = Vec::new();
+    if output == DxcOutput::Spirv {
+        // RWTexture2D<float4> & co. take the format of the bound view (as D3D12 does) instead of
+        // an inferred Rgba32f that mismatches 8 bit textures.
+        optional.push(&["-fspv-use-unknown-image-format"]);
+        // SM 6.6 ResourceDescriptorHeap (see compushady::SPIRV_RESOURCE_HEAP_BINDING)
+        optional.push(&["-fvk-bind-resource-heap", "4096", "0"]);
+    }
+    loop {
+        let flags: Vec<&str> = optional.iter().flat_map(|f| f.iter().copied()).collect();
+        match compile_with(source, entry_point, target, output, extra_args, &flags) {
+            Err(Error::Compiler(m)) if m.starts_with("Unknown argument") => {
+                let before = optional.len();
+                optional.retain(|f| !m.contains(f[0]));
+                if optional.len() == before {
+                    return Err(Error::Compiler(m));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str]) -> Result<Vec<u8>> {
     let dxc = load()?;
     unsafe {
         let mut compiler = std::ptr::null_mut();
@@ -170,12 +196,11 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
                 "-fvk-s-shift", "3072", "0",
                 "-fvk-use-dx-layout",
                 "-fvk-use-scalar-layout",
-                // SM 6.6 ResourceDescriptorHeap (see compushady::SPIRV_RESOURCE_HEAP_BINDING)
-                "-fvk-bind-resource-heap", "4096", "0",
             ] {
                 args.push(a.into());
             }
         }
+        args.extend(optional.iter().map(|s| s.to_string()));
         args.extend(extra_args.iter().map(|s| s.to_string()));
         let wide_args: Vec<Vec<WChar>> = args.iter().map(|a| wide(a)).collect();
         let arg_ptrs: Vec<*const WChar> = wide_args.iter().map(|a| a.as_ptr()).collect();

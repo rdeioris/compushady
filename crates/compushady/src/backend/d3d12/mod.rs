@@ -4,6 +4,7 @@
 
 mod compute;
 mod resource;
+mod swapchain;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -230,7 +231,7 @@ impl DeviceImpl for D3d12Device {
             push_constants: true,
             typed_buffers: true,
             texture1d: true,
-            swapchain: false,
+            swapchain: true,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -251,6 +252,15 @@ impl DeviceImpl for D3d12Device {
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::D3d12Compute::new(self.logical()?, shader, desc)?))
     }
+    unsafe fn create_swapchain(
+        &self,
+        _display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+        desc: &SwapchainDesc,
+    ) -> Result<Arc<dyn super::SwapchainImpl>> {
+        Ok(Arc::new(swapchain::D3d12Swapchain::new(self.logical()?, window, desc)?))
+    }
+
     fn debug_messages(&self) -> Vec<String> {
         let Ok(l) = self.logical() else { return Vec::new() };
         let Some(q) = l.info_queue.as_ref() else { return Vec::new() };

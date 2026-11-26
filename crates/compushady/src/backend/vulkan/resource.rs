@@ -14,19 +14,36 @@ pub struct VulkanHeap {
     pub(crate) logical: Arc<Logical>,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) heap_type: HeapType,
+    /// Size as requested (and reported).
     pub(crate) size: u64,
+    /// Bytes actually allocated (driver padding included); placement is checked against this.
+    pub(crate) allocated: u64,
 }
 
 impl VulkanHeap {
     pub fn new(logical: Arc<Logical>, heap_type: HeapType, size: u64) -> Result<Self> {
+        // Some drivers need more memory than a buffer's size (v3dv: +256 bytes): allocate what a
+        // buffer spanning the whole heap requires, so a heap of N bytes holds an N-byte buffer.
+        let probe = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let allocated = match unsafe { logical.device.create_buffer(&probe, None) } {
+            Ok(buffer) => {
+                let req = unsafe { logical.device.get_buffer_memory_requirements(buffer) };
+                unsafe { logical.device.destroy_buffer(buffer, None) };
+                req.size.max(size)
+            }
+            Err(_) => size,
+        };
         let index = logical.memory_type(u32::MAX, heap_type)?;
         let memory = unsafe {
             logical
                 .device
-                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index), None)
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(allocated).memory_type_index(index), None)
         }
         .map_err(|e| Error::Heap(format!("unable to create vulkan Heap memory: {e}")))?;
-        Ok(Self { logical, memory, heap_type, size })
+        Ok(Self { logical, memory, heap_type, size, allocated })
     }
 }
 
@@ -161,7 +178,7 @@ impl VulkanResource {
             if h.heap_type != heap_type {
                 return Err(err("Unsupported heap type".into()));
             }
-            if offset + req.size > h.size {
+            if offset + req.size > h.allocated {
                 return Err(err(format!(
                     "supplied heap is not big enough for the resource size: (offset {offset}) {} (required {})",
                     h.size, req.size

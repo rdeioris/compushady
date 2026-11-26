@@ -13,11 +13,14 @@ keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
 categories = ["graphics", "rendering::graphics-api"]
 
 [features]
-default = ["vulkan", "d3d12", "wgpu"]
+default = ["vulkan", "d3d12", "wgpu", "kms"]
 vulkan = ["dep:ash", "dep:ash-window"]
 wgpu = ["dep:wgpu", "dep:pollster"]
 # Only effective on Windows.
 d3d12 = ["dep:windows"]
+# Present straight to a display through DRM/KMS (no X11/Wayland), with GBM loaded at run time.
+# Only effective on Linux.
+kms = ["vulkan", "dep:drm", "dep:libc", "dep:libloading"]
 
 [dependencies]
 thiserror.workspace = true
@@ -28,5 +31,14 @@ raw-window-handle.workspace = true
 wgpu = { workspace = true, optional = true, features = ["wgsl", "spirv", "naga-ir", "std", "dx12", "metal", "vulkan", "webgpu"] }
 pollster = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+drm = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true }
+
+[dev-dependencies]
+compushady-shaders = { workspace = true, features = ["dxc", "naga"] }
+winit = "0.30"

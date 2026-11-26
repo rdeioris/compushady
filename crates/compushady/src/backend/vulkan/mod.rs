@@ -5,6 +5,8 @@
 
 mod compute;
 mod format;
+#[cfg(all(feature = "kms", target_os = "linux"))]
+mod kms;
 mod resource;
 mod swapchain;
 
@@ -179,6 +181,9 @@ pub(crate) struct Logical {
     pub features: vk::PhysicalDeviceFeatures,
     pub bindless: bool,
     pub swapchain: bool,
+    /// Display buffers can be imported as DMA-BUFs (KMS presentation).
+    #[allow(dead_code)]
+    pub dmabuf_import: bool,
     pub family: u32,
 }
 
@@ -243,6 +248,33 @@ impl VulkanDevice {
             if has(ash::khr::portability_subset::NAME) {
                 extensions.push(ash::khr::portability_subset::NAME.as_ptr());
             }
+            // DMA-BUF import of display buffers (KMS presentation) and what it depends on.
+            let mut dmabuf_import = true;
+            for name in [
+                ash::khr::external_memory::NAME,
+                ash::khr::external_memory_fd::NAME,
+                ash::ext::external_memory_dma_buf::NAME,
+                ash::ext::image_drm_format_modifier::NAME,
+            ] {
+                if has(name) {
+                    extensions.push(name.as_ptr());
+                } else {
+                    dmabuf_import = false;
+                }
+            }
+            for name in [
+                ash::khr::image_format_list::NAME,
+                ash::khr::bind_memory2::NAME,
+                ash::khr::get_memory_requirements2::NAME,
+                ash::khr::sampler_ycbcr_conversion::NAME,
+                ash::khr::maintenance1::NAME,
+                ash::khr::dedicated_allocation::NAME,
+                ash::ext::queue_family_foreign::NAME,
+            ] {
+                if has(name) {
+                    extensions.push(name.as_ptr());
+                }
+            }
             let swapchain = self.instance.surfaces && has(ash::khr::swapchain::NAME);
             if swapchain {
                 extensions.push(ash::khr::swapchain::NAME.as_ptr());
@@ -302,6 +334,7 @@ impl VulkanDevice {
                 features,
                 bindless,
                 swapchain,
+                dmabuf_import,
                 family,
             })
         }
@@ -437,6 +470,13 @@ impl DeviceImpl for VulkanDevice {
         desc: &SwapchainDesc,
     ) -> Result<Arc<dyn super::SwapchainImpl>> {
         let logical = self.logical()?;
+        #[cfg(all(feature = "kms", target_os = "linux"))]
+        if let raw_window_handle::RawDisplayHandle::Drm(drm) = display {
+            return Ok(Arc::new(unsafe { kms::KmsSwapchain::new(self.instance.clone(), self.physical, logical, drm.fd, desc)? }));
+        }
+        if matches!(display, raw_window_handle::RawDisplayHandle::Drm(_)) {
+            return Err(Error::Unsupported("KMS presentation (Linux, `kms` feature)".into()));
+        }
         Ok(Arc::new(unsafe { swapchain::VulkanSwapchain::new(self.instance.clone(), self.physical, logical, display, window, desc)? }))
     }
 

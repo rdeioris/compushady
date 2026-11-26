@@ -81,6 +81,104 @@ pub fn spirv_entry_point(words: &[u32]) -> Option<String> {
     None
 }
 
+/// SPIR-V `ImageFormat` of a Vulkan format (`None`: no SPIR-V name, e.g. BGRA: use Unknown).
+fn spirv_image_format(f: vk::Format) -> Option<u32> {
+    Some(match f {
+        vk::Format::R32G32B32A32_SFLOAT => 1,
+        vk::Format::R16G16B16A16_SFLOAT => 2,
+        vk::Format::R32_SFLOAT => 3,
+        vk::Format::R8G8B8A8_UNORM => 4,
+        vk::Format::R8G8B8A8_SNORM => 5,
+        vk::Format::R32G32_SFLOAT => 6,
+        vk::Format::R16G16_SFLOAT => 7,
+        vk::Format::R16_SFLOAT => 9,
+        vk::Format::R16G16B16A16_UNORM => 10,
+        vk::Format::A2B10G10R10_UNORM_PACK32 => 11,
+        vk::Format::R16G16_UNORM => 12,
+        vk::Format::R8G8_UNORM => 13,
+        vk::Format::R16_UNORM => 14,
+        vk::Format::R8_UNORM => 15,
+        vk::Format::R16G16B16A16_SNORM => 16,
+        vk::Format::R16G16_SNORM => 17,
+        vk::Format::R8G8_SNORM => 18,
+        vk::Format::R16_SNORM => 19,
+        vk::Format::R8_SNORM => 20,
+        vk::Format::R32G32B32A32_SINT => 21,
+        vk::Format::R16G16B16A16_SINT => 22,
+        vk::Format::R8G8B8A8_SINT => 23,
+        vk::Format::R32_SINT => 24,
+        vk::Format::R32G32_SINT => 25,
+        vk::Format::R16G16_SINT => 26,
+        vk::Format::R8G8_SINT => 27,
+        vk::Format::R16_SINT => 28,
+        vk::Format::R8_SINT => 29,
+        vk::Format::R32G32B32A32_UINT => 30,
+        vk::Format::R16G16B16A16_UINT => 31,
+        vk::Format::R8G8B8A8_UINT => 32,
+        vk::Format::R32_UINT => 33,
+        vk::Format::A2B10G10R10_UINT_PACK32 => 34,
+        vk::Format::R32G32_UINT => 35,
+        vk::Format::R16G16_UINT => 36,
+        vk::Format::R8G8_UINT => 37,
+        vk::Format::R16_UINT => 38,
+        vk::Format::R8_UINT => 39,
+        _ => return None,
+    })
+}
+
+/// Retype the storage image at `binding` (set 0) to the format of the bound view. Images whose
+/// format has no SPIR-V name (BGRA) become Unknown, with the "without format" capabilities.
+/// `None` when nothing changes (format already right, not a storage image, shared type).
+pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, read_without_format: bool) -> Option<Vec<u32>> {
+    let wanted = spirv_image_format(format).unwrap_or(0);
+    let instructions = || {
+        let mut offset = 5;
+        std::iter::from_fn(move || {
+            if offset >= words.len() {
+                return None;
+            }
+            let len = (words[offset] >> 16) as usize;
+            if len == 0 || offset + len > words.len() {
+                return None;
+            }
+            let at = offset;
+            offset += len;
+            Some((at, words[at] & 0xffff, len))
+        })
+    };
+    // OpDecorate %var Binding N (71: id, 33: Binding)
+    let var = instructions().find(|&(at, op, len)| op == 71 && len >= 4 && words[at + 2] == 33 && words[at + 3] == binding).map(|(at, _, _)| words[at + 1])?;
+    // OpVariable %ptr_type %var (59)
+    let ptr_type = instructions().find(|&(at, op, len)| op == 59 && len >= 4 && words[at + 2] == var).map(|(at, _, _)| words[at + 1])?;
+    // OpTypePointer %ptr storage %image (32)
+    let image_type = instructions().find(|&(at, op, len)| op == 32 && len >= 4 && words[at + 1] == ptr_type).map(|(at, _, _)| words[at + 3])?;
+    // The image type must not be shared with another variable bound elsewhere.
+    let users = instructions().filter(|&(at, op, len)| op == 32 && len >= 4 && words[at + 3] == image_type).count();
+    if users != 1 {
+        return None;
+    }
+    // OpTypeImage (25): result, sampled type, dim, depth, arrayed, ms, sampled (2 = storage), format
+    let (image_at, _, _) = instructions().find(|&(at, op, len)| op == 25 && len >= 9 && words[at + 1] == image_type && words[at + 7] == 2)?;
+    if words[image_at + 8] == wanted {
+        return None;
+    }
+    let mut out = words.to_vec();
+    out[image_at + 8] = wanted;
+    if wanted == 0 {
+        // OpCapability (17) StorageImageReadWithoutFormat (55) / WriteWithoutFormat (56)
+        let has = |cap: u32| instructions().any(|(at, op, len)| op == 17 && len == 2 && words[at + 1] == cap);
+        let mut extra = Vec::new();
+        for cap in [55u32, 56] {
+            // Reading needs the device feature; without it the image is made NonReadable below.
+            if !has(cap) && (cap == 56 || read_without_format) {
+                extra.extend_from_slice(&[(2 << 16) | 17, cap]);
+            }
+        }
+        out.splice(5..5, extra);
+    }
+    Some(out)
+}
+
 /// Mark the storage image at `binding` NonReadable (needed for BGRA8 UAVs on drivers without
 /// `shaderStorageImageReadWithoutFormat`, see legacy `vulkan_patch_spirv_unknown_uav`).
 pub fn patch_non_readable(words: &[u32], binding: u32) -> Option<Vec<u32>> {
@@ -234,6 +332,18 @@ impl VulkanCompute {
             for (k, b) in bindings.iter().enumerate() {
                 if b.descriptor_type != vk::DescriptorType::MUTABLE_EXT && !mutable_numbers.contains(&(k as u32)) {
                     mutable_lists[k] = vk::MutableDescriptorTypeListEXT::default();
+                }
+            }
+        }
+
+        // Storage images take the format of the texture bound to them, whatever the compiler
+        // inferred (old DXC: Rgba32f for RWTexture2D<float4>); drivers do not convert.
+        if desc.bindless == 0 {
+            for (i, r) in uav.iter().enumerate() {
+                if let Kind::Image { format, .. } = r.kind {
+                    if let Some(patched) = patch_storage_format(&words, BindingClass::Uav.spirv_base() + i as u32, format, logical.features.shader_storage_image_read_without_format != 0) {
+                        words = patched;
+                    }
                 }
             }
         }

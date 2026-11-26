@@ -583,6 +583,58 @@ fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClas
     })
 }
 
+/// naga cannot read storage images declared with an Unknown format (what DXC emits with
+/// `-fspv-use-unknown-image-format`): give them a placeholder of the right scalar kind
+/// (Rgba32f/ui/i); `adopt_storage_format` then retypes them after the bound texture.
+fn known_image_formats(code: &[u8]) -> Vec<u8> {
+    let mut words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return code.to_vec();
+    }
+    // OpTypeInt (21): id -> signed; OpTypeFloat (22): id
+    let mut ints = std::collections::HashMap::new();
+    let mut floats = std::collections::HashSet::new();
+    let mut offset = 5;
+    while offset < words.len() {
+        let (op, len) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        if len == 0 || offset + len > words.len() {
+            return code.to_vec();
+        }
+        match op {
+            21 if len >= 4 => {
+                ints.insert(words[offset + 1], words[offset + 3] != 0);
+            }
+            22 if len >= 3 => {
+                floats.insert(words[offset + 1]);
+            }
+            // OpTypeImage: result, sampled type, dim, depth, arrayed, ms, sampled, format
+            25 if len >= 9 && words[offset + 7] == 2 && words[offset + 8] == 0 => {
+                let sampled_type = words[offset + 2];
+                words[offset + 8] = match ints.get(&sampled_type) {
+                    Some(true) => 21,  // Rgba32i
+                    Some(false) => 30, // Rgba32ui
+                    None if floats.contains(&sampled_type) => 1, // Rgba32f
+                    None => 0,
+                };
+            }
+            _ => {}
+        }
+        offset += len;
+    }
+    // Drop OpCapability StorageImageReadWithoutFormat (55) / WriteWithoutFormat (56): no longer used.
+    let mut out = Vec::with_capacity(words.len() * 4);
+    out.extend(words[..5].iter().flat_map(|w| w.to_le_bytes()));
+    let mut offset = 5;
+    while offset < words.len() {
+        let (op, len) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        if !(op == 17 && len == 2 && matches!(words[offset + 1], 55 | 56)) {
+            out.extend(words[offset..offset + len].iter().flat_map(|w| w.to_le_bytes()));
+        }
+        offset += len;
+    }
+    out
+}
+
 fn naga_storage_format(f: wgpu::TextureFormat) -> Option<naga::StorageFormat> {
     use naga::StorageFormat as S;
     use wgpu::TextureFormat as T;
@@ -658,7 +710,7 @@ impl WgpuCompute {
             return Err(Error::Unsupported("bindless pipelines on wgpu".into()));
         }
         let mut module = match shader.binary_type {
-            ShaderBinaryType::Spirv => std::panic::catch_unwind(|| naga::front::spv::parse_u8_slice(&shader.code, &naga::front::spv::Options::default()))
+            ShaderBinaryType::Spirv => std::panic::catch_unwind(|| naga::front::spv::parse_u8_slice(&known_image_formats(&shader.code), &naga::front::spv::Options::default()))
                 .map_err(|_| Error::Unsupported("SPIR-V construct not understood by naga (wgpu backend)".into()))?
                 .map_err(|e| Error::Value(format!("unable to parse SPIR-V for wgpu: {e}")))?,
             ShaderBinaryType::Wgsl => {

@@ -13,6 +13,29 @@ use crate::backend::{ResourceImpl, SwapchainImpl};
 use crate::types::SwapchainDesc;
 use crate::{Error, Result};
 
+/// VK_KHR_win32_surface needs the window's HINSTANCE; callers that only have an HWND (the
+/// legacy Python API) get it filled from the window itself.
+#[cfg(windows)]
+fn with_hinstance(window: RawWindowHandle) -> RawWindowHandle {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+    }
+    const GWLP_HINSTANCE: i32 = -6;
+    match window {
+        RawWindowHandle::Win32(mut h) if h.hinstance.is_none() => {
+            h.hinstance = std::num::NonZeroIsize::new(unsafe { GetWindowLongPtrW(h.hwnd.get(), GWLP_HINSTANCE) });
+            RawWindowHandle::Win32(h)
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(windows))]
+fn with_hinstance(window: RawWindowHandle) -> RawWindowHandle {
+    window
+}
+
 struct State {
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -53,6 +76,7 @@ impl VulkanSwapchain {
             return Err(Error::Unsupported("swapchains (VK_KHR_swapchain or surface extensions missing)".into()));
         }
         let wanted = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let window = with_hinstance(window);
         let surface = unsafe { ash_window::create_surface(&instance.entry, &instance.instance, display, window, None) }
             .map_err(|e| Error::Backend(format!("unable to create vulkan surface: {e}")))?;
         let surface_loader = ash::khr::surface::Instance::new(&instance.entry, &instance.instance);
