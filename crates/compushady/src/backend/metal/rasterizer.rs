@@ -11,10 +11,11 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use super::Gpu;
+use super::bindless::{HeapTable, check_support, uses_heap};
 use super::compute::MetalSampler;
 use super::resource::MetalResource;
 use crate::backend::msl_graphics as slots;
-use crate::backend::{FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -33,6 +34,10 @@ pub struct MetalRasterizer {
     ccw: bool,
     /// Mesh pipelines: threads per object (if any) and per mesh threadgroup.
     mesh: Option<(Option<MTLSize>, MTLSize)>,
+    /// Bindless slots per class (0 = classic binding).
+    bindless: u32,
+    /// A stage reads `ResourceDescriptorHeap` (see `bindless`).
+    heap: bool,
 }
 
 /// The geometry stages of a graphics pipeline.
@@ -75,8 +80,20 @@ fn texture_of(r: &Arc<dyn ResourceImpl>, what: &str) -> Result<Texture> {
         .ok_or_else(|| Error::Value(format!("{what} must be a metal Texture2D")))
 }
 
-/// Check a resource fits its fixed slot.
-fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>) -> Result<()> {
+fn msl_uses_heap(blob: &ShaderBlob) -> bool {
+    std::str::from_utf8(&blob.code).is_ok_and(uses_heap)
+}
+
+/// Check a resource fits its fixed slot (bindless: its heap slot; the fixed slots it fits are
+/// also bound for classic registers).
+fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u32) -> Result<()> {
+    if bindless > 0 {
+        r.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+        if index as u32 >= bindless {
+            return Err(Error::Value(format!("invalid bindless index {index} (max {})", bindless - 1)));
+        }
+        return Ok(());
+    }
     let m = r
         .as_any()
         .downcast_ref::<MetalResource>()
@@ -97,9 +114,21 @@ impl MetalRasterizer {
         let lists = [b.cbv, b.srv, b.uav];
         for (class, list) in lists.iter().enumerate() {
             for (i, r) in list.iter().enumerate() {
-                check_slot(class, i, r)?;
+                check_slot(class, i, r, b.bindless)?;
             }
         }
+        let heap = msl_uses_heap(ps)
+            || match geometry {
+                GraphicsStages::Vertex(vs) => msl_uses_heap(vs),
+                GraphicsStages::Mesh(a, ms) => a.is_some_and(msl_uses_heap) || msl_uses_heap(ms),
+            };
+        if heap && b.bindless == 0 {
+            return Err(Error::Value("shaders using ResourceDescriptorHeap need a bindless pipeline".into()));
+        }
+        if heap {
+            check_support(&gpu)?;
+        }
+
         if b.samplers.len() as u32 > slots::SAMPLER_COUNT {
             return Err(Error::Value(format!("Metal graphics pipelines take at most {} samplers", slots::SAMPLER_COUNT)));
         }
@@ -160,7 +189,14 @@ impl MetalRasterizer {
             dd.setDepthWriteEnabled(true);
         }
         let depth_state = gpu.device.newDepthStencilStateWithDescriptor(&dd).ok_or_else(|| Error::Backend("unable to create the Metal depth state".into()))?;
-        let resources = [b.cbv.iter().cloned().map(Some).collect(), b.srv.iter().cloned().map(Some).collect(), b.uav.iter().cloned().map(Some).collect()];
+        let slots = |list: &[Arc<dyn ResourceImpl>]| -> Vec<Option<Arc<dyn ResourceImpl>>> {
+            let mut v: Vec<_> = list.iter().cloned().map(Some).collect();
+            if v.len() < b.bindless as usize {
+                v.resize(b.bindless as usize, None);
+            }
+            v
+        };
+        let resources = [slots(b.cbv), slots(b.srv), slots(b.uav)];
         Ok(Self {
             gpu,
             pipeline,
@@ -173,6 +209,8 @@ impl MetalRasterizer {
             wireframe: desc.wireframe,
             ccw: desc.ccw,
             mesh,
+            bindless: b.bindless,
+            heap,
         })
     }
 
@@ -228,11 +266,37 @@ impl MetalRasterizer {
         }
         let fence = self.gpu.submit_async(|cb| {
             let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+            // Clear-only passes draw nothing.
+            if self.heap && clear.is_none() {
+                self.bind_heap(&enc, cb)?;
+            }
             f(&enc);
             enc.endEncoding();
             Ok(())
         })?;
         Ok(Arc::new(fence))
+    }
+
+    /// The `ResourceDescriptorHeap` table, for every stage.
+    fn bind_heap(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+        let table = HeapTable::new(&self.gpu, self.bindless, &self.resources.lock().unwrap())?;
+        let index = MSL_RESOURCE_HEAP_BUFFER as usize;
+        let stages = unsafe {
+            if self.mesh.is_some() {
+                enc.setObjectBuffer_offset_atIndex(Some(&table.buffer), 0, index);
+                enc.setMeshBuffer_offset_atIndex(Some(&table.buffer), 0, index);
+                MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment
+            } else {
+                enc.setVertexBuffer_offset_atIndex(Some(&table.buffer), 0, index);
+                MTLRenderStages::Vertex | MTLRenderStages::Fragment
+            }
+        };
+        unsafe { enc.setFragmentBuffer_offset_atIndex(Some(&table.buffer), 0, index) };
+        for r in &table.used {
+            enc.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
+        }
+        table.keep_alive(cb);
+        Ok(())
     }
 
     fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, push: &[u8]) {
@@ -242,6 +306,11 @@ impl MetalRasterizer {
             for (i, slot) in list.iter().enumerate() {
                 let Some(r) = slot else { continue };
                 let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
+                // Bindless slots past the fixed ones are only reachable through the heap.
+                let fixed = if r.texture.is_some() { slots::TEXTURE_COUNT[class] } else { slots::BUFFER_COUNT[class] };
+                if i as u32 >= fixed {
+                    continue;
+                }
                 unsafe {
                     if let Some(t) = &r.texture {
                         let index = (slots::TEXTURE_BASE[class] as usize) + i;
@@ -390,7 +459,7 @@ impl RasterizerImpl for MetalRasterizer {
             BindingClass::Uav => 2,
             BindingClass::Sampler => return Err(Error::Value("samplers cannot be rebound".into())),
         };
-        check_slot(class, index as usize, resource)?;
+        check_slot(class, index as usize, resource, self.bindless)?;
         let mut resources = self.resources.lock().unwrap();
         let list = &mut resources[class];
         if index as usize >= list.len() {

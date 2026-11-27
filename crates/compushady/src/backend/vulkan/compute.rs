@@ -624,7 +624,7 @@ impl VulkanCompute {
             sources.push((words, entry, *stage));
         }
         if desc.bindless > 0 && !logical.bindless {
-            return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
+            return Err(Error::Value("Bindless Compute pipeline is not supported (the device lacks VK_EXT_mutable_descriptor_type or VK_EXT_descriptor_indexing; MoltenVK has no mutable descriptors)".into()));
         }
 
         let cbv: Vec<&VulkanResource> = desc.cbv.iter().map(as_vk).collect::<Result<_>>()?;

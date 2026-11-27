@@ -5,8 +5,11 @@
 //! buffers and sequential *texture* indices when they are textures (typed buffers are texture
 //! buffers); samplers take sequential sampler indices; push constants are `setBytes` at the
 //! buffer index after the last buffer. In bindless mode slot `i` of every class is bound at
-//! Metal index `i`. Every operation is committed and waited for (synchronous API).
+//! Metal index `i` (when it fits the argument table), and shaders using `ResourceDescriptorHeap`
+//! read every slot through a tier 2 argument buffer (see `bindless`). Every operation is
+//! committed and waited for (synchronous API).
 
+mod bindless;
 mod compute;
 mod rasterizer;
 mod raytracing;

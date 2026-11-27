@@ -338,6 +338,7 @@ version = "1.0.0-alpha.1"
 dependencies = [
  "ash",
  "ash-window",
+ "block2 0.6.2",
  "drm",
  "libc",
  "libloading 0.9.1",

@@ -15,7 +15,7 @@ What happens here:
    different for every instance in the same draw, hence ``NonUniformResourceIndex``.
 
 Run with ``--save`` to render one frame into ``bindless_gallery.ppm`` instead of a window.
-Needs a backend with bindless graphics pipelines (D3D12, Vulkan) and Shader Model 6.6 HLSL.
+Needs a backend with bindless graphics pipelines (D3D12, Vulkan with VK_EXT_mutable_descriptor_type, Metal with tier 2 argument buffers) and Shader Model 6.6 HLSL.
 """
 import math
 import platform

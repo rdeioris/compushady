@@ -8,9 +8,10 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use super::Gpu;
+use super::bindless::{HeapTable, check_support, uses_heap};
 use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{MSL_HEAP_PUSH_CONSTANTS, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -52,6 +53,11 @@ impl SamplerImpl for MetalSampler {
     }
 }
 
+/// Argument table sizes for bindless slots: the last two buffers are the push constants and the
+/// heap (`MSL_HEAP_PUSH_CONSTANTS`, `MSL_RESOURCE_HEAP_BUFFER`).
+const MAX_BUFFERS: usize = MSL_HEAP_PUSH_CONSTANTS as usize;
+const MAX_TEXTURES: usize = 128;
+
 type Slots = [Vec<Option<Arc<dyn ResourceImpl>>>; 3];
 
 pub struct MetalCompute {
@@ -62,6 +68,8 @@ pub struct MetalCompute {
     samplers: Vec<Arc<dyn SamplerImpl>>,
     push_size: u32,
     bindless: u32,
+    /// The shader reads `ResourceDescriptorHeap` (see `bindless`).
+    heap: bool,
 }
 
 unsafe impl Send for MetalCompute {}
@@ -84,6 +92,13 @@ impl MetalCompute {
             return Err(Error::Value("MSL shaders need their threadgroup size (numthreads)".into()));
         }
         let source = std::str::from_utf8(&shader.code).map_err(|_| Error::Value("MSL source must be UTF-8".into()))?;
+        let heap = uses_heap(source);
+        if heap && desc.bindless == 0 {
+            return Err(Error::Value("shaders using ResourceDescriptorHeap need a bindless pipeline".into()));
+        }
+        if heap {
+            check_support(&gpu)?;
+        }
         let library = gpu
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), None)
@@ -116,6 +131,7 @@ impl MetalCompute {
             samplers: desc.samplers.to_vec(),
             push_size: desc.push_size,
             bindless,
+            heap,
         })
     }
 
@@ -133,6 +149,14 @@ impl MetalCompute {
         let fence = self.gpu.submit_async(|cb| {
             let enc = cb.computeCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
             enc.setComputePipelineState(&self.pipeline);
+            if self.heap {
+                let table = HeapTable::new(&self.gpu, self.bindless, &resources)?;
+                unsafe { enc.setBuffer_offset_atIndex(Some(&table.buffer), 0, MSL_RESOURCE_HEAP_BUFFER as usize) };
+                for r in &table.used {
+                    enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                }
+                table.keep_alive(cb);
+            }
             let (mut buffer_index, mut texture_index) = (0usize, 0usize);
             for (class, list) in resources.iter().enumerate() {
                 if class == 1 {
@@ -147,7 +171,9 @@ impl MetalCompute {
                         // Acceleration structures take a buffer slot.
                         let index = if self.bindless > 0 { i } else { buffer_index };
                         buffer_index += 1;
-                        a.bind(&enc, index);
+                        if index < MAX_BUFFERS {
+                            a.bind(&enc, index);
+                        }
                         continue;
                     }
                     let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
@@ -155,11 +181,17 @@ impl MetalCompute {
                         if let Some(t) = &r.texture {
                             let index = if self.bindless > 0 { i } else { texture_index };
                             texture_index += 1;
-                            enc.setTexture_atIndex(Some(t), index);
+                            // Bindless slots past the argument table are only reachable
+                            // through the heap.
+                            if index < MAX_TEXTURES {
+                                enc.setTexture_atIndex(Some(t), index);
+                            }
                         } else if let Some(b) = &r.buffer {
                             let index = if self.bindless > 0 { i } else { buffer_index };
                             buffer_index += 1;
-                            enc.setBuffer_offset_atIndex(Some(b), 0, index);
+                            if index < MAX_BUFFERS {
+                                enc.setBuffer_offset_atIndex(Some(b), 0, index);
+                            }
                         }
                     }
                 }
@@ -169,8 +201,10 @@ impl MetalCompute {
                 unsafe { enc.setSamplerState_atIndex(Some(&s.sampler), i) };
             }
             if !push.is_empty() {
-                // Push constants follow the last buffer (as the generated MSL expects).
-                unsafe { enc.setBytes_length_atIndex(NonNull::new(push.as_ptr() as *mut _).unwrap(), push.len(), buffer_index) };
+                // Push constants follow the last buffer (as the generated MSL expects), at a
+                // fixed index in heap shaders.
+                let index = if self.heap { MSL_HEAP_PUSH_CONSTANTS as usize } else { buffer_index };
+                unsafe { enc.setBytes_length_atIndex(NonNull::new(push.as_ptr() as *mut _).unwrap(), push.len(), index) };
             }
             f(&enc);
             enc.endEncoding();
@@ -212,10 +246,7 @@ impl ComputeImpl for MetalCompute {
         let mut resources = self.resources.lock().unwrap();
         let list = &mut resources[slot];
         if index as usize >= list.len() {
-            if self.bindless == 0 {
-                return Err(Error::Value(format!("Invalid bind index {index} (max: {})", list.len() as i64 - 1)));
-            }
-            list.resize(index as usize + 1, None);
+            return Err(Error::Value(format!("Invalid bind index {index} (max: {})", list.len() as i64 - 1)));
         }
         list[index as usize] = Some(r);
         Ok(())

@@ -4,6 +4,7 @@
 //! sequential Metal indices in that order: buffers (uniform/storage) `[[buffer(n)]]`, images and
 //! texel buffers `[[texture(n)]]`, samplers `[[sampler(n)]]`; push constants take the buffer index
 //! after the last buffer. The Metal backend binds resources in the same order.
+//! `ResourceDescriptorHeap` becomes a tier 2 argument buffer (see `use_resource_heap`).
 
 use spirv_cross2::compile::CompilableTarget;
 use spirv_cross2::compile::msl::{BindTarget, MslVersion, ResourceBinding};
@@ -11,6 +12,7 @@ use spirv_cross2::reflect::{DecorationValue, ExecutionModeArguments, ResourceTyp
 use spirv_cross2::targets::{Glsl, Msl};
 use spirv_cross2::{Compiler, Module, spirv};
 
+use crate::types::{SPIRV_RESOURCE_HEAP_BINDING, SPIRV_SAMPLER_HEAP_BINDING};
 use crate::{Error, Result};
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -43,6 +45,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
     let resources = compiler.shader_resources().map_err(err)?;
     let mut found: Vec<(u32, Kind)> = Vec::new();
+    let mut heap = Vec::new();
     for (ty, kind) in [
         (ResourceType::UniformBuffer, Kind::Buffer),
         (ResourceType::StorageBuffer, Kind::Buffer),
@@ -55,7 +58,14 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     ] {
         for r in resources.resources_for_type(ty).map_err(err)? {
             if let Some(DecorationValue::Literal(binding)) = compiler.decoration(r.id, spirv::Decoration::Binding).map_err(err)? {
-                found.push((binding, kind));
+                if binding == SPIRV_SAMPLER_HEAP_BINDING {
+                    return Err(Error::Compiler("SamplerDescriptorHeap is not supported on Metal".into()));
+                }
+                if binding == SPIRV_RESOURCE_HEAP_BINDING {
+                    heap.push(r.id);
+                } else {
+                    found.push((binding, kind));
+                }
             }
         }
     }
@@ -74,8 +84,9 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     .find_map(|m| entries.iter().find(|(_, em)| em == m).cloned())
     .ok_or_else(|| Error::Compiler("no compute, vertex, pixel, amplification or mesh entry point in the SPIR-V".into()))?;
     if model != spirv::ExecutionModel::GLCompute {
-        return graphics_msl(compiler, found, has_push, ray_query, &name, model);
+        return graphics_msl(compiler, found, &heap, has_push, ray_query, &name, model);
     }
+    let bindless = use_resource_heap(&mut compiler, &heap, model)?;
     let (mut buffer, mut texture, mut sampler) = (0u32, 0u32, 0u32);
     let mut targets = Vec::new();
     // Per class (the sort keeps CBV < SRV < UAV < sampler), buffers and textures counted apart.
@@ -102,6 +113,9 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
             .map_err(err)?;
     }
     if has_push {
+        // Heap shaders run in bindless pipelines, where the classic slots are not sequential:
+        // their push constants take a fixed buffer index.
+        let buffer = if bindless { crate::backend::MSL_HEAP_PUSH_CONSTANTS } else { buffer };
         let target = BindTarget { buffer, texture: 0, sampler: 0, count: None };
         compiler.add_resource_binding(spirv::ExecutionModel::GLCompute, ResourceBinding::PushConstantBuffer, &target).map_err(err)?;
     }
@@ -114,6 +128,9 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     options.version = if ray_query { MslVersion::new(2, 4, 0) } else { MslVersion::new(2, 3, 0) };
     // Typed buffers (Buffer<T>/RWBuffer<T>) as real Metal texture buffers.
     options.texture_buffer_native = true;
+    if bindless {
+        heap_options(&mut options);
+    }
     let msl = compiler.compile(&options).map_err(err)?;
     // The MSL name of the entry point is only known once compiled ("main" becomes "main0").
     let entry = msl
@@ -134,6 +151,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
 fn graphics_msl(
     mut compiler: Compiler<Msl>,
     found: Vec<(u32, Kind)>,
+    heap: &[spirv_cross2::handle::Handle<spirv_cross2::handle::VariableId>],
     has_push: bool,
     ray_query: bool,
     name: &str,
@@ -175,6 +193,7 @@ fn graphics_msl(
         let target = BindTarget { buffer: slots::PUSH_CONSTANTS, texture: 0, sampler: 0, count: None };
         compiler.add_resource_binding(model, ResourceBinding::PushConstantBuffer, &target).map_err(err)?;
     }
+    let bindless = use_resource_heap(&mut compiler, heap, model)?;
     let mesh = matches!(model, spirv::ExecutionModel::TaskEXT | spirv::ExecutionModel::MeshEXT);
     let workgroup = if mesh {
         match compiler.execution_mode_arguments(spirv::ExecutionMode::LocalSize).map_err(err)? {
@@ -193,6 +212,9 @@ fn graphics_msl(
         MslVersion::new(2, 3, 0)
     };
     options.texture_buffer_native = true;
+    if bindless {
+        heap_options(&mut options);
+    }
     let msl = compiler.compile(&options).map_err(err)?;
     let entry = msl.cleansed_entry_point_name(name, model).map_err(err)?.map(|s| s.to_string()).unwrap_or_else(|| name.to_string());
     let mut msl = msl.to_string();
@@ -200,6 +222,38 @@ fn graphics_msl(
         msl = mask_user_ids(&msl);
     }
     Ok((msl, entry, workgroup))
+}
+
+/// SM 6.6 `ResourceDescriptorHeap`: DXC declares one runtime array per resource type, all at
+/// binding `SPIRV_RESOURCE_HEAP_BINDING`. They move to descriptor set 1, which becomes a tier 2
+/// argument buffer at `[[buffer(MSL_RESOURCE_HEAP_BUFFER)]]`; set 0 stays discrete (the classic
+/// layout above). SPIRV-Cross lays a runtime descriptor array out as 8 byte entries (a texture's
+/// `gpuResourceID`, a buffer's `gpuAddress`), so the aliasing arrays share one table.
+fn use_resource_heap(
+    compiler: &mut Compiler<Msl>,
+    heap: &[spirv_cross2::handle::Handle<spirv_cross2::handle::VariableId>],
+    model: spirv::ExecutionModel,
+) -> Result<bool> {
+    if heap.is_empty() {
+        return Ok(false);
+    }
+    for id in heap {
+        compiler.set_decoration(*id, spirv::Decoration::DescriptorSet, Some(DecorationValue::Literal(1))).map_err(err)?;
+    }
+    compiler.add_discrete_descriptor_set(0).map_err(err)?;
+    // Runtime arrays live in device memory (the table can be large).
+    compiler.set_argument_buffer_device_address_space(1, true).map_err(err)?;
+    let target = BindTarget { buffer: crate::backend::MSL_RESOURCE_HEAP_BUFFER, texture: 0, sampler: 0, count: None };
+    compiler.add_resource_binding(model, ResourceBinding::ArgumentBuffer(1), &target).map_err(err)?;
+    Ok(true)
+}
+
+fn heap_options(options: &mut spirv_cross2::compile::msl::CompilerOptions) {
+    options.argument_buffers = true;
+    options.argument_buffers_tier = spirv_cross2::compile::msl::ArgumentBuffersTier::Tier2;
+    // Aliasing descriptor arrays of different types (a buffer and a texture from the same heap)
+    // needs MSL 3.
+    options.version = MslVersion::new(3, 0, 0);
 }
 
 /// `q.get_committed_user_instance_id()` -> `(q.get_committed_user_instance_id() & 0xFFFFFFu)`

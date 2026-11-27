@@ -71,3 +71,68 @@ fn bindless_rasterizer() {
         assert!(r.bind_srv(SLOTS, &colors[0]).is_err());
     }
 }
+
+const MIXED: &str = r#"
+struct Push { uint value; };
+// Push constants follow the CBV slots: b<SLOTS> on D3D12 (Vulkan ignores the register).
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b4);
+static const uint SLOTS = 4;
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    // Buffers and textures of every class from the same heap: SRV i = SLOTS + i, UAV i = 2 * SLOTS + i.
+    Texture2D<float> texture = ResourceDescriptorHeap[SLOTS + 0];
+    StructuredBuffer<float> buffer = ResourceDescriptorHeap[SLOTS + 1];
+    RWStructuredBuffer<float> output = ResourceDescriptorHeap[2 * SLOTS + 0];
+    RWTexture2D<float> target = ResourceDescriptorHeap[2 * SLOTS + 3];
+    output[0] = texture[uint2(0, 0)] + buffer[0];
+    output[1] = push.value;
+    target[uint2(0, 0)] = 7.0;
+}
+"#;
+
+#[test]
+fn bindless_compute_mixed() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().bindless {
+            eprintln!("{:?}: no bindless pipelines", device.backend());
+            continue;
+        }
+        let upload = |bytes: &[u8], dst: &Resource| {
+            let staging = device.create_buffer(BufferDesc { size: dst.size(), heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+            staging.upload(bytes, 0).unwrap();
+            staging.copy_to(dst, &CopyRegion::default()).unwrap();
+        };
+        let texture = device.create_texture(TextureDesc::d2(1, 1, Format::R32_FLOAT)).unwrap();
+        upload(&40.0f32.to_le_bytes(), &texture);
+        let buffer = device.create_buffer(BufferDesc { size: 4, stride: 4, ..Default::default() }).unwrap();
+        upload(&2.0f32.to_le_bytes(), &buffer);
+        let output = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+        let target = device.create_texture(TextureDesc::d2(1, 1, Format::R32_FLOAT)).unwrap();
+        let created = device.create_compute(
+            &shaders::hlsl(MIXED, "main", "cs_6_6"),
+            ComputeDesc { srv: &[&texture, &buffer], uav: &[&output], push_size: 4, bindless: 4, ..Default::default() },
+        );
+        let compute = match created {
+            Err(Error::Unsupported(m)) => {
+                eprintln!("{:?}: {m}", device.backend());
+                continue;
+            }
+            other => other.unwrap(),
+        };
+        // bound after creation
+        compute.bind_uav(3, &target).unwrap();
+        compute.dispatch(1, 1, 1, &5u32.to_le_bytes()).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        output.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let values: Vec<f32> = rb.readback(8, 0).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(values, [42.0, 5.0], "{:?}", device.backend());
+        target.copy_to(&rb, &CopyRegion::default()).unwrap();
+        assert_eq!(f32::from_le_bytes(rb.readback(4, 0).unwrap().try_into().unwrap()), 7.0, "{:?}", device.backend());
+        assert!(compute.bind_uav(4, &target).is_err());
+    }
+}

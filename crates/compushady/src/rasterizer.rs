@@ -212,7 +212,7 @@ impl Device {
             return Err(Error::Value(format!("at most 8 render targets ({} given)", desc.rtv.len())));
         }
         if desc.bindless > 0 {
-            if !self.capabilities().bindless || !matches!(self.backend(), crate::BackendKind::D3D12 | crate::BackendKind::Vulkan) {
+            if !self.capabilities().bindless || !matches!(self.backend(), crate::BackendKind::D3D12 | crate::BackendKind::Vulkan | crate::BackendKind::Metal) {
                 return Err(Error::Unsupported(format!("bindless graphics pipelines on the {} backend", self.backend().name())));
             }
             for (name, n) in [("CBVs", desc.cbv.len()), ("SRVs", desc.srv.len()), ("UAVs", desc.uav.len())] {

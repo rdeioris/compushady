@@ -372,6 +372,12 @@ pub trait ComputeImpl: Send + Sync {
 /// shaders (sequential indices, the legacy layout) they are fixed per class, so that both stages
 /// agree whatever each one declares: buffers `b#` at `#`, `t#` at 8 + `#`, `u#` at 18 + `#`;
 /// textures `t#` at `#`, `u#` at 64 + `#`; samplers `s#` at `#`; push constants at buffer 29.
+/// Metal buffer index of the `ResourceDescriptorHeap` argument buffer (compute and graphics).
+pub const MSL_RESOURCE_HEAP_BUFFER: u32 = 30;
+/// Metal buffer index of the push constants of compute shaders that read the resource heap (as
+/// `msl_graphics::PUSH_CONSTANTS`).
+pub const MSL_HEAP_PUSH_CONSTANTS: u32 = 29;
+
 pub mod msl_graphics {
     /// First buffer index of CBVs, SRVs and UAVs.
     pub const BUFFER_BASE: [u32; 3] = [0, 8, 18];
