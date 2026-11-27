@@ -50,6 +50,8 @@ struct Dxc {
     create: CreateInstance,
     _dxil: Option<libloading::Library>,
     validator_create: Option<CreateInstance>,
+    /// Where the compiler was loaded from (error messages).
+    path: PathBuf,
 }
 
 // The library handles are only used to keep function pointers alive.
@@ -97,7 +99,7 @@ fn load() -> Result<&'static Dxc> {
                     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
                     let dxil_lib = libloading::Library::new(dir.join(dxil)).or_else(|_| libloading::Library::new(dxil)).ok();
                     let validator_create = dxil_lib.as_ref().and_then(|l| l.get::<CreateInstance>(b"DxcCreateInstance\0").ok().map(|f| *f));
-                    return Ok(Dxc { _lib: lib, create, _dxil: dxil_lib, validator_create });
+                    return Ok(Dxc { _lib: lib, create, _dxil: dxil_lib, validator_create, path });
                 }
                 Err(e) => last = format!("{}: {e}", path.display()),
             }
@@ -260,7 +262,17 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         if output == DxcOutput::Dxil {
             validate_in_place(dxc, &blob);
         }
-        Ok(blob_bytes(&blob))
+        let code = blob_bytes(&blob);
+        // A DXIL container keeps its validation hash at bytes 4..20: all zeros means nobody
+        // signed it, and D3D12 would reject it later with an unhelpful E_INVALIDARG.
+        if output == DxcOutput::Dxil && code.get(0..4) == Some(b"DXBC") && code.get(4..20).is_some_and(|h| h.iter().all(|b| *b == 0)) {
+            let (_, dxil) = lib_names();
+            return Err(Error::Compiler(format!(
+                "DXC produced unsigned DXIL, which D3D12 rejects: {dxil} (the DXC validator) was not found next to {} or could not sign the shader. Use a DXC release that ships {dxil} and set COMPUSHADY_DXC_PATH to its folder (the DXC in the Vulkan SDK has no {dxil}).",
+                if dxc.path.parent().is_some_and(|p| !p.as_os_str().is_empty()) { dxc.path.display().to_string() } else { format!("{} (found on the library search path)", dxc.path.display()) }
+            )));
+        }
+        Ok(code)
     }
 }
 

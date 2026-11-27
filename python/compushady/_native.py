@@ -190,6 +190,18 @@ _sig("cs_resource_copy_to_submit", [_vp, _vp, ctypes.POINTER(_CopyRegion), _out]
 _sig("cs_fence_is_done", [_vp], _u32)
 _sig("cs_fence_wait", [_vp])
 _sig("cs_fence_free", [_vp], None)
+_sig(
+    "cs_device_create_rasterizer",
+    [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
+    + [ctypes.POINTER(_vp), _u32] * 4
+    + [_u32, _u32, _u32, _out],
+)
+_sig("cs_rasterizer_free", [_vp], None)
+_sig("cs_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
+_sig("cs_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("cs_rasterizer_clear", [_vp, ctypes.POINTER(ctypes.c_float)])
+_sig("cs_rasterizer_clear_submit", [_vp, ctypes.POINTER(ctypes.c_float), _out])
+_sig("cs_rasterizer_bind", [_vp, _u32, _u32, _vp])
 _sig("cs_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
 _sig("cs_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("cs_blas_free", [_vp], None)
@@ -445,6 +457,33 @@ class Device(_Handle):
         compute._keep = [list(cbv), list(srv), list(uav), list(samplers)]
         return compute
 
+    def create_rasterizer(
+        self, vs, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False
+    ):
+        def blob(shader):
+            code, length, keep = _readable(shader)
+            binary_type = getattr(shader, "binary_type", None)
+            if binary_type is None:
+                binary_type = self.shader_binary_type
+            entry_point = getattr(shader, "entry_point", None)
+            return [code, length, binary_type, entry_point.encode("utf8") if entry_point else None], keep
+
+        def handles(items):
+            items = list(items)
+            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
+            return [ctypes.cast(array, ctypes.POINTER(_vp)), len(items)]
+
+        vs_args, vs_keep = blob(vs)
+        ps_args, ps_keep = blob(ps)
+        args = vs_args + ps_args + handles(rtv) + [dsv]
+        args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
+        handle = _create(
+            _lib.cs_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0))
+        )
+        rasterizer = Rasterizer(handle)
+        rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
+        return rasterizer
+
     def create_blas_triangles(self, vertices, vertex_count, vertex_stride=12, vertex_offset=0, indices=None, index_count=0):
         blas = Blas(
             _create(_lib.cs_device_create_blas_triangles, self, vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count)
@@ -683,6 +722,39 @@ class Compute(_Handle):
 
     def _bind(self, cls, index, resource):
         _check(_lib.cs_compute_bind(self, cls, index, resource))
+        self._keep.append([resource])
+
+    def bind_cbv(self, index, resource):
+        self._bind(0, index, resource)
+
+    def bind_srv(self, index, resource):
+        self._bind(1, index, resource)
+
+    def bind_uav(self, index, resource):
+        self._bind(2, index, resource)
+
+
+class Rasterizer(_Handle):
+    _free = _lib.cs_rasterizer_free
+
+    def draw(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.cs_rasterizer_draw(self, vertex_count, instance_count, first_vertex, first_instance, ptr, length))
+
+    def draw_submit(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        return Fence(
+            _create(_lib.cs_rasterizer_draw_submit, self, vertex_count, instance_count, first_vertex, first_instance, ptr, length)
+        )
+
+    def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
+        _check(_lib.cs_rasterizer_clear(self, (ctypes.c_float * 4)(*color)))
+
+    def clear_submit(self, color=(0.0, 0.0, 0.0, 0.0)):
+        return Fence(_create(_lib.cs_rasterizer_clear_submit, self, (ctypes.c_float * 4)(*color)))
+
+    def _bind(self, cls, index, resource):
+        _check(_lib.cs_rasterizer_bind(self, cls, index, resource))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):

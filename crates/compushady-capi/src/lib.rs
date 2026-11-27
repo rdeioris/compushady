@@ -1178,3 +1178,147 @@ pub unsafe extern "C" fn cs_raytracer_bind(raytracer: *const CsRayTracer, class:
         .check()
     })
 }
+
+// ---------------------------------------------------------------------------------------------
+// Rasterizer (graphics pipelines)
+
+pub struct CsRasterizer(cs::Rasterizer);
+
+unsafe fn blob_arg(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char) -> Result<cs::ShaderBlob, i32> {
+    let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+    let entry_point = if entry_point.is_null() { None } else { Some(unsafe { str_arg(entry_point)? }.to_string()) };
+    Ok(cs::ShaderBlob { binary_type, code: unsafe { bytes_arg(code, code_len) }.to_vec(), entry_point, workgroup_size: [0; 3] })
+}
+
+/// Create a graphics pipeline from a vertex and a pixel shader blob (entry points may be NULL:
+/// taken from the blobs). `rtv` are 2D textures of the same size, `dsv` (may be NULL) a
+/// D32_FLOAT texture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_rasterizer(
+    device: *const CsDevice,
+    vs_code: *const u8,
+    vs_len: usize,
+    vs_binary_type: u32,
+    vs_entry_point: *const c_char,
+    ps_code: *const u8,
+    ps_len: usize,
+    ps_binary_type: u32,
+    ps_entry_point: *const c_char,
+    rtv: *const *const CsResource,
+    rtv_count: u32,
+    dsv: *const CsResource,
+    cbv: *const *const CsResource,
+    cbv_count: u32,
+    srv: *const *const CsResource,
+    srv_count: u32,
+    uav: *const *const CsResource,
+    uav_count: u32,
+    samplers: *const *const CsSampler,
+    samplers_count: u32,
+    push_size: u32,
+    wireframe: u32,
+    ccw: u32,
+    rasterizer: *mut *mut CsRasterizer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
+        let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
+        let rtv: Vec<&cs::Resource> = unsafe { handles(rtv, rtv_count)? }.into_iter().map(|r| &r.0).collect();
+        let dsv = if dsv.is_null() { None } else { Some(&unsafe { obj(dsv)? }.0) };
+        let cbv: Vec<&cs::Resource> = unsafe { handles(cbv, cbv_count)? }.into_iter().map(|r| &r.0).collect();
+        let srv: Vec<&cs::Resource> = unsafe { handles(srv, srv_count)? }.into_iter().map(|r| &r.0).collect();
+        let uav: Vec<&cs::Resource> = unsafe { handles(uav, uav_count)? }.into_iter().map(|r| &r.0).collect();
+        let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
+        let r = d
+            .0
+            .create_rasterizer(
+                &vs,
+                &ps,
+                cs::RasterizerDesc {
+                    rtv: &rtv,
+                    dsv,
+                    cbv: &cbv,
+                    srv: &srv,
+                    uav: &uav,
+                    samplers: &samplers,
+                    push_size,
+                    wireframe: wireframe != 0,
+                    ccw: ccw != 0,
+                },
+            )
+            .check()?;
+        unsafe { out(rasterizer, CsRasterizer(r)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_free(rasterizer: *mut CsRasterizer) {
+    unsafe { free(rasterizer) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_draw(
+    rasterizer: *const CsRasterizer,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| unsafe { obj(rasterizer)? }.0.draw(vertex_count, instance_count, first_vertex, first_instance, unsafe { bytes_arg(push, push_len) }).check())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_draw_submit(
+    rasterizer: *const CsRasterizer,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let f = unsafe { obj(rasterizer)? }
+            .0
+            .draw_submit(vertex_count, instance_count, first_vertex, first_instance, unsafe { bytes_arg(push, push_len) })
+            .check()?;
+        unsafe { out(fence, CsFence(f)) }
+    })
+}
+
+/// Clear the render targets to `color` (4 floats; NULL: transparent black) and depth to 1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_clear(rasterizer: *const CsRasterizer, color: *const f32) -> i32 {
+    guard(|| {
+        let color = if color.is_null() { [0.0; 4] } else { unsafe { *(color as *const [f32; 4]) } };
+        unsafe { obj(rasterizer)? }.0.clear(color).check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_clear_submit(rasterizer: *const CsRasterizer, color: *const f32, fence: *mut *mut CsFence) -> i32 {
+    guard(|| {
+        let color = if color.is_null() { [0.0; 4] } else { unsafe { *(color as *const [f32; 4]) } };
+        let f = unsafe { obj(rasterizer)? }.0.clear_submit(color).check()?;
+        unsafe { out(fence, CsFence(f)) }
+    })
+}
+
+/// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_bind(rasterizer: *const CsRasterizer, class: u32, index: u32, resource: *const CsResource) -> i32 {
+    guard(|| {
+        let (t, r) = unsafe { (obj(rasterizer)?, obj(resource)?) };
+        match class {
+            0 => t.0.bind_cbv(index, &r.0),
+            1 => t.0.bind_srv(index, &r.0),
+            2 => t.0.bind_uav(index, &r.0),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid binding class {class}"))),
+        }
+        .check()
+    })
+}

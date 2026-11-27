@@ -470,6 +470,80 @@ class Compute:
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 
 
+class Rasterizer:
+    """A graphics pipeline (the ``rasterizer2`` API): a vertex and a pixel shader drawing
+    triangle lists into ``rtv`` (2D textures of the same size) and an optional ``dsv``
+    (a ``D32_FLOAT`` texture: depth test LESS, depth writes).
+
+    There is no vertex input: vertex shaders read their data from SRVs by ``SV_VertexID`` /
+    ``SV_InstanceID``. Back faces are culled (clockwise is front unless ``ccw``)."""
+
+    def __init__(
+        self,
+        vs=b"",
+        ps=b"",
+        ms=b"",
+        rtv=[],
+        dsv=None,
+        cbv=[],
+        srv=[],
+        uav=[],
+        samplers=[],
+        wireframe=False,
+        ccw=False,
+        push_size=0,
+        bindless=False,
+        max_bindless=64,
+        device=None,
+    ):
+        if ms:
+            raise NotImplementedError("mesh shaders are not supported yet")
+        if bindless:
+            raise NotImplementedError("bindless graphics pipelines are not supported yet")
+        self.device = device if device else get_current_device()
+        self.handle = self.device.create_rasterizer(
+            vs,
+            ps,
+            rtv=[resource.handle for resource in rtv],
+            dsv=dsv.handle if dsv else None,
+            cbv=[resource.handle for resource in cbv],
+            srv=[resource.handle for resource in srv],
+            uav=[resource.handle for resource in uav],
+            samplers=[sampler.handle for sampler in samplers],
+            push_size=push_size,
+            wireframe=wireframe,
+            ccw=ccw,
+        )
+
+    def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        self.handle.draw(num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b"")
+
+    def draw_submit(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        """Queue ``draw`` without waiting; returns a ``Fence``."""
+        return self.handle.draw_submit(
+            num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b""
+        )
+
+    async def draw_async(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        await self.draw_submit(num_vertices, num_instances, start_vertex, start_instance, push)
+
+    def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
+        """Clear the render targets to ``color`` and the depth target to 1."""
+        self.handle.clear(color)
+
+    def clear_submit(self, color=(0.0, 0.0, 0.0, 0.0)):
+        return self.handle.clear_submit(color)
+
+    def bind_cbv(self, index, cbv):
+        self.handle.bind_cbv(index, cbv.handle)
+
+    def bind_srv(self, index, srv):
+        self.handle.bind_srv(index, srv.handle)
+
+    def bind_uav(self, index, uav):
+        self.handle.bind_uav(index, uav.handle)
+
+
 # ---------------------------------------------------------------------------------------------
 # Ray tracing (the API of the legacy ``raytracer`` branch, extended)
 
