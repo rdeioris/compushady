@@ -258,6 +258,7 @@ impl VulkanDevice {
     }
 
     unsafe fn create_logical(&self) -> std::result::Result<Logical, String> {
+        let _driver = crate::backend::driver_lock();
         unsafe {
             let i = &self.instance.instance;
             let features = i.get_physical_device_features(self.physical);
@@ -377,7 +378,30 @@ impl VulkanDevice {
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
+            // Non-uniform indexing (NonUniformResourceIndex): bindless shaders declare it, and
+            // without the features enabled drivers may read the wrong descriptor (RADV does).
+            let non_uniform = if indexing {
+                let mut q = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                [
+                    q.shader_uniform_buffer_array_non_uniform_indexing != 0,
+                    q.shader_sampled_image_array_non_uniform_indexing != 0,
+                    q.shader_storage_buffer_array_non_uniform_indexing != 0,
+                    q.shader_storage_image_array_non_uniform_indexing != 0,
+                    q.shader_uniform_texel_buffer_array_non_uniform_indexing != 0,
+                    q.shader_storage_texel_buffer_array_non_uniform_indexing != 0,
+                ]
+            } else {
+                [false; 6]
+            };
             let mut indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+                .shader_uniform_buffer_array_non_uniform_indexing(non_uniform[0])
+                .shader_sampled_image_array_non_uniform_indexing(non_uniform[1])
+                .shader_storage_buffer_array_non_uniform_indexing(non_uniform[2])
+                .shader_storage_image_array_non_uniform_indexing(non_uniform[3])
+                .shader_uniform_texel_buffer_array_non_uniform_indexing(non_uniform[4])
+                .shader_storage_texel_buffer_array_non_uniform_indexing(non_uniform[5])
                 .descriptor_binding_partially_bound(true)
                 .runtime_descriptor_array(true)
                 .descriptor_binding_uniform_buffer_update_after_bind(true)

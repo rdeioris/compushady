@@ -33,6 +33,11 @@ pub struct RasterizerDesc<'a> {
     /// Samplers by name, instead of `samplers`.
     pub named_samplers: &'a [(&'a str, &'a Sampler)],
     pub push_size: u32,
+    /// Bindless slots per class (0: classic binding). Shaders index `ResourceDescriptorHeap`
+    /// (SM 6.6): CBV `i` is element `i`, SRV `i` is `bindless + i`, UAV `i` is
+    /// `2 * bindless + i`; `cbv`/`srv`/`uav` fill the first slots, `bind_*` the others.
+    /// D3D12 and Vulkan only.
+    pub bindless: u32,
     /// Draw triangle edges only.
     pub wireframe: bool,
     /// Counter-clockwise triangles are front facing.
@@ -121,6 +126,16 @@ impl Device {
         if desc.rtv.len() > 8 {
             return Err(Error::Value(format!("at most 8 render targets ({} given)", desc.rtv.len())));
         }
+        if desc.bindless > 0 {
+            if !self.capabilities().bindless || !matches!(self.backend(), crate::BackendKind::D3D12 | crate::BackendKind::Vulkan) {
+                return Err(Error::Unsupported(format!("bindless graphics pipelines on the {} backend", self.backend().name())));
+            }
+            for (name, n) in [("CBVs", desc.cbv.len()), ("SRVs", desc.srv.len()), ("UAVs", desc.uav.len())] {
+                if n > desc.bindless as usize {
+                    return Err(Error::Value(format!("{n} initial {name} for a bindless Rasterizer of {} slots", desc.bindless)));
+                }
+            }
+        }
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
         }
@@ -165,7 +180,7 @@ impl Device {
             &backend::RasterizerDescImpl {
                 rtv: &rtv,
                 dsv: dsv.as_ref(),
-                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0 },
+                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: desc.bindless },
                 wireframe: desc.wireframe,
                 ccw: desc.ccw,
             },

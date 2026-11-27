@@ -367,12 +367,39 @@ impl FenceImpl for SignaledFence {
 }
 
 /// Enumerate the devices of a backend.
+static DRIVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static DRIVER_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while talking to drivers in ways they do not tolerate from several threads at once
+/// (NVIDIA's Vulkan driver crashes in vkGetPhysicalDeviceProperties2 & co. called
+/// concurrently): device discovery, logical device creation, wgpu setup. Reentrant per thread.
+pub(crate) struct DriverGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            DRIVER_HELD.with(|h| h.set(false));
+        }
+    }
+}
+
+pub(crate) fn driver_lock() -> DriverGuard {
+    if DRIVER_HELD.with(|h| h.get()) {
+        return DriverGuard(None);
+    }
+    let guard = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
+    DRIVER_HELD.with(|h| h.set(true));
+    DriverGuard(Some(guard))
+}
+
 pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     // Device enumeration is serialized: NVIDIA's Vulkan driver (with the validation layer) can
     // crash in vkGetPhysicalDeviceProperties2 when two threads enumerate the same instance at
     // once (seen through wgpu's adapter enumeration). It runs once per program: no cost.
-    static DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serialized = DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    let _serialized = driver_lock();
     let _ = options;
     match kind {
         #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]

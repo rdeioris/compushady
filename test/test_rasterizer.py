@@ -117,3 +117,57 @@ class RasterizerTests(unittest.TestCase):
         target = Texture2D(8, 8, R8G8B8A8_UNORM)
         with self.assertRaises(NotImplementedError):
             Rasterizer(b"", b"", ms=b"\x00", rtv=[target])
+
+
+BINDLESS = """
+struct Push { uint index; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b4);
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id], 0, 1);
+}
+float4 ps() : SV_Target
+{
+    StructuredBuffer<float4> color = ResourceDescriptorHeap[4 + push.index];  // SRV i = slots + i
+    return color[0];
+}
+"""
+
+
+class BindlessRasterizerTests(unittest.TestCase):
+    def test_bindless(self):
+        from compushady import HEAP_UPLOAD
+
+        colors = []
+        for c in ((1, 0, 0, 1), (0, 1, 0, 1)):
+            staging = Buffer(16, HEAP_UPLOAD)
+            staging.upload(struct.pack("4f", *c))
+            b = Buffer(16, stride=16)
+            staging.copy_to(b)
+            colors.append(b)
+        target = Texture2D(8, 8, R8G8B8A8_UNORM)
+        try:
+            vs = hlsl.compile(BINDLESS, "vs", "vs_6_6")
+            ps = hlsl.compile(BINDLESS, "ps", "ps_6_6")
+        except (ValueError, NotImplementedError) as e:
+            # older DXC builds cannot compile ResourceDescriptorHeap to SPIR-V
+            self.skipTest(str(e))
+        try:
+            rasterizer = Rasterizer(
+                vs,
+                ps,
+                rtv=[target],
+                srv=[colors[0]],
+                push_size=4,
+                bindless=True,
+                max_bindless=4,
+            )
+        except NotImplementedError as e:
+            self.skipTest(str(e))
+        rasterizer.bind_srv(2, colors[1])
+        readback = Buffer(target.size, HEAP_READBACK)
+        for index, expected in ((0, b"\xff\x00\x00\xff"), (2, b"\x00\xff\x00\xff")):
+            rasterizer.draw(3, push=struct.pack("I", index))
+            target.copy_to(readback)
+            self.assertEqual(readback.readback2d(target.row_pitch, 8, 8, 4)[:4], expected)

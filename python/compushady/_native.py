@@ -194,7 +194,7 @@ _sig(
     "cs_device_create_rasterizer",
     [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
     + [ctypes.POINTER(_vp), _u32] * 4
-    + [_u32, _u32, _u32, _out],
+    + [_u32, _u32, _u32, _u32, _out],
 )
 _sig("cs_rasterizer_free", [_vp], None)
 _sig("cs_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
@@ -463,7 +463,7 @@ class Device(_Handle):
         return compute
 
     def create_rasterizer(
-        self, vs, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False
+        self, vs, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0
     ):
         def blob(shader):
             code, length, keep = _readable(shader)
@@ -483,7 +483,7 @@ class Device(_Handle):
         args = vs_args + ps_args + handles(rtv) + [dsv]
         args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
         handle = _create(
-            _lib.cs_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0))
+            _lib.cs_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless))
         )
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]

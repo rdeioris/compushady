@@ -475,11 +475,12 @@ impl D3d12Compute {
         }
         let push_slot = params.len() as u32;
         if desc.push_size > 0 {
-            // Root constants follow the CBVs (b<number of CBVs>), as in the legacy backend.
+            // Root constants follow the CBVs (b<number of CBVs>), as in the legacy backend; in
+            // bindless pipelines the CBV range has `bindless` slots, so they are b<bindless>.
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: cbv.len() as u32, RegisterSpace: 0, Num32BitValues: desc.push_size.div_ceil(4) },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: counts[0], RegisterSpace: 0, Num32BitValues: desc.push_size.div_ceil(4) },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });

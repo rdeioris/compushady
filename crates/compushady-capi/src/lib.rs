@@ -1220,6 +1220,7 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
     push_size: u32,
     wireframe: u32,
     ccw: u32,
+    bindless: u32,
     rasterizer: *mut *mut CsRasterizer,
 ) -> i32 {
     guard(|| {
@@ -1249,6 +1250,7 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
                     push_size,
                     wireframe: wireframe != 0,
                     ccw: ccw != 0,
+                    bindless,
                 },
             )
             .check()?;

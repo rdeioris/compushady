@@ -575,8 +575,6 @@ class Rasterizer(_NamedBind):
     ):
         if ms:
             raise NotImplementedError("mesh shaders are not supported yet")
-        if bindless:
-            raise NotImplementedError("bindless graphics pipelines are not supported yet")
         cbv, srv, uav, samplers, self._names = _resolve_bindings([vs, ps], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         self.handle = self.device.create_rasterizer(
@@ -591,6 +589,7 @@ class Rasterizer(_NamedBind):
             push_size=push_size,
             wireframe=wireframe,
             ccw=ccw,
+            bindless=max_bindless if bindless else 0,
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
