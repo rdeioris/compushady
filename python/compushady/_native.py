@@ -202,6 +202,10 @@ _sig("cs_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _ou
 _sig("cs_rasterizer_clear", [_vp, ctypes.POINTER(ctypes.c_float)])
 _sig("cs_rasterizer_clear_submit", [_vp, ctypes.POINTER(ctypes.c_float), _out])
 _sig("cs_rasterizer_bind", [_vp, _u32, _u32, _vp])
+_sig("cs_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
+_sig("cs_reflect_wgsl", [_cstr, _out])
+_sig("cs_reflect_glsl", [_cstr, _out])
+_sig("cs_reflect_spirv", [_vp, _usize, _out])
 _sig("cs_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
 _sig("cs_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("cs_blas_free", [_vp], None)
@@ -865,11 +869,52 @@ async def _completed():
 
 
 class Shader(bytes):
-    """A compiled shader (``bytes``) with ``entry_point``, ``workgroup_size`` and ``binary_type``."""
+    """A compiled shader (``bytes``) with ``entry_point``, ``workgroup_size`` and ``binary_type``.
+
+    ``reflection`` maps the name of every resource the shader uses to its ``(class, slot)``,
+    class being "cbv", "srv", "uav" or "sampler" (computed on first use)."""
 
     entry_point = None
     workgroup_size = (0, 0, 0)
     binary_type = None
+    _source = None
+    _reflection = None
+
+    @property
+    def reflection(self):
+        if self._reflection is None:
+            self._reflection = reflect(self)
+        return self._reflection
+
+
+_SPIRV = 1
+
+
+def _parse_reflection(text):
+    reflection = {}
+    for line in text.splitlines():
+        if line:
+            cls, slot, name = line.split(" ", 2)
+            reflection[name] = (cls, int(slot))
+    return reflection
+
+
+def reflect(shader):
+    """``{name: (class, slot)}`` of a shader compiled by ``compushady.shaders`` or of SPIR-V."""
+    source = getattr(shader, "_source", None)
+    if source is not None:
+        kind = source[0]
+        if kind == "hlsl":
+            ptr = _create(_lib.cs_reflect_hlsl, *[s.encode("utf8") for s in source[1:]])
+        elif kind == "wgsl":
+            ptr = _create(_lib.cs_reflect_wgsl, source[1].encode("utf8"))
+        else:
+            ptr = _create(_lib.cs_reflect_glsl, source[1].encode("utf8"))
+        return _parse_reflection(_take_string(ptr))
+    if getattr(shader, "binary_type", None) == _SPIRV or bytes(shader[:4]) == b"\x03\x02\x23\x07":
+        code, length, keep = _readable(shader)
+        return _parse_reflection(_take_string(_create(_lib.cs_reflect_spirv, code, length)))
+    raise ValueError("resource names need a shader compiled by compushady.shaders (or SPIR-V)")
 
 
 def _shader(handle):
@@ -894,17 +939,23 @@ def _shader(handle):
 
 
 def compile_hlsl(source, entry_point, binary_type, target="cs_6_0"):
-    return _shader(
+    shader = _shader(
         _create(_lib.cs_compile_hlsl, source.encode("utf8"), entry_point.encode("utf8"), target.encode("utf8"), binary_type)
     )
+    shader._source = ("hlsl", source, entry_point, target)
+    return shader
 
 
 def compile_wgsl(source, entry_point, binary_type):
-    return _shader(_create(_lib.cs_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    shader = _shader(_create(_lib.cs_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    shader._source = ("wgsl", source)
+    return shader
 
 
 def compile_glsl(source, entry_point, binary_type):
-    return _shader(_create(_lib.cs_compile_glsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    shader = _shader(_create(_lib.cs_compile_glsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    shader._source = ("glsl", source)
+    return shader
 
 
 if sys.version_info < (3, 6):  # pragma: no cover

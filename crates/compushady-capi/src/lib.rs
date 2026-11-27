@@ -628,7 +628,7 @@ pub unsafe extern "C" fn cs_device_create_compute(
         let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
         let c = d
             .0
-            .create_compute(&blob, cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless })
+            .create_compute(&blob, cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, ..Default::default() })
             .check()?;
         unsafe { out(compute, CsCompute(c)) }
     })
@@ -1130,6 +1130,8 @@ pub unsafe extern "C" fn cs_device_create_raytracer(
                     srv: &srv,
                     uav: &uav,
                     samplers: &samplers,
+                    named: &[],
+                    named_samplers: &[],
                     push_size,
                 },
             )
@@ -1242,6 +1244,8 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
                     srv: &srv,
                     uav: &uav,
                     samplers: &samplers,
+                    named: &[],
+                    named_samplers: &[],
                     push_size,
                     wireframe: wireframe != 0,
                     ccw: ccw != 0,
@@ -1321,4 +1325,69 @@ pub unsafe extern "C" fn cs_rasterizer_bind(rasterizer: *const CsRasterizer, cla
         }
         .check()
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reflection: resources by name
+
+/// One line per resource: "<class> <slot> <name>", class in cbv/srv/uav/sampler.
+fn reflection_string(r: &cs::shaders::Reflection) -> String {
+    r.bindings
+        .iter()
+        .map(|b| {
+            let class = match b.class {
+                cs::BindingClass::Cbv => "cbv",
+                cs::BindingClass::Srv => "srv",
+                cs::BindingClass::Uav => "uav",
+                cs::BindingClass::Sampler => "sampler",
+            };
+            format!("{class} {} {}\n", b.slot, b.name)
+        })
+        .collect()
+}
+
+unsafe fn reflection_out(out_string: *mut *mut c_char, r: cs::Result<cs::shaders::Reflection>) -> Result<(), i32> {
+    let r = r.map_err(fail_shader)?;
+    let ptr = owned_string(reflection_string(&r));
+    match unsafe { out_string.as_mut() } {
+        Some(o) => {
+            *o = ptr;
+            Ok(())
+        }
+        None => {
+            unsafe { cs_string_free(ptr) };
+            Err(set_error(CS_ERROR_VALUE, "NULL output pointer".into()))
+        }
+    }
+}
+
+/// The resources of HLSL source (`target` such as "cs_6_0" or "lib_6_3"); free the string
+/// with `cs_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_reflect_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let (s, e, t) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_hlsl(s, e, t)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_reflect_wgsl(source: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let s = unsafe { str_arg(source)? };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_wgsl(s)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_reflect_glsl(source: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let s = unsafe { str_arg(source)? };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_glsl(s)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_reflect_spirv(code: *const u8, code_len: usize, out_string: *mut *mut c_char) -> i32 {
+    guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv(bytes_arg(code, code_len))) })
 }

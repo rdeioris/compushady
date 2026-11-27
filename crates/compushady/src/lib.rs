@@ -177,6 +177,8 @@ impl Device {
     /// A compute pipeline. `shader` is a [`Shader`] (compiled for this device, cached) or a
     /// precompiled [`ShaderBlob`].
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
+        let lists = binding_lists(|| shader.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        let desc = ComputeDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
         let shader = &*shader.blob_for(self.shader_binary_type())?;
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
@@ -209,7 +211,7 @@ impl Device {
         let mut keep = cbv;
         keep.extend(srv);
         keep.extend(uav);
-        Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+        Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection })
     }
 }
 
@@ -557,6 +559,51 @@ pub struct ComputeDesc<'a> {
     pub samplers: &'a [&'a Sampler],
     pub push_size: u32,
     pub bindless: u32,
+    /// Resources by name (`register` or variable names in the shader), instead of `cbv`/`srv`/`uav`.
+    pub named: &'a [(&'a str, &'a Resource)],
+    /// Samplers by name, instead of `samplers`.
+    pub named_samplers: &'a [(&'a str, &'a Sampler)],
+}
+
+/// The slot lists of a pipeline: given by slot, or resolved from names against the shader.
+pub(crate) struct BindingLists<'a> {
+    pub cbv: Vec<&'a Resource>,
+    pub srv: Vec<&'a Resource>,
+    pub uav: Vec<&'a Resource>,
+    pub samplers: Vec<&'a Sampler>,
+    /// Set when bindings were given by name (rebinding by name needs it).
+    pub reflection: Option<Arc<shaders::Reflection>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn binding_lists<'a>(
+    reflection: impl FnOnce() -> Result<Arc<shaders::Reflection>>,
+    cbv: &'a [&'a Resource],
+    srv: &'a [&'a Resource],
+    uav: &'a [&'a Resource],
+    samplers: &'a [&'a Sampler],
+    named: &'a [(&'a str, &'a Resource)],
+    named_samplers: &'a [(&'a str, &'a Sampler)],
+) -> Result<BindingLists<'a>> {
+    if named.is_empty() && named_samplers.is_empty() {
+        return Ok(BindingLists { cbv: cbv.to_vec(), srv: srv.to_vec(), uav: uav.to_vec(), samplers: samplers.to_vec(), reflection: None });
+    }
+    if !(cbv.is_empty() && srv.is_empty() && uav.is_empty() && samplers.is_empty()) {
+        return Err(Error::Value("give resources either by name (named, named_samplers) or by slot (cbv, srv, uav, samplers), not both".into()));
+    }
+    let reflection = reflection()?;
+    let r = reflection.resolve(named, named_samplers)?;
+    Ok(BindingLists { cbv: r.cbv, srv: r.srv, uav: r.uav, samplers: r.samplers, reflection: Some(reflection) })
+}
+
+/// Rebind by name: the slot of `name` from the reflection the pipeline was created with.
+pub(crate) fn named_slot(reflection: &Option<Arc<shaders::Reflection>>, name: &str) -> Result<(BindingClass, u32)> {
+    let reflection = reflection.as_ref().ok_or_else(|| Error::Value("rebinding by name needs a pipeline created with named bindings".into()))?;
+    let (class, slot) = reflection.slot(name, None)?;
+    if class == BindingClass::Sampler {
+        return Err(Error::Value(format!("'{name}' is a sampler: samplers cannot be rebound")));
+    }
+    Ok((class, slot))
 }
 
 /// A compute pipeline with its bound resources.
@@ -565,6 +612,7 @@ pub struct Compute {
     push_size: u32,
     keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
+    reflection: Option<Arc<shaders::Reflection>>,
 }
 
 impl Compute {
@@ -639,6 +687,12 @@ impl Compute {
     }
     pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<()> {
         self.bind(BindingClass::Uav, index, r)
+    }
+
+    /// Rebind the resource called `name` (pipelines created with named bindings).
+    pub fn bind_named(&self, name: &str, r: &Resource) -> Result<()> {
+        let (class, slot) = named_slot(&self.reflection, name)?;
+        self.bind(class, slot, r)
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {

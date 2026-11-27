@@ -411,7 +411,79 @@ class Heap:
         return self.handle.heap_type
 
 
-class Compute:
+_CLASS_LETTERS = {"cbv": "b", "srv": "t", "uav": "u", "sampler": "s"}
+
+
+def _reflection(shader):
+    from compushady._native import reflect
+
+    reflection = getattr(shader, "reflection", None)
+    return dict(reflection) if reflection is not None else reflect(shader)
+
+
+def _resolve_bindings(shaders, bindings, cbv, srv, uav, samplers):
+    """``bindings`` ({name: resource or sampler}) to slot lists, using the shaders' reflection.
+
+    Returns ``(cbv, srv, uav, samplers, names)``; with no ``bindings`` the lists are returned
+    as given and ``names`` is None."""
+    if not bindings:
+        return cbv, srv, uav, samplers, None
+    if cbv or srv or uav or samplers:
+        raise ValueError("give resources either by name (bindings) or by slot (cbv, srv, uav, samplers), not both")
+    names = {}
+    for shader in shaders:
+        for name, binding in _reflection(shader).items():
+            if name in names and names[name] != binding:
+                raise ValueError(
+                    "'{0}' is {1}{2} in one stage and {3}{4} in another".format(
+                        name, _CLASS_LETTERS[names[name][0]], names[name][1], _CLASS_LETTERS[binding[0]], binding[1]
+                    )
+                )
+            names[name] = binding
+    slots = {"cbv": {}, "srv": {}, "uav": {}, "sampler": {}}
+    for name, item in bindings.items():
+        if name not in names:
+            raise ValueError(
+                "the shader has no resource called '{0}' (unused resources are removed by the compiler; known: {1})".format(
+                    name, ", ".join(sorted(names))
+                )
+            )
+        cls, slot = names[name]
+        if (cls == "sampler") != isinstance(item, Sampler):
+            raise ValueError(
+                "'{0}' is {1}{2}: pass a {3}".format(name, _CLASS_LETTERS[cls], slot, "Sampler" if cls == "sampler" else "resource")
+            )
+        slots[cls][slot] = item
+    lists = {}
+    for cls, by_slot in slots.items():
+        missing = [s for s in range(max(by_slot) + 1) if s not in by_slot] if by_slot else []
+        if missing:
+            labels = []
+            for s in missing:
+                owner = [n for n, b in names.items() if b == (cls, s)]
+                labels.append("{0}{1}{2}".format(_CLASS_LETTERS[cls], s, " ('{0}')".format(owner[0]) if owner else ""))
+            raise ValueError("no resource for " + ", ".join(labels))
+        lists[cls] = [by_slot[s] for s in sorted(by_slot)]
+    return lists["cbv"], lists["srv"], lists["uav"], lists["sampler"], names
+
+
+class _NamedBind:
+    """``bind(name, resource)`` for pipelines created with named ``bindings``."""
+
+    _names = None
+
+    def bind(self, name, resource):
+        if self._names is None:
+            raise ValueError("rebinding by name needs a pipeline created with bindings={...}")
+        if name not in self._names:
+            raise ValueError("the shader has no resource called '{0}'".format(name))
+        cls, slot = self._names[name]
+        if cls == "sampler":
+            raise ValueError("'{0}' is a sampler: samplers cannot be rebound".format(name))
+        getattr(self, "bind_" + cls)(slot, resource)
+
+
+class Compute(_NamedBind):
     def __init__(
         self,
         shader,
@@ -423,7 +495,11 @@ class Compute:
         bindless=False,
         max_bindless=64,
         device=None,
+        bindings=None,
     ):
+        """``bindings``: resources and samplers by name ({"name": resource}), instead of
+        ``cbv``/``srv``/``uav``/``samplers`` by slot."""
+        cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         self.handle = self.device.create_compute(
             shader,
@@ -470,7 +546,7 @@ class Compute:
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 
 
-class Rasterizer:
+class Rasterizer(_NamedBind):
     """A graphics pipeline (the ``rasterizer2`` API): a vertex and a pixel shader drawing
     triangle lists into ``rtv`` (2D textures of the same size) and an optional ``dsv``
     (a ``D32_FLOAT`` texture: depth test LESS, depth writes).
@@ -495,11 +571,13 @@ class Rasterizer:
         bindless=False,
         max_bindless=64,
         device=None,
+        bindings=None,
     ):
         if ms:
             raise NotImplementedError("mesh shaders are not supported yet")
         if bindless:
             raise NotImplementedError("bindless graphics pipelines are not supported yet")
+        cbv, srv, uav, samplers, self._names = _resolve_bindings([vs, ps], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         self.handle = self.device.create_rasterizer(
             vs,
@@ -645,7 +723,7 @@ class HitGroup:
         self.intersection = intersection
 
 
-class RayTracer:
+class RayTracer(_NamedBind):
     """A ray tracing pipeline from a shader library (``hlsl.compile(source,
     target_type=SHADER_TARGET_TYPE_LIB)``): ``raygen`` launched by ``dispatch_rays``,
     ``miss`` shaders (``MissShaderIndex``), ``hit_groups`` (names of closest hit shaders or
@@ -667,7 +745,9 @@ class RayTracer:
         max_recursion=1,
         push_size=0,
         device=None,
+        bindings=None,
     ):
+        cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         groups = []
         for g in hit_groups:

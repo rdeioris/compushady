@@ -122,7 +122,7 @@ impl Device {
         let srv: Vec<_> = bindings.srv.iter().collect();
         let uav: Vec<_> = bindings.uav.iter().collect();
         let samplers: Vec<_> = bindings.samplers.iter().collect();
-        let desc = cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless };
+        let desc = cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, ..Default::default() };
         let inner = self.inner.create_compute(&shader.blob, desc).map_err(js_err)?;
         Ok(Compute { inner, device: self.inner.clone() })
     }

@@ -21,6 +21,8 @@
 pub mod dxc;
 #[cfg(feature = "naga")]
 pub mod naga_compile;
+mod reflect;
+pub use reflect::{Reflection, ResolvedBindings, ShaderBinding, reflect_spirv};
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
@@ -50,6 +52,7 @@ enum Source {
 pub struct Shader {
     source: Arc<Source>,
     cache: Arc<Mutex<HashMap<ShaderBinaryType, Arc<ShaderBlob>>>>,
+    reflection: Arc<Mutex<Option<Arc<Reflection>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -66,7 +69,23 @@ impl std::fmt::Debug for Shader {
 
 impl Shader {
     fn new(source: Source) -> Self {
-        Self { source: Arc::new(source), cache: Arc::default() }
+        Self { source: Arc::new(source), cache: Arc::default(), reflection: Arc::default() }
+    }
+
+    /// The resources the shader uses, by name (computed once). HLSL is reflected from its
+    /// SPIR-V compilation, WGSL/GLSL from naga; precompiled blobs only when they are SPIR-V.
+    pub fn reflect(&self) -> Result<Arc<Reflection>> {
+        if let Some(r) = self.reflection.lock().unwrap().clone() {
+            return Ok(r);
+        }
+        let r = Arc::new(match &*self.source {
+            Source::Hlsl { .. } => reflect_spirv(&self.compile(ShaderBinaryType::Spirv)?.code)?,
+            Source::Wgsl { source, .. } => reflect_wgsl(source)?,
+            Source::Glsl { source, .. } => reflect_glsl(source)?,
+            Source::Blob(b) => b.reflect()?,
+        });
+        *self.reflection.lock().unwrap() = Some(r.clone());
+        Ok(r)
     }
 
     /// The compiled blob for `target`, compiling it on first use.
@@ -98,11 +117,16 @@ impl From<ShaderBlob> for Shader {
 /// precompiled [`ShaderBlob`] (used as is).
 pub trait ShaderSource {
     fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>>;
+    /// The resources by name, for named bindings.
+    fn reflection(&self) -> Result<Arc<Reflection>>;
 }
 
 impl ShaderSource for Shader {
     fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
         self.compile(target)
+    }
+    fn reflection(&self) -> Result<Arc<Reflection>> {
+        self.reflect()
     }
 }
 
@@ -110,6 +134,56 @@ impl ShaderSource for ShaderBlob {
     fn blob_for(&self, _target: ShaderBinaryType) -> Result<Arc<ShaderBlob>> {
         // A backend that cannot take this format reports it at pipeline creation.
         Ok(Arc::new(self.clone()))
+    }
+    fn reflection(&self) -> Result<Arc<Reflection>> {
+        self.reflect().map(Arc::new)
+    }
+}
+
+impl ShaderBlob {
+    /// The resources by name of a SPIR-V blob (other formats carry no names: use a [`Shader`]).
+    pub fn reflect(&self) -> Result<Reflection> {
+        match self.binary_type {
+            ShaderBinaryType::Spirv => reflect_spirv(&self.code),
+            other => Err(Error::Unsupported(format!(
+                "resource names of a precompiled {other:?} blob: compile from source (compushady::shaders) or use SPIR-V"
+            ))),
+        }
+    }
+}
+
+/// The resources of HLSL source by name (compiled to SPIR-V to read them).
+pub fn reflect_hlsl(source: &str, entry_point: &str, profile: &str) -> Result<Reflection> {
+    reflect_spirv(&compile_hlsl(source, entry_point, profile, ShaderBinaryType::Spirv)?.code)
+}
+
+/// The resources of WGSL source by name.
+pub fn reflect_wgsl(source: &str) -> Result<Reflection> {
+    #[cfg(feature = "naga")]
+    {
+        let mut module = naga_compile::parse_wgsl(source)?;
+        naga_compile::remap_to_compushady(&mut module);
+        Ok(reflect::reflect_naga(&module))
+    }
+    #[cfg(not(feature = "naga"))]
+    {
+        let _ = source;
+        Err(Error::Unsupported("WGSL reflection (naga feature)".into()))
+    }
+}
+
+/// The resources of GLSL source by name.
+pub fn reflect_glsl(source: &str) -> Result<Reflection> {
+    #[cfg(feature = "naga")]
+    {
+        let mut module = naga_compile::parse_glsl(source)?;
+        naga_compile::remap_to_compushady(&mut module);
+        Ok(reflect::reflect_naga(&module))
+    }
+    #[cfg(not(feature = "naga"))]
+    {
+        let _ = source;
+        Err(Error::Unsupported("GLSL reflection (naga feature)".into()))
     }
 }
 
@@ -152,6 +226,15 @@ pub fn compile_hlsl(source: &str, entry_point: &str, profile: &str, binary_type:
             // Ray tracing libraries on Metal: kept as HLSL, the RayTracer rewrites them.
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl if profile.starts_with("lib_") => return Ok(rt_emulation::library_blob(source, profile)),
+            // MSL output exists for compute, vertex and pixel shaders (Metal Rasterizer), GLSL for
+            // compute shaders only: other stages would fail deep in SPIRV-Cross with a confusing
+            // message.
+            #[cfg(feature = "spirv-cross")]
+            ShaderBinaryType::Msl | ShaderBinaryType::Glsl
+                if !(profile.starts_with("cs_") || (binary_type == ShaderBinaryType::Msl && (profile.starts_with("vs_") || profile.starts_with("ps_")))) =>
+            {
+                return Err(Error::Unsupported(format!("HLSL {profile} shaders for {binary_type:?} (compute shaders, and vertex/pixel shaders for MSL)")));
+            }
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {
                 let spirv = dxc::compile(source, entry_point, profile, dxc::DxcOutput::SpirvInferredFormats, &[])?;

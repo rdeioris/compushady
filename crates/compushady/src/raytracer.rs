@@ -53,6 +53,10 @@ pub struct RayTracerDesc<'a> {
     pub srv: &'a [&'a Resource],
     pub uav: &'a [&'a Resource],
     pub samplers: &'a [&'a Sampler],
+    /// Resources by name (`register` or variable names in the shader), instead of `cbv`/`srv`/`uav`.
+    pub named: &'a [(&'a str, &'a Resource)],
+    /// Samplers by name, instead of `samplers`.
+    pub named_samplers: &'a [(&'a str, &'a Sampler)],
     pub push_size: u32,
 }
 
@@ -70,6 +74,8 @@ impl Default for RayTracerDesc<'_> {
             srv: &[],
             uav: &[],
             samplers: &[],
+            named: &[],
+            named_samplers: &[],
             push_size: 0,
         }
     }
@@ -81,6 +87,7 @@ pub struct RayTracer {
     push_size: u32,
     keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
+    reflection: Option<Arc<crate::shaders::Reflection>>,
 }
 
 impl Device {
@@ -104,6 +111,8 @@ impl Device {
                 return Err(Error::Value("an empty hit group".into()));
             }
         }
+        let lists = crate::binding_lists(|| library.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        let desc = RayTracerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
         let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
         let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
         let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
@@ -129,7 +138,7 @@ impl Device {
         let mut keep = cbv;
         keep.extend(srv);
         keep.extend(uav);
-        Ok(RayTracer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+        Ok(RayTracer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection })
     }
 }
 
@@ -184,6 +193,12 @@ impl RayTracer {
     }
     pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<()> {
         self.bind(BindingClass::Uav, index, r)
+    }
+
+    /// Rebind the resource called `name` (pipelines created with named bindings).
+    pub fn bind_named(&self, name: &str, r: &Resource) -> Result<()> {
+        let (class, slot) = crate::named_slot(&self.reflection, name)?;
+        self.bind(class, slot, r)
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
