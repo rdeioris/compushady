@@ -82,3 +82,71 @@ fn rasterizer_validation() {
         assert!(matches!(not_depth, Err(Error::Value(_))));
     }
 }
+
+/// Two render targets, a triangle wound by `ccw` (push constant) and a small triangle drawn
+/// solid or as edges.
+const TARGETS_SHADER: &str = r#"
+struct Push { uint ccw; uint small; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+
+struct Out { float4 a : SV_Target0; float4 b : SV_Target1; };
+
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 cw[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    float2 small[3] = { float2(-0.5, -0.5), float2(-0.5, 0.5), float2(0.5, -0.5) };
+    uint i = push.ccw ? (3 - id) % 3 : id;
+    return float4(push.small ? small[i] : cw[i], 0, 1);
+}
+
+Out ps()
+{
+    Out o;
+    o.a = float4(1, 0, 0, 1);
+    o.b = float4(0, 0, 1, 1);
+    return o;
+}
+"#;
+
+fn pushes(ccw: bool, small: bool) -> Vec<u8> {
+    [ccw as u32, small as u32].iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+fn targets_winding_and_wireframe() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let backend = device.backend();
+        let a = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let b = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let vs = shaders::hlsl(TARGETS_SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(TARGETS_SHADER, "ps", "ps_6_0");
+        let (red, blue, black) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]);
+        for ccw in [false, true] {
+            let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&a, &b], push_size: 8, ccw, ..Default::default() }).unwrap();
+            for wound_ccw in [false, true] {
+                r.clear([0.0; 4]).unwrap();
+                r.draw(3, 1, 0, 0, &pushes(wound_ccw, false)).unwrap();
+                let front = wound_ccw == ccw;
+                let what = format!("{backend:?}: ccw={ccw} triangle ccw={wound_ccw}");
+                assert_eq!(pixel(&device, &a, 8, 8), if front { red } else { black }, "{what} (target 0)");
+                assert_eq!(pixel(&device, &b, 8, 8), if front { blue } else { black }, "{what} (target 1)");
+            }
+        }
+        let wire = match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&a, &b], push_size: 8, wireframe: true, ..Default::default() }) {
+            Err(Error::Unsupported(_)) => continue,
+            other => other.unwrap(),
+        };
+        wire.clear([0.0; 4]).unwrap();
+        wire.draw(3, 1, 0, 0, &pushes(false, true)).unwrap();
+        // Inside the triangle, more than 2 pixels away from its edges: empty.
+        assert_eq!(pixel(&device, &a, 6, 9), black, "{backend:?}: wireframe interior");
+        // The vertical edge (x = -0.5, pixel column 4) is drawn.
+        assert!([3, 4].iter().any(|&x| pixel(&device, &a, x, 8) == red), "{backend:?}: wireframe edge");
+    }
+}

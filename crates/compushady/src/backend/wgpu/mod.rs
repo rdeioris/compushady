@@ -18,8 +18,8 @@ use std::task::{Context, Poll, Waker};
 use wgpu::naga;
 
 use super::{
-    BackendKind, BackendOptions, BoxFuture, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, SamplerImpl,
-    SwapchainImpl,
+    BackendKind, BackendOptions, BoxFuture, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl,
+    ResourceInfo, SamplerImpl, SwapchainImpl,
 };
 use crate::copy::ResolvedCopy;
 use crate::types::*;
@@ -132,7 +132,8 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | wgpu::Features::SHADER_F16
         | wgpu::Features::SHADER_INT64
-        | wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::POLYGON_MODE_LINE;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -147,6 +148,13 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
             g.errors.lock().unwrap().push(e.to_string());
         }
     }));
+    // Otherwise a lost device only shows up as failing waits.
+    let weak = Arc::downgrade(&gpu);
+    gpu.device.set_device_lost_callback(move |reason, message| {
+        if let Some(g) = weak.upgrade() {
+            g.errors.lock().unwrap().push(format!("device lost ({reason:?}): {message}"));
+        }
+    });
     Ok(gpu)
 }
 
@@ -464,8 +472,14 @@ impl WgpuResource {
         let format = wgpu_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let allowed = gpu.adapter.get_texture_format_features(format).allowed_usages;
         let mut usage = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
-        if allowed.contains(wgpu::TextureUsages::STORAGE_BINDING) {
+        // Some adapters report storage support for depth formats, but a D3D12 resource cannot be
+        // both a UAV and a depth target (the device is lost): depth textures are never storage.
+        if allowed.contains(wgpu::TextureUsages::STORAGE_BINDING) && !format.is_depth_stencil_format() {
             usage |= wgpu::TextureUsages::STORAGE_BINDING;
+        }
+        // Render and depth targets of a Rasterizer (2D only).
+        if desc.dimension == TextureDimension::D2 && allowed.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
         let (dimension, view_dimension, layers) = match desc.dimension {
             TextureDimension::D1 => (wgpu::TextureDimension::D1, wgpu::TextureViewDimension::D1, 1),
@@ -717,16 +731,7 @@ struct Slot {
     class: BindingClass,
     index: u32,
     ty: wgpu::BindingType,
-}
-
-pub struct WgpuCompute {
-    gpu: Arc<Gpu>,
-    pipeline: wgpu::ComputePipeline,
-    layouts: Vec<wgpu::BindGroupLayout>,
-    slots: Vec<Vec<Slot>>,
-    resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
-    samplers: Vec<Arc<dyn SamplerImpl>>,
-    groups: Mutex<Option<Vec<wgpu::BindGroup>>>,
+    visibility: wgpu::ShaderStages,
 }
 
 fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClass, resource: Option<&WgpuResource>, sampler_filtering: bool) -> Result<wgpu::BindingType> {
@@ -901,91 +906,105 @@ fn adopt_storage_format(module: &mut naga::Module, handle: naga::Handle<naga::Gl
     module.global_variables.get_mut(handle).ty = new_handle;
 }
 
-impl WgpuCompute {
-    fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
+/// Parse a SPIR-V or WGSL blob into a naga module.
+fn parse_module(shader: &ShaderBlob) -> Result<naga::Module> {
+    match shader.binary_type {
+        // compushady's SPIR-V follows D3D's y-up clip space (the Vulkan backend flips the
+        // viewport), which is already WebGPU's: naga must not flip positions.
+        ShaderBinaryType::Spirv => std::panic::catch_unwind(|| {
+            let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+            naga::front::spv::parse_u8_slice(&known_image_formats(&shader.code), &options)
+        })
+            .map_err(|_| Error::Unsupported("SPIR-V construct not understood by naga (wgpu backend)".into()))?
+            .map_err(|e| Error::Value(format!("unable to parse SPIR-V for wgpu: {e}"))),
+        ShaderBinaryType::Wgsl => {
+            let text = std::str::from_utf8(&shader.code).map_err(|_| Error::Value("WGSL must be UTF-8".into()))?;
+            naga::front::wgsl::parse_str(text).map_err(|e| Error::Value(e.emit_to_string(text)))
+        }
+        other => Err(Error::Value(format!("the wgpu backend expects SPIR-V or WGSL shaders, got {other:?}"))),
+    }
+}
+
+fn as_wgpu(r: &dyn ResourceImpl) -> Result<&WgpuResource> {
+    r.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))
+}
+
+/// The bind groups of a pipeline (one per class) and the resources bound to them.
+struct Bindings {
+    gpu: Arc<Gpu>,
+    layouts: Vec<wgpu::BindGroupLayout>,
+    slots: Vec<Vec<Slot>>,
+    resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
+    samplers: Vec<Arc<dyn SamplerImpl>>,
+    groups: Mutex<Option<Vec<wgpu::BindGroup>>>,
+}
+
+impl Bindings {
+    /// Remap the bindings of `modules` (one per stage) to compushady's bind groups and create
+    /// the pipeline layout. A binding used by several stages is visible to all of them.
+    fn new(gpu: Arc<Gpu>, modules: &mut [(&mut naga::Module, wgpu::ShaderStages)], desc: &ComputeDescImpl<'_>) -> Result<(Self, wgpu::PipelineLayout)> {
         if desc.bindless > 0 {
             return Err(Error::Unsupported("bindless pipelines on wgpu".into()));
         }
-        let mut module = match shader.binary_type {
-            ShaderBinaryType::Spirv => std::panic::catch_unwind(|| naga::front::spv::parse_u8_slice(&known_image_formats(&shader.code), &naga::front::spv::Options::default()))
-                .map_err(|_| Error::Unsupported("SPIR-V construct not understood by naga (wgpu backend)".into()))?
-                .map_err(|e| Error::Value(format!("unable to parse SPIR-V for wgpu: {e}")))?,
-            ShaderBinaryType::Wgsl => {
-                let text = std::str::from_utf8(&shader.code).map_err(|_| Error::Value("WGSL must be UTF-8".into()))?;
-                naga::front::wgsl::parse_str(text).map_err(|e| Error::Value(e.emit_to_string(text)))?
-            }
-            other => return Err(Error::Value(format!("the wgpu backend expects SPIR-V or WGSL shaders, got {other:?}"))),
-        };
-        let as_wgpu = |r: &Arc<dyn ResourceImpl>| -> Result<Arc<dyn ResourceImpl>> {
-            r.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))?;
-            Ok(r.clone())
+        let checked = |r: &Arc<dyn ResourceImpl>| -> Result<Option<Arc<dyn ResourceImpl>>> {
+            as_wgpu(r.as_ref())?;
+            Ok(Some(r.clone()))
         };
         let resources: [Vec<Option<Arc<dyn ResourceImpl>>>; 3] = [
-            desc.cbv.iter().map(|r| as_wgpu(r).map(Some)).collect::<Result<_>>()?,
-            desc.srv.iter().map(|r| as_wgpu(r).map(Some)).collect::<Result<_>>()?,
-            desc.uav.iter().map(|r| as_wgpu(r).map(Some)).collect::<Result<_>>()?,
+            desc.cbv.iter().map(checked).collect::<Result<_>>()?,
+            desc.srv.iter().map(checked).collect::<Result<_>>()?,
+            desc.uav.iter().map(checked).collect::<Result<_>>()?,
         ];
         let sampler_filtering = desc.samplers.iter().any(|s| s.as_any().downcast_ref::<WgpuSampler>().is_some_and(|s| s.filtering));
 
         let mut slots: Vec<Vec<Slot>> = (0..4).map(|_| Vec::new()).collect();
-        let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
-        for h in handles {
-            let var = &module.global_variables[h];
-            let Some(binding) = var.binding.clone() else { continue };
-            let (class, index) = split_binding(binding.binding);
-            let resource = match class {
-                BindingClass::Sampler => None,
-                c => resources[group_of(c)].get(index as usize).and_then(|r| r.as_ref()).and_then(|r| r.as_any().downcast_ref::<WgpuResource>()),
-            };
-            if let Some(r) = resource {
-                adopt_storage_format(&mut module, h, r);
+        for (module, stage) in modules.iter_mut() {
+            let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
+            for h in handles {
+                let Some(binding) = module.global_variables[h].binding.clone() else { continue };
+                let (class, index) = split_binding(binding.binding);
+                let resource = match class {
+                    BindingClass::Sampler => None,
+                    c => resources[group_of(c)].get(index as usize).and_then(|r| r.as_ref()).and_then(|r| r.as_any().downcast_ref::<WgpuResource>()),
+                };
+                if let Some(r) = resource {
+                    adopt_storage_format(module, h, r);
+                }
+                let ty = reflect(module, &module.global_variables[h], class, resource, sampler_filtering)?;
+                module.global_variables.get_mut(h).binding = Some(naga::ResourceBinding { group: group_of(class) as u32, binding: index });
+                let group = &mut slots[group_of(class)];
+                match group.iter_mut().find(|s| s.index == index) {
+                    Some(slot) => {
+                        slot.visibility |= *stage;
+                        // A buffer written by any stage is read-write for all of them.
+                        if let (
+                            wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: a }, .. },
+                            wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: b }, .. },
+                        ) = (&mut slot.ty, ty)
+                        {
+                            *a &= b;
+                        }
+                    }
+                    None => group.push(Slot { class, index, ty, visibility: *stage }),
+                }
             }
-            let var = &module.global_variables[h];
-            let ty = reflect(&module, var, class, resource, sampler_filtering)?;
-            module.global_variables.get_mut(h).binding = Some(naga::ResourceBinding { group: group_of(class) as u32, binding: index });
-            slots[group_of(class)].push(Slot { class, index, ty });
         }
 
-        let entry = shader.entry_point.clone();
-        let gpu2 = gpu.clone();
-        let (pipeline, layouts) = gpu.checked(move || {
+        let (layouts, layout) = gpu.checked(|| {
             let layouts: Vec<wgpu::BindGroupLayout> = slots
                 .iter()
                 .map(|s| {
-                    let entries: Vec<_> = s
-                        .iter()
-                        .map(|slot| wgpu::BindGroupLayoutEntry { binding: slot.index, visibility: wgpu::ShaderStages::COMPUTE, ty: slot.ty, count: None })
-                        .collect();
-                    gpu2.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries })
+                    let entries: Vec<_> =
+                        s.iter().map(|slot| wgpu::BindGroupLayoutEntry { binding: slot.index, visibility: slot.visibility, ty: slot.ty, count: None }).collect();
+                    gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries })
                 })
                 .collect();
             let refs: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Some).collect();
-            let layout = gpu2.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &refs,
-                immediate_size: desc.push_size,
-            });
-            let sm = gpu2.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(module)) });
-            let pipeline = gpu2.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                module: &sm,
-                entry_point: entry.as_deref(),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            (pipeline, (layouts, slots))
+            let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &refs, immediate_size: desc.push_size });
+            (layouts, layout)
         })?;
-        let (layouts, slots) = layouts;
-        Ok(Self {
-            gpu,
-            pipeline,
-            layouts,
-            slots,
-            resources: Mutex::new(resources),
-            samplers: desc.samplers.to_vec(),
-            groups: Mutex::new(None),
-        })
+        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), groups: Mutex::new(None) };
+        Ok((bindings, layout))
     }
 
     fn bind_groups(&self) -> Result<Vec<wgpu::BindGroup>> {
@@ -1028,9 +1047,48 @@ impl WgpuCompute {
         Ok(groups)
     }
 
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        if class == BindingClass::Sampler {
+            return Err(Error::Value("samplers cannot be rebound".into()));
+        }
+        as_wgpu(resource.as_ref())?;
+        let mut resources = self.resources.lock().unwrap();
+        let list = &mut resources[group_of(class)];
+        if index as usize >= list.len() {
+            list.resize(index as usize + 1, None);
+        }
+        list[index as usize] = Some(resource.clone());
+        *self.groups.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+pub struct WgpuCompute {
+    bindings: Bindings,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl WgpuCompute {
+    fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
+        let mut module = parse_module(shader)?;
+        let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut module, wgpu::ShaderStages::COMPUTE)], desc)?;
+        let pipeline = gpu.checked(|| {
+            let sm = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(module)) });
+            gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&layout),
+                module: &sm,
+                entry_point: shader.entry_point.as_deref(),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })?;
+        Ok(Self { bindings, pipeline })
+    }
+
     fn run(&self, push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) -> Result<Arc<dyn FenceImpl>> {
-        let groups = self.bind_groups()?;
-        Gpu::submit_async(&self.gpu, |enc| {
+        let groups = self.bindings.bind_groups()?;
+        Gpu::submit_async(&self.bindings.gpu, |enc| {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             for (i, g) in groups.iter().enumerate() {
@@ -1058,24 +1116,152 @@ impl ComputeImpl for WgpuCompute {
     }
 
     fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let r = args.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))?;
+        let r = as_wgpu(args)?;
         let Kind::Buffer { buffer, .. } = &r.kind else { return Err(Error::Value("indirect arguments must be a Buffer".into())) };
         self.run(push, |p| p.dispatch_workgroups_indirect(buffer, offset))
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        if class == BindingClass::Sampler {
-            return Err(Error::Value("samplers cannot be rebound".into()));
+        self.bindings.bind(class, index, resource)
+    }
+}
+
+/// A render pipeline with its targets: triangle lists without vertex buffers, back faces culled
+/// (clockwise front unless `ccw`), depth test LESS with writes, viewport = target size. WebGPU
+/// clip space is y-up like D3D12, so no flip is needed.
+pub struct WgpuRasterizer {
+    bindings: Bindings,
+    pipeline: wgpu::RenderPipeline,
+    rtv: Vec<wgpu::TextureView>,
+    dsv: Option<wgpu::TextureView>,
+    push_size: u32,
+}
+
+impl WgpuRasterizer {
+    fn new(gpu: Arc<Gpu>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+        if desc.wireframe && !gpu.device.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
+            return Err(Error::Unsupported("wireframe rasterization on this wgpu adapter (no POLYGON_MODE_LINE)".into()));
         }
-        resource.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))?;
-        let mut resources = self.resources.lock().unwrap();
-        let list = &mut resources[group_of(class)];
-        if index as usize >= list.len() {
-            list.resize(index as usize + 1, None);
-        }
-        list[index as usize] = Some(resource.clone());
-        *self.groups.lock().unwrap() = None;
-        Ok(())
+        // Slice 0 of a 2D texture (or array), as an attachment view.
+        let target = |r: &Arc<dyn ResourceImpl>, depth: bool| -> Result<(wgpu::TextureView, wgpu::TextureFormat)> {
+            let r = as_wgpu(r.as_ref())?;
+            let Kind::Texture { texture, format, .. } = &r.kind else { return Err(Error::Value("render and depth targets must be textures".into())) };
+            if r.info.texture.map(|t| t.dimension) != Some(TextureDimension::D2) {
+                return Err(Error::Value("render and depth targets must be 2D textures".into()));
+            }
+            if format.is_depth_stencil_format() != depth || !texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+                return Err(Error::Value(format!("{format:?} cannot be a {} target", if depth { "depth" } else { "render" })));
+            }
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: 0,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            Ok((view, *format))
+        };
+        let rtv: Vec<_> = desc.rtv.iter().map(|r| target(r, false)).collect::<Result<_>>()?;
+        let dsv = desc.dsv.map(|r| target(r, true)).transpose()?;
+
+        let mut vm = parse_module(vs)?;
+        let mut pm = parse_module(ps)?;
+        let (bindings, layout) =
+            Bindings::new(gpu.clone(), &mut [(&mut vm, wgpu::ShaderStages::VERTEX), (&mut pm, wgpu::ShaderStages::FRAGMENT)], &desc.bindings)?;
+        let targets: Vec<Option<wgpu::ColorTargetState>> =
+            rtv.iter().map(|(_, format)| Some(wgpu::ColorTargetState { format: *format, blend: None, write_mask: wgpu::ColorWrites::ALL })).collect();
+        let depth_stencil = dsv.as_ref().map(|(_, format)| wgpu::DepthStencilState {
+            format: *format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        });
+        let primitive = wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: if desc.ccw { wgpu::FrontFace::Ccw } else { wgpu::FrontFace::Cw },
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: if desc.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
+            conservative: false,
+        };
+        let pipeline = gpu.checked(|| {
+            let module = |m: naga::Module| gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(m)) });
+            let (vsm, psm) = (module(vm), module(pm));
+            gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &vsm, entry_point: vs.entry_point.as_deref(), compilation_options: Default::default(), buffers: &[] },
+                primitive,
+                depth_stencil,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &psm,
+                    entry_point: ps.entry_point.as_deref(),
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })?;
+        Ok(Self { bindings, pipeline, rtv: rtv.into_iter().map(|t| t.0).collect(), dsv: dsv.map(|t| t.0), push_size: desc.bindings.push_size })
+    }
+
+    /// One render pass over the targets: loading them (and drawing with `draw`) or clearing them.
+    fn pass(&self, clear: Option<([f32; 4], f32)>, push: &[u8], draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) -> Result<Arc<dyn FenceImpl>> {
+        let groups = if clear.is_none() { self.bindings.bind_groups()? } else { Vec::new() };
+        Gpu::submit_async(&self.bindings.gpu, |enc| {
+            let color = clear.map_or(wgpu::LoadOp::Load, |(c, _)| {
+                wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 })
+            });
+            let attachments: Vec<_> = self
+                .rtv
+                .iter()
+                .map(|view| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: color, store: wgpu::StoreOp::Store },
+                    })
+                })
+                .collect();
+            let depth = self.dsv.as_ref().map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations { load: clear.map_or(wgpu::LoadOp::Load, |(_, d)| wgpu::LoadOp::Clear(d)), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            });
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
+            if clear.is_none() {
+                pass.set_pipeline(&self.pipeline);
+                for (i, g) in groups.iter().enumerate() {
+                    pass.set_bind_group(i as u32, g, &[]);
+                }
+                if self.push_size > 0 {
+                    // D3D12/Vulkan accept partial push constants, WebGPU wants every byte the
+                    // pipeline uses set: pad with zeros.
+                    let mut data = push.to_vec();
+                    data.resize(self.push_size as usize, 0);
+                    pass.set_immediates(0, &data);
+                }
+                draw(&mut pass);
+            }
+        })
+    }
+}
+
+impl RasterizerImpl for WgpuRasterizer {
+    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.pass(None, push, |p| p.draw(first_vertex..first_vertex + vertex_count, first_instance..first_instance + instance_count))
+    }
+
+    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
+        self.pass(Some((color, depth)), &[], |_| {})
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.bindings.bind(class, index, resource)
     }
 }
 
@@ -1090,6 +1276,7 @@ impl DeviceImpl for WgpuDevice {
         Capabilities {
             push_constants: self.adapter.features().contains(wgpu::Features::IMMEDIATES),
             texture1d: true,
+            rasterizer: true,
             ..Default::default()
         }
     }
@@ -1134,6 +1321,9 @@ impl DeviceImpl for WgpuDevice {
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(WgpuCompute::new(self.gpu()?, shader, desc)?))
+    }
+    fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        Ok(Arc::new(WgpuRasterizer::new(self.gpu()?, vs, ps, desc)?))
     }
     fn debug_messages(&self) -> Vec<String> {
         self.gpu().map(|g| std::mem::take(&mut *g.errors.lock().unwrap())).unwrap_or_default()

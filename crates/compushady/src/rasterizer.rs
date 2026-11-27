@@ -31,6 +31,12 @@ pub struct RasterizerDesc<'a> {
     pub ccw: bool,
 }
 
+/// Wait for a synchronous call. Browsers cannot block: there the work is only queued (the queue
+/// runs it in order before any later readback), as synchronous compute dispatches do.
+fn finish(fence: Fence) -> Result<()> {
+    if cfg!(target_arch = "wasm32") { Ok(()) } else { fence.wait() }
+}
+
 /// A graphics pipeline with its targets and bound resources.
 pub struct Rasterizer {
     inner: Arc<dyn RasterizerImpl>,
@@ -114,9 +120,10 @@ impl Rasterizer {
         v
     }
 
-    /// Draw `vertex_count` vertices (a triangle list) `instance_count` times and wait.
+    /// Draw `vertex_count` vertices (a triangle list) `instance_count` times and wait (in browsers:
+    /// queue only).
     pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
-        self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?.wait()
+        finish(self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?)
     }
 
     /// Queue a draw without waiting.
@@ -133,7 +140,7 @@ impl Rasterizer {
 
     /// Clear the render targets to `color` and the depth target to 1.0, then wait.
     pub fn clear(&self, color: [f32; 4]) -> Result<()> {
-        self.clear_submit(color)?.wait()
+        finish(self.clear_submit(color)?)
     }
 
     /// Queue a clear without waiting.
