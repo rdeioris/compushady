@@ -21,8 +21,6 @@ pub mod format;
 mod rasterizer;
 mod raytracer;
 pub mod shaders;
-#[cfg(feature = "shadewire")]
-pub mod shadewire;
 mod types;
 
 use std::sync::{Arc, Mutex};

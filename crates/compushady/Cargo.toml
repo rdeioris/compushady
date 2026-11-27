@@ -31,9 +31,6 @@ naga = ["dep:naga"]
 # SPIR-V -> MSL (Metal) and GLSL through SPIRV-Cross (built from source by the crate):
 # keeps typed buffers and the legacy Metal binding layout.
 spirv-cross = ["dep:spirv-cross2"]
-# Shadewire materials (compushady::shadewire): a material's uniform block, textures and samplers from
-# shadewire's reflection, and host code to bake it with a compute shader or draw it with a Rasterizer.
-shadewire = ["dep:shadewire"]
 
 [dependencies]
 thiserror.workspace = true
@@ -44,7 +41,6 @@ pollster = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 spirv-cross2 = { version = "0.7", optional = true, default-features = false, features = ["msl", "glsl"] }
-shadewire = { version = "0.4", optional = true }
 
 # Vulkan is not available in browsers.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -70,13 +66,3 @@ windows = { workspace = true, optional = true }
 
 [dev-dependencies]
 winit = "0.30"
-# The shadewire example and tests: MaterialX in, HLSL/WGSL out, PNG images.
-shadewire-mtlx = "0.4"
-shadewire-nodes = "0.4"
-shadewire-hlsl = "0.4"
-shadewire-wgsl = "0.4"
-png = "0.17"
-
-[[example]]
-name = "shadewire_bake"
-required-features = ["shadewire"]
