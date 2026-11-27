@@ -475,7 +475,9 @@ thread_local! {
 
 /// Held while talking to drivers in ways they do not tolerate from several threads at once
 /// (NVIDIA's Vulkan driver crashes in vkGetPhysicalDeviceProperties2 & co. called
-/// concurrently): device discovery, logical device creation, wgpu setup. Reentrant per thread.
+/// concurrently): device discovery, logical device creation and destruction, wgpu setup. NVIDIA
+/// also deadlocks creating a Vulkan device while another thread destroys a D3D12 device (their
+/// drivers share locks taken in opposite orders). Reentrant per thread.
 pub(crate) struct DriverGuard(Option<std::sync::MutexGuard<'static, ()>>);
 
 impl Drop for DriverGuard {
@@ -483,6 +485,29 @@ impl Drop for DriverGuard {
         if self.0.is_some() {
             DRIVER_HELD.with(|h| h.set(false));
         }
+    }
+}
+
+thread_local! {
+    static DRIVER_STASH: std::cell::RefCell<Vec<DriverGuard>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take the driver lock in a `Drop::drop` and keep it while the struct's fields are dropped:
+/// the struct's last field must be a [`DriverRelease`], which releases it.
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+pub(crate) fn driver_lock_for_fields() {
+    let guard = driver_lock();
+    DRIVER_STASH.with(|s| s.borrow_mut().push(guard));
+}
+
+/// Last field of a struct whose `Drop` calls [`driver_lock_for_fields`].
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct DriverRelease;
+
+impl Drop for DriverRelease {
+    fn drop(&mut self) {
+        DRIVER_STASH.with(|s| drop(s.borrow_mut().pop()));
     }
 }
 

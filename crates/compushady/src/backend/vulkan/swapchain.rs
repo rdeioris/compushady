@@ -14,17 +14,23 @@ use crate::types::SwapchainDesc;
 use crate::{Error, Result};
 
 /// VK_KHR_win32_surface needs the window's HINSTANCE; callers that only have an HWND (the
-/// legacy Python API) get it filled from the window itself.
+/// legacy Python API) get it filled from the window itself. Window classes registered with a
+/// NULL hInstance (pyglet's) belong to the process module: NVIDIA fails the surface without it.
 #[cfg(windows)]
 fn with_hinstance(window: RawWindowHandle) -> RawWindowHandle {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
     const GWLP_HINSTANCE: i32 = -6;
     match window {
         RawWindowHandle::Win32(mut h) if h.hinstance.is_none() => {
-            h.hinstance = std::num::NonZeroIsize::new(unsafe { GetWindowLongPtrW(h.hwnd.get(), GWLP_HINSTANCE) });
+            h.hinstance = std::num::NonZeroIsize::new(unsafe { GetWindowLongPtrW(h.hwnd.get(), GWLP_HINSTANCE) })
+                .or_else(|| std::num::NonZeroIsize::new(unsafe { GetModuleHandleW(std::ptr::null()) }));
             RawWindowHandle::Win32(h)
         }
         other => other,

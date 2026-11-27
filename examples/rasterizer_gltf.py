@@ -61,7 +61,7 @@ RWTexture2D<float> depth : register(u1);
 void main(int3 tid : SV_DispatchThreadID)
 {
     target[tid.xy] = float4(0, 0, 0, 0);
-    depth[tid.xy] = 0;
+    depth[tid.xy] = 1; // the far plane (NDC depth: the nearest surface wins)
 }
 """), uav=[target, depth])
 
@@ -78,18 +78,18 @@ Buffer<float4> normals : register(t2);
 RWTexture2D<float4> target : register(u0);
 RWTexture2D<float> depth : register(u1);
 
-float3 barycentric(float2 a, float2 b, float2 c, float2 p)
+// Exact integer edge functions (the vertices are snapped to pixels): a pixel on an edge shared
+// by two triangles is inside both, so the mesh has no cracks.
+float3 barycentric(int2 a, int2 b, int2 c, int2 p)
 {
-    float3 x = float3(c.x - a.x, b.x - a.x, a.x - p.x);
-    float3 y = float3(c.y - a.y, b.y - a.y, a.y - p.y);
-    float3 u = cross(x, y);
-
-    if (abs(u.z) < 1.0)
+    int area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (area == 0)
     {
         return float3(-1, 1, 1);
     }
-
-    return float3(1.0 - (u.x+u.y)/u.z, u.y/u.z, u.x/u.z);
+    int wa = (b.x - p.x) * (c.y - p.y) - (b.y - p.y) * (c.x - p.x);
+    int wb = (c.x - p.x) * (a.y - p.y) - (c.y - p.y) * (a.x - p.x);
+    return float3(wa, wb, area - wa - wb) / area;
 }
 
 uint2 to_pixel(float4 v, uint width, uint height)
@@ -109,6 +109,12 @@ void draw_triangle(uint index_a, uint index_b, uint index_c, uint2 p)
     float4 vb = mul(vertices[index_b], mvp);
     float4 vc = mul(vertices[index_c], mvp);
 
+    // no clipping: skip triangles with a vertex behind the camera
+    if (va.w <= 0 || vb.w <= 0 || vc.w <= 0)
+    {
+        return;
+    }
+
     uint2 a = to_pixel(va / va.w, width, height);
     uint2 b = to_pixel(vb / vb.w, width, height);
     uint2 c = to_pixel(vc / vc.w, width, height);
@@ -119,9 +125,15 @@ void draw_triangle(uint index_a, uint index_b, uint index_c, uint2 p)
         return;
     }
 
-    float z = va.z * bc.x + vb.z * bc.y + vc.z * (1 - bc.x - bc.y);
+    // NDC depth (z / w) is linear in screen space: interpolate it with the screen barycentrics.
+    // The projection is OpenGL-style (the camera looks down -Z): a smaller depth is nearer.
+    float z = va.z / va.w * bc.x + vb.z / vb.w * bc.y + vc.z / vc.w * bc.z;
+    if (z < -1 || z > 1)
+    {
+        return;
+    }
 
-    if (z > depth[p])
+    if (z < depth[p])
     {
         depth[p] = z;
     }
@@ -136,7 +148,8 @@ void draw_triangle(uint index_a, uint index_b, uint index_c, uint2 p)
 
     float3 normal = na * bc.x + nb * bc.y + nc * (1 - bc.x - bc.y);
 
-    float lambert = clamp(dot(normalize(normal), float3(0, 0, -1)), 0, 1);
+    // light from the camera: view space +Z points towards it
+    float lambert = clamp(dot(normalize(normal), float3(0, 0, 1)), 0, 1);
 
     target[p] = float4(float3(1, 1, 0) * lambert, 1);
 }

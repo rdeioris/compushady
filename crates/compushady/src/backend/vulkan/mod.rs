@@ -752,6 +752,7 @@ pub(crate) fn vkerr(e: vk::Result) -> Error {
 
 impl Drop for Logical {
     fn drop(&mut self) {
+        let _driver = crate::backend::driver_lock();
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.fence, None);

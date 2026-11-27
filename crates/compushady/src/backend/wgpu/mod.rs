@@ -8,6 +8,9 @@
 //! `read_async`, fences complete from WebGPU callbacks, and the "synchronous" dispatch/copy calls
 //! only queue work (the queue runs it in order before any later readback).
 
+mod packed_vectors;
+mod texel_buffers;
+
 use std::any::Any;
 use std::borrow::Cow;
 use std::future::Future;
@@ -698,21 +701,37 @@ impl ResourceImpl for WgpuResource {
                 Kind::Texture { texture: t, .. },
             ) => {
                 let is2d = |r: &WgpuResource| r.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2);
-                enc.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: s,
-                        mip_level: src_mip,
-                        origin: wgpu::Origin3d { x: src[0], y: src[1], z: if is2d(self) { src_slice } else { src[2] } },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: t,
-                        mip_level: dst_mip,
-                        origin: wgpu::Origin3d { x: to[0], y: to[1], z: if is2d(dst) { dst_slice } else { to[2] } },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: extent[2] },
-                );
+                let from = wgpu::TexelCopyTextureInfo {
+                    texture: s,
+                    mip_level: src_mip,
+                    origin: wgpu::Origin3d { x: src[0], y: src[1], z: if is2d(self) { src_slice } else { src[2] } },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                let into = wgpu::TexelCopyTextureInfo {
+                    texture: t,
+                    mip_level: dst_mip,
+                    origin: wgpu::Origin3d { x: to[0], y: to[1], z: if is2d(dst) { dst_slice } else { to[2] } },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                let size = wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: extent[2] };
+                if s.format().remove_srgb_suffix() == t.format().remove_srgb_suffix() {
+                    enc.copy_texture_to_texture(from, into, size);
+                } else {
+                    // D3D12/Vulkan copy between formats of the same texel size (R8G8B8A8_UINT to
+                    // _UNORM, R32_FLOAT to R32_UINT...), WebGPU only between equal formats: go
+                    // through a buffer (same bytes).
+                    let texel = s.format().block_copy_size(None).unwrap_or(4);
+                    let row = (extent[0] * texel).next_multiple_of(ROW_ALIGN);
+                    let staging = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("compushady texture copy"),
+                        size: (row * extent[1] * extent[2]).max(4) as u64,
+                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(extent[1]) };
+                    enc.copy_texture_to_buffer(from, wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, size);
+                    enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, into, size);
+                }
             }
             _ => unreachable!("resolve_copy guarantees matching kinds"),
         })
@@ -880,18 +899,36 @@ fn known_image_formats(code: &[u8]) -> Vec<u8> {
         }
         offset += len;
     }
+    // naga splits the coordinates of arrayed images with a vector type of the coordinate's
+    // scalar kind it expects to exist, but only creates the float one: declare the 2 and 3
+    // component vectors of every 32-bit int (integer coordinates), naga dedups them.
+    let mut arrayed = false;
+    let mut offset = 5;
+    while offset < words.len() {
+        let (op, len) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        arrayed |= op == 25 && len >= 9 && words[offset + 5] != 0;
+        offset += len;
+    }
+    let mut bound = words[3];
     // Drop OpCapability StorageImageReadWithoutFormat (55) / WriteWithoutFormat (56): no longer used.
-    let mut out = Vec::with_capacity(words.len() * 4);
-    out.extend(words[..5].iter().flat_map(|w| w.to_le_bytes()));
+    let mut out: Vec<u32> = words[..5].to_vec();
     let mut offset = 5;
     while offset < words.len() {
         let (op, len) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
         if !(op == 17 && len == 2 && matches!(words[offset + 1], 55 | 56)) {
-            out.extend(words[offset..offset + len].iter().flat_map(|w| w.to_le_bytes()));
+            out.extend_from_slice(&words[offset..offset + len]);
+        }
+        // OpTypeInt 32
+        if arrayed && op == 21 && len >= 4 && words[offset + 2] == 32 {
+            for size in [2, 3] {
+                out.extend_from_slice(&[(4 << 16) | 23, bound, words[offset + 1], size]);
+                bound += 1;
+            }
         }
         offset += len;
     }
-    out
+    out[3] = bound;
+    out.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 fn naga_storage_format(f: wgpu::TextureFormat) -> Option<naga::StorageFormat> {
@@ -963,17 +1000,63 @@ fn adopt_storage_format(module: &mut naga::Module, handle: naga::Handle<naga::Gl
     module.global_variables.get_mut(handle).ty = new_handle;
 }
 
-/// Parse a SPIR-V or WGSL blob into a naga module.
-fn parse_module(shader: &ShaderBlob) -> Result<naga::Module> {
+/// DXC declares every `RWTexture` as read-write, but WebGPU only allows read-write storage for a
+/// few formats (not `Bgra8Unorm`, for example, which most formats support write-only): retype a
+/// storage image the module never loads from as write-only.
+fn narrow_storage_access(module: &mut naga::Module, handle: naga::Handle<naga::GlobalVariable>) {
+    use naga::StorageAccess;
+    let ty = module.global_variables[handle].ty;
+    let naga::TypeInner::Image { dim, arrayed, class: naga::ImageClass::Storage { format, access } } = module.types[ty].inner else { return };
+    if !access.contains(StorageAccess::LOAD | StorageAccess::STORE) {
+        return;
+    }
+    let functions = module.functions.iter().map(|(_, f)| f).chain(module.entry_points.iter().map(|e| &e.function));
+    for function in functions {
+        for (_, expression) in function.expressions.iter() {
+            if let naga::Expression::ImageLoad { image, .. } = expression {
+                match function.expressions[*image] {
+                    naga::Expression::GlobalVariable(h) if h != handle => {}
+                    // loaded here, or through a function argument (could be any image)
+                    _ => return,
+                }
+            }
+        }
+    }
+    let mut new_ty = module.types[ty].clone();
+    new_ty.inner = naga::TypeInner::Image { dim, arrayed, class: naga::ImageClass::Storage { format, access: StorageAccess::STORE } };
+    let span = module.types.get_span(ty);
+    let new_handle = module.types.insert(new_ty, span);
+    module.global_variables.get_mut(handle).ty = new_handle;
+}
+
+/// Parse a SPIR-V or WGSL blob into a naga module (typed buffers are rewritten after the
+/// formats of the buffers in `desc`).
+fn parse_module(shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga::Module> {
+    // (checked first: naga cannot read the descriptor heap SPIR-V of bindless shaders)
+    if desc.bindless > 0 {
+        return Err(Error::Unsupported("bindless pipelines on wgpu".into()));
+    }
     match shader.binary_type {
         // compushady's SPIR-V follows D3D's y-up clip space (the Vulkan backend flips the
         // viewport), which is already WebGPU's: naga must not flip positions.
-        ShaderBinaryType::Spirv => std::panic::catch_unwind(|| {
-            let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-            naga::front::spv::parse_u8_slice(&known_image_formats(&shader.code), &options)
-        })
+        ShaderBinaryType::Spirv => {
+            let format_of = |binding: u32| {
+                let (class, index) = split_binding(binding);
+                let list = match class {
+                    BindingClass::Srv => &desc.srv,
+                    BindingClass::Uav => &desc.uav,
+                    _ => return None,
+                };
+                list.get(index as usize).and_then(|r| as_wgpu(r.as_ref()).ok()).and_then(|r| r.info.buffer).and_then(|b| b.format)
+            };
+            let code = packed_vectors::rewrite(&texel_buffers::rewrite(&shader.code, format_of)?);
+            std::panic::catch_unwind(|| {
+                let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+                naga::front::spv::parse_u8_slice(&known_image_formats(&code), &options)
+            })
             .map_err(|_| Error::Unsupported("SPIR-V construct not understood by naga (wgpu backend)".into()))?
-            .map_err(|e| Error::Value(format!("unable to parse SPIR-V for wgpu: {e}"))),
+            .map_err(|e| Error::Value(format!("unable to parse SPIR-V for wgpu: {e}")))
+        }
         ShaderBinaryType::Wgsl => {
             let text = std::str::from_utf8(&shader.code).map_err(|_| Error::Value("WGSL must be UTF-8".into()))?;
             naga::front::wgsl::parse_str(text).map_err(|e| Error::Value(e.emit_to_string(text)))
@@ -1038,6 +1121,7 @@ impl Bindings {
                 if let Some(r) = resource {
                     adopt_storage_format(module, h, r);
                 }
+                narrow_storage_access(module, h);
                 let ty = reflect(module, &module.global_variables[h], class, resource, sampler_filtering)?;
                 module.global_variables.get_mut(h).binding = Some(naga::ResourceBinding { group: group_of(class) as u32, binding: index });
                 let group = &mut slots[group_of(class)];
@@ -1140,7 +1224,7 @@ pub struct WgpuCompute {
 
 impl WgpuCompute {
     fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
-        let mut module = parse_module(shader)?;
+        let mut module = parse_module(shader, desc)?;
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut module, wgpu::ShaderStages::COMPUTE)], desc)?;
         let pipeline = gpu.checked(|| {
             let sm = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(module)) });
@@ -1234,8 +1318,8 @@ impl WgpuRasterizer {
         let rtv: Vec<_> = desc.rtv.iter().map(|r| target(r, false)).collect::<Result<_>>()?;
         let dsv = desc.dsv.map(|r| target(r, true)).transpose()?;
 
-        let mut vm = parse_module(vs)?;
-        let mut pm = parse_module(ps)?;
+        let mut vm = parse_module(vs, &desc.bindings)?;
+        let mut pm = parse_module(ps, &desc.bindings)?;
         let (bindings, layout) =
             Bindings::new(gpu.clone(), &mut [(&mut vm, wgpu::ShaderStages::VERTEX), (&mut pm, wgpu::ShaderStages::FRAGMENT)], &desc.bindings)?;
         let targets: Vec<Option<wgpu::ColorTargetState>> =

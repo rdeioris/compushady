@@ -92,6 +92,8 @@ pub(crate) struct Logical {
     pub bindless: bool,
     /// DXR tier 1.1 (inline ray queries).
     pub raytracing: bool,
+    /// Last: the device is released under the driver lock (see `Drop`).
+    _driver_release: super::DriverRelease,
 }
 
 // COM objects are free threaded in D3D12; submissions are serialized by `state`.
@@ -229,6 +231,9 @@ impl super::FenceImpl for D3d12Fence {
 impl Drop for Logical {
     fn drop(&mut self) {
         let _ = self.flush();
+        // The COM objects (any of which may hold the last device reference) are released
+        // after this, with the driver lock held until `_driver_release`.
+        super::driver_lock_for_fields();
         unsafe {
             let _ = CloseHandle(self.event);
         }
@@ -251,6 +256,7 @@ impl D3d12Device {
     }
 
     unsafe fn create_logical(&self) -> std::result::Result<Logical, String> {
+        let _driver = crate::backend::driver_lock();
         unsafe {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&self.adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("Unable to create ID3D12Device: {e}"))?;
@@ -318,6 +324,7 @@ impl D3d12Device {
                 fence,
                 event,
                 state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), fence_value: 0 }),
+                _driver_release: super::DriverRelease,
             })
         }
     }
