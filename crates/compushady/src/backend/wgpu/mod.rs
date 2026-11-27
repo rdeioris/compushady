@@ -419,13 +419,17 @@ const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
 enum Kind {
     Buffer { buffer: wgpu::Buffer, alloc: u64, shadow: Option<Mutex<Vec<u8>>> },
-    Texture { texture: wgpu::Texture, view: wgpu::TextureView, format: wgpu::TextureFormat },
+    /// `view` sees every mip level (SRVs); `single` only the first one (storage bindings and
+    /// render targets need single-level views).
+    Texture { texture: wgpu::Texture, view: wgpu::TextureView, single: wgpu::TextureView, format: wgpu::TextureFormat },
 }
 
 pub struct WgpuResource {
     gpu: Arc<Gpu>,
     kind: Kind,
     info: ResourceInfo,
+    /// Set on mip views: the level they show and the texture they view (kept alive).
+    view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
 }
 
 impl WgpuResource {
@@ -452,6 +456,7 @@ impl WgpuResource {
             gpu,
             kind: Kind::Buffer { buffer, alloc, shadow },
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: alloc, row_pitch: 0, heap_type: desc.heap_type },
+            view_of: None,
         })
     }
 
@@ -493,7 +498,7 @@ impl WgpuResource {
                 gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d { width: desc.width, height: desc.height, depth_or_array_layers: layers },
-                    mip_level_count: 1,
+                    mip_level_count: desc.mips.max(1),
                     sample_count: 1,
                     dimension,
                     format,
@@ -503,6 +508,11 @@ impl WgpuResource {
             })
             .map_err(|e| err(e.to_string()))?;
         let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(view_dimension), ..Default::default() });
+        let single = if desc.mips > 1 {
+            texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(view_dimension), mip_level_count: Some(1), ..Default::default() })
+        } else {
+            view.clone()
+        };
         let row_pitch = (desc.width * desc.format.pixel_size().unwrap()).next_multiple_of(ROW_ALIGN);
         let size = match desc.dimension {
             TextureDimension::D1 => row_pitch as u64,
@@ -511,20 +521,22 @@ impl WgpuResource {
         };
         Ok(Self {
             gpu,
-            kind: Kind::Texture { texture, view, format },
+            kind: Kind::Texture { texture, view, single, format },
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch, heap_type: HeapType::Default },
+            view_of: None,
         })
     }
 
-    fn texel_copy(&self, slice: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+    fn texel_copy(&self, slice: u32, mip: u32) -> wgpu::TexelCopyTextureInfo<'_> {
         let Kind::Texture { texture, .. } = &self.kind else { unreachable!() };
         let z = if self.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2) { slice } else { 0 };
-        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z }, aspect: wgpu::TextureAspect::All }
+        wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z }, aspect: wgpu::TextureAspect::All }
     }
 
-    fn extent(&self) -> wgpu::Extent3d {
+    fn extent(&self, mip: u32) -> wgpu::Extent3d {
         let t = self.info.texture.unwrap();
-        wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: if t.dimension == TextureDimension::D3 { t.depth } else { 1 } }
+        let [width, height, depth] = t.mip_extent(mip);
+        wgpu::Extent3d { width, height, depth_or_array_layers: if t.dimension == TextureDimension::D3 { depth } else { 1 } }
     }
 }
 
@@ -534,6 +546,41 @@ impl ResourceImpl for WgpuResource {
     }
     fn info(&self) -> &ResourceInfo {
         &self.info
+    }
+
+    fn row_alignment(&self) -> u32 {
+        ROW_ALIGN
+    }
+
+    fn is_view(&self) -> bool {
+        self.view_of.is_some()
+    }
+
+    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let (Some(t), Kind::Texture { texture, format, .. }) = (self.info.texture, &self.kind) else {
+            return Err(Error::Value("mip views are views of textures".into()));
+        };
+        let dimension = match t.dimension {
+            TextureDimension::D1 => wgpu::TextureViewDimension::D1,
+            TextureDimension::D2 if t.slices > 1 => wgpu::TextureViewDimension::D2Array,
+            TextureDimension::D2 => wgpu::TextureViewDimension::D2,
+            TextureDimension::D3 => wgpu::TextureViewDimension::D3,
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), base_mip_level: mip, mip_level_count: Some(1), ..Default::default() });
+        let [width, height, depth] = t.mip_extent(mip);
+        Ok(Arc::new(WgpuResource {
+            gpu: self.gpu.clone(),
+            kind: Kind::Texture { texture: texture.clone(), single: view.clone(), view, format: *format },
+            info: ResourceInfo {
+                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
+                buffer: None,
+                size: self.info.mip_size(mip, ROW_ALIGN),
+                heap_size: 0,
+                row_pitch: self.info.mip_row_pitch(mip, ROW_ALIGN),
+                heap_type: HeapType::Default,
+            },
+            view_of: Some((mip, this.clone())),
+        }))
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
@@ -615,40 +662,52 @@ impl ResourceImpl for WgpuResource {
                 }
                 enc.copy_buffer_to_buffer(s, src_offset, t, dst_offset, size);
             }
-            (ResolvedCopy::BufferToTexture { src_offset, dst_slice }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
-                let t = dst.info.texture.unwrap();
+            (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
+                let extent = dst.extent(dst_mip);
                 enc.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
                         buffer,
-                        layout: wgpu::TexelCopyBufferLayout { offset: src_offset, bytes_per_row: Some(dst.info.row_pitch), rows_per_image: Some(t.height) },
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: src_offset,
+                            bytes_per_row: Some(dst.info.mip_row_pitch(dst_mip, ROW_ALIGN)),
+                            rows_per_image: Some(extent.height),
+                        },
                     },
-                    dst.texel_copy(dst_slice),
-                    dst.extent(),
+                    dst.texel_copy(dst_slice, dst_mip),
+                    extent,
                 );
             }
-            (ResolvedCopy::TextureToBuffer { dst_offset, src_slice }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
-                let t = self.info.texture.unwrap();
+            (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
+                let extent = self.extent(src_mip);
                 enc.copy_texture_to_buffer(
-                    self.texel_copy(src_slice),
+                    self.texel_copy(src_slice, src_mip),
                     wgpu::TexelCopyBufferInfo {
                         buffer,
-                        layout: wgpu::TexelCopyBufferLayout { offset: dst_offset, bytes_per_row: Some(self.info.row_pitch), rows_per_image: Some(t.height) },
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: dst_offset,
+                            bytes_per_row: Some(self.info.mip_row_pitch(src_mip, ROW_ALIGN)),
+                            rows_per_image: Some(extent.height),
+                        },
                     },
-                    self.extent(),
+                    extent,
                 );
             }
-            (ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice }, Kind::Texture { texture: s, .. }, Kind::Texture { texture: t, .. }) => {
+            (
+                ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
+                Kind::Texture { texture: s, .. },
+                Kind::Texture { texture: t, .. },
+            ) => {
                 let is2d = |r: &WgpuResource| r.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2);
                 enc.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: s,
-                        mip_level: 0,
+                        mip_level: src_mip,
                         origin: wgpu::Origin3d { x: src[0], y: src[1], z: if is2d(self) { src_slice } else { src[2] } },
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::TexelCopyTextureInfo {
                         texture: t,
-                        mip_level: 0,
+                        mip_level: dst_mip,
                         origin: wgpu::Origin3d { x: to[0], y: to[1], z: if is2d(dst) { dst_slice } else { to[2] } },
                         aspect: wgpu::TextureAspect::All,
                     },
@@ -1043,6 +1102,8 @@ impl Bindings {
                         let r = r.as_any().downcast_ref::<WgpuResource>().unwrap();
                         match &r.kind {
                             Kind::Buffer { buffer, .. } => buffer.as_entire_binding(),
+                            // storage bindings need a single mip level; SRVs see the whole chain
+                            Kind::Texture { single, .. } if class == BindingClass::Uav => wgpu::BindingResource::TextureView(single),
                             Kind::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
                         }
                     }
@@ -1162,6 +1223,8 @@ impl WgpuRasterizer {
             }
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: r.view_of.as_ref().map_or(0, |(m, _)| *m),
+                mip_level_count: Some(1),
                 base_array_layer: 0,
                 array_layer_count: Some(1),
                 ..Default::default()

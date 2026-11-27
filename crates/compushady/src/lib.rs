@@ -151,6 +151,12 @@ impl Device {
         if desc.slices == 0 {
             return Err(Error::Value("invalid number of slices".into()));
         }
+        if desc.mips == 0 || desc.mips > desc.max_mips() {
+            return Err(Error::Value(format!("invalid number of mips {} (1 to {} for this size)", desc.mips, desc.max_mips())));
+        }
+        if desc.sparse && desc.mips > 1 {
+            return Err(Error::Unsupported("sparse textures with mipmaps".into()));
+        }
         if desc.format.pixel_size().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
@@ -357,6 +363,35 @@ pub struct Heap {
     inner: Arc<dyn HeapImpl>,
 }
 
+/// A tile of a sparse resource to map to heap memory ([`Resource::bind_tiles`]).
+#[derive(Clone, Copy)]
+pub struct TileMapping<'a> {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    /// Array slice (textures).
+    pub slice: u32,
+    /// Heap and byte offset (a multiple of the tile size: 64 KB for textures and on D3D12, the
+    /// driver's sparse alignment for Vulkan buffers, see [`Resource::tiles`]); `None` unmaps it.
+    pub heap: Option<(&'a Heap, u64)>,
+}
+
+impl<'a> TileMapping<'a> {
+    /// Back tile (x, y, z) with the heap memory at `offset`.
+    pub fn map(x: u32, y: u32, z: u32, heap: &'a Heap, offset: u64) -> Self {
+        Self { x, y, z, slice: 0, heap: Some((heap, offset)) }
+    }
+    /// Unmap tile (x, y, z).
+    pub fn unmap(x: u32, y: u32, z: u32) -> Self {
+        Self { x, y, z, slice: 0, heap: None }
+    }
+    /// The same tile in array slice `slice`.
+    pub fn slice(mut self, slice: u32) -> Self {
+        self.slice = slice;
+        self
+    }
+}
+
 impl Heap {
     pub fn heap_type(&self) -> HeapType {
         self.inner.heap_type()
@@ -512,14 +547,20 @@ impl Resource {
         if self.inner.is_acceleration_structure() || dst.inner.is_acceleration_structure() {
             return Err(Error::Value("acceleration structures cannot be copied".into()));
         }
-        let resolved = resolve_copy(self.info(), dst.info(), region)?;
+        if self.inner.is_view() || dst.inner.is_view() {
+            return Err(Error::Value("mip views cannot be copied: copy the texture with src_mip/dst_mip".into()));
+        }
+        let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
         self.inner.copy_to(dst.inner.as_ref(), &resolved)
     }
 
     /// Queue a GPU copy without waiting: the returned [`Fence`] completes when it is done
     /// (and keeps both resources alive until then).
     pub fn copy_to_submit(&self, dst: &Resource, region: &CopyRegion) -> Result<Fence> {
-        let resolved = resolve_copy(self.info(), dst.info(), region)?;
+        if self.inner.is_view() || dst.inner.is_view() {
+            return Err(Error::Value("mip views cannot be copied: copy the texture with src_mip/dst_mip".into()));
+        }
+        let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
         let fence = self.inner.copy_to_submit(dst.inner.as_ref(), &resolved)?;
         Ok(Fence::new(fence, vec![keep(self.inner.clone()), keep(dst.inner.clone())]))
     }
@@ -531,6 +572,61 @@ impl Resource {
 
     pub fn tiles(&self) -> TileInfo {
         self.inner.tiles()
+    }
+
+    /// Mip levels of a texture (1 for buffers).
+    pub fn mips(&self) -> u32 {
+        self.info().mips()
+    }
+
+    /// Row pitch of mip level `mip` when copied to a buffer.
+    pub fn mip_row_pitch(&self, mip: u32) -> u32 {
+        self.info().mip_row_pitch(mip, self.inner.row_alignment())
+    }
+
+    /// Bytes of mip level `mip` (of one slice) when copied to a buffer.
+    pub fn mip_size(&self, mip: u32) -> u64 {
+        self.info().mip_size(mip, self.inner.row_alignment())
+    }
+
+    /// A view of mip level `mip` of this texture, to bind as an SRV, UAV or render target
+    /// (e.g. to generate a mip chain with a compute shader: read level `m - 1`, write level
+    /// `m`). Views cannot be copied: copy the texture itself with `src_mip`/`dst_mip`.
+    pub fn mip_view(&self, mip: u32) -> Result<Texture> {
+        if self.info().texture.is_none() {
+            return Err(Error::Value("mip views are views of textures".into()));
+        }
+        if mip >= self.mips() {
+            return Err(Error::Value(format!("invalid mip level {mip} (the texture has {})", self.mips())));
+        }
+        Ok(Resource { inner: self.inner.mip_view(&self.inner, mip)?, _heap: self._heap.clone() })
+    }
+
+    /// Map (or unmap) many tiles of a sparse resource in one queue operation and wait. GPU
+    /// work submitted after it sees the new mappings.
+    pub fn bind_tiles(&self, tiles: &[TileMapping<'_>]) -> Result<()> {
+        self.bind_tiles_submit(tiles)?.wait()
+    }
+
+    /// Queue a [`bind_tiles`](Self::bind_tiles) without waiting: work submitted afterwards is
+    /// ordered after it, the CPU is not blocked (stream tiles while rendering).
+    pub fn bind_tiles_submit(&self, tiles: &[TileMapping<'_>]) -> Result<Fence> {
+        if self.inner.is_view() {
+            return Err(Error::Value("bind tiles of the texture, not of a view".into()));
+        }
+        let mappings: Vec<backend::TileMappingImpl<'_>> = tiles
+            .iter()
+            .map(|t| backend::TileMappingImpl { x: t.x, y: t.y, z: t.z, slice: t.slice, heap: t.heap.map(|(h, o)| (&h.inner, o)) })
+            .collect();
+        let fence = self.inner.bind_tiles_submit(&mappings)?;
+        let mut keep: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
+        keep.extend(tiles.iter().filter_map(|t| t.heap).map(|(h, _)| Arc::new(h.inner.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        Ok(Fence::new(fence, keep))
+    }
+
+    /// `bind_tiles` as a future.
+    pub fn bind_tiles_async(&self, tiles: &[TileMapping<'_>]) -> GpuFuture {
+        GpuFuture::from_result(self.bind_tiles_submit(tiles))
     }
 
     /// Map (or unmap with `None`) a tile of a sparse resource to heap memory.

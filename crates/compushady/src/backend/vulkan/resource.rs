@@ -86,6 +86,12 @@ pub struct VulkanResource {
     info: ResourceInfo,
     tiles: TileInfo,
     _heap: Option<Arc<dyn HeapImpl>>,
+    /// Set on mip views: the level they show and the texture they view (kept alive; its
+    /// image and memory are not destroyed with the view).
+    view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
+    /// Mip level 0 alone, for textures with mipmaps: storage images and framebuffer
+    /// attachments need single-level views (null otherwise: `view` is single-level).
+    level0: vk::ImageView,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -149,6 +155,8 @@ impl VulkanResource {
             },
             tiles: TileInfo::default(),
             _heap: None,
+            view_of: None,
+            level0: vk::ImageView::null(),
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -242,7 +250,7 @@ impl VulkanResource {
             .image_type(image_type)
             .format(format)
             .extent(extent)
-            .mip_levels(1)
+            .mip_levels(desc.mips.max(1))
             .array_layers(desc.slices)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -271,6 +279,8 @@ impl VulkanResource {
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: req.size, row_pitch, heap_type: HeapType::Default },
             tiles: TileInfo::default(),
             _heap: None,
+            view_of: None,
+            level0: vk::ImageView::null(),
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -300,12 +310,21 @@ impl VulkanResource {
                     .image(image)
                     .view_type(view_type)
                     .format(format)
-                    .subresource_range(range(format, 0, desc.slices)),
+                    .subresource_range(range(format, 0, desc.slices).level_count(desc.mips.max(1))),
                 None,
             )
         }
         .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
         res.kind = Kind::Image { image, view, extent, format };
+        if desc.mips > 1 {
+            res.level0 = unsafe {
+                d.create_image_view(
+                    &vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, desc.slices)),
+                    None,
+                )
+            }
+            .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
+        }
         // Images live in GENERAL layout between operations (as in the legacy backend).
         logical.submit(|d, cmd| unsafe {
             let barrier = vk::ImageMemoryBarrier::default()
@@ -313,7 +332,7 @@ impl VulkanResource {
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .subresource_range(range(format, 0, desc.slices));
+                .subresource_range(range(format, 0, desc.slices).level_count(desc.mips.max(1)));
             d.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -325,6 +344,15 @@ impl VulkanResource {
             );
         })?;
         Ok(res)
+    }
+
+    /// The view for storage images and render targets: single-level (mip 0 of a texture
+    /// with mipmaps).
+    pub(crate) fn single_level_view(&self) -> vk::ImageView {
+        match self.kind {
+            Kind::Image { view, .. } if self.level0 == vk::ImageView::null() => view,
+            _ => self.level0,
+        }
     }
 
     pub(crate) fn buffer(&self) -> Option<vk::Buffer> {
@@ -368,19 +396,19 @@ pub(crate) fn range(format: vk::Format, base_layer: u32, layers: u32) -> vk::Ima
     color_range(base_layer, layers).aspect_mask(aspect(format))
 }
 
-fn layers(format: vk::Format, slice: u32) -> vk::ImageSubresourceLayers {
-    vk::ImageSubresourceLayers::default().aspect_mask(aspect(format)).mip_level(0).base_array_layer(slice).layer_count(1)
+fn layers(format: vk::Format, slice: u32, mip: u32) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default().aspect_mask(aspect(format)).mip_level(mip).base_array_layer(slice).layer_count(1)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn transition(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, format: vk::Format, slice: u32, from: vk::ImageLayout, to: vk::ImageLayout) {
+fn transition(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, format: vk::Format, slice: u32, mip: u32, from: vk::ImageLayout, to: vk::ImageLayout) {
     let barrier = vk::ImageMemoryBarrier::default()
         .image(image)
         .old_layout(from)
         .new_layout(to)
         .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-        .subresource_range(range(format, slice, 1));
+        .subresource_range(range(format, slice, 1).base_mip_level(mip));
     unsafe {
         d.cmd_pipeline_barrier(
             cmd,
@@ -410,7 +438,12 @@ impl Drop for VulkanResource {
                     if view != vk::ImageView::null() {
                         d.destroy_image_view(view, None);
                     }
-                    d.destroy_image(image, None);
+                    if self.level0 != vk::ImageView::null() {
+                        d.destroy_image_view(self.level0, None);
+                    }
+                    if self.view_of.is_none() {
+                        d.destroy_image(image, None);
+                    }
                 }
             }
             if self.owned_memory != vk::DeviceMemory::null() {
@@ -449,35 +482,47 @@ impl ResourceImpl for VulkanResource {
                 (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
                     d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
                 }
-                (ResolvedCopy::BufferToTexture { src_offset, dst_slice }, Kind::Buffer { buffer, .. }, Kind::Image { image, extent, format, .. }) => {
-                    transition(d, cmd, *image, *format, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                    let region = vk::BufferImageCopy::default().buffer_offset(src_offset).image_subresource(layers(*format, dst_slice)).image_extent(*extent);
+                (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Image { image, format, .. }) => {
+                    let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
+                    transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(src_offset)
+                        .image_subresource(layers(*format, dst_slice, dst_mip))
+                        .image_extent(vk::Extent3D { width: w, height: h, depth });
                     d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-                    transition(d, cmd, *image, *format, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                    transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
-                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice }, Kind::Image { image, extent, format, .. }, Kind::Buffer { buffer, .. }) => {
-                    transition(d, cmd, *image, *format, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                    let region = vk::BufferImageCopy::default().buffer_offset(dst_offset).image_subresource(layers(*format, src_slice)).image_extent(*extent);
+                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Image { image, format, .. }, Kind::Buffer { buffer, .. }) => {
+                    let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
+                    transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(dst_offset)
+                        .image_subresource(layers(*format, src_slice, src_mip))
+                        .image_extent(vk::Extent3D { width: w, height: h, depth });
                     d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
-                    transition(d, cmd, *image, *format, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                    transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
-                (ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice }, Kind::Image { image: s, format: sf, .. }, Kind::Image { image: t, format: tf, .. }) => {
-                    let same = s == t;
-                    transition(d, cmd, *s, *sf, src_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                    if !(same && src_slice == dst_slice) {
-                        transition(d, cmd, *t, *tf, dst_slice, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                (
+                    ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
+                    Kind::Image { image: s, format: sf, .. },
+                    Kind::Image { image: t, format: tf, .. },
+                ) => {
+                    let same = s == t && src_slice == dst_slice && src_mip == dst_mip;
+                    transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    if !same {
+                        transition(d, cmd, *t, *tf, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                     }
-                    let dst_layout = if same && src_slice == dst_slice { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
+                    let dst_layout = if same { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
                     let region = vk::ImageCopy::default()
-                        .src_subresource(layers(*sf, src_slice))
+                        .src_subresource(layers(*sf, src_slice, src_mip))
                         .src_offset(vk::Offset3D { x: src[0] as i32, y: src[1] as i32, z: src[2] as i32 })
-                        .dst_subresource(layers(*tf, dst_slice))
+                        .dst_subresource(layers(*tf, dst_slice, dst_mip))
                         .dst_offset(vk::Offset3D { x: to[0] as i32, y: to[1] as i32, z: to[2] as i32 })
                         .extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
                     d.cmd_copy_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, dst_layout, &[region]);
-                    transition(d, cmd, *s, *sf, src_slice, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
-                    if !(same && src_slice == dst_slice) {
-                        transition(d, cmd, *t, *tf, dst_slice, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                    transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                    if !same {
+                        transition(d, cmd, *t, *tf, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                     }
                 }
                 _ => unreachable!("resolve_copy guarantees matching kinds"),
@@ -488,6 +533,99 @@ impl ResourceImpl for VulkanResource {
 
     fn tiles(&self) -> TileInfo {
         self.tiles
+    }
+
+    fn is_view(&self) -> bool {
+        self.view_of.is_some()
+    }
+
+    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let t = self.info.texture.ok_or_else(|| Error::Value("mip views are views of textures".into()))?;
+        let Kind::Image { image, format, .. } = self.kind else { return Err(Error::Value("mip views are views of textures".into())) };
+        let view_type = match t.dimension {
+            TextureDimension::D1 => if t.slices > 1 { vk::ImageViewType::TYPE_1D_ARRAY } else { vk::ImageViewType::TYPE_1D },
+            TextureDimension::D2 => if t.slices > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D },
+            TextureDimension::D3 => vk::ImageViewType::TYPE_3D,
+        };
+        let view = unsafe {
+            self.logical.device.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, t.slices).base_mip_level(mip)),
+                None,
+            )
+        }
+        .map_err(|e| Error::Backend(format!("unable to create vulkan Image View: {e}")))?;
+        let [width, height, depth] = t.mip_extent(mip);
+        Ok(Arc::new(VulkanResource {
+            logical: self.logical.clone(),
+            kind: Kind::Image { image, view, extent: vk::Extent3D { width, height, depth }, format },
+            owned_memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            info: ResourceInfo {
+                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
+                buffer: None,
+                size: self.info.mip_size(mip, 1),
+                heap_size: 0,
+                row_pitch: self.info.mip_row_pitch(mip, 1),
+                heap_type: HeapType::Default,
+            },
+            tiles: TileInfo::default(),
+            _heap: None,
+            view_of: Some((mip, this.clone())),
+            level0: vk::ImageView::null(),
+        }))
+    }
+
+    fn bind_tiles_submit(&self, tiles: &[crate::backend::TileMappingImpl<'_>]) -> Result<Arc<dyn crate::backend::FenceImpl>> {
+        let t = self.tiles;
+        if t.tiles_x == 0 {
+            return Err(Error::Value("resource is not sparse".into()));
+        }
+        let mut memory_binds = Vec::new();
+        let mut image_binds = Vec::new();
+        for m in tiles {
+            if m.x >= t.tiles_x || m.y >= t.tiles_y || m.z >= t.tiles_z || m.slice >= self.info.slices() {
+                return Err(Error::Value(format!("invalid tile ({}, {}, {}) slice {}", m.x, m.y, m.z, m.slice)));
+            }
+            let (memory, memory_offset) = match m.heap {
+                Some((h, offset)) => {
+                    let h = heap_of(h)?;
+                    if h.heap_type != HeapType::Default && self.info.texture.is_some() {
+                        return Err(Error::Value("Unsupported heap type".into()));
+                    }
+                    if offset >= h.size {
+                        return Err(Error::Value(format!("Invalid heap offset ({offset}) (heap size {})", h.size)));
+                    }
+                    (h.memory, offset)
+                }
+                None => (vk::DeviceMemory::null(), 0),
+            };
+            match self.kind {
+                Kind::Buffer { .. } => {
+                    let tile = t.tile_width as u64;
+                    memory_binds.push(vk::SparseMemoryBind::default().resource_offset(m.x as u64 * tile).size(tile).memory(memory).memory_offset(memory_offset));
+                }
+                Kind::Image { .. } => image_binds.push(
+                    vk::SparseImageMemoryBind::default()
+                        .subresource(vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: m.slice })
+                        .offset(vk::Offset3D { x: (m.x * t.tile_width) as i32, y: (m.y * t.tile_height) as i32, z: (m.z * t.tile_depth) as i32 })
+                        .extent(vk::Extent3D { width: t.tile_width, height: t.tile_height, depth: t.tile_depth })
+                        .memory(memory)
+                        .memory_offset(memory_offset),
+                ),
+            }
+        }
+        let value = match self.kind {
+            Kind::Buffer { buffer, .. } => {
+                let infos = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&memory_binds)];
+                self.logical.bind_sparse_async(if memory_binds.is_empty() { &[] } else { &infos }, &[])?
+            }
+            Kind::Image { image, .. } => {
+                let infos = [vk::SparseImageMemoryBindInfo::default().image(image).binds(&image_binds)];
+                self.logical.bind_sparse_async(&[], if image_binds.is_empty() { &[] } else { &infos })?
+            }
+        };
+        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value }))
     }
 
     fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Arc<dyn HeapImpl>, u64)>, slice: u32) -> Result<()> {

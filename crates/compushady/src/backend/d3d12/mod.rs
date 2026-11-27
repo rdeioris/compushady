@@ -160,6 +160,16 @@ impl Logical {
         Ok(value)
     }
 
+    /// Run a queue operation (tile mappings) in submission order and signal the fence after
+    /// it; returns the fence value that completes with it.
+    pub fn queue_op(&self, f: impl FnOnce(&ID3D12CommandQueue)) -> Result<u64> {
+        let mut s = self.state.lock().unwrap();
+        f(&self.queue);
+        s.fence_value += 1;
+        unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(hr("unable to signal Fence"))?;
+        Ok(s.fence_value)
+    }
+
     /// Signal the fence after the work already queued and wait for it.
     pub fn flush(&self) -> Result<()> {
         let value = {

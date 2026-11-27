@@ -39,6 +39,8 @@ impl MetalSampler {
         d.setRAddressMode(address(desc.address_mode_w));
         d.setMinFilter(filter(desc.filter_min));
         d.setMagFilter(filter(desc.filter_mag));
+        // Mipmapped textures: nearest level, as D3D12 (MIP_POINT) and Vulkan (NEAREST) samplers.
+        d.setMipFilter(MTLSamplerMipFilter::Nearest);
         let sampler = gpu.device.newSamplerStateWithDescriptor(&d).ok_or_else(|| Error::Sampler("unable to create metal Sampler".into()))?;
         Ok(Self { sampler })
     }

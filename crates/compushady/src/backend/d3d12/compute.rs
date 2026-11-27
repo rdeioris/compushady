@@ -252,7 +252,8 @@ impl D3d12Compute {
             if r.info().texture.is_some_and(|t| t.format.is_depth()) {
                 return Err(Error::Value("depth textures cannot be render targets".into()));
             }
-            unsafe { d.CreateRenderTargetView(&r.resource, None, handle) };
+            let view = r.texture_rtv_desc();
+            unsafe { d.CreateRenderTargetView(&r.resource, view.as_ref().map(|v| v as *const _), handle) };
         }
         if let (Some(r), Some(handle)) = (dsv, graphics.dsv_handle()) {
             let t = r.info().texture.unwrap();
@@ -672,7 +673,10 @@ impl D3d12Compute {
                         };
                         d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
                     }
-                    None => d.CreateShaderResourceView(&r.resource, None, handle),
+                    None => {
+                        let view = r.texture_srv_desc();
+                        d.CreateShaderResourceView(&r.resource, view.as_ref().map(|v| v as *const _), handle)
+                    }
                 },
                 BindingClass::Uav => match buffer {
                     Some(b) => {
@@ -695,7 +699,10 @@ impl D3d12Compute {
                     None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
                         return Err(Error::Value("depth textures cannot be UAVs".into()));
                     }
-                    None => d.CreateUnorderedAccessView(&r.resource, None, None, handle),
+                    None => {
+                        let view = r.texture_uav_desc();
+                        d.CreateUnorderedAccessView(&r.resource, None, view.as_ref().map(|v| v as *const _), handle)
+                    }
                 },
                 BindingClass::Sampler => unreachable!(),
             }

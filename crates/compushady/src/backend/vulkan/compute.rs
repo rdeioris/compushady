@@ -332,7 +332,7 @@ impl VulkanCompute {
         let rtv: Vec<&VulkanResource> = desc.rtv.iter().map(as_vk).collect::<Result<_>>()?;
         let dsv: Option<&VulkanResource> = desc.dsv.map(as_vk).transpose()?;
         let image = |r: &VulkanResource| match r.kind {
-            Kind::Image { image, view, format, .. } => Ok((image, view, format)),
+            Kind::Image { image, format, .. } => Ok((image, r.single_level_view(), format)),
             _ => Err(Error::Value("render and depth targets must be textures".into())),
         };
         let rtv: Vec<_> = rtv.iter().map(|r| image(r)).collect::<Result<_>>()?;
@@ -694,6 +694,14 @@ impl VulkanCompute {
             }
         }
         if desc.bindless > 0 {
+            // Keep pBindings sorted by binding number. RADV (Mesa 26 included) sorts the bindings
+            // and then indexes pMutableDescriptorTypeLists and pBindingFlags by the sorted
+            // position instead of the pBindings one: with the samplers (3072+) after the heap
+            // (4096) the heap got the sampler's empty list, a zero descriptor size, and every
+            // heap element read the same descriptor. Sorted input makes both readings agree.
+            let mut sorted: Vec<_> = bindings.into_iter().zip(flags).collect();
+            sorted.sort_by_key(|(b, _)| b.binding);
+            (bindings, flags) = sorted.into_iter().unzip();
             let highest = bindings.iter().map(|b| b.binding).max().unwrap_or(0) as usize;
             mutable_lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES); highest.max(bindings.len()) + 1];
             // Non-mutable bindings need an empty list at their pBindings position, as long as
@@ -887,7 +895,9 @@ impl VulkanCompute {
                 write = write.buffer_info(&buffer_info);
             }
             Kind::Image { view, .. } => {
-                image_info = [vk::DescriptorImageInfo::default().image_view(*view).image_layout(vk::ImageLayout::GENERAL)];
+                // storage images need a single mip level; SRVs see the whole chain
+                let view = if t == vk::DescriptorType::STORAGE_IMAGE { r.single_level_view() } else { *view };
+                image_info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
                 write = write.image_info(&image_info);
             }
         }

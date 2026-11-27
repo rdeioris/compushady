@@ -349,6 +349,7 @@ pub unsafe extern "C" fn cs_device_create_texture(
     heap: *const CsHeap,
     heap_offset: u64,
     sparse: u32,
+    mips: u32,
     resource: *mut *mut CsResource,
 ) -> i32 {
     guard(|| {
@@ -361,6 +362,7 @@ pub unsafe extern "C" fn cs_device_create_texture(
         };
         desc.slices = slices;
         desc.sparse = sparse != 0;
+        desc.mips = mips;
         let heap = unsafe { heap_arg(heap, heap_offset) };
         let r = d.0.create_texture_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
         unsafe { out(resource, CsResource(r)) }
@@ -390,6 +392,7 @@ pub struct CsResourceInfo {
     pub tile_width: u32,
     pub tile_height: u32,
     pub tile_depth: u32,
+    pub mips: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -416,6 +419,7 @@ pub unsafe extern "C" fn cs_resource_info(resource: *const CsResource, info: *mu
             tile_width: t.tile_width,
             tile_height: t.tile_height,
             tile_depth: t.tile_depth,
+            mips: i.mips(),
         };
         Ok(())
     })
@@ -495,6 +499,8 @@ pub struct CsCopyRegion {
     pub dst_z: u32,
     pub src_slice: u32,
     pub dst_slice: u32,
+    pub src_mip: u32,
+    pub dst_mip: u32,
 }
 
 /// GPU copy; `region` may be NULL (whole resource).
@@ -518,6 +524,8 @@ pub unsafe extern "C" fn cs_resource_copy_to(src: *const CsResource, dst: *const
                 dst_z: r.dst_z,
                 src_slice: r.src_slice,
                 dst_slice: r.dst_slice,
+                src_mip: r.src_mip,
+                dst_mip: r.dst_mip,
             },
             None => cs::CopyRegion::default(),
         };
@@ -921,6 +929,8 @@ pub unsafe extern "C" fn cs_resource_copy_to_submit(src: *const CsResource, dst:
                 dst_z: r.dst_z,
                 src_slice: r.src_slice,
                 dst_slice: r.dst_slice,
+                src_mip: r.src_mip,
+                dst_mip: r.dst_mip,
             },
             None => cs::CopyRegion::default(),
         };
@@ -1420,6 +1430,79 @@ pub unsafe extern "C" fn cs_rasterizer_draw_indirect(
             r.0.draw_indirect(indirect, push).check()
         } else {
             let f = r.0.draw_indirect_submit(indirect, push).check()?;
+            unsafe { out(fence, CsFence(f)) }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mipmaps
+
+/// Row pitch and size of mip level `mip` when copied to a buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_mip_layout(resource: *const CsResource, mip: u32, row_pitch: *mut u32, size: *mut u64) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        if mip >= r.0.mips() {
+            return Err(set_error(CS_ERROR_VALUE, format!("invalid mip level {mip} (the resource has {})", r.0.mips())));
+        }
+        unsafe {
+            if let Some(p) = row_pitch.as_mut() {
+                *p = r.0.mip_row_pitch(mip);
+            }
+            if let Some(s) = size.as_mut() {
+                *s = r.0.mip_size(mip);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A view of mip level `mip` of a texture (to bind as SRV, UAV or render target); free it with
+/// `cs_resource_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_mip_view(resource: *const CsResource, mip: u32, view: *mut *mut CsResource) -> i32 {
+    guard(|| {
+        let v = unsafe { obj(resource)? }.0.mip_view(mip).check()?;
+        unsafe { out(view, CsResource(v)) }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batched tile mappings
+
+/// Map (or unmap, NULL heap) `count` tiles of a sparse resource in one queue operation:
+/// arrays of x, y, z, slice, heap and heap byte offset. With `fence` NULL it waits, otherwise
+/// it returns a fence.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_resource_bind_tiles(
+    resource: *const CsResource,
+    count: u32,
+    xs: *const u32,
+    ys: *const u32,
+    zs: *const u32,
+    slices: *const u32,
+    heaps: *const *const CsHeap,
+    offsets: *const u64,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let n = count as usize;
+        if n > 0 && (xs.is_null() || ys.is_null() || zs.is_null() || slices.is_null() || heaps.is_null() || offsets.is_null()) {
+            return Err(set_error(CS_ERROR_VALUE, "unexpected NULL tile array".into()));
+        }
+        let at = |p: *const u32, i: usize| unsafe { *p.add(i) };
+        let mut tiles = Vec::with_capacity(n);
+        for i in 0..n {
+            let heap = unsafe { *heaps.add(i) };
+            let heap = if heap.is_null() { None } else { Some((&unsafe { obj(heap)? }.0, unsafe { *offsets.add(i) })) };
+            tiles.push(cs::TileMapping { x: at(xs, i), y: at(ys, i), z: at(zs, i), slice: at(slices, i), heap });
+        }
+        if fence.is_null() {
+            r.0.bind_tiles(&tiles).check()
+        } else {
+            let f = r.0.bind_tiles_submit(&tiles).check()?;
             unsafe { out(fence, CsFence(f)) }
         }
     })

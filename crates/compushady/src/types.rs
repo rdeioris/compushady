@@ -125,21 +125,46 @@ pub struct TextureDesc {
     pub slices: u32,
     pub format: Format,
     pub sparse: bool,
+    /// Mip levels (1: no mipmaps). Level `m` is `max(1, size >> m)` in each dimension.
+    pub mips: u32,
 }
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1 }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1 }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1 }
     }
     pub fn with_slices(mut self, slices: u32) -> Self {
         self.slices = slices;
         self
+    }
+    /// `mips` mip levels; 0 means the full chain down to 1x1(x1).
+    pub fn with_mips(mut self, mips: u32) -> Self {
+        self.mips = if mips == 0 { self.max_mips() } else { mips };
+        self
+    }
+    /// Levels of the full mip chain of this size.
+    pub fn max_mips(&self) -> u32 {
+        let largest = match self.dimension {
+            TextureDimension::D1 => self.width,
+            TextureDimension::D2 => self.width.max(self.height),
+            TextureDimension::D3 => self.width.max(self.height).max(self.depth),
+        };
+        32 - largest.max(1).leading_zeros()
+    }
+    /// Size of mip level `mip`: `[width, height, depth]`.
+    pub fn mip_extent(&self, mip: u32) -> [u32; 3] {
+        let level = |v: u32| (v >> mip).max(1);
+        match self.dimension {
+            TextureDimension::D1 => [level(self.width), 1, 1],
+            TextureDimension::D2 => [level(self.width), level(self.height), 1],
+            TextureDimension::D3 => [level(self.width), level(self.height), level(self.depth)],
+        }
     }
 }
 
@@ -169,6 +194,10 @@ pub struct CopyRegion {
     pub dst_z: u32,
     pub src_slice: u32,
     pub dst_slice: u32,
+    /// Mip level of a source texture.
+    pub src_mip: u32,
+    /// Mip level of a destination texture.
+    pub dst_mip: u32,
 }
 
 /// A compiled shader ready for a backend.

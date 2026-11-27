@@ -173,6 +173,9 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
 #[derive(Default)]
 struct Inflight {
     value: u64,
+    /// Timeline value of the last asynchronous sparse binding: sparse bindings are not ordered
+    /// with queue submissions, so the next submission waits for it.
+    sparse_wait: Option<u64>,
     pending: Vec<(u64, vk::CommandBuffer)>,
     free: Vec<vk::CommandBuffer>,
 }
@@ -574,16 +577,58 @@ impl Logical {
         }
         let value = inflight.value + 1;
         let signal_values = [value];
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
+        let wait_values: Vec<u64> = inflight.sparse_wait.into_iter().collect();
+        let wait_semaphores: Vec<vk::Semaphore> = wait_values.iter().map(|_| timeline).collect();
+        let wait_stages: Vec<vk::PipelineStageFlags> = wait_values.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
         let semaphores = [timeline];
         let cmds = [cmd];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cmds).signal_semaphores(&semaphores).push_next(&mut timeline_info)];
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(&cmds)
+            .signal_semaphores(&semaphores)
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .push_next(&mut timeline_info)];
         if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
             inflight.free.push(cmd);
             return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
         }
         inflight.value = value;
+        inflight.sparse_wait = None;
         inflight.pending.push((value, cmd));
+        Ok(value)
+    }
+
+    /// Sparse binding ordered after the work already submitted and before the work submitted
+    /// later (through the timeline); returns its timeline value. Without timeline semaphores
+    /// it runs synchronously (value 0).
+    pub fn bind_sparse_async(&self, buffer_binds: &[vk::SparseBufferMemoryBindInfo<'_>], image_binds: &[vk::SparseImageMemoryBindInfo<'_>]) -> Result<u64> {
+        let _pool = self.cmd.lock().unwrap();
+        let d = &self.device;
+        let Some(timeline) = self.timeline else {
+            let info = [vk::BindSparseInfo::default().buffer_binds(buffer_binds).image_binds(image_binds)];
+            unsafe {
+                d.queue_bind_sparse(self.queue, &info, self.fence).map_err(vkerr)?;
+                d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
+                d.reset_fences(&[self.fence]).map_err(vkerr)?;
+            }
+            return Ok(0);
+        };
+        let mut inflight = self.inflight.lock().unwrap();
+        let value = inflight.value + 1;
+        let wait_values = [inflight.value];
+        let signal_values = [value];
+        let semaphores = [timeline];
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+        let info = [vk::BindSparseInfo::default()
+            .wait_semaphores(&semaphores)
+            .buffer_binds(buffer_binds)
+            .image_binds(image_binds)
+            .signal_semaphores(&semaphores)
+            .push_next(&mut timeline_info)];
+        unsafe { d.queue_bind_sparse(self.queue, &info, vk::Fence::null()) }.map_err(|e| Error::Backend(format!("unable to bind sparse memory: {e}")))?;
+        inflight.value = value;
+        inflight.sparse_wait = Some(value);
         Ok(value)
     }
 

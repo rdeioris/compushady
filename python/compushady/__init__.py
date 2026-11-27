@@ -133,6 +133,8 @@ class Resource:
         dst_z=0,
         src_slice=0,
         dst_slice=0,
+        src_mip=0,
+        dst_mip=0,
     ):
         self.handle.copy_to(
             destination.handle,
@@ -150,6 +152,8 @@ class Resource:
             dst_z,
             src_slice,
             dst_slice,
+            src_mip,
+            dst_mip,
         )
 
     def copy_to_submit(self, destination, **kwargs):
@@ -180,6 +184,50 @@ class Resource:
         self.handle.bind_tile(
             x, y, z, heap.handle if heap else None, heap_offset, slice
         )
+
+    @property
+    def mips(self):
+        return self.handle.mips
+
+    def get_mip_row_pitch(self, mip):
+        """Row pitch of mip level ``mip`` in a buffer (``copy_to`` with ``src_mip``/``dst_mip``)."""
+        return self.handle.mip_layout(mip)[0]
+
+    def get_mip_size(self, mip):
+        """Bytes of mip level ``mip`` (of one slice) in a buffer."""
+        return self.handle.mip_layout(mip)[1]
+
+    def mip_view(self, mip):
+        """A view of mip level ``mip`` to bind as SRV, UAV or render target (for example to
+        generate the chain with a compute shader). Views cannot be copied."""
+        view = self.__class__.__new__(self.__class__)
+        view.device = getattr(self, "device", None)
+        view.heap = None
+        view.handle = self.handle.mip_view(mip)
+        view._parent = self
+        return view
+
+    def bind_tiles(self, tiles):
+        """Map (or unmap) many tiles in one queue operation and wait: ``tiles`` is a list of
+        ``(x, y, z, heap)`` or ``(x, y, z, heap, heap_offset, slice)``, heap None to unmap."""
+        self.handle.bind_tiles(self._tiles(tiles))
+
+    def bind_tiles_submit(self, tiles):
+        """``bind_tiles`` without waiting; returns a ``Fence``. Work submitted later is ordered
+        after the mappings."""
+        return self.handle.bind_tiles(self._tiles(tiles), submit=True)
+
+    async def bind_tiles_async(self, tiles):
+        await self.bind_tiles_submit(tiles)
+
+    @staticmethod
+    def _tiles(tiles):
+        out = []
+        for t in tiles:
+            t = tuple(t) + (0, 0)[max(0, len(t) - 4) :]
+            x, y, z, heap, heap_offset, slice = t[:6]
+            out.append((x, y, z, heap.handle if heap is not None else None, heap_offset, slice))
+        return out
 
     @property
     def tiles_x(self):
@@ -258,11 +306,14 @@ class Texture1D(Resource):
         slices=1,
         sparse=False,
         device=None,
+        mips=1,
     ):
         self.device = device if device else get_current_device()
         self.heap = heap
+        if mips == 0:
+            mips = width.bit_length()
         self.handle = self.device.create_texture1d(
-            width, format, heap.handle if heap else None, heap_offset, slices, sparse
+            width, format, heap.handle if heap else None, heap_offset, slices, sparse, mips
         )
 
     @property
@@ -289,9 +340,13 @@ class Texture2D(Resource):
         slices=1,
         sparse=False,
         device=None,
+        mips=1,
     ):
+        """``mips``: mip levels (0 for the whole chain down to 1x1)."""
         self.device = device if device else get_current_device()
         self.heap = heap
+        if mips == 0:
+            mips = max(width, height).bit_length()
         self.handle = self.device.create_texture2d(
             width,
             height,
@@ -300,6 +355,7 @@ class Texture2D(Resource):
             heap_offset,
             slices,
             sparse,
+            mips,
         )
 
     @property
@@ -330,9 +386,12 @@ class Texture3D(Resource):
         heap_offset=0,
         sparse=False,
         device=None,
+        mips=1,
     ):
         self.device = device if device else get_current_device()
         self.heap = heap
+        if mips == 0:
+            mips = max(width, height, depth).bit_length()
         self.handle = self.device.create_texture3d(
             width,
             height,
@@ -341,6 +400,7 @@ class Texture3D(Resource):
             heap.handle if heap else None,
             heap_offset,
             sparse,
+            mips,
         )
 
     @property

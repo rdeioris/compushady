@@ -52,6 +52,8 @@ pub struct MetalResource {
     pub(crate) texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     info: ResourceInfo,
     _heap: Option<Arc<dyn HeapImpl>>,
+    /// Set on mip views: the level they show and the texture they view (kept alive).
+    view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
 }
 
 unsafe impl Send for MetalResource {}
@@ -124,6 +126,7 @@ impl MetalResource {
             texture,
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size, row_pitch: 0, heap_type: desc.heap_type },
             _heap: heap_keep,
+            view_of: None,
         })
     }
 
@@ -152,7 +155,7 @@ impl MetalResource {
             tdesc.setHeight(desc.height as usize);
             tdesc.setDepth(desc.depth as usize);
             tdesc.setArrayLength(desc.slices as usize);
-            tdesc.setMipmapLevelCount(1);
+            tdesc.setMipmapLevelCount(desc.mips.max(1) as usize);
         }
         tdesc.setStorageMode(MTLStorageMode::Private);
         // Every color texture can be a Rasterizer render target.
@@ -194,6 +197,7 @@ impl MetalResource {
             texture: Some(texture),
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size, row_pitch, heap_type: HeapType::Default },
             _heap: heap_keep,
+            view_of: None,
         })
     }
 
@@ -225,6 +229,41 @@ impl ResourceImpl for MetalResource {
         self.copy_to_submit(dst, copy)?.wait()
     }
 
+    fn is_view(&self) -> bool {
+        self.view_of.is_some()
+    }
+
+    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
+        let (Some(t), Some(texture)) = (self.info.texture, self.texture.as_ref()) else {
+            return Err(Error::Value("mip views are views of textures".into()));
+        };
+        let view = unsafe {
+            texture.newTextureViewWithPixelFormat_textureType_levels_slices(
+                texture.pixelFormat(),
+                texture.textureType(),
+                objc2_foundation::NSRange::new(mip as usize, 1),
+                objc2_foundation::NSRange::new(0, texture.arrayLength()),
+            )
+        }
+        .ok_or_else(|| Error::Backend("unable to create a Metal texture view".into()))?;
+        let [width, height, depth] = t.mip_extent(mip);
+        Ok(Arc::new(MetalResource {
+            gpu: self.gpu.clone(),
+            buffer: None,
+            texture: Some(view),
+            info: ResourceInfo {
+                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
+                buffer: None,
+                size: self.info.mip_size(mip, 1),
+                heap_size: 0,
+                row_pitch: self.info.mip_row_pitch(mip, 1),
+                heap_type: HeapType::Default,
+            },
+            _heap: None,
+            view_of: Some((mip, this.clone())),
+        }))
+    }
+
     fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
         let dst = dst.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
         let copy = *copy;
@@ -241,46 +280,46 @@ impl ResourceImpl for MetalResource {
                             size as usize,
                         );
                     }
-                    ResolvedCopy::BufferToTexture { src_offset, dst_slice } => {
-                        let t = dst.info.texture.unwrap();
-                        let depth = if t.dimension == TextureDimension::D3 { t.depth } else { 1 };
+                    ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip } => {
+                        let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
+                        let pitch = dst.info.mip_row_pitch(dst_mip, 1) as usize;
                         blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                             self.buffer.as_ref().unwrap(),
                             src_offset as usize,
-                            dst.info.row_pitch as usize,
-                            dst.info.row_pitch as usize * t.height as usize,
-                            size3(t.width, t.height, depth),
+                            pitch,
+                            pitch * h as usize,
+                            size3(w, h, depth),
                             dst.texture.as_ref().unwrap(),
                             dst_slice as usize,
-                            0,
+                            dst_mip as usize,
                             origin([0, 0, 0]),
                         );
                     }
-                    ResolvedCopy::TextureToBuffer { dst_offset, src_slice } => {
-                        let t = self.info.texture.unwrap();
-                        let depth = if t.dimension == TextureDimension::D3 { t.depth } else { 1 };
+                    ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip } => {
+                        let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
+                        let pitch = self.info.mip_row_pitch(src_mip, 1) as usize;
                         blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                             self.texture.as_ref().unwrap(),
                             src_slice as usize,
-                            0,
+                            src_mip as usize,
                             origin([0, 0, 0]),
-                            size3(t.width, t.height, depth),
+                            size3(w, h, depth),
                             dst.buffer.as_ref().unwrap(),
                             dst_offset as usize,
-                            self.info.row_pitch as usize,
-                            self.info.row_pitch as usize * t.height as usize,
+                            pitch,
+                            pitch * h as usize,
                         );
                     }
-                    ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice } => {
+                    ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip } => {
                         blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                             self.texture.as_ref().unwrap(),
                             src_slice as usize,
-                            0,
+                            src_mip as usize,
                             origin(src),
                             size3(extent[0], extent[1], extent[2]),
                             dst.texture.as_ref().unwrap(),
                             dst_slice as usize,
-                            0,
+                            dst_mip as usize,
                             origin(at),
                         );
                     }

@@ -185,6 +185,28 @@ impl ResourceInfo {
     pub fn slices(&self) -> u32 {
         self.texture.map_or(1, |t| t.slices)
     }
+    /// Mip levels (1 for buffers).
+    pub fn mips(&self) -> u32 {
+        self.texture.map_or(1, |t| t.mips.max(1))
+    }
+    /// Row pitch of mip level `mip` in a buffer (for copies), rows aligned to `align` bytes
+    /// ([`ResourceImpl::row_alignment`]).
+    pub fn mip_row_pitch(&self, mip: u32, align: u32) -> u32 {
+        let Some(t) = self.texture else { return self.row_pitch };
+        if mip == 0 {
+            return self.row_pitch;
+        }
+        (t.mip_extent(mip)[0] * t.format.pixel_size().unwrap_or(4)).next_multiple_of(align.max(1))
+    }
+    /// Bytes of mip level `mip` of one slice in a buffer (for copies).
+    pub fn mip_size(&self, mip: u32, align: u32) -> u64 {
+        let Some(t) = self.texture else { return self.size };
+        if mip == 0 {
+            return self.size;
+        }
+        let [w, h, d] = t.mip_extent(mip);
+        crate::copy::size_by_pitch(self.mip_row_pitch(mip, align) as u64, w as u64, h as u64, d as u64, t.format.pixel_size().unwrap_or(4) as u64)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,6 +243,19 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     /// Run a validated copy.
     fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()>;
+    /// A texture view of one mip level (`this` is this resource, to keep it alive), to bind
+    /// as an SRV, UAV or render target. Its info describes that level.
+    fn mip_view(&self, _this: &Arc<dyn ResourceImpl>, _mip: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported("mip views on this backend".into()))
+    }
+    /// Alignment of texture rows in buffers (copies): 256 on D3D12 and wgpu, 1 elsewhere.
+    fn row_alignment(&self) -> u32 {
+        1
+    }
+    /// True for views ([`mip_view`](Self::mip_view)): they cannot be copied or tiled.
+    fn is_view(&self) -> bool {
+        false
+    }
     /// Queue a validated copy without waiting for it. The default runs it synchronously.
     fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
         self.copy_to(dst, copy)?;
@@ -231,6 +266,14 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     fn bind_tile(&self, _x: u32, _y: u32, _z: u32, _heap: Option<(&Arc<dyn HeapImpl>, u64)>, _slice: u32) -> Result<()> {
         Err(crate::Error::Unsupported("sparse resources".into()))
+    }
+    /// Map (or unmap) many tiles in one queue operation, ordered after the work already
+    /// submitted and before the work submitted later. The default maps them one at a time.
+    fn bind_tiles_submit(&self, tiles: &[TileMappingImpl<'_>]) -> Result<Arc<dyn FenceImpl>> {
+        for t in tiles {
+            self.bind_tile(t.x, t.y, t.z, t.heap, t.slice)?;
+        }
+        Ok(Arc::new(SignaledFence))
     }
     fn is_acceleration_structure(&self) -> bool {
         false
@@ -352,6 +395,16 @@ pub trait FenceImpl: Send + Sync {
     fn register_waker(&self, _waker: &Waker) -> bool {
         false
     }
+}
+
+/// One tile of a sparse resource and the heap memory (heap, byte offset) to back it, or `None`
+/// to unmap it.
+pub struct TileMappingImpl<'a> {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub slice: u32,
+    pub heap: Option<(&'a Arc<dyn HeapImpl>, u64)>,
 }
 
 /// A fence for work that already completed.

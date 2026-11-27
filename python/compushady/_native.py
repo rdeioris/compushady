@@ -100,6 +100,7 @@ class _ResourceInfo(ctypes.Structure):
         ("tile_width", ctypes.c_uint32),
         ("tile_height", ctypes.c_uint32),
         ("tile_depth", ctypes.c_uint32),
+        ("mips", ctypes.c_uint32),
     ]
 
 
@@ -119,6 +120,8 @@ class _CopyRegion(ctypes.Structure):
         ("dst_z", ctypes.c_uint32),
         ("src_slice", ctypes.c_uint32),
         ("dst_slice", ctypes.c_uint32),
+        ("src_mip", ctypes.c_uint32),
+        ("dst_mip", ctypes.c_uint32),
     ]
 
 
@@ -149,7 +152,13 @@ _sig("cs_device_create_heap", [_vp, _u32, _u64, _out])
 _sig("cs_heap_info", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
 _sig("cs_heap_free", [_vp], None)
 _sig("cs_device_create_buffer", [_vp, _u32, _u64, _u32, _u32, _vp, _u64, _u32, _out])
-_sig("cs_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u32, _vp, _u64, _u32, _out])
+_sig("cs_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u32, _vp, _u64, _u32, _u32, _out])
+_sig("cs_resource_mip_layout", [_vp, _u32, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
+_sig("cs_resource_mip_view", [_vp, _u32, _out])
+_sig(
+    "cs_resource_bind_tiles",
+    [_vp, _u32] + [ctypes.POINTER(_u32)] * 4 + [ctypes.POINTER(_vp), ctypes.POINTER(_u64), _vp],
+)
 _sig("cs_resource_free", [_vp], None)
 _sig("cs_resource_info", [_vp, ctypes.POINTER(_ResourceInfo)])
 _sig("cs_resource_upload", [_vp, _vp, _usize, _u64])
@@ -401,7 +410,7 @@ class Device(_Handle):
         )
         return Resource(handle, heap)
 
-    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse):
+    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1):
         handle = _create(
             _lib.cs_device_create_texture,
             self,
@@ -414,17 +423,18 @@ class Device(_Handle):
             heap,
             heap_offset,
             1 if sparse else 0,
+            mips,
         )
         return Resource(handle, heap)
 
-    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False):
-        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse)
+    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1):
+        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips)
 
-    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False):
-        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse)
+    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1):
+        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips)
 
-    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False):
-        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse)
+    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1):
+        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse, mips)
 
     def create_sampler(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag):
         return Sampler(
@@ -673,9 +683,11 @@ class Resource(_Handle):
         dst_z=0,
         src_slice=0,
         dst_slice=0,
+        src_mip=0,
+        dst_mip=0,
     ):
         region = _CopyRegion(
-            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
         )
         _check(_lib.cs_resource_copy_to(self, destination, ctypes.byref(region)))
 
@@ -696,14 +708,41 @@ class Resource(_Handle):
         dst_z=0,
         src_slice=0,
         dst_slice=0,
+        src_mip=0,
+        dst_mip=0,
     ):
         region = _CopyRegion(
-            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
         )
         return Fence(_create(_lib.cs_resource_copy_to_submit, self, destination, ctypes.byref(region)))
 
     def bind_tile(self, x, y, z, heap=None, heap_offset=0, slice=0):
         _check(_lib.cs_resource_bind_tile(self, x, y, z, heap, heap_offset, slice))
+
+    def bind_tiles(self, tiles, submit=False):
+        """``tiles``: (x, y, z, heap or None, heap_offset, slice) tuples."""
+        count = len(tiles)
+        arrays = [(_u32 * max(count, 1))(*[t[i] for t in tiles]) for i in (0, 1, 2, 5)]
+        heaps = (_vp * max(count, 1))(*[t[3]._as_parameter_ if t[3] is not None else None for t in tiles])
+        offsets = (_u64 * max(count, 1))(*[t[4] for t in tiles])
+        fence = _vp()
+        _check(
+            _lib.cs_resource_bind_tiles(
+                self, count, arrays[0], arrays[1], arrays[2], arrays[3], heaps, offsets, ctypes.byref(fence) if submit else None
+            )
+        )
+        if submit:
+            return Fence(fence.value)
+
+    def mip_layout(self, mip):
+        row_pitch, size = _u32(), _u64()
+        _check(_lib.cs_resource_mip_layout(self, mip, ctypes.byref(row_pitch), ctypes.byref(size)))
+        return row_pitch.value, size.value
+
+    def mip_view(self, mip):
+        view = Resource(_create(_lib.cs_resource_mip_view, self, mip))
+        view._parent = self
+        return view
 
 
 class Compute(_Handle):

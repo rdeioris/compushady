@@ -329,6 +329,8 @@ fn copy_region(r: &[f64]) -> cs::CopyRegion {
         dst_z: v(11) as u32,
         src_slice: v(12) as u32,
         dst_slice: v(13) as u32,
+        src_mip: v(14) as u32,
+        dst_mip: v(15) as u32,
     }
 }
 

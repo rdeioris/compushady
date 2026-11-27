@@ -8,20 +8,32 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedCopy {
     BufferToBuffer { size: u64, src_offset: u64, dst_offset: u64 },
-    BufferToTexture { src_offset: u64, dst_slice: u32 },
-    TextureToBuffer { dst_offset: u64, src_slice: u32 },
+    BufferToTexture { src_offset: u64, dst_slice: u32, dst_mip: u32 },
+    TextureToBuffer { dst_offset: u64, src_slice: u32, src_mip: u32 },
     TextureToTexture {
         src: [u32; 3],
         dst: [u32; 3],
         extent: [u32; 3],
         src_slice: u32,
         dst_slice: u32,
+        src_mip: u32,
+        dst_mip: u32,
     },
 }
 
 /// Port of `compushady_check_copy_to` (legacy `common.cpp`), same rules and defaults.
-pub fn resolve_copy(src: &ResourceInfo, dst: &ResourceInfo, r: &CopyRegion) -> Result<ResolvedCopy> {
-    let size = if r.size == 0 { src.size } else { r.size };
+/// `src_align`/`dst_align`: row alignment of each resource's backend in buffers (mip layouts).
+pub fn resolve_copy(src: &ResourceInfo, src_align: u32, dst: &ResourceInfo, dst_align: u32, r: &CopyRegion) -> Result<ResolvedCopy> {
+    if r.src_mip >= src.mips() || r.dst_mip >= dst.mips() {
+        return Err(Error::Value(format!("invalid mip level (src_mip: {}, src mips: {}, dst_mip: {}, dst mips: {})", r.src_mip, src.mips(), r.dst_mip, dst.mips())));
+    }
+    let size = if r.size != 0 {
+        r.size
+    } else if src.is_buffer() {
+        src.size
+    } else {
+        src.mip_size(r.src_mip, src_align)
+    };
     match (src.is_buffer(), dst.is_buffer()) {
         (true, true) => {
             if r.src_offset + size > src.size || r.dst_offset + size > dst.size {
@@ -33,33 +45,35 @@ pub fn resolve_copy(src: &ResourceInfo, dst: &ResourceInfo, r: &CopyRegion) -> R
             Ok(ResolvedCopy::BufferToBuffer { size, src_offset: r.src_offset, dst_offset: r.dst_offset })
         }
         (true, false) => {
-            if r.src_offset + size > src.size || size < dst.size || r.dst_slice >= dst.slices() {
+            if r.src_offset + size > src.size || size < dst.mip_size(r.dst_mip, dst_align) || r.dst_slice >= dst.slices() {
                 return Err(Error::Value(format!(
                     "Resource requested size to copy ({size}) is out of bounds (src_size: {}, src_offset: {}, dst_size: {}, dst_width: {}, dst_height: {}, dst_depth: {} dst_slices: {})",
                     src.size, r.src_offset, dst.size, dst.width(), dst.height(), dst.depth(), dst.slices()
                 )));
             }
-            Ok(ResolvedCopy::BufferToTexture { src_offset: r.src_offset, dst_slice: r.dst_slice })
+            Ok(ResolvedCopy::BufferToTexture { src_offset: r.src_offset, dst_slice: r.dst_slice, dst_mip: r.dst_mip })
         }
         (false, true) => {
-            if r.dst_offset + size > dst.size || size < src.size || r.src_slice >= src.slices() {
+            if r.dst_offset + size > dst.size || size < src.mip_size(r.src_mip, src_align) || r.src_slice >= src.slices() {
                 return Err(Error::Value(format!(
                     "Resource requested size to copy ({size}) is out of bounds (dst_size: {}, dst_offset: {}, src_size: {}, src_width: {}, src_height: {}, src_depth: {} src_slices: {})",
                     dst.size, r.dst_offset, src.size, src.width(), src.height(), src.depth(), src.slices()
                 )));
             }
-            Ok(ResolvedCopy::TextureToBuffer { dst_offset: r.dst_offset, src_slice: r.src_slice })
+            Ok(ResolvedCopy::TextureToBuffer { dst_offset: r.dst_offset, src_slice: r.src_slice, src_mip: r.src_mip })
         }
         (false, false) => {
-            let width = if r.width == 0 { src.width() } else { r.width };
-            let height = if r.height == 0 { src.height() } else { r.height };
-            let depth = if r.depth == 0 { src.depth() } else { r.depth };
-            if r.src_x + width > src.width()
-                || r.src_y + height > src.height()
-                || r.src_z + depth > src.depth()
-                || r.dst_x + width > dst.width()
-                || r.dst_y + height > dst.height()
-                || r.dst_z + depth > dst.depth()
+            let [sw, sh, sd] = src.texture.unwrap().mip_extent(r.src_mip);
+            let [dw, dh, dd] = dst.texture.unwrap().mip_extent(r.dst_mip);
+            let width = if r.width == 0 { sw } else { r.width };
+            let height = if r.height == 0 { sh } else { r.height };
+            let depth = if r.depth == 0 { sd } else { r.depth };
+            if r.src_x + width > sw
+                || r.src_y + height > sh
+                || r.src_z + depth > sd
+                || r.dst_x + width > dw
+                || r.dst_y + height > dh
+                || r.dst_z + depth > dd
                 || r.src_slice >= src.slices()
                 || r.dst_slice >= dst.slices()
             {
@@ -74,6 +88,8 @@ pub fn resolve_copy(src: &ResourceInfo, dst: &ResourceInfo, r: &CopyRegion) -> R
                 extent: [width, height, depth],
                 src_slice: r.src_slice,
                 dst_slice: r.dst_slice,
+                src_mip: r.src_mip,
+                dst_mip: r.dst_mip,
             })
         }
     }
@@ -124,14 +140,14 @@ mod tests {
 
     #[test]
     fn buffer_copy_defaults_to_source_size() {
-        let c = resolve_copy(&buffer(8), &buffer(8), &CopyRegion::default()).unwrap();
+        let c = resolve_copy(&buffer(8), 1, &buffer(8), 1, &CopyRegion::default()).unwrap();
         assert_eq!(c, ResolvedCopy::BufferToBuffer { size: 8, src_offset: 0, dst_offset: 0 });
     }
 
     #[test]
     fn buffer_copy_out_of_bounds() {
         let r = CopyRegion { size: 16, ..Default::default() };
-        assert!(resolve_copy(&buffer(8), &buffer(32), &r).is_err());
+        assert!(resolve_copy(&buffer(8), 1, &buffer(32), 1, &r).is_err());
     }
 
     #[test]
