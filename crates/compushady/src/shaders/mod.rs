@@ -226,14 +226,17 @@ pub fn compile_hlsl(source: &str, entry_point: &str, profile: &str, binary_type:
             // Ray tracing libraries on Metal: kept as HLSL, the RayTracer rewrites them.
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl if profile.starts_with("lib_") => return Ok(rt_emulation::library_blob(source, profile)),
-            // MSL output exists for compute, vertex and pixel shaders (Metal Rasterizer), GLSL for
-            // compute shaders only: other stages would fail deep in SPIRV-Cross with a confusing
-            // message.
+            // MSL output exists for compute, vertex, pixel, amplification and mesh shaders (Metal
+            // Rasterizer), GLSL for compute shaders only: other stages would fail deep in
+            // SPIRV-Cross with a confusing message.
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl | ShaderBinaryType::Glsl
-                if !(profile.starts_with("cs_") || (binary_type == ShaderBinaryType::Msl && (profile.starts_with("vs_") || profile.starts_with("ps_")))) =>
+                if !(profile.starts_with("cs_")
+                    || (binary_type == ShaderBinaryType::Msl && ["vs_", "ps_", "as_", "ms_"].iter().any(|p| profile.starts_with(p)))) =>
             {
-                return Err(Error::Unsupported(format!("HLSL {profile} shaders for {binary_type:?} (compute shaders, and vertex/pixel shaders for MSL)")));
+                return Err(Error::Unsupported(format!(
+                    "HLSL {profile} shaders for {binary_type:?} (compute shaders, and vertex/pixel/amplification/mesh shaders for MSL)"
+                )));
             }
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {

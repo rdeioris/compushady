@@ -63,10 +63,16 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     let ray_query = resources.resources_for_type(ResourceType::AccelerationStructure).map_err(err)?.next().is_some();
     found.sort_by_key(|(b, _)| *b);
     let entries: Vec<(String, spirv::ExecutionModel)> = compiler.entry_points().map_err(err)?.map(|e| (e.name.to_string(), e.execution_model)).collect();
-    let (name, model) = [spirv::ExecutionModel::GLCompute, spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Fragment]
-        .iter()
-        .find_map(|m| entries.iter().find(|(_, em)| em == m).cloned())
-        .ok_or_else(|| Error::Compiler("no compute, vertex or pixel entry point in the SPIR-V".into()))?;
+    let (name, model) = [
+        spirv::ExecutionModel::GLCompute,
+        spirv::ExecutionModel::Vertex,
+        spirv::ExecutionModel::Fragment,
+        spirv::ExecutionModel::TaskEXT,
+        spirv::ExecutionModel::MeshEXT,
+    ]
+    .iter()
+    .find_map(|m| entries.iter().find(|(_, em)| em == m).cloned())
+    .ok_or_else(|| Error::Compiler("no compute, vertex, pixel, amplification or mesh entry point in the SPIR-V".into()))?;
     if model != spirv::ExecutionModel::GLCompute {
         return graphics_msl(compiler, found, has_push, ray_query, &name, model);
     }
@@ -122,8 +128,9 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     Ok((msl, entry, workgroup))
 }
 
-/// Vertex/pixel shaders: fixed slots per class (`backend::msl_graphics`), so the two stages of a
-/// Rasterizer agree.
+/// Vertex/pixel (and object/mesh) shaders: fixed slots per class (`backend::msl_graphics`), so the
+/// stages of a Rasterizer agree. Object and mesh shaders need MSL 3 and report their threadgroup
+/// size (Metal takes it at draw time).
 fn graphics_msl(
     mut compiler: Compiler<Msl>,
     found: Vec<(u32, Kind)>,
@@ -168,8 +175,23 @@ fn graphics_msl(
         let target = BindTarget { buffer: slots::PUSH_CONSTANTS, texture: 0, sampler: 0, count: None };
         compiler.add_resource_binding(model, ResourceBinding::PushConstantBuffer, &target).map_err(err)?;
     }
+    let mesh = matches!(model, spirv::ExecutionModel::TaskEXT | spirv::ExecutionModel::MeshEXT);
+    let workgroup = if mesh {
+        match compiler.execution_mode_arguments(spirv::ExecutionMode::LocalSize).map_err(err)? {
+            Some(ExecutionModeArguments::LocalSize { x, y, z }) => [x, y, z],
+            _ => [1, 1, 1],
+        }
+    } else {
+        [0; 3]
+    };
     let mut options = Msl::options();
-    options.version = if ray_query { MslVersion::new(2, 4, 0) } else { MslVersion::new(2, 3, 0) };
+    options.version = if mesh {
+        MslVersion::new(3, 0, 0)
+    } else if ray_query {
+        MslVersion::new(2, 4, 0)
+    } else {
+        MslVersion::new(2, 3, 0)
+    };
     options.texture_buffer_native = true;
     let msl = compiler.compile(&options).map_err(err)?;
     let entry = msl.cleansed_entry_point_name(name, model).map_err(err)?.map(|s| s.to_string()).unwrap_or_else(|| name.to_string());
@@ -177,7 +199,7 @@ fn graphics_msl(
     if ray_query {
         msl = mask_user_ids(&msl);
     }
-    Ok((msl, entry, [0; 3]))
+    Ok((msl, entry, workgroup))
 }
 
 /// `q.get_committed_user_instance_id()` -> `(q.get_committed_user_instance_id() & 0xFFFFFFu)`

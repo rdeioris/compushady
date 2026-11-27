@@ -96,6 +96,28 @@ pub struct Capabilities {
     pub raytracing_pipeline: bool,
     /// Graphics pipelines ([`Rasterizer`](crate::Rasterizer)).
     pub rasterizer: bool,
+    /// Mesh pipelines ([`Device::create_mesh_rasterizer`](crate::Device::create_mesh_rasterizer)):
+    /// mesh shaders with optional amplification (task) shaders. Limits in
+    /// [`Device::mesh_shader_limits`](crate::Device::mesh_shader_limits).
+    pub mesh_shader: bool,
+}
+
+/// Limits of mesh pipelines (D3D12: the fixed values of the spec; Vulkan:
+/// `VkPhysicalDeviceMeshShaderPropertiesEXT`; Metal: the feature set tables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshShaderLimits {
+    /// Threads in an amplification or mesh thread group (the smaller of the two).
+    pub max_threads_per_group: u32,
+    pub max_output_vertices: u32,
+    pub max_output_primitives: u32,
+    /// Bytes an amplification shader can pass to its mesh shaders.
+    pub max_payload_size: u32,
+    /// Thread groups per dimension of a `dispatch_mesh`.
+    pub max_groups_per_dimension: [u32; 3],
+    /// Thread groups of a `dispatch_mesh` (x * y * z) and of an amplification group's `DispatchMesh`.
+    pub max_groups_total: u32,
+    /// [`DispatchMeshIndirect::count`](crate::DispatchMeshIndirect::count) is supported.
+    pub indirect_count: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

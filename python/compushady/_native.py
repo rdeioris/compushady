@@ -5,6 +5,7 @@ each call. The classes here mirror the objects of the legacy C extension modules
 (``Device.create_buffer``, resource ``upload``/``readback``/``copy_to``...), which the public
 ``compushady`` package wraps.
 """
+import collections
 import ctypes
 import os
 import platform
@@ -212,6 +213,15 @@ _sig("cs_rasterizer_clear", [_vp, ctypes.POINTER(ctypes.c_float)])
 _sig("cs_rasterizer_clear_submit", [_vp, ctypes.POINTER(ctypes.c_float), _out])
 _sig("cs_rasterizer_bind", [_vp, _u32, _u32, _vp])
 _sig("cs_rasterizer_draw_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
+_sig(
+    "cs_device_create_mesh_rasterizer",
+    [_vp, _vp, _usize, _u32, _cstr, _vp, _vp, _usize, _u32, _cstr, _vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
+    + [ctypes.POINTER(_vp), _u32] * 4
+    + [_u32, _u32, _u32, _u32, _out],
+)
+_sig("cs_device_mesh_shader_limits", [_vp, _vp])
+_sig("cs_rasterizer_dispatch_mesh", [_vp, _u32, _u32, _u32, _vp, _usize, _vp])
+_sig("cs_rasterizer_dispatch_mesh_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
 _sig("cs_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
 _sig("cs_reflect_wgsl", [_cstr, _out])
 _sig("cs_reflect_glsl", [_cstr, _out])
@@ -499,6 +509,61 @@ class Device(_Handle):
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         return rasterizer
 
+    def create_mesh_rasterizer(
+        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0
+    ):
+        """A mesh pipeline: ``amplification`` (may be None), ``ms`` and ``ps`` shader blobs."""
+
+        def blob(shader, with_size):
+            code, length, keep = _readable(shader)
+            binary_type = getattr(shader, "binary_type", None)
+            if binary_type is None:
+                binary_type = self.shader_binary_type
+            entry_point = getattr(shader, "entry_point", None)
+            args = [code, length, binary_type, entry_point.encode("utf8") if entry_point else None]
+            if with_size:
+                workgroup = getattr(shader, "workgroup_size", None) or (0, 0, 0)
+                size = (_u32 * 3)(*workgroup)
+                args.append(size)
+                keep = [keep, size]
+            return args, keep
+
+        def handles(items):
+            items = list(items)
+            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
+            return [ctypes.cast(array, ctypes.POINTER(_vp)), len(items)]
+
+        if amplification:
+            as_args, as_keep = blob(amplification, True)
+        else:
+            as_args, as_keep = [None, 0, 0, None, None], None
+        ms_args, ms_keep = blob(ms, True)
+        ps_args, ps_keep = blob(ps, False)
+        args = as_args + ms_args + ps_args + handles(rtv) + [dsv]
+        args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
+        handle = _create(
+            _lib.cs_device_create_mesh_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless))
+        )
+        rasterizer = Rasterizer(handle)
+        rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
+        return rasterizer
+
+    @property
+    def mesh_shader_limits(self):
+        """Mesh pipeline limits (``MeshShaderLimits``), None without mesh shaders."""
+        limits = _MeshShaderLimitsC()
+        if _lib.cs_device_mesh_shader_limits(self, ctypes.byref(limits)) != 0:
+            return None
+        return MeshShaderLimits(
+            limits.max_threads_per_group,
+            limits.max_output_vertices,
+            limits.max_output_primitives,
+            limits.max_payload_size,
+            tuple(limits.max_groups_per_dimension),
+            limits.max_groups_total,
+            bool(limits.indirect_count),
+        )
+
     def create_blas_triangles(self, vertices, vertex_count, vertex_stride=12, vertex_offset=0, indices=None, index_count=0):
         blas = Blas(
             _create(_lib.cs_device_create_blas_triangles, self, vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count)
@@ -778,8 +843,50 @@ class Compute(_Handle):
         self._bind(2, index, resource)
 
 
+class _MeshShaderLimitsC(ctypes.Structure):
+    _fields_ = [
+        ("max_threads_per_group", _u32),
+        ("max_output_vertices", _u32),
+        ("max_output_primitives", _u32),
+        ("max_payload_size", _u32),
+        ("max_groups_per_dimension", _u32 * 3),
+        ("max_groups_total", _u32),
+        ("indirect_count", _u32),
+    ]
+
+
+MeshShaderLimits = collections.namedtuple(
+    "MeshShaderLimits",
+    [
+        "max_threads_per_group",
+        "max_output_vertices",
+        "max_output_primitives",
+        "max_payload_size",
+        "max_groups_per_dimension",
+        "max_groups_total",
+        "indirect_count",
+    ],
+)
+
+
 class Rasterizer(_Handle):
     _free = _lib.cs_rasterizer_free
+
+    def dispatch_mesh(self, x=1, y=1, z=1, push=None, submit=False):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        fence = _vp()
+        _check(_lib.cs_rasterizer_dispatch_mesh(self, x, y, z, ptr, length, ctypes.byref(fence) if submit else None))
+        return Fence(fence.value) if submit else None
+
+    def dispatch_mesh_indirect(self, args, offset=0, draw_count=1, stride=12, count=None, count_offset=0, push=None, submit=False):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        fence = _vp()
+        _check(
+            _lib.cs_rasterizer_dispatch_mesh_indirect(
+                self, args, offset, draw_count, stride, count, count_offset, ptr, length, ctypes.byref(fence) if submit else None
+            )
+        )
+        return Fence(fence.value) if submit else None
 
     def draw(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")

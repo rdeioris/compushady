@@ -1404,6 +1404,182 @@ pub unsafe extern "C" fn cs_reflect_spirv(code: *const u8, code_len: usize, out_
     guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv(bytes_arg(code, code_len))) })
 }
 
+/// A shader blob with its threadgroup size (`workgroup_size`: 3 x u32, may be NULL; Metal needs
+/// it for amplification and mesh shaders, as for compute).
+unsafe fn blob_with_size(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char, workgroup_size: *const u32) -> Result<cs::ShaderBlob, i32> {
+    let mut blob = unsafe { blob_arg(code, code_len, binary_type, entry_point)? };
+    if !workgroup_size.is_null() {
+        let w = unsafe { slice::from_raw_parts(workgroup_size, 3) };
+        blob.workgroup_size = [w[0], w[1], w[2]];
+    }
+    Ok(blob)
+}
+
+/// Create a mesh pipeline from an optional amplification shader (`as_code` NULL: none), a mesh
+/// shader and a pixel shader blob; targets and bindings as `cs_device_create_rasterizer`. Draw with
+/// `cs_rasterizer_dispatch_mesh`. CS_ERROR_UNSUPPORTED without mesh shaders.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_mesh_rasterizer(
+    device: *const CsDevice,
+    as_code: *const u8,
+    as_len: usize,
+    as_binary_type: u32,
+    as_entry_point: *const c_char,
+    as_workgroup_size: *const u32,
+    ms_code: *const u8,
+    ms_len: usize,
+    ms_binary_type: u32,
+    ms_entry_point: *const c_char,
+    ms_workgroup_size: *const u32,
+    ps_code: *const u8,
+    ps_len: usize,
+    ps_binary_type: u32,
+    ps_entry_point: *const c_char,
+    rtv: *const *const CsResource,
+    rtv_count: u32,
+    dsv: *const CsResource,
+    cbv: *const *const CsResource,
+    cbv_count: u32,
+    srv: *const *const CsResource,
+    srv_count: u32,
+    uav: *const *const CsResource,
+    uav_count: u32,
+    samplers: *const *const CsSampler,
+    samplers_count: u32,
+    push_size: u32,
+    wireframe: u32,
+    ccw: u32,
+    bindless: u32,
+    rasterizer: *mut *mut CsRasterizer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let amplification = if as_code.is_null() {
+            None
+        } else {
+            Some(unsafe { blob_with_size(as_code, as_len, as_binary_type, as_entry_point, as_workgroup_size)? })
+        };
+        let ms = unsafe { blob_with_size(ms_code, ms_len, ms_binary_type, ms_entry_point, ms_workgroup_size)? };
+        let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
+        let rtv: Vec<&cs::Resource> = unsafe { handles(rtv, rtv_count)? }.into_iter().map(|r| &r.0).collect();
+        let dsv = if dsv.is_null() { None } else { Some(&unsafe { obj(dsv)? }.0) };
+        let cbv: Vec<&cs::Resource> = unsafe { handles(cbv, cbv_count)? }.into_iter().map(|r| &r.0).collect();
+        let srv: Vec<&cs::Resource> = unsafe { handles(srv, srv_count)? }.into_iter().map(|r| &r.0).collect();
+        let uav: Vec<&cs::Resource> = unsafe { handles(uav, uav_count)? }.into_iter().map(|r| &r.0).collect();
+        let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
+        let r = d
+            .0
+            .create_mesh_rasterizer(
+                amplification.as_ref().map(|a| a as &dyn cs::ShaderSource),
+                &ms,
+                &ps,
+                cs::RasterizerDesc {
+                    rtv: &rtv,
+                    dsv,
+                    cbv: &cbv,
+                    srv: &srv,
+                    uav: &uav,
+                    samplers: &samplers,
+                    named: &[],
+                    named_samplers: &[],
+                    push_size,
+                    wireframe: wireframe != 0,
+                    ccw: ccw != 0,
+                    bindless,
+                },
+            )
+            .check()?;
+        unsafe { out(rasterizer, CsRasterizer(r)) }
+    })
+}
+
+/// Limits of mesh pipelines (`cs_device_mesh_shader_limits`).
+#[repr(C)]
+pub struct CsMeshShaderLimits {
+    pub max_threads_per_group: u32,
+    pub max_output_vertices: u32,
+    pub max_output_primitives: u32,
+    pub max_payload_size: u32,
+    pub max_groups_per_dimension: [u32; 3],
+    pub max_groups_total: u32,
+    /// 1 when indirect mesh dispatches take a count buffer.
+    pub indirect_count: u32,
+}
+
+/// Mesh pipeline limits of the device; CS_ERROR_UNSUPPORTED without mesh shaders.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_mesh_shader_limits(device: *const CsDevice, limits: *mut CsMeshShaderLimits) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let l = d.0.mesh_shader_limits().ok_or_else(|| set_error(CS_ERROR_UNSUPPORTED, format!("mesh shaders on {}", d.0.info().name)))?;
+        let out = unsafe { limits.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "limits is NULL".into()))?;
+        *out = CsMeshShaderLimits {
+            max_threads_per_group: l.max_threads_per_group,
+            max_output_vertices: l.max_output_vertices,
+            max_output_primitives: l.max_output_primitives,
+            max_payload_size: l.max_payload_size,
+            max_groups_per_dimension: l.max_groups_per_dimension,
+            max_groups_total: l.max_groups_total,
+            indirect_count: l.indirect_count as u32,
+        };
+        Ok(())
+    })
+}
+
+/// Run an `x * y * z` grid of amplification (or mesh) thread groups. `fence` may be NULL: then it waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh(
+    rasterizer: *const CsRasterizer,
+    x: u32,
+    y: u32,
+    z: u32,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let push = unsafe { bytes_arg(push, push_len) };
+        if fence.is_null() {
+            r.0.dispatch_mesh(x, y, z, push).check()
+        } else {
+            let f = r.0.dispatch_mesh_submit(x, y, z, push).check()?;
+            unsafe { out(fence, CsFence(f)) }
+        }
+    })
+}
+
+/// Mesh dispatches with thread group counts in `args` (3 x u32 per dispatch) at `offset`,
+/// `draw_count` of them `stride` bytes apart; `count` (may be NULL) holds the actual number (u32 at
+/// `count_offset`). `fence` may be NULL: then it waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh_indirect(
+    rasterizer: *const CsRasterizer,
+    args: *const CsResource,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+    count: *const CsResource,
+    count_offset: u64,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let a = unsafe { obj(args)? };
+        let c = if count.is_null() { None } else { Some((&unsafe { obj(count)? }.0, count_offset)) };
+        let indirect = cs::DispatchMeshIndirect { args: &a.0, offset, draw_count, stride, count: c };
+        let push = unsafe { bytes_arg(push, push_len) };
+        if fence.is_null() {
+            r.0.dispatch_mesh_indirect(indirect, push).check()
+        } else {
+            let f = r.0.dispatch_mesh_indirect_submit(indirect, push).check()?;
+            unsafe { out(fence, CsFence(f)) }
+        }
+    })
+}
+
 /// Draw with arguments in `args` (4 x u32 per draw: vertex count, instance count, first vertex,
 /// first instance) at `offset`, `draw_count` draws `stride` bytes apart; `count` (may be NULL)
 /// holds the actual number of draws (u32 at `count_offset`). `fence` may be NULL: then it waits.

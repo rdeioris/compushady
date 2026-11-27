@@ -1,3 +1,4 @@
+import functools
 import importlib
 from . import config
 import atexit
@@ -612,7 +613,12 @@ class Rasterizer(_NamedBind):
     (a ``D32_FLOAT`` texture: depth test LESS, depth writes).
 
     There is no vertex input: vertex shaders read their data from SRVs by ``SV_VertexID`` /
-    ``SV_InstanceID``. Back faces are culled (clockwise is front unless ``ccw``)."""
+    ``SV_InstanceID``. Back faces are culled (clockwise is front unless ``ccw``).
+
+    With ``ms`` (a mesh shader, ``ms_6_5``) instead of ``vs``, and optionally ``amplification``
+    (``as_6_5``), it is a mesh pipeline: draw it with ``dispatch_mesh``. Mesh pipelines need
+    D3D12 (mesh shader tier 1), Vulkan (VK_EXT_mesh_shader) or Metal 3, otherwise they raise
+    NotImplementedError; ``device.mesh_shader_limits`` is None then."""
 
     def __init__(
         self,
@@ -632,14 +638,21 @@ class Rasterizer(_NamedBind):
         max_bindless=64,
         device=None,
         bindings=None,
+        amplification=b"",
     ):
-        if ms:
-            raise NotImplementedError("mesh shaders are not supported yet")
-        cbv, srv, uav, samplers, self._names = _resolve_bindings([vs, ps], bindings, cbv, srv, uav, samplers)
+        if ms and vs:
+            raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
+        if amplification and not ms:
+            raise ValueError("an amplification shader needs a mesh shader (ms)")
+        self.is_mesh = bool(ms)
+        stages = [amplification, ms, ps] if ms else [vs, ps]
+        cbv, srv, uav, samplers, self._names = _resolve_bindings([s for s in stages if s], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
-        self.handle = self.device.create_rasterizer(
-            vs,
-            ps,
+        if ms:
+            create = functools.partial(self.device.create_mesh_rasterizer, amplification or None, ms, ps)
+        else:
+            create = functools.partial(self.device.create_rasterizer, vs, ps)
+        self.handle = create(
             rtv=[resource.handle for resource in rtv],
             dsv=dsv.handle if dsv else None,
             cbv=[resource.handle for resource in cbv],
@@ -694,6 +707,52 @@ class Rasterizer(_NamedBind):
 
     async def draw_indirect_async(self, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
         await self.draw_indirect_submit(indirect_buffer, offset, draw_count, stride, count_buffer, count_offset, push)
+
+    def dispatch_mesh(self, x=1, y=1, z=1, push=None):
+        """Run an ``x * y * z`` grid of amplification thread groups (or of mesh thread groups,
+        without an amplification shader)."""
+        self.handle.dispatch_mesh(x, y, z, push if push is not None else b"")
+
+    def dispatch_mesh_submit(self, x=1, y=1, z=1, push=None):
+        """Queue ``dispatch_mesh`` without waiting; returns a ``Fence``."""
+        return self.handle.dispatch_mesh(x, y, z, push if push is not None else b"", submit=True)
+
+    async def dispatch_mesh_async(self, x=1, y=1, z=1, push=None):
+        await self.dispatch_mesh_submit(x, y, z, push)
+
+    def dispatch_mesh_indirect(self, indirect_buffer, offset=0, draw_count=1, stride=12, count_buffer=None, count_offset=0, push=None):
+        """Mesh dispatches with thread group counts read from ``indirect_buffer`` at ``offset``:
+        3 uint32 per dispatch (x, y, z), ``draw_count`` dispatches ``stride`` bytes apart. With
+        ``count_buffer`` the number is the uint32 at ``count_offset`` there (D3D12 and Vulkan only)."""
+        self.handle.dispatch_mesh_indirect(
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+        )
+
+    def dispatch_mesh_indirect_submit(
+        self, indirect_buffer, offset=0, draw_count=1, stride=12, count_buffer=None, count_offset=0, push=None
+    ):
+        """Queue ``dispatch_mesh_indirect`` without waiting; returns a ``Fence``."""
+        return self.handle.dispatch_mesh_indirect(
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+            submit=True,
+        )
+
+    async def dispatch_mesh_indirect_async(
+        self, indirect_buffer, offset=0, draw_count=1, stride=12, count_buffer=None, count_offset=0, push=None
+    ):
+        await self.dispatch_mesh_indirect_submit(indirect_buffer, offset, draw_count, stride, count_buffer, count_offset, push)
 
     def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
         """Clear the render targets to ``color`` and the depth target to 1."""

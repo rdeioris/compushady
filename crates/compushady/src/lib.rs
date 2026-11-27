@@ -32,7 +32,7 @@ pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
 pub use error::{Error, Result};
 pub use fence::{Fence, GpuFuture};
 pub use format::Format;
-pub use rasterizer::{DRAW_INDIRECT_ARGS_SIZE, DrawIndirect, Rasterizer, RasterizerDesc};
+pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
 pub use shaders::{Shader, ShaderSource};
 pub use types::*;

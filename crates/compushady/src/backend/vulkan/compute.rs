@@ -328,7 +328,7 @@ impl VulkanCompute {
 
     /// A graphics pipeline: VS + PS, triangle lists, no vertex input. The viewport has a
     /// negative height, so clip space is y-up as in D3D (and the same HLSL works everywhere).
-    pub fn new_graphics(logical: Arc<Logical>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+    pub fn new_graphics(logical: Arc<Logical>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let rtv: Vec<&VulkanResource> = desc.rtv.iter().map(as_vk).collect::<Result<_>>()?;
         let dsv: Option<&VulkanResource> = desc.dsv.map(as_vk).transpose()?;
         let image = |r: &VulkanResource| match r.kind {
@@ -427,7 +427,15 @@ impl VulkanCompute {
         let color_count = rtv.len();
         let has_depth = dsv.is_some();
         let (wireframe, ccw) = (desc.wireframe, desc.ccw);
-        let stages = [(vs, vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)];
+        let stages: Vec<(&ShaderBlob, vk::ShaderStageFlags)> = match geometry {
+            GraphicsStages::Vertex(vs) => vec![(vs, vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)],
+            GraphicsStages::Mesh(amplification, ms) => amplification
+                .map(|a| (a, vk::ShaderStageFlags::TASK_EXT))
+                .into_iter()
+                .chain([(ms, vk::ShaderStageFlags::MESH_EXT), (ps, vk::ShaderStageFlags::FRAGMENT)])
+                .collect(),
+        };
+        let mesh = matches!(geometry, GraphicsStages::Mesh(..));
         let result = Self::build(logical.clone(), &stages, &desc.bindings, Some(graphics), |d, layout, stages| {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -446,10 +454,12 @@ impl VulkanCompute {
                 .depth_compare_op(vk::CompareOp::LESS);
             let blend_attachments = vec![vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA); color_count];
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&input_assembly)
+            let mut info = vk::GraphicsPipelineCreateInfo::default().stages(stages);
+            // Mesh pipelines have no vertex input or input assembly.
+            if !mesh {
+                info = info.vertex_input_state(&vertex_input).input_assembly_state(&input_assembly);
+            }
+            let info = info
                 .viewport_state(&viewport)
                 .rasterization_state(&raster)
                 .multisample_state(&multisample)
@@ -603,6 +613,8 @@ impl VulkanCompute {
                 vk::ShaderStageFlags::VERTEX => 0,
                 vk::ShaderStageFlags::FRAGMENT => 4,
                 vk::ShaderStageFlags::RAYGEN_KHR => 5313,
+                vk::ShaderStageFlags::TASK_EXT => 5364,
+                vk::ShaderStageFlags::MESH_EXT => 5365,
                 _ => 5,
             };
             let entry = match &shader.entry_point {
@@ -637,7 +649,11 @@ impl VulkanCompute {
             .collect::<Result<_>>()?;
 
         let ray_tracing = shaders.iter().any(|(_, s)| *s == vk::ShaderStageFlags::RAYGEN_KHR);
-        let (stage, bind_point) = if graphics.is_some() {
+        let mesh = shaders.iter().any(|(_, s)| *s == vk::ShaderStageFlags::MESH_EXT);
+        let (stage, bind_point) = if mesh {
+            // ALL_GRAPHICS covers vertex to fragment only.
+            (vk::ShaderStageFlags::TASK_EXT | vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT, vk::PipelineBindPoint::GRAPHICS)
+        } else if graphics.is_some() {
             (vk::ShaderStageFlags::ALL_GRAPHICS, vk::PipelineBindPoint::GRAPHICS)
         } else if ray_tracing {
             (RT_STAGES, vk::PipelineBindPoint::RAY_TRACING_KHR)
@@ -1002,7 +1018,75 @@ impl RayTracerImpl for VulkanCompute {
     }
 }
 
+/// The geometry stages of a graphics pipeline.
+#[derive(Clone, Copy)]
+pub enum GraphicsStages<'a> {
+    Vertex(&'a ShaderBlob),
+    /// Optional task (amplification) shader and mesh shader.
+    Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
+}
+
+impl VulkanCompute {
+    fn render_pass(&self, d: &ash::Device, cmd: vk::CommandBuffer, f: impl FnOnce()) {
+        let g = self.graphics.as_ref().unwrap();
+        let begin = vk::RenderPassBeginInfo::default()
+            .render_pass(g.render_pass)
+            .framebuffer(g.framebuffer)
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
+        unsafe { d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE) };
+        f();
+        unsafe { d.cmd_end_render_pass(cmd) };
+    }
+}
+
 impl RasterizerImpl for VulkanCompute {
+    fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let (loader, _) = self.logical.mesh.clone().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
+        let value = self.record(push, |d, cmd| self.render_pass(d, cmd, || unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }))?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
+    fn dispatch_mesh_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        let (loader, _) = self.logical.mesh.clone().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
+        let buffer_of = |r: &dyn ResourceImpl| -> Result<vk::Buffer> {
+            r.as_any()
+                .downcast_ref::<VulkanResource>()
+                .and_then(|r| r.buffer())
+                .ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))
+        };
+        let args = buffer_of(args)?;
+        let count = count.map(|(c, o)| buffer_of(c).map(|c| (c, o))).transpose()?;
+        if count.is_some() && self.logical.draw_indirect_count.is_none() {
+            return Err(Error::Unsupported("indirect mesh dispatch counts (VK_KHR_draw_indirect_count) on this device".into()));
+        }
+        let multi = self.logical.features.multi_draw_indirect != 0;
+        let value = self.record(push, |d, cmd| {
+            self.render_pass(d, cmd, || unsafe {
+                match count {
+                    Some((count_buffer, count_offset)) => {
+                        loader.cmd_draw_mesh_tasks_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride)
+                    }
+                    None if multi || draw_count <= 1 => loader.cmd_draw_mesh_tasks_indirect(cmd, args, offset, draw_count, stride),
+                    // without multiDrawIndirect: one call per dispatch
+                    None => {
+                        for i in 0..draw_count as u64 {
+                            loader.cmd_draw_mesh_tasks_indirect(cmd, args, offset + i * stride as u64, 1, stride);
+                        }
+                    }
+                }
+            })
+        })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
     fn draw_indirect_submit(
         &self,
         args: &dyn ResourceImpl,

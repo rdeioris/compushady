@@ -1,6 +1,6 @@
 //! Graphics pipelines (Rasterizer) on Metal: a render pipeline drawing triangle lists into the
-//! render targets, resources bound to both stages at the fixed slots of
-//! [`msl_graphics`](crate::backend::msl_graphics).
+//! render targets (from a vertex shader, or from object and mesh shaders), resources bound to
+//! every stage at the fixed slots of [`msl_graphics`](crate::backend::msl_graphics).
 
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,25 @@ pub struct MetalRasterizer {
     push_size: u32,
     wireframe: bool,
     ccw: bool,
+    /// Mesh pipelines: threads per object (if any) and per mesh threadgroup.
+    mesh: Option<(Option<MTLSize>, MTLSize)>,
+}
+
+/// The geometry stages of a graphics pipeline.
+#[derive(Clone, Copy)]
+pub enum GraphicsStages<'a> {
+    Vertex(&'a ShaderBlob),
+    /// Optional object (amplification) shader and mesh shader.
+    Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
+}
+
+/// The threadgroup size Metal needs at draw time (from the shader's numthreads).
+fn threads(blob: &ShaderBlob, stage: &str) -> Result<MTLSize> {
+    let [x, y, z] = blob.workgroup_size;
+    if x == 0 || y == 0 || z == 0 {
+        return Err(Error::Value(format!("the {stage} shader blob has no threadgroup size (workgroup_size)")));
+    }
+    Ok(MTLSize { width: x as usize, height: y as usize, depth: z as usize })
 }
 
 unsafe impl Send for MetalRasterizer {}
@@ -71,7 +90,7 @@ fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>) -> Result<(
 }
 
 impl MetalRasterizer {
-    pub fn new(gpu: Arc<Gpu>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+    pub fn new(gpu: Arc<Gpu>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let rtv = desc.rtv.iter().map(|r| texture_of(r, "render targets")).collect::<Result<Vec<_>>>()?;
         let dsv = desc.dsv.map(|r| texture_of(r, "the depth target")).transpose()?;
         let b = &desc.bindings;
@@ -88,20 +107,53 @@ impl MetalRasterizer {
             s.as_any().downcast_ref::<MetalSampler>().ok_or_else(|| Error::Value("Expected a metal Sampler object".into()))?;
         }
 
-        let pd = MTLRenderPipelineDescriptor::new();
-        let (vf, ff) = (function(&gpu, vs, "vertex")?, function(&gpu, ps, "pixel")?);
-        pd.setVertexFunction(Some(&vf));
-        pd.setFragmentFunction(Some(&ff));
-        for (i, t) in rtv.iter().enumerate() {
-            unsafe { pd.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(t.pixelFormat());
-        }
-        if let Some(d) = &dsv {
-            pd.setDepthAttachmentPixelFormat(d.pixelFormat());
-        }
-        let pipeline = gpu
-            .device
-            .newRenderPipelineStateWithDescriptor_error(&pd)
-            .map_err(|e| Error::Value(format!("unable to create the Metal render pipeline: {}", e.localizedDescription())))?;
+        let ff = function(&gpu, ps, "pixel")?;
+        let (pipeline, mesh) = match geometry {
+            GraphicsStages::Vertex(vs) => {
+                let pd = MTLRenderPipelineDescriptor::new();
+                let vf = function(&gpu, vs, "vertex")?;
+                pd.setVertexFunction(Some(&vf));
+                pd.setFragmentFunction(Some(&ff));
+                for (i, t) in rtv.iter().enumerate() {
+                    unsafe { pd.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(t.pixelFormat());
+                }
+                if let Some(d) = &dsv {
+                    pd.setDepthAttachmentPixelFormat(d.pixelFormat());
+                }
+                let pipeline = gpu
+                    .device
+                    .newRenderPipelineStateWithDescriptor_error(&pd)
+                    .map_err(|e| Error::Value(format!("unable to create the Metal render pipeline: {}", e.localizedDescription())))?;
+                (pipeline, None)
+            }
+            GraphicsStages::Mesh(amplification, ms) => {
+                let pd = MTLMeshRenderPipelineDescriptor::new();
+                let object_threads = amplification.map(|a| threads(a, "amplification")).transpose()?;
+                let mesh_threads = threads(ms, "mesh")?;
+                let mf = function(&gpu, ms, "mesh")?;
+                unsafe {
+                    if let Some(a) = amplification {
+                        let of = function(&gpu, a, "amplification")?;
+                        pd.setObjectFunction(Some(&of));
+                        // The payload size is not reflected: the largest Metal allows.
+                        pd.setPayloadMemoryLength(16384);
+                    }
+                    pd.setMeshFunction(Some(&mf));
+                    pd.setFragmentFunction(Some(&ff));
+                }
+                for (i, t) in rtv.iter().enumerate() {
+                    unsafe { pd.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(t.pixelFormat());
+                }
+                if let Some(d) = &dsv {
+                    pd.setDepthAttachmentPixelFormat(d.pixelFormat());
+                }
+                let pipeline = gpu
+                    .device
+                    .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(&pd, MTLPipelineOption::None, None)
+                    .map_err(|e| Error::Value(format!("unable to create the Metal mesh render pipeline: {}", e.localizedDescription())))?;
+                (pipeline, Some((object_threads, mesh_threads)))
+            }
+        };
         let dd = MTLDepthStencilDescriptor::new();
         if dsv.is_some() {
             dd.setDepthCompareFunction(MTLCompareFunction::Less);
@@ -120,7 +172,31 @@ impl MetalRasterizer {
             push_size: b.push_size,
             wireframe: desc.wireframe,
             ccw: desc.ccw,
+            mesh,
         })
+    }
+
+    /// Pipeline, depth and rasterizer state of a pass, then the resources.
+    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, push: &[u8]) {
+        enc.setRenderPipelineState(&self.pipeline);
+        enc.setDepthStencilState(Some(&self.depth_state));
+        enc.setCullMode(MTLCullMode::Back);
+        enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
+        enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
+        self.bind_all(enc, push);
+    }
+
+    fn check_push(&self, push: &[u8]) -> Result<()> {
+        if push.len() as u32 > self.push_size {
+            return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
+        }
+        Ok(())
+    }
+
+    fn mesh_threads(&self) -> Result<(MTLSize, MTLSize)> {
+        let (object, mesh) = self.mesh.ok_or_else(|| Error::Value("not a mesh pipeline".into()))?;
+        // Without an object shader its threadgroup size is ignored.
+        Ok((object.unwrap_or(MTLSize { width: 1, height: 1, depth: 1 }), mesh))
     }
 
     /// A render pass over the targets: `clear` clears them, otherwise their contents are kept.
@@ -160,6 +236,7 @@ impl MetalRasterizer {
     }
 
     fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, push: &[u8]) {
+        let mesh = self.mesh.is_some();
         let resources = self.resources.lock().unwrap();
         for (class, list) in resources.iter().enumerate() {
             for (i, slot) in list.iter().enumerate() {
@@ -168,11 +245,21 @@ impl MetalRasterizer {
                 unsafe {
                     if let Some(t) = &r.texture {
                         let index = (slots::TEXTURE_BASE[class] as usize) + i;
-                        enc.setVertexTexture_atIndex(Some(t), index);
+                        if mesh {
+                            enc.setObjectTexture_atIndex(Some(t), index);
+                            enc.setMeshTexture_atIndex(Some(t), index);
+                        } else {
+                            enc.setVertexTexture_atIndex(Some(t), index);
+                        }
                         enc.setFragmentTexture_atIndex(Some(t), index);
                     } else if let Some(b) = &r.buffer {
                         let index = (slots::BUFFER_BASE[class] as usize) + i;
-                        enc.setVertexBuffer_offset_atIndex(Some(b), 0, index);
+                        if mesh {
+                            enc.setObjectBuffer_offset_atIndex(Some(b), 0, index);
+                            enc.setMeshBuffer_offset_atIndex(Some(b), 0, index);
+                        } else {
+                            enc.setVertexBuffer_offset_atIndex(Some(b), 0, index);
+                        }
                         enc.setFragmentBuffer_offset_atIndex(Some(b), 0, index);
                     }
                 }
@@ -181,14 +268,24 @@ impl MetalRasterizer {
         for (i, s) in self.samplers.iter().enumerate() {
             let s = s.as_any().downcast_ref::<MetalSampler>().unwrap();
             unsafe {
-                enc.setVertexSamplerState_atIndex(Some(&s.sampler), i);
+                if mesh {
+                    enc.setObjectSamplerState_atIndex(Some(&s.sampler), i);
+                    enc.setMeshSamplerState_atIndex(Some(&s.sampler), i);
+                } else {
+                    enc.setVertexSamplerState_atIndex(Some(&s.sampler), i);
+                }
                 enc.setFragmentSamplerState_atIndex(Some(&s.sampler), i);
             }
         }
         if !push.is_empty() {
             let ptr = NonNull::new(push.as_ptr() as *mut _).unwrap();
             unsafe {
-                enc.setVertexBytes_length_atIndex(ptr, push.len(), slots::PUSH_CONSTANTS as usize);
+                if mesh {
+                    enc.setObjectBytes_length_atIndex(ptr, push.len(), slots::PUSH_CONSTANTS as usize);
+                    enc.setMeshBytes_length_atIndex(ptr, push.len(), slots::PUSH_CONSTANTS as usize);
+                } else {
+                    enc.setVertexBytes_length_atIndex(ptr, push.len(), slots::PUSH_CONSTANTS as usize);
+                }
                 enc.setFragmentBytes_length_atIndex(ptr, push.len(), slots::PUSH_CONSTANTS as usize);
             }
         }
@@ -196,17 +293,54 @@ impl MetalRasterizer {
 }
 
 impl RasterizerImpl for MetalRasterizer {
-    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        if push.len() as u32 > self.push_size {
-            return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
-        }
+    fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.check_push(push)?;
+        let (object, mesh) = self.mesh_threads()?;
         self.pass(None, |enc| {
-            enc.setRenderPipelineState(&self.pipeline);
-            enc.setDepthStencilState(Some(&self.depth_state));
-            enc.setCullMode(MTLCullMode::Back);
-            enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
-            enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
-            self.bind_all(enc, push);
+            self.prepare(enc, push);
+            if x > 0 && y > 0 && z > 0 {
+                let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
+                enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(groups, object, mesh);
+            }
+        })
+    }
+
+    fn dispatch_mesh_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        self.check_push(push)?;
+        let (object, mesh) = self.mesh_threads()?;
+        if count.is_some() {
+            return Err(Error::Unsupported("indirect mesh dispatch counts on Metal".into()));
+        }
+        let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+        let buffer = r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
+        self.pass(None, |enc| {
+            self.prepare(enc, push);
+            // MTLDispatchThreadgroupsIndirectArguments: 3 x u32, the D3D12/Vulkan layout.
+            for i in 0..draw_count as u64 {
+                unsafe {
+                    enc.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        &buffer,
+                        (offset + i * stride as u64) as usize,
+                        object,
+                        mesh,
+                    )
+                };
+            }
+        })
+    }
+
+    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        self.check_push(push)?;
+        self.pass(None, |enc| {
+            self.prepare(enc, push);
             if vertex_count > 0 && instance_count > 0 {
                 unsafe {
                     enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -230,21 +364,14 @@ impl RasterizerImpl for MetalRasterizer {
         count: Option<(&dyn ResourceImpl, u64)>,
         push: &[u8],
     ) -> Result<Arc<dyn FenceImpl>> {
-        if push.len() as u32 > self.push_size {
-            return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
-        }
+        self.check_push(push)?;
         if count.is_some() {
             return Err(Error::Unsupported("indirect draw counts on Metal".into()));
         }
         let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
         let buffer = r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
         self.pass(None, |enc| {
-            enc.setRenderPipelineState(&self.pipeline);
-            enc.setDepthStencilState(Some(&self.depth_state));
-            enc.setCullMode(MTLCullMode::Back);
-            enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
-            enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
-            self.bind_all(enc, push);
+            self.prepare(enc, push);
             // MTLDrawPrimitivesIndirectArguments has the same layout as D3D12/Vulkan draws.
             for i in 0..draw_count as u64 {
                 unsafe { enc.drawPrimitives_indirectBuffer_indirectBufferOffset(MTLPrimitiveType::Triangle, &buffer, (offset + i * stride as u64) as usize) };

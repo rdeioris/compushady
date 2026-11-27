@@ -216,6 +216,8 @@ pub(crate) struct Logical {
     /// Indirect draws with a GPU draw count (VK_KHR_draw_indirect_count).
     pub draw_indirect_count: Option<ash::khr::draw_indirect_count::Device>,
     pub scratch_alignment: u64,
+    /// Mesh and task shaders (VK_EXT_mesh_shader) and their limits.
+    pub mesh: Option<(ash::ext::mesh_shader::Device, crate::MeshShaderLimits)>,
 }
 
 pub struct VulkanDevice {
@@ -370,6 +372,37 @@ impl VulkanDevice {
                 0
             };
 
+            // Mesh pipelines: VK_EXT_mesh_shader with both mesh and task shaders, SPIR-V 1.4.
+            let mesh_shader = vulkan12 && has(ash::ext::mesh_shader::NAME) && {
+                let mut m = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut m);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                m.mesh_shader != 0 && m.task_shader != 0
+            };
+            let mesh_limits = if mesh_shader {
+                extensions.push(ash::ext::mesh_shader::NAME.as_ptr());
+                if has(ash::khr::spirv_1_4::NAME) && !extensions.contains(&ash::khr::spirv_1_4::NAME.as_ptr()) {
+                    extensions.push(ash::khr::spirv_1_4::NAME.as_ptr());
+                }
+                if has(ash::khr::shader_float_controls::NAME) && !extensions.contains(&ash::khr::shader_float_controls::NAME.as_ptr()) {
+                    extensions.push(ash::khr::shader_float_controls::NAME.as_ptr());
+                }
+                let mut m = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                let per_dimension = [0, 1, 2].map(|d| m.max_task_work_group_count[d].min(m.max_mesh_work_group_count[d]));
+                Some(crate::MeshShaderLimits {
+                    max_threads_per_group: m.max_task_work_group_invocations.min(m.max_mesh_work_group_invocations),
+                    max_output_vertices: m.max_mesh_output_vertices,
+                    max_output_primitives: m.max_mesh_output_primitives,
+                    max_payload_size: m.max_task_payload_size,
+                    max_groups_per_dimension: per_dimension,
+                    max_groups_total: m.max_task_work_group_total_count.min(m.max_mesh_work_group_total_count),
+                    indirect_count: draw_indirect_count,
+                })
+            } else {
+                None
+            };
             let families = i.get_physical_device_queue_family_properties(self.physical);
             let family = families
                 .iter()
@@ -427,6 +460,7 @@ impl VulkanDevice {
             let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
             let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
+            let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
@@ -440,8 +474,11 @@ impl VulkanDevice {
             if rt_pipeline {
                 features2 = features2.push_next(&mut rt_pipeline_features);
             }
+            if mesh_limits.is_some() {
+                features2 = features2.push_next(&mut mesh_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing {
+            if bindless || timeline || raytracing || mesh_limits.is_some() {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -469,6 +506,7 @@ impl VulkanDevice {
             let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
             let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
+            let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -492,6 +530,7 @@ impl VulkanDevice {
                 rt_handle,
                 draw_indirect_count,
                 scratch_alignment,
+                mesh,
             })
         }
     }
@@ -744,6 +783,7 @@ impl DeviceImpl for VulkanDevice {
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
             rasterizer: true,
+            mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -765,7 +805,23 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
-        Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, vs, ps, desc)?))
+        Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
+    }
+    fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
+        self.logical().ok().and_then(|l| l.mesh.as_ref().map(|(_, limits)| *limits))
+    }
+    fn create_mesh_rasterizer(
+        &self,
+        amplification: Option<&ShaderBlob>,
+        ms: &ShaderBlob,
+        ps: &ShaderBlob,
+        desc: &crate::backend::RasterizerDescImpl<'_>,
+    ) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
+        let logical = self.logical()?;
+        if logical.mesh.is_none() {
+            return Err(Error::Unsupported("mesh shaders (VK_EXT_mesh_shader) on this vulkan device".into()));
+        }
+        Ok(Arc::new(compute::VulkanCompute::new_graphics(logical, compute::GraphicsStages::Mesh(amplification, ms), ps, desc)?))
     }
     fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
         let logical = self.logical()?;

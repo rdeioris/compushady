@@ -174,8 +174,11 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     // Ray tracing libraries (lib_*) need it too.
     let ray_query = output != DxcOutput::Dxil
         && (target.starts_with("lib_") || source.contains("RayQuery") || source.contains("RaytracingAccelerationStructure"));
+    // Mesh and amplification shaders: below Vulkan 1.2 DXC emits SPV_NV_mesh_shader, which
+    // VK_EXT_mesh_shader drivers (and SPIRV-Cross's Metal output) do not take.
+    let mesh = output != DxcOutput::Dxil && (target.starts_with("ms_") || target.starts_with("as_"));
     let mut extra: Vec<&str> = extra_args.to_vec();
-    if ray_query && !extra.iter().any(|a| a.starts_with("-fspv-target-env")) {
+    if (ray_query || mesh) && !extra.iter().any(|a| a.starts_with("-fspv-target-env")) {
         extra.push("-fspv-target-env=vulkan1.2");
     }
     let extra_args = &extra[..];

@@ -83,24 +83,61 @@ impl<'a> DrawIndirect<'a> {
     }
 
     fn validate(&self) -> Result<()> {
-        if !self.args.info().is_buffer() {
-            return Err(Error::Value("indirect draw arguments must be in a Buffer".into()));
+        validate_indirect(self.args, self.offset, self.draw_count, self.stride, self.count, DRAW_INDIRECT_ARGS_SIZE)
+    }
+}
+
+fn validate_indirect(args: &Resource, offset: u64, draw_count: u32, stride: u32, count: Option<(&Resource, u64)>, size: u32) -> Result<()> {
+    if !args.info().is_buffer() {
+        return Err(Error::Value("indirect arguments must be in a Buffer".into()));
+    }
+    if offset % 4 != 0 || stride < size || stride % 4 != 0 {
+        return Err(Error::Value(format!("invalid indirect offset ({offset}) or stride ({stride}): multiples of 4, stride at least {size}")));
+    }
+    if draw_count > 0 {
+        let end = offset + stride as u64 * (draw_count as u64 - 1) + size as u64;
+        if end > args.size() {
+            return Err(Error::Value(format!("{draw_count} indirect draws from offset {offset} need {end} bytes, the buffer has {}", args.size())));
         }
-        if self.offset % 4 != 0 || self.stride < DRAW_INDIRECT_ARGS_SIZE || self.stride % 4 != 0 {
-            return Err(Error::Value(format!("invalid indirect offset ({}) or stride ({}): multiples of 4, stride at least 16", self.offset, self.stride)));
+    }
+    if let Some((count, offset)) = count {
+        if !count.info().is_buffer() || offset % 4 != 0 || offset + 4 > count.size() {
+            return Err(Error::Value("invalid draw count buffer or offset".into()));
         }
-        if self.draw_count > 0 {
-            let end = self.offset + self.stride as u64 * (self.draw_count as u64 - 1) + DRAW_INDIRECT_ARGS_SIZE as u64;
-            if end > self.args.size() {
-                return Err(Error::Value(format!("{} indirect draws from offset {} need {end} bytes, the buffer has {}", self.draw_count, self.offset, self.args.size())));
-            }
-        }
-        if let Some((count, offset)) = self.count {
-            if !count.info().is_buffer() || offset % 4 != 0 || offset + 4 > count.size() {
-                return Err(Error::Value("invalid draw count buffer or offset".into()));
-            }
-        }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// Size of the arguments of one indirect mesh dispatch: 3 x u32 (thread group counts x, y, z),
+/// the layout of `D3D12_DISPATCH_MESH_ARGUMENTS`, `VkDrawMeshTasksIndirectCommandEXT` and
+/// `MTLDispatchThreadgroupsIndirectArguments` (and of `Compute::dispatch_indirect`).
+pub const DISPATCH_MESH_ARGS_SIZE: u32 = 12;
+
+/// Mesh dispatches whose thread group counts live in a GPU buffer.
+#[derive(Clone, Copy)]
+pub struct DispatchMeshIndirect<'a> {
+    /// Buffer of arguments ([`DISPATCH_MESH_ARGS_SIZE`] bytes each).
+    pub args: &'a Resource,
+    /// Byte offset of the first dispatch (multiple of 4).
+    pub offset: u64,
+    /// Number of dispatches (the maximum when `count` is set).
+    pub draw_count: u32,
+    /// Bytes from one dispatch's arguments to the next (at least 12, multiple of 4).
+    pub stride: u32,
+    /// A u32 in a buffer (and its byte offset) holding the number of dispatches. D3D12 and Vulkan
+    /// only ([`MeshShaderLimits::indirect_count`](crate::MeshShaderLimits::indirect_count)).
+    pub count: Option<(&'a Resource, u64)>,
+}
+
+impl<'a> DispatchMeshIndirect<'a> {
+    /// One dispatch whose arguments are at `offset` in `args`.
+    pub fn new(args: &'a Resource, offset: u64) -> Self {
+        Self { args, offset, draw_count: 1, stride: DISPATCH_MESH_ARGS_SIZE, count: None }
+    }
+
+    /// `draw_count` dispatches, `stride` bytes apart.
+    pub fn multi(args: &'a Resource, offset: u64, draw_count: u32, stride: u32) -> Self {
+        Self { args, offset, draw_count, stride, count: None }
     }
 }
 
@@ -111,6 +148,8 @@ pub struct Rasterizer {
     keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
+    /// Mesh pipelines: the device's limits.
+    mesh: Option<crate::MeshShaderLimits>,
 }
 
 impl Device {
@@ -120,6 +159,49 @@ impl Device {
         if !self.capabilities().rasterizer {
             return Err(Error::Unsupported(format!("graphics pipelines (Rasterizer) on the {} backend", self.backend().name())));
         }
+        self.build_rasterizer(&[vs, ps], desc, false, |blobs, d| self.inner.create_rasterizer(&blobs[0], &blobs[1], d))
+    }
+
+    /// A mesh pipeline: an optional amplification (task) shader, a mesh shader and a pixel shader
+    /// (HLSL `as_6_5`, `ms_6_5`, `ps_6_x`; `as_6_6`/`ms_6_6` for bindless). Targets, bindings and
+    /// state are those of [`create_rasterizer`](Self::create_rasterizer); draw with
+    /// [`Rasterizer::dispatch_mesh`]. D3D12, Vulkan (`VK_EXT_mesh_shader`) and Metal 3 only
+    /// ([`Capabilities::mesh_shader`](crate::Capabilities::mesh_shader)).
+    pub fn create_mesh_rasterizer(
+        &self,
+        amplification: Option<&dyn ShaderSource>,
+        ms: &dyn ShaderSource,
+        ps: &dyn ShaderSource,
+        desc: RasterizerDesc<'_>,
+    ) -> Result<Rasterizer> {
+        if !self.capabilities().mesh_shader {
+            return Err(Error::Unsupported(format!("mesh shaders on the {} backend (or this device)", self.backend().name())));
+        }
+        let mut stages: Vec<&dyn ShaderSource> = amplification.into_iter().collect();
+        stages.push(ms);
+        stages.push(ps);
+        let has_amplification = amplification.is_some();
+        self.build_rasterizer(&stages, desc, true, |blobs, d| {
+            if has_amplification {
+                self.inner.create_mesh_rasterizer(Some(&blobs[0]), &blobs[1], &blobs[2], d)
+            } else {
+                self.inner.create_mesh_rasterizer(None, &blobs[0], &blobs[1], d)
+            }
+        })
+    }
+
+    /// Mesh pipeline limits, `None` without mesh shaders.
+    pub fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
+        self.inner.mesh_shader_limits()
+    }
+
+    fn build_rasterizer(
+        &self,
+        stages: &[&dyn ShaderSource],
+        desc: RasterizerDesc<'_>,
+        mesh: bool,
+        create: impl FnOnce(&[Arc<crate::ShaderBlob>], &backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>>,
+    ) -> Result<Rasterizer> {
         if desc.rtv.is_empty() && desc.dsv.is_none() {
             return Err(Error::Value("a Rasterizer needs at least one render target or a depth target".into()));
         }
@@ -155,9 +237,15 @@ impl Device {
                 return Err(Error::Value("the depth target needs a depth format (D32_FLOAT)".into()));
             }
         }
-        // Names are looked up in both stages.
+        // Names are looked up in every stage.
         let lists = crate::binding_lists(
-            || Ok(Arc::new(vs.reflection()?.merge(&*ps.reflection()?)?)),
+            || {
+                let mut merged = (*stages[0].reflection()?).clone();
+                for s in &stages[1..] {
+                    merged = merged.merge(&*s.reflection()?)?;
+                }
+                Ok(Arc::new(merged))
+            },
             desc.cbv,
             desc.srv,
             desc.uav,
@@ -166,17 +254,15 @@ impl Device {
             desc.named_samplers,
         )?;
         let desc = RasterizerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
-        let vs = vs.blob_for(self.shader_binary_type())?;
-        let ps = ps.blob_for(self.shader_binary_type())?;
+        let blobs = stages.iter().map(|s| s.blob_for(self.shader_binary_type())).collect::<Result<Vec<_>>>()?;
         let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();
         let dsv = desc.dsv.map(|r| r.backend_impl().clone());
         let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
         let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
         let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
         let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
-        let inner = self.inner.create_rasterizer(
-            &vs,
-            &ps,
+        let inner = create(
+            &blobs,
             &backend::RasterizerDescImpl {
                 rtv: &rtv,
                 dsv: dsv.as_ref(),
@@ -190,7 +276,14 @@ impl Device {
         keep.extend(cbv);
         keep.extend(srv);
         keep.extend(uav);
-        Ok(Rasterizer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection })
+        Ok(Rasterizer {
+            inner,
+            push_size: desc.push_size,
+            keep_alive: Mutex::new(keep),
+            _samplers: samplers,
+            reflection: lists.reflection,
+            mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
+        })
     }
 }
 
@@ -200,6 +293,82 @@ impl Rasterizer {
             return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
         }
         Ok(())
+    }
+
+    fn check_vertex(&self) -> Result<()> {
+        if self.mesh.is_some() {
+            return Err(Error::Value("this Rasterizer has a mesh shader: draw with dispatch_mesh".into()));
+        }
+        Ok(())
+    }
+
+    fn mesh_limits(&self) -> Result<&crate::MeshShaderLimits> {
+        self.mesh.as_ref().ok_or_else(|| Error::Value("this Rasterizer has a vertex shader: draw with draw".into()))
+    }
+
+    /// Created by [`Device::create_mesh_rasterizer`].
+    pub fn is_mesh(&self) -> bool {
+        self.mesh.is_some()
+    }
+
+    /// Run an `x * y * z` grid of amplification thread groups (or of mesh thread groups, without
+    /// an amplification shader) and wait (in browsers: queue only).
+    pub fn dispatch_mesh(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        finish(self.dispatch_mesh_submit(x, y, z, push)?)
+    }
+
+    /// Queue a mesh dispatch without waiting.
+    pub fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        let limits = self.mesh_limits()?;
+        self.check_push(push)?;
+        let d = limits.max_groups_per_dimension;
+        if x > d[0] || y > d[1] || z > d[2] || x as u64 * y as u64 * z as u64 > limits.max_groups_total as u64 {
+            return Err(Error::Value(format!(
+                "mesh dispatch of {x} x {y} x {z} thread groups: at most {} x {} x {} and {} in total",
+                d[0], d[1], d[2], limits.max_groups_total
+            )));
+        }
+        let fence = self.inner.dispatch_mesh_submit(x, y, z, push)?;
+        Ok(Fence::new(fence, self.keep()))
+    }
+
+    /// `dispatch_mesh` as a future.
+    pub fn dispatch_mesh_async(&self, x: u32, y: u32, z: u32, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.dispatch_mesh_submit(x, y, z, push))
+    }
+
+    /// Mesh dispatches with thread group counts from a GPU buffer, then wait (in browsers: queue only).
+    pub fn dispatch_mesh_indirect(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
+        finish(self.dispatch_mesh_indirect_submit(indirect, push)?)
+    }
+
+    /// Queue indirect mesh dispatches without waiting.
+    pub fn dispatch_mesh_indirect_submit(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<Fence> {
+        let limits = self.mesh_limits()?;
+        self.check_push(push)?;
+        validate_indirect(indirect.args, indirect.offset, indirect.draw_count, indirect.stride, indirect.count, DISPATCH_MESH_ARGS_SIZE)?;
+        if indirect.count.is_some() && !limits.indirect_count {
+            return Err(Error::Unsupported("indirect mesh dispatch counts on this device".into()));
+        }
+        let fence = self.inner.dispatch_mesh_indirect_submit(
+            indirect.args.backend_impl().as_ref(),
+            indirect.offset,
+            indirect.draw_count,
+            indirect.stride,
+            indirect.count.map(|(c, o)| (c.backend_impl().as_ref(), o)),
+            push,
+        )?;
+        let mut keep = self.keep();
+        keep.push(Arc::new(indirect.args.backend_impl().clone()));
+        if let Some((c, _)) = indirect.count {
+            keep.push(Arc::new(c.backend_impl().clone()));
+        }
+        Ok(Fence::new(fence, keep))
+    }
+
+    /// `dispatch_mesh_indirect` as a future.
+    pub fn dispatch_mesh_indirect_async(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.dispatch_mesh_indirect_submit(indirect, push))
     }
 
     fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
@@ -217,6 +386,7 @@ impl Rasterizer {
 
     /// Queue a draw without waiting.
     pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence> {
+        self.check_vertex()?;
         self.check_push(push)?;
         let fence = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?;
         Ok(Fence::new(fence, self.keep()))
@@ -234,6 +404,7 @@ impl Rasterizer {
 
     /// Queue an indirect draw without waiting.
     pub fn draw_indirect_submit(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<Fence> {
+        self.check_vertex()?;
         self.check_push(push)?;
         indirect.validate()?;
         let fence = self.inner.draw_indirect_submit(

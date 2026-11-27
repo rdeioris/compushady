@@ -199,6 +199,44 @@ fn table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
     }
 }
 
+/// The geometry stages of a graphics pipeline.
+#[derive(Clone, Copy)]
+pub enum GraphicsStages<'a> {
+    Vertex(&'a ShaderBlob),
+    /// Optional amplification shader and mesh shader.
+    Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
+}
+
+/// A pipeline state stream: subobjects (type, then the value at its natural alignment), each
+/// starting at a pointer aligned offset (the layout of `CD3DX12_PIPELINE_STATE_STREAM_SUBOBJECT`).
+#[derive(Default)]
+struct PipelineStream(Vec<u8>);
+
+impl PipelineStream {
+    fn pad(&mut self, align: usize) {
+        while self.0.len() % align != 0 {
+            self.0.push(0);
+        }
+    }
+
+    fn push<T: Copy>(&mut self, ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, value: &T) {
+        self.pad(std::mem::size_of::<usize>());
+        self.0.extend_from_slice(&ty.0.to_ne_bytes());
+        self.pad(std::mem::align_of::<T>());
+        // SAFETY: plain old data D3D12 structs (and a raw interface pointer).
+        self.0.extend_from_slice(unsafe { std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>()) });
+        self.pad(std::mem::size_of::<usize>());
+    }
+
+    /// The stream in pointer aligned storage.
+    fn words(&self) -> Vec<u64> {
+        let mut words = vec![0u64; self.0.len().div_ceil(8)];
+        // SAFETY: `words` holds at least `self.0.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(self.0.as_ptr(), words.as_mut_ptr() as *mut u8, self.0.len()) };
+        words
+    }
+}
+
 impl D3d12Compute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
         Self::build(logical, &[shader], desc, None, |d, root_signature| {
@@ -215,8 +253,8 @@ impl D3d12Compute {
         })
     }
 
-    /// A graphics pipeline: VS + PS, triangle lists, no vertex input.
-    pub fn new_graphics(logical: Arc<Logical>, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+    /// A graphics pipeline: VS (or optional AS + MS) and PS, triangle lists, no vertex input.
+    pub fn new_graphics(logical: Arc<Logical>, stages: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let rtv: Vec<&D3d12Resource> = desc.rtv.iter().map(as_d3d12).collect::<Result<_>>()?;
         let dsv: Option<&D3d12Resource> = desc.dsv.map(as_d3d12).transpose()?;
         let d = &logical.device;
@@ -278,7 +316,11 @@ impl D3d12Compute {
         let wireframe = desc.wireframe;
         let ccw = desc.ccw;
         let has_depth = dsv.is_some();
-        Self::build(logical.clone(), &[vs, ps], &desc.bindings, Some(graphics), move |d, root_signature| {
+        let shaders: Vec<&ShaderBlob> = match stages {
+            GraphicsStages::Vertex(vs) => vec![vs, ps],
+            GraphicsStages::Mesh(amplification, ms) => amplification.into_iter().chain([ms, ps]).collect(),
+        };
+        Self::build(logical.clone(), &shaders, &desc.bindings, Some(graphics), move |d, root_signature| {
             let blend_target = D3D12_RENDER_TARGET_BLEND_DESC {
                 BlendEnable: false.into(),
                 LogicOpEnable: false.into(),
@@ -299,11 +341,67 @@ impl D3d12Compute {
             };
             let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
             formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
+            let blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: false.into(), RenderTarget: [blend_target; 8] };
+            let rasterizer = D3D12_RASTERIZER_DESC {
+                FillMode: if wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
+                CullMode: D3D12_CULL_MODE_BACK,
+                FrontCounterClockwise: ccw.into(),
+                DepthBias: 0,
+                DepthBiasClamp: 0.0,
+                SlopeScaledDepthBias: 0.0,
+                DepthClipEnable: true.into(),
+                MultisampleEnable: false.into(),
+                AntialiasedLineEnable: false.into(),
+                ForcedSampleCount: 0,
+                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+            };
+            let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: has_depth.into(),
+                DepthWriteMask: if has_depth { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                StencilEnable: false.into(),
+                StencilReadMask: 0xff,
+                StencilWriteMask: 0xff,
+                FrontFace: stencil_op,
+                BackFace: stencil_op,
+            };
+            let dsv_format = if has_depth { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN };
+            let bytecode = |b: &ShaderBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.code.as_ptr() as *const _, BytecodeLength: b.code.len() };
+            let vs = match stages {
+                GraphicsStages::Vertex(vs) => vs,
+                GraphicsStages::Mesh(amplification, ms) => {
+                    // Mesh pipelines exist only as pipeline state streams (ID3D12Device2).
+                    let device2: ID3D12Device2 = d.cast().map_err(|_| Error::Unsupported("mesh shaders (ID3D12Device2)".into()))?;
+                    let mut stream = PipelineStream::default();
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root_signature.as_raw());
+                    if let Some(a) = amplification {
+                        stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, &bytecode(a));
+                    }
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &bytecode(ms));
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &bytecode(ps));
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rasterizer);
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &depth_stencil);
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+                    stream.push(
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                        &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: rtv_formats.len() as u32 },
+                    );
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv_format);
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
+                    let words = stream.words();
+                    let stream_desc =
+                        D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: words.as_ptr() as *mut _ };
+                    let pipeline = unsafe { device2.CreatePipelineState::<ID3D12PipelineState>(&stream_desc) };
+                    return pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Mesh Pipeline State: {e}")));
+                }
+            };
             let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
-                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.code.as_ptr() as *const _, BytecodeLength: vs.code.len() },
-                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.code.as_ptr() as *const _, BytecodeLength: ps.code.len() },
-                BlendState: D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: false.into(), RenderTarget: [blend_target; 8] },
+                VS: bytecode(vs),
+                PS: bytecode(ps),
+                BlendState: blend,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
                     FillMode: if wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
@@ -896,6 +994,40 @@ impl RasterizerImpl for D3d12Compute {
 
     fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let value = self.record(push, |list| unsafe { list.DrawInstanced(vertex_count, instance_count, first_vertex, first_instance) })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
+    }
+
+    fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let value = self.record(push, |list| {
+            // Mesh pipelines exist only on devices whose command lists are ID3D12GraphicsCommandList6.
+            if let Ok(list6) = list.cast::<ID3D12GraphicsCommandList6>() {
+                unsafe { list6.DispatchMesh(x, y, z) };
+            }
+        })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
+    }
+
+    fn dispatch_mesh_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        let as_buffer = |r: &dyn ResourceImpl| -> Result<ID3D12Resource> {
+            Ok(r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?.resource.clone())
+        };
+        let args = as_buffer(args)?;
+        let count = count.map(|(c, o)| as_buffer(c).map(|c| (c, o))).transpose()?;
+        let signature = self.logical.dispatch_mesh_signature(stride)?;
+        let value = self.record(push, |list| unsafe {
+            match &count {
+                Some((c, o)) => list.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
+                None => list.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
+            }
+        })?;
         Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
     }
 

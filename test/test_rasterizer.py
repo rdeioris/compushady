@@ -113,11 +113,6 @@ class RasterizerTests(unittest.TestCase):
         with self.assertRaises((ValueError, NotImplementedError)):
             Rasterizer(hlsl.compile(TRIANGLE, "vs", "vs_6_0"), hlsl.compile(TRIANGLE, "ps", "ps_6_0"), rtv=[a, b])
 
-    def test_mesh_shaders_unsupported(self):
-        target = Texture2D(8, 8, R8G8B8A8_UNORM)
-        with self.assertRaises(NotImplementedError):
-            Rasterizer(b"", b"", ms=b"\x00", rtv=[target])
-
 
 BINDLESS = """
 struct Push { uint index; };

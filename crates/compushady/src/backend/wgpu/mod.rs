@@ -1367,6 +1367,7 @@ impl DeviceImpl for WgpuDevice {
             push_constants: self.adapter.features().contains(wgpu::Features::IMMEDIATES),
             texture1d: true,
             rasterizer: true,
+            mesh_shader: false,
             ..Default::default()
         }
     }

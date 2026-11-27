@@ -83,8 +83,10 @@ pub(crate) struct Logical {
     pub cbv_srv_uav_increment: u32,
     pub sampler_increment: u32,
     pub dispatch_signature: ID3D12CommandSignature,
-    /// Indirect draw command signatures, by argument stride.
-    pub draw_signatures: Mutex<std::collections::HashMap<u32, ID3D12CommandSignature>>,
+    /// Indirect draw and mesh dispatch command signatures, by argument type and stride.
+    pub draw_signatures: Mutex<std::collections::HashMap<(i32, u32), ID3D12CommandSignature>>,
+    /// Mesh shader tier 1 and shader model 6.5.
+    pub mesh_shader: bool,
     pub tiled_resources: bool,
     pub bindless: bool,
     /// DXR tier 1.1 (inline ray queries).
@@ -105,16 +107,25 @@ struct Submission {
 impl Logical {
     /// The command signature of indirect draws `stride` bytes apart (created once).
     pub(crate) fn draw_signature(&self, stride: u32) -> Result<ID3D12CommandSignature> {
+        self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, stride)
+    }
+
+    /// The command signature of indirect mesh dispatches `stride` bytes apart (created once).
+    pub(crate) fn dispatch_mesh_signature(&self, stride: u32) -> Result<ID3D12CommandSignature> {
+        self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, stride)
+    }
+
+    fn indirect_signature(&self, kind: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32) -> Result<ID3D12CommandSignature> {
         let mut signatures = self.draw_signatures.lock().unwrap();
-        if let Some(s) = signatures.get(&stride) {
+        if let Some(s) = signatures.get(&(kind.0, stride)) {
             return Ok(s.clone());
         }
-        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, ..Default::default() };
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
         let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
         let mut signature: Option<ID3D12CommandSignature> = None;
         unsafe { self.device.CreateCommandSignature(&desc, None, &mut signature) }.map_err(hr("Unable to create Command Signature"))?;
         let signature = signature.ok_or_else(|| Error::Backend("Unable to create Command Signature".into()))?;
-        signatures.insert(stride, signature.clone());
+        signatures.insert((kind.0, stride), signature.clone());
         Ok(signature)
     }
 
@@ -273,10 +284,18 @@ impl D3d12Device {
                 std::mem::size_of_val(&options) as u32,
             );
             let mut shader_model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-            let sm66 = device
+            let sm_ok = device
                 .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut shader_model as *mut _ as *mut _, std::mem::size_of_val(&shader_model) as u32)
-                .is_ok()
-                && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+                .is_ok();
+            let sm66 = sm_ok && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mut options7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mesh_shader = sm_ok
+                && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_5.0
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &mut options7 as *mut _ as *mut _, std::mem::size_of_val(&options7) as u32)
+                    .is_ok()
+                && options7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0
+                && device.cast::<ID3D12Device2>().is_ok();
             let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
             let raytracing = device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &mut options5 as *mut _ as *mut _, std::mem::size_of_val(&options5) as u32)
@@ -291,6 +310,7 @@ impl D3d12Device {
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
                 draw_signatures: Mutex::default(),
+                mesh_shader,
                 info_queue,
                 device,
                 queue,
@@ -322,6 +342,7 @@ impl DeviceImpl for D3d12Device {
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
             rasterizer: true,
+            mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -343,7 +364,32 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(compute::D3d12Compute::new(self.logical()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
-        Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, vs, ps, desc)?))
+        Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
+    }
+    fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
+        // Fixed by the D3D12 mesh shader spec.
+        self.logical().ok().filter(|l| l.mesh_shader).map(|_| crate::MeshShaderLimits {
+            max_threads_per_group: 128,
+            max_output_vertices: 256,
+            max_output_primitives: 256,
+            max_payload_size: 16384,
+            max_groups_per_dimension: [65535; 3],
+            max_groups_total: 1 << 22,
+            indirect_count: true,
+        })
+    }
+    fn create_mesh_rasterizer(
+        &self,
+        amplification: Option<&ShaderBlob>,
+        ms: &ShaderBlob,
+        ps: &ShaderBlob,
+        desc: &RasterizerDescImpl<'_>,
+    ) -> Result<Arc<dyn RasterizerImpl>> {
+        let logical = self.logical()?;
+        if !logical.mesh_shader {
+            return Err(Error::Unsupported("mesh shaders on this D3D12 device".into()));
+        }
+        Ok(Arc::new(compute::D3d12Compute::new_graphics(logical, compute::GraphicsStages::Mesh(amplification, ms), ps, desc)?))
     }
     fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
         let logical = self.logical()?;

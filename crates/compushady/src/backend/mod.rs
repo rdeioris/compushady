@@ -101,6 +101,20 @@ pub trait DeviceImpl: Send + Sync {
     fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
         Err(crate::Error::Unsupported(format!("graphics pipelines (Rasterizer) on the {} backend", self.backend().name())))
     }
+    /// Mesh pipeline limits, `None` without mesh shaders.
+    fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
+        None
+    }
+    /// A graphics pipeline from an optional amplification (task) shader, a mesh shader and a pixel shader.
+    fn create_mesh_rasterizer(
+        &self,
+        _amplification: Option<&ShaderBlob>,
+        _ms: &ShaderBlob,
+        _ps: &ShaderBlob,
+        _desc: &RasterizerDescImpl<'_>,
+    ) -> Result<Arc<dyn RasterizerImpl>> {
+        Err(crate::Error::Unsupported(format!("mesh shaders on the {} backend", self.backend().name())))
+    }
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }
@@ -381,6 +395,23 @@ pub trait RasterizerImpl: Send + Sync {
         _push: &[u8],
     ) -> Result<Arc<dyn FenceImpl>> {
         Err(crate::Error::Unsupported("indirect draws on this backend".into()))
+    }
+    /// Queue an `x * y * z` grid of amplification (or, without one, mesh) thread groups.
+    fn dispatch_mesh_submit(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        Err(crate::Error::Unsupported("mesh shaders on this backend".into()))
+    }
+    /// Queue `draw_count` mesh dispatches whose arguments (3 x u32: x, y, z) are read from `args`
+    /// at `offset`, every `stride` bytes; with `count`, the number is the u32 there.
+    fn dispatch_mesh_indirect_submit(
+        &self,
+        _args: &dyn ResourceImpl,
+        _offset: u64,
+        _draw_count: u32,
+        _stride: u32,
+        _count: Option<(&dyn ResourceImpl, u64)>,
+        _push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        Err(crate::Error::Unsupported("indirect mesh dispatches on this backend".into()))
     }
 }
 

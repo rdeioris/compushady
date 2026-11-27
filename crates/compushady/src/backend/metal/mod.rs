@@ -191,7 +191,7 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some() }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
@@ -212,7 +212,43 @@ impl DeviceImpl for MetalDevice {
         Ok(Arc::new(compute::MetalCompute::new(self.gpu.clone(), shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &super::RasterizerDescImpl<'_>) -> Result<Arc<dyn super::RasterizerImpl>> {
-        Ok(Arc::new(rasterizer::MetalRasterizer::new(self.gpu.clone(), vs, ps, desc)?))
+        Ok(Arc::new(rasterizer::MetalRasterizer::new(self.gpu.clone(), rasterizer::GraphicsStages::Vertex(vs), ps, desc)?))
+    }
+    fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
+        // Metal 3 (Apple7+, Mac2): the Metal feature set tables.
+        let d = &self.gpu.device;
+        if !d.supportsFamily(MTLGPUFamily::Metal3) {
+            return None;
+        }
+        // Threadgroups of a mesh grid (directly dispatched, or launched by one object threadgroup).
+        let total = if d.supportsFamily(MTLGPUFamily::Apple10) {
+            1 << 22
+        } else if d.supportsFamily(MTLGPUFamily::Apple9) {
+            1 << 20
+        } else {
+            1024
+        };
+        Some(crate::MeshShaderLimits {
+            max_threads_per_group: 1024,
+            max_output_vertices: 256,
+            max_output_primitives: 512,
+            max_payload_size: 16384,
+            max_groups_per_dimension: [total.min(65535); 3],
+            max_groups_total: total,
+            indirect_count: false,
+        })
+    }
+    fn create_mesh_rasterizer(
+        &self,
+        amplification: Option<&ShaderBlob>,
+        ms: &ShaderBlob,
+        ps: &ShaderBlob,
+        desc: &super::RasterizerDescImpl<'_>,
+    ) -> Result<Arc<dyn super::RasterizerImpl>> {
+        if self.mesh_shader_limits().is_none() {
+            return Err(Error::Unsupported(format!("mesh shaders on {} (Metal 3 needed)", self.info.name)));
+        }
+        Ok(Arc::new(rasterizer::MetalRasterizer::new(self.gpu.clone(), rasterizer::GraphicsStages::Mesh(amplification, ms), ps, desc)?))
     }
     fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
         Ok(Arc::new(compute::MetalRayTracer::new(self.gpu.clone(), library, &desc.bindings)?))
