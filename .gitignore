@@ -10,3 +10,6 @@ __pycache__/
 /.venv
 *.pdb
 /third_party/
+
+# local hosts for scripts/release.py
+scripts/release.local.json

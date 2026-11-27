@@ -31,3 +31,31 @@ make
 
 Note: you will get errors about llvm-strip and clang-strip (they need to be executed on the building machine, but they get compiled for android), you need to have a build of them for your native platform and just substitute the android ones with them.
 
+
+## Releasing (local machines, no CI)
+
+`scripts/release.py` builds the wheels from a git commit on three machines and smoke tests them:
+
+* Windows: this machine (`py -3.6` builds, so old-Python builds keep working)
+* Linux: over ssh, native library built in the manylinux Docker image, checked with `auditwheel`
+* macOS: over ssh, one `universal2` wheel (arm64 + x86_64 lipo'd)
+
+Put the hosts in `scripts/release.local.json` (gitignored, keys in `DEFAULT_CONFIG`), then:
+
+```
+python scripts/fetch_dxc.py windows-x64      # official DXC release for the Windows wheel
+python scripts/release.py dxc                # once per DXC version: Linux (manylinux image) + macOS (universal)
+python scripts/release.py build              # --ref v1.0.0a1, --only linux, --allow-dirty
+python scripts/release.py test               # fresh venv per wheel, compute dispatch per backend
+python scripts/release.py publish --pypi testpypi
+python scripts/release.py publish --pypi pypi
+python scripts/release.py publish --crate --dry-run
+python scripts/release.py publish --crate
+```
+
+Wheels go to `dist/release/<version>/`. Uploads use your own credentials (`~/.pypirc` or
+`TWINE_*` for twine, `cargo login` for crates.io) and ask you to type the version first.
+`release.py dxc` builds DXC (the tag pinned in `scripts/fetch_dxc.py`) from source: on Linux
+inside the manylinux_2_28 image, so the wheel is `manylinux_2_28` (Microsoft's prebuilt
+`libdxcompiler.so` would need glibc 2.38); on macOS as a universal library for macOS 11+, which
+stays on the Mac in `<mac_dir>/dxc/out`. Both ship with their license files.

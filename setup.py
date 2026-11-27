@@ -5,7 +5,8 @@ single wheel per platform (tag ``py3-none-<platform>``) works on every CPython f
 
 Environment variables:
   COMPUSHADY_NATIVE_LIB  use this prebuilt library instead of running cargo
-  COMPUSHADY_DXC_DIR     directory with dxcompiler/dxil shared libraries to bundle
+  COMPUSHADY_DXC_DIR     directory with dxcompiler/dxil shared libraries (and licenses) to bundle
+  COMPUSHADY_WHEEL_PLAT  force the wheel platform tag (scripts/release.py uses it on macOS)
   CARGO                  cargo executable (default: "cargo")
 """
 import os
@@ -15,7 +16,9 @@ import shutil
 import subprocess
 
 from setuptools import setup
+from setuptools.dist import Distribution
 from setuptools.command.build_py import build_py
+from setuptools.command.install import install
 
 try:
     from wheel.bdist_wheel import bdist_wheel
@@ -74,9 +77,29 @@ class BuildPyWithNative(build_py):
                 path = os.path.join(dxc_dir, name)
                 if os.path.isfile(path):
                     shutil.copy(path, os.path.join(lib_dir, name))
+            # DXC is redistributed under its own licenses: ship them with it
+            for name in sorted(os.listdir(dxc_dir)):
+                if name.upper().startswith(("LICENSE", "LICENCE")):
+                    shutil.copy(os.path.join(dxc_dir, name), os.path.join(lib_dir, "DXC-" + name))
 
 
-cmdclass = {"build_py": BuildPyWithNative}
+class BinaryDistribution(Distribution):
+    """The package carries native libraries: install to platlib, not purelib."""
+
+    def has_ext_modules(self):
+        return True
+
+
+class InstallPlatlib(install):
+    """Old distutils picks platlib only for real ext_modules, not has_ext_modules()."""
+
+    def finalize_options(self):
+        install.finalize_options(self)
+        if self.distribution.has_ext_modules():
+            self.install_lib = self.install_platlib
+
+
+cmdclass = {"build_py": BuildPyWithNative, "install": InstallPlatlib}
 
 if bdist_wheel is not None:
 
@@ -89,6 +112,9 @@ if bdist_wheel is not None:
 
         def get_tag(self):
             _, _, plat = bdist_wheel.get_tag(self)
+            if os.environ.get("COMPUSHADY_WHEEL_PLAT"):
+                # e.g. macosx_11_0_universal2 for a lipo'd native library
+                return "py3", "none", os.environ["COMPUSHADY_WHEEL_PLAT"]
             if plat.endswith("universal2"):
                 # cargo builds for the host architecture only
                 arch = "arm64" if platform.machine() == "arm64" else "x86_64"
@@ -114,6 +140,7 @@ setup(
     package_dir={"": "python"},
     packages=["compushady", "compushady.backends", "compushady.shaders"],
     cmdclass=cmdclass,
+    distclass=BinaryDistribution,
     zip_safe=False,
     classifiers=[
         "Programming Language :: Python :: 3",
