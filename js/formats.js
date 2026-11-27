@@ -26,6 +26,7 @@ export const R16G16_UNORM = 35;
 export const R16G16_UINT = 36;
 export const R16G16_SNORM = 37;
 export const R16G16_SINT = 38;
+export const D32_FLOAT = 40;
 export const R32_FLOAT = 41;
 export const R32_UINT = 42;
 export const R32_SINT = 43;
@@ -72,6 +73,7 @@ const PIXEL_SIZE = {
   [R16G16_UINT]: 4,
   [R16G16_SNORM]: 4,
   [R16G16_SINT]: 4,
+  [D32_FLOAT]: 4,
   [R32_FLOAT]: 4,
   [R32_UINT]: 4,
   [R32_SINT]: 4,

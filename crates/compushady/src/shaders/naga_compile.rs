@@ -80,25 +80,29 @@ pub fn validate(module: &Module) -> Result<naga::valid::ModuleInfo> {
         .map_err(|e| Error::Compiler(format!("{:?}", e.into_inner())))
 }
 
-fn compute_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::EntryPoint> {
+/// Any entry point (compute, vertex or fragment) by name; `main` also selects a module's only one.
+fn any_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::EntryPoint> {
     module
         .entry_points
         .iter()
-        .find(|e| e.stage == ShaderStage::Compute && e.name == entry_point)
-        .or_else(|| module.entry_points.iter().find(|e| e.stage == ShaderStage::Compute && entry_point == "main" && module.entry_points.len() == 1))
-        .ok_or_else(|| Error::Compiler(format!("compute entry point '{entry_point}' not found")))
+        .find(|e| e.name == entry_point)
+        .or_else(|| module.entry_points.iter().find(|_| entry_point == "main" && module.entry_points.len() == 1))
+        .ok_or_else(|| Error::Compiler(format!("entry point '{entry_point}' not found")))
 }
 
-/// SPIR-V for a single compute entry point. Returns `(spirv, entry name, workgroup size)`.
+/// SPIR-V for a single entry point (compute, or vertex/fragment for a Rasterizer). Returns
+/// `(spirv, entry name, workgroup size)`.
 pub fn to_spirv(module: &Module, entry_point: &str) -> Result<(Vec<u8>, String, [u32; 3])> {
     let info = validate(module)?;
-    let ep = compute_entry(module, entry_point)?;
+    let ep = any_entry(module, entry_point)?;
     let options = spv::Options {
         lang_version: (1, 3),
+        // No ADJUST_COORDINATE_SPACE: compushady's SPIR-V keeps D3D's (and WGSL's) y-up clip
+        // space, the Vulkan backend flips the viewport instead.
         flags: spv::WriterFlags::empty(),
         ..Default::default()
     };
-    let pipeline = spv::PipelineOptions { shader_stage: ShaderStage::Compute, entry_point: ep.name.clone() };
+    let pipeline = spv::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone() };
     let words = spv::write_vec(module, &info, &options, Some(&pipeline)).map_err(|e| Error::Compiler(format!("{e}")))?;
     let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     Ok((bytes, ep.name.clone(), ep.workgroup_size))
@@ -110,12 +114,22 @@ pub fn to_wgsl(module: &Module) -> Result<String> {
     naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| Error::Compiler(format!("{e}")))
 }
 
-/// HLSL for a compute entry point, resources at `register(b#/t#/u#/s#)` in space 0 following
+/// The DXC profile of an entry point (`cs_6_0`, `vs_6_0` or `ps_6_0`).
+pub fn hlsl_profile(module: &Module, entry_point: &str) -> Result<&'static str> {
+    Ok(match any_entry(module, entry_point)?.stage {
+        ShaderStage::Vertex => "vs_6_0",
+        ShaderStage::Fragment => "ps_6_0",
+        ShaderStage::Compute => "cs_6_0",
+        other => return Err(Error::Compiler(format!("{other:?} shaders are not supported"))),
+    })
+}
+
+/// HLSL for an entry point (compute, vertex or fragment), resources at `register(b#/t#/u#/s#)` in space 0 following
 /// compushady's slots. Returns `(hlsl, entry name in the HLSL, workgroup size)`.
 pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u32; 3])> {
     use naga::back::hlsl;
     let info = validate(module)?;
-    let ep = compute_entry(module, entry_point)?;
+    let ep = any_entry(module, entry_point)?;
     let mut binding_map = hlsl::BindingMap::default();
     for (_, var) in module.global_variables.iter() {
         if let Some(rb) = var.binding.clone() {
@@ -136,7 +150,7 @@ pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u
         immediates_target: Some(hlsl::BindTarget { space: 0, register: cbv_count, ..Default::default() }),
         ..Default::default()
     };
-    let pipeline = hlsl::PipelineOptions { entry_point: Some((ShaderStage::Compute, ep.name.clone())) };
+    let pipeline = hlsl::PipelineOptions { entry_point: Some((ep.stage, ep.name.clone())) };
     let mut out = String::new();
     let reflection = hlsl::Writer::new(&mut out, &options, &pipeline)
         .write(module, &info, None)

@@ -39,6 +39,12 @@ Browsers cannot block, so:
   Methods use camelCase (`uploadChunked`, `dispatchIndirect`, `bindUav`, `rowPitch`).
 - Shaders: `wgsl.compile(source, entryPoint)`, `glsl.compile(source, entryPoint)`,
   `spirv.load(bytes)`. HLSL needs DXC, which does not run in browsers yet.
+- `new Rasterizer(vs, ps, { rtv: [color], dsv: depth, cbv: [...] })` draws triangle lists
+  (`draw(numVertices)`, `clear(color)`) with a vertex and a fragment shader, e.g. two entry
+  points of one WGSL source (`wgsl.compile(source, 'vs')`, `wgsl.compile(source, 'ps')`). There
+  are no vertex buffers (use `@builtin(vertex_index)` and SRVs), back faces are culled (clockwise
+  front unless `ccw: true`), clip space is y-up and `dsv` is a `D32_FLOAT` texture with a
+  less-than depth test. See `examples/pyramid.html`.
 - `new Swapchain(canvas, format)` presents a `Texture2D` to a `<canvas>` (or `OffscreenCanvas`)
   and converts formats when they differ from the canvas'.
 - WebGPU limits apply (as on the wgpu backend): no heaps, sparse resources, bindless or typed

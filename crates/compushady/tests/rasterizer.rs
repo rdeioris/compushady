@@ -150,3 +150,47 @@ fn targets_winding_and_wireframe() {
         assert!([3, 4].iter().any(|&x| pixel(&device, &a, x, 8) == red), "{backend:?}: wireframe edge");
     }
 }
+
+/// WGSL vertex and fragment entry points: the same orientation (y-up) and culling as HLSL, and a
+/// uniform buffer seen by the fragment stage.
+const WGSL_TRIANGLE: &str = r#"
+struct Params { color: vec4<f32> }
+@group(0) @binding(0) var<uniform> params: Params;
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.6), vec2<f32>(0.6, -0.6), vec2<f32>(-0.6, -0.6));
+    return vec4<f32>(p[id], 0.0, 1.0);
+}
+
+@fragment
+fn ps() -> @location(0) vec4<f32> {
+    return params.color;
+}
+"#;
+
+#[test]
+fn wgsl_rasterizer() {
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let backend = device.backend();
+        if backend == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(64, 64, Format::R8G8B8A8_UNORM)).unwrap();
+        let params = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        params.upload(&[0.0f32, 1.0, 0.0, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(), 0).unwrap();
+        let vs = shaders::wgsl(WGSL_TRIANGLE, "vs");
+        let ps = shaders::wgsl(WGSL_TRIANGLE, "ps");
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], cbv: &[&params], ..Default::default() }).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+        r.draw(3, 1, 0, 0, &[]).unwrap();
+        let (green, black) = ([0, 255, 0, 255], [0, 0, 0, 255]);
+        assert_eq!(pixel(&device, &target, 32, 32), green, "{backend:?}: centre");
+        // Pointing up: wide near the bottom, narrow near the apex.
+        assert_eq!(pixel(&device, &target, 20, 45), green, "{backend:?}: base");
+        assert_eq!(pixel(&device, &target, 20, 19), black, "{backend:?}: apex side");
+    }
+}

@@ -301,6 +301,65 @@ export class Compute {
   }
 }
 
+export class Rasterizer {
+  /**
+   * `new Rasterizer(vs, ps, {rtv, dsv, cbv, srv, uav, samplers, push_size, wireframe, ccw, device})`:
+   * a vertex and a pixel shader drawing triangle lists (no vertex buffers: vertex shaders use the
+   * vertex/instance index) into `rtv` (2D textures of the same size) and an optional `dsv`
+   * (a `D32_FLOAT` texture: depth test less, depth writes). Back faces are culled, clockwise is
+   * front unless `ccw`; clip space is y-up.
+   */
+  constructor(vs, ps, options = {}) {
+    this.device = options.device || getCurrentDevice();
+    const bindings = new native.Bindings();
+    for (const r of opt(options, 'rtv', [])) bindings.rtv(r.handle);
+    const dsv = opt(options, 'dsv', null);
+    if (dsv) bindings.dsv(dsv.handle);
+    for (const r of opt(options, 'cbv', [])) bindings.cbv(r.handle);
+    for (const r of opt(options, 'srv', [])) bindings.srv(r.handle);
+    for (const r of opt(options, 'uav', [])) bindings.uav(r.handle);
+    for (const s of opt(options, 'samplers', [])) bindings.sampler(s.handle);
+    try {
+      this.handle = this.device.handle.createRasterizer(
+        vs.handle,
+        ps.handle,
+        bindings,
+        opt(options, 'push_size', 0),
+        !!opt(options, 'wireframe', false),
+        !!opt(options, 'ccw', false),
+      );
+    } finally {
+      bindings.free();
+    }
+  }
+  /** Queue a draw of `numVertices` vertices (a triangle list), `numInstances` times. */
+  draw(numVertices, numInstances = 1, startVertex = 0, startInstance = 0, push = undefined) {
+    this.handle.draw(numVertices, numInstances, startVertex, startInstance, bytes(push));
+  }
+  drawSubmit(numVertices, numInstances = 1, startVertex = 0, startInstance = 0, push = undefined) {
+    return new Fence(this.handle.drawSubmit(numVertices, numInstances, startVertex, startInstance, bytes(push)));
+  }
+  async drawAsync(numVertices, numInstances = 1, startVertex = 0, startInstance = 0, push = undefined) {
+    await this.drawSubmit(numVertices, numInstances, startVertex, startInstance, push).wait();
+  }
+  /** Queue a clear of the render targets to `color` and of the depth target to 1. */
+  clear(color = [0, 0, 0, 0]) {
+    this.handle.clear(new Float32Array(color));
+  }
+  clearSubmit(color = [0, 0, 0, 0]) {
+    return new Fence(this.handle.clearSubmit(new Float32Array(color)));
+  }
+  bindCbv(index, resource) {
+    this.handle.bindCbv(index, resource.handle);
+  }
+  bindSrv(index, resource) {
+    this.handle.bindSrv(index, resource.handle);
+  }
+  bindUav(index, resource) {
+    this.handle.bindUav(index, resource.handle);
+  }
+}
+
 export class Swapchain {
   /** Present to a `<canvas>` (or `OffscreenCanvas`); its current width/height is the swapchain size. */
   constructor(canvas, format = formats.B8G8R8A8_UNORM, numBuffers = 3, device = undefined) {

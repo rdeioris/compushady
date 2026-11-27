@@ -306,7 +306,8 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
         #[cfg(feature = "dxc")]
         ShaderBinaryType::Dxil => {
             let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl(&module, entry_point)?;
-            let code = dxc::compile(&hlsl, &entry, "cs_6_0", dxc::DxcOutput::Dxil, &[])?;
+            let profile = naga_compile::hlsl_profile(&module, entry_point)?;
+            let code = dxc::compile(&hlsl, &entry, profile, dxc::DxcOutput::Dxil, &[])?;
             Ok(ShaderBlob { binary_type, code, entry_point: Some(entry), workgroup_size })
         }
         #[cfg(feature = "spirv-cross")]

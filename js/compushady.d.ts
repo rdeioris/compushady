@@ -175,6 +175,33 @@ export declare class Compute {
   bindUav(index: number, resource: Resource): void;
 }
 
+export interface RasterizerOptions extends ComputeOptions {
+  /** Render targets (`@location(0..)` / `SV_Target0..`): 2D textures of the same size, up to 8. */
+  rtv?: Texture2D[];
+  /** Depth target: a `D32_FLOAT` texture (depth test less, depth writes). */
+  dsv?: Texture2D | null;
+  /** Draw triangle edges only (when the adapter supports it). */
+  wireframe?: boolean;
+  /** Counter-clockwise triangles are front facing (default: clockwise). */
+  ccw?: boolean;
+}
+
+/** A graphics pipeline: triangle lists, no vertex buffers, back faces culled, y-up clip space. */
+export declare class Rasterizer {
+  constructor(vs: Shader, ps: Shader, options?: RasterizerOptions);
+  readonly device: Device;
+  /** Queue a draw (runs before any later readback or present). */
+  draw(numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): void;
+  drawSubmit(numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): Fence;
+  drawAsync(numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): Promise<void>;
+  /** Queue a clear of the render targets to `color` (default transparent black) and of depth to 1. */
+  clear(color?: [number, number, number, number] | number[]): void;
+  clearSubmit(color?: [number, number, number, number] | number[]): Fence;
+  bindCbv(index: number, resource: Resource): void;
+  bindSrv(index: number, resource: Resource): void;
+  bindUav(index: number, resource: Resource): void;
+}
+
 export declare class Swapchain {
   /** Present to a canvas; its current width/height is the swapchain size. */
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas, format?: number, numBuffers?: number, device?: Device);

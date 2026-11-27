@@ -127,6 +127,19 @@ impl Device {
         Ok(Compute { inner, device: self.inner.clone() })
     }
 
+    /// A graphics pipeline drawing into the `rtv`/`dsv` targets of `bindings`.
+    #[wasm_bindgen(js_name = createRasterizer)]
+    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool) -> Result<Rasterizer, JsError> {
+        let rtv: Vec<_> = bindings.rtv.iter().collect();
+        let cbv: Vec<_> = bindings.cbv.iter().collect();
+        let srv: Vec<_> = bindings.srv.iter().collect();
+        let uav: Vec<_> = bindings.uav.iter().collect();
+        let samplers: Vec<_> = bindings.samplers.iter().collect();
+        let desc = cs::RasterizerDesc { rtv: &rtv, dsv: bindings.dsv.as_ref(), cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, wireframe, ccw, ..Default::default() };
+        let inner = self.inner.create_rasterizer(&vs.blob, &ps.blob, desc).map_err(js_err)?;
+        Ok(Rasterizer { inner, device: self.inner.clone() })
+    }
+
     /// A swapchain presenting to an `HTMLCanvasElement` (or `OffscreenCanvas`) of `width` x `height`.
     #[wasm_bindgen(js_name = createSwapchain)]
     pub fn create_swapchain(&self, canvas: JsValue, format: u32, num_buffers: u32, width: u32, height: u32) -> Result<Swapchain, JsError> {
@@ -185,10 +198,13 @@ impl Shader {
     }
 }
 
-/// Resources and samplers of a `Compute`, collected by reference.
+/// Resources and samplers of a `Compute` or `Rasterizer` (and a rasterizer's targets),
+/// collected by reference.
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct Bindings {
+    rtv: Vec<cs::Resource>,
+    dsv: Option<cs::Resource>,
     cbv: Vec<cs::Resource>,
     srv: Vec<cs::Resource>,
     uav: Vec<cs::Resource>,
@@ -212,6 +228,12 @@ impl Bindings {
     }
     pub fn sampler(&mut self, s: &Sampler) {
         self.samplers.push(s.inner.clone());
+    }
+    pub fn rtv(&mut self, r: &Resource) {
+        self.rtv.push(r.inner.clone());
+    }
+    pub fn dsv(&mut self, r: &Resource) {
+        self.dsv = Some(r.inner.clone());
     }
 }
 
@@ -357,6 +379,55 @@ impl Compute {
     pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsError> {
         self.inner.bind_uav(index, &r.inner).map_err(js_err)
     }
+}
+
+#[wasm_bindgen]
+pub struct Rasterizer {
+    inner: cs::Rasterizer,
+    device: cs::Device,
+}
+
+#[wasm_bindgen]
+impl Rasterizer {
+    /// Queue a draw of `vertex_count` vertices (a triangle list) `instance_count` times.
+    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+        self.inner.draw(vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = drawSubmit)]
+    pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence, JsError> {
+        let inner = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
+
+    /// Queue a clear of the render targets to `color` (r, g, b, a) and of the depth target to 1.
+    pub fn clear(&self, color: &[f32]) -> Result<(), JsError> {
+        self.inner.clear(rgba(color)).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = clearSubmit)]
+    pub fn clear_submit(&self, color: &[f32]) -> Result<Fence, JsError> {
+        let inner = self.inner.clear_submit(rgba(color)).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
+
+    #[wasm_bindgen(js_name = bindCbv)]
+    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+        self.inner.bind_cbv(index, &r.inner).map_err(js_err)
+    }
+    #[wasm_bindgen(js_name = bindSrv)]
+    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+        self.inner.bind_srv(index, &r.inner).map_err(js_err)
+    }
+    #[wasm_bindgen(js_name = bindUav)]
+    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+        self.inner.bind_uav(index, &r.inner).map_err(js_err)
+    }
+}
+
+fn rgba(c: &[f32]) -> [f32; 4] {
+    let v = |i: usize| c.get(i).copied().unwrap_or(if i == 3 { 1.0 } else { 0.0 });
+    [v(0), v(1), v(2), v(3)]
 }
 
 /// Completion of queued GPU work.

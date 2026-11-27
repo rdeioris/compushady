@@ -204,6 +204,84 @@ test('errors', async () => {
   await assertRejects(() => b.readback(), /CPU visible/);
 });
 
+const RASTER = `
+struct Params { color: vec4<f32>, z: f32, ccw: u32, pad0: u32, pad1: u32 }
+@group(0) @binding(0) var<uniform> params: Params;
+
+// A triangle pointing up (clockwise), or full screen at depth params.z (wound by params.ccw).
+@vertex
+fn up(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.6), vec2<f32>(0.6, -0.6), vec2<f32>(-0.6, -0.6));
+    return vec4<f32>(p[id], 0.0, 1.0);
+}
+
+@vertex
+fn full(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(-1.0, 3.0), vec2<f32>(3.0, -1.0));
+    let i = select(id, (3u - id) % 3u, params.ccw != 0u);
+    return vec4<f32>(p[i], params.z, 1.0);
+}
+
+struct Targets { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> }
+
+@fragment
+fn one() -> @location(0) vec4<f32> { return params.color; }
+
+@fragment
+fn two() -> Targets { return Targets(params.color, vec4<f32>(1.0) - params.color); }`;
+
+function rasterParams(color, z = 0, ccw = false) {
+  const b = new cs.Buffer(256, cs.HEAP_UPLOAD);
+  const data = new ArrayBuffer(32);
+  new Float32Array(data, 0, 5).set([...color, z]);
+  new Uint32Array(data, 20, 1)[0] = ccw ? 1 : 0;
+  b.upload(new Uint8Array(data));
+  return b;
+}
+
+async function pixel(texture, x, y) {
+  const rb = new cs.Buffer(texture.size, cs.HEAP_READBACK);
+  texture.copyTo(rb);
+  const all = await rb.readback2d(texture.rowPitch, texture.width, texture.height, 4);
+  return Array.from(all.slice((y * texture.width + x) * 4, (y * texture.width + x) * 4 + 4));
+}
+
+test('rasterizer: orientation and uniform', async () => {
+  const t = new cs.Texture2D(64, 64, cs.R8G8B8A8_UNORM);
+  const r = new cs.Rasterizer(cs.wgsl.compile(RASTER, 'up'), cs.wgsl.compile(RASTER, 'one'), { rtv: [t], cbv: [rasterParams([0, 1, 0, 1])] });
+  r.clear([0, 0, 0, 1]);
+  r.draw(3);
+  assertEqual(await pixel(t, 32, 32), [0, 255, 0, 255], 'centre');
+  assertEqual(await pixel(t, 20, 45), [0, 255, 0, 255], 'base (bottom)');
+  assertEqual(await pixel(t, 20, 19), [0, 0, 0, 255], 'beside the apex (top)');
+});
+
+test('rasterizer: depth, winding, two targets', async () => {
+  const a = new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM);
+  const b = new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM);
+  const depth = new cs.Texture2D(16, 16, cs.D32_FLOAT);
+  const vs = cs.wgsl.compile(RASTER, 'full');
+  const ps = cs.wgsl.compile(RASTER, 'two');
+  const draw = (r, color, z, ccw = false) => {
+    r.bindCbv(0, rasterParams(color, z, ccw));
+    r.draw(3);
+  };
+  const r = new cs.Rasterizer(vs, ps, { rtv: [a, b], dsv: depth, cbv: [rasterParams([0, 0, 0, 0])] });
+  r.clear([0, 0, 0, 0]);
+  draw(r, [1, 0, 0, 1], 0.5);
+  assertEqual(await pixel(a, 8, 8), [255, 0, 0, 255], 'first draw');
+  assertEqual(await pixel(b, 8, 8), [0, 255, 255, 0], 'second target');
+  draw(r, [0, 1, 0, 1], 0.7);
+  assertEqual(await pixel(a, 8, 8), [255, 0, 0, 255], 'behind: depth test');
+  draw(r, [0, 0, 1, 1], 0.3);
+  assertEqual(await pixel(a, 8, 8), [0, 0, 255, 255], 'in front');
+  draw(r, [1, 1, 1, 1], 0.1, true);
+  assertEqual(await pixel(a, 8, 8), [0, 0, 255, 255], 'counter-clockwise: culled');
+  const ccw = new cs.Rasterizer(vs, ps, { rtv: [a, b], cbv: [rasterParams([0, 0, 0, 0])], ccw: true });
+  draw(ccw, [1, 1, 1, 1], 0.1, true);
+  assertEqual(await pixel(a, 8, 8), [255, 255, 255, 255], 'ccw: true draws it');
+});
+
 async function presented(canvas) {
   // The WebGPU canvas content is readable until the end of the current task.
   const c2d = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');

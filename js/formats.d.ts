@@ -26,6 +26,8 @@ export declare const R16G16_UNORM: 35;
 export declare const R16G16_UINT: 36;
 export declare const R16G16_SNORM: 37;
 export declare const R16G16_SINT: 38;
+/** Depth target of a `Rasterizer`. */
+export declare const D32_FLOAT: 40;
 export declare const R32_FLOAT: 41;
 export declare const R32_UINT: 42;
 export declare const R32_SINT: 43;

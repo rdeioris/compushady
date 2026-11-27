@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>compushady pyramid</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 14px system-ui, sans-serif; }
+  canvas { display: block; width: min(100vw, 100vh); height: min(100vw, 100vh); margin: 0 auto; }
+  #info { position: fixed; left: 12px; top: 8px; }
+</style>
+</head>
+<body>
+<div id="info">loading…</div>
+<canvas id="view" width="768" height="768"></canvas>
+<script type="module">
+  // A rotating pyramid with the Rasterizer: no vertex buffers, the vertex shader builds the 18
+  // vertices (4 sides + a 2-triangle base) from the vertex index; a constant buffer carries the
+  // time. Draws into a color and a depth texture, then the swapchain presents the color one.
+  import * as compushady from '../compushady.js';
+
+  const SHADER = `
+struct Config { time: f32, aspect: f32, pad0: f32, pad1: f32 }
+@group(0) @binding(0) var<uniform> config: Config;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec3<f32>,
+}
+
+// Corner k (0..2) of triangle face (0..3: sides, 4..5: base), in object space. Every triangle
+// is clockwise seen from outside (compushady's default front face).
+fn corner(face: u32, k: u32) -> vec3<f32> {
+    var base = array<vec3<f32>, 4>(
+        vec3<f32>(-1.0, -0.7, -1.0), vec3<f32>(1.0, -0.7, -1.0),
+        vec3<f32>(1.0, -0.7, 1.0), vec3<f32>(-1.0, -0.7, 1.0));
+    if (face < 4u) {
+        if (k == 0u) { return vec3<f32>(0.0, 1.0, 0.0); }
+        if (k == 1u) { return base[(face + 1u) % 4u]; }
+        return base[face];
+    }
+    if (k == 0u) { return base[0]; }
+    return base[face - 3u + k - 1u];
+}
+
+fn rotate(p: vec3<f32>) -> vec3<f32> {
+    let a = config.time;
+    let y = vec3<f32>(p.x * cos(a) + p.z * sin(a), p.y, -p.x * sin(a) + p.z * cos(a));
+    let t = -0.4; // tilt towards the camera: seen from slightly above
+    return vec3<f32>(y.x, y.y * cos(t) - y.z * sin(t), y.y * sin(t) + y.z * cos(t));
+}
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
+    let face = index / 3u;
+    let a = rotate(corner(face, 0u));
+    let b = rotate(corner(face, 1u));
+    let c = rotate(corner(face, 2u));
+    let p = rotate(corner(face, index % 3u)) + vec3<f32>(0.0, 0.0, 4.0);
+
+    // Perspective (60 degrees, y-up clip space, depth 0..1 between near and far).
+    let f = 1.0 / tan(radians(30.0));
+    let near = 0.1;
+    let far = 100.0;
+    var out: VertexOut;
+    out.position = vec4<f32>(p.x * f / config.aspect, p.y * f, (p.z - near) * far / (far - near), p.z);
+
+    var colors = array<vec3<f32>, 5>(
+        vec3<f32>(0.95, 0.30, 0.25), vec3<f32>(0.25, 0.80, 0.35), vec3<f32>(0.25, 0.45, 0.95),
+        vec3<f32>(0.95, 0.80, 0.25), vec3<f32>(0.70, 0.70, 0.70));
+    let normal = normalize(cross(b - a, c - a));
+    let light = max(dot(normal, normalize(vec3<f32>(-0.4, 0.6, -1.0))), 0.0);
+    out.color = colors[min(face, 4u)] * (0.25 + 0.75 * light);
+    return out;
+}
+
+@fragment
+fn ps(@location(0) color: vec3<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(color, 1.0);
+}`;
+
+  const info = document.getElementById('info');
+  try {
+    const device = await compushady.init();
+    const canvas = document.getElementById('view');
+    const color = new compushady.Texture2D(canvas.width, canvas.height, compushady.B8G8R8A8_UNORM);
+    const depth = new compushady.Texture2D(canvas.width, canvas.height, compushady.D32_FLOAT);
+    const config = new compushady.Buffer(16, compushady.HEAP_UPLOAD);
+    const configFast = new compushady.Buffer(config.size);
+
+    const rasterizer = new compushady.Rasterizer(compushady.wgsl.compile(SHADER, 'vs'), compushady.wgsl.compile(SHADER, 'ps'), {
+      rtv: [color],
+      dsv: depth,
+      cbv: [configFast],
+    });
+    const swapchain = new compushady.Swapchain(canvas, compushady.B8G8R8A8_UNORM);
+
+    let frames = 0;
+    let last = performance.now();
+    const start = last;
+    const frame = (now) => {
+      config.upload(new Float32Array([(now - start) / 1000, canvas.width / canvas.height, 0, 0]));
+      config.copyTo(configFast);
+      rasterizer.clear([0.05, 0.05, 0.1, 1]);
+      rasterizer.draw(18);
+      swapchain.present(color);
+      frames++;
+      if (now - last > 1000) {
+        info.textContent = `${device.name}: ${Math.round((frames * 1000) / (now - last))} fps`;
+        frames = 0;
+        last = now;
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  } catch (e) {
+    info.textContent = `error: ${e.message || e}`;
+    throw e;
+  }
+</script>
+</body>
+</html>

@@ -937,9 +937,20 @@ struct Bindings {
     resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
     samplers: Vec<Arc<dyn SamplerImpl>>,
     groups: Mutex<Option<Vec<wgpu::BindGroup>>>,
+    push_size: u32,
 }
 
 impl Bindings {
+    /// Push constants (immediates) to set: D3D12/Vulkan accept partial push constants, WebGPU
+    /// wants every byte the pipeline uses set, so they are padded with zeros to `push_size`.
+    fn immediates(&self, push: &[u8]) -> Option<Vec<u8>> {
+        (self.push_size > 0).then(|| {
+            let mut data = push.to_vec();
+            data.resize(self.push_size as usize, 0);
+            data
+        })
+    }
+
     /// Remap the bindings of `modules` (one per stage) to compushady's bind groups and create
     /// the pipeline layout. A binding used by several stages is visible to all of them.
     fn new(gpu: Arc<Gpu>, modules: &mut [(&mut naga::Module, wgpu::ShaderStages)], desc: &ComputeDescImpl<'_>) -> Result<(Self, wgpu::PipelineLayout)> {
@@ -1003,7 +1014,7 @@ impl Bindings {
             let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &refs, immediate_size: desc.push_size });
             (layouts, layout)
         })?;
-        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), groups: Mutex::new(None) };
+        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), groups: Mutex::new(None), push_size: desc.push_size };
         Ok((bindings, layout))
     }
 
@@ -1094,8 +1105,8 @@ impl WgpuCompute {
             for (i, g) in groups.iter().enumerate() {
                 pass.set_bind_group(i as u32, g, &[]);
             }
-            if !push.is_empty() {
-                pass.set_immediates(0, push);
+            if let Some(data) = self.bindings.immediates(push) {
+                pass.set_immediates(0, &data);
             }
             f(&mut pass);
         })
@@ -1134,7 +1145,6 @@ pub struct WgpuRasterizer {
     pipeline: wgpu::RenderPipeline,
     rtv: Vec<wgpu::TextureView>,
     dsv: Option<wgpu::TextureView>,
-    push_size: u32,
 }
 
 impl WgpuRasterizer {
@@ -1205,7 +1215,7 @@ impl WgpuRasterizer {
                 cache: None,
             })
         })?;
-        Ok(Self { bindings, pipeline, rtv: rtv.into_iter().map(|t| t.0).collect(), dsv: dsv.map(|t| t.0), push_size: desc.bindings.push_size })
+        Ok(Self { bindings, pipeline, rtv: rtv.into_iter().map(|t| t.0).collect(), dsv: dsv.map(|t| t.0) })
     }
 
     /// One render pass over the targets: loading them (and drawing with `draw`) or clearing them.
@@ -1238,11 +1248,7 @@ impl WgpuRasterizer {
                 for (i, g) in groups.iter().enumerate() {
                     pass.set_bind_group(i as u32, g, &[]);
                 }
-                if self.push_size > 0 {
-                    // D3D12/Vulkan accept partial push constants, WebGPU wants every byte the
-                    // pipeline uses set: pad with zeros.
-                    let mut data = push.to_vec();
-                    data.resize(self.push_size as usize, 0);
+                if let Some(data) = self.bindings.immediates(push) {
                     pass.set_immediates(0, &data);
                 }
                 draw(&mut pass);
