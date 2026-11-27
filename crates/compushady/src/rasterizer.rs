@@ -5,6 +5,10 @@
 //! `SV_VertexID` / `SV_InstanceID` (or generate it), as compute shaders do. Triangles are a
 //! list, back faces are culled (clockwise is front unless `ccw`), the viewport is the size of
 //! the render targets.
+//!
+//! `SV_VertexID` and `SV_InstanceID` follow each API: on D3D12 they do not include a draw's first
+//! vertex/instance, on Vulkan, Metal and WebGPU they do. Shaders that rely on them should draw
+//! from vertex and instance 0 (or pass the offsets themselves, in push constants).
 
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +43,60 @@ pub struct RasterizerDesc<'a> {
 /// runs it in order before any later readback), as synchronous compute dispatches do.
 fn finish(fence: Fence) -> Result<()> {
     if cfg!(target_arch = "wasm32") { Ok(()) } else { fence.wait() }
+}
+
+/// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
+/// vertex, first instance), the layout of `D3D12_DRAW_ARGUMENTS`, `VkDrawIndirectCommand`,
+/// `MTLDrawPrimitivesIndirectArguments` and WebGPU's `drawIndirect`.
+pub const DRAW_INDIRECT_ARGS_SIZE: u32 = 16;
+
+/// Draws whose arguments live in a GPU buffer (written by a compute shader, typically).
+#[derive(Clone, Copy)]
+pub struct DrawIndirect<'a> {
+    /// Buffer of draw arguments ([`DRAW_INDIRECT_ARGS_SIZE`] bytes each).
+    pub args: &'a Resource,
+    /// Byte offset of the first draw (multiple of 4).
+    pub offset: u64,
+    /// Number of draws (the maximum when `count` is set).
+    pub draw_count: u32,
+    /// Bytes from one draw's arguments to the next (at least 16, multiple of 4).
+    pub stride: u32,
+    /// A u32 in a buffer (and its byte offset) holding the number of draws, so the GPU can
+    /// decide it too. D3D12 and Vulkan (`VK_KHR_draw_indirect_count`) only.
+    pub count: Option<(&'a Resource, u64)>,
+}
+
+impl<'a> DrawIndirect<'a> {
+    /// One draw whose arguments are at `offset` in `args`.
+    pub fn new(args: &'a Resource, offset: u64) -> Self {
+        Self { args, offset, draw_count: 1, stride: DRAW_INDIRECT_ARGS_SIZE, count: None }
+    }
+
+    /// `draw_count` draws, `stride` bytes apart.
+    pub fn multi(args: &'a Resource, offset: u64, draw_count: u32, stride: u32) -> Self {
+        Self { args, offset, draw_count, stride, count: None }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.args.info().is_buffer() {
+            return Err(Error::Value("indirect draw arguments must be in a Buffer".into()));
+        }
+        if self.offset % 4 != 0 || self.stride < DRAW_INDIRECT_ARGS_SIZE || self.stride % 4 != 0 {
+            return Err(Error::Value(format!("invalid indirect offset ({}) or stride ({}): multiples of 4, stride at least 16", self.offset, self.stride)));
+        }
+        if self.draw_count > 0 {
+            let end = self.offset + self.stride as u64 * (self.draw_count as u64 - 1) + DRAW_INDIRECT_ARGS_SIZE as u64;
+            if end > self.args.size() {
+                return Err(Error::Value(format!("{} indirect draws from offset {} need {end} bytes, the buffer has {}", self.draw_count, self.offset, self.args.size())));
+            }
+        }
+        if let Some((count, offset)) = self.count {
+            if !count.info().is_buffer() || offset % 4 != 0 || offset + 4 > count.size() {
+                return Err(Error::Value("invalid draw count buffer or offset".into()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A graphics pipeline with its targets and bound resources.
@@ -152,6 +210,36 @@ impl Rasterizer {
     /// `draw` as a future.
     pub fn draw_async(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> GpuFuture {
         GpuFuture::from_result(self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push))
+    }
+
+    /// Draw with arguments from a GPU buffer and wait (in browsers: queue only).
+    pub fn draw_indirect(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        finish(self.draw_indirect_submit(indirect, push)?)
+    }
+
+    /// Queue an indirect draw without waiting.
+    pub fn draw_indirect_submit(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<Fence> {
+        self.check_push(push)?;
+        indirect.validate()?;
+        let fence = self.inner.draw_indirect_submit(
+            indirect.args.backend_impl().as_ref(),
+            indirect.offset,
+            indirect.draw_count,
+            indirect.stride,
+            indirect.count.map(|(c, o)| (c.backend_impl().as_ref(), o)),
+            push,
+        )?;
+        let mut keep = self.keep();
+        keep.push(Arc::new(indirect.args.backend_impl().clone()));
+        if let Some((c, _)) = indirect.count {
+            keep.push(Arc::new(c.backend_impl().clone()));
+        }
+        Ok(Fence::new(fence, keep))
+    }
+
+    /// `draw_indirect` as a future.
+    pub fn draw_indirect_async(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.draw_indirect_submit(indirect, push))
     }
 
     /// Clear the render targets to `color` and the depth target to 1.0, then wait.

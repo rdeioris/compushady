@@ -221,6 +221,37 @@ impl RasterizerImpl for MetalRasterizer {
         })
     }
 
+    fn draw_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        if push.len() as u32 > self.push_size {
+            return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
+        }
+        if count.is_some() {
+            return Err(Error::Unsupported("indirect draw counts on Metal".into()));
+        }
+        let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+        let buffer = r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
+        self.pass(None, |enc| {
+            enc.setRenderPipelineState(&self.pipeline);
+            enc.setDepthStencilState(Some(&self.depth_state));
+            enc.setCullMode(MTLCullMode::Back);
+            enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
+            enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
+            self.bind_all(enc, push);
+            // MTLDrawPrimitivesIndirectArguments has the same layout as D3D12/Vulkan draws.
+            for i in 0..draw_count as u64 {
+                unsafe { enc.drawPrimitives_indirectBuffer_indirectBufferOffset(MTLPrimitiveType::Triangle, &buffer, (offset + i * stride as u64) as usize) };
+            }
+        })
+    }
+
     fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
         self.pass(Some((color, depth)), |_| {})
     }

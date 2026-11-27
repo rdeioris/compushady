@@ -1260,6 +1260,29 @@ impl RasterizerImpl for WgpuRasterizer {
         self.pass(Some((color, depth)), &[], |_| {})
     }
 
+    fn draw_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        if count.is_some() {
+            return Err(Error::Unsupported("indirect draw counts on wgpu/WebGPU".into()));
+        }
+        let r = as_wgpu(args)?;
+        let Kind::Buffer { buffer, .. } = &r.kind else { return Err(Error::Value("indirect arguments must be a Buffer".into())) };
+        let buffer = buffer.clone();
+        // One drawIndirect per draw: WebGPU has no multi-draw.
+        self.pass(None, push, |p| {
+            for i in 0..draw_count as u64 {
+                p.draw_indirect(&buffer, offset + i * stride as u64);
+            }
+        })
+    }
+
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.bindings.bind(class, index, resource)
     }

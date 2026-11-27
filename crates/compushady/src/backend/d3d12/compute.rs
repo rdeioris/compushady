@@ -862,6 +862,30 @@ impl RayTracerImpl for D3d12Compute {
 }
 
 impl RasterizerImpl for D3d12Compute {
+    fn draw_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        let as_buffer = |r: &dyn ResourceImpl| -> Result<ID3D12Resource> {
+            Ok(r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?.resource.clone())
+        };
+        let args = as_buffer(args)?;
+        let count = count.map(|(c, o)| as_buffer(c).map(|c| (c, o))).transpose()?;
+        let signature = self.logical.draw_signature(stride)?;
+        let value = self.record(push, |list| unsafe {
+            match &count {
+                Some((c, o)) => list.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
+                None => list.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
+            }
+        })?;
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
+    }
+
     fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let value = self.record(push, |list| unsafe { list.DrawInstanced(vertex_count, instance_count, first_vertex, first_instance) })?;
         Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))

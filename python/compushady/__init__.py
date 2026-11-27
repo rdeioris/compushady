@@ -605,6 +605,37 @@ class Rasterizer(_NamedBind):
     async def draw_async(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
         await self.draw_submit(num_vertices, num_instances, start_vertex, start_instance, push)
 
+    def draw_indirect(self, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
+        """Draw with arguments read from ``indirect_buffer`` at ``offset``: 4 uint32 per draw
+        (vertex count, instance count, first vertex, first instance), ``draw_count`` draws
+        ``stride`` bytes apart. With ``count_buffer`` the number of draws is the uint32 at
+        ``count_offset`` there (at most ``draw_count``; D3D12 and Vulkan only)."""
+        self.handle.draw_indirect(
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+        )
+
+    def draw_indirect_submit(self, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
+        """Queue ``draw_indirect`` without waiting; returns a ``Fence``."""
+        return self.handle.draw_indirect(
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+            submit=True,
+        )
+
+    async def draw_indirect_async(self, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
+        await self.draw_indirect_submit(indirect_buffer, offset, draw_count, stride, count_buffer, count_offset, push)
+
     def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
         """Clear the render targets to ``color`` and the depth target to 1."""
         self.handle.clear(color)

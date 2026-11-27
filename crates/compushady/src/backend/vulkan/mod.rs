@@ -210,6 +210,8 @@ pub(crate) struct Logical {
     /// (size, alignment, table base alignment).
     pub rt_pipeline: Option<ash::khr::ray_tracing_pipeline::Device>,
     pub rt_handle: (u32, u32, u32),
+    /// Indirect draws with a GPU draw count (VK_KHR_draw_indirect_count).
+    pub draw_indirect_count: Option<ash::khr::draw_indirect_count::Device>,
     pub scratch_alignment: u64,
 }
 
@@ -300,6 +302,10 @@ impl VulkanDevice {
                 if has(name) {
                     extensions.push(name.as_ptr());
                 }
+            }
+            let draw_indirect_count = has(ash::khr::draw_indirect_count::NAME);
+            if draw_indirect_count {
+                extensions.push(ash::khr::draw_indirect_count::NAME.as_ptr());
             }
             let swapchain = self.instance.surfaces && has(ash::khr::swapchain::NAME);
             if swapchain {
@@ -435,6 +441,7 @@ impl VulkanDevice {
             };
             let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
             let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
+            let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -456,6 +463,7 @@ impl VulkanDevice {
                 accel,
                 rt_pipeline,
                 rt_handle,
+                draw_indirect_count,
                 scratch_alignment,
             })
         }

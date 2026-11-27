@@ -1391,3 +1391,34 @@ pub unsafe extern "C" fn cs_reflect_glsl(source: *const c_char, out_string: *mut
 pub unsafe extern "C" fn cs_reflect_spirv(code: *const u8, code_len: usize, out_string: *mut *mut c_char) -> i32 {
     guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv(bytes_arg(code, code_len))) })
 }
+
+/// Draw with arguments in `args` (4 x u32 per draw: vertex count, instance count, first vertex,
+/// first instance) at `offset`, `draw_count` draws `stride` bytes apart; `count` (may be NULL)
+/// holds the actual number of draws (u32 at `count_offset`). `fence` may be NULL: then it waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_rasterizer_draw_indirect(
+    rasterizer: *const CsRasterizer,
+    args: *const CsResource,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+    count: *const CsResource,
+    count_offset: u64,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CsFence,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let a = unsafe { obj(args)? };
+        let c = if count.is_null() { None } else { Some((&unsafe { obj(count)? }.0, count_offset)) };
+        let indirect = cs::DrawIndirect { args: &a.0, offset, draw_count, stride, count: c };
+        let push = unsafe { bytes_arg(push, push_len) };
+        if fence.is_null() {
+            r.0.draw_indirect(indirect, push).check()
+        } else {
+            let f = r.0.draw_indirect_submit(indirect, push).check()?;
+            unsafe { out(fence, CsFence(f)) }
+        }
+    })
+}

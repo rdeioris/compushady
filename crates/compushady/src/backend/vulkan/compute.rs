@@ -993,6 +993,57 @@ impl RayTracerImpl for VulkanCompute {
 }
 
 impl RasterizerImpl for VulkanCompute {
+    fn draw_indirect_submit(
+        &self,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        let buffer_of = |r: &dyn ResourceImpl| -> Result<vk::Buffer> {
+            r.as_any()
+                .downcast_ref::<VulkanResource>()
+                .and_then(|r| r.buffer())
+                .ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))
+        };
+        let args = buffer_of(args)?;
+        let count = count.map(|(c, o)| buffer_of(c).map(|c| (c, o))).transpose()?;
+        let count_loader = match count {
+            Some(_) => Some(
+                self.logical
+                    .draw_indirect_count
+                    .clone()
+                    .ok_or_else(|| Error::Unsupported("indirect draw counts (VK_KHR_draw_indirect_count) on this device".into()))?,
+            ),
+            None => None,
+        };
+        let multi = self.logical.features.multi_draw_indirect != 0;
+        let g = self.graphics.as_ref().unwrap();
+        let value = self.record(push, |d, cmd| unsafe {
+            let begin = vk::RenderPassBeginInfo::default()
+                .render_pass(g.render_pass)
+                .framebuffer(g.framebuffer)
+                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
+            d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
+            match (count, &count_loader) {
+                (Some((count_buffer, count_offset)), Some(loader)) => {
+                    loader.cmd_draw_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride)
+                }
+                _ if multi || draw_count <= 1 => d.cmd_draw_indirect(cmd, args, offset, draw_count, stride),
+                // without multiDrawIndirect: one call per draw
+                _ => {
+                    for i in 0..draw_count as u64 {
+                        d.cmd_draw_indirect(cmd, args, offset + i * stride as u64, 1, stride);
+                    }
+                }
+            }
+            d.cmd_end_render_pass(cmd);
+        })?;
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    }
+
     fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let g = self.graphics.as_ref().unwrap();
         let value = self.record(push, |d, cmd| unsafe {

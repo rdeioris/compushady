@@ -202,6 +202,7 @@ _sig("cs_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _ou
 _sig("cs_rasterizer_clear", [_vp, ctypes.POINTER(ctypes.c_float)])
 _sig("cs_rasterizer_clear_submit", [_vp, ctypes.POINTER(ctypes.c_float), _out])
 _sig("cs_rasterizer_bind", [_vp, _u32, _u32, _vp])
+_sig("cs_rasterizer_draw_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
 _sig("cs_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
 _sig("cs_reflect_wgsl", [_cstr, _out])
 _sig("cs_reflect_glsl", [_cstr, _out])
@@ -750,6 +751,16 @@ class Rasterizer(_Handle):
         return Fence(
             _create(_lib.cs_rasterizer_draw_submit, self, vertex_count, instance_count, first_vertex, first_instance, ptr, length)
         )
+
+    def draw_indirect(self, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None, submit=False):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        fence = _vp()
+        _check(
+            _lib.cs_rasterizer_draw_indirect(
+                self, args, offset, draw_count, stride, count, count_offset, ptr, length, ctypes.byref(fence) if submit else None
+            )
+        )
+        return Fence(fence.value) if submit else None
 
     def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
         _check(_lib.cs_rasterizer_clear(self, (ctypes.c_float * 4)(*color)))

@@ -325,6 +325,20 @@ pub trait RasterizerImpl: Send + Sync {
     /// Queue a clear of the render targets to `color` and of the depth target to `depth`.
     fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>>;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Queue `draw_count` draws whose arguments (4 x u32: vertex count, instance count, first
+    /// vertex, first instance) are read from `args` at `offset`, every `stride` bytes; with
+    /// `count`, the number of draws is the u32 there (no more than `draw_count`).
+    fn draw_indirect_submit(
+        &self,
+        _args: &dyn ResourceImpl,
+        _offset: u64,
+        _draw_count: u32,
+        _stride: u32,
+        _count: Option<(&dyn ResourceImpl, u64)>,
+        _push: &[u8],
+    ) -> Result<Arc<dyn FenceImpl>> {
+        Err(crate::Error::Unsupported("indirect draws on this backend".into()))
+    }
 }
 
 /// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.

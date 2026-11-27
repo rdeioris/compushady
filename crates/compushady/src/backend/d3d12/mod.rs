@@ -83,6 +83,8 @@ pub(crate) struct Logical {
     pub cbv_srv_uav_increment: u32,
     pub sampler_increment: u32,
     pub dispatch_signature: ID3D12CommandSignature,
+    /// Indirect draw command signatures, by argument stride.
+    pub draw_signatures: Mutex<std::collections::HashMap<u32, ID3D12CommandSignature>>,
     pub tiled_resources: bool,
     pub bindless: bool,
     /// DXR tier 1.1 (inline ray queries).
@@ -101,6 +103,21 @@ struct Submission {
 }
 
 impl Logical {
+    /// The command signature of indirect draws `stride` bytes apart (created once).
+    pub(crate) fn draw_signature(&self, stride: u32) -> Result<ID3D12CommandSignature> {
+        let mut signatures = self.draw_signatures.lock().unwrap();
+        if let Some(s) = signatures.get(&stride) {
+            return Ok(s.clone());
+        }
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        unsafe { self.device.CreateCommandSignature(&desc, None, &mut signature) }.map_err(hr("Unable to create Command Signature"))?;
+        let signature = signature.ok_or_else(|| Error::Backend("Unable to create Command Signature".into()))?;
+        signatures.insert(stride, signature.clone());
+        Ok(signature)
+    }
+
     /// Record with `f`, execute and wait for completion.
     pub fn submit(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<()> {
         let value = self.submit_async(f)?;
@@ -263,6 +280,7 @@ impl D3d12Device {
                 raytracing,
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
+                draw_signatures: Mutex::default(),
                 info_queue,
                 device,
                 queue,
