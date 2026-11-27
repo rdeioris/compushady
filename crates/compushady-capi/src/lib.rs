@@ -617,6 +617,7 @@ pub unsafe extern "C" fn cs_device_create_compute(
     samplers_count: u32,
     push_size: u32,
     bindless: u32,
+    descriptor_heap: *const CsDescriptorHeap,
     compute: *mut *mut CsCompute,
 ) -> i32 {
     guard(|| {
@@ -636,7 +637,7 @@ pub unsafe extern "C" fn cs_device_create_compute(
         let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
         let c = d
             .0
-            .create_compute(&blob, cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, ..Default::default() })
+            .create_compute(&blob, cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, heap: unsafe { descriptor_heap_arg(descriptor_heap)? }, ..Default::default() })
             .check()?;
         unsafe { out(compute, CsCompute(c)) }
     })
@@ -1105,6 +1106,7 @@ pub unsafe extern "C" fn cs_device_create_raytracer(
     samplers: *const *const CsSampler,
     samplers_count: u32,
     push_size: u32,
+    descriptor_heap: *const CsDescriptorHeap,
     raytracer: *mut *mut CsRayTracer,
 ) -> i32 {
     guard(|| {
@@ -1129,6 +1131,7 @@ pub unsafe extern "C" fn cs_device_create_raytracer(
             .create_raytracer(
                 &blob,
                 cs::RayTracerDesc {
+                    heap: unsafe { descriptor_heap_arg(descriptor_heap)? },
                     raygen,
                     miss: &miss,
                     hit_groups: &hit_groups,
@@ -1231,6 +1234,7 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
     wireframe: u32,
     ccw: u32,
     bindless: u32,
+    descriptor_heap: *const CsDescriptorHeap,
     rasterizer: *mut *mut CsRasterizer,
 ) -> i32 {
     guard(|| {
@@ -1249,6 +1253,7 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
                 &vs,
                 &ps,
                 cs::RasterizerDesc {
+                    heap: unsafe { descriptor_heap_arg(descriptor_heap)? },
                     rtv: &rtv,
                     dsv,
                     cbv: &cbv,
@@ -1450,6 +1455,7 @@ pub unsafe extern "C" fn cs_device_create_mesh_rasterizer(
     wireframe: u32,
     ccw: u32,
     bindless: u32,
+    descriptor_heap: *const CsDescriptorHeap,
     rasterizer: *mut *mut CsRasterizer,
 ) -> i32 {
     guard(|| {
@@ -1486,6 +1492,7 @@ pub unsafe extern "C" fn cs_device_create_mesh_rasterizer(
                     wireframe: wireframe != 0,
                     ccw: ccw != 0,
                     bindless,
+                    heap: unsafe { descriptor_heap_arg(descriptor_heap)? },
                 },
             )
             .check()?;
@@ -1681,5 +1688,105 @@ pub unsafe extern "C" fn cs_resource_bind_tiles(
             let f = r.0.bind_tiles_submit(&tiles).check()?;
             unsafe { out(fence, CsFence(f)) }
         }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptor heaps (modern bindless)
+
+pub struct CsDescriptorHeap(cs::DescriptorHeap);
+
+/// An optional descriptor heap argument (NULL: none).
+unsafe fn descriptor_heap_arg<'a>(heap: *const CsDescriptorHeap) -> Result<Option<&'a cs::DescriptorHeap>, i32> {
+    if heap.is_null() { Ok(None) } else { Ok(Some(&unsafe { obj(heap)? }.0)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_device_create_descriptor_heap(device: *const CsDevice, resources: u32, samplers: u32, heap: *mut *mut CsDescriptorHeap) -> i32 {
+    guard(|| {
+        let h = unsafe { obj(device)? }.0.create_descriptor_heap(cs::DescriptorHeapDesc { resources, samplers }).check()?;
+        unsafe { out(heap, CsDescriptorHeap(h)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_free(heap: *mut CsDescriptorHeap) {
+    unsafe { free(heap) }
+}
+
+/// Add `resource` as `class` (0 = CBV, 1 = SRV, 2 = UAV); its index goes to `index`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_add(heap: *const CsDescriptorHeap, class: u32, resource: *const CsResource, index: *mut u32) -> i32 {
+    guard(|| {
+        let (h, r) = unsafe { (obj(heap)?, obj(resource)?) };
+        let i = match class {
+            0 => h.0.add_cbv(&r.0),
+            1 => h.0.add_srv(&r.0),
+            2 => h.0.add_uav(&r.0),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid descriptor class {class}"))),
+        }
+        .check()?;
+        unsafe { *index.as_mut().ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL index".into()))? = i };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_add_sampler(heap: *const CsDescriptorHeap, sampler: *const CsSampler, index: *mut u32) -> i32 {
+    guard(|| {
+        let (h, s) = unsafe { (obj(heap)?, obj(sampler)?) };
+        let i = h.0.add_sampler(&s.0).check()?;
+        unsafe { *index.as_mut().ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL index".into()))? = i };
+        Ok(())
+    })
+}
+
+/// Replace the resource at `index` (class as in `cs_descriptor_heap_add`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_set(heap: *const CsDescriptorHeap, index: u32, class: u32, resource: *const CsResource) -> i32 {
+    guard(|| {
+        let (h, r) = unsafe { (obj(heap)?, obj(resource)?) };
+        match class {
+            0 => h.0.set_cbv(index, &r.0),
+            1 => h.0.set_srv(index, &r.0),
+            2 => h.0.set_uav(index, &r.0),
+            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid descriptor class {class}"))),
+        }
+        .check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_set_sampler(heap: *const CsDescriptorHeap, index: u32, sampler: *const CsSampler) -> i32 {
+    guard(|| {
+        let (h, s) = unsafe { (obj(heap)?, obj(sampler)?) };
+        h.0.set_sampler(index, &s.0).check()
+    })
+}
+
+/// Release resource `index` (`sampler` != 0: sampler index); reused once queued work is done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_remove(heap: *const CsDescriptorHeap, index: u32, sampler: u32) -> i32 {
+    guard(|| {
+        let h = unsafe { obj(heap)? };
+        if sampler != 0 { h.0.remove_sampler(index) } else { h.0.remove(index) }.check()
+    })
+}
+
+/// Indices in use and capacities.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cs_descriptor_heap_info(heap: *const CsDescriptorHeap, resources: *mut u32, samplers: *mut u32, resource_capacity: *mut u32, sampler_capacity: *mut u32) -> i32 {
+    guard(|| {
+        let h = unsafe { obj(heap)? };
+        let (r, s) = h.0.len();
+        let d = h.0.desc();
+        unsafe {
+            for (p, v) in [(resources, r as u32), (samplers, s as u32), (resource_capacity, d.resources), (sampler_capacity, d.samplers)] {
+                if let Some(p) = p.as_mut() {
+                    *p = v;
+                }
+            }
+        }
+        Ok(())
     })
 }

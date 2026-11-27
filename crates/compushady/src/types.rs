@@ -252,6 +252,10 @@ pub enum BindingClass {
 /// Element `i` is CBV `i`, `bindless + i` SRV `i`, `2 * bindless + i` UAV `i`.
 pub const SPIRV_RESOURCE_HEAP_BINDING: u32 = 4096;
 
+/// SPIR-V binding (set 0) of the SM 6.6 `SamplerDescriptorHeap` array (application descriptor
+/// heaps, see `DescriptorHeap`).
+pub const SPIRV_SAMPLER_HEAP_BINDING: u32 = 4097;
+
 impl BindingClass {
     /// Base binding index used in SPIR-V (`-fvk-*-shift`), shared by every compushady compiler.
     pub const fn spirv_base(self) -> u32 {

@@ -17,6 +17,7 @@ pub mod backend;
 mod copy;
 mod error;
 mod fence;
+mod heap;
 pub mod format;
 mod rasterizer;
 mod raytracer;
@@ -31,6 +32,7 @@ pub use raw_window_handle;
 pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
 pub use error::{Error, Result};
 pub use fence::{Fence, GpuFuture};
+pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use format::Format;
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
@@ -181,6 +183,7 @@ impl Device {
     /// A compute pipeline. `shader` is a [`Shader`] (compiled for this device, cached) or a
     /// precompiled [`ShaderBlob`].
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
+        heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
         let lists = binding_lists(|| shader.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         let desc = ComputeDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
         let shader = &*shader.blob_for(self.shader_binary_type())?;
@@ -210,12 +213,13 @@ impl Device {
                 samplers: &samplers,
                 push_size: desc.push_size,
                 bindless: desc.bindless,
+                heap: desc.heap.map(|h| &h.inner),
             },
         )?;
         let mut keep = cbv;
         keep.extend(srv);
         keep.extend(uav);
-        Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection })
+        Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned() })
     }
 }
 
@@ -647,6 +651,10 @@ pub struct Sampler {
 /// Resources and options of a compute pipeline.
 #[derive(Default, Clone, Copy)]
 pub struct ComputeDesc<'a> {
+    /// Read every resource and sampler from this heap (`ResourceDescriptorHeap[i]`,
+    /// `SamplerDescriptorHeap[i]`, Shader Model 6.6) instead of slots: the slot lists, `named`
+    /// and `bindless` stay empty. Push constants are at `b0`.
+    pub heap: Option<&'a DescriptorHeap>,
     pub cbv: &'a [&'a Resource],
     pub srv: &'a [&'a Resource],
     pub uav: &'a [&'a Resource],
@@ -707,9 +715,17 @@ pub struct Compute {
     keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<shaders::Reflection>>,
+    /// The descriptor heap the pipeline reads from (kept alive, told about submitted work).
+    heap: Option<DescriptorHeap>,
 }
 
 impl Compute {
+    fn track(&self, fence: &Arc<dyn backend::FenceImpl>) {
+        if let Some(h) = &self.heap {
+            h.track(fence);
+        }
+    }
+
     fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!(
@@ -740,6 +756,7 @@ impl Compute {
     pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
         self.check_push(push)?;
         let fence = self.inner.dispatch_submit(x, y, z, push)?;
+        self.track(&fence);
         Ok(Fence::new(fence, self.keep()))
     }
 
@@ -755,6 +772,7 @@ impl Compute {
             return Err(Error::Value("invalid indirect buffer or offset".into()));
         }
         let fence = self.inner.dispatch_indirect_submit(args.inner.as_ref(), offset, push)?;
+        self.track(&fence);
         let mut keep_list = self.keep();
         keep_list.push(keep(args.inner.clone()));
         Ok(Fence::new(fence, keep_list))

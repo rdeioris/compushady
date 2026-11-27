@@ -5,6 +5,7 @@
 
 mod compute;
 mod format;
+mod heap;
 mod raytracing;
 #[cfg(all(feature = "kms", target_os = "linux"))]
 mod kms;
@@ -822,6 +823,9 @@ impl DeviceImpl for VulkanDevice {
             return Err(Error::Unsupported("mesh shaders (VK_EXT_mesh_shader) on this vulkan device".into()));
         }
         Ok(Arc::new(compute::VulkanCompute::new_graphics(logical, compute::GraphicsStages::Mesh(amplification, ms), ps, desc)?))
+    }
+    fn create_descriptor_heap(&self, resources: u32, samplers: u32) -> Result<Arc<dyn super::DescriptorHeapImpl>> {
+        Ok(Arc::new(heap::VulkanDescriptorHeap::new(self.logical()?, resources, samplers)?))
     }
     fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
         let logical = self.logical()?;

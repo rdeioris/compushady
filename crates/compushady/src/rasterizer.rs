@@ -20,6 +20,8 @@ use crate::{BindingClass, Device, Error, Resource, Result, Sampler, Texture};
 /// Targets, resources and state of a [`Rasterizer`].
 #[derive(Default, Clone, Copy)]
 pub struct RasterizerDesc<'a> {
+    /// Read every resource and sampler from this heap instead of slots (see `ComputeDesc::heap`).
+    pub heap: Option<&'a crate::DescriptorHeap>,
     /// Render targets (`SV_Target0..`), 2D textures of the same size (up to 8).
     pub rtv: &'a [&'a Texture],
     /// Optional depth target (a `D32_FLOAT` texture): depth testing (less) and writing.
@@ -150,6 +152,7 @@ pub struct Rasterizer {
     reflection: Option<Arc<crate::shaders::Reflection>>,
     /// Mesh pipelines: the device's limits.
     mesh: Option<crate::MeshShaderLimits>,
+    heap: Option<crate::DescriptorHeap>,
 }
 
 impl Device {
@@ -237,6 +240,7 @@ impl Device {
                 return Err(Error::Value("the depth target needs a depth format (D32_FLOAT)".into()));
             }
         }
+        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
         // Names are looked up in every stage.
         let lists = crate::binding_lists(
             || {
@@ -266,7 +270,7 @@ impl Device {
             &backend::RasterizerDescImpl {
                 rtv: &rtv,
                 dsv: dsv.as_ref(),
-                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: desc.bindless },
+                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: desc.bindless, heap: desc.heap.map(|h| &h.inner) },
                 wireframe: desc.wireframe,
                 ccw: desc.ccw,
             },
@@ -283,11 +287,18 @@ impl Device {
             _samplers: samplers,
             reflection: lists.reflection,
             mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
+            heap: desc.heap.cloned(),
         })
     }
 }
 
 impl Rasterizer {
+    fn track(&self, fence: &Arc<dyn crate::backend::FenceImpl>) {
+        if let Some(h) = &self.heap {
+            h.track(fence);
+        }
+    }
+
     fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
@@ -389,6 +400,7 @@ impl Rasterizer {
         self.check_vertex()?;
         self.check_push(push)?;
         let fence = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?;
+        self.track(&fence);
         Ok(Fence::new(fence, self.keep()))
     }
 
@@ -415,6 +427,7 @@ impl Rasterizer {
             indirect.count.map(|(c, o)| (c.backend_impl().as_ref(), o)),
             push,
         )?;
+        self.track(&fence);
         let mut keep = self.keep();
         keep.push(Arc::new(indirect.args.backend_impl().clone()));
         if let Some((c, _)) = indirect.count {
@@ -436,6 +449,7 @@ impl Rasterizer {
     /// Queue a clear without waiting.
     pub fn clear_submit(&self, color: [f32; 4]) -> Result<Fence> {
         let fence = self.inner.clear_submit(color, 1.0)?;
+        self.track(&fence);
         Ok(Fence::new(fence, self.keep()))
     }
 

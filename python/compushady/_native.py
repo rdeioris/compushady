@@ -176,7 +176,7 @@ _sig(
     "cs_device_create_compute",
     [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_u32)]
     + [ctypes.POINTER(_vp), _u32] * 4
-    + [_u32, _u32, _out],
+    + [_u32, _u32, _vp, _out],
 )
 _sig("cs_compute_free", [_vp], None)
 _sig("cs_compute_dispatch", [_vp, _u32, _u32, _u32, _vp, _usize])
@@ -204,7 +204,7 @@ _sig(
     "cs_device_create_rasterizer",
     [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
     + [ctypes.POINTER(_vp), _u32] * 4
-    + [_u32, _u32, _u32, _u32, _out],
+    + [_u32, _u32, _u32, _u32, _vp, _out],
 )
 _sig("cs_rasterizer_free", [_vp], None)
 _sig("cs_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
@@ -217,11 +217,19 @@ _sig(
     "cs_device_create_mesh_rasterizer",
     [_vp, _vp, _usize, _u32, _cstr, _vp, _vp, _usize, _u32, _cstr, _vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
     + [ctypes.POINTER(_vp), _u32] * 4
-    + [_u32, _u32, _u32, _u32, _out],
+    + [_u32, _u32, _u32, _u32, _vp, _out],
 )
 _sig("cs_device_mesh_shader_limits", [_vp, _vp])
 _sig("cs_rasterizer_dispatch_mesh", [_vp, _u32, _u32, _u32, _vp, _usize, _vp])
 _sig("cs_rasterizer_dispatch_mesh_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
+_sig("cs_device_create_descriptor_heap", [_vp, _u32, _u32, _out])
+_sig("cs_descriptor_heap_free", [_vp], None)
+_sig("cs_descriptor_heap_add", [_vp, _u32, _vp, ctypes.POINTER(_u32)])
+_sig("cs_descriptor_heap_add_sampler", [_vp, _vp, ctypes.POINTER(_u32)])
+_sig("cs_descriptor_heap_set", [_vp, _u32, _u32, _vp])
+_sig("cs_descriptor_heap_set_sampler", [_vp, _u32, _vp])
+_sig("cs_descriptor_heap_remove", [_vp, _u32, _u32])
+_sig("cs_descriptor_heap_info", [_vp] + [ctypes.POINTER(_u32)] * 4)
 _sig("cs_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
 _sig("cs_reflect_wgsl", [_cstr, _out])
 _sig("cs_reflect_glsl", [_cstr, _out])
@@ -242,7 +250,7 @@ _sig(
     + [ctypes.POINTER(_cstr)] * 3
     + [_u32, ctypes.POINTER(_cstr), _u32, _u32, _u32, _u32]
     + [ctypes.POINTER(_vp), _u32] * 4
-    + [_u32, _out],
+    + [_u32, _vp, _out],
 )
 _sig("cs_raytracer_free", [_vp], None)
 _sig("cs_raytracer_dispatch_rays", [_vp, _u32, _u32, _u32, _vp, _usize])
@@ -451,7 +459,7 @@ class Device(_Handle):
             _create(_lib.cs_device_create_sampler, self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag)
         )
 
-    def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0):
+    def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0, heap=None):
         code, length, keep = _readable(shader)
         binary_type = getattr(shader, "binary_type", None)
         if binary_type is None:
@@ -476,14 +484,15 @@ class Device(_Handle):
             binary_type,
             entry_point.encode("utf8") if entry_point else None,
             workgroup_array,
-            *(tuple(args) + (push_size, bindless))
+            *(tuple(args) + (push_size, bindless, heap))
         )
         compute = Compute(handle)
+        compute._heap = heap
         compute._keep = [list(cbv), list(srv), list(uav), list(samplers)]
         return compute
 
     def create_rasterizer(
-        self, vs, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0
+        self, vs, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None
     ):
         def blob(shader):
             code, length, keep = _readable(shader)
@@ -503,14 +512,15 @@ class Device(_Handle):
         args = vs_args + ps_args + handles(rtv) + [dsv]
         args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
         handle = _create(
-            _lib.cs_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless))
+            _lib.cs_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
         )
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
+        rasterizer._heap = heap
         return rasterizer
 
     def create_mesh_rasterizer(
-        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0
+        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None
     ):
         """A mesh pipeline: ``amplification`` (may be None), ``ms`` and ``ps`` shader blobs."""
 
@@ -542,10 +552,11 @@ class Device(_Handle):
         args = as_args + ms_args + ps_args + handles(rtv) + [dsv]
         args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
         handle = _create(
-            _lib.cs_device_create_mesh_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless))
+            _lib.cs_device_create_mesh_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
         )
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
+        rasterizer._heap = heap
         return rasterizer
 
     @property
@@ -563,6 +574,10 @@ class Device(_Handle):
             limits.max_groups_total,
             bool(limits.indirect_count),
         )
+
+
+    def create_descriptor_heap(self, resources, samplers):
+        return DescriptorHeap(_create(_lib.cs_device_create_descriptor_heap, self, resources, samplers))
 
     def create_blas_triangles(self, vertices, vertex_count, vertex_stride=12, vertex_offset=0, indices=None, index_count=0):
         blas = Blas(
@@ -594,6 +609,7 @@ class Device(_Handle):
         uav=(),
         samplers=(),
         push_size=0,
+        heap=None,
     ):
         """``hit_groups``: (closest_hit, any_hit, intersection) tuples, None for unused."""
         code, length, keep = _readable(shader)
@@ -636,9 +652,10 @@ class Device(_Handle):
             max_payload_size,
             max_attribute_size,
             max_recursion,
-            *(tuple(args) + (push_size,))
+            *(tuple(args) + (push_size, heap))
         )
         raytracer = RayTracer(handle)
+        raytracer._heap = heap
         raytracer._keep = [list(cbv), list(srv), list(uav), list(samplers)]
         return raytracer
 
@@ -867,6 +884,34 @@ MeshShaderLimits = collections.namedtuple(
         "indirect_count",
     ],
 )
+
+
+class DescriptorHeap(_Handle):
+    _free = _lib.cs_descriptor_heap_free
+
+    def add(self, cls, resource):
+        index = _u32()
+        _check(_lib.cs_descriptor_heap_add(self, cls, resource, ctypes.byref(index)))
+        return index.value
+
+    def add_sampler(self, sampler):
+        index = _u32()
+        _check(_lib.cs_descriptor_heap_add_sampler(self, sampler, ctypes.byref(index)))
+        return index.value
+
+    def set(self, index, cls, resource):
+        _check(_lib.cs_descriptor_heap_set(self, index, cls, resource))
+
+    def set_sampler(self, index, sampler):
+        _check(_lib.cs_descriptor_heap_set_sampler(self, index, sampler))
+
+    def remove(self, index, sampler=False):
+        _check(_lib.cs_descriptor_heap_remove(self, index, 1 if sampler else 0))
+
+    def info(self):
+        values = [_u32() for _ in range(4)]
+        _check(_lib.cs_descriptor_heap_info(self, *[ctypes.byref(v) for v in values]))
+        return tuple(v.value for v in values)
 
 
 class Rasterizer(_Handle):

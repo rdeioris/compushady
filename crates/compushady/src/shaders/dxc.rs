@@ -161,6 +161,8 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     let mut optional: Vec<&[&str]> = Vec::new();
     if output == DxcOutput::SpirvInferredFormats {
         optional.push(&["-fvk-bind-resource-heap", "4096", "0"]);
+        // SM 6.6 SamplerDescriptorHeap (see compushady::SPIRV_SAMPLER_HEAP_BINDING)
+        optional.push(&["-fvk-bind-sampler-heap", "4097", "0"]);
     }
     if output == DxcOutput::Spirv {
         // RWTexture2D<float4> & co. take the format of the bound view (as D3D12 does) instead of
@@ -168,6 +170,8 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
         optional.push(&["-fspv-use-unknown-image-format"]);
         // SM 6.6 ResourceDescriptorHeap (see compushady::SPIRV_RESOURCE_HEAP_BINDING)
         optional.push(&["-fvk-bind-resource-heap", "4096", "0"]);
+        // SM 6.6 SamplerDescriptorHeap (see compushady::SPIRV_SAMPLER_HEAP_BINDING)
+        optional.push(&["-fvk-bind-sampler-heap", "4097", "0"]);
     }
     // Inline ray tracing in SPIR-V needs SPIR-V 1.4+ (VK_KHR_ray_query): target Vulkan 1.2, but
     // only for shaders that use it, so the rest keeps running on Vulkan 1.1 devices.

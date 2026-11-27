@@ -544,6 +544,67 @@ class _NamedBind:
         getattr(self, "bind_" + cls)(slot, resource)
 
 
+class DescriptorHeap:
+    """An application-owned descriptor heap (modern bindless): resources and samplers are
+    registered once and get a stable index; every pipeline created with ``heap=`` reads them
+    from HLSL (Shader Model 6.6) with ``ResourceDescriptorHeap[i]`` / ``SamplerDescriptorHeap[i]``,
+    indices passed in push constants or buffers.
+
+    ``remove`` keeps an index (and its resource) reserved until the GPU work submitted with the
+    heap so far has completed; ``set_*`` overwrite an index in place after waiting for that work
+    (add a new entry and remove the old one to swap without stalling)."""
+
+    def __init__(self, resources=65536, samplers=256, device=None):
+        self.device = device if device else get_current_device()
+        self.handle = self.device.create_descriptor_heap(resources, samplers)
+
+    def add_cbv(self, resource):
+        return self.handle.add(0, resource.handle)
+
+    def add_srv(self, resource):
+        return self.handle.add(1, resource.handle)
+
+    def add_uav(self, resource):
+        return self.handle.add(2, resource.handle)
+
+    def add_sampler(self, sampler):
+        return self.handle.add_sampler(sampler.handle)
+
+    def set_cbv(self, index, resource):
+        self.handle.set(index, 0, resource.handle)
+
+    def set_srv(self, index, resource):
+        self.handle.set(index, 1, resource.handle)
+
+    def set_uav(self, index, resource):
+        self.handle.set(index, 2, resource.handle)
+
+    def set_sampler(self, index, sampler):
+        self.handle.set_sampler(index, sampler.handle)
+
+    def remove(self, index):
+        self.handle.remove(index)
+
+    def remove_sampler(self, index):
+        self.handle.remove(index, sampler=True)
+
+    @property
+    def resources(self):
+        """Resource indices in use."""
+        return self.handle.info()[0]
+
+    @property
+    def samplers(self):
+        """Sampler indices in use."""
+        return self.handle.info()[1]
+
+    @property
+    def capacity(self):
+        """(resource descriptors, sampler descriptors)."""
+        info = self.handle.info()
+        return info[2], info[3]
+
+
 class Compute(_NamedBind):
     def __init__(
         self,
@@ -557,9 +618,11 @@ class Compute(_NamedBind):
         max_bindless=64,
         device=None,
         bindings=None,
+        heap=None,
     ):
         """``bindings``: resources and samplers by name ({"name": resource}), instead of
-        ``cbv``/``srv``/``uav``/``samplers`` by slot."""
+        ``cbv``/``srv``/``uav``/``samplers`` by slot. ``heap``: a ``DescriptorHeap`` the shader
+        reads every resource from (then no slots, names or bindless)."""
         cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         self.handle = self.device.create_compute(
@@ -570,6 +633,7 @@ class Compute(_NamedBind):
             samplers=[sampler.handle for sampler in samplers],
             push_size=push_size,
             bindless=max_bindless if bindless else 0,
+            heap=heap.handle if heap is not None else None,
         )
 
     def dispatch(self, x, y, z, push=None):
@@ -639,6 +703,7 @@ class Rasterizer(_NamedBind):
         device=None,
         bindings=None,
         amplification=b"",
+        heap=None,
     ):
         if ms and vs:
             raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
@@ -663,6 +728,7 @@ class Rasterizer(_NamedBind):
             wireframe=wireframe,
             ccw=ccw,
             bindless=max_bindless if bindless else 0,
+            heap=heap.handle if heap is not None else None,
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
@@ -895,6 +961,7 @@ class RayTracer(_NamedBind):
         push_size=0,
         device=None,
         bindings=None,
+        heap=None,
     ):
         cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
@@ -918,6 +985,7 @@ class RayTracer(_NamedBind):
             uav=[resource.handle for resource in uav],
             samplers=[sampler.handle for sampler in samplers],
             push_size=push_size,
+            heap=heap.handle if heap is not None else None,
         )
 
     def dispatch_rays(self, x, y, z, push=None):

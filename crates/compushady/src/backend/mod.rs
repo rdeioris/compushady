@@ -118,6 +118,9 @@ pub trait DeviceImpl: Send + Sync {
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }
+    fn create_descriptor_heap(&self, _resources: u32, _samplers: u32) -> Result<Arc<dyn DescriptorHeapImpl>> {
+        Err(crate::Error::Unsupported(format!("descriptor heaps on the {} backend", self.backend().name())))
+    }
     fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing pipelines on the {} backend", self.backend().name())))
     }
@@ -316,6 +319,19 @@ pub struct ComputeDescImpl<'a> {
     pub push_size: u32,
     /// Number of bindless slots per class (0 = classic binding).
     pub bindless: u32,
+    /// An application descriptor heap: the pipeline reads every resource and sampler from it
+    /// (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`); the lists above are then empty.
+    pub heap: Option<&'a Arc<dyn DescriptorHeapImpl>>,
+}
+
+/// A device-level descriptor heap (see `compushady::DescriptorHeap`): one index space of
+/// resource descriptors and one of samplers, shared by the pipelines created with it.
+pub trait DescriptorHeapImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    /// Write the view of `resource` as `class` (CBV, SRV or UAV) at resource index `index`.
+    fn write(&self, index: u32, class: BindingClass, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Write `sampler` at sampler index `index`.
+    fn write_sampler(&self, index: u32, sampler: &Arc<dyn SamplerImpl>) -> Result<()>;
 }
 
 pub struct RayTracerDescImpl<'a> {

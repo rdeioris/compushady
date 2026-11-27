@@ -15,7 +15,7 @@ use crate::{Error, Result};
 
 pub struct VulkanSampler {
     logical: Arc<Logical>,
-    sampler: vk::Sampler,
+    pub(crate) sampler: vk::Sampler,
 }
 
 fn address(m: AddressMode) -> vk::SamplerAddressMode {
@@ -240,7 +240,7 @@ fn as_vk(r: &Arc<dyn ResourceImpl>) -> Result<&VulkanResource> {
     r.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))
 }
 
-fn descriptor_type(r: &VulkanResource, class: BindingClass) -> vk::DescriptorType {
+pub(crate) fn descriptor_type(r: &VulkanResource, class: BindingClass) -> vk::DescriptorType {
     match (&r.kind, class) {
         (_, BindingClass::Cbv) => vk::DescriptorType::UNIFORM_BUFFER,
         (Kind::Buffer { view, .. }, BindingClass::Srv) if *view != vk::BufferView::null() => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -308,7 +308,7 @@ struct Graphics {
 /// Types a bindless SRV/UAV slot can hold. One union list is used for every slot: drivers and
 /// validation layers disagree on whether the lists are indexed by `pBindings` position or by
 /// binding number (the legacy backend padded them for the latter), the union satisfies both.
-const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
+pub(crate) const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
     vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
     vk::DescriptorType::UNIFORM_BUFFER,
     vk::DescriptorType::SAMPLED_IMAGE,
@@ -799,6 +799,19 @@ impl VulkanCompute {
         let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts)) }
             .map_err(vkerr)?[0];
 
+        // A pipeline reading an application DescriptorHeap uses the heap's set (as set 0) instead
+        // of its own (empty) one.
+        let (set_layout, pool, set, set_layouts) = match desc.heap {
+            Some(h) => {
+                let h = h.as_any().downcast_ref::<super::heap::VulkanDescriptorHeap>().ok_or_else(|| Error::Value("Expected a vulkan DescriptorHeap".into()))?;
+                unsafe {
+                    d.destroy_descriptor_pool(pool, None);
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                }
+                (vk::DescriptorSetLayout::null(), vk::DescriptorPool::null(), h.set, [h.layout])
+            }
+            None => (set_layout, pool, set, set_layouts),
+        };
         let ranges = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: desc.push_size }];
         let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
         if desc.push_size > 0 {

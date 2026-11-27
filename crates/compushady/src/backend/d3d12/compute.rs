@@ -17,7 +17,7 @@ use crate::{Error, Result};
 
 /// Kind of a resource binding as declared by the shader (DXIL `PSV0` part).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Declared {
+pub(crate) enum Declared {
     Typed,
     Raw,
     Structured,
@@ -75,7 +75,7 @@ fn dxil_bindings(code: &[u8]) -> Vec<(BindingClass, u32, u32, Declared)> {
 }
 
 pub struct D3d12Sampler {
-    desc: D3D12_SAMPLER_DESC,
+    pub(crate) desc: D3D12_SAMPLER_DESC,
 }
 
 impl D3d12Sampler {
@@ -132,6 +132,9 @@ pub struct D3d12Compute {
     explicit: Mutex<Vec<(BindingClass, u32, ID3D12Resource)>>,
     /// Render and depth targets of a graphics pipeline (Rasterizer).
     graphics: Option<Graphics>,
+    /// The resource and sampler heaps of an application DescriptorHeap the pipeline reads from
+    /// (set on the command list instead of the pipeline's own heaps).
+    global_heaps: Option<[ID3D12DescriptorHeap; 2]>,
 }
 
 enum Pipeline {
@@ -536,6 +539,13 @@ impl D3d12Compute {
                 return Err(Error::Value(format!("the d3d12 backend expects DXIL/DXBC shaders, got {:?}", shader.binary_type)));
             }
         }
+        let global_heaps = match desc.heap {
+            Some(h) => {
+                let h = h.as_any().downcast_ref::<super::heap::D3d12DescriptorHeap>().ok_or_else(|| Error::Value("Expected a d3d12 DescriptorHeap".into()))?;
+                Some([h.resources.clone(), h.samplers.clone()])
+            }
+            None => None,
+        };
         if desc.bindless > 0 && !logical.bindless {
             return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
         }
@@ -592,7 +602,13 @@ impl D3d12Compute {
                     pParameters: params.as_ptr(),
                     NumStaticSamplers: 0,
                     pStaticSamplers: std::ptr::null(),
-                    Flags: if desc.bindless > 0 { D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED } else { D3D12_ROOT_SIGNATURE_FLAG_NONE },
+                    Flags: if global_heaps.is_some() {
+                        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    } else if desc.bindless > 0 {
+                        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    } else {
+                        D3D12_ROOT_SIGNATURE_FLAG_NONE
+                    },
                 },
             },
         };
@@ -661,6 +677,7 @@ impl D3d12Compute {
             declared: shaders.iter().flat_map(|s| dxil_bindings(&s.code)).collect(),
             explicit: Mutex::new(Vec::new()),
             graphics,
+            global_heaps,
         };
         for (i, r) in cbv.iter().enumerate() {
             compute.write_view(BindingClass::Cbv, i as u32, r)?;
@@ -690,15 +707,7 @@ impl D3d12Compute {
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + ((self.counts[0] + index) * self.logical.cbv_srv_uav_increment) as usize,
         };
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_UNKNOWN,
-            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: accel.gpu_address() },
-            },
-        };
-        unsafe { self.logical.device.CreateShaderResourceView(None, Some(&desc), handle) };
+        create_accel_view(&self.logical, accel, handle);
         Ok(())
     }
 
@@ -723,89 +732,7 @@ impl D3d12Compute {
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + ((offset + index) * self.logical.cbv_srv_uav_increment) as usize,
         };
-        let d = &self.logical.device;
-        let size = r.info().size;
-        let buffer = r.info().buffer;
-        unsafe {
-            match class {
-                BindingClass::Cbv => {
-                    if buffer.is_none() {
-                        return Err(Error::Value("Expected a Buffer object".into()));
-                    }
-                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                        BufferLocation: r.resource.GetGPUVirtualAddress(),
-                        SizeInBytes: size.next_multiple_of(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64) as u32,
-                    };
-                    d.CreateConstantBufferView(Some(&desc), handle);
-                }
-                BindingClass::Srv => match buffer {
-                    Some(b) => {
-                        let (format, elements, stride, flags) = buffer_view(r, &b, size, self.declared_kind(class, index));
-                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: format,
-                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAGS(flags) },
-                            },
-                        };
-                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
-                    }
-                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
-                        // Typeless (R32) depth texture: read as R32_FLOAT.
-                        let t = r.info().texture.unwrap();
-                        let desc = if t.slices > 1 {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT_R32_FLOAT,
-                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: t.slices, ..Default::default() } },
-                            }
-                        } else {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT_R32_FLOAT,
-                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-                            }
-                        };
-                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
-                    }
-                    None => {
-                        let view = r.texture_srv_desc();
-                        d.CreateShaderResourceView(&r.resource, view.as_ref().map(|v| v as *const _), handle)
-                    }
-                },
-                BindingClass::Uav => match buffer {
-                    Some(b) => {
-                        let (format, elements, stride, flags) = buffer_view(r, &b, size, self.declared_kind(class, index));
-                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                            Format: format,
-                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_UAV {
-                                    FirstElement: 0,
-                                    NumElements: elements,
-                                    StructureByteStride: stride,
-                                    CounterOffsetInBytes: 0,
-                                    Flags: D3D12_BUFFER_UAV_FLAGS(flags),
-                                },
-                            },
-                        };
-                        d.CreateUnorderedAccessView(&r.resource, None, Some(&desc), handle);
-                    }
-                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
-                        return Err(Error::Value("depth textures cannot be UAVs".into()));
-                    }
-                    None => {
-                        let view = r.texture_uav_desc();
-                        d.CreateUnorderedAccessView(&r.resource, None, view.as_ref().map(|v| v as *const _), handle)
-                    }
-                },
-                BindingClass::Sampler => unreachable!(),
-            }
-        }
-        Ok(())
+        create_view(&self.logical, class, r, self.declared_kind(class, index), handle)
     }
 
     fn declared_kind(&self, class: BindingClass, index: u32) -> Option<Declared> {
@@ -843,7 +770,10 @@ impl D3d12Compute {
                     list4.SetPipelineState1(state);
                 }
             }
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = [&self.resources_heap, &self.samplers_heap].into_iter().filter_map(|h| h.clone().map(Some)).collect();
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = match &self.global_heaps {
+                Some([resources, samplers]) => vec![Some(resources.clone()), Some(samplers.clone())],
+                None => [&self.resources_heap, &self.samplers_heap].into_iter().filter_map(|h| h.clone().map(Some)).collect(),
+            };
             if !heaps.is_empty() {
                 list.SetDescriptorHeaps(&heaps);
             }
@@ -886,6 +816,107 @@ impl D3d12Compute {
             Ok(())
         })
     }
+}
+
+/// Create the view of `r` as `class` at `handle` (any CBV/SRV/UAV descriptor heap). `declared`
+/// is the buffer view kind the shader declares, when known (otherwise guessed from the buffer).
+pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resource, declared: Option<Declared>, handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<()> {
+        let d = &logical.device;
+        let size = r.info().size;
+        let buffer = r.info().buffer;
+        unsafe {
+            match class {
+                BindingClass::Cbv => {
+                    if buffer.is_none() {
+                        return Err(Error::Value("Expected a Buffer object".into()));
+                    }
+                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: r.resource.GetGPUVirtualAddress(),
+                        SizeInBytes: size.next_multiple_of(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64) as u32,
+                    };
+                    d.CreateConstantBufferView(Some(&desc), handle);
+                }
+                BindingClass::Srv => match buffer {
+                    Some(b) => {
+                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared);
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAGS(flags) },
+                            },
+                        };
+                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
+                    }
+                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
+                        // Typeless (R32) depth texture: read as R32_FLOAT.
+                        let t = r.info().texture.unwrap();
+                        let desc = if t.slices > 1 {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: t.slices, ..Default::default() } },
+                            }
+                        } else {
+                            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                            }
+                        };
+                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
+                    }
+                    None => {
+                        let view = r.texture_srv_desc();
+                        d.CreateShaderResourceView(&r.resource, view.as_ref().map(|v| v as *const _), handle)
+                    }
+                },
+                BindingClass::Uav => match buffer {
+                    Some(b) => {
+                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    FirstElement: 0,
+                                    NumElements: elements,
+                                    StructureByteStride: stride,
+                                    CounterOffsetInBytes: 0,
+                                    Flags: D3D12_BUFFER_UAV_FLAGS(flags),
+                                },
+                            },
+                        };
+                        d.CreateUnorderedAccessView(&r.resource, None, Some(&desc), handle);
+                    }
+                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
+                        return Err(Error::Value("depth textures cannot be UAVs".into()));
+                    }
+                    None => {
+                        let view = r.texture_uav_desc();
+                        d.CreateUnorderedAccessView(&r.resource, None, view.as_ref().map(|v| v as *const _), handle)
+                    }
+                },
+                BindingClass::Sampler => unreachable!(),
+            }
+        }
+        Ok(())
+}
+
+/// Create the SRV of an acceleration structure at `handle`.
+pub(crate) fn create_accel_view(logical: &Logical, accel: &D3d12AccelerationStructure, handle: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: accel.gpu_address() },
+        },
+    };
+    unsafe { logical.device.CreateShaderResourceView(None, Some(&desc), handle) };
 }
 
 /// (format, elements, stride, flags) of a buffer view: the kind the shader declares when known

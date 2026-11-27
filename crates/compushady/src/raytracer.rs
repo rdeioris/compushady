@@ -35,6 +35,8 @@ impl<'a> HitGroup<'a> {
 /// Entry points, limits and resources of a [`RayTracer`].
 #[derive(Clone, Copy)]
 pub struct RayTracerDesc<'a> {
+    /// Read every resource and sampler from this heap instead of slots (see `ComputeDesc::heap`).
+    pub heap: Option<&'a crate::DescriptorHeap>,
     /// The `[shader("raygeneration")]` entry point.
     pub raygen: &'a str,
     /// `[shader("miss")]` entry points (`MissShaderIndex` of `TraceRay`).
@@ -63,6 +65,7 @@ pub struct RayTracerDesc<'a> {
 impl Default for RayTracerDesc<'_> {
     fn default() -> Self {
         Self {
+            heap: None,
             raygen: "raygen",
             miss: &[],
             hit_groups: &[],
@@ -88,6 +91,7 @@ pub struct RayTracer {
     keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
+    heap: Option<crate::DescriptorHeap>,
 }
 
 impl Device {
@@ -111,6 +115,7 @@ impl Device {
                 return Err(Error::Value("an empty hit group".into()));
             }
         }
+        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), 0)?;
         let lists = crate::binding_lists(|| library.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         let desc = RayTracerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
         let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
@@ -125,7 +130,7 @@ impl Device {
             max_payload_size: desc.max_payload_size,
             max_attribute_size: desc.max_attribute_size,
             max_recursion: desc.max_recursion,
-            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0 },
+            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0, heap: desc.heap.map(|h| &h.inner) },
         };
         let library = if self.shader_binary_type() == crate::ShaderBinaryType::Msl {
             // Metal: no ray tracing stages in MSL from SPIR-V; the library becomes a compute
@@ -138,7 +143,7 @@ impl Device {
         let mut keep = cbv;
         keep.extend(srv);
         keep.extend(uav);
-        Ok(RayTracer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection })
+        Ok(RayTracer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned() })
     }
 }
 
@@ -159,6 +164,12 @@ impl Device {
 }
 
 impl RayTracer {
+    fn track(&self, fence: &Arc<dyn crate::backend::FenceImpl>) {
+        if let Some(h) = &self.heap {
+            h.track(fence);
+        }
+    }
+
     fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
         let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
         v.extend(self.keep_alive.lock().unwrap().iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
@@ -177,6 +188,7 @@ impl RayTracer {
             return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
         }
         let fence = self.inner.dispatch_rays_submit(x, y, z, push)?;
+        self.track(&fence);
         Ok(Fence::new(fence, self.keep()))
     }
 
