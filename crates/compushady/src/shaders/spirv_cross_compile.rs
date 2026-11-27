@@ -62,6 +62,14 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     let has_push = resources.resources_for_type(ResourceType::PushConstant).map_err(err)?.next().is_some();
     let ray_query = resources.resources_for_type(ResourceType::AccelerationStructure).map_err(err)?.next().is_some();
     found.sort_by_key(|(b, _)| *b);
+    let entries: Vec<(String, spirv::ExecutionModel)> = compiler.entry_points().map_err(err)?.map(|e| (e.name.to_string(), e.execution_model)).collect();
+    let (name, model) = [spirv::ExecutionModel::GLCompute, spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Fragment]
+        .iter()
+        .find_map(|m| entries.iter().find(|(_, em)| em == m).cloned())
+        .ok_or_else(|| Error::Compiler("no compute, vertex or pixel entry point in the SPIR-V".into()))?;
+    if model != spirv::ExecutionModel::GLCompute {
+        return graphics_msl(compiler, found, has_push, ray_query, &name, model);
+    }
     let (mut buffer, mut texture, mut sampler) = (0u32, 0u32, 0u32);
     let mut targets = Vec::new();
     // Per class (the sort keeps CBV < SRV < UAV < sampler), buffers and textures counted apart.
@@ -95,12 +103,6 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
         Some(ExecutionModeArguments::LocalSize { x, y, z }) => [x, y, z],
         _ => [1, 1, 1],
     };
-    let name = compiler
-        .entry_points()
-        .map_err(err)?
-        .find(|e| e.execution_model == spirv::ExecutionModel::GLCompute)
-        .map(|e| e.name.to_string())
-        .ok_or_else(|| Error::Compiler("no compute entry point in the SPIR-V".into()))?;
     let mut options = Msl::options();
     // intersection_query (inline ray tracing) needs MSL 2.4.
     options.version = if ray_query { MslVersion::new(2, 4, 0) } else { MslVersion::new(2, 3, 0) };
@@ -118,6 +120,64 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
         msl = mask_user_ids(&msl);
     }
     Ok((msl, entry, workgroup))
+}
+
+/// Vertex/pixel shaders: fixed slots per class (`backend::msl_graphics`), so the two stages of a
+/// Rasterizer agree.
+fn graphics_msl(
+    mut compiler: Compiler<Msl>,
+    found: Vec<(u32, Kind)>,
+    has_push: bool,
+    ray_query: bool,
+    name: &str,
+    model: spirv::ExecutionModel,
+) -> Result<(String, String, [u32; 3])> {
+    use crate::backend::msl_graphics as slots;
+    for (binding, kind) in found {
+        let (class, slot) = match binding {
+            b if b >= 3072 => (3, b - 3072),
+            b if b >= 2048 => (2, b - 2048),
+            b if b >= 1024 => (1, b - 1024),
+            b => (0, b),
+        };
+        let too_many = |what: &str, max: u32| Error::Compiler(format!("graphics shaders on Metal take at most {max} {what} (register {slot} used)"));
+        let target = match kind {
+            Kind::Sampler => {
+                if slot >= slots::SAMPLER_COUNT {
+                    return Err(too_many("samplers", slots::SAMPLER_COUNT));
+                }
+                BindTarget { buffer: 0, texture: 0, sampler: slot, count: None }
+            }
+            Kind::Buffer if class < 3 => {
+                if slot >= slots::BUFFER_COUNT[class] {
+                    return Err(too_many("buffers of this class", slots::BUFFER_COUNT[class]));
+                }
+                BindTarget { buffer: slots::BUFFER_BASE[class] + slot, texture: 0, sampler: 0, count: None }
+            }
+            Kind::Texture if (1..3).contains(&class) => {
+                if slot >= slots::TEXTURE_COUNT[class] {
+                    return Err(too_many("textures of this class", slots::TEXTURE_COUNT[class]));
+                }
+                BindTarget { buffer: 0, texture: slots::TEXTURE_BASE[class] + slot, sampler: 0, count: None }
+            }
+            _ => return Err(Error::Compiler(format!("unexpected resource at binding {binding}"))),
+        };
+        compiler.add_resource_binding(model, ResourceBinding::Qualified { set: 0, binding }, &target).map_err(err)?;
+    }
+    if has_push {
+        let target = BindTarget { buffer: slots::PUSH_CONSTANTS, texture: 0, sampler: 0, count: None };
+        compiler.add_resource_binding(model, ResourceBinding::PushConstantBuffer, &target).map_err(err)?;
+    }
+    let mut options = Msl::options();
+    options.version = if ray_query { MslVersion::new(2, 4, 0) } else { MslVersion::new(2, 3, 0) };
+    options.texture_buffer_native = true;
+    let msl = compiler.compile(&options).map_err(err)?;
+    let entry = msl.cleansed_entry_point_name(name, model).map_err(err)?.map(|s| s.to_string()).unwrap_or_else(|| name.to_string());
+    let mut msl = msl.to_string();
+    if ray_query {
+        msl = mask_user_ids(&msl);
+    }
+    Ok((msl, entry, [0; 3]))
 }
 
 /// `q.get_committed_user_instance_id()` -> `(q.get_committed_user_instance_id() & 0xFFFFFFu)`

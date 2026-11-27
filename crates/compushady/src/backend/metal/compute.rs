@@ -15,7 +15,7 @@ use crate::types::*;
 use crate::{Error, Result};
 
 pub struct MetalSampler {
-    sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    pub(crate) sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
 }
 
 unsafe impl Send for MetalSampler {}

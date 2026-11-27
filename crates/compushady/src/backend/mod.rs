@@ -295,6 +295,22 @@ pub trait ComputeImpl: Send + Sync {
 
 /// Targets and state of a graphics pipeline (validated by the core: same-size 2D textures,
 /// at most 8 render targets, a depth format for `dsv`).
+/// Metal argument table slots of graphics stages (vertex and pixel shaders). Unlike compute
+/// shaders (sequential indices, the legacy layout) they are fixed per class, so that both stages
+/// agree whatever each one declares: buffers `b#` at `#`, `t#` at 8 + `#`, `u#` at 18 + `#`;
+/// textures `t#` at `#`, `u#` at 64 + `#`; samplers `s#` at `#`; push constants at buffer 29.
+pub mod msl_graphics {
+    /// First buffer index of CBVs, SRVs and UAVs.
+    pub const BUFFER_BASE: [u32; 3] = [0, 8, 18];
+    /// How many buffers of each class fit.
+    pub const BUFFER_COUNT: [u32; 3] = [8, 10, 10];
+    /// First texture index of SRVs and UAVs (index 0 unused: CBVs are buffers).
+    pub const TEXTURE_BASE: [u32; 3] = [0, 0, 64];
+    pub const TEXTURE_COUNT: [u32; 3] = [0, 64, 64];
+    pub const SAMPLER_COUNT: u32 = 16;
+    pub const PUSH_CONSTANTS: u32 = 29;
+}
+
 pub struct RasterizerDescImpl<'a> {
     pub rtv: &'a [Arc<dyn ResourceImpl>],
     pub dsv: Option<&'a Arc<dyn ResourceImpl>>,

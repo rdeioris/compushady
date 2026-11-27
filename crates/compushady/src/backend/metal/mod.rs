@@ -8,6 +8,7 @@
 //! Metal index `i`. Every operation is committed and waited for (synchronous API).
 
 mod compute;
+mod rasterizer;
 mod raytracing;
 mod resource;
 mod swapchain;
@@ -190,7 +191,7 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: false }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
@@ -209,6 +210,9 @@ impl DeviceImpl for MetalDevice {
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::MetalCompute::new(self.gpu.clone(), shader, desc)?))
+    }
+    fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &super::RasterizerDescImpl<'_>) -> Result<Arc<dyn super::RasterizerImpl>> {
+        Ok(Arc::new(rasterizer::MetalRasterizer::new(self.gpu.clone(), vs, ps, desc)?))
     }
     fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
         Ok(Arc::new(compute::MetalRayTracer::new(self.gpu.clone(), library, &desc.bindings)?))

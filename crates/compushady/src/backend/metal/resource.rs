@@ -155,7 +155,8 @@ impl MetalResource {
             tdesc.setMipmapLevelCount(1);
         }
         tdesc.setStorageMode(MTLStorageMode::Private);
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        // Every color texture can be a Rasterizer render target.
+        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget;
         if desc.format.is_depth() {
             usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget;
         }
