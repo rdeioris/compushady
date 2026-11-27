@@ -203,3 +203,102 @@ fn callable_shaders() {
         assert_eq!(r, vec![0.0, 101.0, -2.0], "{}", backend.name());
     }
 }
+
+// Procedural hit group: the intersection shader reports the box (t = 4, hit kind 7) with the object
+// space x as attribute, the any hit shader ignores hits with x > 0.5, the closest hit reads
+// RayTCurrent(), HitKind() and the attribute.
+const PROCEDURAL_LIBRARY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+
+struct Payload { float value; };
+struct Attributes { float x; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint i = DispatchRaysIndex().x;
+    float3 origins[3] = { float3(0.25, 5, 0), float3(0.75, 5, 0), float3(-50, 5, 0) };
+    RayDesc ray;
+    ray.Origin = origins[i];
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload payload;
+    payload.value = 0;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    result[i] = payload.value;
+}
+
+[shader("miss")]
+void miss(inout Payload payload) { payload.value = -1; }
+
+// Bounding boxes may be tested conservatively (Metal does): intersect the real box.
+[shader("intersection")]
+void box_intersection()
+{
+    float3 inv = 1.0 / ObjectRayDirection();
+    float3 t0 = (-1 - ObjectRayOrigin()) * inv;
+    float3 t1 = (1 - ObjectRayOrigin()) * inv;
+    float3 lo = min(t0, t1);
+    float3 hi = max(t0, t1);
+    float tnear = max(max(lo.x, lo.y), lo.z);
+    float tfar = min(min(hi.x, hi.y), hi.z);
+    if (tnear <= tfar && tnear >= RayTMin())
+    {
+        Attributes a;
+        a.x = ObjectRayOrigin().x;
+        ReportHit(tnear, 7, a);
+    }
+}
+
+[shader("anyhit")]
+void box_any(inout Payload payload, Attributes a)
+{
+    if (a.x > 0.5)
+        IgnoreHit();
+}
+
+[shader("closesthit")]
+void box_hit(inout Payload payload, Attributes a)
+{
+    payload.value = 100 + RayTCurrent() + HitKind() * 10 + a.x;
+}
+"#;
+
+#[test]
+fn procedural_hit_groups() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for backend in BackendKind::available() {
+        let Ok(device) = Device::best(backend) else { continue };
+        if !device.capabilities().raytracing_pipeline {
+            continue;
+        }
+        let boxes = gpu_buffer(&device, &floats(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]));
+        let blas = device.create_blas(&[BlasGeometry::Aabbs { aabbs: &boxes, offset: 0, stride: 24, count: 1 }]).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let rt = device
+            .create_raytracer(
+                &shaders::hlsl(PROCEDURAL_LIBRARY, "", "lib_6_3"),
+                RayTracerDesc {
+                    raygen: "raygen",
+                    miss: &["miss"],
+                    hit_groups: &[HitGroup { closest_hit: Some("box_hit"), any_hit: Some("box_any"), intersection: Some("box_intersection") }],
+                    max_attribute_size: 4,
+                    srv: &[tlas.resource()],
+                    uav: &[&out],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        rt.dispatch_rays(3, 1, 1, &[]).unwrap();
+        out.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(r, vec![174.25, -1.0, -1.0], "{}", backend.name());
+    }
+}

@@ -69,8 +69,8 @@ def gpu_buffer(data):
 
 class RayTracingTests(unittest.TestCase):
     def setUp(self):
-        if compushady.get_backend().name not in ("d3d12", "vulkan"):
-            self.skipTest("ray tracing pipelines need the d3d12 or vulkan backend")
+        if compushady.get_backend().name not in ("d3d12", "vulkan", "metal"):
+            self.skipTest("ray tracing pipelines need the d3d12, vulkan or metal backend")
 
     def _raytracer(self, **kwargs):
         try:

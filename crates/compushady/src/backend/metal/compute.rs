@@ -8,6 +8,7 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use super::Gpu;
+use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
 use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
@@ -65,7 +66,9 @@ unsafe impl Send for MetalCompute {}
 unsafe impl Sync for MetalCompute {}
 
 fn as_metal(r: &Arc<dyn ResourceImpl>) -> Result<Arc<dyn ResourceImpl>> {
-    r.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+    if r.as_any().downcast_ref::<MetalResource>().is_none() && r.as_any().downcast_ref::<MetalAccel>().is_none() {
+        return Err(Error::Value("Expected a metal Resource object".into()));
+    }
     Ok(r.clone())
 }
 
@@ -115,6 +118,12 @@ impl MetalCompute {
     }
 
     fn encode(&self, push: &[u8], f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>)) -> Result<Arc<dyn FenceImpl>> {
+        self.encode_with(push, None, f)
+    }
+
+    /// `constants`: a constant buffer set inline right after the CBVs (the emulated
+    /// RayTracer's dispatch size).
+    fn encode_with(&self, push: &[u8], constants: Option<[u32; 4]>, f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>)) -> Result<Arc<dyn FenceImpl>> {
         if push.len() as u32 > self.push_size {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
@@ -123,9 +132,22 @@ impl MetalCompute {
             let enc = cb.computeCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
             enc.setComputePipelineState(&self.pipeline);
             let (mut buffer_index, mut texture_index) = (0usize, 0usize);
-            for list in &resources {
+            for (class, list) in resources.iter().enumerate() {
+                if class == 1 {
+                    if let Some(c) = &constants {
+                        unsafe { enc.setBytes_length_atIndex(NonNull::new(c.as_ptr() as *mut _).unwrap(), 16, buffer_index) };
+                        buffer_index += 1;
+                    }
+                }
                 for (i, slot) in list.iter().enumerate() {
                     let Some(r) = slot else { continue };
+                    if let Some(a) = r.as_any().downcast_ref::<MetalAccel>() {
+                        // Acceleration structures take a buffer slot.
+                        let index = if self.bindless > 0 { i } else { buffer_index };
+                        buffer_index += 1;
+                        a.bind(&enc, index);
+                        continue;
+                    }
                     let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
                     unsafe {
                         if let Some(t) = &r.texture {
@@ -195,5 +217,28 @@ impl ComputeImpl for MetalCompute {
         }
         list[index as usize] = Some(r);
         Ok(())
+    }
+}
+
+/// A ray tracing pipeline emulated by a compute shader (see `shaders::rt_emulation`).
+pub struct MetalRayTracer {
+    compute: MetalCompute,
+}
+
+impl MetalRayTracer {
+    pub fn new(gpu: Arc<Gpu>, library: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
+        Ok(Self { compute: MetalCompute::new(gpu, library, desc)? })
+    }
+}
+
+impl crate::backend::RayTracerImpl for MetalRayTracer {
+    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        let t = self.compute.threads;
+        let groups = MTLSize { width: (x as usize).div_ceil(t.width), height: (y as usize).div_ceil(t.height), depth: (z as usize).div_ceil(t.depth) };
+        self.compute.encode_with(push, Some([x, y, z, 0]), |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
+    }
+
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.compute.bind(class, index, resource)
     }
 }

@@ -104,28 +104,48 @@ impl Device {
                 return Err(Error::Value("an empty hit group".into()));
             }
         }
-        let library = library.blob_for(self.shader_binary_type())?;
         let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
         let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
         let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
         let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
-        let inner = self.inner.create_raytracer(
-            &library,
-            &backend::RayTracerDescImpl {
-                raygen: desc.raygen,
-                miss: desc.miss,
-                hit_groups: desc.hit_groups,
-                callable: desc.callable,
-                max_payload_size: desc.max_payload_size,
-                max_attribute_size: desc.max_attribute_size,
-                max_recursion: desc.max_recursion,
-                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0 },
-            },
-        )?;
+        let desc_impl = backend::RayTracerDescImpl {
+            raygen: desc.raygen,
+            miss: desc.miss,
+            hit_groups: desc.hit_groups,
+            callable: desc.callable,
+            max_payload_size: desc.max_payload_size,
+            max_attribute_size: desc.max_attribute_size,
+            max_recursion: desc.max_recursion,
+            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0 },
+        };
+        let library = if self.shader_binary_type() == crate::ShaderBinaryType::Msl {
+            // Metal: no ray tracing stages in MSL from SPIR-V; the library becomes a compute
+            // shader tracing with inline ray queries.
+            Self::emulated_library(library, &desc_impl)?
+        } else {
+            library.blob_for(self.shader_binary_type())?
+        };
+        let inner = self.inner.create_raytracer(&library, &desc_impl)?;
         let mut keep = cbv;
         keep.extend(srv);
         keep.extend(uav);
         Ok(RayTracer { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers })
+    }
+}
+
+impl Device {
+    #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
+    fn emulated_library(library: &impl ShaderSource, desc: &backend::RayTracerDescImpl<'_>) -> Result<Arc<crate::ShaderBlob>> {
+        let blob = library.blob_for(crate::ShaderBinaryType::Msl)?;
+        let (source, profile) = crate::shaders::rt_emulation::parse_library_blob(&blob).ok_or_else(|| {
+            Error::Unsupported("ray tracing pipelines on Metal need an HLSL library (lib_6_x): they are emulated with inline ray queries".into())
+        })?;
+        Ok(Arc::new(crate::shaders::rt_emulation::compile_msl(source, profile, desc)?))
+    }
+
+    #[cfg(not(all(feature = "dxc", feature = "spirv-cross")))]
+    fn emulated_library(_library: &impl ShaderSource, _desc: &backend::RayTracerDescImpl<'_>) -> Result<Arc<crate::ShaderBlob>> {
+        Err(Error::Unsupported("ray tracing pipelines on Metal need the dxc and spirv-cross features".into()))
     }
 }
 

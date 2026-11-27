@@ -23,6 +23,8 @@ pub mod dxc;
 pub mod naga_compile;
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;
+#[cfg(all(feature = "dxc", feature = "spirv-cross"))]
+pub(crate) mod rt_emulation;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -147,6 +149,9 @@ pub fn compile_hlsl(source: &str, entry_point: &str, profile: &str, binary_type:
             ShaderBinaryType::Dxil => dxc::DxcOutput::Dxil,
             ShaderBinaryType::Spirv => dxc::DxcOutput::Spirv,
             // MSL and GLSL: through SPIR-V and SPIRV-Cross (as the legacy module did).
+            // Ray tracing libraries on Metal: kept as HLSL, the RayTracer rewrites them.
+            #[cfg(feature = "spirv-cross")]
+            ShaderBinaryType::Msl if profile.starts_with("lib_") => return Ok(rt_emulation::library_blob(source, profile)),
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {
                 let spirv = dxc::compile(source, entry_point, profile, dxc::DxcOutput::SpirvInferredFormats, &[])?;

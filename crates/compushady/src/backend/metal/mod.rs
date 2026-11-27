@@ -8,6 +8,7 @@
 //! Metal index `i`. Every operation is committed and waited for (synchronous API).
 
 mod compute;
+mod raytracing;
 mod resource;
 mod swapchain;
 
@@ -187,7 +188,9 @@ impl DeviceImpl for MetalDevice {
         &self.info
     }
     fn capabilities(&self) -> Capabilities {
-        Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: false, raytracing_pipeline: false, rasterizer: false }
+        Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
+            // Emulated with inline ray queries (the HLSL library is rewritten).
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: false }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
@@ -206,6 +209,21 @@ impl DeviceImpl for MetalDevice {
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::MetalCompute::new(self.gpu.clone(), shader, desc)?))
+    }
+    fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
+        Ok(Arc::new(compute::MetalRayTracer::new(self.gpu.clone(), library, &desc.bindings)?))
+    }
+    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+        if !self.gpu.device.supportsRaytracing() {
+            return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
+        }
+        Ok(Arc::new(raytracing::MetalAccel::new_blas(self.gpu.clone(), geometry)?))
+    }
+    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+        if !self.gpu.device.supportsRaytracing() {
+            return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
+        }
+        Ok(Arc::new(raytracing::MetalAccel::new_tlas(self.gpu.clone(), max_instances)?))
     }
     unsafe fn create_swapchain(
         &self,

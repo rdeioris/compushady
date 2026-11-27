@@ -33,6 +33,12 @@ enum Kind {
 
 /// MSL source, its (cleansed) compute entry point name and threadgroup size.
 pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
+    to_msl_with(spirv, false)
+}
+
+/// `to_msl`; `raw_user_ids` keeps the hit group offset that Metal TLAS user IDs carry in their
+/// top 8 bits (the emulated RayTracer reads it), otherwise `InstanceID()` masks it away.
+pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u32; 3])> {
     let words = words(spirv)?;
     let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
     let resources = compiler.shader_resources().map_err(err)?;
@@ -40,6 +46,8 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
     for (ty, kind) in [
         (ResourceType::UniformBuffer, Kind::Buffer),
         (ResourceType::StorageBuffer, Kind::Buffer),
+        // Bound with setAccelerationStructure:atBufferIndex:.
+        (ResourceType::AccelerationStructure, Kind::Buffer),
         (ResourceType::StorageImage, Kind::Texture),
         (ResourceType::SampledImage, Kind::Texture),
         (ResourceType::SeparateImage, Kind::Texture),
@@ -52,6 +60,7 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
         }
     }
     let has_push = resources.resources_for_type(ResourceType::PushConstant).map_err(err)?.next().is_some();
+    let ray_query = resources.resources_for_type(ResourceType::AccelerationStructure).map_err(err)?.next().is_some();
     found.sort_by_key(|(b, _)| *b);
     let (mut buffer, mut texture, mut sampler) = (0u32, 0u32, 0u32);
     let mut targets = Vec::new();
@@ -93,7 +102,8 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
         .map(|e| e.name.to_string())
         .ok_or_else(|| Error::Compiler("no compute entry point in the SPIR-V".into()))?;
     let mut options = Msl::options();
-    options.version = MslVersion::new(2, 3, 0);
+    // intersection_query (inline ray tracing) needs MSL 2.4.
+    options.version = if ray_query { MslVersion::new(2, 4, 0) } else { MslVersion::new(2, 3, 0) };
     // Typed buffers (Buffer<T>/RWBuffer<T>) as real Metal texture buffers.
     options.texture_buffer_native = true;
     let msl = compiler.compile(&options).map_err(err)?;
@@ -103,7 +113,32 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
         .map_err(err)?
         .map(|s| s.to_string())
         .unwrap_or(name);
-    Ok((msl.to_string(), entry, workgroup))
+    let mut msl = msl.to_string();
+    if ray_query && !raw_user_ids {
+        msl = mask_user_ids(&msl);
+    }
+    Ok((msl, entry, workgroup))
+}
+
+/// `q.get_committed_user_instance_id()` -> `(q.get_committed_user_instance_id() & 0xFFFFFFu)`
+/// (candidates too): TLAS user IDs carry the hit group offset in their top 8 bits.
+fn mask_user_ids(msl: &str) -> String {
+    let mut out = String::with_capacity(msl.len());
+    let mut rest = msl;
+    let tail = "_user_instance_id()";
+    while let Some(pos) = rest.find(tail) {
+        let head = &rest[..pos];
+        // Back to the start of `<ident>.get_committed` / `<ident>.get_candidate`.
+        let start = head.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).map_or(0, |i| i + 1);
+        out.push_str(&head[..start]);
+        out.push('(');
+        out.push_str(&head[start..]);
+        out.push_str(tail);
+        out.push_str(" & 0xFFFFFFu)");
+        rest = &rest[pos + tail.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// GLSL source (SPIRV-Cross defaults, as the legacy `dxc.compile(..., SHADER_BINARY_TYPE_GLSL)`).
