@@ -275,8 +275,9 @@ impl CommandListImpl for VulkanCommandList {
         for v in self.versions.drain(..) {
             v.used_until(value);
         }
-        // Submitted (under the device state lock, so in submission order): the TLASes now
-        // reference these BLASes, in recording order.
+        // `Device::submit` holds the core's device state lock across this call (not only the
+        // queue submission above), so hand-offs happen in submission order: the TLASes now reference
+        // these BLASes, in recording order.
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }

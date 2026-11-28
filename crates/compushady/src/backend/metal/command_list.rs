@@ -105,6 +105,11 @@ pub(crate) struct MetalCommandList {
     /// The next operation follows a hazard on an untracked resource: a memory barrier when it
     /// continues the open compute encoder.
     untracked_hazard: bool,
+    /// The untracked resources of those hazards (addresses), for the checks a memory barrier
+    /// does not cover.
+    untracked_hazards: Vec<usize>,
+    /// The next operation must start a new encoder (the fence orders it after the open one).
+    split: bool,
     keep: Vec<Retained<ProtocolObject<dyn MTLResource>>>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingTlas>,
@@ -118,7 +123,7 @@ impl MetalCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
         // Command buffers run in commit order, not creation order: created here, committed at submit.
         let cb = gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
-        Ok(Self { gpu, cb, open: None, hazard: false, untracked_hazard: false, keep: Vec::new(), tlas_builds: Vec::new(), barriers_emitted: 0 })
+        Ok(Self { gpu, cb, open: None, hazard: false, untracked_hazard: false, untracked_hazards: Vec::new(), split: false, keep: Vec::new(), tlas_builds: Vec::new(), barriers_emitted: 0 })
     }
 
     /// End the open encoder (updating the fence if it touched untracked resources).
@@ -167,6 +172,7 @@ impl MetalCommandList {
                 && !(self.hazard && kind != Kind::Compute)
                 // Untracked resources are touched only after the fence wait.
                 && (!touches || o.waited)
+                && !self.split
         });
         if reuse {
             if self.untracked_hazard {
@@ -179,7 +185,7 @@ impl MetalCommandList {
             }
             return Ok(());
         }
-        if self.open.is_some() && self.hazard {
+        if self.open.is_some() && (self.hazard || self.split) {
             self.barriers_emitted += 1;
         }
         self.close();
@@ -214,6 +220,11 @@ fn accel(r: &dyn ResourceImpl) -> Result<&MetalAccel> {
     r.as_any().downcast_ref::<MetalAccel>().ok_or_else(|| Error::Value("Expected a metal acceleration structure".into()))
 }
 
+/// The identity of a resource (the tracker resolves views to their resource, as `args` is).
+fn address(r: &dyn ResourceImpl) -> usize {
+    r as *const dyn ResourceImpl as *const () as usize
+}
+
 /// Whether a graphics operation touches untracked resources: targets, bindings, indirect buffers.
 fn render_touches(r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, buffers: &[Option<&dyn ResourceImpl>]) -> bool {
     r.targets_untracked() || r.is_bindless() || bindings.is_some_and(|b| b.untracked().0) || buffers.iter().flatten().any(|b| is_untracked(*b))
@@ -227,6 +238,9 @@ impl CommandListImpl for MetalCommandList {
             let untracked = is_untracked(b.resource) && (b.hazard() || b.widens());
             self.hazard |= b.hazard() || untracked;
             self.untracked_hazard |= untracked;
+            if untracked {
+                self.untracked_hazards.push(address(b.resource));
+            }
         }
         Ok(())
     }
@@ -243,6 +257,8 @@ impl CommandListImpl for MetalCommandList {
         let result = self.record_op(op);
         self.hazard = false;
         self.untracked_hazard = false;
+        self.untracked_hazards.clear();
+        self.split = false;
         result
     }
 
@@ -261,8 +277,9 @@ impl CommandListImpl for MetalCommandList {
             let _guard = self.gpu.lock.lock().unwrap();
             self.cb.commit();
         }
-        // Committed (under the device state lock, so in submission order): the TLASes now
-        // reference these BLASes, in recording order.
+        // `Device::submit` holds the core's device state lock across this call (not only the
+        // commit above), so hand-offs happen in submission order: the TLASes now reference
+        // these BLASes, in recording order.
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
@@ -286,6 +303,9 @@ impl MetalCommandList {
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let touches = c.is_bindless() || v.untracked().0 || is_untracked(args);
+                // Memory barriers order shader accesses, not the fetch of indirect arguments:
+                // arguments written earlier in the open encoder need a new one.
+                self.split |= self.untracked_hazards.contains(&address(args));
                 self.compute_op(touches, |enc, residency| c.encode_dispatch_indirect(enc, residency, v, args, offset, push))
             }
             Op::DispatchRays { pipeline: p, bindings, size, push } => {

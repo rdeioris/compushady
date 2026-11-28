@@ -176,6 +176,8 @@ impl SwapchainImpl for MetalSwapchain {
                     enc.setFragmentBytes_length_atIndex(std::ptr::NonNull::new(offset.as_ptr() as *mut _).unwrap(), 8, 0);
                     enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
                 }
+                // Later list work on the texture waits for this read.
+                enc.updateFence_afterStages(&self.gpu.fence, MTLRenderStages::Fragment);
                 enc.endEncoding();
             } else {
                 let blit = cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
@@ -194,6 +196,8 @@ impl SwapchainImpl for MetalSwapchain {
                         MTLOrigin { x: x as usize, y: y as usize, z: 0 },
                     );
                 }
+                // Later list work on the texture waits for this read.
+                blit.updateFence(&self.gpu.fence);
                 blit.endEncoding();
             }
             if std::env::var_os("COMPUSHADY_METAL_SHOT").is_some() && self.format == MTLPixelFormat::BGRA8Unorm {

@@ -96,35 +96,71 @@ fn storage_after_storage_on_the_same_buffer() {
     }
 }
 
-/// As above on a buffer placed in a heap (untracked by Metal: the list orders its uses itself),
-/// within a list, across lists and into a copy.
+/// Elements of each heap buffer in `ping_pong_on_buffers_placed_in_a_heap`.
+const PING_PONG_N: u32 = 1 << 20;
+
+/// `dst[i] = src[(i * MUL + ADD) % N] + 1` (N a power of two, MUL odd: a permutation), so every
+/// element reads one another workgroup wrote.
+fn permute_shader(mul: u32, add: u32) -> String {
+    format!(
+        r#"
+StructuredBuffer<uint> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{ dst[id.x] = src[(id.x * {mul}u + {add}u) & {mask}u] + 1; }}
+"#,
+        mask = PING_PONG_N - 1
+    )
+}
+
+/// Buffers placed in a heap are untracked by Metal: the lists order their uses themselves. Two
+/// 1M-element buffers ping-pong through permuted reads (read after write and write after read
+/// between dispatches of one encoder), over two lists submitted without waiting (across lists),
+/// then into a copy (compute to blit), checked against the same steps on the CPU.
 #[test]
-fn storage_after_storage_on_a_buffer_placed_in_a_heap() {
+fn ping_pong_on_buffers_placed_in_a_heap() {
+    const STEPS: usize = 32;
+    let (n, size) = (PING_PONG_N as usize, PING_PONG_N as u64 * 4);
+    let (ab_mul, ab_add, ba_mul, ba_add) = (7919u32, 1u32, 104729u32, 3u32);
+    let initial: Vec<u32> = (0..PING_PONG_N).map(|i| i.wrapping_mul(2654435761) >> 8).collect();
+    let mut expected = initial.clone();
+    let mut other = vec![0u32; n];
+    for step in 0..STEPS {
+        let (mul, add) = if step % 2 == 0 { (ab_mul, ab_add) } else { (ba_mul, ba_add) };
+        let (src, dst) = if step % 2 == 0 { (&expected, &mut other) } else { (&other, &mut expected) };
+        for i in 0..n {
+            dst[i] = src[((i as u32).wrapping_mul(mul).wrapping_add(add) & (PING_PONG_N - 1)) as usize] + 1;
+        }
+    }
     for device in devices() {
         if !device.capabilities().heaps {
             continue;
         }
-        let heap = device.create_heap(HeapType::Default, 64 * 1024).unwrap();
-        let buf = device.create_buffer_placed(BufferDesc { size: 256, stride: 4, ..Default::default() }, Some((&heap, 0))).unwrap();
-        let staging = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
-        staging.upload(&[0; 256], 0).unwrap();
-        staging.copy_to(&buf, &CopyRegion::default()).unwrap();
-        let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
-        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let heap = device.create_heap(HeapType::Default, 4 * size).unwrap();
+        let a = device.create_buffer_placed(BufferDesc { size, stride: 4, ..Default::default() }, Some((&heap, 0))).unwrap();
+        let b = device.create_buffer_placed(BufferDesc { size, stride: 4, ..Default::default() }, Some((&heap, 2 * size))).unwrap();
+        let staging = device.create_buffer(BufferDesc { size, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        staging.upload(&initial.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), 0).unwrap();
+        staging.copy_to(&a, &CopyRegion::default()).unwrap();
+        let rb = device.create_buffer(BufferDesc { size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let ab = device.create_compute(&shaders::hlsl(&permute_shader(ab_mul, ab_add), "main", "cs_6_0"), ComputeDesc { srv: &[&a], uav: &[&b], ..Default::default() }).unwrap();
+        let ba = device.create_compute(&shaders::hlsl(&permute_shader(ba_mul, ba_add), "main", "cs_6_0"), ComputeDesc { srv: &[&b], uav: &[&a], ..Default::default() }).unwrap();
+        let groups = PING_PONG_N / 64;
         let mut list = device.create_command_list().unwrap();
-        for _ in 0..10 {
-            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        for step in 0..STEPS / 2 {
+            list.dispatch(if step % 2 == 0 { &ab } else { &ba }, groups, 1, 1, &[]).unwrap();
         }
         device.submit(list).unwrap();
         // Submitted without waiting for the first list.
         let mut list = device.create_command_list().unwrap();
-        for _ in 0..5 {
-            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        for step in STEPS / 2..STEPS {
+            list.dispatch(if step % 2 == 0 { &ab } else { &ba }, groups, 1, 1, &[]).unwrap();
         }
-        list.copy(&buf, &rb, &CopyRegion::default()).unwrap();
+        list.copy(&a, &rb, &CopyRegion::default()).unwrap();
         device.submit(list).unwrap().wait().unwrap();
         let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(got, vec![15; 64], "{:?}", device.backend());
+        let wrong = got.iter().zip(&expected).filter(|(g, e)| g != e).count();
+        assert_eq!(wrong, 0, "{:?}: {wrong} of {n} elements differ from the CPU reference", device.backend());
         no_hazards(&device);
     }
 }
