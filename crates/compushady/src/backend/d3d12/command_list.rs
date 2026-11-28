@@ -140,6 +140,22 @@ impl D3d12CommandList {
         }
     }
 
+    /// A copy within `r` transitions it from COPY_DEST, the state of its `CopyWithin` use. A
+    /// buffer or simultaneous-access texture the current segment has not moved yet is COMMON
+    /// (after a heap or bindless operation the first segment's fix-ups have decayed): its
+    /// untouched mips start the segment in COPY_DEST, which the segment's prefix sets.
+    fn assume_copy_dest(&mut self, r: &D3d12Resource) {
+        if let Class::Decaying(_) = class(r) {
+            let d = self.decaying.entry(key(r)).or_insert_with(|| Decaying::new(r));
+            for (first, current) in d.first.iter_mut().zip(d.current.iter_mut()) {
+                if current.is_none() {
+                    *first = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                    *current = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                }
+            }
+        }
+    }
+
     /// Close the current segment and start another.
     fn split(&mut self) -> Result<()> {
         let next = self.logical.begin_list()?;
@@ -465,6 +481,9 @@ impl CommandListImpl for D3d12CommandList {
                     ResolvedCopy::TextureToTexture { src_slice, src_mip, .. } if src.resource == dst.resource => Some(src.subresource(src_slice, src_mip)),
                     _ => None,
                 };
+                if src.resource == dst.resource {
+                    self.assume_copy_dest(src);
+                }
                 let around = |before, after| within.map(|sub| transition(&src.resource, sub, before, after));
                 if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE) {
                     self.emit(&list, &[b]);

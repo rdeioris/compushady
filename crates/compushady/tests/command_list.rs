@@ -651,6 +651,7 @@ fn bindless_dispatch_between_tracked_ones() {
     }
     for device in devices() {
         if !device.capabilities().bindless {
+            eprintln!("{:?}: no bindless pipelines", device.backend());
             continue;
         }
         let a = gpu_u32(&device, &(0..64).collect::<Vec<_>>());
@@ -675,5 +676,67 @@ fn bindless_dispatch_between_tracked_ones() {
         let expected: Vec<u32> = (0..64).map(|i| ((i * 2 + 1) + 100) * 2 + 1).collect();
         assert_eq!(read_u32(&device, &d), expected, "{:?}", device.backend());
         no_hazards(&device);
+    }
+}
+
+/// After a bindless dispatch (a segment of its own on D3D12), copies within one buffer and
+/// within one texture that are those resources' first uses in the list.
+#[test]
+fn copies_within_one_resource_after_a_bindless_dispatch() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().bindless {
+            eprintln!("{:?}: no bindless pipelines", device.backend());
+            continue;
+        }
+        let a = gpu_u32(&device, &[7; 64]);
+        let b = gpu_u32(&device, &[0; 64]);
+        let bindless = match device.create_compute(&shaders::hlsl(BINDLESS_ADD, "main", "cs_6_6"), ComputeDesc { srv: &[&a], uav: &[&b], bindless: 4, ..Default::default() }) {
+            Err(Error::Unsupported(m)) => {
+                eprintln!("{:?}: {m}", device.backend());
+                continue;
+            }
+            other => other.unwrap(),
+        };
+        let buf = gpu_u32(&device, &(0..64).collect::<Vec<_>>());
+        let texture = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_mips(2)).unwrap();
+        let level1 = texture.mip_view(1).unwrap();
+        // Mip 0 zeroed and mip 1 filled, before the list.
+        device.create_compute(&shaders::hlsl(&fill_shader(0), "main", "cs_6_0"), ComputeDesc { uav: &[&texture], ..Default::default() }).unwrap().dispatch(2, 2, 1, &[]).unwrap();
+        device.create_compute(&shaders::hlsl(&fill_shader(153), "main", "cs_6_0"), ComputeDesc { uav: &[&level1], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
+        let within_buffer = device.backend() != BackendKind::Wgpu;
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&bindless, 1, 1, 1, &[]).unwrap();
+        if within_buffer {
+            list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() }).unwrap();
+        }
+        list.copy(&texture, &texture, &CopyRegion { width: 8, height: 8, depth: 1, src_mip: 1, dst_mip: 0, ..Default::default() }).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &b), vec![107; 64], "{:?}: bindless", device.backend());
+        if within_buffer {
+            assert_eq!(read_u32(&device, &buf), (0..64).map(|i| i % 32).collect::<Vec<_>>(), "{:?}: buffer", device.backend());
+        }
+        let texels = mip_texels(&device, &texture, 0, 0);
+        for (i, t) in texels.iter().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            assert_eq!(t[0], if x < 8 && y < 8 { 153 } else { 0 }, "{:?}: texel ({x}, {y}) of mip 0", device.backend());
+        }
+        no_hazards(&device);
+    }
+}
+
+/// Upload and Readback buffers have fixed states: a copy within one is refused.
+#[test]
+fn copy_within_an_upload_or_readback_buffer_is_refused() {
+    for device in devices() {
+        for heap_type in [HeapType::Upload, HeapType::Readback] {
+            let buf = device.create_buffer(BufferDesc { size: 256, heap_type, ..Default::default() }).unwrap();
+            let region = CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() };
+            let mut list = device.create_command_list().unwrap();
+            assert!(matches!(list.copy(&buf, &buf, &region), Err(Error::Value(_))), "{:?}: {heap_type:?}", device.backend());
+            assert!(buf.copy_to(&buf, &region).is_err(), "{:?}: {heap_type:?} one-shot", device.backend());
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::tracker::{Access, Barrier, DeviceState, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
-    BindingClass, Blas, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Rasterizer, RayTracer, Resource,
+    BindingClass, Blas, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, HeapType, Rasterizer, RayTracer, Resource,
     Result, Tlas, TlasInstance, resource_key,
 };
 
@@ -408,6 +408,9 @@ impl CommandList {
         self.check_device(&dst.device)?;
         let resolved = src.check_copy(dst, region)?;
         if resource_key(&src.inner) == resource_key(&dst.inner) {
+            if src.info().heap_type != HeapType::Default {
+                return Err(Error::Value("a copy within one resource needs a Default heap resource (Upload and Readback buffers have fixed states)".into()));
+            }
             match resolved {
                 ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } if src_offset < dst_offset + size && dst_offset < src_offset + size => {
                     return Err(Error::Value("a copy within one buffer cannot overlap itself".into()));
