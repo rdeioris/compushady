@@ -14,7 +14,7 @@ Out of scope for this step: render passes with several draws, configurable raste
 
 ## 3. API
 
-All additive. Existing calls keep their behaviour, including their full barriers.
+New types and methods are additive. The existing one-shot calls keep their signatures and results but are reimplemented on top of command lists (§3.1).
 
 ```rust
 pub struct CommandList { .. }   // Send, not Sync; no lifetime parameter
@@ -36,13 +36,38 @@ impl CommandList {
     pub fn clear(&mut self, r: &Rasterizer, color: [f32; 4]) -> Result<()>;
     pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &CopyRegion) -> Result<()>;
     pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>]) -> Result<()>;
-    /// Force a full barrier on these resources before the next operation (for hazards the
-    /// tracker cannot see, such as resources reached through a DescriptorHeap).
+    /// Force a full barrier on these resources before the next operation (an escape hatch;
+    /// heap and bindless pipelines are already fenced automatically, see §5).
     pub fn barrier(&mut self, resources: &[&Resource]) -> Result<()>;
 }
 ```
 
 Recording validates its arguments as the one-shot calls do (objects from the same device and backend, indirect arguments in a buffer, and so on) and returns `Error::Value` immediately. `submit` fails only on backend errors.
+
+### 3.1 One-shot calls on top of command lists
+
+Every GPU operation the public API exposes today becomes a one-operation `CommandList` that is submitted at once:
+
+| Today | Becomes |
+|---|---|
+| `Compute::dispatch` / `dispatch_indirect` (+ `_submit`, `_async`) | `dispatch` / `dispatch_indirect` on a new list, then `submit` (+ `wait`) or `submit_async` |
+| `RayTracer::dispatch_rays*` | `dispatch_rays` |
+| `Rasterizer::draw*`, `draw_indirect*`, `dispatch_mesh*`, `clear*` | the matching list method |
+| `Resource::copy_to*` | `copy` |
+| `Tlas::build` | `build_tlas` |
+| `Device::create_blas` (its build at creation) | an internal `build_blas` list operation |
+| texture initialisation at creation (initial layout, zero fill) | an internal list operation |
+
+The sync forms wait on the fence; `_submit` returns it; `_async` returns the `GpuFuture`. Results and errors are unchanged.
+
+What stays outside command lists, because it is not command-buffer work:
+- `upload*` and `readback*` on Upload and Readback heaps, which are host memory copies ordered by fences as today;
+- `bind_tiles*`, which is a queue operation (sparse binding) ordered by the timeline;
+- `Swapchain::present` and the KMS present path, which own their acquire and present synchronisation.
+
+After `bind_tiles*`, the global tracker state of that resource is set to *unknown*, so the next list starts with a full barrier on it (§6).
+
+With this, each backend has one recording path. The per-operation `record` and `submit` helpers (`Logical::record` and friends on Vulkan, and their D3D12 and Metal equivalents) and the `*_submit` methods on `ComputeImpl`, `RasterizerImpl` and `RayTracerImpl` are removed. The backend traits shrink to "create objects" plus a `CommandListImpl`.
 
 ## 4. Semantics
 
@@ -66,7 +91,7 @@ Recording validates its arguments as the one-shot calls do (objects from the sam
 | `copy` | transfer read of `src`, transfer write of `dst` |
 | `build_tlas` | acceleration-structure write of the TLAS; read of the BLASes |
 
-Pipelines with `bindless` slots or a `DescriptorHeap` only report what is bound by slot. Resources they reach through a heap need `CommandList::barrier`. A later step can add a per-pipeline heap access class.
+Pipelines with `bindless` slots or a `DescriptorHeap` can reach resources the tracker cannot see. An operation on such a pipeline is fenced automatically: a full barrier before it, and the global state set to *unknown* after it, so the next operation starts with a full barrier too. This keeps today's guarantees for bindless code, in lists and in one-shot calls alike, without the user calling `barrier`. A later step can add a per-pipeline heap access class to make this finer.
 
 ## 6. The tracker
 
@@ -79,6 +104,8 @@ Pipelines with `bindless` slots or a `DescriptorHeap` only report what is bound 
   - a UAV followed by a UAV on the same resource: a UAV barrier.
 - The barriers needed by one operation are handed to the backend as one batch.
 - Each list also keeps the first access of every resource. At `submit`, under the queue lock, the core compares those with the global state left by the previous submission and prepends a short fix-up batch, then updates the global state from the list's final accesses. This is what lets lists be recorded in parallel.
+- A resource whose state is *unknown* (after `bind_tiles*`, or after an operation on a bindless or heap pipeline) gets a full barrier before its next use.
+- Every list ends with the host-visibility barrier that `Logical::record` adds today, so `readback` after the fence sees the writes.
 - Host access is unchanged: `upload` and `readback` on Upload and Readback heaps wait on fences, as today.
 
 **Vulkan.**
@@ -99,7 +126,7 @@ Pipelines with `bindless` slots or a `DescriptorHeap` only report what is bound 
 
 ## 7. Front ends
 
-- **C:** `cs_device_create_command_list`, `cs_command_list_dispatch`, `..._dispatch_indirect`, `..._dispatch_rays`, `..._draw`, `..._draw_indirect`, `..._dispatch_mesh`, `..._dispatch_mesh_indirect`, `..._clear`, `..._copy`, `..._build_tlas`, `..._barrier`, `cs_command_list_free`, and `cs_device_submit(device, list, fence_out)`, which consumes the list. Existing functions are unchanged.
+- **C:** the whole C API moves from the `cs_` prefix to `compushady_`, and its types from `Cs*` to `Compushady*` (90 functions and 18 types today; for example `cs_device_create_buffer` becomes `compushady_device_create_buffer` and `CsCopyRegion` becomes `CompushadyCopyRegion`). This breaks the alpha C ABI; the only user in the repository is the Python ctypes wrapper (`python/compushady/_native.py`), updated in the same change. New functions: `compushady_device_create_command_list`, `compushady_command_list_dispatch`, `..._dispatch_indirect`, `..._dispatch_rays`, `..._draw`, `..._draw_indirect`, `..._dispatch_mesh`, `..._dispatch_mesh_indirect`, `..._clear`, `..._copy`, `..._build_tlas`, `..._barrier`, `compushady_command_list_free`, and `compushady_device_submit(device, list, fence_out)`, which consumes the list.
 - **Python:** `compushady.CommandList(device=None)` with the same methods, plus `submit()` returning a `Fence` and `submit_async()`.
 - **JS/wasm:** `device.createCommandList()` with the same methods, and `submit()` returning a promise.
 
@@ -124,4 +151,6 @@ JS: one browser test in `js/test`.
 
 ## 9. Compatibility
 
-No existing signature or behaviour changes. One-shot calls keep their full barriers, so code that reaches resources through heaps, sparse tile rebinds or anything else the tracker cannot see stays correct. The only visible change is that `bind_*` no longer stalls on Vulkan.
+- **Rust, Python, JS:** no signature changes. One-shot calls give the same results. Their barriers come from the tracker instead of always being full, and the bindless/heap fencing and the *unknown* state after sparse rebinding keep the cases the tracker cannot see correct. `bind_*` no longer stalls on Vulkan.
+- **C:** the `cs_` → `compushady_` rename breaks the ABI (§7).
+- **Regression check:** the existing Rust test suite (`crates/compushady/tests`) and the Python suite (`test/`) must pass unchanged on every backend, since every one-shot call they make now goes through a command list.
