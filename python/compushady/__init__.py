@@ -1019,16 +1019,16 @@ class CommandList:
         self.handle = self.device.create_command_list()
 
     def dispatch(self, compute, x, y, z, push=None):
-        self.handle.dispatch(compute.handle, x, y, z, push if push else b"")
+        self.handle.dispatch(compute.handle, x, y, z, push if push is not None else b"")
 
     def dispatch_indirect(self, compute, indirect_buffer, offset=0, push=None):
-        self.handle.dispatch_indirect(compute.handle, indirect_buffer.handle, offset, push if push else b"")
+        self.handle.dispatch_indirect(compute.handle, indirect_buffer.handle, offset, push if push is not None else b"")
 
     def dispatch_rays(self, raytracer, x, y, z, push=None):
-        self.handle.dispatch_rays(raytracer.handle, x, y, z, push if push else b"")
+        self.handle.dispatch_rays(raytracer.handle, x, y, z, push if push is not None else b"")
 
-    def draw(self, rasterizer, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
-        self.handle.draw(rasterizer.handle, vertex_count, instance_count, first_vertex, first_instance, push if push is not None else b"")
+    def draw(self, rasterizer, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        self.handle.draw(rasterizer.handle, num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b"")
 
     def draw_indirect(self, rasterizer, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
         self.handle.draw_indirect(
