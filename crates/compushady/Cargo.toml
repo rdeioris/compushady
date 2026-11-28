@@ -13,7 +13,7 @@ keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
 categories = ["graphics", "rendering::graphics-api"]
 
 [features]
-default = ["vulkan", "d3d12", "metal", "wgpu", "kms", "dxc", "naga", "spirv-cross"]
+default = ["vulkan", "d3d12", "metal", "wgpu", "kms", "dxc", "dxc-download", "naga", "spirv-cross"]
 vulkan = ["dep:ash", "dep:ash-window"]
 # naga's WGSL/SPIR-V front ends are needed for reflection (wgpu leaves them out on the web).
 wgpu = ["dep:wgpu", "dep:pollster", "dep:naga"]
@@ -27,6 +27,7 @@ kms = ["vulkan", "dep:drm", "dep:libc", "dep:libloading"]
 # Shader compilers (compushady::shaders). HLSL through DXC, loaded at run time:
 dxc = ["dep:libloading"]
 # ...and fetch DXC for the target at build time (see build.rs): HLSL with no setup.
+# A default feature: `default-features = false` (or COMPUSHADY_DXC_DOWNLOAD=0) turns it off.
 dxc-download = ["dxc", "dep:sha2"]
 # WGSL and GLSL (and SPIR-V/HLSL/WGSL output) through naga:
 naga = ["dep:naga"]

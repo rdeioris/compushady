@@ -136,7 +136,7 @@ fn load() -> Result<&'static Dxc> {
             }
         }
         Err(format!(
-            "unable to load dxcompiler library ({last}); set COMPUSHADY_DXC_PATH, or build compushady with the `dxc-download` feature"
+            "unable to load dxcompiler library ({last}); set COMPUSHADY_DXC_PATH, or keep compushady's default `dxc-download` feature on"
         ))
     })
     .as_ref()
@@ -308,7 +308,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         if output == DxcOutput::Dxil && code.get(0..4) == Some(b"DXBC") && code.get(4..20).is_some_and(|h| h.iter().all(|b| *b == 0)) {
             let (_, dxil) = lib_names();
             return Err(Error::Compiler(format!(
-                "DXC produced unsigned DXIL, which D3D12 rejects: {dxil} (the DXC validator) was not found next to {} or could not sign the shader. Use a DXC release that ships {dxil} and set COMPUSHADY_DXC_PATH to its folder, or build compushady with the `dxc-download` feature (the DXC in the Vulkan SDK has no {dxil}).",
+                "DXC produced unsigned DXIL, which D3D12 rejects: {dxil} (the DXC validator) was not found next to {} or could not sign the shader. Use a DXC release that ships {dxil} and set COMPUSHADY_DXC_PATH to its folder, or keep compushady's default `dxc-download` feature on (the DXC in the Vulkan SDK has no {dxil}).",
                 if dxc.path.parent().is_some_and(|p| !p.as_os_str().is_empty()) { dxc.path.display().to_string() } else { format!("{} (found on the library search path)", dxc.path.display()) }
             )));
         }

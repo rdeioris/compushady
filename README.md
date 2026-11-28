@@ -735,15 +735,14 @@ The Python module is a thin ctypes layer over the `compushady` crate, which you 
 
 ```toml
 [dependencies]
-compushady = { version = "1.0.0-alpha.2", features = ["dxc-download"] }
+compushady = "1.0.0-alpha.2"
 ```
 
-DXC is too big to ship inside a crate, so HLSL needs it at run time. The `dxc-download` feature
-fetches it at build time for Windows (x64, arm64), Linux x86_64 and macOS, from the compushady
+DXC is too big to ship inside a crate, so HLSL needs it at run time. The `dxc-download` feature,
+on by default, fetches it at build time for Windows (x64, arm64), Linux x86_64 and macOS, from the compushady
 GitHub releases, verified by SHA-256. The libraries are copied next to your binaries in
-`target/<profile>/`, ready to ship with them. Without the feature, point `COMPUSHADY_DXC_PATH` at
-a DXC release that includes `dxil.dll`. `COMPUSHADY_DXC_DOWNLOAD=0` (or an offline build) skips
-the download.
+`target/<profile>/`, ready to ship with them. `COMPUSHADY_DXC_DOWNLOAD=0` (or an offline build)
+skips the download: then point `COMPUSHADY_DXC_PATH` at a DXC release that includes `dxil.dll`.
 
 ```rust
 use compushady::*;
@@ -765,7 +764,7 @@ println!("{:?}", readback.readback(0, 0)?);
 ```
 
 Cargo features select the backends (`vulkan`, `d3d12`, `metal`, `wgpu`, `kms`) and the shader
-compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default; `dxc-download` is opt-in. Swapchains take any
+compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default, as is `dxc-download`. Swapchains take any
 `raw-window-handle` window: winit (`cargo run -p compushady --example red_screen`), glfw or SDL3
 (`cargo run -p compushady-red-screen --bin glfw` / `--bin sdl`, see
 [examples/red-screen](https://github.com/rdeioris/compushady/tree/main/examples/red-screen)). The examples in

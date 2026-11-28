@@ -1,5 +1,5 @@
-//! With the `dxc-download` feature: fetch the DirectX Shader Compiler for the target platform,
-//! so HLSL works with no setup. Without it, this script does nothing.
+//! With the `dxc-download` feature (a default one): fetch the DirectX Shader Compiler for the
+//! target platform, so HLSL works with no setup. Without it, this script does nothing.
 //!
 //! DXC is too big for crates.io (each platform is 10-18 MB compressed), so it comes from the
 //! compushady GitHub release `dxc-<version>`: Microsoft's official libraries for Windows, and
@@ -100,8 +100,9 @@ mod dxc {
         if std::env::var_os("DOCS_RS").is_some() || std::env::var("COMPUSHADY_DXC_DOWNLOAD").is_ok_and(|v| v == "0") {
             return;
         }
+        // Other targets (Android, iOS, wasm, Linux aarch64...) have no archive. The feature is
+        // on by default, so say nothing: DXC is searched at run time as usual.
         let Some(platform) = platform() else {
-            warn("no prebuilt DXC for this target; set COMPUSHADY_DXC_PATH at run time");
             return;
         };
         let (_, digest, libs) = ARCHIVES.iter().find(|(p, _, _)| *p == platform).unwrap();

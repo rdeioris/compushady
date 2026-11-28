@@ -15,11 +15,11 @@ Join the Discord server for support: https://discord.gg/2WvdpkYXHW
 
 ```toml
 [dependencies]
-compushady = { version = "1.0.0-alpha.2", features = ["dxc-download"] }
+compushady = "1.0.0-alpha.2"
 ```
 
-The `dxc-download` feature is optional. You need it only if you write HLSL and don't want to
-install DXC yourself (see [Shaders](#shaders)).
+The version must be written in full: Cargo never picks a pre-release on its own. On Windows,
+Linux x86_64 and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#shaders)).
 
 ## Features
 
@@ -205,12 +205,14 @@ compiles it for the device:
 
 * **HLSL** goes through Microsoft's DXC (DXIL for D3D12, SPIR-V for Vulkan and wgpu, then MSL for
   Metal). DXC is a native library loaded at run time, and it is too big to ship inside a crate.
-  * The `dxc-download` feature fetches it at build time from the compushady GitHub releases,
-    with a SHA-256 check, for Windows (x64, arm64), Linux x86_64 and macOS. The libraries are
-    copied next to your binaries in `target/<profile>/`, ready to ship with them.
-  * Without the feature, point `COMPUSHADY_DXC_PATH` at a DXC release. On Windows, D3D12 also
-    needs `dxil.dll` next to `dxcompiler.dll` to sign the DXIL. The DXC in the Vulkan SDK
-    doesn't have it.
+  * The `dxc-download` feature (on by default) fetches it at build time from the compushady
+    GitHub releases, with a SHA-256 check, for Windows (x64, arm64), Linux x86_64 and macOS.
+    The libraries are copied next to your binaries in `target/<profile>/`, ready to ship with
+    them. It needs `curl` and `tar`, which Windows 10+, macOS and Linux have.
+  * The download is skipped offline, on docs.rs, with `COMPUSHADY_DXC_DOWNLOAD=0`, or on other
+    targets. Then point `COMPUSHADY_DXC_PATH` at a DXC release. On Windows, D3D12 also needs
+    `dxil.dll` next to `dxcompiler.dll` to sign the DXIL. The DXC in the Vulkan SDK doesn't
+    have it.
 * **WGSL and GLSL** go through naga, in pure Rust: no setup.
 * **Precompiled code:** `shaders::spirv` and `shaders::msl`. `Device::shader_binary_type()` tells you which
   format the device wants.
@@ -238,7 +240,7 @@ Binding by name (`ComputeDesc::named`) avoids all of this.
 | `dxc` | ✅ | HLSL through DXC, loaded at run time |
 | `naga` | ✅ | WGSL and GLSL |
 | `spirv-cross` | ✅ | SPIR-V to MSL for Metal (built from source, needs a C++ compiler) |
-| `dxc-download` | | downloads DXC at build time (skipped offline, on docs.rs, or with `COMPUSHADY_DXC_DOWNLOAD=0`) |
+| `dxc-download` | ✅ | downloads DXC at build time (skipped offline, on docs.rs, or with `COMPUSHADY_DXC_DOWNLOAD=0`) |
 
 To keep only what you need, turn off the defaults:
 
