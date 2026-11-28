@@ -766,7 +766,9 @@ println!("{:?}", readback.readback(0, 0)?);
 
 Cargo features select the backends (`vulkan`, `d3d12`, `metal`, `wgpu`, `kms`) and the shader
 compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default; `dxc-download` is opt-in. Swapchains take any
-`raw-window-handle` window (winit, SDL, ...). The examples in
+`raw-window-handle` window: winit (`cargo run -p compushady --example red_screen`), glfw or SDL3
+(`cargo run -p compushady-red-screen --bin glfw` / `--bin sdl`, see
+[examples/red-screen](https://github.com/rdeioris/compushady/tree/main/examples/red-screen)). The examples in
 [crates/compushady/examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run with
 `cargo run -p compushady --example mandelbrot`. There is also an Android example in
 [examples/android-mandelbrot](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/compushady", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot"]
+members = ["crates/compushady", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot", "examples/red-screen"]
+# examples/red-screen downloads GLFW and builds SDL3: only with `-p compushady-red-screen`.
+default-members = ["crates/compushady", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot"]
 
 [workspace.package]
 version = "1.0.0-alpha.1"

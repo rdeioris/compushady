@@ -1,0 +1,24 @@
+[package]
+name = "compushady-red-screen"
+description = "The red_screen example with glfw and with SDL3 instead of winit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# cargo run -p compushady-red-screen --bin glfw
+# cargo run -p compushady-red-screen --bin sdl
+
+[dependencies]
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu"] }
+
+# Windows and macOS: nothing to install. glfw downloads a prebuilt GLFW; SDL3 is built from
+# source (needs CMake) and linked statically.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+glfw = { version = "0.62", default-features = false, features = ["prebuilt-libs", "raw-window-handle-v0-6"] }
+sdl3 = { version = "0.22", features = ["raw-window-handle", "build-from-source-static"] }
+
+# Linux: the distribution's libraries (X11 and Wayland), e.g. `apt install libglfw3-dev libsdl3-dev`.
+[target.'cfg(target_os = "linux")'.dependencies]
+glfw = { version = "0.62", default-features = false, features = ["raw-window-handle-v0-6", "wayland", "x11"] }
+sdl3 = { version = "0.22", features = ["raw-window-handle"] }
