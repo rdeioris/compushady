@@ -68,12 +68,12 @@ fn lib_names() -> (&'static str, &'static str) {
     }
 }
 
+/// Where DXC may be, in search order: `COMPUSHADY_DXC_PATH`, `COMPUSHADY_LIB_DIR` (the Python
+/// package), next to the executable, the copy downloaded at build time (`dxc-download`
+/// feature), then the system search path (on Windows resolved to files, so each one can be
+/// checked for a `dxil.dll` beside it).
 fn candidates(name: &str) -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Ok(p) = std::env::var("COMPUSHADY_DXC_PATH") {
-        let p = PathBuf::from(p);
-        v.push(if p.is_dir() { p.join(name) } else { p });
-    }
     if let Ok(dir) = std::env::var("COMPUSHADY_LIB_DIR") {
         v.push(PathBuf::from(dir).join(name));
     }
@@ -82,29 +82,62 @@ fn candidates(name: &str) -> Vec<PathBuf> {
             v.push(dir.join(name));
         }
     }
+    if let Some(dir) = option_env!("COMPUSHADY_DXC_BUILD_DIR") {
+        v.push(PathBuf::from(dir).join(name));
+    }
+    if cfg!(windows) {
+        // The loader's own search order, roughly: system directory, current directory, PATH.
+        let mut dirs: Vec<PathBuf> = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32")).into_iter().collect();
+        dirs.extend(std::env::current_dir().ok());
+        dirs.extend(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default());
+        v.extend(dirs.into_iter().map(|d| d.join(name)).filter(|p| p.is_file()));
+    }
     v.push(PathBuf::from(name));
     v
 }
 
 static DXC: OnceLock<std::result::Result<Dxc, String>> = OnceLock::new();
 
+unsafe fn open(path: PathBuf, dxil: &str) -> std::result::Result<Dxc, String> {
+    unsafe {
+        let lib = libloading::Library::new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let create: CreateInstance = *lib.get::<CreateInstance>(b"DxcCreateInstance\0").map_err(|e| format!("{}: {e}", path.display()))?;
+        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let dxil_lib = libloading::Library::new(dir.join(dxil)).or_else(|_| libloading::Library::new(dxil)).ok();
+        let validator_create = dxil_lib.as_ref().and_then(|l| l.get::<CreateInstance>(b"DxcCreateInstance\0").ok().map(|f| *f));
+        Ok(Dxc { _lib: lib, create, _dxil: dxil_lib, validator_create, path })
+    }
+}
+
 fn load() -> Result<&'static Dxc> {
     DXC.get_or_init(|| unsafe {
         let (compiler, dxil) = lib_names();
-        let mut last = String::from("not found");
-        for path in candidates(compiler) {
-            match libloading::Library::new(&path) {
-                Ok(lib) => {
-                    let create: CreateInstance = *lib.get::<CreateInstance>(b"DxcCreateInstance\0").map_err(|e| e.to_string())?;
-                    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                    let dxil_lib = libloading::Library::new(dir.join(dxil)).or_else(|_| libloading::Library::new(dxil)).ok();
-                    let validator_create = dxil_lib.as_ref().and_then(|l| l.get::<CreateInstance>(b"DxcCreateInstance\0").ok().map(|f| *f));
-                    return Ok(Dxc { _lib: lib, create, _dxil: dxil_lib, validator_create, path });
+        // An explicit path is taken as given.
+        if let Ok(p) = std::env::var("COMPUSHADY_DXC_PATH") {
+            let p = PathBuf::from(p);
+            return open(if p.is_dir() { p.join(compiler) } else { p }, dxil).map_err(|e| format!("unable to load dxcompiler from COMPUSHADY_DXC_PATH ({e})"));
+        }
+        let candidates = candidates(compiler);
+        // On Windows a dxcompiler without dxil.dll beside it (the Vulkan SDK ships one) cannot
+        // sign DXIL, which D3D12 needs: prefer one that has it, keep the others as a fallback
+        // (enough for SPIR-V).
+        if cfg!(windows) {
+            for path in candidates.iter().filter(|p| p.parent().is_some_and(|d| d.join(dxil).is_file())) {
+                if let Ok(dxc) = open(path.clone(), dxil) {
+                    return Ok(dxc);
                 }
-                Err(e) => last = format!("{}: {e}", path.display()),
             }
         }
-        Err(format!("unable to load dxcompiler library ({last}); set COMPUSHADY_DXC_PATH"))
+        let mut last = String::from("not found");
+        for path in candidates {
+            match open(path, dxil) {
+                Ok(dxc) => return Ok(dxc),
+                Err(e) => last = e,
+            }
+        }
+        Err(format!(
+            "unable to load dxcompiler library ({last}); set COMPUSHADY_DXC_PATH, or build compushady with the `dxc-download` feature"
+        ))
     })
     .as_ref()
     .map_err(|e| Error::Compiler(e.clone()))
@@ -275,7 +308,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         if output == DxcOutput::Dxil && code.get(0..4) == Some(b"DXBC") && code.get(4..20).is_some_and(|h| h.iter().all(|b| *b == 0)) {
             let (_, dxil) = lib_names();
             return Err(Error::Compiler(format!(
-                "DXC produced unsigned DXIL, which D3D12 rejects: {dxil} (the DXC validator) was not found next to {} or could not sign the shader. Use a DXC release that ships {dxil} and set COMPUSHADY_DXC_PATH to its folder (the DXC in the Vulkan SDK has no {dxil}).",
+                "DXC produced unsigned DXIL, which D3D12 rejects: {dxil} (the DXC validator) was not found next to {} or could not sign the shader. Use a DXC release that ships {dxil} and set COMPUSHADY_DXC_PATH to its folder, or build compushady with the `dxc-download` feature (the DXC in the Vulkan SDK has no {dxil}).",
                 if dxc.path.parent().is_some_and(|p| !p.as_os_str().is_empty()) { dxc.path.display().to_string() } else { format!("{} (found on the library search path)", dxc.path.display()) }
             )));
         }
