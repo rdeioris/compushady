@@ -3,7 +3,12 @@
 //! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation, and every test fails on
 //! a reported synchronization hazard. On Vulkan, enable synchronization validation with
 //! `VK_LAYER_VALIDATE_SYNC=1`, and add `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` or the
-//! layer does not check accesses made through descriptors.
+//! layer does not check accesses made through descriptors. The validation messages are
+//! collected process-wide: run with `--test-threads=1` to attribute a hazard to its test.
+//!
+//! On Vulkan, `two_lists_from_two_threads` does not exercise the submit-time fix-ups (every
+//! list ends with a host barrier that orders everything), and `draw_feeds_dispatch` does not
+//! exercise draw barriers (the render pass's external dependencies already drain).
 use compushady::*;
 
 fn devices() -> Vec<Device> {
@@ -212,6 +217,7 @@ void main() { result[0] = source.Load(int3(16, 16, 0)); }
 #[test]
 fn draw_feeds_dispatch() {
     if !shaders::dxc::available() {
+        eprintln!("DXC not available, skipping");
         return;
     }
     for device in devices() {
@@ -311,6 +317,7 @@ void hit(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { paylo
 #[test]
 fn tlas_build_feeds_ray_query_and_dispatch_rays() {
     if !shaders::dxc::available() {
+        eprintln!("DXC not available, skipping");
         return;
     }
     for device in devices() {
@@ -354,6 +361,65 @@ fn tlas_build_feeds_ray_query_and_dispatch_rays() {
         assert_eq!(read_f32(&device, &second_out), vec![5.0, 7.0, 2.0, 9.0], "{:?}", device.backend());
         if rt.is_some() {
             assert_eq!(read_f32(&device, &rays_out), vec![107.5, -1.0], "{:?}", device.backend());
+        }
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn rebind_while_a_one_shot_dispatch_is_in_flight() {
+    for device in devices() {
+        let a = gpu_u32(&device, &[0; 64]);
+        let b = gpu_u32(&device, &[0; 64]);
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&a], ..Default::default() }).unwrap();
+        // Several dispatches still queued on `a` when the slot changes: none may see `b`.
+        let fences: Vec<Fence> = (0..8).map(|_| inc.dispatch_submit(1, 1, 1, &[]).unwrap()).collect();
+        inc.bind_uav(0, &b).unwrap();
+        let after = inc.dispatch_submit(1, 1, 1, &[]).unwrap();
+        for f in &fences {
+            f.wait().unwrap();
+        }
+        after.wait().unwrap();
+        assert_eq!(read_u32(&device, &a), vec![8; 64], "{:?}", device.backend());
+        assert_eq!(read_u32(&device, &b), vec![1; 64], "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+/// Every texel of slice `slice` (mip 0) of an RGBA8 texture.
+fn slice_texels(device: &Device, texture: &Texture, slice: u32) -> Vec<[u8; 4]> {
+    let rb = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    texture.copy_to(&rb, &CopyRegion { src_slice: slice, ..Default::default() }).unwrap();
+    let (w, h) = (texture.info().width(), texture.info().height());
+    rb.readback2d(texture.row_pitch(), w, h, 4).unwrap()[..(w * h * 4) as usize].chunks(4).map(|c| c.try_into().unwrap()).collect()
+}
+
+#[test]
+fn clear_covers_every_array_layer() {
+    if !shaders::dxc::available() {
+        eprintln!("DXC not available, skipping");
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_slices(3)).unwrap();
+        let vs = shaders::hlsl(TRIANGLE, "vs", "vs_6_0");
+        let ps = shaders::hlsl(TRIANGLE, "ps", "ps_6_0");
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], push_size: 32, ..Default::default() }).unwrap();
+        // One-shot.
+        r.clear([0.0, 1.0, 0.0, 1.0]).unwrap();
+        for slice in 0..3 {
+            assert!(slice_texels(&device, &target, slice).iter().all(|t| *t == [0, 255, 0, 255]), "{:?}: one-shot clear, slice {slice}", device.backend());
+        }
+        // Recorded, after a draw (layer 0) in the same list.
+        let mut list = device.create_command_list().unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push([1.0, 0.0, 0.0, 1.0], 0.5)).unwrap();
+        list.clear(&r, [0.0, 0.0, 1.0, 1.0]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        for slice in 0..3 {
+            assert!(slice_texels(&device, &target, slice).iter().all(|t| *t == [0, 0, 255, 255]), "{:?}: recorded clear, slice {slice}", device.backend());
         }
         no_hazards(&device);
     }
