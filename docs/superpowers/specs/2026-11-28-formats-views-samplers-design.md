@@ -1,6 +1,6 @@
 # Formats, views and samplers
 
-Status: design, awaiting approval. This is step 3 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1, command lists (`2026-11-28-command-lists-design.md`), and step 2, render passes (`2026-11-28-render-passes-design.md`).
+Status: approved by the user 2026-11-28. This is step 3 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1, command lists (`2026-11-28-command-lists-design.md`), and step 2, render passes (`2026-11-28-render-passes-design.md`).
 
 ## 1. Problem
 
