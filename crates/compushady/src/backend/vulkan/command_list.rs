@@ -129,13 +129,13 @@ fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::
     (stages, access)
 }
 
-/// Record the hazards among `barriers`, one `vkCmdPipelineBarrier` per stage pair (images stay
+/// Record the hazards (and read widenings) among `barriers`, one `vkCmdPipelineBarrier` per stage pair (images stay
 /// in GENERAL; transitions alone need nothing). Returns how many barriers were emitted.
 fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[BarrierImpl<'_>]) -> Result<usize> {
     type Group = (vk::PipelineStageFlags, vk::PipelineStageFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>);
     let mut groups: Vec<Group> = Vec::new();
     let mut emitted = 0;
-    for b in barriers.iter().filter(|b| b.hazard()) {
+    for b in barriers.iter().filter(|b| b.hazard() || b.widens()) {
         let (src_stage, src_access) = vk_stage_access(logical, b.before);
         let (dst_stage, dst_access) = vk_stage_access(logical, b.after);
         let index = match groups.iter().position(|g| g.0 == src_stage && g.1 == dst_stage) {
@@ -256,7 +256,7 @@ impl CommandListImpl for VulkanCommandList {
     fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let logical = self.logical.clone();
-        let needs_prefix = full || fixups.iter().any(|b| b.hazard());
+        let needs_prefix = full || fixups.iter().any(|b| b.hazard() || b.widens());
         let mut prefix_result = Ok(0);
         let mut prefix = |d: &ash::Device, cmd: vk::CommandBuffer| {
             if full {

@@ -1,8 +1,9 @@
 //! Command lists with automatic barriers (spec docs/superpowers/specs/2026-11-28-command-lists-design.md §8).
 //!
-//! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation (on Vulkan, also set
-//! `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`), and every
-//! test fails on a reported synchronization hazard.
+//! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation, and every test fails on
+//! a reported synchronization hazard. On Vulkan, enable synchronization validation with
+//! `VK_LAYER_VALIDATE_SYNC=1`, and add `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` or the
+//! layer does not check accesses made through descriptors.
 use compushady::*;
 
 fn devices() -> Vec<Device> {

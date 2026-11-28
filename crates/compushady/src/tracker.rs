@@ -80,6 +80,13 @@ pub(crate) fn hazard(before: State, after: State) -> bool {
     before.dirty || (before.access != Access::Common && (before.access.writes() || after.access.writes()))
 }
 
+/// A read after a read in other stages or with another access: no hazard of its own, but the
+/// last write must also be made visible to the new stages (Vulkan stage masks). Backends that
+/// track states rather than stages skip it.
+pub(crate) fn widens(before: State, after: State) -> bool {
+    !before.dirty && before.access != Access::Common && !before.access.writes() && !after.access.writes()
+}
+
 impl Barrier {
     /// The second use must wait for the first (memory and execution dependency).
     pub fn hazard(&self) -> bool {
@@ -133,7 +140,10 @@ impl Entry {
 /// `next` after `prev`: the new state and the barrier between them, if one is needed.
 fn step(key: ResourceKey, sub: Sub, prev: State, next: State) -> (State, Option<Barrier>) {
     if !prev.dirty && prev.access == next.access && !next.access.writes() {
-        return (State { stages: prev.stages.union(next.stages), ..prev }, None);
+        let merged = State { stages: prev.stages.union(next.stages), ..prev };
+        // New stages: the last write must reach them too (see `widens`).
+        let barrier = (merged != prev).then_some(Barrier { key, sub, before: prev, after: next });
+        return (merged, barrier);
     }
     (next, Some(Barrier { key, sub, before: prev, after: next }))
 }
@@ -467,7 +477,12 @@ mod tests {
     fn reads_of_the_same_kind_merge_stages() {
         let mut t = ListTracker::new();
         t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
-        assert!(t.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
+        // New stages: a widening (the last write must reach them), not a hazard.
+        let w = t.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]).barriers;
+        assert_eq!(w.len(), 1);
+        assert!(!w[0].hazard() && !w[0].is_transition() && widens(w[0].before, w[0].after));
+        // Stages already covered: nothing.
+        assert!(t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]).barriers.is_empty());
         let b = t.record(&[u(1, Access::Storage, Stages::COMPUTE)]).barriers;
         assert_eq!(b[0].before.stages, Stages::COMPUTE.union(Stages::GRAPHICS));
     }
@@ -499,6 +514,9 @@ mod tests {
         let b = t.record(&[whole(Access::ShaderRead, Stages::COMPUTE)]).barriers;
         assert_eq!(b.len(), 1, "only mip 1 changed");
         assert_eq!(b[0].sub, Sub::Mip(1));
+        // New stages for the whole texture: a widening, not a hazard.
+        let w = t.record(&[whole(Access::ShaderRead, Stages::GRAPHICS)]).barriers;
+        assert!(w.len() == 1 && !w[0].hazard() && w[0].sub == Sub::Whole);
         assert!(t.record(&[whole(Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
     }
 

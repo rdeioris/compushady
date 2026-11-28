@@ -204,6 +204,11 @@ impl BarrierImpl<'_> {
     pub fn hazard(&self) -> bool {
         crate::tracker::hazard(self.before, self.after)
     }
+    /// A read after reads in other stages or with another access: backends with stage masks
+    /// extend the visibility of the last write to the new stages (see `tracker::widens`).
+    pub fn widens(&self) -> bool {
+        crate::tracker::widens(self.before, self.after)
+    }
 }
 
 pub trait CommandListImpl: Send {
