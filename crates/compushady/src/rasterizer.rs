@@ -85,7 +85,7 @@ impl<'a> DrawIndirect<'a> {
         Self { args, offset, draw_count, stride, count: None }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         validate_indirect(self.args, self.offset, self.draw_count, self.stride, self.count, DRAW_INDIRECT_ARGS_SIZE)
     }
 }
@@ -146,18 +146,20 @@ impl<'a> DispatchMeshIndirect<'a> {
 
 /// A graphics pipeline with its targets and bound resources.
 pub struct Rasterizer {
-    inner: Arc<dyn RasterizerImpl>,
+    pub(crate) inner: Arc<dyn RasterizerImpl>,
     push_size: u32,
+    /// Bindless slots per class (0: classic binding).
+    pub(crate) bindless: u32,
     bindings: Mutex<BindingTable>,
-    /// Render and depth targets (kept alive).
-    _targets: Vec<Arc<dyn ResourceImpl>>,
-    _samplers: Vec<Arc<dyn SamplerImpl>>,
+    /// Render targets, then the depth target if `depth` (kept alive, tracked by command lists).
+    targets: Vec<Arc<dyn ResourceImpl>>,
+    depth: bool,
+    pub(crate) _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
     /// Mesh pipelines: the device's limits.
     mesh: Option<crate::MeshShaderLimits>,
-    heap: Option<crate::DescriptorHeap>,
-    #[allow(dead_code)]
-    device: Device,
+    pub(crate) heap: Option<crate::DescriptorHeap>,
+    pub(crate) device: Device,
 }
 
 impl Device {
@@ -281,13 +283,16 @@ impl Device {
             },
         )?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
+        let depth = dsv.is_some();
         let mut targets = rtv;
         targets.extend(dsv);
         Ok(Rasterizer {
             inner,
             push_size: desc.push_size,
+            bindless: desc.bindless,
             bindings: Mutex::new(bindings),
-            _targets: targets,
+            targets,
+            depth,
             _samplers: samplers,
             reflection: lists.reflection,
             mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
@@ -304,14 +309,30 @@ impl Rasterizer {
         }
     }
 
-    fn check_push(&self, push: &[u8]) -> Result<()> {
+    /// Render targets and the depth target.
+    pub(crate) fn targets(&self) -> (&[Arc<dyn ResourceImpl>], Option<&Arc<dyn ResourceImpl>>) {
+        if self.depth {
+            let (rtv, dsv) = self.targets.split_at(self.targets.len() - 1);
+            (rtv, dsv.first())
+        } else {
+            (&self.targets, None)
+        }
+    }
+
+    /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
+    pub(crate) fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
+        let table = self.bindings.lock().unwrap();
+        (self.inner.snapshot(), table.clone())
+    }
+
+    pub(crate) fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
         }
         Ok(())
     }
 
-    fn check_vertex(&self) -> Result<()> {
+    pub(crate) fn check_vertex(&self) -> Result<()> {
         if self.mesh.is_some() {
             return Err(Error::Value("this Rasterizer has a mesh shader: draw with dispatch_mesh".into()));
         }
@@ -333,8 +354,8 @@ impl Rasterizer {
         finish(self.dispatch_mesh_submit(x, y, z, push)?)
     }
 
-    /// Queue a mesh dispatch without waiting.
-    pub fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+    /// Validate a mesh dispatch (one-shot and command list).
+    pub(crate) fn check_mesh(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         let limits = self.mesh_limits()?;
         self.check_push(push)?;
         let d = limits.max_groups_per_dimension;
@@ -344,6 +365,30 @@ impl Rasterizer {
                 d[0], d[1], d[2], limits.max_groups_total
             )));
         }
+        Ok(())
+    }
+
+    /// Validate indirect mesh dispatches (one-shot and command list).
+    pub(crate) fn check_mesh_indirect(&self, indirect: &DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
+        let limits = self.mesh_limits()?;
+        self.check_push(push)?;
+        validate_indirect(indirect.args, indirect.offset, indirect.draw_count, indirect.stride, indirect.count, DISPATCH_MESH_ARGS_SIZE)?;
+        if indirect.count.is_some() && !limits.indirect_count {
+            return Err(Error::Unsupported("indirect mesh dispatch counts on this device".into()));
+        }
+        Ok(())
+    }
+
+    /// Validate indirect draws (one-shot and command list).
+    pub(crate) fn check_draw_indirect(&self, indirect: &DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        self.check_vertex()?;
+        self.check_push(push)?;
+        indirect.validate()
+    }
+
+    /// Queue a mesh dispatch without waiting.
+    pub fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        self.check_mesh(x, y, z, push)?;
         let fence = self.inner.dispatch_mesh_submit(x, y, z, push)?;
         Ok(Fence::new(fence, self.keep()))
     }
@@ -360,12 +405,7 @@ impl Rasterizer {
 
     /// Queue indirect mesh dispatches without waiting.
     pub fn dispatch_mesh_indirect_submit(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<Fence> {
-        let limits = self.mesh_limits()?;
-        self.check_push(push)?;
-        validate_indirect(indirect.args, indirect.offset, indirect.draw_count, indirect.stride, indirect.count, DISPATCH_MESH_ARGS_SIZE)?;
-        if indirect.count.is_some() && !limits.indirect_count {
-            return Err(Error::Unsupported("indirect mesh dispatch counts on this device".into()));
-        }
+        self.check_mesh_indirect(&indirect, push)?;
         let fence = self.inner.dispatch_mesh_indirect_submit(
             indirect.args.backend_impl().as_ref(),
             indirect.offset,
@@ -389,7 +429,7 @@ impl Rasterizer {
 
     fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
         let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
-        v.extend(self._targets.iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v.extend(self.targets.iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         v.extend(self.bindings.lock().unwrap().iter().map(|(_, _, r)| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         v.extend(self._samplers.iter().map(|s| Arc::new(s.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         v
@@ -422,9 +462,7 @@ impl Rasterizer {
 
     /// Queue an indirect draw without waiting.
     pub fn draw_indirect_submit(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<Fence> {
-        self.check_vertex()?;
-        self.check_push(push)?;
-        indirect.validate()?;
+        self.check_draw_indirect(&indirect, push)?;
         let fence = self.inner.draw_indirect_submit(
             indirect.args.backend_impl().as_ref(),
             indirect.offset,
@@ -476,8 +514,10 @@ impl Rasterizer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        // Under the table lock, so that a snapshot sees the backend and the table agree.
+        let mut table = self.bindings.lock().unwrap();
         self.inner.bind(class, index, r.backend_impl())?;
-        self.bindings.lock().unwrap().set(class, index, r.backend_impl().clone());
+        table.set(class, index, r.backend_impl().clone());
         Ok(())
     }
 }

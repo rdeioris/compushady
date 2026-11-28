@@ -87,14 +87,13 @@ impl Default for RayTracerDesc<'_> {
 
 /// A ray tracing pipeline with its shader binding table and bound resources.
 pub struct RayTracer {
-    inner: Arc<dyn RayTracerImpl>,
+    pub(crate) inner: Arc<dyn RayTracerImpl>,
     push_size: u32,
     bindings: Mutex<BindingTable>,
-    _samplers: Vec<Arc<dyn SamplerImpl>>,
+    pub(crate) _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
-    heap: Option<crate::DescriptorHeap>,
-    #[allow(dead_code)]
-    device: Device,
+    pub(crate) heap: Option<crate::DescriptorHeap>,
+    pub(crate) device: Device,
 }
 
 impl Device {
@@ -178,6 +177,19 @@ impl RayTracer {
         v
     }
 
+    pub(crate) fn check_push(&self, push: &[u8]) -> Result<()> {
+        if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
+            return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
+        }
+        Ok(())
+    }
+
+    /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
+    pub(crate) fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
+        let table = self.bindings.lock().unwrap();
+        (self.inner.snapshot(), table.clone())
+    }
+
     /// Launch `x * y * z` rays (one ray generation invocation each) and wait.
     pub fn dispatch_rays(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.dispatch_rays_submit(x, y, z, push)?.wait()
@@ -185,9 +197,7 @@ impl RayTracer {
 
     /// Queue `dispatch_rays` without waiting.
     pub fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
-        if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
-            return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
-        }
+        self.check_push(push)?;
         let fence = self.inner.dispatch_rays_submit(x, y, z, push)?;
         self.track(&fence);
         Ok(Fence::new(fence, self.keep()))
@@ -215,8 +225,10 @@ impl RayTracer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        // Under the table lock, so that a snapshot sees the backend and the table agree.
+        let mut table = self.bindings.lock().unwrap();
         self.inner.bind(class, index, r.backend_impl())?;
-        self.bindings.lock().unwrap().set(class, index, r.backend_impl().clone());
+        table.set(class, index, r.backend_impl().clone());
         Ok(())
     }
 }

@@ -20,6 +20,7 @@ struct ReadmeDoctests;
 
 pub mod backend;
 mod bindings;
+mod command_list;
 mod copy;
 mod error;
 mod fence;
@@ -31,10 +32,12 @@ pub mod shaders;
 mod tracker;
 mod types;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
 use bindings::BindingTable;
+pub use command_list::CommandList;
+use tracker::DeviceState;
 use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
 pub use raw_window_handle;
 pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
@@ -51,6 +54,34 @@ pub use types::*;
 #[derive(Clone)]
 pub struct Device {
     inner: Arc<dyn DeviceImpl>,
+    /// What the submitted command lists left each resource in (automatic barriers). Locked
+    /// across a submission, which orders submissions with their state updates.
+    state: Arc<Mutex<DeviceState>>,
+}
+
+/// The tracker key of a resource: the address of its backend object.
+pub(crate) fn resource_key(r: &Arc<dyn ResourceImpl>) -> usize {
+    Arc::as_ptr(r) as *const () as usize
+}
+
+/// Forgets the tracked state of a resource when its backend object is freed, so that a later
+/// allocation at the same address does not inherit it. Shared by the clones of a handle.
+struct TrackGuard {
+    key: usize,
+    resource: Weak<dyn ResourceImpl>,
+    state: Weak<Mutex<DeviceState>>,
+}
+
+impl Drop for TrackGuard {
+    fn drop(&mut self) {
+        // Pipelines, fences or lists may still hold the object: then its state stays (a new
+        // resource at the same address resets it at creation instead).
+        if self.resource.strong_count() == 0 {
+            if let Some(state) = self.state.upgrade() {
+                state.lock().unwrap_or_else(|e| e.into_inner()).forget(self.key);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Device {
@@ -66,7 +97,23 @@ impl Device {
     }
 
     pub fn discover_with(kind: BackendKind, options: BackendOptions) -> Result<Vec<Device>> {
-        Ok(backend::discover(kind, options)?.into_iter().map(|inner| Device { inner }).collect())
+        Ok(backend::discover(kind, options)?.into_iter().map(Device::wrap).collect())
+    }
+
+    fn wrap(inner: Arc<dyn DeviceImpl>) -> Device {
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())) }
+    }
+
+    /// Both handles are the same device.
+    pub(crate) fn same(&self, other: &Device) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// A new resource: drop any state left at its address, and forget it once it is freed.
+    fn track(&self, inner: &Arc<dyn ResourceImpl>) -> Arc<TrackGuard> {
+        let key = resource_key(inner);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).forget(key);
+        Arc::new(TrackGuard { key, resource: Arc::downgrade(inner), state: Arc::downgrade(&self.state) })
     }
 
     /// Open the best device of a backend without blocking: the only way to get a device in a
@@ -78,7 +125,7 @@ impl Device {
     pub async fn request_async_with(kind: BackendKind, options: BackendOptions) -> Result<Device> {
         #[cfg(feature = "wgpu")]
         if kind == BackendKind::Wgpu {
-            return Ok(Device { inner: backend::wgpu::request(options).await? });
+            return Ok(Device::wrap(backend::wgpu::request(options).await?));
         }
         Self::pick_best(Self::discover_with(kind, options)?)
     }
@@ -141,7 +188,8 @@ impl Device {
             }
         }
         let inner = self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
-        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone() })
+        let tracked = Some(self.track(&inner));
+        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone(), _tracked: tracked })
     }
 
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture> {
@@ -181,7 +229,8 @@ impl Device {
             }
         }
         let inner = self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
-        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone() })
+        let tracked = Some(self.track(&inner));
+        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone(), _tracked: tracked })
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
@@ -225,7 +274,16 @@ impl Device {
             },
         )?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
-        Ok(Compute { inner, push_size: desc.push_size, bindings: Mutex::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
+        Ok(Compute {
+            inner,
+            push_size: desc.push_size,
+            bindless: desc.bindless,
+            bindings: Mutex::new(bindings),
+            _samplers: samplers,
+            reflection: lists.reflection,
+            heap: desc.heap.cloned(),
+            device: self.clone(),
+        })
     }
 }
 
@@ -278,12 +336,30 @@ pub enum BlasGeometry<'a> {
     Aabbs { aabbs: &'a Buffer, offset: u64, stride: u32, count: u32 },
 }
 
+/// The backend view of BLAS geometry.
+pub(crate) fn blas_geometry_impl<'a>(geometry: &[BlasGeometry<'a>]) -> Vec<backend::BlasGeometryImpl<'a>> {
+    geometry
+        .iter()
+        .map(|g| match *g {
+            BlasGeometry::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count } => backend::BlasGeometryImpl::Triangles {
+                vertices: vertices.inner.as_ref(),
+                vertex_offset,
+                vertex_stride,
+                vertex_count,
+                indices: indices.map(|i| i.inner.as_ref()),
+                index_count,
+            },
+            BlasGeometry::Aabbs { aabbs, offset, stride, count } => backend::BlasGeometryImpl::Aabbs { aabbs: aabbs.inner.as_ref(), offset, stride, count },
+        })
+        .collect()
+}
+
 /// Bottom level acceleration structure: geometry, built once.
 #[derive(Clone)]
 pub struct Blas {
     inner: Arc<dyn ResourceImpl>,
-    #[allow(dead_code)]
     device: Device,
+    _tracked: Arc<TrackGuard>,
 }
 
 /// An instance of a [`Blas`] in a [`Tlas`].
@@ -315,7 +391,6 @@ impl<'a> TlasInstance<'a> {
 pub struct Tlas {
     resource: Resource,
     max_instances: u32,
-    #[allow(dead_code)]
     device: Device,
 }
 
@@ -330,14 +405,19 @@ impl Tlas {
     }
 
     pub fn build(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
+        let list = self.instances_impl(instances)?;
+        self.resource.inner.build_tlas(&list)
+    }
+
+    /// Check `instances` and convert them for the backend (one-shot and command list builds).
+    pub(crate) fn instances_impl<'a>(&self, instances: &[TlasInstance<'a>]) -> Result<Vec<backend::TlasInstanceImpl<'a>>> {
         if instances.len() as u32 > self.max_instances {
             return Err(Error::Value(format!("{} instances, the TLAS holds at most {}", instances.len(), self.max_instances)));
         }
-        let list: Vec<backend::TlasInstanceImpl<'_>> = instances
+        Ok(instances
             .iter()
             .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, hit_group: i.hit_group & 0xff_ffff, opaque: false })
-            .collect();
-        self.resource.inner.build_tlas(&list)
+            .collect())
     }
 }
 
@@ -346,28 +426,18 @@ impl Device {
         if geometry.is_empty() {
             return Err(Error::Value("a BLAS needs at least one geometry".into()));
         }
-        let list: Vec<backend::BlasGeometryImpl<'_>> = geometry
-            .iter()
-            .map(|g| match *g {
-                BlasGeometry::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count } => backend::BlasGeometryImpl::Triangles {
-                    vertices: vertices.inner.as_ref(),
-                    vertex_offset,
-                    vertex_stride,
-                    vertex_count,
-                    indices: indices.map(|i| i.inner.as_ref()),
-                    index_count,
-                },
-                BlasGeometry::Aabbs { aabbs, offset, stride, count } => backend::BlasGeometryImpl::Aabbs { aabbs: aabbs.inner.as_ref(), offset, stride, count },
-            })
-            .collect();
-        Ok(Blas { inner: self.inner.create_blas(&list)?, device: self.clone() })
+        let inner = self.inner.create_blas(&blas_geometry_impl(geometry))?;
+        let tracked = self.track(&inner);
+        Ok(Blas { inner, device: self.clone(), _tracked: tracked })
     }
 
     pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
         if max_instances == 0 {
             return Err(Error::Value("a TLAS needs room for at least one instance".into()));
         }
-        Ok(Tlas { resource: Resource { inner: self.inner.create_tlas(max_instances)?, _heap: None, device: self.clone() }, max_instances, device: self.clone() })
+        let inner = self.inner.create_tlas(max_instances)?;
+        let tracked = Some(self.track(&inner));
+        Ok(Tlas { resource: Resource { inner, _heap: None, device: self.clone(), _tracked: tracked }, max_instances, device: self.clone() })
     }
 }
 
@@ -420,8 +490,9 @@ impl Heap {
 pub struct Resource {
     inner: Arc<dyn ResourceImpl>,
     _heap: Option<Heap>,
-    #[allow(dead_code)]
     device: Device,
+    /// Declared after `inner`, so the guard sees whether this was the last handle on the object.
+    _tracked: Option<Arc<TrackGuard>>,
 }
 
 /// Buffers and textures share one type; these aliases document intent.
@@ -560,23 +631,25 @@ impl Resource {
 
     /// GPU copy to another resource (buffer↔buffer, buffer↔texture, texture↔texture).
     pub fn copy_to(&self, dst: &Resource, region: &CopyRegion) -> Result<()> {
+        let resolved = self.check_copy(dst, region)?;
+        self.inner.copy_to(dst.inner.as_ref(), &resolved)
+    }
+
+    /// Validate a copy to `dst` (one-shot and command list copies).
+    pub(crate) fn check_copy(&self, dst: &Resource, region: &CopyRegion) -> Result<ResolvedCopy> {
         if self.inner.is_acceleration_structure() || dst.inner.is_acceleration_structure() {
             return Err(Error::Value("acceleration structures cannot be copied".into()));
         }
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("mip views cannot be copied: copy the texture with src_mip/dst_mip".into()));
         }
-        let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
-        self.inner.copy_to(dst.inner.as_ref(), &resolved)
+        resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)
     }
 
     /// Queue a GPU copy without waiting: the returned [`Fence`] completes when it is done
     /// (and keeps both resources alive until then).
     pub fn copy_to_submit(&self, dst: &Resource, region: &CopyRegion) -> Result<Fence> {
-        if self.inner.is_view() || dst.inner.is_view() {
-            return Err(Error::Value("mip views cannot be copied: copy the texture with src_mip/dst_mip".into()));
-        }
-        let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
+        let resolved = self.check_copy(dst, region)?;
         let fence = self.inner.copy_to_submit(dst.inner.as_ref(), &resolved)?;
         Ok(Fence::new(fence, vec![keep(self.inner.clone()), keep(dst.inner.clone())]))
     }
@@ -615,7 +688,8 @@ impl Resource {
         if mip >= self.mips() {
             return Err(Error::Value(format!("invalid mip level {mip} (the texture has {})", self.mips())));
         }
-        Ok(Resource { inner: self.inner.mip_view(&self.inner, mip)?, _heap: self._heap.clone(), device: self.device.clone() })
+        // A view is tracked through its texture (`view_of`): no guard of its own.
+        Ok(Resource { inner: self.inner.mip_view(&self.inner, mip)?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None })
     }
 
     /// Map (or unmap) many tiles of a sparse resource in one queue operation and wait. GPU
@@ -724,12 +798,13 @@ pub(crate) fn named_slot(reflection: &Option<Arc<shaders::Reflection>>, name: &s
 pub struct Compute {
     inner: Arc<dyn ComputeImpl>,
     push_size: u32,
+    /// Bindless slots per class (0: classic binding).
+    bindless: u32,
     bindings: Mutex<BindingTable>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<shaders::Reflection>>,
     /// The descriptor heap the pipeline reads from (kept alive, told about submitted work).
     heap: Option<DescriptorHeap>,
-    #[allow(dead_code)]
     device: Device,
 }
 
@@ -757,12 +832,23 @@ impl Compute {
         self.inner.dispatch(x, y, z, push)
     }
 
-    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
-    pub fn dispatch_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+    fn check_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         self.check_push(push)?;
         if !args.info().is_buffer() || offset + 12 > args.size() {
             return Err(Error::Value("invalid indirect buffer or offset".into()));
         }
+        Ok(())
+    }
+
+    /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
+    fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
+        let table = self.bindings.lock().unwrap();
+        (self.inner.snapshot(), table.clone())
+    }
+
+    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
+    pub fn dispatch_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        self.check_indirect(args, offset, push)?;
         self.inner.dispatch_indirect(args.inner.as_ref(), offset, push)
     }
 
@@ -781,10 +867,7 @@ impl Compute {
 
     /// Queue an indirect dispatch without waiting.
     pub fn dispatch_indirect_submit(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<Fence> {
-        self.check_push(push)?;
-        if !args.info().is_buffer() || offset + 12 > args.size() {
-            return Err(Error::Value("invalid indirect buffer or offset".into()));
-        }
+        self.check_indirect(args, offset, push)?;
         let fence = self.inner.dispatch_indirect_submit(args.inner.as_ref(), offset, push)?;
         self.track(&fence);
         let mut keep_list = self.keep();
@@ -822,8 +905,10 @@ impl Compute {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        // Under the table lock, so that a snapshot sees the backend and the table agree.
+        let mut table = self.bindings.lock().unwrap();
         self.inner.bind(class, index, &r.inner)?;
-        self.bindings.lock().unwrap().set(class, index, r.inner.clone());
+        table.set(class, index, r.inner.clone());
         Ok(())
     }
 }
