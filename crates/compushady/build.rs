@@ -3,7 +3,7 @@
 //!
 //! DXC is too big for crates.io (each platform is 10-18 MB compressed), so it comes from the
 //! compushady GitHub release `dxc-<version>`: Microsoft's official libraries for Windows, and
-//! builds of the same tag for Linux (manylinux_2_28: glibc 2.28+) and macOS (universal, 11+),
+//! builds of the same tag for Linux x86_64 and aarch64 (manylinux_2_28: glibc 2.28+) and macOS (universal, 11+),
 //! which Microsoft does not publish. Archives are checked against the SHA-256 digests below.
 //!
 //! The libraries land in `<target>/<profile>/.compushady-dxc/<version>/<platform>/`, whose path
@@ -33,6 +33,7 @@ mod dxc {
         ("windows-x64", "5103b5cb44c55ab1209398c192ac230c58e3f60f60cd62c6eabdafa292786a7b", &["dxcompiler.dll", "dxil.dll"]),
         ("windows-arm64", "a707f032ef0b8aa850b59db5e884f9cb83730472d209170cc693877bc485858f", &["dxcompiler.dll", "dxil.dll"]),
         ("linux-x64", "fc544b873b36150a60bf0960c46abce37c8e1bb9f53b12a1b40ed78456c5903e", &["libdxcompiler.so"]),
+        ("linux-arm64", "a719aef3d1f06f0a082e66cc6c9b8b5f5695afa5432b002ec719f9b2a5a3edc4", &["libdxcompiler.so"]),
         ("macos-universal", "e0967c3f7155599a482c7eb2771e57427e12c96f3b9867275951b6b4826650a4", &["libdxcompiler.dylib"]),
     ];
 
@@ -47,6 +48,7 @@ mod dxc {
             ("windows", "x86_64") => Some("windows-x64"),
             ("windows", "aarch64") => Some("windows-arm64"),
             ("linux", "x86_64") => Some("linux-x64"),
+            ("linux", "aarch64") => Some("linux-arm64"),
             ("macos", _) => Some("macos-universal"),
             _ => None,
         }
@@ -100,7 +102,7 @@ mod dxc {
         if std::env::var_os("DOCS_RS").is_some() || std::env::var("COMPUSHADY_DXC_DOWNLOAD").is_ok_and(|v| v == "0") {
             return;
         }
-        // Other targets (Android, iOS, wasm, Linux aarch64...) have no archive. The feature is
+        // Other targets (Android, iOS, wasm...) have no archive. The feature is
         // on by default, so say nothing: DXC is searched at run time as usual.
         let Some(platform) = platform() else {
             return;

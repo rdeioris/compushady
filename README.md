@@ -739,7 +739,7 @@ compushady = "1.0.0-alpha.2"
 ```
 
 DXC is too big to ship inside a crate, so HLSL needs it at run time. The `dxc-download` feature,
-on by default, fetches it at build time for Windows (x64, arm64), Linux x86_64 and macOS, from the compushady
+on by default, fetches it at build time for Windows (x64, arm64), Linux (x86_64, aarch64) and macOS, from the compushady
 GitHub releases, verified by SHA-256. The libraries are copied next to your binaries in
 `target/<profile>/`, ready to ship with them. `COMPUSHADY_DXC_DOWNLOAD=0` (or an offline build)
 skips the download: then point `COMPUSHADY_DXC_PATH` at a DXC release that includes `dxil.dll`.

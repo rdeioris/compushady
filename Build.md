@@ -72,6 +72,7 @@ plus their license files and `VERSION`.
 * `windows-x64`, `windows-arm64`: `python scripts/fetch_dxc.py windows-x64 windows-arm64`, then
   pack `third_party/dxc/<platform>/` (Microsoft's official `dxcompiler.dll` + `dxil.dll`)
 * `linux-x64`: the manylinux_2_28 build from `python scripts/release.py dxc --only linux`
+* `linux-arm64`: the manylinux_2_28 build from `python scripts/release.py dxc --only linux-arm64`
 * `macos-universal`: the universal build from `python scripts/release.py dxc --only macos`
 
 ```

@@ -19,7 +19,7 @@ compushady = "1.0.0-alpha.2"
 ```
 
 The version must be written in full: Cargo never picks a pre-release on its own. On Windows,
-Linux x86_64 and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#shaders)).
+Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#shaders)).
 
 ## Features
 
@@ -206,7 +206,7 @@ compiles it for the device:
 * **HLSL** goes through Microsoft's DXC (DXIL for D3D12, SPIR-V for Vulkan and wgpu, then MSL for
   Metal). DXC is a native library loaded at run time, and it is too big to ship inside a crate.
   * The `dxc-download` feature (on by default) fetches it at build time from the compushady
-    GitHub releases, with a SHA-256 check, for Windows (x64, arm64), Linux x86_64 and macOS.
+    GitHub releases, with a SHA-256 check, for Windows (x64, arm64), Linux (x86_64, aarch64) and macOS.
     The libraries are copied next to your binaries in `target/<profile>/`, ready to ship with
     them. It needs `curl` and `tar`, which Windows 10+, macOS and Linux have.
   * The download is skipped offline, on docs.rs, with `COMPUSHADY_DXC_DOWNLOAD=0`, or on other
