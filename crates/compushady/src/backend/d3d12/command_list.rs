@@ -16,6 +16,14 @@
 //! - Upload (GENERIC_READ) and Readback (COPY_DEST) resources and acceleration structures
 //!   (RAYTRACING_ACCELERATION_STRUCTURE) never change state; acceleration structures get UAV
 //!   barriers between builds and their uses.
+//!
+//! Heap and bindless pipelines reach resources the list cannot see, which D3D12 promotes from
+//! COMMON as they are used: the list is cut into segments around each such operation, each
+//! segment in an ExecuteCommandLists of its own. Buffers and simultaneous-access textures are
+//! COMMON when the operation starts (implicit promotion works whatever it accesses), and again
+//! after it (whatever it promoted them to decays), so the barriers that follow start from a
+//! known state. Each segment has its own prefix, from COMMON to the state the segment starts
+//! from; the submit-time fix-ups go in the first one.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -29,6 +37,7 @@ use super::compute::{D3d12BindingVersion, D3d12Compute};
 use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
 use super::{D3d12Fence, ListPair, Logical};
+use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
 use crate::tracker::{Access, State, Sub};
 use crate::types::HeapType;
@@ -79,10 +88,20 @@ impl Decaying {
     }
 }
 
+/// A segment of a list closed by a heap or bindless operation (see the module comment).
+struct Segment {
+    list: ListPair,
+    decaying: HashMap<usize, Decaying>,
+}
+
 pub(crate) struct D3d12CommandList {
     logical: Arc<Logical>,
-    /// `None` once submitted.
+    /// The current segment; `None` once submitted.
     list: Option<ListPair>,
+    /// Earlier segments, in order.
+    done: Vec<Segment>,
+    /// The current segment holds commands or barriers.
+    content: bool,
     barriers_emitted: usize,
     /// Binding versions the list recorded, stamped with the submission's fence value.
     versions: Vec<Arc<D3d12BindingVersion>>,
@@ -90,7 +109,8 @@ pub(crate) struct D3d12CommandList {
     keep: Vec<IUnknown>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingBlases>,
-    /// Buffers and simultaneous-access textures the list's barriers touched, by resource.
+    /// Buffers and simultaneous-access textures the current segment's barriers touched, by
+    /// resource.
     decaying: HashMap<usize, Decaying>,
 }
 
@@ -99,7 +119,7 @@ unsafe impl Send for D3d12CommandList {}
 impl D3d12CommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
-        Ok(Self { logical, list: Some(list), barriers_emitted: 0, versions: Vec::new(), keep: Vec::new(), tlas_builds: Vec::new(), decaying: HashMap::new() })
+        Ok(Self { logical, list: Some(list), done: Vec::new(), content: false, barriers_emitted: 0, versions: Vec::new(), keep: Vec::new(), tlas_builds: Vec::new(), decaying: HashMap::new() })
     }
 
     fn list(&self) -> Result<ID3D12GraphicsCommandList> {
@@ -116,6 +136,57 @@ impl D3d12CommandList {
         if !barriers.is_empty() {
             unsafe { list.ResourceBarrier(barriers) };
             self.barriers_emitted += barriers.len();
+            self.content = true;
+        }
+    }
+
+    /// Close the current segment and start another.
+    fn split(&mut self) -> Result<()> {
+        let next = self.logical.begin_list()?;
+        let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
+        self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
+        self.content = false;
+        Ok(())
+    }
+
+    /// Before a pipeline operation: its binding version, whether it reaches untracked resources
+    /// (then it starts a segment: one before it, if any, ends; the first segment always ends, so
+    /// that the submit-time fix-ups run before it), and the list to record into.
+    fn begin_op(&mut self, p: &dyn Any, bindings: &RecordedBindings) -> Result<(Arc<D3d12BindingVersion>, bool, ID3D12GraphicsCommandList)> {
+        let v = self.version(bindings)?;
+        let untracked = compute(p)?.reaches_untracked(&v);
+        if untracked && (self.content || self.done.is_empty()) {
+            self.split()?;
+        }
+        Ok((v, untracked, self.list()?))
+    }
+
+    /// The prefix of a segment: from COMMON to the state each mip of `decaying` starts from in
+    /// it (`targets`: the fix-ups' states, first segment only), with UAV barriers on the dirty.
+    fn prefix(mut targets: HashMap<usize, Decaying>, decaying: &HashMap<usize, Decaying>, prefix: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        for (k, d) in decaying {
+            let t = targets.entry(*k).or_insert_with(|| d.fresh());
+            for (target, first) in t.first.iter_mut().zip(&d.first) {
+                if target.is_none() {
+                    *target = *first;
+                }
+            }
+        }
+        for d in targets.values() {
+            let uniform = d.first.iter().all(|s| *s == d.first[0]);
+            match d.first[0] {
+                Some(s) if uniform => transitions(prefix, &d.resource, Sub::Whole, d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, s),
+                _ => {
+                    for (m, s) in d.first.iter().enumerate() {
+                        if let Some(s) = s {
+                            transitions(prefix, &d.resource, Sub::Mip(m as u32), d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, *s);
+                        }
+                    }
+                }
+            }
+            if d.dirty {
+                prefix.push(uav_barrier(Some(&d.resource)));
+            }
         }
     }
 
@@ -181,9 +252,12 @@ impl D3d12CommandList {
 
 impl Drop for D3d12CommandList {
     fn drop(&mut self) {
-        // Dropped unsubmitted: nothing ran, the list goes back to the pool.
+        // Dropped unsubmitted: nothing ran, the lists go back to the pool.
         if let Some(list) = self.list.take() {
             self.logical.release_list(list);
+        }
+        for segment in self.done.drain(..) {
+            self.logical.release_list(segment.list);
         }
     }
 }
@@ -229,6 +303,8 @@ fn state(s: State, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::Indirect => D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         Access::CopySrc => D3D12_RESOURCE_STATE_COPY_SOURCE,
         Access::CopyDst => D3D12_RESOURCE_STATE_COPY_DEST,
+        // The copy moves its source subresource to COPY_SOURCE around itself (see `record`).
+        Access::CopyWithin => D3D12_RESOURCE_STATE_COPY_DEST,
         Access::ColorTarget => D3D12_RESOURCE_STATE_RENDER_TARGET,
         Access::DepthTarget => D3D12_RESOURCE_STATE_DEPTH_WRITE,
         Access::Common => D3D12_RESOURCE_STATE_COMMON,
@@ -311,51 +387,44 @@ impl CommandListImpl for D3d12CommandList {
     }
 
     fn full_barrier(&mut self) -> Result<()> {
+        // Resource states around heap and bindless operations are the segments' business (see
+        // the module comment): this orders the memory accesses.
         let list = self.list()?;
-        // What follows may reach resources through descriptor heaps, in whatever state the
-        // access needs: decaying resources this list moved go back to COMMON, from which D3D12
-        // promotes them on access. (Mips the list never moved are still in the state its
-        // fix-ups give them, which its later barriers start from.)
-        let mut out = Vec::new();
-        for d in self.decaying.values_mut() {
-            for m in 0..d.mips {
-                if let Some(s) = d.current[m as usize].filter(|s| *s != D3D12_RESOURCE_STATE_COMMON) {
-                    transitions(&mut out, &d.resource, Sub::Mip(m), d.mips, d.slices, s, D3D12_RESOURCE_STATE_COMMON);
-                    d.current[m as usize] = Some(D3D12_RESOURCE_STATE_COMMON);
-                }
-            }
-        }
-        out.push(uav_barrier(None));
-        self.emit(&list, &out);
+        self.emit(&list, &[uav_barrier(None)]);
         Ok(())
     }
 
     fn record(&mut self, op: Op<'_>) -> Result<()> {
-        let list = self.list()?;
         let logical = self.logical.clone();
+        let mut untracked = false;
         match op {
             Op::Dispatch { pipeline: p, bindings, groups: [x, y, z], push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, push, |l| unsafe { l.Dispatch(x, y, z) })?;
             }
             Op::DispatchIndirect { pipeline: p, bindings, args, offset, push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 let args = buffer(args)?;
                 compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, push, |l| unsafe { l.ExecuteIndirect(&logical.dispatch_signature, 1, &args, offset, None, 0) })?;
             }
             Op::DispatchRays { pipeline: p, bindings, size, push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let desc = c.dispatch_rays_desc(size)?;
                 let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
                 c.record_into(&list, &v, push, |_| unsafe { list4.DispatchRays(&desc) })?;
             }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, push, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.draw_signature(stride)?;
@@ -367,13 +436,15 @@ impl CommandListImpl for D3d12CommandList {
                 })?;
             }
             Op::DispatchMesh { pipeline: p, bindings, groups: [x, y, z], push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 // Mesh pipelines exist only on devices whose command lists are ID3D12GraphicsCommandList6.
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(|_| Error::Unsupported("mesh shaders (ID3D12GraphicsCommandList6)".into()))?;
                 compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, push, |_| unsafe { list6.DispatchMesh(x, y, z) })?;
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
-                let v = self.version(bindings)?;
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.dispatch_mesh_signature(stride)?;
@@ -384,35 +455,58 @@ impl CommandListImpl for D3d12CommandList {
                     }
                 })?;
             }
-            Op::Clear { pipeline: p, color, depth } => compute(p.as_ref() as &dyn Any)?.record_clear(&list, color, depth)?,
+            Op::Clear { pipeline: p, color, depth } => compute(p.as_ref() as &dyn Any)?.record_clear(&self.list()?, color, depth)?,
             Op::Copy { src, dst, copy } => {
                 let (src, dst) = (resource(src)?, resource(dst)?);
+                let list = self.list()?;
+                // A copy within one texture: the tracker left it in COPY_DEST, its source
+                // subresource reads from COPY_SOURCE for the copy.
+                let within = match *copy {
+                    ResolvedCopy::TextureToTexture { src_slice, src_mip, .. } if src.resource == dst.resource => Some(src.subresource(src_slice, src_mip)),
+                    _ => None,
+                };
+                let around = |before, after| within.map(|sub| transition(&src.resource, sub, before, after));
+                if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                    self.emit(&list, &[b]);
+                }
                 unsafe { src.record_copy(&list, dst, *copy) };
+                if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST) {
+                    self.emit(&list, &[b]);
+                }
             }
             Op::BuildTlas { tlas, instances } => {
-                let (upload, blases) = acceleration_structure(tlas)?.record_build_tlas(&list, instances)?;
+                let (upload, blases) = acceleration_structure(tlas)?.record_build_tlas(&self.list()?, instances)?;
                 self.keep.push(unknown(&upload)?);
                 self.tlas_builds.push(blases);
             }
             Op::BuildBlas { blas, geometry } => {
-                let scratch = acceleration_structure(blas)?.record_build_blas(&list, geometry)?;
+                let scratch = acceleration_structure(blas)?.record_build_blas(&self.list()?, geometry)?;
                 self.keep.push(unknown(&scratch)?);
             }
             // D3D12 textures need no initialisation (`needs_texture_init` is false).
-            Op::InitTexture { .. } => {}
+            Op::InitTexture { .. } => return Ok(()),
+        }
+        self.content = true;
+        if untracked {
+            // What the operation promoted decays before the rest of the list.
+            self.split()?;
         }
         Ok(())
     }
 
     fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
-        let mut prefix = Vec::new();
+        let mut segments = std::mem::take(&mut self.done);
+        let last_empty = !self.content && !segments.is_empty();
+        segments.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
+        // The first segment's prefix: the fix-ups. Decaying resources are COMMON now, to go to
+        // the state the list starts from (the fix-up's `after`, or the `before` of the list's
+        // first barrier); the fix-up's `before` (the device state) is what the last list left,
+        // which decayed since.
+        let mut first = Vec::new();
         if full {
-            push_unique_global_uav(&mut prefix);
+            push_unique_global_uav(&mut first);
         }
-        // Decaying resources: COMMON now, to go to the state the list starts from (the fix-up's
-        // `after`, or the `before` of the list's first barrier). Its `before` (the device state)
-        // is what the last list left, which decayed since.
         let mut targets: HashMap<usize, Decaying> = HashMap::new();
         for b in fixups {
             match class(b.resource) {
@@ -425,35 +519,23 @@ impl CommandListImpl for D3d12CommandList {
                     }
                     d.dirty |= b.before.dirty && d.uav;
                 }
-                _ => self.translate(b, &mut prefix),
+                _ => self.translate(b, &mut first),
             }
         }
-        for (k, d) in &self.decaying {
-            let t = targets.entry(*k).or_insert_with(|| d.fresh());
-            for (target, first) in t.first.iter_mut().zip(&d.first) {
-                if target.is_none() {
-                    *target = *first;
-                }
+        let count = segments.len();
+        let mut batches = Vec::with_capacity(count);
+        let mut targets = Some(targets);
+        for (i, segment) in segments.into_iter().enumerate() {
+            let mut prefix = if i == 0 { std::mem::take(&mut first) } else { Vec::new() };
+            Self::prefix(targets.take().unwrap_or_default(), &segment.decaying, &mut prefix);
+            if i == count - 1 && last_empty && prefix.is_empty() {
+                // Nothing after the last heap or bindless operation.
+                self.logical.release_list(segment.list);
+                continue;
             }
+            batches.push((prefix, segment.list));
         }
-        for d in targets.values() {
-            let uniform = d.first.iter().all(|s| *s == d.first[0]);
-            match d.first[0] {
-                Some(s) if uniform => transitions(&mut prefix, &d.resource, Sub::Whole, d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, s),
-                _ => {
-                    for (m, s) in d.first.iter().enumerate() {
-                        if let Some(s) = s {
-                            transitions(&mut prefix, &d.resource, Sub::Mip(m as u32), d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, *s);
-                        }
-                    }
-                }
-            }
-            if d.dirty {
-                prefix.push(uav_barrier(Some(&d.resource)));
-            }
-        }
-        let mut record = |l: &ID3D12GraphicsCommandList| unsafe { l.ResourceBarrier(&prefix) };
-        let value = self.logical.submit_list(list, if prefix.is_empty() { None } else { Some(&mut record) })?;
+        let value = self.logical.submit_segments(batches)?;
         for v in self.versions.drain(..) {
             v.used_until(value);
         }

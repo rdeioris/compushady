@@ -641,6 +641,10 @@ impl ResourceImpl for WgpuResource {
         self.view_of.is_some()
     }
 
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
+        self.view_of.as_ref().map(|(mip, texture)| (texture, *mip))
+    }
+
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
         let (Some(t), Kind::Texture { texture, format, .. }) = (self.info.texture, &self.kind) else {
             return Err(Error::Value("mip views are views of textures".into()));

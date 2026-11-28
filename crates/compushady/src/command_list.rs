@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use crate::backend::{BarrierImpl, CommandListImpl, Op, RecordedBindings, ResourceImpl, SamplerImpl};
 use crate::bindings::BindingTable;
+use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
-use crate::tracker::{Access, Barrier, ListTracker, ResourceKey, Stages, State, Sub, Use};
+use crate::tracker::{Access, Barrier, DeviceState, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
     BindingClass, Blas, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Rasterizer, RayTracer, Resource,
     Result, Tlas, TlasInstance, resource_key,
@@ -60,18 +61,28 @@ impl Device {
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
     /// uses alive until then). Lists run on the GPU in submission order.
     pub fn submit(&self, list: CommandList) -> Result<Fence> {
+        self.submit_with(list, |_, _| Ok(()), |_| {})
+    }
+
+    /// `submit`, with `prepare` recording into the list and `finish` updating the device state
+    /// under the device state lock (before the submit and after its commit): what `prepare`
+    /// reads from the state is still true when the list runs.
+    pub(crate) fn submit_with(&self, mut list: CommandList, prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>, finish: impl FnOnce(&mut DeviceState)) -> Result<Fence> {
         if !list.device.same(self) {
             return Err(Error::Value("the command list was created by another device".into()));
         }
         list.usable()?;
+        // Held across the backend submit: submissions and state updates happen in one order.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        prepare(&state, &mut list)?;
         let CommandList { inner, tracker, resources, heaps, keep: mut kept, .. } = list;
         let fence = {
-            // Held across the backend submit: submissions and state updates happen in one order.
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
             let fence = inner.submit(&resolved, fix.full)?;
             state.commit(&tracker, fix.full);
+            finish(&mut state);
+            drop(state);
             fence
         };
         for h in &heaps {
@@ -396,9 +407,25 @@ impl CommandList {
         self.check_device(&src.device)?;
         self.check_device(&dst.device)?;
         let resolved = src.check_copy(dst, region)?;
+        if resource_key(&src.inner) == resource_key(&dst.inner) {
+            match resolved {
+                ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } if src_offset < dst_offset + size && dst_offset < src_offset + size => {
+                    return Err(Error::Value("a copy within one buffer cannot overlap itself".into()));
+                }
+                ResolvedCopy::TextureToTexture { src_slice, dst_slice, src_mip, dst_mip, .. } if src_slice == dst_slice && src_mip == dst_mip => {
+                    return Err(Error::Value("a copy within one texture needs another slice or mip as destination".into()));
+                }
+                _ => {}
+            }
+        }
         let mut uses = Vec::new();
-        self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
-        self.resource_use(&mut uses, dst, Access::CopyDst, Stages::TRANSFER)?;
+        if resource_key(&src.inner) == resource_key(&dst.inner) {
+            // One use that reads and writes: two would order the read before the write.
+            self.resource_use(&mut uses, src, Access::CopyWithin, Stages::TRANSFER)?;
+        } else {
+            self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
+            self.resource_use(&mut uses, dst, Access::CopyDst, Stages::TRANSFER)?;
+        }
         self.run(&uses, false, Op::Copy { src: src.inner.as_ref(), dst: dst.inner.as_ref(), copy: &resolved })
     }
 

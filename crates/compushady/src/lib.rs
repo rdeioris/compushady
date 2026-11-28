@@ -358,19 +358,29 @@ impl Swapchain {
         }
         // The present path (swapchain or KMS) reads the texture with a submission of its own,
         // whatever state the lists left it in: a list with only a full barrier settles it (and,
-        // on D3D12, returns it to COMMON).
+        // on D3D12, returns it to COMMON). The states it settles from are read, and the texture
+        // recorded as a new one, under the lock the submit holds: no other submission comes
+        // between, and the device state is right whether the present succeeds or not.
+        let key = tracked_key(&texture.inner);
         if let Some(mut list) = self.device.command_list_if_supported()? {
             list.full_barrier()?;
-            let states = self.device.state.lock().unwrap_or_else(|e| e.into_inner()).states_of(tracked_key(&texture.inner));
-            for (sub, from) in states {
-                list.settle(texture, sub, from)?;
-            }
-            self.device.submit(list)?;
+            self.device.submit_with(
+                list,
+                |state, list| {
+                    for (sub, from) in state.states_of(key) {
+                        list.settle(texture, sub, from)?;
+                    }
+                    Ok(())
+                },
+                |state| state.set_common(key),
+            )?;
+            self.inner.present(texture.inner.as_ref(), x, y)
+        } else {
+            // Legacy path (backends without command lists), removed in Task 9.
+            self.inner.present(texture.inner.as_ref(), x, y)?;
+            self.device.state.lock().unwrap_or_else(|e| e.into_inner()).set_common(key);
+            Ok(())
         }
-        self.inner.present(texture.inner.as_ref(), x, y)?;
-        // That submission leaves the texture as a new one.
-        self.device.state.lock().unwrap_or_else(|e| e.into_inner()).set_common(tracked_key(&texture.inner));
-        Ok(())
     }
 }
 

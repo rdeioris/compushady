@@ -800,6 +800,12 @@ impl D3d12Compute {
         self.declared.iter().find(|(c, lo, hi, _)| *c == class && index >= *lo && index <= *hi).map(|d| d.3)
     }
 
+    /// Recorded with `version`, this pipeline reaches resources the tracker cannot see: an
+    /// application heap, or bindless slots.
+    pub(crate) fn reaches_untracked(&self, version: &D3d12BindingVersion) -> bool {
+        self.bindless > 0 || version.global
+    }
+
     /// The current binding version (what a command list records).
     fn snapshot_bindings(&self) -> crate::backend::RecordedBindings {
         self.bindings.lock().unwrap().clone()

@@ -123,6 +123,7 @@ fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::
         Access::Indirect => vk::AccessFlags::INDIRECT_COMMAND_READ,
         Access::CopySrc => vk::AccessFlags::TRANSFER_READ,
         Access::CopyDst => vk::AccessFlags::TRANSFER_WRITE,
+        Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
     };
     let stages = vk_stages(logical, s.stages);
     if stages.is_empty() {

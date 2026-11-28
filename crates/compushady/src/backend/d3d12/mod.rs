@@ -42,9 +42,12 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
             if unsafe { D3D12GetDebugInterface(&mut d) }.is_ok() {
                 if let Some(d) = d {
                     unsafe { d.EnableDebugLayer() };
-                    // GPU-based validation checks resource states as shaders use them.
-                    if let Ok(d1) = d.cast::<ID3D12Debug1>() {
-                        unsafe { d1.SetEnableGPUBasedValidation(true) };
+                    // GPU-based validation checks resource states as shaders use them, at a
+                    // large cost: only on request.
+                    if std::env::var("COMPUSHADY_SYNC_VALIDATION").is_ok_and(|v| v == "1") {
+                        if let Ok(d1) = d.cast::<ID3D12Debug1>() {
+                            unsafe { d1.SetEnableGPUBasedValidation(true) };
+                        }
                     }
                     return true;
                 }
@@ -186,37 +189,51 @@ impl Logical {
         self.state.lock().unwrap().free.push((allocator, list));
     }
 
-    /// Close and execute `pair`, after a list recorded by `prefix` when there is one (both in
-    /// one ExecuteCommandLists, so resource states carry over from the prefix into the list).
-    /// Returns the fence value signaled when done.
-    pub fn submit_list(&self, (allocator, list): ListPair, prefix: Option<&mut dyn FnMut(&ID3D12GraphicsCommandList)>) -> Result<u64> {
+    /// Close and execute the `segments` of a command list in order, each in an
+    /// ExecuteCommandLists of its own after a list holding its `prefix` barriers when there are
+    /// some (resource states carry over from a prefix into its segment; buffers and
+    /// simultaneous-access textures decay to COMMON between segments). Returns the fence value
+    /// signaled when done.
+    pub fn submit_segments(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>) -> Result<u64> {
         let mut s = self.state.lock().unwrap();
-        if let Err(e) = unsafe { list.Close() } {
-            s.free.push((allocator, list));
+        let mut closed = Ok(());
+        for (_, (_, list)) in &segments {
+            closed = closed.and(unsafe { list.Close() });
+        }
+        if let Err(e) = closed {
+            s.free.extend(segments.into_iter().map(|(_, pair)| pair));
             return Err(hr("unable to close Command List")(e));
         }
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
-        let mut used = Vec::with_capacity(2);
-        if let Some(record) = prefix {
-            let (pa, pl) = match self.acquire(&mut s) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    s.free.push((allocator, list));
-                    return Err(e);
+        // Record and close every prefix before executing anything: an error executes nothing.
+        let mut used = Vec::with_capacity(segments.len() * 2);
+        let mut batches: Vec<Vec<Option<ID3D12CommandList>>> = Vec::with_capacity(segments.len());
+        let mut failed = None;
+        for (prefix, (allocator, list)) in segments {
+            let mut batch = Vec::with_capacity(2);
+            if failed.is_none() && !prefix.is_empty() {
+                match self.acquire(&mut s) {
+                    Ok((pa, pl)) => {
+                        unsafe { pl.ResourceBarrier(&prefix) };
+                        match unsafe { pl.Close() } {
+                            Ok(()) => batch.push(pl.cast::<ID3D12CommandList>().ok()),
+                            Err(e) => failed = Some(hr("unable to close Command List")(e)),
+                        }
+                        used.push((pa, pl));
+                    }
+                    Err(e) => failed = Some(e),
                 }
-            };
-            record(&pl);
-            if let Err(e) = unsafe { pl.Close() } {
-                s.free.push((pa, pl));
-                s.free.push((allocator, list));
-                return Err(hr("unable to close Command List")(e));
             }
-            lists.push(Some(pl.cast().map_err(hr("ID3D12CommandList"))?));
-            used.push((pa, pl));
+            batch.push(list.cast::<ID3D12CommandList>().ok());
+            used.push((allocator, list));
+            batches.push(batch);
         }
-        lists.push(Some(list.cast().map_err(hr("ID3D12CommandList"))?));
-        used.push((allocator, list));
-        unsafe { self.queue.ExecuteCommandLists(&lists) };
+        if let Some(e) = failed {
+            s.free.extend(used);
+            return Err(e);
+        }
+        for batch in &batches {
+            unsafe { self.queue.ExecuteCommandLists(batch) };
+        }
         s.fence_value += 1;
         let value = s.fence_value;
         let signaled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(hr("unable to signal Fence"));

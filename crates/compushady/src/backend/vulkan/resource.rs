@@ -553,6 +553,10 @@ impl ResourceImpl for VulkanResource {
         self.view_of.is_some()
     }
 
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
+        self.view_of.as_ref().map(|(mip, texture)| (texture, *mip))
+    }
+
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
         let t = self.info.texture.ok_or_else(|| Error::Value("mip views are views of textures".into()))?;
         let Kind::Image { image, format, .. } = self.kind else { return Err(Error::Value("mip views are views of textures".into())) };

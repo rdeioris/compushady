@@ -42,6 +42,8 @@ pub(crate) enum Access {
     Indirect,
     CopySrc,
     CopyDst,
+    /// A copy from one part of a resource to another (read and written).
+    CopyWithin,
     ColorTarget,
     DepthTarget,
     AccelWrite,
@@ -51,7 +53,7 @@ pub(crate) enum Access {
 
 impl Access {
     pub fn writes(self) -> bool {
-        matches!(self, Access::Storage | Access::CopyDst | Access::ColorTarget | Access::DepthTarget | Access::AccelWrite)
+        matches!(self, Access::Storage | Access::CopyDst | Access::CopyWithin | Access::ColorTarget | Access::DepthTarget | Access::AccelWrite)
     }
 }
 

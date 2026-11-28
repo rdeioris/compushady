@@ -131,7 +131,12 @@ class CommandListDrawTests(unittest.TestCase):
         cl.clear(self.rasterizer, (0, 0, 0, 1))
         cl.draw(self.rasterizer, num_vertices=3, start_vertex=3)
         cl.submit().wait()
-        self.assertEqual(self.sides(), (BLACK, RED))
+        # SV_VertexID counts from start_vertex on Vulkan, Metal and wgpu (the shader moves the
+        # triangle right), but from 0 on D3D12, where it excludes StartVertexLocation.
+        if compushady.get_backend().name == "d3d12":
+            self.assertEqual(self.sides(), (RED, BLACK))
+        else:
+            self.assertEqual(self.sides(), (BLACK, RED))
 
     def test_draw_indirect(self):
         args = gpu_u32([3, 1, 0, 0, 6, 1, 0, 0])

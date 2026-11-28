@@ -732,6 +732,9 @@ class Rasterizer(_NamedBind):
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        """Draw ``num_vertices`` vertices from ``start_vertex``, ``num_instances`` times. On D3D12
+        ``SV_VertexID`` starts at 0 whatever ``start_vertex`` is; on Vulkan, Metal and wgpu it
+        starts at ``start_vertex``."""
         self.handle.draw(num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b"")
 
     def draw_submit(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
@@ -1028,6 +1031,8 @@ class CommandList:
         self.handle.dispatch_rays(raytracer.handle, x, y, z, push if push is not None else b"")
 
     def draw(self, rasterizer, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        """Record a draw with ``rasterizer`` (see ``Rasterizer.draw``: on D3D12 ``SV_VertexID``
+        starts at 0 whatever ``start_vertex`` is)."""
         self.handle.draw(rasterizer.handle, num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b"")
 
     def draw_indirect(self, rasterizer, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):

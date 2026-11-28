@@ -3,7 +3,8 @@
 //! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation, and every test fails on
 //! a reported synchronization hazard. On Vulkan, enable synchronization validation with
 //! `VK_LAYER_VALIDATE_SYNC=1`, and add `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` or the
-//! layer does not check accesses made through descriptors. The validation messages are
+//! layer does not check accesses made through descriptors. On D3D12, `COMPUSHADY_SYNC_VALIDATION=1`
+//! adds GPU-based validation (resource states as shaders use them). The validation messages are
 //! collected process-wide: run with `--test-threads=1` to attribute a hazard to its test.
 //!
 //! On Vulkan, `two_lists_from_two_threads` does not exercise the submit-time fix-ups (every
@@ -24,7 +25,7 @@ fn devices() -> Vec<Device> {
 
 /// Fails on synchronization hazards reported by the validation layers (debug devices only):
 /// Vulkan's synchronization validation, and D3D12 errors (resource states included, checked by
-/// GPU-based validation too) and any message about a resource barrier.
+/// GPU-based validation too when enabled) and any message about a resource barrier.
 fn no_hazards(device: &Device) {
     let hazard = |m: &str| m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER");
     let hazards: Vec<String> = device.debug_messages().into_iter().filter(|m| hazard(m)).collect();
@@ -527,6 +528,144 @@ fn clear_of_a_mip_view_clears_that_mip_only() {
             assert!(mip_texels(&device, &texture, slice, 0).iter().all(|t| *t == [255, 0, 0, 255]), "{:?}: mip 0, slice {slice}", device.backend());
             assert!(mip_texels(&device, &texture, slice, 1).iter().all(|t| *t == [0, 255, 0, 255]), "{:?}: mip 1, slice {slice}", device.backend());
         }
+        no_hazards(&device);
+    }
+}
+
+/// Writes `value` (0..=255, as UNORM) into every texel of u0 (8x8 threads per group).
+fn fill_shader(value: u32) -> String {
+    format!(
+        r#"
+RWTexture2D<float4> dst : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{ dst[id.xy] = float4({value}.0 / 255.0, 0, 0, 1); }}
+"#
+    )
+}
+
+/// dst[y * 8 + x] = red of mip 1 at (x, y), read through the whole texture.
+const READ_MIP1: &str = r#"
+Texture2D<float4> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) { dst[id.y * 8 + id.x] = (uint)round(src.Load(int3(id.xy, 1)).r * 255.0); }
+"#;
+
+/// A mip view and its texture are one resource to the tracker: in one list, a dispatch writes
+/// mip 1 through the view, a dispatch reads it through the texture, another write through the
+/// view follows that read, and a copy of the texture's mip 1 reads the second write.
+#[test]
+fn mip_view_and_its_texture_in_one_list() {
+    for device in devices() {
+        let texture = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_mips(2)).unwrap();
+        let level1 = texture.mip_view(1).unwrap();
+        let out = gpu_u32(&device, &[0; 64]);
+        let rb = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let fill = |value| device.create_compute(&shaders::hlsl(&fill_shader(value), "main", "cs_6_0"), ComputeDesc { uav: &[&level1], ..Default::default() }).unwrap();
+        let (first, second) = (fill(51), fill(204));
+        let read = device.create_compute(&shaders::hlsl(READ_MIP1, "main", "cs_6_0"), ComputeDesc { srv: &[&texture], uav: &[&out], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&first, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&read, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&second, 1, 1, 1, &[]).unwrap();
+        list.copy(&texture, &rb, &CopyRegion { src_mip: 1, ..Default::default() }).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &out), vec![51; 64], "{:?}: read through the texture", device.backend());
+        let texels: Vec<u8> = rb.readback2d(texture.mip_row_pitch(1), 8, 8, 4).unwrap()[..8 * 8 * 4].chunks(4).map(|c| c[0]).collect();
+        assert_eq!(texels, vec![204; 64], "{:?}: copy of mip 1", device.backend());
+        no_hazards(&device);
+    }
+}
+
+/// A copy inside one buffer (between two halves) and between two mips of one texture (mip 0
+/// zeroed through the texture, mip 1 filled through a view), each after writes in the same list.
+/// wgpu cannot copy within one buffer (WebGPU forbids it): only the texture copy runs there.
+#[test]
+fn copies_within_one_resource() {
+    for device in devices() {
+        let buf = gpu_u32(&device, &(0..64).collect::<Vec<_>>());
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let texture = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_mips(2)).unwrap();
+        let level1 = texture.mip_view(1).unwrap();
+        let fill = device.create_compute(&shaders::hlsl(&fill_shader(102), "main", "cs_6_0"), ComputeDesc { uav: &[&level1], ..Default::default() }).unwrap();
+        let zero = device.create_compute(&shaders::hlsl(&fill_shader(0), "main", "cs_6_0"), ComputeDesc { uav: &[&texture], ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        // Overlapping ranges and one subresource onto itself are refused (the list stays usable).
+        assert!(list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 64, ..Default::default() }).is_err());
+        assert!(list.copy(&texture, &texture, &CopyRegion { width: 4, height: 4, depth: 1, dst_x: 4, ..Default::default() }).is_err());
+        let within_buffer = device.backend() != BackendKind::Wgpu;
+        if within_buffer {
+            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+            list.copy(&buf, &buf, &CopyRegion { size: 128, src_offset: 0, dst_offset: 128, ..Default::default() }).unwrap();
+        }
+        list.dispatch(&zero, 2, 2, 1, &[]).unwrap();
+        list.dispatch(&fill, 1, 1, 1, &[]).unwrap();
+        list.copy(&texture, &texture, &CopyRegion { width: 8, height: 8, depth: 1, src_mip: 1, dst_mip: 0, ..Default::default() }).unwrap();
+        list.copy(&texture, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        if within_buffer {
+            // 1..=64 after the dispatch, then the first half over the second.
+            let expected: Vec<u32> = (0..64).map(|i| i % 32 + 1).collect();
+            assert_eq!(read_u32(&device, &buf), expected, "{:?}: buffer", device.backend());
+        }
+        let pitch = texture.mip_row_pitch(0) as usize;
+        let data = rb.readback(0, 0).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let red = data[y * pitch + x * 4];
+                let want = if x < 8 && y < 8 { 102 } else { 0 };
+                assert_eq!(red, want, "{:?}: texel ({x}, {y}) of mip 0", device.backend());
+            }
+        }
+        no_hazards(&device);
+    }
+}
+
+/// dst[i] = src[i] + 100, both picked from ResourceDescriptorHeap (bindless slots).
+const BINDLESS_ADD: &str = r#"
+static const uint SLOTS = 4;
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    StructuredBuffer<uint> src = ResourceDescriptorHeap[SLOTS + 0];
+    RWStructuredBuffer<uint> dst = ResourceDescriptorHeap[2 * SLOTS + 0];
+    dst[id.x] = src[id.x] + 100;
+}
+"#;
+
+/// A bindless dispatch between tracked ones in one list: it reads what the first wrote, and the
+/// last reads what it wrote (on D3D12 it runs in a segment of its own).
+#[test]
+fn bindless_dispatch_between_tracked_ones() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().bindless {
+            continue;
+        }
+        let a = gpu_u32(&device, &(0..64).collect::<Vec<_>>());
+        let b = gpu_u32(&device, &[0; 64]);
+        let c = gpu_u32(&device, &[0; 64]);
+        let d = gpu_u32(&device, &[0; 64]);
+        let shader = shaders::hlsl(DOUBLE, "main", "cs_6_0");
+        let first = device.create_compute(&shader, ComputeDesc { srv: &[&a], uav: &[&b], ..Default::default() }).unwrap();
+        let bindless = match device.create_compute(&shaders::hlsl(BINDLESS_ADD, "main", "cs_6_6"), ComputeDesc { srv: &[&b], uav: &[&c], bindless: 4, ..Default::default() }) {
+            Err(Error::Unsupported(m)) => {
+                eprintln!("{:?}: {m}", device.backend());
+                continue;
+            }
+            other => other.unwrap(),
+        };
+        let last = device.create_compute(&shader, ComputeDesc { srv: &[&c], uav: &[&d], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&first, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&bindless, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&last, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let expected: Vec<u32> = (0..64).map(|i| ((i * 2 + 1) + 100) * 2 + 1).collect();
+        assert_eq!(read_u32(&device, &d), expected, "{:?}", device.backend());
         no_hazards(&device);
     }
 }

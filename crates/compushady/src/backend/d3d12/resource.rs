@@ -310,7 +310,7 @@ impl D3d12Resource {
         footprint
     }
 
-    fn subresource(&self, slice: u32, mip: u32) -> u32 {
+    pub(crate) fn subresource(&self, slice: u32, mip: u32) -> u32 {
         mip + slice * self.info.mips()
     }
 
