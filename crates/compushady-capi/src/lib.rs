@@ -1790,3 +1790,275 @@ pub unsafe extern "C" fn compushady_descriptor_heap_info(heap: *const Compushady
         Ok(())
     })
 }
+
+// ---------------------------------------------------------------------------------------------
+// Command lists
+
+/// Operations recorded to be submitted at once. The handle stays valid (and must still be freed)
+/// after `compushady_device_submit`, but is empty then.
+pub struct CompushadyCommandList(std::sync::Mutex<Option<cs::CommandList>>);
+
+/// Run `f` on the recording list of `list`.
+unsafe fn with_list<R>(list: *mut CompushadyCommandList, f: impl FnOnce(&mut cs::CommandList) -> Result<R, i32>) -> Result<R, i32> {
+    let l = unsafe { obj(list as *const CompushadyCommandList)? };
+    let mut guard = l.0.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(list) => f(list),
+        None => Err(set_error(CS_ERROR_VALUE, "the command list was already submitted".into())),
+    }
+}
+
+fn copy_region(r: Option<&CompushadyCopyRegion>) -> cs::CopyRegion {
+    match r {
+        Some(r) => cs::CopyRegion {
+            size: r.size,
+            src_offset: r.src_offset,
+            dst_offset: r.dst_offset,
+            width: r.width,
+            height: r.height,
+            depth: r.depth,
+            src_x: r.src_x,
+            src_y: r.src_y,
+            src_z: r.src_z,
+            dst_x: r.dst_x,
+            dst_y: r.dst_y,
+            dst_z: r.dst_z,
+            src_slice: r.src_slice,
+            dst_slice: r.dst_slice,
+            src_mip: r.src_mip,
+            dst_mip: r.dst_mip,
+        },
+        None => cs::CopyRegion::default(),
+    }
+}
+
+/// A new, empty command list; free it with `compushady_command_list_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_command_list(device: *const CompushadyDevice, list: *mut *mut CompushadyCommandList) -> i32 {
+    guard(|| {
+        let l = unsafe { obj(device)? }.0.create_command_list().check()?;
+        unsafe { out(list, CompushadyCommandList(std::sync::Mutex::new(Some(l)))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_free(list: *mut CompushadyCommandList) {
+    unsafe { free(list) }
+}
+
+/// Record a dispatch of `x * y * z` thread groups.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_dispatch(
+    list: *mut CompushadyCommandList,
+    compute: *const CompushadyCompute,
+    x: u32,
+    y: u32,
+    z: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let c = unsafe { obj(compute)? };
+        unsafe { with_list(list, |l| l.dispatch(&c.0, x, y, z, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record an indirect dispatch (group counts, 3 x u32, read from `args` at `offset`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_dispatch_indirect(
+    list: *mut CompushadyCommandList,
+    compute: *const CompushadyCompute,
+    args: *const CompushadyResource,
+    offset: u64,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let (c, a) = unsafe { (obj(compute)?, obj(args)?) };
+        unsafe { with_list(list, |l| l.dispatch_indirect(&c.0, &a.0, offset, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record `x * y * z` rays.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_dispatch_rays(
+    list: *mut CompushadyCommandList,
+    raytracer: *const CompushadyRayTracer,
+    x: u32,
+    y: u32,
+    z: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(raytracer)? };
+        unsafe { with_list(list, |l| l.dispatch_rays(&r.0, x, y, z, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record a draw.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_draw(
+    list: *mut CompushadyCommandList,
+    rasterizer: *const CompushadyRasterizer,
+    vertices: u32,
+    instances: u32,
+    first_vertex: u32,
+    first_instance: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        unsafe { with_list(list, |l| l.draw(&r.0, vertices, instances, first_vertex, first_instance, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record an indirect draw (arguments as in `compushady_rasterizer_draw_indirect`); `count` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_draw_indirect(
+    list: *mut CompushadyCommandList,
+    rasterizer: *const CompushadyRasterizer,
+    args: *const CompushadyResource,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+    count: *const CompushadyResource,
+    count_offset: u64,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let a = unsafe { obj(args)? };
+        let c = if count.is_null() { None } else { Some((&unsafe { obj(count)? }.0, count_offset)) };
+        let indirect = cs::DrawIndirect { args: &a.0, offset, draw_count, stride, count: c };
+        unsafe { with_list(list, |l| l.draw_indirect(&r.0, indirect, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record a mesh dispatch of `x * y * z` thread groups.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_dispatch_mesh(
+    list: *mut CompushadyCommandList,
+    rasterizer: *const CompushadyRasterizer,
+    x: u32,
+    y: u32,
+    z: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        unsafe { with_list(list, |l| l.dispatch_mesh(&r.0, x, y, z, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record indirect mesh dispatches (arguments as in `compushady_rasterizer_dispatch_mesh_indirect`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_dispatch_mesh_indirect(
+    list: *mut CompushadyCommandList,
+    rasterizer: *const CompushadyRasterizer,
+    args: *const CompushadyResource,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+    count: *const CompushadyResource,
+    count_offset: u64,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let a = unsafe { obj(args)? };
+        let c = if count.is_null() { None } else { Some((&unsafe { obj(count)? }.0, count_offset)) };
+        let indirect = cs::DispatchMeshIndirect { args: &a.0, offset, draw_count, stride, count: c };
+        unsafe { with_list(list, |l| l.dispatch_mesh_indirect(&r.0, indirect, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record a clear of the render targets to `color` (4 floats; NULL: transparent black) and depth to 1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_clear(list: *mut CompushadyCommandList, rasterizer: *const CompushadyRasterizer, color: *const f32) -> i32 {
+    guard(|| {
+        let color = if color.is_null() { [0.0; 4] } else { unsafe { *(color as *const [f32; 4]) } };
+        let r = unsafe { obj(rasterizer)? };
+        unsafe { with_list(list, |l| l.clear(&r.0, color).check()) }
+    })
+}
+
+/// Record a GPU copy; `region` may be NULL (whole resource).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_copy(list: *mut CompushadyCommandList, src: *const CompushadyResource, dst: *const CompushadyResource, region: *const CompushadyCopyRegion) -> i32 {
+    guard(|| {
+        let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
+        let r = copy_region(unsafe { region.as_ref() });
+        unsafe { with_list(list, |l| l.copy(&s.0, &d.0, &r).check()) }
+    })
+}
+
+/// Record a TLAS rebuild; the arrays are laid out as in `compushady_tlas_build`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_tlas(
+    list: *mut CompushadyCommandList,
+    tlas: *const CompushadyTlas,
+    blases: *const *const CompushadyBlas,
+    transforms: *const f32,
+    ids: *const u32,
+    masks: *const u8,
+    hit_groups: *const u32,
+    count: usize,
+) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(tlas)? };
+        let n = count;
+        let blases = unsafe { handles(blases, u32::try_from(n).map_err(|_| set_error(CS_ERROR_VALUE, "too many instances".into()))?)? };
+        if n > 0 && (transforms.is_null() || ids.is_null()) {
+            return Err(set_error(CS_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
+        }
+        let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
+        let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
+        let masks = if masks.is_null() { None } else { Some(unsafe { slice::from_raw_parts(masks, n) }) };
+        let hit_groups = if hit_groups.is_null() { None } else { Some(unsafe { slice::from_raw_parts(hit_groups, n) }) };
+        let instances: Vec<cs::TlasInstance<'_>> = (0..n)
+            .map(|i| {
+                let m = &transforms[i * 12..i * 12 + 12];
+                let mut instance =
+                    cs::TlasInstance::new(&blases[i].0, [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]], ids[i]);
+                if let Some(masks) = masks {
+                    instance.mask = masks[i];
+                }
+                if let Some(hit_groups) = hit_groups {
+                    instance.hit_group = hit_groups[i];
+                }
+                instance
+            })
+            .collect();
+        unsafe { with_list(list, |l| l.build_tlas(&t.0, &instances).check()) }
+    })
+}
+
+/// Make the next use of each of `count` resources wait for everything recorded before it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_barrier(list: *mut CompushadyCommandList, resources: *const *const CompushadyResource, count: usize) -> i32 {
+    guard(|| {
+        let rs = unsafe { handles(resources, u32::try_from(count).map_err(|_| set_error(CS_ERROR_VALUE, "too many resources".into()))?)? };
+        let rs: Vec<&cs::Resource> = rs.into_iter().map(|r| &r.0).collect();
+        unsafe { with_list(list, |l| l.barrier(&rs).check()) }
+    })
+}
+
+/// Submit `list` (consumed even on error: later calls on the handle fail, free it as usual);
+/// `fence` receives the completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevice, list: *mut CompushadyCommandList, fence: *mut *mut CompushadyFence) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let taken = unsafe { obj(list as *const CompushadyCommandList)? }.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(l) = taken else {
+            return Err(set_error(CS_ERROR_VALUE, "the command list was already submitted".into()));
+        };
+        let f = d.0.submit(l).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
