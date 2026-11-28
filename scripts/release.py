@@ -2,11 +2,12 @@
 
 Wheels are built from a git commit (not the working tree):
   windows  on this machine (must be Windows)
-  linux    over ssh, inside a manylinux Docker image, repaired with auditwheel
-  macos    over ssh, one universal2 wheel (arm64 + x86_64 lipo'd)
+  linux        over ssh, inside a manylinux Docker image, repaired with auditwheel
+  linux-arm64  the same, on an aarch64 host (a Raspberry Pi 5 works)
+  macos        over ssh, one universal2 wheel (arm64 + x86_64 lipo'd)
 
-    python scripts/release.py dxc     [--only linux,macos]   (once per DXC version)
-    python scripts/release.py build   [--ref HEAD] [--only windows,linux,macos] [--allow-dirty]
+    python scripts/release.py dxc     [--only linux,linux-arm64,macos]   (once per DXC version)
+    python scripts/release.py build   [--ref HEAD] [--only windows,linux,linux-arm64,macos] [--allow-dirty]
     python scripts/release.py test    [--only ...]
     python scripts/release.py publish --pypi testpypi|pypi
     python scripts/release.py publish --crate [--dry-run]
@@ -30,7 +31,7 @@ import tarfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(ROOT, "scripts", "release.local.json")
 BUILD = os.path.join(ROOT, "build", "release")
-PLATFORMS = ("windows", "linux", "macos")
+PLATFORMS = ("windows", "linux", "linux-arm64", "macos")
 
 DEFAULT_CONFIG = {
     # Windows (this machine)
@@ -48,6 +49,14 @@ DEFAULT_CONFIG = {
     "linux_build_python": "python3",  # on the host, needs setuptools + wheel
     "linux_test_python": "python3",
     "linux_backends": ["vulkan", "wgpu"],
+    # Linux aarch64 build host, the same as above (always our DXC build: Microsoft ships none)
+    "linux_arm64_host": None,  # user@host
+    "linux_arm64_dir": "/var/tmp/compushady-release",
+    "linux_arm64_image": "quay.io/pypa/manylinux_2_28_aarch64:latest",
+    "linux_arm64_dxc_jobs": 4,  # a Raspberry Pi 5 (8 GB) builds DXC in about 40 minutes
+    "linux_arm64_build_python": "python3",
+    "linux_arm64_test_python": "python3",
+    "linux_arm64_backends": ["vulkan", "wgpu"],
     # macOS build host (needs rustup targets aarch64-apple-darwin and x86_64-apple-darwin)
     "mac_host": None,  # user@host
     "mac_dir": "compushady-release",  # relative to the remote home
@@ -179,13 +188,28 @@ def build_windows(config, source, out):
         log("built", os.path.basename(wheel))
 
 
-DXC_MANYLINUX = os.path.join(ROOT, "third_party", "dxc", "linux-x64-manylinux")
+# The Linux platforms: config key prefix, machine, and DXC folder name (third_party/dxc/<dxc>).
+LINUX = {
+    "linux": {"key": "linux", "arch": "x86_64", "dxc": "linux-x64"},
+    "linux-arm64": {"key": "linux_arm64", "arch": "aarch64", "dxc": "linux-arm64"},
+}
 
 
-def linux_dxc(config):
+def linux_conf(config, name, setting):
+    return config[LINUX[name]["key"] + "_" + setting]
+
+
+def dxc_manylinux(name):
+    return os.path.join(ROOT, "third_party", "dxc", LINUX[name]["dxc"] + "-manylinux")
+
+
+def linux_dxc(config, name):
     """(local DXC dir, wheel platform): our manylinux DXC build if there is one."""
-    if os.path.isfile(os.path.join(DXC_MANYLINUX, "libdxcompiler.so")):
-        return DXC_MANYLINUX, config["linux_plat"] or "manylinux_2_28_x86_64"
+    arch = LINUX[name]["arch"]
+    if os.path.isfile(os.path.join(dxc_manylinux(name), "libdxcompiler.so")):
+        return dxc_manylinux(name), config.get(LINUX[name]["key"] + "_plat") or "manylinux_2_28_" + arch
+    if name != "linux":
+        sys.exit("no DXC for {0}: run python scripts/release.py dxc --only {0}".format(name))
     dxc = os.path.join(ROOT, "third_party", "dxc", "linux-x64")
     if not os.path.isfile(os.path.join(dxc, "libdxcompiler.so")):
         sys.exit("no Linux DXC: run python scripts/release.py dxc --only linux (or scripts/fetch_dxc.py linux-x64)")
@@ -193,27 +217,27 @@ def linux_dxc(config):
     return dxc, config["linux_plat"] or "manylinux_2_38_x86_64"
 
 
-def build_linux(config, source, out):
-    host, remote = require(config, "linux_host"), config["linux_dir"]
-    dxc, plat = linux_dxc(config)
-    send_source(host, remote, source, [(dxc, "third_party/dxc/linux-x64")])
+def build_linux(config, source, out, name="linux"):
+    host, remote = require(config, LINUX[name]["key"] + "_host"), linux_conf(config, name, "dir")
+    dxc, plat = linux_dxc(config, name)
+    send_source(host, remote, source, [(dxc, "third_party/dxc/linux")])
     # Only the native library needs the image's old glibc; rustup's toolchains run on glibc >= 2.17,
     # so the host's own toolchain works in there. Packaging is pure Python and runs on the host
     # (the image's interpreters have no setuptools), then auditwheel checks/retags in the image.
     docker = """docker run --rm --user "$(id -u):$(id -g)" -e HOME=/work \
     -v {remote}:/work -v "$HOME/.rustup:/rustup" -v "$HOME/.cargo:/cargo" \
     -e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/work/target -w /work/src \
-    {image}""".format(remote=remote, image=config["linux_image"])
+    {image}""".format(remote=remote, image=linux_conf(config, name, "image"))
     ssh(host, """
 set -e
 {docker} bash -ec 'PATH=/cargo/bin:$PATH cargo build --release --locked -p compushady-capi'
 cd {remote}/src
 rm -rf {remote}/raw {remote}/wheels
 COMPUSHADY_NATIVE_LIB={remote}/target/release/libcompushady_native.so \
-COMPUSHADY_DXC_DIR={remote}/src/third_party/dxc/linux-x64 \
+COMPUSHADY_DXC_DIR={remote}/src/third_party/dxc/linux \
     {python} setup.py -q bdist_wheel -d {remote}/raw
 {docker} bash -ec 'auditwheel show /work/raw/*.whl && auditwheel repair --plat {plat} -w /work/wheels /work/raw/*.whl'
-""".format(docker=docker, remote=remote, python=config["linux_build_python"], plat=plat))
+""".format(docker=docker, remote=remote, python=linux_conf(config, name, "build_python"), plat=plat))
     fetch(host, remote + "/wheels/*.whl", out)
 
 
@@ -283,10 +307,11 @@ DXC_CMAKE_OPTIONS = ("-C src/cmake/caches/PredefinedParams.cmake -DCMAKE_BUILD_T
                      "-DSPIRV_BUILD_TESTS=OFF -DLLVM_INCLUDE_TESTS=OFF")
 
 
-def dxc_linux(config):
-    """DXC built inside linux_image, so it needs only that image's glibc; fetched to third_party."""
+def dxc_linux(config, name="linux"):
+    """DXC built inside the manylinux image, so it needs only that image's glibc; fetched to third_party."""
     VERSION = dxc_version()
-    host, remote = require(config, "linux_host"), config["linux_dir"] + "/dxc"
+    host, remote = require(config, LINUX[name]["key"] + "_host"), linux_conf(config, name, "dir") + "/dxc"
+    image = linux_conf(config, name, "image")
     ssh(host, """
 set -e
 mkdir -p {remote}
@@ -305,12 +330,12 @@ echo {tag} > out/VERSION
 BUILD
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/work -v "$PWD:/work" {image} bash /work/build.sh
 ls -la out
-""".format(remote=remote, tag=VERSION, image=config["linux_image"], jobs=config["linux_dxc_jobs"],
+""".format(remote=remote, tag=VERSION, image=image, jobs=linux_conf(config, name, "dxc_jobs"),
            targets=" ".join(DXC_TARGETS), libs=" ".join(DXC_LIBS), options=DXC_CMAKE_OPTIONS,
            clone=DXC_CLONE.format(tag=VERSION)))
-    shutil.rmtree(DXC_MANYLINUX, ignore_errors=True)
-    fetch(host, remote + "/out/*", DXC_MANYLINUX)
-    log("DXC", VERSION, "for", config["linux_image"], "->", DXC_MANYLINUX)
+    shutil.rmtree(dxc_manylinux(name), ignore_errors=True)
+    fetch(host, remote + "/out/*", dxc_manylinux(name))
+    log("DXC", VERSION, "for", image, "->", dxc_manylinux(name))
 
 
 def mac_dxc_out(config):
@@ -344,10 +369,13 @@ ls -la out
 
 def command_dxc(args, config):
     for name in args.only:
-        if name not in ("linux", "macos"):
+        if name == "windows":
             sys.exit("Windows uses the official DXC release (scripts/fetch_dxc.py)")
         log("building DXC for", name)
-        {"linux": dxc_linux, "macos": dxc_macos}[name](config)
+        if name in LINUX:
+            dxc_linux(config, name)
+        else:
+            dxc_macos(config)
 
 
 # ---- test ----------------------------------------------------------------------------------
@@ -388,9 +416,9 @@ venv/bin/python release_smoke.py {backends}
 """.format(remote=remote, python=shlex.quote(python), wheel=shlex.quote(os.path.basename(wheel)), backends=" ".join(backends)))
 
 
-def test_linux(config, wheel):
-    remote_test(require(config, "linux_host"), config["linux_dir"], config["linux_test_python"],
-                config["linux_backends"], wheel)
+def test_linux(config, wheel, name="linux"):
+    remote_test(require(config, LINUX[name]["key"] + "_host"), linux_conf(config, name, "dir"),
+                linux_conf(config, name, "test_python"), linux_conf(config, name, "backends"), wheel)
 
 
 def test_macos(config, wheel):
@@ -452,9 +480,12 @@ def command_publish(args, config):
 
 DXC_TARGETS = ["dxcompiler"]
 DXC_LIBS = ["libdxcompiler.so"]
-WHEEL_SUFFIX = {"windows": "-win_amd64.whl", "linux": "_x86_64.whl", "macos": "_universal2.whl"}
-BUILDERS = {"windows": build_windows, "linux": build_linux, "macos": build_macos}
-TESTERS = {"windows": test_windows, "linux": test_linux, "macos": test_macos}
+WHEEL_SUFFIX = {"windows": "-win_amd64.whl", "linux": "_x86_64.whl", "linux-arm64": "_aarch64.whl",
+                "macos": "_universal2.whl"}
+BUILDERS = {"windows": build_windows, "linux": build_linux, "macos": build_macos,
+            "linux-arm64": lambda config, source, out: build_linux(config, source, out, "linux-arm64")}
+TESTERS = {"windows": test_windows, "linux": test_linux, "macos": test_macos,
+           "linux-arm64": lambda config, wheel: test_linux(config, wheel, "linux-arm64")}
 
 
 def main():
@@ -467,7 +498,7 @@ def main():
     p.add_argument("--only", **only)
     p.add_argument("--allow-dirty", action="store_true", help="with --ref HEAD, include uncommitted tracked changes")
     p = sub.add_parser("dxc", help="build DXC from source (Linux: in the manylinux image; macOS: universal)")
-    p.add_argument("--only", type=only["type"], default=["linux", "macos"], help="linux,macos")
+    p.add_argument("--only", type=only["type"], default=["linux", "linux-arm64", "macos"], help="linux,linux-arm64,macos")
     p = sub.add_parser("test", help="install each wheel in a fresh venv and smoke test it")
     p.add_argument("--only", **only)
     p = sub.add_parser("publish", help="upload the wheels and/or the crate")
