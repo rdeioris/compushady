@@ -26,6 +26,8 @@ metal = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "
 kms = ["vulkan", "dep:drm", "dep:libc", "dep:libloading"]
 # Shader compilers (compushady::shaders). HLSL through DXC, loaded at run time:
 dxc = ["dep:libloading"]
+# ...and fetch DXC for the target at build time (see build.rs): HLSL with no setup.
+dxc-download = ["dxc", "dep:sha2"]
 # WGSL and GLSL (and SPIR-V/HLSL/WGSL output) through naga:
 naga = ["dep:naga"]
 # SPIR-V -> MSL (Metal) and GLSL through SPIRV-Cross (built from source by the crate):
@@ -64,6 +66,9 @@ block2 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, optional = true }
+
+[build-dependencies]
+sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 winit = "0.30"

@@ -59,3 +59,23 @@ Wheels go to `dist/release/<version>/`. Uploads use your own credentials (`~/.py
 inside the manylinux_2_28 image, so the wheel is `manylinux_2_28` (Microsoft's prebuilt
 `libdxcompiler.so` would need glibc 2.38); on macOS as a universal library for macOS 11+, which
 stays on the Mac in `<mac_dir>/dxc/out`. Both ship with their license files.
+
+## DXC archives for the crate's `dxc-download` feature
+
+`crates/compushady/build.rs` downloads `dxc-<version>-<platform>.tar.gz` from the GitHub release
+`dxc-<version>` and checks the SHA-256 digests pinned in it. Each archive is flat: the libraries
+plus their license files and `VERSION`.
+
+* `windows-x64`, `windows-arm64`: `python scripts/fetch_dxc.py windows-x64 windows-arm64`, then
+  pack `third_party/dxc/<platform>/` (Microsoft's official `dxcompiler.dll` + `dxil.dll`)
+* `linux-x64`: the manylinux_2_28 build from `python scripts/release.py dxc --only linux`
+* `macos-universal`: the universal build from `python scripts/release.py dxc --only macos`
+
+```
+tar -czf dxc-v1.9.2609-<platform>.tar.gz -C <folder> .
+sha256sum dxc-v1.9.2609-*.tar.gz
+gh release create dxc-v1.9.2609 dxc-v1.9.2609-*.tar.gz
+```
+
+When the DXC version changes, upload a new release and update `VERSION` and `ARCHIVES` in
+`build.rs`. `COMPUSHADY_DXC_DOWNLOAD_URL=file:///path/to/archives` tests them before uploading.

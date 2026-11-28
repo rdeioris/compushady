@@ -494,7 +494,9 @@ Every compiler returns a `ShaderBlob` (a `bytes` subclass) for the current backe
   source for the metal backend (`grid` is the threadgroup size)
 
 DXC is loaded at run time. The wheels bundle it; otherwise set `COMPUSHADY_DXC_PATH` to the
-library (or its folder).
+library (or its folder). On Windows, D3D12 also needs `dxil.dll` next to `dxcompiler.dll` to sign
+the shaders: compushady prefers a `dxcompiler.dll` that has one, so the DXC of the Vulkan SDK
+(which has none) is only used when nothing better is found.
 
 ### compushady.Heap
 
@@ -733,8 +735,15 @@ The Python module is a thin ctypes layer over the `compushady` crate, which you 
 
 ```toml
 [dependencies]
-compushady = "1.0.0-alpha.1"
+compushady = { version = "1.0.0-alpha.1", features = ["dxc-download"] }
 ```
+
+DXC is too big to ship inside a crate, so HLSL needs it at run time. The `dxc-download` feature
+fetches it at build time for Windows (x64, arm64), Linux x86_64 and macOS, from the compushady
+GitHub releases, verified by SHA-256. The libraries are copied next to your binaries in
+`target/<profile>/`, ready to ship with them. Without the feature, point `COMPUSHADY_DXC_PATH` at
+a DXC release that includes `dxil.dll`. `COMPUSHADY_DXC_DOWNLOAD=0` (or an offline build) skips
+the download.
 
 ```rust
 use compushady::*;
@@ -756,7 +765,7 @@ println!("{:?}", readback.readback(0, 0)?);
 ```
 
 Cargo features select the backends (`vulkan`, `d3d12`, `metal`, `wgpu`, `kms`) and the shader
-compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default. Swapchains take any
+compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default; `dxc-download` is opt-in. Swapchains take any
 `raw-window-handle` window (winit, SDL, ...). The examples in
 [crates/compushady/examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run with
 `cargo run -p compushady --example mandelbrot`. There is also an Android example in
@@ -802,6 +811,7 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 | `COMPUSHADY_BACKEND` | backend to use (`d3d12`, `vulkan`, `metal`, `wgpu`) |
 | `COMPUSHADY_DEVICE` | index of the device to use |
 | `COMPUSHADY_DXC_PATH` | DXC library (or folder) to load instead of the bundled one |
+| `COMPUSHADY_DXC_DOWNLOAD` | (Rust, building) `0` skips the `dxc-download` feature's download |
 | `COMPUSHADY_NATIVE_LIB` | native library to load instead of the bundled one (also used by `setup.py` to skip cargo) |
 | `COMPUSHADY_DXC_DIR` | (building) folder with the DXC libraries to bundle in the wheel |
 
