@@ -136,132 +136,132 @@ def _sig(name, argtypes, restype=ctypes.c_int32):
 _u32, _u64, _usize, _cstr = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_char_p
 _out = ctypes.POINTER(_vp)
 
-_sig("cs_version", [], _cstr)
-_sig("cs_last_error", [], _cstr)
-_sig("cs_string_free", [_vp], None)
-_sig("cs_available_backends", [], _vp)
-_sig("cs_default_backend", [], _vp)
-_sig("cs_device_list_create", [_cstr, _u32, _out])
-_sig("cs_device_list_len", [_vp], _u32)
-_sig("cs_device_list_get", [_vp, _u32, _out])
-_sig("cs_device_list_free", [_vp], None)
-_sig("cs_device_free", [_vp], None)
-_sig("cs_device_info", [_vp, ctypes.POINTER(_DeviceInfo)])
-_sig("cs_device_backend", [_vp], _cstr)
-_sig("cs_device_debug_messages", [_vp], _vp)
-_sig("cs_device_create_heap", [_vp, _u32, _u64, _out])
-_sig("cs_heap_info", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
-_sig("cs_heap_free", [_vp], None)
-_sig("cs_device_create_buffer", [_vp, _u32, _u64, _u32, _u32, _vp, _u64, _u32, _out])
-_sig("cs_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u32, _vp, _u64, _u32, _u32, _out])
-_sig("cs_resource_mip_layout", [_vp, _u32, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
-_sig("cs_resource_mip_view", [_vp, _u32, _out])
+_sig("compushady_version", [], _cstr)
+_sig("compushady_last_error", [], _cstr)
+_sig("compushady_string_free", [_vp], None)
+_sig("compushady_available_backends", [], _vp)
+_sig("compushady_default_backend", [], _vp)
+_sig("compushady_device_list_create", [_cstr, _u32, _out])
+_sig("compushady_device_list_len", [_vp], _u32)
+_sig("compushady_device_list_get", [_vp, _u32, _out])
+_sig("compushady_device_list_free", [_vp], None)
+_sig("compushady_device_free", [_vp], None)
+_sig("compushady_device_info", [_vp, ctypes.POINTER(_DeviceInfo)])
+_sig("compushady_device_backend", [_vp], _cstr)
+_sig("compushady_device_debug_messages", [_vp], _vp)
+_sig("compushady_device_create_heap", [_vp, _u32, _u64, _out])
+_sig("compushady_heap_info", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
+_sig("compushady_heap_free", [_vp], None)
+_sig("compushady_device_create_buffer", [_vp, _u32, _u64, _u32, _u32, _vp, _u64, _u32, _out])
+_sig("compushady_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u32, _vp, _u64, _u32, _u32, _out])
+_sig("compushady_resource_mip_layout", [_vp, _u32, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
+_sig("compushady_resource_mip_view", [_vp, _u32, _out])
 _sig(
-    "cs_resource_bind_tiles",
+    "compushady_resource_bind_tiles",
     [_vp, _u32] + [ctypes.POINTER(_u32)] * 4 + [ctypes.POINTER(_vp), ctypes.POINTER(_u64), _vp],
 )
-_sig("cs_resource_free", [_vp], None)
-_sig("cs_resource_info", [_vp, ctypes.POINTER(_ResourceInfo)])
-_sig("cs_resource_upload", [_vp, _vp, _usize, _u64])
-_sig("cs_resource_upload2d", [_vp, _vp, _usize, _u32, _u32, _u32, _u32])
-_sig("cs_resource_upload_chunked", [_vp, _vp, _usize, _u32, _vp, _usize])
-_sig("cs_resource_readback", [_vp, _u64, _u64, _vp, _usize, ctypes.POINTER(_usize)])
-_sig("cs_resource_readback_into", [_vp, _vp, _usize, _u64])
-_sig("cs_resource_readback2d", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
-_sig("cs_resource_copy_to", [_vp, _vp, ctypes.POINTER(_CopyRegion)])
-_sig("cs_resource_bind_tile", [_vp, _u32, _u32, _u32, _vp, _u64, _u32])
-_sig("cs_device_create_sampler", [_vp, _u32, _u32, _u32, _u32, _u32, _out])
-_sig("cs_sampler_free", [_vp], None)
+_sig("compushady_resource_free", [_vp], None)
+_sig("compushady_resource_info", [_vp, ctypes.POINTER(_ResourceInfo)])
+_sig("compushady_resource_upload", [_vp, _vp, _usize, _u64])
+_sig("compushady_resource_upload2d", [_vp, _vp, _usize, _u32, _u32, _u32, _u32])
+_sig("compushady_resource_upload_chunked", [_vp, _vp, _usize, _u32, _vp, _usize])
+_sig("compushady_resource_readback", [_vp, _u64, _u64, _vp, _usize, ctypes.POINTER(_usize)])
+_sig("compushady_resource_readback_into", [_vp, _vp, _usize, _u64])
+_sig("compushady_resource_readback2d", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_resource_copy_to", [_vp, _vp, ctypes.POINTER(_CopyRegion)])
+_sig("compushady_resource_bind_tile", [_vp, _u32, _u32, _u32, _vp, _u64, _u32])
+_sig("compushady_device_create_sampler", [_vp, _u32, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_sampler_free", [_vp], None)
 _sig(
-    "cs_device_create_compute",
+    "compushady_device_create_compute",
     [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_u32)]
     + [ctypes.POINTER(_vp), _u32] * 4
     + [_u32, _u32, _vp, _out],
 )
-_sig("cs_compute_free", [_vp], None)
-_sig("cs_compute_dispatch", [_vp, _u32, _u32, _u32, _vp, _usize])
-_sig("cs_compute_dispatch_indirect", [_vp, _vp, _u64, _vp, _usize])
-_sig("cs_compute_bind", [_vp, _u32, _u32, _vp])
-_sig("cs_compile_hlsl", [_cstr, _cstr, _cstr, _u32, _out])
-_sig("cs_compile_wgsl", [_cstr, _cstr, _u32, _out])
-_sig("cs_compile_glsl", [_cstr, _cstr, _u32, _out])
+_sig("compushady_compute_free", [_vp], None)
+_sig("compushady_compute_dispatch", [_vp, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_compute_dispatch_indirect", [_vp, _vp, _u64, _vp, _usize])
+_sig("compushady_compute_bind", [_vp, _u32, _u32, _vp])
+_sig("compushady_compile_hlsl", [_cstr, _cstr, _cstr, _u32, _out])
+_sig("compushady_compile_wgsl", [_cstr, _cstr, _u32, _out])
+_sig("compushady_compile_glsl", [_cstr, _cstr, _u32, _out])
 _sig(
-    "cs_shader_info",
+    "compushady_shader_info",
     [_vp, ctypes.POINTER(_c_u8_p), ctypes.POINTER(_usize), ctypes.POINTER(_u32), ctypes.POINTER(_cstr), ctypes.POINTER(_u32)],
 )
-_sig("cs_shader_free", [_vp], None)
-_sig("cs_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _out])
-_sig("cs_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
-_sig("cs_swapchain_present", [_vp, _vp, _u32, _u32])
-_sig("cs_swapchain_free", [_vp], None)
-_sig("cs_compute_dispatch_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
-_sig("cs_compute_dispatch_indirect_submit", [_vp, _vp, _u64, _vp, _usize, _out])
-_sig("cs_resource_copy_to_submit", [_vp, _vp, ctypes.POINTER(_CopyRegion), _out])
-_sig("cs_fence_is_done", [_vp], _u32)
-_sig("cs_fence_wait", [_vp])
-_sig("cs_fence_free", [_vp], None)
+_sig("compushady_shader_free", [_vp], None)
+_sig("compushady_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
+_sig("compushady_swapchain_present", [_vp, _vp, _u32, _u32])
+_sig("compushady_swapchain_free", [_vp], None)
+_sig("compushady_compute_dispatch_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("compushady_compute_dispatch_indirect_submit", [_vp, _vp, _u64, _vp, _usize, _out])
+_sig("compushady_resource_copy_to_submit", [_vp, _vp, ctypes.POINTER(_CopyRegion), _out])
+_sig("compushady_fence_is_done", [_vp], _u32)
+_sig("compushady_fence_wait", [_vp])
+_sig("compushady_fence_free", [_vp], None)
 _sig(
-    "cs_device_create_rasterizer",
+    "compushady_device_create_rasterizer",
     [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
     + [ctypes.POINTER(_vp), _u32] * 4
     + [_u32, _u32, _u32, _u32, _vp, _out],
 )
-_sig("cs_rasterizer_free", [_vp], None)
-_sig("cs_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
-_sig("cs_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _out])
-_sig("cs_rasterizer_clear", [_vp, ctypes.POINTER(ctypes.c_float)])
-_sig("cs_rasterizer_clear_submit", [_vp, ctypes.POINTER(ctypes.c_float), _out])
-_sig("cs_rasterizer_bind", [_vp, _u32, _u32, _vp])
-_sig("cs_rasterizer_draw_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
+_sig("compushady_rasterizer_free", [_vp], None)
+_sig("compushady_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("compushady_rasterizer_clear", [_vp, ctypes.POINTER(ctypes.c_float)])
+_sig("compushady_rasterizer_clear_submit", [_vp, ctypes.POINTER(ctypes.c_float), _out])
+_sig("compushady_rasterizer_bind", [_vp, _u32, _u32, _vp])
+_sig("compushady_rasterizer_draw_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
 _sig(
-    "cs_device_create_mesh_rasterizer",
+    "compushady_device_create_mesh_rasterizer",
     [_vp, _vp, _usize, _u32, _cstr, _vp, _vp, _usize, _u32, _cstr, _vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
     + [ctypes.POINTER(_vp), _u32] * 4
     + [_u32, _u32, _u32, _u32, _vp, _out],
 )
-_sig("cs_device_mesh_shader_limits", [_vp, _vp])
-_sig("cs_rasterizer_dispatch_mesh", [_vp, _u32, _u32, _u32, _vp, _usize, _vp])
-_sig("cs_rasterizer_dispatch_mesh_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
-_sig("cs_device_create_descriptor_heap", [_vp, _u32, _u32, _out])
-_sig("cs_descriptor_heap_free", [_vp], None)
-_sig("cs_descriptor_heap_add", [_vp, _u32, _vp, ctypes.POINTER(_u32)])
-_sig("cs_descriptor_heap_add_sampler", [_vp, _vp, ctypes.POINTER(_u32)])
-_sig("cs_descriptor_heap_set", [_vp, _u32, _u32, _vp])
-_sig("cs_descriptor_heap_set_sampler", [_vp, _u32, _vp])
-_sig("cs_descriptor_heap_remove", [_vp, _u32, _u32])
-_sig("cs_descriptor_heap_info", [_vp] + [ctypes.POINTER(_u32)] * 4)
-_sig("cs_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
-_sig("cs_reflect_wgsl", [_cstr, _out])
-_sig("cs_reflect_glsl", [_cstr, _out])
-_sig("cs_reflect_spirv", [_vp, _usize, _out])
-_sig("cs_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
-_sig("cs_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
-_sig("cs_blas_free", [_vp], None)
-_sig("cs_device_create_tlas", [_vp, _u32, _out])
+_sig("compushady_device_mesh_shader_limits", [_vp, _vp])
+_sig("compushady_rasterizer_dispatch_mesh", [_vp, _u32, _u32, _u32, _vp, _usize, _vp])
+_sig("compushady_rasterizer_dispatch_mesh_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
+_sig("compushady_device_create_descriptor_heap", [_vp, _u32, _u32, _out])
+_sig("compushady_descriptor_heap_free", [_vp], None)
+_sig("compushady_descriptor_heap_add", [_vp, _u32, _vp, ctypes.POINTER(_u32)])
+_sig("compushady_descriptor_heap_add_sampler", [_vp, _vp, ctypes.POINTER(_u32)])
+_sig("compushady_descriptor_heap_set", [_vp, _u32, _u32, _vp])
+_sig("compushady_descriptor_heap_set_sampler", [_vp, _u32, _vp])
+_sig("compushady_descriptor_heap_remove", [_vp, _u32, _u32])
+_sig("compushady_descriptor_heap_info", [_vp] + [ctypes.POINTER(_u32)] * 4)
+_sig("compushady_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
+_sig("compushady_reflect_wgsl", [_cstr, _out])
+_sig("compushady_reflect_glsl", [_cstr, _out])
+_sig("compushady_reflect_spirv", [_vp, _usize, _out])
+_sig("compushady_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
+_sig("compushady_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
+_sig("compushady_blas_free", [_vp], None)
+_sig("compushady_device_create_tlas", [_vp, _u32, _out])
 _sig(
-    "cs_tlas_build",
+    "compushady_tlas_build",
     [_vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), _u32],
 )
-_sig("cs_tlas_resource", [_vp, _out])
-_sig("cs_tlas_free", [_vp], None)
+_sig("compushady_tlas_resource", [_vp, _out])
+_sig("compushady_tlas_free", [_vp], None)
 _sig(
-    "cs_device_create_raytracer",
+    "compushady_device_create_raytracer",
     [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_cstr), _u32]
     + [ctypes.POINTER(_cstr)] * 3
     + [_u32, ctypes.POINTER(_cstr), _u32, _u32, _u32, _u32]
     + [ctypes.POINTER(_vp), _u32] * 4
     + [_u32, _vp, _out],
 )
-_sig("cs_raytracer_free", [_vp], None)
-_sig("cs_raytracer_dispatch_rays", [_vp, _u32, _u32, _u32, _vp, _usize])
-_sig("cs_raytracer_dispatch_rays_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
-_sig("cs_raytracer_bind", [_vp, _u32, _u32, _vp])
-if hasattr(_lib, "cs_metal_create_layer"):
-    _sig("cs_metal_create_layer", [_vp], _vp)
+_sig("compushady_raytracer_free", [_vp], None)
+_sig("compushady_raytracer_dispatch_rays", [_vp, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_raytracer_dispatch_rays_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("compushady_raytracer_bind", [_vp, _u32, _u32, _vp])
+if hasattr(_lib, "compushady_metal_create_layer"):
+    _sig("compushady_metal_create_layer", [_vp], _vp)
 
 _WINDOW_KINDS = {"win32": 1, "xlib": 2, "wayland": 3, "android": 4, "xcb": 5, "drm": 6, "appkit": 7}
 
-__version__ = _lib.cs_version().decode("utf8")
+__version__ = _lib.compushady_version().decode("utf8")
 
 _EXCEPTIONS = {
     1: "BufferException",
@@ -275,7 +275,7 @@ _EXCEPTIONS = {
 
 
 def _raise(code):
-    message = (_lib.cs_last_error() or b"").decode("utf8", "replace")
+    message = (_lib.compushady_last_error() or b"").decode("utf8", "replace")
     if code in _EXCEPTIONS:
         import compushady
 
@@ -298,7 +298,7 @@ def _take_string(ptr):
     try:
         return ctypes.cast(ptr, _cstr).value.decode("utf8", "replace")
     finally:
-        _lib.cs_string_free(ptr)
+        _lib.compushady_string_free(ptr)
 
 
 def _readable(data):
@@ -349,21 +349,21 @@ def _create(fn, *args):
 
 def create_metal_layer(window_or_view):
     """A CAMetalLayer attached to an NSWindow's content view or an NSView (macOS)."""
-    if not hasattr(_lib, "cs_metal_create_layer"):
+    if not hasattr(_lib, "compushady_metal_create_layer"):
         raise NotImplementedError("CAMetalLayers exist only on Apple platforms")
-    layer = _lib.cs_metal_create_layer(window_or_view)
+    layer = _lib.compushady_metal_create_layer(window_or_view)
     if not layer:
         raise ValueError("unable to attach a CAMetalLayer to {0!r}".format(window_or_view))
     return layer
 
 
 def available_backends():
-    names = _take_string(_lib.cs_available_backends())
+    names = _take_string(_lib.compushady_available_backends())
     return [n for n in names.split(",") if n]
 
 
 def default_backend():
-    return _take_string(_lib.cs_default_backend())
+    return _take_string(_lib.compushady_default_backend())
 
 
 class Backend(object):
@@ -379,14 +379,14 @@ class Backend(object):
 
     def get_discovered_devices(self):
         if self._devices is None:
-            handle = _create(_lib.cs_device_list_create, self.name.encode("utf8"), 1 if self._debug else 0)
+            handle = _create(_lib.compushady_device_list_create, self.name.encode("utf8"), 1 if self._debug else 0)
             try:
-                count = _lib.cs_device_list_len(handle)
+                count = _lib.compushady_device_list_len(handle)
                 self._devices = [
-                    Device(_create(_lib.cs_device_list_get, handle, i)) for i in range(count)
+                    Device(_create(_lib.compushady_device_list_get, handle, i)) for i in range(count)
                 ]
             finally:
-                _lib.cs_device_list_free(handle)
+                _lib.compushady_device_list_free(handle)
         return list(self._devices)
 
     def get_shader_binary_type(self):
@@ -395,12 +395,12 @@ class Backend(object):
 
 
 class Device(_Handle):
-    _free = _lib.cs_device_free
+    _free = _lib.compushady_device_free
 
     def __init__(self, handle):
         _Handle.__init__(self, handle)
         info = _DeviceInfo()
-        _check(_lib.cs_device_info(self, ctypes.byref(info)))
+        _check(_lib.compushady_device_info(self, ctypes.byref(info)))
         self.name = info.name.decode("utf8", "replace")
         self.dedicated_video_memory = info.dedicated_video_memory
         self.dedicated_system_memory = info.dedicated_system_memory
@@ -410,27 +410,27 @@ class Device(_Handle):
         self.is_hardware = bool(info.is_hardware)
         self.is_discrete = bool(info.is_discrete)
         self.shader_binary_type = info.shader_binary_type
-        self.backend = _lib.cs_device_backend(self).decode("utf8")
+        self.backend = _lib.compushady_device_backend(self).decode("utf8")
 
     def __repr__(self):
         return "<compushady.Device '{0}' ({1})>".format(self.name, self.backend)
 
     def get_debug_messages(self):
-        messages = _take_string(_lib.cs_device_debug_messages(self))
+        messages = _take_string(_lib.compushady_device_debug_messages(self))
         return [m for m in messages.split("\n") if m]
 
     def create_heap(self, heap_type, size):
-        return Heap(_create(_lib.cs_device_create_heap, self, heap_type, size))
+        return Heap(_create(_lib.compushady_device_create_heap, self, heap_type, size))
 
     def create_buffer(self, heap_type, size, stride=0, format=0, heap=None, heap_offset=0, sparse=False):
         handle = _create(
-            _lib.cs_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, 1 if sparse else 0
+            _lib.compushady_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, 1 if sparse else 0
         )
         return Resource(handle, heap)
 
     def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1):
         handle = _create(
-            _lib.cs_device_create_texture,
+            _lib.compushady_device_create_texture,
             self,
             dimension,
             width,
@@ -456,7 +456,7 @@ class Device(_Handle):
 
     def create_sampler(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag):
         return Sampler(
-            _create(_lib.cs_device_create_sampler, self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag)
+            _create(_lib.compushady_device_create_sampler, self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag)
         )
 
     def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0, heap=None):
@@ -477,7 +477,7 @@ class Device(_Handle):
         for array, count in lists:
             args += [ctypes.cast(array, ctypes.POINTER(_vp)), count]
         handle = _create(
-            _lib.cs_device_create_compute,
+            _lib.compushady_device_create_compute,
             self,
             code,
             length,
@@ -512,7 +512,7 @@ class Device(_Handle):
         args = vs_args + ps_args + handles(rtv) + [dsv]
         args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
         handle = _create(
-            _lib.cs_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
+            _lib.compushady_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
         )
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
@@ -552,7 +552,7 @@ class Device(_Handle):
         args = as_args + ms_args + ps_args + handles(rtv) + [dsv]
         args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
         handle = _create(
-            _lib.cs_device_create_mesh_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
+            _lib.compushady_device_create_mesh_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
         )
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
@@ -563,7 +563,7 @@ class Device(_Handle):
     def mesh_shader_limits(self):
         """Mesh pipeline limits (``MeshShaderLimits``), None without mesh shaders."""
         limits = _MeshShaderLimitsC()
-        if _lib.cs_device_mesh_shader_limits(self, ctypes.byref(limits)) != 0:
+        if _lib.compushady_device_mesh_shader_limits(self, ctypes.byref(limits)) != 0:
             return None
         return MeshShaderLimits(
             limits.max_threads_per_group,
@@ -577,22 +577,22 @@ class Device(_Handle):
 
 
     def create_descriptor_heap(self, resources, samplers):
-        return DescriptorHeap(_create(_lib.cs_device_create_descriptor_heap, self, resources, samplers))
+        return DescriptorHeap(_create(_lib.compushady_device_create_descriptor_heap, self, resources, samplers))
 
     def create_blas_triangles(self, vertices, vertex_count, vertex_stride=12, vertex_offset=0, indices=None, index_count=0):
         blas = Blas(
-            _create(_lib.cs_device_create_blas_triangles, self, vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count)
+            _create(_lib.compushady_device_create_blas_triangles, self, vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count)
         )
         blas._keep = [vertices, indices]
         return blas
 
     def create_blas_aabbs(self, aabbs, count, stride=24, offset=0):
-        blas = Blas(_create(_lib.cs_device_create_blas_aabbs, self, aabbs, offset, stride, count))
+        blas = Blas(_create(_lib.compushady_device_create_blas_aabbs, self, aabbs, offset, stride, count))
         blas._keep = [aabbs]
         return blas
 
     def create_tlas(self, max_instances):
-        return Tlas(_create(_lib.cs_device_create_tlas, self, max_instances))
+        return Tlas(_create(_lib.compushady_device_create_tlas, self, max_instances))
 
     def create_raytracer(
         self,
@@ -635,7 +635,7 @@ class Device(_Handle):
 
         args = handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
         handle = _create(
-            _lib.cs_device_create_raytracer,
+            _lib.compushady_device_create_raytracer,
             self,
             code,
             length,
@@ -682,70 +682,70 @@ class Device(_Handle):
         if display < 0:  # size_t argument: -1 travels as its two's complement
             display &= (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
         handle = _create(
-            _lib.cs_device_create_swapchain, self, kind, display, window or 0, format, num_buffers, width, height
+            _lib.compushady_device_create_swapchain, self, kind, display, window or 0, format, num_buffers, width, height
         )
         return Swapchain(handle)
 
 
 class Heap(_Handle):
-    _free = _lib.cs_heap_free
+    _free = _lib.compushady_heap_free
 
     @property
     def size(self):
         size = _u64()
-        _check(_lib.cs_heap_info(self, None, ctypes.byref(size)))
+        _check(_lib.compushady_heap_info(self, None, ctypes.byref(size)))
         return size.value
 
     @property
     def heap_type(self):
         heap_type = _u32()
-        _check(_lib.cs_heap_info(self, ctypes.byref(heap_type), None))
+        _check(_lib.compushady_heap_info(self, ctypes.byref(heap_type), None))
         return heap_type.value
 
 
 class Sampler(_Handle):
-    _free = _lib.cs_sampler_free
+    _free = _lib.compushady_sampler_free
 
 
 class Resource(_Handle):
-    _free = _lib.cs_resource_free
+    _free = _lib.compushady_resource_free
 
     def __init__(self, handle, heap=None):
         _Handle.__init__(self, handle)
         self._heap = heap
         self._info = _ResourceInfo()
-        _check(_lib.cs_resource_info(self, ctypes.byref(self._info)))
+        _check(_lib.compushady_resource_info(self, ctypes.byref(self._info)))
         for field, _ in _ResourceInfo._fields_:
             setattr(self, field, getattr(self._info, field))
 
     def upload(self, data, offset=0):
         ptr, length, keep = _readable(data)
-        _check(_lib.cs_resource_upload(self, ptr, length, offset))
+        _check(_lib.compushady_resource_upload(self, ptr, length, offset))
 
     def upload2d(self, data, pitch, width, height, bytes_per_pixel):
         ptr, length, keep = _readable(data)
-        _check(_lib.cs_resource_upload2d(self, ptr, length, pitch, width, height, bytes_per_pixel))
+        _check(_lib.compushady_resource_upload2d(self, ptr, length, pitch, width, height, bytes_per_pixel))
 
     def upload_chunked(self, data, stride, filler):
         ptr, length, keep = _readable(data)
         fptr, flength, fkeep = _readable(filler)
-        _check(_lib.cs_resource_upload_chunked(self, ptr, length, stride, fptr, flength))
+        _check(_lib.compushady_resource_upload_chunked(self, ptr, length, stride, fptr, flength))
 
     def readback(self, size=0, offset=0):
         wanted = size if size else max(self.size - offset, 0)
         out = ctypes.create_string_buffer(max(wanted, 1))
         written = _usize()
-        _check(_lib.cs_resource_readback(self, size, offset, out, wanted, ctypes.byref(written)))
+        _check(_lib.compushady_resource_readback(self, size, offset, out, wanted, ctypes.byref(written)))
         return out.raw[: written.value]
 
     def readback_to_buffer(self, buffer, offset=0):
         ptr, length, keep = _writable(buffer)
-        _check(_lib.cs_resource_readback_into(self, ptr, length, offset))
+        _check(_lib.compushady_resource_readback_into(self, ptr, length, offset))
 
     def readback2d(self, pitch, width, height, bytes_per_pixel):
         wanted = width * height * bytes_per_pixel
         out = ctypes.create_string_buffer(max(wanted, 1))
-        _check(_lib.cs_resource_readback2d(self, pitch, width, height, bytes_per_pixel, out, wanted))
+        _check(_lib.compushady_resource_readback2d(self, pitch, width, height, bytes_per_pixel, out, wanted))
         return out.raw[:wanted]
 
     def copy_to(
@@ -771,7 +771,7 @@ class Resource(_Handle):
         region = _CopyRegion(
             size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
         )
-        _check(_lib.cs_resource_copy_to(self, destination, ctypes.byref(region)))
+        _check(_lib.compushady_resource_copy_to(self, destination, ctypes.byref(region)))
 
     def copy_to_submit(
         self,
@@ -796,10 +796,10 @@ class Resource(_Handle):
         region = _CopyRegion(
             size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
         )
-        return Fence(_create(_lib.cs_resource_copy_to_submit, self, destination, ctypes.byref(region)))
+        return Fence(_create(_lib.compushady_resource_copy_to_submit, self, destination, ctypes.byref(region)))
 
     def bind_tile(self, x, y, z, heap=None, heap_offset=0, slice=0):
-        _check(_lib.cs_resource_bind_tile(self, x, y, z, heap, heap_offset, slice))
+        _check(_lib.compushady_resource_bind_tile(self, x, y, z, heap, heap_offset, slice))
 
     def bind_tiles(self, tiles, submit=False):
         """``tiles``: (x, y, z, heap or None, heap_offset, slice) tuples."""
@@ -809,7 +809,7 @@ class Resource(_Handle):
         offsets = (_u64 * max(count, 1))(*[t[4] for t in tiles])
         fence = _vp()
         _check(
-            _lib.cs_resource_bind_tiles(
+            _lib.compushady_resource_bind_tiles(
                 self, count, arrays[0], arrays[1], arrays[2], arrays[3], heaps, offsets, ctypes.byref(fence) if submit else None
             )
         )
@@ -818,36 +818,36 @@ class Resource(_Handle):
 
     def mip_layout(self, mip):
         row_pitch, size = _u32(), _u64()
-        _check(_lib.cs_resource_mip_layout(self, mip, ctypes.byref(row_pitch), ctypes.byref(size)))
+        _check(_lib.compushady_resource_mip_layout(self, mip, ctypes.byref(row_pitch), ctypes.byref(size)))
         return row_pitch.value, size.value
 
     def mip_view(self, mip):
-        view = Resource(_create(_lib.cs_resource_mip_view, self, mip))
+        view = Resource(_create(_lib.compushady_resource_mip_view, self, mip))
         view._parent = self
         return view
 
 
 class Compute(_Handle):
-    _free = _lib.cs_compute_free
+    _free = _lib.compushady_compute_free
 
     def dispatch(self, x, y, z, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        _check(_lib.cs_compute_dispatch(self, x, y, z, ptr, length))
+        _check(_lib.compushady_compute_dispatch(self, x, y, z, ptr, length))
 
     def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        _check(_lib.cs_compute_dispatch_indirect(self, indirect_buffer, offset, ptr, length))
+        _check(_lib.compushady_compute_dispatch_indirect(self, indirect_buffer, offset, ptr, length))
 
     def dispatch_submit(self, x, y, z, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        return Fence(_create(_lib.cs_compute_dispatch_submit, self, x, y, z, ptr, length))
+        return Fence(_create(_lib.compushady_compute_dispatch_submit, self, x, y, z, ptr, length))
 
     def dispatch_indirect_submit(self, indirect_buffer, offset=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        return Fence(_create(_lib.cs_compute_dispatch_indirect_submit, self, indirect_buffer, offset, ptr, length))
+        return Fence(_create(_lib.compushady_compute_dispatch_indirect_submit, self, indirect_buffer, offset, ptr, length))
 
     def _bind(self, cls, index, resource):
-        _check(_lib.cs_compute_bind(self, cls, index, resource))
+        _check(_lib.compushady_compute_bind(self, cls, index, resource))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):
@@ -887,47 +887,47 @@ MeshShaderLimits = collections.namedtuple(
 
 
 class DescriptorHeap(_Handle):
-    _free = _lib.cs_descriptor_heap_free
+    _free = _lib.compushady_descriptor_heap_free
 
     def add(self, cls, resource):
         index = _u32()
-        _check(_lib.cs_descriptor_heap_add(self, cls, resource, ctypes.byref(index)))
+        _check(_lib.compushady_descriptor_heap_add(self, cls, resource, ctypes.byref(index)))
         return index.value
 
     def add_sampler(self, sampler):
         index = _u32()
-        _check(_lib.cs_descriptor_heap_add_sampler(self, sampler, ctypes.byref(index)))
+        _check(_lib.compushady_descriptor_heap_add_sampler(self, sampler, ctypes.byref(index)))
         return index.value
 
     def set(self, index, cls, resource):
-        _check(_lib.cs_descriptor_heap_set(self, index, cls, resource))
+        _check(_lib.compushady_descriptor_heap_set(self, index, cls, resource))
 
     def set_sampler(self, index, sampler):
-        _check(_lib.cs_descriptor_heap_set_sampler(self, index, sampler))
+        _check(_lib.compushady_descriptor_heap_set_sampler(self, index, sampler))
 
     def remove(self, index, sampler=False):
-        _check(_lib.cs_descriptor_heap_remove(self, index, 1 if sampler else 0))
+        _check(_lib.compushady_descriptor_heap_remove(self, index, 1 if sampler else 0))
 
     def info(self):
         values = [_u32() for _ in range(4)]
-        _check(_lib.cs_descriptor_heap_info(self, *[ctypes.byref(v) for v in values]))
+        _check(_lib.compushady_descriptor_heap_info(self, *[ctypes.byref(v) for v in values]))
         return tuple(v.value for v in values)
 
 
 class Rasterizer(_Handle):
-    _free = _lib.cs_rasterizer_free
+    _free = _lib.compushady_rasterizer_free
 
     def dispatch_mesh(self, x=1, y=1, z=1, push=None, submit=False):
         ptr, length, keep = _readable(push if push is not None else b"")
         fence = _vp()
-        _check(_lib.cs_rasterizer_dispatch_mesh(self, x, y, z, ptr, length, ctypes.byref(fence) if submit else None))
+        _check(_lib.compushady_rasterizer_dispatch_mesh(self, x, y, z, ptr, length, ctypes.byref(fence) if submit else None))
         return Fence(fence.value) if submit else None
 
     def dispatch_mesh_indirect(self, args, offset=0, draw_count=1, stride=12, count=None, count_offset=0, push=None, submit=False):
         ptr, length, keep = _readable(push if push is not None else b"")
         fence = _vp()
         _check(
-            _lib.cs_rasterizer_dispatch_mesh_indirect(
+            _lib.compushady_rasterizer_dispatch_mesh_indirect(
                 self, args, offset, draw_count, stride, count, count_offset, ptr, length, ctypes.byref(fence) if submit else None
             )
         )
@@ -935,32 +935,32 @@ class Rasterizer(_Handle):
 
     def draw(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        _check(_lib.cs_rasterizer_draw(self, vertex_count, instance_count, first_vertex, first_instance, ptr, length))
+        _check(_lib.compushady_rasterizer_draw(self, vertex_count, instance_count, first_vertex, first_instance, ptr, length))
 
     def draw_submit(self, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
         return Fence(
-            _create(_lib.cs_rasterizer_draw_submit, self, vertex_count, instance_count, first_vertex, first_instance, ptr, length)
+            _create(_lib.compushady_rasterizer_draw_submit, self, vertex_count, instance_count, first_vertex, first_instance, ptr, length)
         )
 
     def draw_indirect(self, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None, submit=False):
         ptr, length, keep = _readable(push if push is not None else b"")
         fence = _vp()
         _check(
-            _lib.cs_rasterizer_draw_indirect(
+            _lib.compushady_rasterizer_draw_indirect(
                 self, args, offset, draw_count, stride, count, count_offset, ptr, length, ctypes.byref(fence) if submit else None
             )
         )
         return Fence(fence.value) if submit else None
 
     def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
-        _check(_lib.cs_rasterizer_clear(self, (ctypes.c_float * 4)(*color)))
+        _check(_lib.compushady_rasterizer_clear(self, (ctypes.c_float * 4)(*color)))
 
     def clear_submit(self, color=(0.0, 0.0, 0.0, 0.0)):
-        return Fence(_create(_lib.cs_rasterizer_clear_submit, self, (ctypes.c_float * 4)(*color)))
+        return Fence(_create(_lib.compushady_rasterizer_clear_submit, self, (ctypes.c_float * 4)(*color)))
 
     def _bind(self, cls, index, resource):
-        _check(_lib.cs_rasterizer_bind(self, cls, index, resource))
+        _check(_lib.compushady_rasterizer_bind(self, cls, index, resource))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):
@@ -974,15 +974,15 @@ class Rasterizer(_Handle):
 
 
 class Blas(_Handle):
-    _free = _lib.cs_blas_free
+    _free = _lib.compushady_blas_free
 
 
 class Tlas(_Handle):
-    _free = _lib.cs_tlas_free
+    _free = _lib.compushady_tlas_free
 
     def resource(self):
         """The TLAS as a ``Resource``, to bind as an SRV."""
-        resource = Resource(_create(_lib.cs_tlas_resource, self))
+        resource = Resource(_create(_lib.compushady_tlas_resource, self))
         resource._tlas = self
         return resource
 
@@ -994,23 +994,23 @@ class Tlas(_Handle):
         ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
         masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
         hit_groups = (_u32 * max(count, 1))(*[i[4] for i in instances])
-        _check(_lib.cs_tlas_build(self, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, count))
+        _check(_lib.compushady_tlas_build(self, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, count))
         self._blases = [i[0] for i in instances]
 
 
 class RayTracer(_Handle):
-    _free = _lib.cs_raytracer_free
+    _free = _lib.compushady_raytracer_free
 
     def dispatch_rays(self, x, y, z, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        _check(_lib.cs_raytracer_dispatch_rays(self, x, y, z, ptr, length))
+        _check(_lib.compushady_raytracer_dispatch_rays(self, x, y, z, ptr, length))
 
     def dispatch_rays_submit(self, x, y, z, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
-        return Fence(_create(_lib.cs_raytracer_dispatch_rays_submit, self, x, y, z, ptr, length))
+        return Fence(_create(_lib.compushady_raytracer_dispatch_rays_submit, self, x, y, z, ptr, length))
 
     def _bind(self, cls, index, resource):
-        _check(_lib.cs_raytracer_bind(self, cls, index, resource))
+        _check(_lib.compushady_raytracer_bind(self, cls, index, resource))
         self._keep.append([resource])
 
     def bind_cbv(self, index, resource):
@@ -1024,11 +1024,11 @@ class RayTracer(_Handle):
 
 
 class Swapchain(_Handle):
-    _free = _lib.cs_swapchain_free
+    _free = _lib.compushady_swapchain_free
 
     def _size(self):
         width, height = _u32(), _u32()
-        _check(_lib.cs_swapchain_size(self, ctypes.byref(width), ctypes.byref(height)))
+        _check(_lib.compushady_swapchain_size(self, ctypes.byref(width), ctypes.byref(height)))
         return width.value, height.value
 
     @property
@@ -1040,7 +1040,7 @@ class Swapchain(_Handle):
         return self._size()[1]
 
     def present(self, resource, x=0, y=0):
-        _check(_lib.cs_swapchain_present(self, resource, x, y))
+        _check(_lib.compushady_swapchain_present(self, resource, x, y))
 
 
 class Fence(_Handle):
@@ -1048,15 +1048,15 @@ class Fence(_Handle):
 
     The work keeps running if the fence is dropped; it keeps the resources it uses alive."""
 
-    _free = _lib.cs_fence_free
+    _free = _lib.compushady_fence_free
 
     @property
     def done(self):
-        return bool(_lib.cs_fence_is_done(self))
+        return bool(_lib.compushady_fence_is_done(self))
 
     def wait(self):
         # ctypes releases the GIL while the native call blocks.
-        _check(_lib.cs_fence_wait(self))
+        _check(_lib.compushady_fence_wait(self))
 
     def __await__(self):
         if self.done:
@@ -1107,15 +1107,15 @@ def reflect(shader):
     if source is not None:
         kind = source[0]
         if kind == "hlsl":
-            ptr = _create(_lib.cs_reflect_hlsl, *[s.encode("utf8") for s in source[1:]])
+            ptr = _create(_lib.compushady_reflect_hlsl, *[s.encode("utf8") for s in source[1:]])
         elif kind == "wgsl":
-            ptr = _create(_lib.cs_reflect_wgsl, source[1].encode("utf8"))
+            ptr = _create(_lib.compushady_reflect_wgsl, source[1].encode("utf8"))
         else:
-            ptr = _create(_lib.cs_reflect_glsl, source[1].encode("utf8"))
+            ptr = _create(_lib.compushady_reflect_glsl, source[1].encode("utf8"))
         return _parse_reflection(_take_string(ptr))
     if getattr(shader, "binary_type", None) == _SPIRV or bytes(shader[:4]) == b"\x03\x02\x23\x07":
         code, length, keep = _readable(shader)
-        return _parse_reflection(_take_string(_create(_lib.cs_reflect_spirv, code, length)))
+        return _parse_reflection(_take_string(_create(_lib.compushady_reflect_spirv, code, length)))
     raise ValueError("resource names need a shader compiled by compushady.shaders (or SPIR-V)")
 
 
@@ -1127,7 +1127,7 @@ def _shader(handle):
         entry = _cstr()
         workgroup = (_u32 * 3)()
         _check(
-            _lib.cs_shader_info(
+            _lib.compushady_shader_info(
                 handle, ctypes.byref(code), ctypes.byref(length), ctypes.byref(binary_type), ctypes.byref(entry), workgroup
             )
         )
@@ -1137,25 +1137,25 @@ def _shader(handle):
         blob.workgroup_size = tuple(workgroup)
         return blob
     finally:
-        _lib.cs_shader_free(handle)
+        _lib.compushady_shader_free(handle)
 
 
 def compile_hlsl(source, entry_point, binary_type, target="cs_6_0"):
     shader = _shader(
-        _create(_lib.cs_compile_hlsl, source.encode("utf8"), entry_point.encode("utf8"), target.encode("utf8"), binary_type)
+        _create(_lib.compushady_compile_hlsl, source.encode("utf8"), entry_point.encode("utf8"), target.encode("utf8"), binary_type)
     )
     shader._source = ("hlsl", source, entry_point, target)
     return shader
 
 
 def compile_wgsl(source, entry_point, binary_type):
-    shader = _shader(_create(_lib.cs_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    shader = _shader(_create(_lib.compushady_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
     shader._source = ("wgsl", source)
     return shader
 
 
 def compile_glsl(source, entry_point, binary_type):
-    shader = _shader(_create(_lib.cs_compile_glsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    shader = _shader(_create(_lib.compushady_compile_glsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
     shader._source = ("glsl", source)
     return shader
 

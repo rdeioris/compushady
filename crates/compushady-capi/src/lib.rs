@@ -4,10 +4,10 @@
 //! every CPython from 3.6 on (and releases the GIL around every call). C/C++ hosts can use it too.
 //!
 //! Conventions:
-//! - Objects are opaque pointers created by `cs_*_create*`/`cs_compile_*` and released with the
-//!   matching `cs_*_free`. Resources keep what they need alive internally.
+//! - Objects are opaque pointers created by `compushady_*_create*`/`compushady_compile_*` and released with the
+//!   matching `compushady_*_free`. Resources keep what they need alive internally.
 //! - Every fallible function returns a status (`CS_OK` = 0, otherwise one of the `CS_ERROR_*`
-//!   codes); the message is available from `cs_last_error()` on the same thread.
+//!   codes); the message is available from `compushady_last_error()` on the same thread.
 //! - Strings are UTF-8, NUL terminated.
 
 #![allow(clippy::missing_safety_doc)]
@@ -132,19 +132,19 @@ static VERSION: &CStr = match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_
 
 /// Library version.
 #[unsafe(no_mangle)]
-pub extern "C" fn cs_version() -> *const c_char {
+pub extern "C" fn compushady_version() -> *const c_char {
     VERSION.as_ptr()
 }
 
 /// Message of the last error raised on this thread (valid until the next failing call).
 #[unsafe(no_mangle)]
-pub extern "C" fn cs_last_error() -> *const c_char {
+pub extern "C" fn compushady_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
 
 /// Release a string returned by this library.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_string_free(s: *mut c_char) {
+pub unsafe extern "C" fn compushady_string_free(s: *mut c_char) {
     if !s.is_null() {
         drop(unsafe { CString::from_raw(s) });
     }
@@ -154,26 +154,26 @@ fn owned_string(s: String) -> *mut c_char {
     CString::new(s.replace('\0', " ")).unwrap_or_default().into_raw()
 }
 
-/// Comma separated names of the backends in this build (free with `cs_string_free`).
+/// Comma separated names of the backends in this build (free with `compushady_string_free`).
 #[unsafe(no_mangle)]
-pub extern "C" fn cs_available_backends() -> *mut c_char {
+pub extern "C" fn compushady_available_backends() -> *mut c_char {
     owned_string(BackendKind::available().iter().map(|b| b.name()).collect::<Vec<_>>().join(","))
 }
 
-/// The platform's preferred backend name (free with `cs_string_free`).
+/// The platform's preferred backend name (free with `compushady_string_free`).
 #[unsafe(no_mangle)]
-pub extern "C" fn cs_default_backend() -> *mut c_char {
+pub extern "C" fn compushady_default_backend() -> *mut c_char {
     owned_string(BackendKind::platform_default().name().to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
 // Devices
 
-pub struct CsDeviceList(Vec<cs::Device>);
-pub struct CsDevice(cs::Device);
+pub struct CompushadyDeviceList(Vec<cs::Device>);
+pub struct CompushadyDevice(cs::Device);
 
 #[repr(C)]
-pub struct CsDeviceInfo {
+pub struct CompushadyDeviceInfo {
     pub name: [c_char; 256],
     pub dedicated_video_memory: u64,
     pub dedicated_system_memory: u64,
@@ -187,44 +187,44 @@ pub struct CsDeviceInfo {
 
 /// Enumerate the devices of `backend` ("vulkan", "d3d12", "metal", "wgpu").
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_list_create(backend: *const c_char, debug: u32, list: *mut *mut CsDeviceList) -> i32 {
+pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, debug: u32, list: *mut *mut CompushadyDeviceList) -> i32 {
     guard(|| {
         let name = unsafe { str_arg(backend)? };
         let kind = BackendKind::from_name(name)
             .filter(|k| BackendKind::available().contains(k))
             .ok_or_else(|| set_error(CS_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
         let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0 }).check()?;
-        unsafe { out(list, CsDeviceList(devices)) }
+        unsafe { out(list, CompushadyDeviceList(devices)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_list_len(list: *const CsDeviceList) -> u32 {
+pub unsafe extern "C" fn compushady_device_list_len(list: *const CompushadyDeviceList) -> u32 {
     unsafe { list.as_ref() }.map_or(0, |l| l.0.len() as u32)
 }
 
-/// A new handle to the `index`-th device of the list (free with `cs_device_free`).
+/// A new handle to the `index`-th device of the list (free with `compushady_device_free`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_list_get(list: *const CsDeviceList, index: u32, device: *mut *mut CsDevice) -> i32 {
+pub unsafe extern "C" fn compushady_device_list_get(list: *const CompushadyDeviceList, index: u32, device: *mut *mut CompushadyDevice) -> i32 {
     guard(|| {
         let list = unsafe { obj(list)? };
         let d = list.0.get(index as usize).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid device index {index}")))?;
-        unsafe { out(device, CsDevice(d.clone())) }
+        unsafe { out(device, CompushadyDevice(d.clone())) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_list_free(list: *mut CsDeviceList) {
+pub unsafe extern "C" fn compushady_device_list_free(list: *mut CompushadyDeviceList) {
     unsafe { free(list) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_free(device: *mut CsDevice) {
+pub unsafe extern "C" fn compushady_device_free(device: *mut CompushadyDevice) {
     unsafe { free(device) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_info(device: *const CsDevice, info: *mut CsDeviceInfo) -> i32 {
+pub unsafe extern "C" fn compushady_device_info(device: *const CompushadyDevice, info: *mut CompushadyDeviceInfo) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL info".into()))?;
@@ -247,7 +247,7 @@ pub unsafe extern "C" fn cs_device_info(device: *const CsDevice, info: *mut CsDe
 
 /// Backend name of a device (static string).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_backend(device: *const CsDevice) -> *const c_char {
+pub unsafe extern "C" fn compushady_device_backend(device: *const CompushadyDevice) -> *const c_char {
     match unsafe { device.as_ref() }.map(|d| d.0.backend()) {
         Some(BackendKind::Vulkan) => c"vulkan".as_ptr(),
         Some(BackendKind::D3D12) => c"d3d12".as_ptr(),
@@ -257,38 +257,38 @@ pub unsafe extern "C" fn cs_device_backend(device: *const CsDevice) -> *const c_
     }
 }
 
-/// Pending debug messages, newline separated (free with `cs_string_free`).
+/// Pending debug messages, newline separated (free with `compushady_string_free`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_debug_messages(device: *const CsDevice) -> *mut c_char {
+pub unsafe extern "C" fn compushady_device_debug_messages(device: *const CompushadyDevice) -> *mut c_char {
     owned_string(unsafe { device.as_ref() }.map(|d| d.0.debug_messages().join("\n")).unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------------------------
 // Heaps, resources, samplers
 
-pub struct CsHeap(cs::Heap);
-pub struct CsResource(cs::Resource);
-pub struct CsSampler(cs::Sampler);
+pub struct CompushadyHeap(cs::Heap);
+pub struct CompushadyResource(cs::Resource);
+pub struct CompushadySampler(cs::Sampler);
 
 fn heap_type(v: u32, err: fn(String) -> cs::Error) -> Result<cs::HeapType, i32> {
     cs::HeapType::from_u32(v).ok_or_else(|| fail(err(format!("Invalid heap type: {v}"))))
 }
 
-unsafe fn heap_arg(heap: *const CsHeap, offset: u64) -> Option<(cs::Heap, u64)> {
+unsafe fn heap_arg(heap: *const CompushadyHeap, offset: u64) -> Option<(cs::Heap, u64)> {
     unsafe { heap.as_ref() }.map(|h| (h.0.clone(), offset))
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_heap(device: *const CsDevice, heap_type_id: u32, size: u64, heap: *mut *mut CsHeap) -> i32 {
+pub unsafe extern "C" fn compushady_device_create_heap(device: *const CompushadyDevice, heap_type_id: u32, size: u64, heap: *mut *mut CompushadyHeap) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let h = d.0.create_heap(heap_type(heap_type_id, cs::Error::Heap)?, size).check()?;
-        unsafe { out(heap, CsHeap(h)) }
+        unsafe { out(heap, CompushadyHeap(h)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_heap_info(heap: *const CsHeap, heap_type: *mut u32, size: *mut u64) -> i32 {
+pub unsafe extern "C" fn compushady_heap_info(heap: *const CompushadyHeap, heap_type: *mut u32, size: *mut u64) -> i32 {
     guard(|| {
         let h = unsafe { obj(heap)? };
         unsafe {
@@ -304,22 +304,22 @@ pub unsafe extern "C" fn cs_heap_info(heap: *const CsHeap, heap_type: *mut u32, 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_heap_free(heap: *mut CsHeap) {
+pub unsafe extern "C" fn compushady_heap_free(heap: *mut CompushadyHeap) {
     unsafe { free(heap) }
 }
 
 /// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_buffer(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_buffer(
+    device: *const CompushadyDevice,
     heap_type_id: u32,
     size: u64,
     stride: u32,
     format: u32,
-    heap: *const CsHeap,
+    heap: *const CompushadyHeap,
     heap_offset: u64,
     sparse: u32,
-    resource: *mut *mut CsResource,
+    resource: *mut *mut CompushadyResource,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -332,25 +332,25 @@ pub unsafe extern "C" fn cs_device_create_buffer(
         };
         let heap = unsafe { heap_arg(heap, heap_offset) };
         let r = d.0.create_buffer_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
-        unsafe { out(resource, CsResource(r)) }
+        unsafe { out(resource, CompushadyResource(r)) }
     })
 }
 
 /// Create a texture. `dimension` is 1, 2 or 3; `heap` may be NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_texture(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_texture(
+    device: *const CompushadyDevice,
     dimension: u32,
     width: u32,
     height: u32,
     depth: u32,
     slices: u32,
     format: u32,
-    heap: *const CsHeap,
+    heap: *const CompushadyHeap,
     heap_offset: u64,
     sparse: u32,
     mips: u32,
-    resource: *mut *mut CsResource,
+    resource: *mut *mut CompushadyResource,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -365,17 +365,17 @@ pub unsafe extern "C" fn cs_device_create_texture(
         desc.mips = mips;
         let heap = unsafe { heap_arg(heap, heap_offset) };
         let r = d.0.create_texture_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
-        unsafe { out(resource, CsResource(r)) }
+        unsafe { out(resource, CompushadyResource(r)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_free(resource: *mut CsResource) {
+pub unsafe extern "C" fn compushady_resource_free(resource: *mut CompushadyResource) {
     unsafe { free(resource) }
 }
 
 #[repr(C)]
-pub struct CsResourceInfo {
+pub struct CompushadyResourceInfo {
     pub size: u64,
     pub heap_size: u64,
     pub width: u32,
@@ -396,13 +396,13 @@ pub struct CsResourceInfo {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_info(resource: *const CsResource, info: *mut CsResourceInfo) -> i32 {
+pub unsafe extern "C" fn compushady_resource_info(resource: *const CompushadyResource, info: *mut CompushadyResourceInfo) -> i32 {
     guard(|| {
         let r = unsafe { obj(resource)? };
         let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL info".into()))?;
         let i = r.0.info();
         let t = r.0.tiles();
-        *info = CsResourceInfo {
+        *info = CompushadyResourceInfo {
             size: i.size,
             heap_size: i.heap_size,
             width: i.width(),
@@ -426,17 +426,17 @@ pub unsafe extern "C" fn cs_resource_info(resource: *const CsResource, info: *mu
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_upload(resource: *const CsResource, data: *const u8, len: usize, offset: u64) -> i32 {
+pub unsafe extern "C" fn compushady_resource_upload(resource: *const CompushadyResource, data: *const u8, len: usize, offset: u64) -> i32 {
     guard(|| unsafe { obj(resource)? }.0.upload(unsafe { bytes_arg(data, len) }, offset).check())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_upload2d(resource: *const CsResource, data: *const u8, len: usize, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> i32 {
+pub unsafe extern "C" fn compushady_resource_upload2d(resource: *const CompushadyResource, data: *const u8, len: usize, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> i32 {
     guard(|| unsafe { obj(resource)? }.0.upload2d(unsafe { bytes_arg(data, len) }, pitch, width, height, bytes_per_pixel).check())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_upload_chunked(resource: *const CsResource, data: *const u8, len: usize, stride: u32, filler: *const u8, filler_len: usize) -> i32 {
+pub unsafe extern "C" fn compushady_resource_upload_chunked(resource: *const CompushadyResource, data: *const u8, len: usize, stride: u32, filler: *const u8, filler_len: usize) -> i32 {
     guard(|| {
         unsafe { obj(resource)? }
             .0
@@ -448,7 +448,7 @@ pub unsafe extern "C" fn cs_resource_upload_chunked(resource: *const CsResource,
 /// Read `size` bytes at `offset` into `dst` (`size == 0` reads to the end; `dst_len` must fit).
 /// `written` receives the number of bytes copied.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_readback(resource: *const CsResource, size: u64, offset: u64, dst: *mut u8, dst_len: usize, written: *mut usize) -> i32 {
+pub unsafe extern "C" fn compushady_resource_readback(resource: *const CompushadyResource, size: u64, offset: u64, dst: *mut u8, dst_len: usize, written: *mut usize) -> i32 {
     guard(|| {
         let data = unsafe { obj(resource)? }.0.readback(size, offset).check()?;
         let dst = unsafe { bytes_mut_arg(dst, dst_len) };
@@ -465,13 +465,13 @@ pub unsafe extern "C" fn cs_resource_readback(resource: *const CsResource, size:
 
 /// Read into `dst` up to its length or the end of the resource.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_readback_into(resource: *const CsResource, dst: *mut u8, dst_len: usize, offset: u64) -> i32 {
+pub unsafe extern "C" fn compushady_resource_readback_into(resource: *const CompushadyResource, dst: *mut u8, dst_len: usize, offset: u64) -> i32 {
     guard(|| unsafe { obj(resource)? }.0.readback_into(unsafe { bytes_mut_arg(dst, dst_len) }, offset).check())
 }
 
 /// Read rows laid out with `pitch` into `dst` (must hold `width * height * bytes_per_pixel`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_readback2d(resource: *const CsResource, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32, dst: *mut u8, dst_len: usize) -> i32 {
+pub unsafe extern "C" fn compushady_resource_readback2d(resource: *const CompushadyResource, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32, dst: *mut u8, dst_len: usize) -> i32 {
     guard(|| {
         let data = unsafe { obj(resource)? }.0.readback2d(pitch, width, height, bytes_per_pixel).check()?;
         let dst = unsafe { bytes_mut_arg(dst, dst_len) };
@@ -484,7 +484,7 @@ pub unsafe extern "C" fn cs_resource_readback2d(resource: *const CsResource, pit
 }
 
 #[repr(C)]
-pub struct CsCopyRegion {
+pub struct CompushadyCopyRegion {
     pub size: u64,
     pub src_offset: u64,
     pub dst_offset: u64,
@@ -505,7 +505,7 @@ pub struct CsCopyRegion {
 
 /// GPU copy; `region` may be NULL (whole resource).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_copy_to(src: *const CsResource, dst: *const CsResource, region: *const CsCopyRegion) -> i32 {
+pub unsafe extern "C" fn compushady_resource_copy_to(src: *const CompushadyResource, dst: *const CompushadyResource, region: *const CompushadyCopyRegion) -> i32 {
     guard(|| {
         let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
         let r = match unsafe { region.as_ref() } {
@@ -535,7 +535,7 @@ pub unsafe extern "C" fn cs_resource_copy_to(src: *const CsResource, dst: *const
 
 /// Map a tile of a sparse resource to `heap` at `heap_offset` (NULL heap unmaps it).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_bind_tile(resource: *const CsResource, x: u32, y: u32, z: u32, heap: *const CsHeap, heap_offset: u64, slice: u32) -> i32 {
+pub unsafe extern "C" fn compushady_resource_bind_tile(resource: *const CompushadyResource, x: u32, y: u32, z: u32, heap: *const CompushadyHeap, heap_offset: u64, slice: u32) -> i32 {
     guard(|| {
         let heap = unsafe { heap_arg(heap, heap_offset) };
         unsafe { obj(resource)? }.0.bind_tile(x, y, z, heap.as_ref().map(|(h, o)| (h, *o)), slice).check()
@@ -543,14 +543,14 @@ pub unsafe extern "C" fn cs_resource_bind_tile(resource: *const CsResource, x: u
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_sampler(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_sampler(
+    device: *const CompushadyDevice,
     address_mode_u: u32,
     address_mode_v: u32,
     address_mode_w: u32,
     filter_min: u32,
     filter_mag: u32,
-    sampler: *mut *mut CsSampler,
+    sampler: *mut *mut CompushadySampler,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -573,19 +573,19 @@ pub unsafe extern "C" fn cs_device_create_sampler(
             filter_mag: filter(filter_mag)?,
         };
         let s = d.0.create_sampler(desc).check()?;
-        unsafe { out(sampler, CsSampler(s)) }
+        unsafe { out(sampler, CompushadySampler(s)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_sampler_free(sampler: *mut CsSampler) {
+pub unsafe extern "C" fn compushady_sampler_free(sampler: *mut CompushadySampler) {
     unsafe { free(sampler) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Compute
 
-pub struct CsCompute(cs::Compute);
+pub struct CompushadyCompute(cs::Compute);
 
 unsafe fn handles<'a, T>(p: *const *const T, n: u32) -> Result<Vec<&'a T>, i32> {
     if n == 0 {
@@ -600,25 +600,25 @@ unsafe fn handles<'a, T>(p: *const *const T, n: u32) -> Result<Vec<&'a T>, i32> 
 /// Create a compute pipeline. `binary_type` is the blob's `ShaderBinaryType`; `entry_point` may
 /// be NULL (taken from the blob); `workgroup_size` may be NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_compute(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_compute(
+    device: *const CompushadyDevice,
     code: *const u8,
     code_len: usize,
     binary_type: u32,
     entry_point: *const c_char,
     workgroup_size: *const u32,
-    cbv: *const *const CsResource,
+    cbv: *const *const CompushadyResource,
     cbv_count: u32,
-    srv: *const *const CsResource,
+    srv: *const *const CompushadyResource,
     srv_count: u32,
-    uav: *const *const CsResource,
+    uav: *const *const CompushadyResource,
     uav_count: u32,
-    samplers: *const *const CsSampler,
+    samplers: *const *const CompushadySampler,
     samplers_count: u32,
     push_size: u32,
     bindless: u32,
-    descriptor_heap: *const CsDescriptorHeap,
-    compute: *mut *mut CsCompute,
+    descriptor_heap: *const CompushadyDescriptorHeap,
+    compute: *mut *mut CompushadyCompute,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -639,22 +639,22 @@ pub unsafe extern "C" fn cs_device_create_compute(
             .0
             .create_compute(&blob, cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, heap: unsafe { descriptor_heap_arg(descriptor_heap)? }, ..Default::default() })
             .check()?;
-        unsafe { out(compute, CsCompute(c)) }
+        unsafe { out(compute, CompushadyCompute(c)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compute_free(compute: *mut CsCompute) {
+pub unsafe extern "C" fn compushady_compute_free(compute: *mut CompushadyCompute) {
     unsafe { free(compute) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compute_dispatch(compute: *const CsCompute, x: u32, y: u32, z: u32, push: *const u8, push_len: usize) -> i32 {
+pub unsafe extern "C" fn compushady_compute_dispatch(compute: *const CompushadyCompute, x: u32, y: u32, z: u32, push: *const u8, push_len: usize) -> i32 {
     guard(|| unsafe { obj(compute)? }.0.dispatch(x, y, z, unsafe { bytes_arg(push, push_len) }).check())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compute_dispatch_indirect(compute: *const CsCompute, args: *const CsResource, offset: u64, push: *const u8, push_len: usize) -> i32 {
+pub unsafe extern "C" fn compushady_compute_dispatch_indirect(compute: *const CompushadyCompute, args: *const CompushadyResource, offset: u64, push: *const u8, push_len: usize) -> i32 {
     guard(|| {
         let (c, a) = unsafe { (obj(compute)?, obj(args)?) };
         c.0.dispatch_indirect(&a.0, offset, unsafe { bytes_arg(push, push_len) }).check()
@@ -663,7 +663,7 @@ pub unsafe extern "C" fn cs_compute_dispatch_indirect(compute: *const CsCompute,
 
 /// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compute_bind(compute: *const CsCompute, class: u32, index: u32, resource: *const CsResource) -> i32 {
+pub unsafe extern "C" fn compushady_compute_bind(compute: *const CompushadyCompute, class: u32, index: u32, resource: *const CompushadyResource) -> i32 {
     guard(|| {
         let (c, r) = unsafe { (obj(compute)?, obj(resource)?) };
         match class {
@@ -679,20 +679,20 @@ pub unsafe extern "C" fn cs_compute_bind(compute: *const CsCompute, class: u32, 
 // ---------------------------------------------------------------------------------------------
 // Shader compilers
 
-pub struct CsShader {
+pub struct CompushadyShader {
     blob: cs::ShaderBlob,
     entry: CString,
 }
 
-unsafe fn shader_out(shader: *mut *mut CsShader, r: cs::Result<cs::ShaderBlob>) -> Result<(), i32> {
+unsafe fn shader_out(shader: *mut *mut CompushadyShader, r: cs::Result<cs::ShaderBlob>) -> Result<(), i32> {
     let blob = r.map_err(fail_shader)?;
     let entry = CString::new(blob.entry_point.clone().unwrap_or_default()).unwrap_or_default();
-    unsafe { out(shader, CsShader { blob, entry }) }
+    unsafe { out(shader, CompushadyShader { blob, entry }) }
 }
 
 /// Compile HLSL (DXC) for `binary_type`. `target` is a profile such as "cs_6_0".
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compile_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, binary_type: u32, shader: *mut *mut CsShader) -> i32 {
+pub unsafe extern "C" fn compushady_compile_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e, tg) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
@@ -701,7 +701,7 @@ pub unsafe extern "C" fn cs_compile_hlsl(source: *const c_char, entry_point: *co
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compile_wgsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CsShader) -> i32 {
+pub unsafe extern "C" fn compushady_compile_wgsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
@@ -710,7 +710,7 @@ pub unsafe extern "C" fn cs_compile_wgsl(source: *const c_char, entry_point: *co
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compile_glsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CsShader) -> i32 {
+pub unsafe extern "C" fn compushady_compile_glsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
@@ -720,8 +720,8 @@ pub unsafe extern "C" fn cs_compile_glsl(source: *const c_char, entry_point: *co
 
 /// Access a compiled shader: code bytes, binary type, entry point and workgroup size.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_shader_info(
-    shader: *const CsShader,
+pub unsafe extern "C" fn compushady_shader_info(
+    shader: *const CompushadyShader,
     code: *mut *const u8,
     code_len: *mut usize,
     binary_type: *mut u32,
@@ -752,14 +752,14 @@ pub unsafe extern "C" fn cs_shader_info(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_shader_free(shader: *mut CsShader) {
+pub unsafe extern "C" fn compushady_shader_free(shader: *mut CompushadyShader) {
     unsafe { free(shader) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Swapchains
 
-pub struct CsSwapchain(cs::Swapchain);
+pub struct CompushadySwapchain(cs::Swapchain);
 
 pub const CS_WINDOW_WIN32: u32 = 1;
 pub const CS_WINDOW_XLIB: u32 = 2;
@@ -778,8 +778,8 @@ pub const CS_WINDOW_APPKIT: u32 = 7;
 /// XCB (`display` = xcb_connection_t*, `window` = xcb_window_t), WAYLAND (`display` =
 /// wl_display*, `window` = wl_surface*), ANDROID (`window` = ANativeWindow*).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_swapchain(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_swapchain(
+    device: *const CompushadyDevice,
     kind: u32,
     display: usize,
     window: usize,
@@ -787,7 +787,7 @@ pub unsafe extern "C" fn cs_device_create_swapchain(
     num_buffers: u32,
     width: u32,
     height: u32,
-    swapchain: *mut *mut CsSwapchain,
+    swapchain: *mut *mut CompushadySwapchain,
 ) -> i32 {
     use std::ffi::c_void;
     use std::num::{NonZeroIsize, NonZeroU32};
@@ -832,12 +832,12 @@ pub unsafe extern "C" fn cs_device_create_swapchain(
         let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height };
         // SAFETY: the caller guarantees the handles outlive the swapchain.
         let s = unsafe { d.0.create_swapchain(display, window, desc) }.check()?;
-        unsafe { out(swapchain, CsSwapchain(s)) }
+        unsafe { out(swapchain, CompushadySwapchain(s)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_swapchain_size(swapchain: *const CsSwapchain, width: *mut u32, height: *mut u32) -> i32 {
+pub unsafe extern "C" fn compushady_swapchain_size(swapchain: *const CompushadySwapchain, width: *mut u32, height: *mut u32) -> i32 {
     guard(|| {
         let s = unsafe { obj(swapchain)? };
         unsafe {
@@ -854,7 +854,7 @@ pub unsafe extern "C" fn cs_swapchain_size(swapchain: *const CsSwapchain, width:
 
 /// Copy `texture` at (x, y) of the next image and present it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_swapchain_present(swapchain: *const CsSwapchain, texture: *const CsResource, x: u32, y: u32) -> i32 {
+pub unsafe extern "C" fn compushady_swapchain_present(swapchain: *const CompushadySwapchain, texture: *const CompushadyResource, x: u32, y: u32) -> i32 {
     guard(|| {
         let (s, t) = unsafe { (obj(swapchain)?, obj(texture)?) };
         s.0.present(&t.0, x, y).check()
@@ -862,7 +862,7 @@ pub unsafe extern "C" fn cs_swapchain_present(swapchain: *const CsSwapchain, tex
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_swapchain_free(swapchain: *mut CsSwapchain) {
+pub unsafe extern "C" fn compushady_swapchain_free(swapchain: *mut CompushadySwapchain) {
     unsafe { free(swapchain) }
 }
 
@@ -870,7 +870,7 @@ pub unsafe extern "C" fn cs_swapchain_free(swapchain: *mut CsSwapchain) {
 /// `compushady.backends.metal.create_metal_layer`). NULL on failure.
 #[cfg(target_vendor = "apple")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_metal_create_layer(window_or_view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn compushady_metal_create_layer(window_or_view: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
     match catch_unwind(AssertUnwindSafe(|| unsafe { cs::backend::metal::create_metal_layer(window_or_view) })) {
         Ok(p) => p,
         Err(_) => ptr::null_mut(),
@@ -881,37 +881,37 @@ pub unsafe extern "C" fn cs_metal_create_layer(window_or_view: *mut std::ffi::c_
 // Asynchronous submission
 
 /// Completion of queued GPU work (keeps what the work uses alive).
-pub struct CsFence(cs::Fence);
+pub struct CompushadyFence(cs::Fence);
 
 /// Queue a dispatch without waiting; `fence` receives its completion.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compute_dispatch_submit(compute: *const CsCompute, x: u32, y: u32, z: u32, push: *const u8, push_len: usize, fence: *mut *mut CsFence) -> i32 {
+pub unsafe extern "C" fn compushady_compute_dispatch_submit(compute: *const CompushadyCompute, x: u32, y: u32, z: u32, push: *const u8, push_len: usize, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
         let f = unsafe { obj(compute)? }.0.dispatch_submit(x, y, z, unsafe { bytes_arg(push, push_len) }).check()?;
-        unsafe { out(fence, CsFence(f)) }
+        unsafe { out(fence, CompushadyFence(f)) }
     })
 }
 
 /// Queue an indirect dispatch without waiting.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_compute_dispatch_indirect_submit(
-    compute: *const CsCompute,
-    args: *const CsResource,
+pub unsafe extern "C" fn compushady_compute_dispatch_indirect_submit(
+    compute: *const CompushadyCompute,
+    args: *const CompushadyResource,
     offset: u64,
     push: *const u8,
     push_len: usize,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let (c, a) = unsafe { (obj(compute)?, obj(args)?) };
         let f = c.0.dispatch_indirect_submit(&a.0, offset, unsafe { bytes_arg(push, push_len) }).check()?;
-        unsafe { out(fence, CsFence(f)) }
+        unsafe { out(fence, CompushadyFence(f)) }
     })
 }
 
 /// Queue a GPU copy without waiting; `region` may be NULL (whole resource).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_copy_to_submit(src: *const CsResource, dst: *const CsResource, region: *const CsCopyRegion, fence: *mut *mut CsFence) -> i32 {
+pub unsafe extern "C" fn compushady_resource_copy_to_submit(src: *const CompushadyResource, dst: *const CompushadyResource, region: *const CompushadyCopyRegion, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
         let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
         let r = match unsafe { region.as_ref() } {
@@ -936,45 +936,45 @@ pub unsafe extern "C" fn cs_resource_copy_to_submit(src: *const CsResource, dst:
             None => cs::CopyRegion::default(),
         };
         let f = s.0.copy_to_submit(&d.0, &r).check()?;
-        unsafe { out(fence, CsFence(f)) }
+        unsafe { out(fence, CompushadyFence(f)) }
     })
 }
 
 /// 1 when the work has completed, 0 otherwise (never blocks).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_fence_is_done(fence: *const CsFence) -> u32 {
+pub unsafe extern "C" fn compushady_fence_is_done(fence: *const CompushadyFence) -> u32 {
     unsafe { fence.as_ref() }.is_none_or(|f| f.0.is_done()) as u32
 }
 
 /// Block until the work has completed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_fence_wait(fence: *const CsFence) -> i32 {
+pub unsafe extern "C" fn compushady_fence_wait(fence: *const CompushadyFence) -> i32 {
     guard(|| unsafe { obj(fence)? }.0.wait().check())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_fence_free(fence: *mut CsFence) {
+pub unsafe extern "C" fn compushady_fence_free(fence: *mut CompushadyFence) {
     unsafe { free(fence) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Ray tracing: acceleration structures and ray tracing pipelines
 
-pub struct CsBlas(cs::Blas);
-pub struct CsTlas(cs::Tlas);
-pub struct CsRayTracer(cs::RayTracer);
+pub struct CompushadyBlas(cs::Blas);
+pub struct CompushadyTlas(cs::Tlas);
+pub struct CompushadyRayTracer(cs::RayTracer);
 
 /// A BLAS of triangles: 3 x f32 positions every `vertex_stride` bytes; `indices` (u32) may be NULL.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_blas_triangles(
-    device: *const CsDevice,
-    vertices: *const CsResource,
+pub unsafe extern "C" fn compushady_device_create_blas_triangles(
+    device: *const CompushadyDevice,
+    vertices: *const CompushadyResource,
     vertex_offset: u64,
     vertex_stride: u32,
     vertex_count: u32,
-    indices: *const CsResource,
+    indices: *const CompushadyResource,
     index_count: u32,
-    blas: *mut *mut CsBlas,
+    blas: *mut *mut CompushadyBlas,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -984,40 +984,40 @@ pub unsafe extern "C" fn cs_device_create_blas_triangles(
             .0
             .create_blas(&[cs::BlasGeometry::Triangles { vertices: &v.0, vertex_offset, vertex_stride, vertex_count, indices: i, index_count }])
             .check()?;
-        unsafe { out(blas, CsBlas(b)) }
+        unsafe { out(blas, CompushadyBlas(b)) }
     })
 }
 
 /// A BLAS of procedural boxes: 6 x f32 (min xyz, max xyz) every `stride` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_blas_aabbs(device: *const CsDevice, aabbs: *const CsResource, offset: u64, stride: u32, count: u32, blas: *mut *mut CsBlas) -> i32 {
+pub unsafe extern "C" fn compushady_device_create_blas_aabbs(device: *const CompushadyDevice, aabbs: *const CompushadyResource, offset: u64, stride: u32, count: u32, blas: *mut *mut CompushadyBlas) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let a = unsafe { obj(aabbs)? };
         let b = d.0.create_blas(&[cs::BlasGeometry::Aabbs { aabbs: &a.0, offset, stride, count }]).check()?;
-        unsafe { out(blas, CsBlas(b)) }
+        unsafe { out(blas, CompushadyBlas(b)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_blas_free(blas: *mut CsBlas) {
+pub unsafe extern "C" fn compushady_blas_free(blas: *mut CompushadyBlas) {
     unsafe { free(blas) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_tlas(device: *const CsDevice, max_instances: u32, tlas: *mut *mut CsTlas) -> i32 {
+pub unsafe extern "C" fn compushady_device_create_tlas(device: *const CompushadyDevice, max_instances: u32, tlas: *mut *mut CompushadyTlas) -> i32 {
     guard(|| {
         let t = unsafe { obj(device)? }.0.create_tlas(max_instances).check()?;
-        unsafe { out(tlas, CsTlas(t)) }
+        unsafe { out(tlas, CompushadyTlas(t)) }
     })
 }
 
 /// Rebuild a TLAS from `count` instances: `transforms` holds 12 floats (row-major 3x4) per
 /// instance; `masks` and `hit_groups` may be NULL (0xff and 0).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_tlas_build(
-    tlas: *const CsTlas,
-    blases: *const *const CsBlas,
+pub unsafe extern "C" fn compushady_tlas_build(
+    tlas: *const CompushadyTlas,
+    blases: *const *const CompushadyBlas,
     transforms: *const f32,
     ids: *const u32,
     masks: *const u8,
@@ -1053,17 +1053,17 @@ pub unsafe extern "C" fn cs_tlas_build(
     })
 }
 
-/// The TLAS as a resource (to bind as an SRV); free it with `cs_resource_free`.
+/// The TLAS as a resource (to bind as an SRV); free it with `compushady_resource_free`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_tlas_resource(tlas: *const CsTlas, resource: *mut *mut CsResource) -> i32 {
+pub unsafe extern "C" fn compushady_tlas_resource(tlas: *const CompushadyTlas, resource: *mut *mut CompushadyResource) -> i32 {
     guard(|| {
         let t = unsafe { obj(tlas)? };
-        unsafe { out(resource, CsResource(t.0.resource().clone())) }
+        unsafe { out(resource, CompushadyResource(t.0.resource().clone())) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_tlas_free(tlas: *mut CsTlas) {
+pub unsafe extern "C" fn compushady_tlas_free(tlas: *mut CompushadyTlas) {
     unsafe { free(tlas) }
 }
 
@@ -1080,8 +1080,8 @@ unsafe fn names<'a>(p: *const *const c_char, n: u32) -> Result<Vec<Option<&'a st
 /// Create a ray tracing pipeline from a shader library. `hit_closest`, `hit_any` and
 /// `hit_intersection` hold `hit_count` entry point names each (NULL entries: unused).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_raytracer(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_raytracer(
+    device: *const CompushadyDevice,
     code: *const u8,
     code_len: usize,
     binary_type: u32,
@@ -1097,17 +1097,17 @@ pub unsafe extern "C" fn cs_device_create_raytracer(
     max_payload_size: u32,
     max_attribute_size: u32,
     max_recursion: u32,
-    cbv: *const *const CsResource,
+    cbv: *const *const CompushadyResource,
     cbv_count: u32,
-    srv: *const *const CsResource,
+    srv: *const *const CompushadyResource,
     srv_count: u32,
-    uav: *const *const CsResource,
+    uav: *const *const CompushadyResource,
     uav_count: u32,
-    samplers: *const *const CsSampler,
+    samplers: *const *const CompushadySampler,
     samplers_count: u32,
     push_size: u32,
-    descriptor_heap: *const CsDescriptorHeap,
-    raytracer: *mut *mut CsRayTracer,
+    descriptor_heap: *const CompushadyDescriptorHeap,
+    raytracer: *mut *mut CompushadyRayTracer,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -1149,39 +1149,39 @@ pub unsafe extern "C" fn cs_device_create_raytracer(
                 },
             )
             .check()?;
-        unsafe { out(raytracer, CsRayTracer(r)) }
+        unsafe { out(raytracer, CompushadyRayTracer(r)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_raytracer_free(raytracer: *mut CsRayTracer) {
+pub unsafe extern "C" fn compushady_raytracer_free(raytracer: *mut CompushadyRayTracer) {
     unsafe { free(raytracer) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_raytracer_dispatch_rays(raytracer: *const CsRayTracer, x: u32, y: u32, z: u32, push: *const u8, push_len: usize) -> i32 {
+pub unsafe extern "C" fn compushady_raytracer_dispatch_rays(raytracer: *const CompushadyRayTracer, x: u32, y: u32, z: u32, push: *const u8, push_len: usize) -> i32 {
     guard(|| unsafe { obj(raytracer)? }.0.dispatch_rays(x, y, z, unsafe { bytes_arg(push, push_len) }).check())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_raytracer_dispatch_rays_submit(
-    raytracer: *const CsRayTracer,
+pub unsafe extern "C" fn compushady_raytracer_dispatch_rays_submit(
+    raytracer: *const CompushadyRayTracer,
     x: u32,
     y: u32,
     z: u32,
     push: *const u8,
     push_len: usize,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let f = unsafe { obj(raytracer)? }.0.dispatch_rays_submit(x, y, z, unsafe { bytes_arg(push, push_len) }).check()?;
-        unsafe { out(fence, CsFence(f)) }
+        unsafe { out(fence, CompushadyFence(f)) }
     })
 }
 
 /// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_raytracer_bind(raytracer: *const CsRayTracer, class: u32, index: u32, resource: *const CsResource) -> i32 {
+pub unsafe extern "C" fn compushady_raytracer_bind(raytracer: *const CompushadyRayTracer, class: u32, index: u32, resource: *const CompushadyResource) -> i32 {
     guard(|| {
         let (t, r) = unsafe { (obj(raytracer)?, obj(resource)?) };
         match class {
@@ -1197,7 +1197,7 @@ pub unsafe extern "C" fn cs_raytracer_bind(raytracer: *const CsRayTracer, class:
 // ---------------------------------------------------------------------------------------------
 // Rasterizer (graphics pipelines)
 
-pub struct CsRasterizer(cs::Rasterizer);
+pub struct CompushadyRasterizer(cs::Rasterizer);
 
 unsafe fn blob_arg(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char) -> Result<cs::ShaderBlob, i32> {
     let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
@@ -1209,8 +1209,8 @@ unsafe fn blob_arg(code: *const u8, code_len: usize, binary_type: u32, entry_poi
 /// taken from the blobs). `rtv` are 2D textures of the same size, `dsv` (may be NULL) a
 /// D32_FLOAT texture.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_rasterizer(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_rasterizer(
+    device: *const CompushadyDevice,
     vs_code: *const u8,
     vs_len: usize,
     vs_binary_type: u32,
@@ -1219,23 +1219,23 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
     ps_len: usize,
     ps_binary_type: u32,
     ps_entry_point: *const c_char,
-    rtv: *const *const CsResource,
+    rtv: *const *const CompushadyResource,
     rtv_count: u32,
-    dsv: *const CsResource,
-    cbv: *const *const CsResource,
+    dsv: *const CompushadyResource,
+    cbv: *const *const CompushadyResource,
     cbv_count: u32,
-    srv: *const *const CsResource,
+    srv: *const *const CompushadyResource,
     srv_count: u32,
-    uav: *const *const CsResource,
+    uav: *const *const CompushadyResource,
     uav_count: u32,
-    samplers: *const *const CsSampler,
+    samplers: *const *const CompushadySampler,
     samplers_count: u32,
     push_size: u32,
     wireframe: u32,
     ccw: u32,
     bindless: u32,
-    descriptor_heap: *const CsDescriptorHeap,
-    rasterizer: *mut *mut CsRasterizer,
+    descriptor_heap: *const CompushadyDescriptorHeap,
+    rasterizer: *mut *mut CompushadyRasterizer,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -1269,18 +1269,18 @@ pub unsafe extern "C" fn cs_device_create_rasterizer(
                 },
             )
             .check()?;
-        unsafe { out(rasterizer, CsRasterizer(r)) }
+        unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_free(rasterizer: *mut CsRasterizer) {
+pub unsafe extern "C" fn compushady_rasterizer_free(rasterizer: *mut CompushadyRasterizer) {
     unsafe { free(rasterizer) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_draw(
-    rasterizer: *const CsRasterizer,
+pub unsafe extern "C" fn compushady_rasterizer_draw(
+    rasterizer: *const CompushadyRasterizer,
     vertex_count: u32,
     instance_count: u32,
     first_vertex: u32,
@@ -1292,28 +1292,28 @@ pub unsafe extern "C" fn cs_rasterizer_draw(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_draw_submit(
-    rasterizer: *const CsRasterizer,
+pub unsafe extern "C" fn compushady_rasterizer_draw_submit(
+    rasterizer: *const CompushadyRasterizer,
     vertex_count: u32,
     instance_count: u32,
     first_vertex: u32,
     first_instance: u32,
     push: *const u8,
     push_len: usize,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let f = unsafe { obj(rasterizer)? }
             .0
             .draw_submit(vertex_count, instance_count, first_vertex, first_instance, unsafe { bytes_arg(push, push_len) })
             .check()?;
-        unsafe { out(fence, CsFence(f)) }
+        unsafe { out(fence, CompushadyFence(f)) }
     })
 }
 
 /// Clear the render targets to `color` (4 floats; NULL: transparent black) and depth to 1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_clear(rasterizer: *const CsRasterizer, color: *const f32) -> i32 {
+pub unsafe extern "C" fn compushady_rasterizer_clear(rasterizer: *const CompushadyRasterizer, color: *const f32) -> i32 {
     guard(|| {
         let color = if color.is_null() { [0.0; 4] } else { unsafe { *(color as *const [f32; 4]) } };
         unsafe { obj(rasterizer)? }.0.clear(color).check()
@@ -1321,17 +1321,17 @@ pub unsafe extern "C" fn cs_rasterizer_clear(rasterizer: *const CsRasterizer, co
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_clear_submit(rasterizer: *const CsRasterizer, color: *const f32, fence: *mut *mut CsFence) -> i32 {
+pub unsafe extern "C" fn compushady_rasterizer_clear_submit(rasterizer: *const CompushadyRasterizer, color: *const f32, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
         let color = if color.is_null() { [0.0; 4] } else { unsafe { *(color as *const [f32; 4]) } };
         let f = unsafe { obj(rasterizer)? }.0.clear_submit(color).check()?;
-        unsafe { out(fence, CsFence(f)) }
+        unsafe { out(fence, CompushadyFence(f)) }
     })
 }
 
 /// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_bind(rasterizer: *const CsRasterizer, class: u32, index: u32, resource: *const CsResource) -> i32 {
+pub unsafe extern "C" fn compushady_rasterizer_bind(rasterizer: *const CompushadyRasterizer, class: u32, index: u32, resource: *const CompushadyResource) -> i32 {
     guard(|| {
         let (t, r) = unsafe { (obj(rasterizer)?, obj(resource)?) };
         match class {
@@ -1372,16 +1372,16 @@ unsafe fn reflection_out(out_string: *mut *mut c_char, r: cs::Result<cs::shaders
             Ok(())
         }
         None => {
-            unsafe { cs_string_free(ptr) };
+            unsafe { compushady_string_free(ptr) };
             Err(set_error(CS_ERROR_VALUE, "NULL output pointer".into()))
         }
     }
 }
 
 /// The resources of HLSL source (`target` such as "cs_6_0" or "lib_6_3"); free the string
-/// with `cs_string_free`.
+/// with `compushady_string_free`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_reflect_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, out_string: *mut *mut c_char) -> i32 {
+pub unsafe extern "C" fn compushady_reflect_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, out_string: *mut *mut c_char) -> i32 {
     guard(|| {
         let (s, e, t) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
         unsafe { reflection_out(out_string, cs::shaders::reflect_hlsl(s, e, t)) }
@@ -1389,7 +1389,7 @@ pub unsafe extern "C" fn cs_reflect_hlsl(source: *const c_char, entry_point: *co
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_reflect_wgsl(source: *const c_char, out_string: *mut *mut c_char) -> i32 {
+pub unsafe extern "C" fn compushady_reflect_wgsl(source: *const c_char, out_string: *mut *mut c_char) -> i32 {
     guard(|| {
         let s = unsafe { str_arg(source)? };
         unsafe { reflection_out(out_string, cs::shaders::reflect_wgsl(s)) }
@@ -1397,7 +1397,7 @@ pub unsafe extern "C" fn cs_reflect_wgsl(source: *const c_char, out_string: *mut
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_reflect_glsl(source: *const c_char, out_string: *mut *mut c_char) -> i32 {
+pub unsafe extern "C" fn compushady_reflect_glsl(source: *const c_char, out_string: *mut *mut c_char) -> i32 {
     guard(|| {
         let s = unsafe { str_arg(source)? };
         unsafe { reflection_out(out_string, cs::shaders::reflect_glsl(s)) }
@@ -1405,7 +1405,7 @@ pub unsafe extern "C" fn cs_reflect_glsl(source: *const c_char, out_string: *mut
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_reflect_spirv(code: *const u8, code_len: usize, out_string: *mut *mut c_char) -> i32 {
+pub unsafe extern "C" fn compushady_reflect_spirv(code: *const u8, code_len: usize, out_string: *mut *mut c_char) -> i32 {
     guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv(bytes_arg(code, code_len))) })
 }
 
@@ -1421,11 +1421,11 @@ unsafe fn blob_with_size(code: *const u8, code_len: usize, binary_type: u32, ent
 }
 
 /// Create a mesh pipeline from an optional amplification shader (`as_code` NULL: none), a mesh
-/// shader and a pixel shader blob; targets and bindings as `cs_device_create_rasterizer`. Draw with
-/// `cs_rasterizer_dispatch_mesh`. CS_ERROR_UNSUPPORTED without mesh shaders.
+/// shader and a pixel shader blob; targets and bindings as `compushady_device_create_rasterizer`. Draw with
+/// `compushady_rasterizer_dispatch_mesh`. CS_ERROR_UNSUPPORTED without mesh shaders.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_mesh_rasterizer(
-    device: *const CsDevice,
+pub unsafe extern "C" fn compushady_device_create_mesh_rasterizer(
+    device: *const CompushadyDevice,
     as_code: *const u8,
     as_len: usize,
     as_binary_type: u32,
@@ -1440,23 +1440,23 @@ pub unsafe extern "C" fn cs_device_create_mesh_rasterizer(
     ps_len: usize,
     ps_binary_type: u32,
     ps_entry_point: *const c_char,
-    rtv: *const *const CsResource,
+    rtv: *const *const CompushadyResource,
     rtv_count: u32,
-    dsv: *const CsResource,
-    cbv: *const *const CsResource,
+    dsv: *const CompushadyResource,
+    cbv: *const *const CompushadyResource,
     cbv_count: u32,
-    srv: *const *const CsResource,
+    srv: *const *const CompushadyResource,
     srv_count: u32,
-    uav: *const *const CsResource,
+    uav: *const *const CompushadyResource,
     uav_count: u32,
-    samplers: *const *const CsSampler,
+    samplers: *const *const CompushadySampler,
     samplers_count: u32,
     push_size: u32,
     wireframe: u32,
     ccw: u32,
     bindless: u32,
-    descriptor_heap: *const CsDescriptorHeap,
-    rasterizer: *mut *mut CsRasterizer,
+    descriptor_heap: *const CompushadyDescriptorHeap,
+    rasterizer: *mut *mut CompushadyRasterizer,
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
@@ -1496,13 +1496,13 @@ pub unsafe extern "C" fn cs_device_create_mesh_rasterizer(
                 },
             )
             .check()?;
-        unsafe { out(rasterizer, CsRasterizer(r)) }
+        unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
 
-/// Limits of mesh pipelines (`cs_device_mesh_shader_limits`).
+/// Limits of mesh pipelines (`compushady_device_mesh_shader_limits`).
 #[repr(C)]
-pub struct CsMeshShaderLimits {
+pub struct CompushadyMeshShaderLimits {
     pub max_threads_per_group: u32,
     pub max_output_vertices: u32,
     pub max_output_primitives: u32,
@@ -1515,12 +1515,12 @@ pub struct CsMeshShaderLimits {
 
 /// Mesh pipeline limits of the device; CS_ERROR_UNSUPPORTED without mesh shaders.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_mesh_shader_limits(device: *const CsDevice, limits: *mut CsMeshShaderLimits) -> i32 {
+pub unsafe extern "C" fn compushady_device_mesh_shader_limits(device: *const CompushadyDevice, limits: *mut CompushadyMeshShaderLimits) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let l = d.0.mesh_shader_limits().ok_or_else(|| set_error(CS_ERROR_UNSUPPORTED, format!("mesh shaders on {}", d.0.info().name)))?;
         let out = unsafe { limits.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "limits is NULL".into()))?;
-        *out = CsMeshShaderLimits {
+        *out = CompushadyMeshShaderLimits {
             max_threads_per_group: l.max_threads_per_group,
             max_output_vertices: l.max_output_vertices,
             max_output_primitives: l.max_output_primitives,
@@ -1535,14 +1535,14 @@ pub unsafe extern "C" fn cs_device_mesh_shader_limits(device: *const CsDevice, l
 
 /// Run an `x * y * z` grid of amplification (or mesh) thread groups. `fence` may be NULL: then it waits.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh(
-    rasterizer: *const CsRasterizer,
+pub unsafe extern "C" fn compushady_rasterizer_dispatch_mesh(
+    rasterizer: *const CompushadyRasterizer,
     x: u32,
     y: u32,
     z: u32,
     push: *const u8,
     push_len: usize,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let r = unsafe { obj(rasterizer)? };
@@ -1551,7 +1551,7 @@ pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh(
             r.0.dispatch_mesh(x, y, z, push).check()
         } else {
             let f = r.0.dispatch_mesh_submit(x, y, z, push).check()?;
-            unsafe { out(fence, CsFence(f)) }
+            unsafe { out(fence, CompushadyFence(f)) }
         }
     })
 }
@@ -1560,17 +1560,17 @@ pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh(
 /// `draw_count` of them `stride` bytes apart; `count` (may be NULL) holds the actual number (u32 at
 /// `count_offset`). `fence` may be NULL: then it waits.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh_indirect(
-    rasterizer: *const CsRasterizer,
-    args: *const CsResource,
+pub unsafe extern "C" fn compushady_rasterizer_dispatch_mesh_indirect(
+    rasterizer: *const CompushadyRasterizer,
+    args: *const CompushadyResource,
     offset: u64,
     draw_count: u32,
     stride: u32,
-    count: *const CsResource,
+    count: *const CompushadyResource,
     count_offset: u64,
     push: *const u8,
     push_len: usize,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let r = unsafe { obj(rasterizer)? };
@@ -1582,7 +1582,7 @@ pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh_indirect(
             r.0.dispatch_mesh_indirect(indirect, push).check()
         } else {
             let f = r.0.dispatch_mesh_indirect_submit(indirect, push).check()?;
-            unsafe { out(fence, CsFence(f)) }
+            unsafe { out(fence, CompushadyFence(f)) }
         }
     })
 }
@@ -1591,17 +1591,17 @@ pub unsafe extern "C" fn cs_rasterizer_dispatch_mesh_indirect(
 /// first instance) at `offset`, `draw_count` draws `stride` bytes apart; `count` (may be NULL)
 /// holds the actual number of draws (u32 at `count_offset`). `fence` may be NULL: then it waits.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_rasterizer_draw_indirect(
-    rasterizer: *const CsRasterizer,
-    args: *const CsResource,
+pub unsafe extern "C" fn compushady_rasterizer_draw_indirect(
+    rasterizer: *const CompushadyRasterizer,
+    args: *const CompushadyResource,
     offset: u64,
     draw_count: u32,
     stride: u32,
-    count: *const CsResource,
+    count: *const CompushadyResource,
     count_offset: u64,
     push: *const u8,
     push_len: usize,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let r = unsafe { obj(rasterizer)? };
@@ -1613,7 +1613,7 @@ pub unsafe extern "C" fn cs_rasterizer_draw_indirect(
             r.0.draw_indirect(indirect, push).check()
         } else {
             let f = r.0.draw_indirect_submit(indirect, push).check()?;
-            unsafe { out(fence, CsFence(f)) }
+            unsafe { out(fence, CompushadyFence(f)) }
         }
     })
 }
@@ -1623,7 +1623,7 @@ pub unsafe extern "C" fn cs_rasterizer_draw_indirect(
 
 /// Row pitch and size of mip level `mip` when copied to a buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_mip_layout(resource: *const CsResource, mip: u32, row_pitch: *mut u32, size: *mut u64) -> i32 {
+pub unsafe extern "C" fn compushady_resource_mip_layout(resource: *const CompushadyResource, mip: u32, row_pitch: *mut u32, size: *mut u64) -> i32 {
     guard(|| {
         let r = unsafe { obj(resource)? };
         if mip >= r.0.mips() {
@@ -1642,12 +1642,12 @@ pub unsafe extern "C" fn cs_resource_mip_layout(resource: *const CsResource, mip
 }
 
 /// A view of mip level `mip` of a texture (to bind as SRV, UAV or render target); free it with
-/// `cs_resource_free`.
+/// `compushady_resource_free`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_mip_view(resource: *const CsResource, mip: u32, view: *mut *mut CsResource) -> i32 {
+pub unsafe extern "C" fn compushady_resource_mip_view(resource: *const CompushadyResource, mip: u32, view: *mut *mut CompushadyResource) -> i32 {
     guard(|| {
         let v = unsafe { obj(resource)? }.0.mip_view(mip).check()?;
-        unsafe { out(view, CsResource(v)) }
+        unsafe { out(view, CompushadyResource(v)) }
     })
 }
 
@@ -1658,16 +1658,16 @@ pub unsafe extern "C" fn cs_resource_mip_view(resource: *const CsResource, mip: 
 /// arrays of x, y, z, slice, heap and heap byte offset. With `fence` NULL it waits, otherwise
 /// it returns a fence.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_resource_bind_tiles(
-    resource: *const CsResource,
+pub unsafe extern "C" fn compushady_resource_bind_tiles(
+    resource: *const CompushadyResource,
     count: u32,
     xs: *const u32,
     ys: *const u32,
     zs: *const u32,
     slices: *const u32,
-    heaps: *const *const CsHeap,
+    heaps: *const *const CompushadyHeap,
     offsets: *const u64,
-    fence: *mut *mut CsFence,
+    fence: *mut *mut CompushadyFence,
 ) -> i32 {
     guard(|| {
         let r = unsafe { obj(resource)? };
@@ -1686,7 +1686,7 @@ pub unsafe extern "C" fn cs_resource_bind_tiles(
             r.0.bind_tiles(&tiles).check()
         } else {
             let f = r.0.bind_tiles_submit(&tiles).check()?;
-            unsafe { out(fence, CsFence(f)) }
+            unsafe { out(fence, CompushadyFence(f)) }
         }
     })
 }
@@ -1694,29 +1694,29 @@ pub unsafe extern "C" fn cs_resource_bind_tiles(
 // ---------------------------------------------------------------------------------------------
 // Descriptor heaps (modern bindless)
 
-pub struct CsDescriptorHeap(cs::DescriptorHeap);
+pub struct CompushadyDescriptorHeap(cs::DescriptorHeap);
 
 /// An optional descriptor heap argument (NULL: none).
-unsafe fn descriptor_heap_arg<'a>(heap: *const CsDescriptorHeap) -> Result<Option<&'a cs::DescriptorHeap>, i32> {
+unsafe fn descriptor_heap_arg<'a>(heap: *const CompushadyDescriptorHeap) -> Result<Option<&'a cs::DescriptorHeap>, i32> {
     if heap.is_null() { Ok(None) } else { Ok(Some(&unsafe { obj(heap)? }.0)) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_device_create_descriptor_heap(device: *const CsDevice, resources: u32, samplers: u32, heap: *mut *mut CsDescriptorHeap) -> i32 {
+pub unsafe extern "C" fn compushady_device_create_descriptor_heap(device: *const CompushadyDevice, resources: u32, samplers: u32, heap: *mut *mut CompushadyDescriptorHeap) -> i32 {
     guard(|| {
         let h = unsafe { obj(device)? }.0.create_descriptor_heap(cs::DescriptorHeapDesc { resources, samplers }).check()?;
-        unsafe { out(heap, CsDescriptorHeap(h)) }
+        unsafe { out(heap, CompushadyDescriptorHeap(h)) }
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_free(heap: *mut CsDescriptorHeap) {
+pub unsafe extern "C" fn compushady_descriptor_heap_free(heap: *mut CompushadyDescriptorHeap) {
     unsafe { free(heap) }
 }
 
 /// Add `resource` as `class` (0 = CBV, 1 = SRV, 2 = UAV); its index goes to `index`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_add(heap: *const CsDescriptorHeap, class: u32, resource: *const CsResource, index: *mut u32) -> i32 {
+pub unsafe extern "C" fn compushady_descriptor_heap_add(heap: *const CompushadyDescriptorHeap, class: u32, resource: *const CompushadyResource, index: *mut u32) -> i32 {
     guard(|| {
         let (h, r) = unsafe { (obj(heap)?, obj(resource)?) };
         let i = match class {
@@ -1732,7 +1732,7 @@ pub unsafe extern "C" fn cs_descriptor_heap_add(heap: *const CsDescriptorHeap, c
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_add_sampler(heap: *const CsDescriptorHeap, sampler: *const CsSampler, index: *mut u32) -> i32 {
+pub unsafe extern "C" fn compushady_descriptor_heap_add_sampler(heap: *const CompushadyDescriptorHeap, sampler: *const CompushadySampler, index: *mut u32) -> i32 {
     guard(|| {
         let (h, s) = unsafe { (obj(heap)?, obj(sampler)?) };
         let i = h.0.add_sampler(&s.0).check()?;
@@ -1741,9 +1741,9 @@ pub unsafe extern "C" fn cs_descriptor_heap_add_sampler(heap: *const CsDescripto
     })
 }
 
-/// Replace the resource at `index` (class as in `cs_descriptor_heap_add`).
+/// Replace the resource at `index` (class as in `compushady_descriptor_heap_add`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_set(heap: *const CsDescriptorHeap, index: u32, class: u32, resource: *const CsResource) -> i32 {
+pub unsafe extern "C" fn compushady_descriptor_heap_set(heap: *const CompushadyDescriptorHeap, index: u32, class: u32, resource: *const CompushadyResource) -> i32 {
     guard(|| {
         let (h, r) = unsafe { (obj(heap)?, obj(resource)?) };
         match class {
@@ -1757,7 +1757,7 @@ pub unsafe extern "C" fn cs_descriptor_heap_set(heap: *const CsDescriptorHeap, i
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_set_sampler(heap: *const CsDescriptorHeap, index: u32, sampler: *const CsSampler) -> i32 {
+pub unsafe extern "C" fn compushady_descriptor_heap_set_sampler(heap: *const CompushadyDescriptorHeap, index: u32, sampler: *const CompushadySampler) -> i32 {
     guard(|| {
         let (h, s) = unsafe { (obj(heap)?, obj(sampler)?) };
         h.0.set_sampler(index, &s.0).check()
@@ -1766,7 +1766,7 @@ pub unsafe extern "C" fn cs_descriptor_heap_set_sampler(heap: *const CsDescripto
 
 /// Release resource `index` (`sampler` != 0: sampler index); reused once queued work is done.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_remove(heap: *const CsDescriptorHeap, index: u32, sampler: u32) -> i32 {
+pub unsafe extern "C" fn compushady_descriptor_heap_remove(heap: *const CompushadyDescriptorHeap, index: u32, sampler: u32) -> i32 {
     guard(|| {
         let h = unsafe { obj(heap)? };
         if sampler != 0 { h.0.remove_sampler(index) } else { h.0.remove(index) }.check()
@@ -1775,7 +1775,7 @@ pub unsafe extern "C" fn cs_descriptor_heap_remove(heap: *const CsDescriptorHeap
 
 /// Indices in use and capacities.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cs_descriptor_heap_info(heap: *const CsDescriptorHeap, resources: *mut u32, samplers: *mut u32, resource_capacity: *mut u32, sampler_capacity: *mut u32) -> i32 {
+pub unsafe extern "C" fn compushady_descriptor_heap_info(heap: *const CompushadyDescriptorHeap, resources: *mut u32, samplers: *mut u32, resource_capacity: *mut u32, sampler_capacity: *mut u32) -> i32 {
     guard(|| {
         let h = unsafe { obj(heap)? };
         let (r, s) = h.0.len();
