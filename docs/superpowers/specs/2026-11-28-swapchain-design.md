@@ -1,6 +1,6 @@
 # Swapchains: rendering into the window, present modes and HDR output
 
-Status: design, awaiting approval. This is step 7 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1 (command lists), step 2 (render passes) and step 3 (formats and views).
+Status: approved by the user 2026-11-28. This is step 7 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1 (command lists), step 2 (render passes) and step 3 (formats and views).
 
 ## 1. Problem
 

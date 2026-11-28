@@ -1,6 +1,6 @@
 # Bindless gaps: declared heap accesses, dynamic offsets, buffer views and acceleration structures in heaps
 
-Status: design, awaiting approval. This is step 9 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1 (command lists) and step 4 (acceleration structures).
+Status: approved by the user 2026-11-28. This is step 9 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1 (command lists) and step 4 (acceleration structures).
 
 The user asked for this spec to be written without the usual per-decision questions. §8 lists the author's decisions for review.
 

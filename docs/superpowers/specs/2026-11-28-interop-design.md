@@ -1,6 +1,6 @@
 # Interop: native handles, external devices, external sync, IOSurface textures and memory budgets
 
-Status: design, awaiting approval. This is step 8 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1 (command lists) and step 3 (NV12 and planar formats).
+Status: approved by the user 2026-11-28. This is step 8 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1 (command lists) and step 3 (NV12 and planar formats).
 
 The user asked for this spec to be written without the usual per-decision questions. The decisions below are the author's; §9 lists them for review.
 
