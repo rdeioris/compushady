@@ -1,14 +1,15 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::vk;
 
 use super::raytracing::VulkanAccelerationStructure;
-use super::resource::{Kind, VulkanResource, aspect, range};
-use super::{Logical, VulkanFence, vkerr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use super::resource::{Kind, VulkanResource, aspect};
+use super::{Logical, vkerr};
+use crate::backend::{ComputeDescImpl, ComputeImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::types::SPIRV_RESOURCE_HEAP_BINDING;
 use crate::{Error, Result};
@@ -254,12 +255,122 @@ pub(crate) fn descriptor_type(r: &VulkanResource, class: BindingClass) -> vk::De
     }
 }
 
+/// The descriptor sets of one pipeline: the layout, the pools they come from (grown 16 sets at a
+/// time) and the sets released by dropped binding versions.
+pub(crate) struct SetPool {
+    logical: Arc<Logical>,
+    layout: vk::DescriptorSetLayout,
+    /// Descriptors of one set, per type.
+    sizes: Vec<vk::DescriptorPoolSize>,
+    update_after_bind: bool,
+    state: Mutex<SetPoolState>,
+}
+
+#[derive(Default)]
+struct SetPoolState {
+    /// Pools and how many sets each can still allocate.
+    pools: Vec<(vk::DescriptorPool, u32)>,
+    /// Released sets, reusable once the GPU reached their timeline value.
+    free: Vec<(vk::DescriptorSet, u64)>,
+    /// Highest timeline value of a released set (the pools outlive the work using them).
+    last_use: u64,
+}
+
+impl SetPool {
+    /// Takes ownership of `layout`.
+    fn new(logical: Arc<Logical>, layout: vk::DescriptorSetLayout, sizes: Vec<vk::DescriptorPoolSize>, update_after_bind: bool) -> Self {
+        Self { logical, layout, sizes, update_after_bind, state: Mutex::new(SetPoolState::default()) }
+    }
+
+    fn create_pool(&self, sets: u32) -> Result<vk::DescriptorPool> {
+        let sizes: Vec<_> = self.sizes.iter().map(|s| vk::DescriptorPoolSize { ty: s.ty, descriptor_count: s.descriptor_count * sets }).collect();
+        let lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES); sizes.len()];
+        let mut mutable = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
+        let mut info = vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&sizes);
+        if self.update_after_bind {
+            info = info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).push_next(&mut mutable);
+        }
+        unsafe { self.logical.device.create_descriptor_pool(&info, None) }.map_err(vkerr)
+    }
+
+    /// A set no GPU work uses: a released one, or a new one (the first pool holds one set, the
+    /// next ones 16).
+    fn acquire(&self) -> Result<vk::DescriptorSet> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(i) = state.free.iter().position(|(_, v)| self.logical.value_done(*v)) {
+            return Ok(state.free.swap_remove(i).0);
+        }
+        if state.pools.last().is_none_or(|(_, left)| *left == 0) {
+            let sets = if state.pools.is_empty() { 1 } else { 16 };
+            let pool = self.create_pool(sets)?;
+            state.pools.push((pool, sets));
+        }
+        let (pool, left) = state.pools.last_mut().unwrap();
+        let layouts = [self.layout];
+        let set = unsafe { self.logical.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(*pool).set_layouts(&layouts)) }
+            .map_err(vkerr)?[0];
+        *left -= 1;
+        Ok(set)
+    }
+
+    fn release(&self, set: vk::DescriptorSet, last_use: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.free.push((set, last_use));
+        state.last_use = state.last_use.max(last_use);
+    }
+}
+
+impl Drop for SetPool {
+    fn drop(&mut self) {
+        let state = std::mem::take(&mut *self.state.lock().unwrap());
+        let _ = self.logical.wait_value(state.last_use);
+        unsafe {
+            for (pool, _) in state.pools {
+                self.logical.device.destroy_descriptor_pool(pool, None);
+            }
+            self.logical.device.destroy_descriptor_set_layout(self.layout, None);
+        }
+    }
+}
+
+/// One version of a pipeline's bindings (spec §4.2): a descriptor set, frozen once a command
+/// list recorded it. It goes back to its pool when the last holder drops it.
+pub(crate) struct VulkanBindingVersion {
+    pub set: vk::DescriptorSet,
+    /// `None` for pipelines reading an application descriptor heap (its set is the heap's).
+    pool: Option<Arc<SetPool>>,
+    /// Timeline value of the last submitted work using the set.
+    last_use: AtomicU64,
+}
+
+impl VulkanBindingVersion {
+    /// Submitted work reading the set completes at timeline value `value`.
+    pub fn used_until(&self, value: u64) {
+        self.last_use.fetch_max(value, Ordering::AcqRel);
+    }
+}
+
+impl Drop for VulkanBindingVersion {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.release(self.set, *self.last_use.get_mut());
+        }
+    }
+}
+
+/// The current binding version and every (binding, array element) written into it, which a new
+/// version copies.
+struct Bindings {
+    current: Arc<VulkanBindingVersion>,
+    written: BTreeSet<(u32, u32)>,
+}
+
 pub struct VulkanCompute {
     logical: Arc<Logical>,
     modules: Vec<vk::ShaderModule>,
-    set_layout: vk::DescriptorSetLayout,
-    pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    /// Descriptor sets of the pipeline (`None`: it reads an application descriptor heap).
+    sets: Option<Arc<SetPool>>,
+    bindings: Mutex<Bindings>,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     push_size: u32,
@@ -788,29 +899,20 @@ impl VulkanCompute {
             *counts.entry(b.descriptor_type).or_default() += b.descriptor_count;
         }
         let pool_sizes: Vec<_> = counts.iter().map(|(t, n)| vk::DescriptorPoolSize { ty: *t, descriptor_count: *n }).collect();
-        let pool_lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES); pool_sizes.len()];
-        let mut pool_mutable = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&pool_lists);
-        let mut pool_info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes);
-        if desc.bindless > 0 {
-            pool_info = pool_info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).push_next(&mut pool_mutable);
-        }
-        let pool = unsafe { d.create_descriptor_pool(&pool_info, None) }.map_err(vkerr)?;
-        let set_layouts = [set_layout];
-        let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts)) }
-            .map_err(vkerr)?[0];
 
         // A pipeline reading an application DescriptorHeap uses the heap's set (as set 0) instead
         // of its own (empty) one.
-        let (set_layout, pool, set, set_layouts) = match desc.heap {
+        let (sets, current, set_layouts) = match desc.heap {
             Some(h) => {
+                unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
                 let h = h.as_any().downcast_ref::<super::heap::VulkanDescriptorHeap>().ok_or_else(|| Error::Value("Expected a vulkan DescriptorHeap".into()))?;
-                unsafe {
-                    d.destroy_descriptor_pool(pool, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                }
-                (vk::DescriptorSetLayout::null(), vk::DescriptorPool::null(), h.set, [h.layout])
+                (None, VulkanBindingVersion { set: h.set, pool: None, last_use: AtomicU64::new(0) }, [h.layout])
             }
-            None => (set_layout, pool, set, set_layouts),
+            None => {
+                let pool = Arc::new(SetPool::new(logical.clone(), set_layout, pool_sizes, desc.bindless > 0));
+                let set = pool.acquire()?;
+                (Some(pool.clone()), VulkanBindingVersion { set, pool: Some(pool), last_use: AtomicU64::new(0) }, [set_layout])
+            }
         };
         let ranges = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: desc.push_size }];
         let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
@@ -827,8 +929,6 @@ impl VulkanCompute {
             Err(e) => {
                 unsafe {
                     d.destroy_pipeline_layout(layout, None);
-                    d.destroy_descriptor_pool(pool, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
                     for m in modules {
                         d.destroy_shader_module(m, None);
                     }
@@ -840,9 +940,8 @@ impl VulkanCompute {
         let compute = Self {
             logical: logical.clone(),
             modules,
-            set_layout,
-            pool,
-            set,
+            sets,
+            bindings: Mutex::new(Bindings { current: Arc::new(current), written: BTreeSet::new() }),
             layout,
             pipeline,
             push_size: desc.push_size,
@@ -853,32 +952,63 @@ impl VulkanCompute {
             bind_point,
             sbt: None,
         };
-        for (i, r) in cbv.iter().enumerate() {
-            compute.write_descriptor(BindingClass::Cbv, i as u32, r)?;
-        }
-        for (i, r) in &srv {
-            compute.write_descriptor(BindingClass::Srv, *i, r)?;
-        }
-        for (i, a) in &accels {
-            compute.write_accel(*i, a)?;
-        }
-        for (i, r) in uav.iter().enumerate() {
-            compute.write_descriptor(BindingClass::Uav, i as u32, r)?;
-        }
-        for (i, s) in samplers.iter().enumerate() {
-            let info = [vk::DescriptorImageInfo::default().sampler(s.sampler)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(BindingClass::Sampler.spirv_base() + i as u32)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&info);
-            unsafe { d.update_descriptor_sets(&[write], &[]) };
+        {
+            let mut b = compute.bindings.lock().unwrap();
+            for (i, r) in cbv.iter().enumerate() {
+                compute.write_descriptor(&mut b, BindingClass::Cbv, i as u32, r)?;
+            }
+            for (i, r) in &srv {
+                compute.write_descriptor(&mut b, BindingClass::Srv, *i, r)?;
+            }
+            for (i, a) in &accels {
+                compute.write_accel(&mut b, *i, a)?;
+            }
+            for (i, r) in uav.iter().enumerate() {
+                compute.write_descriptor(&mut b, BindingClass::Uav, i as u32, r)?;
+            }
+            for (i, s) in samplers.iter().enumerate() {
+                let binding = BindingClass::Sampler.spirv_base() + i as u32;
+                let info = [vk::DescriptorImageInfo::default().sampler(s.sampler)];
+                let write = vk::WriteDescriptorSet::default().dst_set(b.current.set).dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info);
+                unsafe { d.update_descriptor_sets(&[write], &[]) };
+                b.written.insert((binding, 0));
+            }
         }
         Ok(compute)
     }
 
+    /// The bindings, ready to be written: when the current version is held by a command list or
+    /// used by work in flight, a copy of it becomes the current one (copy on write).
+    fn writable(&self) -> Result<MutexGuard<'_, Bindings>> {
+        let mut b = self.bindings.lock().unwrap();
+        let busy = Arc::strong_count(&b.current) > 1 || !self.logical.value_done(b.current.last_use.load(Ordering::Acquire));
+        if busy {
+            let pool = self.sets.as_ref().ok_or_else(|| Error::Value("a pipeline reading a descriptor heap has no bindings to change".into()))?;
+            let set = pool.acquire()?;
+            let copies: Vec<_> = b
+                .written
+                .iter()
+                .map(|&(binding, element)| {
+                    vk::CopyDescriptorSet::default()
+                        .src_set(b.current.set)
+                        .src_binding(binding)
+                        .src_array_element(element)
+                        .dst_set(set)
+                        .dst_binding(binding)
+                        .dst_array_element(element)
+                        .descriptor_count(1)
+                })
+                .collect();
+            if !copies.is_empty() {
+                unsafe { self.logical.device.update_descriptor_sets(&[], &copies) };
+            }
+            b.current = Arc::new(VulkanBindingVersion { set, pool: Some(pool.clone()), last_use: AtomicU64::new(0) });
+        }
+        Ok(b)
+    }
+
     /// A TLAS at SRV `index`.
-    fn write_accel(&self, index: u32, a: &VulkanAccelerationStructure) -> Result<()> {
+    fn write_accel(&self, b: &mut Bindings, index: u32, a: &VulkanAccelerationStructure) -> Result<()> {
         let binding = BindingClass::Srv.spirv_base() + index;
         match self.types.lock().unwrap().get(&binding) {
             Some(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) => {}
@@ -888,16 +1018,17 @@ impl VulkanCompute {
         let handles = [a.handle];
         let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
         let mut write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
+            .dst_set(b.current.set)
             .dst_binding(binding)
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .push_next(&mut accel);
         write.descriptor_count = 1;
         unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
+        b.written.insert((binding, 0));
         Ok(())
     }
 
-    fn write_descriptor(&self, class: BindingClass, index: u32, r: &VulkanResource) -> Result<()> {
+    fn write_descriptor(&self, b: &mut Bindings, class: BindingClass, index: u32, r: &VulkanResource) -> Result<()> {
         let binding = class.spirv_base() + index;
         let t = descriptor_type(r, class);
         if self.bindless == 0 {
@@ -909,7 +1040,7 @@ impl VulkanCompute {
         } else if index >= self.bindless {
             return Err(Error::Value(format!("invalid bindless index {index} (max {})", self.bindless)));
         }
-        let mut write = vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).descriptor_type(t);
+        let mut write = vk::WriteDescriptorSet::default().dst_set(b.current.set).dst_binding(binding).descriptor_type(t);
         let buffer_info;
         let image_info;
         let texel;
@@ -931,6 +1062,7 @@ impl VulkanCompute {
             }
         }
         unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
+        b.written.insert((binding, 0));
         if self.bindless > 0 {
             let slot = match class {
                 BindingClass::Cbv => 0,
@@ -938,192 +1070,70 @@ impl VulkanCompute {
                 BindingClass::Uav => 2,
                 BindingClass::Sampler => return Ok(()),
             };
-            let heap = write.dst_binding(SPIRV_RESOURCE_HEAP_BINDING).dst_array_element(slot * self.bindless + index);
+            let element = slot * self.bindless + index;
+            let heap = write.dst_binding(SPIRV_RESOURCE_HEAP_BINDING).dst_array_element(element);
             unsafe { self.logical.device.update_descriptor_sets(&[heap], &[]) };
+            b.written.insert((SPIRV_RESOURCE_HEAP_BINDING, element));
         }
         Ok(())
     }
 
-    /// Record and submit; returns the timeline value of the work (see `Logical::submit_async`).
-    fn record(&self, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
+    /// Bind the pipeline, descriptor set `set` (a binding version) and the push constants, then
+    /// record the work with `f`.
+    pub(crate) fn record_into(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
         let point = self.bind_point;
-        self.logical.submit_async(|d, cmd| unsafe {
+        unsafe {
             d.cmd_bind_pipeline(cmd, point, self.pipeline);
-            d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[self.set], &[]);
+            d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[set], &[]);
             if !push.is_empty() && self.push_size > 0 {
                 d.cmd_push_constants(cmd, self.layout, self.stages, 0, push);
             }
-            f(d, cmd);
-        })
-    }
-}
-
-impl Drop for VulkanCompute {
-    fn drop(&mut self) {
-        let d = &self.logical.device;
-        unsafe {
-            self.logical.wait_idle();
-            d.destroy_pipeline(self.pipeline, None);
-            d.destroy_pipeline_layout(self.layout, None);
-            d.destroy_descriptor_pool(self.pool, None);
-            d.destroy_descriptor_set_layout(self.set_layout, None);
-            for m in &self.modules {
-                d.destroy_shader_module(*m, None);
-            }
-            if let Some(g) = &self.graphics {
-                d.destroy_framebuffer(g.framebuffer, None);
-                d.destroy_render_pass(g.render_pass, None);
-            }
         }
-    }
-}
-
-impl ComputeImpl for VulkanCompute {
-    fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.dispatch_submit(x, y, z, push)?.wait()
+        f(d, cmd);
     }
 
-    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
-        self.dispatch_indirect_submit(args, offset, push)?.wait()
+    fn graphics(&self) -> Result<&Graphics> {
+        self.graphics.as_ref().ok_or_else(|| Error::Value("not a graphics pipeline".into()))
     }
 
-    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let value = self.record(push, |d, cmd| unsafe { d.cmd_dispatch(cmd, x, y, z) })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    pub(crate) fn record_dispatch(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, [x, y, z]: [u32; 3], push: &[u8]) {
+        self.record_into(d, cmd, set, push, |d, cmd| unsafe { d.cmd_dispatch(cmd, x, y, z) });
     }
 
-    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let r = args.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
-        let buffer = r.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
-        let value = self.record(push, |d, cmd| unsafe { d.cmd_dispatch_indirect(cmd, buffer, offset) })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    pub(crate) fn record_dispatch_indirect(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        let buffer = buffer_of(args)?;
+        self.record_into(d, cmd, set, push, |d, cmd| unsafe { d.cmd_dispatch_indirect(cmd, buffer, offset) });
+        Ok(())
     }
 
-    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        // Wait for in-flight work using the set before updating it.
-        if let Some(a) = resource.as_any().downcast_ref::<VulkanAccelerationStructure>() {
-            if class != BindingClass::Srv {
-                return Err(Error::Value("acceleration structures can only be bound as SRVs".into()));
-            }
-            self.logical.wait_idle();
-            return self.write_accel(index, a);
-        }
-        let r = as_vk(resource)?;
-        self.logical.wait_idle();
-        self.write_descriptor(class, index, r)
-    }
-}
-
-impl RayTracerImpl for VulkanCompute {
-    fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let sbt = self.sbt.as_ref().unwrap();
-        let rt = self.logical.rt_pipeline.as_ref().unwrap();
-        let value = self.record(push, |_, cmd| unsafe {
-            rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &sbt.callable, x, y, z);
-        })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    pub(crate) fn record_dispatch_rays(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
+        let sbt = self.sbt.as_ref().ok_or_else(|| Error::Value("not a ray tracing pipeline".into()))?;
+        let rt = self.logical.rt_pipeline.as_ref().ok_or_else(|| Error::Unsupported("ray tracing pipelines on this vulkan device".into()))?;
+        self.record_into(d, cmd, set, push, |_, cmd| unsafe { rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &sbt.callable, x, y, z) });
+        Ok(())
     }
 
-    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        let r = as_vk(resource)?;
-        self.logical.wait_idle();
-        self.write_descriptor(class, index, r)
-    }
-}
-
-/// The geometry stages of a graphics pipeline.
-#[derive(Clone, Copy)]
-pub enum GraphicsStages<'a> {
-    Vertex(&'a ShaderBlob),
-    /// Optional task (amplification) shader and mesh shader.
-    Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
-}
-
-impl VulkanCompute {
-    fn render_pass(&self, d: &ash::Device, cmd: vk::CommandBuffer, f: impl FnOnce()) {
-        let g = self.graphics.as_ref().unwrap();
-        let begin = vk::RenderPassBeginInfo::default()
-            .render_pass(g.render_pass)
-            .framebuffer(g.framebuffer)
-            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
-        unsafe { d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE) };
-        f();
-        unsafe { d.cmd_end_render_pass(cmd) };
-    }
-}
-
-impl RasterizerImpl for VulkanCompute {
-    fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let (loader, _) = self.logical.mesh.clone().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
-        let value = self.record(push, |d, cmd| self.render_pass(d, cmd, || unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }))?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_draw(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
+        let g = self.graphics()?;
+        self.record_into(d, cmd, set, push, |d, cmd| render_pass(g, d, cmd, || unsafe { d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance) }));
+        Ok(())
     }
 
-    fn dispatch_mesh_indirect_submit(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_draw_indirect(
         &self,
+        d: &ash::Device,
+        cmd: vk::CommandBuffer,
+        set: vk::DescriptorSet,
         args: &dyn ResourceImpl,
         offset: u64,
         draw_count: u32,
         stride: u32,
         count: Option<(&dyn ResourceImpl, u64)>,
         push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        let (loader, _) = self.logical.mesh.clone().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
-        let buffer_of = |r: &dyn ResourceImpl| -> Result<vk::Buffer> {
-            r.as_any()
-                .downcast_ref::<VulkanResource>()
-                .and_then(|r| r.buffer())
-                .ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))
-        };
-        let args = buffer_of(args)?;
-        let count = count.map(|(c, o)| buffer_of(c).map(|c| (c, o))).transpose()?;
-        if count.is_some() && self.logical.draw_indirect_count.is_none() {
-            return Err(Error::Unsupported("indirect mesh dispatch counts (VK_KHR_draw_indirect_count) on this device".into()));
-        }
-        let multi = self.logical.features.multi_draw_indirect != 0;
-        let value = self.record(push, |d, cmd| {
-            self.render_pass(d, cmd, || unsafe {
-                match count {
-                    Some((count_buffer, count_offset)) => {
-                        loader.cmd_draw_mesh_tasks_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride)
-                    }
-                    None if multi || draw_count <= 1 => loader.cmd_draw_mesh_tasks_indirect(cmd, args, offset, draw_count, stride),
-                    // without multiDrawIndirect: one call per dispatch
-                    None => {
-                        for i in 0..draw_count as u64 {
-                            loader.cmd_draw_mesh_tasks_indirect(cmd, args, offset + i * stride as u64, 1, stride);
-                        }
-                    }
-                }
-            })
-        })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
-    }
-
-    fn draw_indirect_submit(
-        &self,
-        args: &dyn ResourceImpl,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-        count: Option<(&dyn ResourceImpl, u64)>,
-        push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        let buffer_of = |r: &dyn ResourceImpl| -> Result<vk::Buffer> {
-            r.as_any()
-                .downcast_ref::<VulkanResource>()
-                .and_then(|r| r.buffer())
-                .ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))
-        };
+    ) -> Result<()> {
+        let g = self.graphics()?;
         let args = buffer_of(args)?;
         let count = count.map(|(c, o)| buffer_of(c).map(|c| (c, o))).transpose()?;
         let count_loader = match count {
@@ -1136,61 +1146,177 @@ impl RasterizerImpl for VulkanCompute {
             None => None,
         };
         let multi = self.logical.features.multi_draw_indirect != 0;
-        let g = self.graphics.as_ref().unwrap();
-        let value = self.record(push, |d, cmd| unsafe {
-            let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(g.render_pass)
-                .framebuffer(g.framebuffer)
-                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
-            d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
-            match (count, &count_loader) {
-                (Some((count_buffer, count_offset)), Some(loader)) => {
-                    loader.cmd_draw_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride)
-                }
-                _ if multi || draw_count <= 1 => d.cmd_draw_indirect(cmd, args, offset, draw_count, stride),
-                // without multiDrawIndirect: one call per draw
-                _ => {
-                    for i in 0..draw_count as u64 {
-                        d.cmd_draw_indirect(cmd, args, offset + i * stride as u64, 1, stride);
+        self.record_into(d, cmd, set, push, |d, cmd| {
+            render_pass(g, d, cmd, || unsafe {
+                match (count, &count_loader) {
+                    (Some((count_buffer, count_offset)), Some(loader)) => loader.cmd_draw_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride),
+                    _ if multi || draw_count <= 1 => d.cmd_draw_indirect(cmd, args, offset, draw_count, stride),
+                    // without multiDrawIndirect: one call per draw
+                    _ => {
+                        for i in 0..draw_count as u64 {
+                            d.cmd_draw_indirect(cmd, args, offset + i * stride as u64, 1, stride);
+                        }
                     }
                 }
-            }
-            d.cmd_end_render_pass(cmd);
-        })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+            })
+        });
+        Ok(())
     }
 
-    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let g = self.graphics.as_ref().unwrap();
-        let value = self.record(push, |d, cmd| unsafe {
-            let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(g.render_pass)
-                .framebuffer(g.framebuffer)
-                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
-            d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
-            d.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
-            d.cmd_end_render_pass(cmd);
-        })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    pub(crate) fn record_dispatch_mesh(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
+        let g = self.graphics()?;
+        let (loader, _) = self.logical.mesh.as_ref().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
+        self.record_into(d, cmd, set, push, |d, cmd| render_pass(g, d, cmd, || unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }));
+        Ok(())
     }
 
-    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
-        let g = self.graphics.as_ref().unwrap();
-        let value = self.logical.submit_async(|d, cmd| unsafe {
-            for (image, format) in &g.rtv {
-                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: color }, &[range(*format, 0, vk::REMAINING_ARRAY_LAYERS)]);
-            }
-            if let Some((image, format)) = g.dsv {
-                d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range(format, 0, vk::REMAINING_ARRAY_LAYERS)]);
-            }
-        })?;
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value }))
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_dispatch_mesh_indirect(
+        &self,
+        d: &ash::Device,
+        cmd: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&dyn ResourceImpl, u64)>,
+        push: &[u8],
+    ) -> Result<()> {
+        let g = self.graphics()?;
+        let (loader, _) = self.logical.mesh.as_ref().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
+        let args = buffer_of(args)?;
+        let count = count.map(|(c, o)| buffer_of(c).map(|c| (c, o))).transpose()?;
+        if count.is_some() && self.logical.draw_indirect_count.is_none() {
+            return Err(Error::Unsupported("indirect mesh dispatch counts (VK_KHR_draw_indirect_count) on this device".into()));
+        }
+        let multi = self.logical.features.multi_draw_indirect != 0;
+        self.record_into(d, cmd, set, push, |d, cmd| {
+            render_pass(g, d, cmd, || unsafe {
+                match count {
+                    Some((count_buffer, count_offset)) => loader.cmd_draw_mesh_tasks_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride),
+                    None if multi || draw_count <= 1 => loader.cmd_draw_mesh_tasks_indirect(cmd, args, offset, draw_count, stride),
+                    // without multiDrawIndirect: one call per dispatch
+                    None => {
+                        for i in 0..draw_count as u64 {
+                            loader.cmd_draw_mesh_tasks_indirect(cmd, args, offset + i * stride as u64, 1, stride);
+                        }
+                    }
+                }
+            })
+        });
+        Ok(())
     }
 
-    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+    /// Clear the render targets to `color` and the depth target to `depth`, inside the
+    /// pipeline's render pass (attachment writes, as draws).
+    pub(crate) fn record_clear(&self, d: &ash::Device, cmd: vk::CommandBuffer, color: [f32; 4], depth: f32) -> Result<()> {
+        let g = self.graphics()?;
+        let mut clears: Vec<vk::ClearAttachment> = (0..g.rtv.len() as u32)
+            .map(|i| vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: i, clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: color } } })
+            .collect();
+        if g.dsv.is_some() {
+            clears.push(vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                color_attachment: 0,
+                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 } },
+            });
+        }
+        let rect = vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } }, base_array_layer: 0, layer_count: 1 };
+        render_pass(g, d, cmd, || unsafe { d.cmd_clear_attachments(cmd, &clears, &[rect]) });
+        Ok(())
+    }
+}
+
+/// The buffer of an indirect argument (or count) resource.
+fn buffer_of(r: &dyn ResourceImpl) -> Result<vk::Buffer> {
+    r.as_any()
+        .downcast_ref::<VulkanResource>()
+        .and_then(|r| r.buffer())
+        .ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))
+}
+
+/// `f` inside a render pass on the pipeline's targets.
+fn render_pass(g: &Graphics, d: &ash::Device, cmd: vk::CommandBuffer, f: impl FnOnce()) {
+    let begin = vk::RenderPassBeginInfo::default()
+        .render_pass(g.render_pass)
+        .framebuffer(g.framebuffer)
+        .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
+    unsafe { d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE) };
+    f();
+    unsafe { d.cmd_end_render_pass(cmd) };
+}
+
+impl Drop for VulkanCompute {
+    fn drop(&mut self) {
+        let d = &self.logical.device;
+        unsafe {
+            self.logical.wait_idle();
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            for m in &self.modules {
+                d.destroy_shader_module(*m, None);
+            }
+            if let Some(g) = &self.graphics {
+                d.destroy_framebuffer(g.framebuffer, None);
+                d.destroy_render_pass(g.render_pass, None);
+            }
+        }
+    }
+}
+
+impl VulkanCompute {
+    fn snapshot_bindings(&self) -> crate::backend::RecordedBindings {
+        self.bindings.lock().unwrap().current.clone()
+    }
+
+    /// Write a binding into a version no command list or GPU work uses (no wait for the GPU).
+    fn bind_resource(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        if let Some(a) = resource.as_any().downcast_ref::<VulkanAccelerationStructure>() {
+            if class != BindingClass::Srv {
+                return Err(Error::Value("acceleration structures can only be bound as SRVs".into()));
+            }
+            let mut b = self.writable()?;
+            return self.write_accel(&mut b, index, a);
+        }
         let r = as_vk(resource)?;
-        self.logical.wait_idle();
-        self.write_descriptor(class, index, r)
+        let mut b = self.writable()?;
+        self.write_descriptor(&mut b, class, index, r)
+    }
+}
+
+impl ComputeImpl for VulkanCompute {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        self.snapshot_bindings()
+    }
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.bind_resource(class, index, resource)
+    }
+}
+
+impl RayTracerImpl for VulkanCompute {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        self.snapshot_bindings()
+    }
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.bind_resource(class, index, resource)
+    }
+}
+
+/// The geometry stages of a graphics pipeline.
+#[derive(Clone, Copy)]
+pub enum GraphicsStages<'a> {
+    Vertex(&'a ShaderBlob),
+    /// Optional task (amplification) shader and mesh shader.
+    Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
+}
+
+impl RasterizerImpl for VulkanCompute {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        self.snapshot_bindings()
+    }
+    fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        self.bind_resource(class, index, resource)
     }
 }
 

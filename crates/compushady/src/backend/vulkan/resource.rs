@@ -325,25 +325,94 @@ impl VulkanResource {
             }
             .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
         }
-        // Images live in GENERAL layout between operations (as in the legacy backend).
-        logical.submit(|d, cmd| unsafe {
-            let barrier = vk::ImageMemoryBarrier::default()
-                .image(image)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .subresource_range(range(format, 0, desc.slices).level_count(desc.mips.max(1)));
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        })?;
+        // The image is still UNDEFINED: the core records `record_init` before any use.
         Ok(res)
+    }
+
+    /// Move a new image to GENERAL, the layout images live in between operations (as in the
+    /// legacy backend).
+    pub(crate) fn record_init(&self, d: &ash::Device, cmd: vk::CommandBuffer) -> Result<()> {
+        let (Kind::Image { image, format, .. }, Some(t)) = (&self.kind, self.info.texture) else {
+            return Err(Error::Value("only textures are initialized".into()));
+        };
+        let barrier = vk::ImageMemoryBarrier::default()
+            .image(*image)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .subresource_range(range(*format, 0, t.slices).level_count(t.mips.max(1)));
+        unsafe {
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[barrier])
+        };
+        Ok(())
+    }
+
+    /// The image and format of a texture (`None` for buffers).
+    pub(crate) fn image(&self) -> Option<(vk::Image, vk::Format)> {
+        match self.kind {
+            Kind::Image { image, format, .. } => Some((image, format)),
+            Kind::Buffer { .. } => None,
+        }
+    }
+
+    /// Record a validated copy to `dst`.
+    pub(crate) fn record_copy(&self, d: &ash::Device, cmd: vk::CommandBuffer, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        let dst = dst
+            .as_any()
+            .downcast_ref::<VulkanResource>()
+            .ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
+        unsafe {
+            match (*copy, &self.kind, &dst.kind) {
+                (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
+                    d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
+                }
+                (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Image { image, format, .. }) => {
+                    let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
+                    transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(src_offset)
+                        .image_subresource(layers(*format, dst_slice, dst_mip))
+                        .image_extent(vk::Extent3D { width: w, height: h, depth });
+                    d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                    transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                }
+                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Image { image, format, .. }, Kind::Buffer { buffer, .. }) => {
+                    let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
+                    transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(dst_offset)
+                        .image_subresource(layers(*format, src_slice, src_mip))
+                        .image_extent(vk::Extent3D { width: w, height: h, depth });
+                    d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
+                    transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                }
+                (
+                    ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
+                    Kind::Image { image: s, format: sf, .. },
+                    Kind::Image { image: t, format: tf, .. },
+                ) => {
+                    let same = s == t && src_slice == dst_slice && src_mip == dst_mip;
+                    transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                    if !same {
+                        transition(d, cmd, *t, *tf, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                    }
+                    let dst_layout = if same { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
+                    let region = vk::ImageCopy::default()
+                        .src_subresource(layers(*sf, src_slice, src_mip))
+                        .src_offset(vk::Offset3D { x: src[0] as i32, y: src[1] as i32, z: src[2] as i32 })
+                        .dst_subresource(layers(*tf, dst_slice, dst_mip))
+                        .dst_offset(vk::Offset3D { x: to[0] as i32, y: to[1] as i32, z: to[2] as i32 })
+                        .extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
+                    d.cmd_copy_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, dst_layout, &[region]);
+                    transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                    if !same {
+                        transition(d, cmd, *t, *tf, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+                    }
+                }
+                _ => return Err(Error::Value("mismatched copy kinds".into())),
+            }
+        }
+        Ok(())
     }
 
     /// The view for storage images and render targets: single-level (mip 0 of a texture
@@ -467,68 +536,8 @@ impl ResourceImpl for VulkanResource {
         self.map(|ptr| unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), out.len()) })
     }
 
-    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
-        self.copy_to_submit(dst, copy)?.wait()
-    }
-
-    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
-        let dst = dst
-            .as_any()
-            .downcast_ref::<VulkanResource>()
-            .ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
-        let copy = *copy;
-        let value = self.logical.submit_async(|d, cmd| unsafe {
-            match (copy, &self.kind, &dst.kind) {
-                (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
-                    d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
-                }
-                (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Image { image, format, .. }) => {
-                    let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
-                    transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(src_offset)
-                        .image_subresource(layers(*format, dst_slice, dst_mip))
-                        .image_extent(vk::Extent3D { width: w, height: h, depth });
-                    d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-                    transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
-                }
-                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Image { image, format, .. }, Kind::Buffer { buffer, .. }) => {
-                    let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
-                    transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(dst_offset)
-                        .image_subresource(layers(*format, src_slice, src_mip))
-                        .image_extent(vk::Extent3D { width: w, height: h, depth });
-                    d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
-                    transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
-                }
-                (
-                    ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
-                    Kind::Image { image: s, format: sf, .. },
-                    Kind::Image { image: t, format: tf, .. },
-                ) => {
-                    let same = s == t && src_slice == dst_slice && src_mip == dst_mip;
-                    transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                    if !same {
-                        transition(d, cmd, *t, *tf, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                    }
-                    let dst_layout = if same { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
-                    let region = vk::ImageCopy::default()
-                        .src_subresource(layers(*sf, src_slice, src_mip))
-                        .src_offset(vk::Offset3D { x: src[0] as i32, y: src[1] as i32, z: src[2] as i32 })
-                        .dst_subresource(layers(*tf, dst_slice, dst_mip))
-                        .dst_offset(vk::Offset3D { x: to[0] as i32, y: to[1] as i32, z: to[2] as i32 })
-                        .extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
-                    d.cmd_copy_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, dst_layout, &[region]);
-                    transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
-                    if !same {
-                        transition(d, cmd, *t, *tf, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
-                    }
-                }
-                _ => unreachable!("resolve_copy guarantees matching kinds"),
-            }
-        })?;
-        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value }))
+    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
+        Err(Error::Unsupported("vulkan copies are recorded in command lists".into()))
     }
 
     fn tiles(&self) -> TileInfo {
@@ -625,7 +634,7 @@ impl ResourceImpl for VulkanResource {
                 self.logical.bind_sparse_async(&[], if image_binds.is_empty() { &[] } else { &infos })?
             }
         };
-        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value }))
+        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value, keep: Vec::new() }))
     }
 
     fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Arc<dyn HeapImpl>, u64)>, slice: u32) -> Result<()> {

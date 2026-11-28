@@ -75,10 +75,15 @@ pub(crate) struct Barrier {
     pub after: State,
 }
 
+/// `after` must wait for `before` (memory and execution dependency).
+pub(crate) fn hazard(before: State, after: State) -> bool {
+    before.dirty || (before.access != Access::Common && (before.access.writes() || after.access.writes()))
+}
+
 impl Barrier {
     /// The second use must wait for the first (memory and execution dependency).
     pub fn hazard(&self) -> bool {
-        self.before.dirty || (self.before.access != Access::Common && (self.before.access.writes() || self.after.access.writes()))
+        hazard(self.before, self.after)
     }
     /// Two unordered-access writes in a row (D3D12 UAV barrier).
     pub fn is_uav(&self) -> bool {

@@ -1,8 +1,9 @@
 //! Vulkan backend (ash). Port of the legacy `vulkan.cpp`, same binding model:
 //! one descriptor set, CBVs at binding 0.., SRVs at 1024.., UAVs at 2048.., samplers at 3072..
-//! Every operation is recorded, submitted and waited for (synchronous API); the async layer
-//! will build on the same submit/fence split.
+//! GPU work is recorded in command lists (`command_list.rs`); only the swapchain and KMS
+//! present paths keep submissions of their own.
 
+mod command_list;
 mod compute;
 mod format;
 mod heap;
@@ -42,7 +43,15 @@ unsafe extern "system" fn debug_callback(
 ) -> vk::Bool32 {
     unsafe {
         if !data.is_null() && !(*data).p_message.is_null() {
-            let msg = CStr::from_ptr((*data).p_message).to_string_lossy().into_owned();
+            let mut msg = CStr::from_ptr((*data).p_message).to_string_lossy().into_owned();
+            // Recent validation layers keep the message id (e.g. SYNC-HAZARD-WRITE-AFTER-READ)
+            // out of the text.
+            if !(*data).p_message_id_name.is_null() {
+                let id = CStr::from_ptr((*data).p_message_id_name).to_string_lossy();
+                if !msg.contains(&*id) {
+                    msg = format!("[ {id} ] {msg}");
+                }
+            }
             DEBUG_MESSAGES.lock().unwrap().push(msg);
         }
     }
@@ -179,6 +188,20 @@ struct Inflight {
     sparse_wait: Option<u64>,
     pending: Vec<(u64, vk::CommandBuffer)>,
     free: Vec<vk::CommandBuffer>,
+    /// Command list pools in flight (with the timeline value that frees them) and free ones.
+    lists_pending: Vec<(u64, ListPool)>,
+    lists_free: Vec<ListPool>,
+    /// Buffers a dropped fence still needed: destroyed once their timeline value is reached.
+    graveyard: Vec<(u64, raytracing::RawHandles)>,
+}
+
+/// The command pool of one command list, with its command buffer and the one of the barriers
+/// prepended at submit. Each list has a pool of its own: recording into a command buffer needs
+/// its pool externally synchronized, and lists are recorded on several threads at once.
+pub(crate) struct ListPool {
+    pool: vk::CommandPool,
+    pub cmd: vk::CommandBuffer,
+    prefix: vk::CommandBuffer,
 }
 
 /// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
@@ -538,8 +561,10 @@ impl VulkanDevice {
 }
 
 impl Logical {
-    /// Record with `f`, submit and wait.
-    pub fn submit(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
+    /// Record with `f`, submit and wait (the KMS present path; everything else goes through
+    /// command lists).
+    #[cfg_attr(not(all(feature = "kms", target_os = "linux")), allow(dead_code))]
+    fn submit(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
         if self.timeline.is_some() {
             let value = self.submit_async(f)?;
             return self.wait_value(value);
@@ -566,31 +591,21 @@ impl Logical {
                 .map_err(vkerr)?;
             full_barrier(d, cmd);
             f(d, cmd);
-            let host = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[host],
-                &[],
-                &[],
-            );
+            host_barrier(d, cmd);
             d.end_command_buffer(cmd).map_err(vkerr)?;
         }
         Ok(())
     }
 
-    /// Record with `f` and submit without waiting; returns the timeline value signaled when the
-    /// work completes. Without timeline semaphores it runs synchronously (value 0).
     /// Features of `format` with optimal tiling.
     pub fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
         unsafe { self.instance.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features
     }
 
-    pub fn submit_async(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
+    /// Record with `f` and submit without waiting; returns the timeline value signaled when the
+    /// work completes. Without timeline semaphores it runs synchronously (value 0).
+    #[cfg_attr(not(all(feature = "kms", target_os = "linux")), allow(dead_code))]
+    fn submit_async(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
         let Some(timeline) = self.timeline else {
             self.submit(f)?;
             return Ok(0);
@@ -637,6 +652,132 @@ impl Logical {
         inflight.sparse_wait = None;
         inflight.pending.push((value, cmd));
         Ok(value)
+    }
+
+    /// Move the list pools and buffers whose work completed out of flight.
+    fn collect(&self, inflight: &mut Inflight) {
+        let completed = match self.timeline {
+            Some(t) => unsafe { self.device.get_semaphore_counter_value(t) }.unwrap_or(0),
+            None => u64::MAX,
+        };
+        let (done, still): (Vec<_>, Vec<_>) = inflight.lists_pending.drain(..).partition(|(v, _)| *v <= completed);
+        inflight.lists_pending = still;
+        inflight.lists_free.extend(done.into_iter().map(|(_, p)| p));
+        let (dead, alive): (Vec<_>, Vec<_>) = inflight.graveyard.drain(..).partition(|(v, _)| *v <= completed);
+        inflight.graveyard = alive;
+        for (_, h) in dead {
+            unsafe { h.destroy(&self.device) };
+        }
+    }
+
+    /// The pool of a new command list, its command buffer begun.
+    pub(crate) fn begin_list(&self) -> Result<ListPool> {
+        let d = &self.device;
+        let reused = {
+            let mut inflight = self.inflight.lock().unwrap();
+            self.collect(&mut inflight);
+            inflight.lists_free.pop()
+        };
+        let list = match reused {
+            Some(p) => {
+                if let Err(e) = unsafe { d.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) } {
+                    self.release_list(p);
+                    return Err(vkerr(e));
+                }
+                p
+            }
+            None => unsafe {
+                let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(vk::CommandPoolCreateFlags::TRANSIENT);
+                let pool = d.create_command_pool(&info, None).map_err(vkerr)?;
+                match d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)) {
+                    Ok(c) => ListPool { pool, cmd: c[0], prefix: c[1] },
+                    Err(e) => {
+                        d.destroy_command_pool(pool, None);
+                        return Err(vkerr(e));
+                    }
+                }
+            },
+        };
+        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        if let Err(e) = unsafe { d.begin_command_buffer(list.cmd, &begin) } {
+            self.release_list(list);
+            return Err(vkerr(e));
+        }
+        Ok(list)
+    }
+
+    /// The pool of a list dropped unsubmitted (reset when it is reused).
+    pub(crate) fn release_list(&self, list: ListPool) {
+        self.inflight.lock().unwrap().lists_free.push(list);
+    }
+
+    /// End `list` with the host-visibility barrier and submit it after `prefix`, recorded in a
+    /// command buffer of its own that runs first in the same `vkQueueSubmit`. Returns the
+    /// timeline value signaled when the work completes; without timeline semaphores it waits
+    /// (value 0).
+    pub(crate) fn submit_list(&self, list: ListPool, prefix: Option<&mut dyn FnMut(&ash::Device, vk::CommandBuffer)>) -> Result<u64> {
+        let d = &self.device;
+        let with_prefix = prefix.is_some();
+        let recorded = unsafe {
+            (|| -> Result<()> {
+                if let Some(prefix) = prefix {
+                    d.begin_command_buffer(list.prefix, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                        .map_err(vkerr)?;
+                    prefix(d, list.prefix);
+                    d.end_command_buffer(list.prefix).map_err(vkerr)?;
+                }
+                host_barrier(d, list.cmd);
+                d.end_command_buffer(list.cmd).map_err(vkerr)
+            })()
+        };
+        if let Err(e) = recorded {
+            self.release_list(list);
+            return Err(e);
+        }
+        let cmds: Vec<vk::CommandBuffer> = if with_prefix { vec![list.prefix, list.cmd] } else { vec![list.cmd] };
+        // The `cmd` mutex guards the queue.
+        let _queue = self.cmd.lock().unwrap();
+        let mut inflight = self.inflight.lock().unwrap();
+        let Some(timeline) = self.timeline else {
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            let r = unsafe {
+                d.queue_submit(self.queue, &submit, self.fence)
+                    .map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))
+                    .and_then(|_| d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr))
+                    .and_then(|_| d.reset_fences(&[self.fence]).map_err(vkerr))
+            };
+            inflight.lists_free.push(list);
+            return r.map(|_| 0);
+        };
+        let value = inflight.value + 1;
+        let signal_values = [value];
+        let wait_values: Vec<u64> = inflight.sparse_wait.into_iter().collect();
+        let wait_semaphores: Vec<vk::Semaphore> = wait_values.iter().map(|_| timeline).collect();
+        let wait_stages: Vec<vk::PipelineStageFlags> = wait_values.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
+        let semaphores = [timeline];
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(&cmds)
+            .signal_semaphores(&semaphores)
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .push_next(&mut timeline_info)];
+        if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
+            inflight.lists_free.push(list);
+            return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
+        }
+        inflight.value = value;
+        inflight.sparse_wait = None;
+        inflight.lists_pending.push((value, list));
+        self.collect(&mut inflight);
+        Ok(value)
+    }
+
+    /// Destroy `buffers` once the work of timeline value `value` is done.
+    pub(crate) fn retire(&self, value: u64, buffers: Vec<raytracing::RawBuffer>) {
+        let mut inflight = self.inflight.lock().unwrap();
+        inflight.graveyard.extend(buffers.into_iter().map(|b| (value, b.into_raw())));
+        self.collect(&mut inflight);
     }
 
     /// Sparse binding ordered after the work already submitted and before the work submitted
@@ -718,6 +859,17 @@ impl Logical {
 pub(crate) struct VulkanFence {
     pub logical: Arc<Logical>,
     pub value: u64,
+    /// Buffers the work reads (TLAS instances, BLAS scratch), freed after it completes.
+    pub keep: Vec<raytracing::RawBuffer>,
+}
+
+impl Drop for VulkanFence {
+    fn drop(&mut self) {
+        // A fence dropped before its work completed: the logical device frees them later.
+        if !self.keep.is_empty() && !self.logical.value_done(self.value) {
+            self.logical.retire(self.value, std::mem::take(&mut self.keep));
+        }
+    }
 }
 
 impl super::FenceImpl for VulkanFence {
@@ -746,6 +898,24 @@ pub(crate) unsafe fn full_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
     }
 }
 
+/// Make every write visible to the host and to later work (the end of every submission).
+unsafe fn host_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
+    let host = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[host],
+            &[],
+            &[],
+        )
+    };
+}
+
 pub(crate) fn vkerr(e: vk::Result) -> Error {
     Error::Backend(format!("vulkan error: {e}"))
 }
@@ -755,6 +925,13 @@ impl Drop for Logical {
         let _driver = crate::backend::driver_lock();
         unsafe {
             let _ = self.device.device_wait_idle();
+            let inflight = std::mem::take(&mut *self.inflight.lock().unwrap());
+            for (_, h) in inflight.graveyard {
+                h.destroy(&self.device);
+            }
+            for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
+                self.device.destroy_command_pool(p.pool, None);
+            }
             self.device.destroy_fence(self.fence, None);
             if let Some(t) = self.timeline {
                 self.device.destroy_semaphore(t, None);
@@ -802,6 +979,13 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
+    }
+    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?)?))
+    }
+    /// Images start UNDEFINED and live in GENERAL.
+    fn needs_texture_init(&self) -> bool {
+        true
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))

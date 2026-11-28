@@ -144,6 +144,10 @@ pub trait DeviceImpl: Send + Sync {
     fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
         Err(crate::Error::Unsupported(format!("command lists on the {} backend", self.backend().name())))
     }
+    /// New textures need GPU work (an `Op::InitTexture` in a command list) before first use.
+    fn needs_texture_init(&self) -> bool {
+        false
+    }
 }
 
 /// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).
@@ -184,13 +188,22 @@ pub enum Op<'a> {
 }
 
 /// Barriers resolved to backend objects.
-// tracker types are crate-private until backends are ported; the trait is internal in practice.
+// The tracker types stay crate-private: every backend lives in this crate, and making them
+// public would only grow the public API for implementors that cannot exist outside it.
 #[allow(private_interfaces)]
 pub struct BarrierImpl<'a> {
     pub resource: &'a dyn ResourceImpl,
     pub sub: crate::tracker::Sub,
     pub before: crate::tracker::State,
     pub after: crate::tracker::State,
+}
+
+impl BarrierImpl<'_> {
+    /// The second use must wait for the first (memory and execution dependency); `false` for a
+    /// transition only.
+    pub fn hazard(&self) -> bool {
+        crate::tracker::hazard(self.before, self.after)
+    }
 }
 
 pub trait CommandListImpl: Send {
@@ -412,18 +425,26 @@ pub struct RayTracerDescImpl<'a> {
     pub bindings: ComputeDescImpl<'a>,
 }
 
-pub trait RayTracerImpl: Send + Sync {
+pub trait RayTracerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
-    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>>;
+    /// Legacy one-shot path (backends without command lists).
+    fn dispatch_rays_submit(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        Err(crate::Error::Unsupported("one-shot dispatch_rays outside a command list".into()))
+    }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
 }
 
-pub trait ComputeImpl: Send + Sync {
+pub trait ComputeImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
-    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()>;
-    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()>;
+    /// Legacy one-shot path (backends without command lists), as the two below.
+    fn dispatch(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<()> {
+        Err(crate::Error::Unsupported("one-shot dispatch outside a command list".into()))
+    }
+    fn dispatch_indirect(&self, _args: &dyn ResourceImpl, _offset: u64, _push: &[u8]) -> Result<()> {
+        Err(crate::Error::Unsupported("one-shot dispatch outside a command list".into()))
+    }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
     /// Queue a dispatch without waiting for it. The default runs it synchronously.
     fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
@@ -469,13 +490,18 @@ pub struct RasterizerDescImpl<'a> {
     pub ccw: bool,
 }
 
-pub trait RasterizerImpl: Send + Sync {
+pub trait RasterizerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     /// Queue a draw of a triangle list (no vertex buffers: vertex shaders use SV_VertexID).
-    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>>;
+    /// Legacy one-shot path (backends without command lists), as every `*_submit` below.
+    fn draw_submit(&self, _vertex_count: u32, _instance_count: u32, _first_vertex: u32, _first_instance: u32, _push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+        Err(crate::Error::Unsupported("one-shot draw outside a command list".into()))
+    }
     /// Queue a clear of the render targets to `color` and of the depth target to `depth`.
-    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>>;
+    fn clear_submit(&self, _color: [f32; 4], _depth: f32) -> Result<Arc<dyn FenceImpl>> {
+        Err(crate::Error::Unsupported("one-shot clear outside a command list".into()))
+    }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
     /// Queue `draw_count` draws whose arguments (4 x u32: vertex count, instance count, first
     /// vertex, first instance) are read from `args` at `offset`, every `stride` bytes; with

@@ -388,6 +388,10 @@ impl Rasterizer {
 
     /// Queue a mesh dispatch without waiting.
     pub fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.dispatch_mesh(self, x, y, z, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_mesh(x, y, z, push)?;
         let fence = self.inner.dispatch_mesh_submit(x, y, z, push)?;
         Ok(Fence::new(fence, self.keep()))
@@ -405,6 +409,10 @@ impl Rasterizer {
 
     /// Queue indirect mesh dispatches without waiting.
     pub fn dispatch_mesh_indirect_submit(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.dispatch_mesh_indirect(self, indirect, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_mesh_indirect(&indirect, push)?;
         let fence = self.inner.dispatch_mesh_indirect_submit(
             indirect.args.backend_impl().as_ref(),
@@ -443,6 +451,10 @@ impl Rasterizer {
 
     /// Queue a draw without waiting.
     pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.draw(self, vertex_count, instance_count, first_vertex, first_instance, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_vertex()?;
         self.check_push(push)?;
         let fence = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?;
@@ -462,6 +474,10 @@ impl Rasterizer {
 
     /// Queue an indirect draw without waiting.
     pub fn draw_indirect_submit(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.draw_indirect(self, indirect, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_draw_indirect(&indirect, push)?;
         let fence = self.inner.draw_indirect_submit(
             indirect.args.backend_impl().as_ref(),
@@ -492,6 +508,10 @@ impl Rasterizer {
 
     /// Queue a clear without waiting.
     pub fn clear_submit(&self, color: [f32; 4]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.clear(self, color))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         let fence = self.inner.clear_submit(color, 1.0)?;
         self.track(&fence);
         Ok(Fence::new(fence, self.keep()))

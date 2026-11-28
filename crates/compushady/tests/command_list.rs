@@ -1,14 +1,25 @@
 //! Command lists with automatic barriers (spec docs/superpowers/specs/2026-11-28-command-lists-design.md §8).
+//!
+//! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation (on Vulkan, also set
+//! `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`), and every
+//! test fails on a reported synchronization hazard.
 use compushady::*;
 
 fn devices() -> Vec<Device> {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
     BackendKind::available()
         .into_iter()
         .filter(|b| only.is_none_or(|o| o == *b))
-        .filter_map(|b| Device::best(b).ok())
+        .filter_map(|b| if debug { Device::pick_best(Device::discover_with(b, BackendOptions { debug: true }).ok()?).ok() } else { Device::best(b).ok() })
         .filter(|d| d.create_command_list().is_ok())
         .collect()
+}
+
+/// Fails on synchronization hazards reported by the validation layers (debug devices only).
+fn no_hazards(device: &Device) {
+    let hazards: Vec<String> = device.debug_messages().into_iter().filter(|m| m.contains("SYNC-HAZARD")).collect();
+    assert!(hazards.is_empty(), "{:?}: {hazards:#?}", device.backend());
 }
 
 fn gpu_u32(device: &Device, values: &[u32]) -> Buffer {
@@ -26,6 +37,10 @@ fn read_u32(device: &Device, buffer: &Buffer) -> Vec<u32> {
     rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
+fn read_f32(device: &Device, buffer: &Buffer) -> Vec<f32> {
+    read_u32(device, buffer).into_iter().map(f32::from_bits).collect()
+}
+
 /// u0[i] = t0[i] * 2 + 1 for 64 elements.
 const DOUBLE: &str = r#"
 StructuredBuffer<uint> src : register(t0);
@@ -35,7 +50,6 @@ void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x] * 2 + 1; }
 "#;
 
 /// u0[i] += 1 for 64 elements.
-#[allow(dead_code)] // used by the UAV barrier test (a later task)
 const INCREMENT: &str = r#"
 RWStructuredBuffer<uint> buf : register(u0);
 [numthreads(64, 1, 1)]
@@ -57,5 +71,289 @@ fn read_after_write_between_dispatches() {
         device.submit(list).unwrap().wait().unwrap();
         let expected: Vec<u32> = (0..64).map(|i| (i * 2 + 1) * 2 + 1).collect();
         assert_eq!(read_u32(&device, &c), expected, "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn storage_after_storage_on_the_same_buffer() {
+    for device in devices() {
+        let buf = gpu_u32(&device, &[0; 64]);
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..10 {
+            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &buf), vec![10; 64], "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn copy_feeds_dispatch_and_dispatch_feeds_copy() {
+    for device in devices() {
+        let up = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload(&(0u32..64).flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), 0).unwrap();
+        let a = device.create_buffer(BufferDesc { size: 256, stride: 4, ..Default::default() }).unwrap();
+        let b = device.create_buffer(BufferDesc { size: 256, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let double = device.create_compute(&shaders::hlsl(DOUBLE, "main", "cs_6_0"), ComputeDesc { srv: &[&a], uav: &[&b], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&up, &a, &CopyRegion::default()).unwrap();
+        list.dispatch(&double, 1, 1, 1, &[]).unwrap();
+        list.copy(&b, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, (0..64).map(|i| i * 2 + 1).collect::<Vec<_>>(), "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn binding_snapshot_at_record_time() {
+    for device in devices() {
+        let a = gpu_u32(&device, &[0; 64]);
+        let b = gpu_u32(&device, &[0; 64]);
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&a], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        inc.bind_uav(0, &b).unwrap();
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &a), vec![1; 64], "{:?}", device.backend());
+        assert_eq!(read_u32(&device, &b), vec![2; 64], "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn two_lists_from_two_threads() {
+    for device in devices() {
+        let a = gpu_u32(&device, &(0..64).collect::<Vec<_>>());
+        let b = gpu_u32(&device, &[0; 64]);
+        let c = gpu_u32(&device, &[0; 64]);
+        let shader = shaders::hlsl(DOUBLE, "main", "cs_6_0");
+        let first = device.create_compute(&shader, ComputeDesc { srv: &[&a], uav: &[&b], ..Default::default() }).unwrap();
+        let second = device.create_compute(&shader, ComputeDesc { srv: &[&b], uav: &[&c], ..Default::default() }).unwrap();
+        let (l1, l2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                let mut l = device.create_command_list().unwrap();
+                l.dispatch(&first, 1, 1, 1, &[]).unwrap();
+                l
+            });
+            let h2 = s.spawn(|| {
+                let mut l = device.create_command_list().unwrap();
+                l.dispatch(&second, 1, 1, 1, &[]).unwrap();
+                l
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        device.submit(l1).unwrap();
+        device.submit(l2).unwrap().wait().unwrap();
+        let expected: Vec<u32> = (0..64).map(|i| (i * 2 + 1) * 2 + 1).collect();
+        assert_eq!(read_u32(&device, &c), expected, "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn independent_dispatches_need_no_barrier() {
+    for device in devices() {
+        let bufs: Vec<Buffer> = (0..4).map(|_| gpu_u32(&device, &[0; 64])).collect();
+        let shader = shaders::hlsl(INCREMENT, "main", "cs_6_0");
+        let pipes: Vec<Compute> = bufs.iter().map(|b| device.create_compute(&shader, ComputeDesc { uav: &[b], ..Default::default() }).unwrap()).collect();
+        let mut list = device.create_command_list().unwrap();
+        for p in &pipes {
+            list.dispatch(p, 1, 1, 1, &[]).unwrap();
+        }
+        if matches!(device.backend(), BackendKind::Vulkan | BackendKind::D3D12) {
+            assert_eq!(list.barrier_count(), 0, "{:?}", device.backend());
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        for b in &bufs {
+            assert_eq!(read_u32(&device, b), vec![1; 64]);
+        }
+        no_hazards(&device);
+    }
+}
+
+/// A full-screen triangle at depth `z`, colored by push constants (from tests/rasterizer.rs).
+const TRIANGLE: &str = r#"
+struct Push { float4 color; float z; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id], push.z, 1);
+}
+
+float4 ps() : SV_Target
+{
+    return push.color;
+}
+"#;
+
+fn push(color: [f32; 4], z: f32) -> Vec<u8> {
+    color.iter().chain([z, 0.0, 0.0, 0.0].iter()).flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// u0[0] = texel (16, 16) of t0.
+const FETCH: &str = r#"
+Texture2D<float4> source : register(t0);
+RWStructuredBuffer<float4> result : register(u0);
+[numthreads(1, 1, 1)]
+void main() { result[0] = source.Load(int3(16, 16, 0)); }
+"#;
+
+#[test]
+fn draw_feeds_dispatch() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(64, 32, Format::R8G8B8A8_UNORM)).unwrap();
+        let out = device.create_buffer(BufferDesc { size: 16, stride: 16, ..Default::default() }).unwrap();
+        let vs = shaders::hlsl(TRIANGLE, "vs", "vs_6_0");
+        let ps = shaders::hlsl(TRIANGLE, "ps", "ps_6_0");
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], push_size: 32, ..Default::default() }).unwrap();
+        let fetch = device.create_compute(&shaders::hlsl(FETCH, "main", "cs_6_0"), ComputeDesc { srv: &[&target], uav: &[&out], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push([1.0, 0.0, 0.0, 1.0], 0.5)).unwrap();
+        list.dispatch(&fetch, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_f32(&device, &out), vec![1.0, 0.0, 0.0, 1.0], "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
+fn floats(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn gpu_buffer(device: &Device, data: &[u8]) -> Buffer {
+    let staging = device.create_buffer(BufferDesc { size: data.len() as u64, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+    staging.upload(data, 0).unwrap();
+    let buffer = device.create_buffer(BufferDesc { size: data.len() as u64, ..Default::default() }).unwrap();
+    staging.copy_to(&buffer, &CopyRegion::default()).unwrap();
+    buffer
+}
+
+/// A ray straight down onto a triangle at y = 0 (instance 7), and one onto a procedural box at
+/// x = 50 (instance 9) that commits t = 2; -1 for a miss (from tests/raytracing.rs).
+const RAY_QUERY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+
+float2 trace(float3 origin)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE)
+            q.CommitProceduralPrimitiveHit(2.0);
+    }
+    if (q.CommittedStatus() == COMMITTED_NOTHING) return float2(-1, -1);
+    return float2(q.CommittedRayT(), (float)q.CommittedInstanceID());
+}
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    float2 a = trace(float3(0.25, 5, 0.25));
+    float2 b = trace(float3(50, 5, 0));
+    result[0] = a.x; result[1] = a.y; result[2] = b.x; result[3] = b.y;
+}
+"#;
+
+/// Two rays: one onto the triangle instance, one missing everything (from tests/raytracing.rs).
+const LIBRARY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+
+struct Payload { float value; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint i = DispatchRaysIndex().x;
+    float3 origins[2] = { float3(0.25, 5, 0.25), float3(-50, 5, 0) };
+    RayDesc ray;
+    ray.Origin = origins[i];
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload payload;
+    payload.value = 0;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    result[i] = payload.value;
+}
+
+[shader("miss")]
+void miss(inout Payload payload) { payload.value = -1; }
+
+[shader("closesthit")]
+void hit(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { payload.value = 100 + InstanceID() + RayTCurrent() / 10; }
+"#;
+
+#[test]
+fn tlas_build_feeds_ray_query_and_dispatch_rays() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().raytracing {
+            continue;
+        }
+        let tri = gpu_buffer(&device, &floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
+        let boxes = gpu_buffer(&device, &floats(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]));
+        let blas = device
+            .create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_count: 0 }])
+            .unwrap();
+        let box_blas = device.create_blas(&[BlasGeometry::Aabbs { aabbs: &boxes, offset: 0, stride: 24, count: 1 }]).unwrap();
+        // Pipelines are created with the TLAS before it is ever built.
+        let tlas = device.create_tlas(4).unwrap();
+        let far = [[1.0, 0.0, 0.0, 50.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let instances = [TlasInstance::new(&blas, TlasInstance::IDENTITY, 7), TlasInstance::new(&box_blas, far, 9)];
+        let first_out = device.create_buffer(BufferDesc { size: 16, stride: 4, ..Default::default() }).unwrap();
+        let second_out = device.create_buffer(BufferDesc { size: 16, stride: 4, ..Default::default() }).unwrap();
+        let shader = shaders::hlsl(RAY_QUERY, "main", "cs_6_5");
+        let first = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&first_out], ..Default::default() }).unwrap();
+        let second = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&second_out], ..Default::default() }).unwrap();
+        let rays_out = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+        let rt = if device.capabilities().raytracing_pipeline {
+            let desc = RayTracerDesc { raygen: "raygen", miss: &["miss"], hit_groups: &[HitGroup::closest_hit("hit")], srv: &[tlas.resource()], uav: &[&rays_out], ..Default::default() };
+            Some(device.create_raytracer(&shaders::hlsl(LIBRARY, "", "lib_6_3"), desc).unwrap())
+        } else {
+            None
+        };
+        let mut list = device.create_command_list().unwrap();
+        // The triangle only: the box ray misses.
+        list.build_tlas(&tlas, &instances[..1]).unwrap();
+        list.dispatch(&first, 1, 1, 1, &[]).unwrap();
+        if let Some(rt) = &rt {
+            list.dispatch_rays(rt, 2, 1, 1, &[]).unwrap();
+        }
+        // A rebuild in the same list waits for the traces before it.
+        list.build_tlas(&tlas, &instances).unwrap();
+        list.dispatch(&second, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_f32(&device, &first_out), vec![5.0, 7.0, -1.0, -1.0], "{:?}", device.backend());
+        assert_eq!(read_f32(&device, &second_out), vec![5.0, 7.0, 2.0, 9.0], "{:?}", device.backend());
+        if rt.is_some() {
+            assert_eq!(read_f32(&device, &rays_out), vec![107.5, -1.0], "{:?}", device.backend());
+        }
+        no_hazards(&device);
     }
 }

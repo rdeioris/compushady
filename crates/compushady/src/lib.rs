@@ -64,6 +64,14 @@ pub(crate) fn resource_key(r: &Arc<dyn ResourceImpl>) -> usize {
     Arc::as_ptr(r) as *const () as usize
 }
 
+/// The tracker key of what `r` shows: its texture for a mip view, itself otherwise.
+fn tracked_key(r: &Arc<dyn ResourceImpl>) -> usize {
+    match r.view_of() {
+        Some((parent, _)) => resource_key(parent),
+        None => resource_key(r),
+    }
+}
+
 /// Forgets the tracked state of a resource when its backend object is freed, so that a later
 /// allocation at the same address does not inherit it. Shared by the clones of a handle.
 ///
@@ -249,7 +257,13 @@ impl Device {
                 });
             }
         }
-        Ok(self.new_resource(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?, heap.map(|(h, _)| h)))
+        let texture = self.new_resource(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?, heap.map(|(h, _)| h));
+        if self.inner.needs_texture_init() {
+            let mut list = self.create_command_list()?;
+            list.init_texture(&texture)?;
+            self.submit(list)?.wait()?;
+        }
+        Ok(texture)
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
@@ -320,13 +334,14 @@ impl Device {
         if desc.format.pixel_size().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
-        Ok(Swapchain { inner: unsafe { self.inner.create_swapchain(display, window, &desc)? } })
+        Ok(Swapchain { inner: unsafe { self.inner.create_swapchain(display, window, &desc)? }, device: self.clone() })
     }
 }
 
 /// Presents textures to a window.
 pub struct Swapchain {
     inner: Arc<dyn SwapchainImpl>,
+    device: Device,
 }
 
 impl Swapchain {
@@ -341,7 +356,16 @@ impl Swapchain {
         if texture.info().texture.is_none_or(|t| t.dimension != TextureDimension::D2) {
             return Err(Error::Value("Expected a Texture2D object".into()));
         }
-        self.inner.present(texture.inner.as_ref(), x, y)
+        // The present path (swapchain or KMS) reads the texture with a submission of its own,
+        // whatever state the lists left it in: a list with only a full barrier settles it.
+        if let Some(mut list) = self.device.command_list_if_supported()? {
+            list.full_barrier()?;
+            self.device.submit(list)?;
+        }
+        self.inner.present(texture.inner.as_ref(), x, y)?;
+        // That submission leaves the texture as a new one.
+        self.device.state.lock().unwrap_or_else(|e| e.into_inner()).set_common(tracked_key(&texture.inner));
+        Ok(())
     }
 }
 
@@ -424,8 +448,14 @@ impl Tlas {
     }
 
     pub fn build(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
-        let list = self.instances_impl(instances)?;
-        self.resource.inner.build_tlas(&list)
+        match self.device.one_shot(|l| l.build_tlas(self, instances))? {
+            Some(fence) => fence.wait(),
+            // Legacy path (backends without command lists), removed in Task 9.
+            None => {
+                let list = self.instances_impl(instances)?;
+                self.resource.inner.build_tlas(&list)
+            }
+        }
     }
 
     /// Check `instances` and convert them for the backend (one-shot and command list builds).
@@ -445,7 +475,15 @@ impl Device {
         if geometry.is_empty() {
             return Err(Error::Value("a BLAS needs at least one geometry".into()));
         }
-        Ok(self.new_blas(self.inner.create_blas(&blas_geometry_impl(geometry))?))
+        // Backends with command lists create the BLAS unbuilt, and a list builds it; the others
+        // build it at creation (legacy, removed in Task 9).
+        let list = self.command_list_if_supported()?;
+        let blas = self.new_blas(self.inner.create_blas(&blas_geometry_impl(geometry))?);
+        if let Some(mut list) = list {
+            list.build_blas(&blas, geometry)?;
+            self.submit(list)?.wait()?;
+        }
+        Ok(blas)
     }
 
     pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
@@ -646,8 +684,14 @@ impl Resource {
 
     /// GPU copy to another resource (buffer↔buffer, buffer↔texture, texture↔texture).
     pub fn copy_to(&self, dst: &Resource, region: &CopyRegion) -> Result<()> {
-        let resolved = self.check_copy(dst, region)?;
-        self.inner.copy_to(dst.inner.as_ref(), &resolved)
+        match self.device.one_shot(|l| l.copy(self, dst, region))? {
+            Some(fence) => fence.wait(),
+            // Legacy path (backends without command lists), removed in Task 9.
+            None => {
+                let resolved = self.check_copy(dst, region)?;
+                self.inner.copy_to(dst.inner.as_ref(), &resolved)
+            }
+        }
     }
 
     /// Validate a copy to `dst` (one-shot and command list copies).
@@ -664,6 +708,10 @@ impl Resource {
     /// Queue a GPU copy without waiting: the returned [`Fence`] completes when it is done
     /// (and keeps both resources alive until then).
     pub fn copy_to_submit(&self, dst: &Resource, region: &CopyRegion) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.copy(self, dst, region))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         let resolved = self.check_copy(dst, region)?;
         let fence = self.inner.copy_to_submit(dst.inner.as_ref(), &resolved)?;
         Ok(Fence::new(fence, vec![keep(self.inner.clone()), keep(dst.inner.clone())]))
@@ -724,6 +772,7 @@ impl Resource {
             .map(|t| backend::TileMappingImpl { x: t.x, y: t.y, z: t.z, slice: t.slice, heap: t.heap.map(|(h, o)| (&h.inner, o)) })
             .collect();
         let fence = self.inner.bind_tiles_submit(&mappings)?;
+        self.mark_dirty();
         let mut keep: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
         keep.extend(tiles.iter().filter_map(|t| t.heap).map(|(h, _)| Arc::new(h.inner.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         Ok(Fence::new(fence, keep))
@@ -736,7 +785,15 @@ impl Resource {
 
     /// Map (or unmap with `None`) a tile of a sparse resource to heap memory.
     pub fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Heap, u64)>, slice: u32) -> Result<()> {
-        self.inner.bind_tile(x, y, z, heap.map(|(h, o)| (&h.inner, o)), slice)
+        self.inner.bind_tile(x, y, z, heap.map(|(h, o)| (&h.inner, o)), slice)?;
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Something the tracker cannot see changed the resource (a tile mapping): its next use in
+    /// a command list waits for everything before it (spec §3.1).
+    fn mark_dirty(&self) {
+        self.device.state.lock().unwrap_or_else(|e| e.into_inner()).mark_dirty(tracked_key(&self.inner));
     }
 
     pub fn backend_impl(&self) -> &Arc<dyn ResourceImpl> {
@@ -843,8 +900,14 @@ impl Compute {
 
     /// Run the shader on an `x * y * z` grid of thread groups and wait for completion.
     pub fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.check_push(push)?;
-        self.inner.dispatch(x, y, z, push)
+        match self.device.one_shot(|l| l.dispatch(self, x, y, z, push))? {
+            Some(fence) => fence.wait(),
+            // Legacy path (backends without command lists), removed in Task 9.
+            None => {
+                self.check_push(push)?;
+                self.inner.dispatch(x, y, z, push)
+            }
+        }
     }
 
     fn check_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
@@ -863,12 +926,22 @@ impl Compute {
 
     /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
     pub fn dispatch_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
-        self.check_indirect(args, offset, push)?;
-        self.inner.dispatch_indirect(args.inner.as_ref(), offset, push)
+        match self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))? {
+            Some(fence) => fence.wait(),
+            // Legacy path (backends without command lists), removed in Task 9.
+            None => {
+                self.check_indirect(args, offset, push)?;
+                self.inner.dispatch_indirect(args.inner.as_ref(), offset, push)
+            }
+        }
     }
 
     /// Queue a dispatch without waiting: the returned [`Fence`] completes when the GPU is done.
     pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.dispatch(self, x, y, z, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_push(push)?;
         let fence = self.inner.dispatch_submit(x, y, z, push)?;
         self.track(&fence);
@@ -882,6 +955,10 @@ impl Compute {
 
     /// Queue an indirect dispatch without waiting.
     pub fn dispatch_indirect_submit(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_indirect(args, offset, push)?;
         let fence = self.inner.dispatch_indirect_submit(args.inner.as_ref(), offset, push)?;
         self.track(&fence);

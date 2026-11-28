@@ -86,6 +86,24 @@ impl Device {
     pub fn submit_async(&self, list: CommandList) -> GpuFuture {
         GpuFuture::from_result(self.submit(list))
     }
+
+    /// A new command list, or `None` on a backend without command lists yet (whose one-shot
+    /// calls take their legacy path; removed in Task 9).
+    pub(crate) fn command_list_if_supported(&self) -> Result<Option<CommandList>> {
+        match self.create_command_list() {
+            Ok(list) => Ok(Some(list)),
+            Err(Error::Unsupported(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A one-shot call: `record` one operation in a new list and submit it. `None` on a backend
+    /// without command lists yet (the caller takes the legacy path; removed in Task 9).
+    pub(crate) fn one_shot(&self, record: impl FnOnce(&mut CommandList) -> Result<()>) -> Result<Option<Fence>> {
+        let Some(mut list) = self.command_list_if_supported()? else { return Ok(None) };
+        record(&mut list)?;
+        self.submit(list).map(Some)
+    }
 }
 
 /// The barriers resolved to the resources the list holds.
@@ -424,9 +442,23 @@ impl CommandList {
     }
 }
 
-// Creation-time work, recorded by the one-shot calls.
-#[allow(dead_code)] // used once the one-shot calls go through command lists
+// Creation-time and present-time work, recorded by the core.
 impl CommandList {
+    /// A full barrier before the next operation (before anything else in an empty list, as the
+    /// present path submits it).
+    pub(crate) fn full_barrier(&mut self) -> Result<()> {
+        self.usable()?;
+        let first = self.tracker.ops() == 0;
+        self.tracker.full_barrier();
+        if !first {
+            if let Err(e) = self.inner.full_barrier() {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Build `blas` from `geometry` (the build at `Device::create_blas`). Takes the core handle,
     /// which exists only once the BLAS is tracked (see `Device::track`).
     pub(crate) fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>]) -> Result<()> {

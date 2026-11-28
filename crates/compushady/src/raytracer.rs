@@ -197,6 +197,10 @@ impl RayTracer {
 
     /// Queue `dispatch_rays` without waiting.
     pub fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
+        if let Some(fence) = self.device.one_shot(|l| l.dispatch_rays(self, x, y, z, push))? {
+            return Ok(fence);
+        }
+        // Legacy path (backends without command lists), removed in Task 9.
         self.check_push(push)?;
         let fence = self.inner.dispatch_rays_submit(x, y, z, push)?;
         self.track(&fence);
