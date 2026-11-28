@@ -58,6 +58,8 @@ DEFAULT_CONFIG = {
     "mac_dxc_jobs": 12,
     "mac_deployment_target": "11.0",
     "mac_backends": ["metal", "wgpu", "vulkan"],
+    # ~/.pypirc section twine uploads with, per --pypi target
+    "pypi_repositories": {"testpypi": "testpypi", "pypi": "pypi"},
 }
 
 
@@ -432,8 +434,9 @@ def command_publish(args, config):
             sys.exit("no wheel for {0} (build it, or pass --allow-missing)".format(", ".join(missing)))
         run([sys.executable, "-m", "twine", "check"] + wheels)
         if not args.dry_run:
-            confirm("upload {0} wheels to {1}".format(len(wheels), args.pypi))
-            run([sys.executable, "-m", "twine", "upload", "--repository", args.pypi] + wheels)
+            repository = config["pypi_repositories"].get(args.pypi, args.pypi)
+            confirm("upload {0} wheels to {1} (~/.pypirc [{2}])".format(len(wheels), args.pypi, repository))
+            run([sys.executable, "-m", "twine", "upload", "--repository", repository] + wheels)
     if args.crate:
         if output(["git", "status", "--porcelain", "--untracked-files=no"]):
             sys.exit("commit your changes before publishing the crate")
