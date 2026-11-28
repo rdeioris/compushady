@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::compute::{VulkanBindingVersion, VulkanCompute};
-use super::raytracing::{RawBuffer, VulkanAccelerationStructure};
+use super::raytracing::{PendingBlases, RawBuffer, VulkanAccelerationStructure};
 use super::resource::{VulkanResource, aspect};
 use super::{ListPool, Logical, VulkanFence};
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
@@ -25,12 +25,14 @@ pub(crate) struct VulkanCommandList {
     /// Binding versions the list recorded, stamped with the submission's timeline value so their
     /// sets are not reused before the work is done.
     versions: Vec<Arc<VulkanBindingVersion>>,
+    /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
+    tlas_builds: Vec<PendingBlases>,
 }
 
 impl VulkanCommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
-        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new() })
+        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new(), tlas_builds: Vec::new() })
     }
 
     fn cmd(&self) -> Result<vk::CommandBuffer> {
@@ -244,8 +246,9 @@ impl CommandListImpl for VulkanCommandList {
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
             Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
             Op::BuildTlas { tlas, instances } => {
-                let upload = acceleration_structure(tlas)?.record_build_tlas(cmd, instances)?;
+                let (upload, blases) = acceleration_structure(tlas)?.record_build_tlas(cmd, instances)?;
                 self.keep.push(upload);
+                self.tlas_builds.push(blases);
             }
             Op::BuildBlas { blas, geometry } => {
                 let scratch = acceleration_structure(blas)?.record_build_blas(cmd, geometry)?;
@@ -271,6 +274,11 @@ impl CommandListImpl for VulkanCommandList {
         prefix_result?;
         for v in self.versions.drain(..) {
             v.used_until(value);
+        }
+        // Submitted (under the device state lock, so in submission order): the TLASes now
+        // reference these BLASes, in recording order.
+        for b in self.tlas_builds.drain(..) {
+            b.apply();
         }
         Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep) }))
     }

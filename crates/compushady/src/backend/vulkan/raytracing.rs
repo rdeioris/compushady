@@ -172,7 +172,7 @@ pub struct VulkanAccelerationStructure {
     pub(crate) address: u64,
     _storage: RawBuffer,
     info: ResourceInfo,
-    tlas: Option<Mutex<TlasState>>,
+    tlas: Option<Arc<Mutex<TlasState>>>,
     /// Scratch bytes of the BLAS build (`record_build_blas`).
     blas_scratch: u64,
 }
@@ -181,8 +181,22 @@ struct TlasState {
     scratch: RawBuffer,
     scratch_address: u64,
     max: u32,
-    /// BLASes of the last build, kept alive while the TLAS references them.
+    /// BLASes of the last submitted build, kept alive while the TLAS references them.
     blases: Vec<Arc<dyn ResourceImpl>>,
+}
+
+/// The BLASes of a recorded TLAS build: they become the TLAS's set when the list is submitted
+/// (in submission order), and are dropped with a list that never is.
+pub(crate) struct PendingBlases {
+    state: Arc<Mutex<TlasState>>,
+    blases: Vec<Arc<dyn ResourceImpl>>,
+}
+
+impl PendingBlases {
+    /// The list holding the build was submitted.
+    pub(crate) fn apply(self) {
+        self.state.lock().unwrap().blases = self.blases;
+    }
 }
 
 unsafe impl Send for VulkanAccelerationStructure {}
@@ -263,17 +277,17 @@ impl VulkanAccelerationStructure {
             address,
             _storage: storage,
             info: info(sizes.acceleration_structure_size),
-            tlas: Some(Mutex::new(TlasState { scratch, scratch_address, max, blases: Vec::new() })),
+            tlas: Some(Arc::new(Mutex::new(TlasState { scratch, scratch_address, max, blases: Vec::new() }))),
             blas_scratch: 0,
         })
     }
 
     /// Record a rebuild of this TLAS from `instances`. Returns the instance buffer, to keep
-    /// until the work completes.
-    pub fn record_build_tlas(&self, cmd: vk::CommandBuffer, instances: &[TlasInstanceImpl<'_>]) -> Result<RawBuffer> {
-        let Some(state) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
+    /// until the work completes, and the BLASes to hand to the TLAS at submit.
+    pub fn record_build_tlas(&self, cmd: vk::CommandBuffer, instances: &[TlasInstanceImpl<'_>]) -> Result<(RawBuffer, PendingBlases)> {
+        let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         let accel = self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let mut state = state.lock().unwrap();
+        let state = shared.lock().unwrap();
         if instances.len() as u32 > state.max {
             return Err(Error::Value(format!("{} instances, the TLAS holds at most {}", instances.len(), state.max)));
         }
@@ -316,8 +330,7 @@ impl VulkanAccelerationStructure {
         // Host writes to the instance buffer (coherent memory) are visible at submission.
         unsafe { accel.cmd_build_acceleration_structures(cmd, &[build], &[&ranges]) };
         let _ = &state.scratch;
-        state.blases = blases;
-        Ok(upload)
+        Ok((upload, PendingBlases { state: shared.clone(), blases }))
     }
 }
 
