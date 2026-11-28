@@ -303,7 +303,7 @@ fn state(s: State, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::Indirect => D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         Access::CopySrc => D3D12_RESOURCE_STATE_COPY_SOURCE,
         Access::CopyDst => D3D12_RESOURCE_STATE_COPY_DEST,
-        // The copy moves its source subresource to COPY_SOURCE around itself (see `record`).
+        // The copy moves its source to COPY_SOURCE around itself (see `record`).
         Access::CopyWithin => D3D12_RESOURCE_STATE_COPY_DEST,
         Access::ColorTarget => D3D12_RESOURCE_STATE_RENDER_TARGET,
         Access::DepthTarget => D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -469,7 +469,23 @@ impl CommandListImpl for D3d12CommandList {
                 if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE) {
                     self.emit(&list, &[b]);
                 }
-                unsafe { src.record_copy(&list, dst, *copy) };
+                match *copy {
+                    // D3D12 has no state in which one buffer is both the source and the
+                    // destination of a copy: go through a temporary buffer (COMMON, promoted to
+                    // COPY_DEST by the first copy), the buffer in COPY_SOURCE then back in COPY_DEST.
+                    ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } if src.resource == dst.resource => {
+                        let temp = super::raytracing::buffer(&logical, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)?;
+                        self.emit(&list, &[transition(&src.resource, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        unsafe { list.CopyBufferRegion(&temp, 0, &src.resource, src_offset, size) };
+                        self.emit(
+                            &list,
+                            &[transition(&temp, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(&src.resource, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)],
+                        );
+                        unsafe { list.CopyBufferRegion(&src.resource, dst_offset, &temp, 0, size) };
+                        self.keep.push(unknown(&temp)?);
+                    }
+                    _ => unsafe { src.record_copy(&list, dst, *copy) },
+                }
                 if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST) {
                     self.emit(&list, &[b]);
                 }

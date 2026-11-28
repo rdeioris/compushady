@@ -26,8 +26,16 @@ fn devices() -> Vec<Device> {
 /// Fails on synchronization hazards reported by the validation layers (debug devices only):
 /// Vulkan's synchronization validation, and D3D12 errors (resource states included, checked by
 /// GPU-based validation too when enabled) and any message about a resource barrier.
+///
+/// Not counted: GPU-based validation's "Incompatible texture barrier layout" for a UAV in layout
+/// COMMON. compushady's textures are simultaneous-access, which are always in layout COMMON and
+/// usable as UAVs; GPU-based validation reports it even after a transition to
+/// UNORDERED_ACCESS (the same list on a texture without simultaneous access is clean).
 fn no_hazards(device: &Device) {
-    let hazard = |m: &str| m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER");
+    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
+    let hazard = |m: &str| {
+        !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"))
+    };
     let hazards: Vec<String> = device.debug_messages().into_iter().filter(|m| hazard(m)).collect();
     assert!(hazards.is_empty(), "{:?}: {hazards:#?}", device.backend());
 }
