@@ -5,9 +5,11 @@
 //! no sparse resources, no typed (texel) buffers, 256-byte aligned texture row pitch.
 //!
 //! In browsers (wasm32) nothing may block: devices come from [`request`], readbacks go through
-//! `read_async`, fences complete from WebGPU callbacks, and the "synchronous" dispatch/copy calls
-//! only queue work (the queue runs it in order before any later readback).
+//! `read_async`, fences complete from WebGPU callbacks, and waiting on a fence only checks that
+//! the work is queued (the queue runs it in order before any later readback), so the
+//! "synchronous" dispatch/copy calls only queue work.
 
+mod command_list;
 mod packed_vectors;
 mod texel_buffers;
 
@@ -33,13 +35,8 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
 }
 
-/// Browsers cannot block: waits are skipped (the queue keeps the order) or refused.
+/// Browsers cannot block: waits are skipped (the queue keeps the order).
 const WEB: bool = cfg!(target_arch = "wasm32");
-
-/// Wait for synchronous calls, natively; in browsers the work is only queued.
-fn finish(fence: Arc<dyn FenceImpl>) -> Result<()> {
-    if WEB { Ok(()) } else { fence.wait() }
-}
 
 static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
 
@@ -196,13 +193,9 @@ impl Gpu {
         }
     }
 
-    /// Record with `f` and submit without waiting.
-    fn submit_async(gpu: &Arc<Gpu>, f: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<Arc<dyn FenceImpl>> {
-        let index = gpu.checked(|| {
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            f(&mut encoder);
-            gpu.queue.submit([encoder.finish()])
-        })?;
+    /// Submit the work recorded in `encoder` without waiting (recording errors surface here).
+    fn submit(gpu: &Arc<Gpu>, encoder: wgpu::CommandEncoder) -> Result<Arc<dyn FenceImpl>> {
+        let index = gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
         let state = Arc::new(Mutex::new(Signal::default()));
         let signal = state.clone();
         gpu.queue.on_submitted_work_done(move || signal.lock().unwrap().complete(Ok(())));
@@ -261,12 +254,10 @@ impl FenceImpl for WgpuFence {
         WEB
     }
     fn wait(&self) -> Result<()> {
+        // Browsers cannot block: the work is queued, and the queue runs it before any later
+        // readback (which is asynchronous there). Await the fence to know it completed.
         if WEB {
-            return if self.is_done() {
-                Ok(())
-            } else {
-                Err(Error::Unsupported("blocking on GPU work in a browser: await the fence instead".into()))
-            };
+            return Ok(());
         }
         self.gpu
             .device
@@ -541,6 +532,97 @@ impl WgpuResource {
         let [width, height, depth] = t.mip_extent(mip);
         wgpu::Extent3d { width, height, depth_or_array_layers: if t.dimension == TextureDimension::D3 { depth } else { 1 } }
     }
+
+    /// The buffer of a buffer resource.
+    fn buffer(&self) -> Option<&wgpu::Buffer> {
+        match &self.kind {
+            Kind::Buffer { buffer, .. } => Some(buffer),
+            Kind::Texture { .. } => None,
+        }
+    }
+
+    /// Record a validated copy to `dst` on `enc`.
+    fn record_copy(&self, enc: &mut wgpu::CommandEncoder, dst: &WgpuResource, copy: &ResolvedCopy) {
+        match (*copy, &self.kind, &dst.kind) {
+            (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, alloc: sa, .. }, Kind::Buffer { buffer: t, alloc: ta, .. }) => {
+                // WebGPU copies 4-byte multiples; round up when both allocations allow it.
+                let mut size = size;
+                if size % 4 != 0 && src_offset + size.next_multiple_of(4) <= *sa && dst_offset + size.next_multiple_of(4) <= *ta {
+                    size = size.next_multiple_of(4);
+                }
+                enc.copy_buffer_to_buffer(s, src_offset, t, dst_offset, size);
+            }
+            (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
+                let extent = dst.extent(dst_mip);
+                enc.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: src_offset,
+                            bytes_per_row: Some(dst.info.mip_row_pitch(dst_mip, ROW_ALIGN)),
+                            rows_per_image: Some(extent.height),
+                        },
+                    },
+                    dst.texel_copy(dst_slice, dst_mip),
+                    extent,
+                );
+            }
+            (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
+                let extent = self.extent(src_mip);
+                enc.copy_texture_to_buffer(
+                    self.texel_copy(src_slice, src_mip),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: dst_offset,
+                            bytes_per_row: Some(self.info.mip_row_pitch(src_mip, ROW_ALIGN)),
+                            rows_per_image: Some(extent.height),
+                        },
+                    },
+                    extent,
+                );
+            }
+            (
+                ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
+                Kind::Texture { texture: s, .. },
+                Kind::Texture { texture: t, .. },
+            ) => {
+                let is2d = |r: &WgpuResource| r.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2);
+                let from = wgpu::TexelCopyTextureInfo {
+                    texture: s,
+                    mip_level: src_mip,
+                    origin: wgpu::Origin3d { x: src[0], y: src[1], z: if is2d(self) { src_slice } else { src[2] } },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                let into = wgpu::TexelCopyTextureInfo {
+                    texture: t,
+                    mip_level: dst_mip,
+                    origin: wgpu::Origin3d { x: to[0], y: to[1], z: if is2d(dst) { dst_slice } else { to[2] } },
+                    aspect: wgpu::TextureAspect::All,
+                };
+                let size = wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: extent[2] };
+                if s.format().remove_srgb_suffix() == t.format().remove_srgb_suffix() {
+                    enc.copy_texture_to_texture(from, into, size);
+                } else {
+                    // D3D12/Vulkan copy between formats of the same texel size (R8G8B8A8_UINT to
+                    // _UNORM, R32_FLOAT to R32_UINT...), WebGPU only between equal formats: go
+                    // through a buffer (same bytes).
+                    let texel = s.format().block_copy_size(None).unwrap_or(4);
+                    let row = (extent[0] * texel).next_multiple_of(ROW_ALIGN);
+                    let staging = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("compushady texture copy"),
+                        size: (row * extent[1] * extent[2]).max(4) as u64,
+                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(extent[1]) };
+                    enc.copy_texture_to_buffer(from, wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, size);
+                    enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, into, size);
+                }
+            }
+            _ => unreachable!("resolve_copy guarantees matching kinds"),
+        }
+    }
 }
 
 impl ResourceImpl for WgpuResource {
@@ -649,92 +731,8 @@ impl ResourceImpl for WgpuResource {
         }
     }
 
-    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
-        finish(self.copy_to_submit(dst, copy)?)
-    }
-
-    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
-        let dst = dst.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))?;
-        let copy = *copy;
-        Gpu::submit_async(&self.gpu, |enc| match (copy, &self.kind, &dst.kind) {
-            (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, alloc: sa, .. }, Kind::Buffer { buffer: t, alloc: ta, .. }) => {
-                // WebGPU copies 4-byte multiples; round up when both allocations allow it.
-                let mut size = size;
-                if size % 4 != 0 && src_offset + size.next_multiple_of(4) <= *sa && dst_offset + size.next_multiple_of(4) <= *ta {
-                    size = size.next_multiple_of(4);
-                }
-                enc.copy_buffer_to_buffer(s, src_offset, t, dst_offset, size);
-            }
-            (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
-                let extent = dst.extent(dst_mip);
-                enc.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: src_offset,
-                            bytes_per_row: Some(dst.info.mip_row_pitch(dst_mip, ROW_ALIGN)),
-                            rows_per_image: Some(extent.height),
-                        },
-                    },
-                    dst.texel_copy(dst_slice, dst_mip),
-                    extent,
-                );
-            }
-            (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
-                let extent = self.extent(src_mip);
-                enc.copy_texture_to_buffer(
-                    self.texel_copy(src_slice, src_mip),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: dst_offset,
-                            bytes_per_row: Some(self.info.mip_row_pitch(src_mip, ROW_ALIGN)),
-                            rows_per_image: Some(extent.height),
-                        },
-                    },
-                    extent,
-                );
-            }
-            (
-                ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
-                Kind::Texture { texture: s, .. },
-                Kind::Texture { texture: t, .. },
-            ) => {
-                let is2d = |r: &WgpuResource| r.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2);
-                let from = wgpu::TexelCopyTextureInfo {
-                    texture: s,
-                    mip_level: src_mip,
-                    origin: wgpu::Origin3d { x: src[0], y: src[1], z: if is2d(self) { src_slice } else { src[2] } },
-                    aspect: wgpu::TextureAspect::All,
-                };
-                let into = wgpu::TexelCopyTextureInfo {
-                    texture: t,
-                    mip_level: dst_mip,
-                    origin: wgpu::Origin3d { x: to[0], y: to[1], z: if is2d(dst) { dst_slice } else { to[2] } },
-                    aspect: wgpu::TextureAspect::All,
-                };
-                let size = wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: extent[2] };
-                if s.format().remove_srgb_suffix() == t.format().remove_srgb_suffix() {
-                    enc.copy_texture_to_texture(from, into, size);
-                } else {
-                    // D3D12/Vulkan copy between formats of the same texel size (R8G8B8A8_UINT to
-                    // _UNORM, R32_FLOAT to R32_UINT...), WebGPU only between equal formats: go
-                    // through a buffer (same bytes).
-                    let texel = s.format().block_copy_size(None).unwrap_or(4);
-                    let row = (extent[0] * texel).next_multiple_of(ROW_ALIGN);
-                    let staging = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("compushady texture copy"),
-                        size: (row * extent[1] * extent[2]).max(4) as u64,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(extent[1]) };
-                    enc.copy_texture_to_buffer(from, wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, size);
-                    enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &staging, layout }, into, size);
-                }
-            }
-            _ => unreachable!("resolve_copy guarantees matching kinds"),
-        })
+    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
+        Err(Error::Unsupported("wgpu copies are recorded in command lists".into()))
     }
 }
 
@@ -1069,6 +1067,10 @@ fn as_wgpu(r: &dyn ResourceImpl) -> Result<&WgpuResource> {
     r.as_any().downcast_ref::<WgpuResource>().ok_or_else(|| Error::Value("Expected a wgpu Resource object".into()))
 }
 
+/// A frozen set of bindings of a pipeline: its bind groups (immutable in wgpu), or the error
+/// building them gave (a missing resource), returned when a command recorded with it.
+pub(crate) struct WgpuBindingVersion(Result<Vec<wgpu::BindGroup>>);
+
 /// The bind groups of a pipeline (one per class) and the resources bound to them.
 struct Bindings {
     gpu: Arc<Gpu>,
@@ -1076,7 +1078,8 @@ struct Bindings {
     slots: Vec<Vec<Slot>>,
     resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
     samplers: Vec<Arc<dyn SamplerImpl>>,
-    groups: Mutex<Option<Vec<wgpu::BindGroup>>>,
+    /// The current version; `bind` drops it (never changes it), the next snapshot builds a new one.
+    current: Mutex<Option<Arc<WgpuBindingVersion>>>,
     push_size: u32,
 }
 
@@ -1155,15 +1158,25 @@ impl Bindings {
             let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &refs, immediate_size: desc.push_size });
             (layouts, layout)
         })?;
-        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), groups: Mutex::new(None), push_size: desc.push_size };
+        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), current: Mutex::new(None), push_size: desc.push_size };
         Ok((bindings, layout))
     }
 
-    fn bind_groups(&self) -> Result<Vec<wgpu::BindGroup>> {
-        let mut cached = self.groups.lock().unwrap();
-        if let Some(g) = cached.as_ref() {
-            return Ok(g.clone());
+    /// The bind groups of the current bindings, built once per version.
+    fn snapshot(&self) -> Arc<WgpuBindingVersion> {
+        let mut current = self.current.lock().unwrap();
+        if let Some(v) = current.as_ref() {
+            return v.clone();
         }
+        let version = Arc::new(WgpuBindingVersion(self.bind_groups()));
+        // Errors are not kept: each command recorded with them reports them.
+        if version.0.is_ok() {
+            *current = Some(version.clone());
+        }
+        version
+    }
+
+    fn bind_groups(&self) -> Result<Vec<wgpu::BindGroup>> {
         let resources = self.resources.lock().unwrap();
         let mut groups = Vec::new();
         for (g, slots) in self.slots.iter().enumerate() {
@@ -1197,7 +1210,6 @@ impl Bindings {
             let group = self.gpu.checked(|| self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.layouts[g], entries: &entries }))?;
             groups.push(group);
         }
-        *cached = Some(groups.clone());
         Ok(groups)
     }
 
@@ -1212,7 +1224,10 @@ impl Bindings {
             list.resize(index as usize + 1, None);
         }
         list[index as usize] = Some(resource.clone());
-        *self.groups.lock().unwrap() = None;
+        // `snapshot` locks current then resources: release resources first. The core serializes
+        // bind and snapshot of one pipeline. Recorded versions keep their own groups.
+        drop(resources);
+        *self.current.lock().unwrap() = None;
         Ok(())
     }
 }
@@ -1240,42 +1255,23 @@ impl WgpuCompute {
         Ok(Self { bindings, pipeline })
     }
 
-    fn run(&self, push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) -> Result<Arc<dyn FenceImpl>> {
-        let groups = self.bindings.bind_groups()?;
-        Gpu::submit_async(&self.bindings.gpu, |enc| {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            for (i, g) in groups.iter().enumerate() {
-                pass.set_bind_group(i as u32, g, &[]);
-            }
-            if let Some(data) = self.bindings.immediates(push) {
-                pass.set_immediates(0, &data);
-            }
-            f(&mut pass);
-        })
+    /// A compute pass on `enc` with the pipeline, the recorded bind groups and `push`, running `f`.
+    fn record(&self, enc: &mut wgpu::CommandEncoder, groups: &[wgpu::BindGroup], push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.pipeline);
+        for (i, g) in groups.iter().enumerate() {
+            pass.set_bind_group(i as u32, g, &[]);
+        }
+        if let Some(data) = self.bindings.immediates(push) {
+            pass.set_immediates(0, &data);
+        }
+        f(&mut pass);
     }
 }
 
 impl ComputeImpl for WgpuCompute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        finish(self.dispatch_submit(x, y, z, push)?)
-    }
-
-    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
-        finish(self.dispatch_indirect_submit(args, offset, push)?)
-    }
-
-    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.run(push, |p| p.dispatch_workgroups(x, y, z))
-    }
-
-    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let r = as_wgpu(args)?;
-        let Kind::Buffer { buffer, .. } = &r.kind else { return Err(Error::Value("indirect arguments must be a Buffer".into())) };
-        self.run(push, |p| p.dispatch_workgroups_indirect(buffer, offset))
+        self.bindings.snapshot()
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
@@ -1289,8 +1285,10 @@ impl ComputeImpl for WgpuCompute {
 pub struct WgpuRasterizer {
     bindings: Bindings,
     pipeline: wgpu::RenderPipeline,
-    rtv: Vec<wgpu::TextureView>,
-    dsv: Option<wgpu::TextureView>,
+    /// One attachment view per array layer of each target (draws render to layer 0, clears
+    /// cover them all).
+    rtv: Vec<Vec<wgpu::TextureView>>,
+    dsv: Option<Vec<wgpu::TextureView>>,
 }
 
 impl WgpuRasterizer {
@@ -1298,8 +1296,8 @@ impl WgpuRasterizer {
         if desc.wireframe && !gpu.device.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
             return Err(Error::Unsupported("wireframe rasterization on this wgpu adapter (no POLYGON_MODE_LINE)".into()));
         }
-        // Slice 0 of a 2D texture (or array), as an attachment view.
-        let target = |r: &Arc<dyn ResourceImpl>, depth: bool| -> Result<(wgpu::TextureView, wgpu::TextureFormat)> {
+        // Every slice of a 2D texture (or array) at the mip it shows, as attachment views.
+        let target = |r: &Arc<dyn ResourceImpl>, depth: bool| -> Result<(Vec<wgpu::TextureView>, wgpu::TextureFormat)> {
             let r = as_wgpu(r.as_ref())?;
             let Kind::Texture { texture, format, .. } = &r.kind else { return Err(Error::Value("render and depth targets must be textures".into())) };
             if r.info.texture.map(|t| t.dimension) != Some(TextureDimension::D2) {
@@ -1308,15 +1306,20 @@ impl WgpuRasterizer {
             if format.is_depth_stencil_format() != depth || !texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
                 return Err(Error::Value(format!("{format:?} cannot be a {} target", if depth { "depth" } else { "render" })));
             }
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_mip_level: r.view_of.as_ref().map_or(0, |(m, _)| *m),
-                mip_level_count: Some(1),
-                base_array_layer: 0,
-                array_layer_count: Some(1),
-                ..Default::default()
-            });
-            Ok((view, *format))
+            let layers = r.info.texture.map_or(1, |t| t.slices.max(1));
+            let views = (0..layers)
+                .map(|layer| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_mip_level: r.view_of.as_ref().map_or(0, |(m, _)| *m),
+                        mip_level_count: Some(1),
+                        base_array_layer: layer,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            Ok((views, *format))
         };
         let rtv: Vec<_> = desc.rtv.iter().map(|r| target(r, false)).collect::<Result<_>>()?;
         let dsv = desc.dsv.map(|r| target(r, true)).transpose()?;
@@ -1366,78 +1369,55 @@ impl WgpuRasterizer {
         Ok(Self { bindings, pipeline, rtv: rtv.into_iter().map(|t| t.0).collect(), dsv: dsv.map(|t| t.0) })
     }
 
-    /// One render pass over the targets: loading them (and drawing with `draw`) or clearing them.
-    fn pass(&self, clear: Option<([f32; 4], f32)>, push: &[u8], draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) -> Result<Arc<dyn FenceImpl>> {
-        let groups = if clear.is_none() { self.bindings.bind_groups()? } else { Vec::new() };
-        Gpu::submit_async(&self.bindings.gpu, |enc| {
-            let color = clear.map_or(wgpu::LoadOp::Load, |(c, _)| {
-                wgpu::LoadOp::Clear(wgpu::Color { r: c[0] as f64, g: c[1] as f64, b: c[2] as f64, a: c[3] as f64 })
-            });
+    /// A render pass loading the targets (layer 0), drawing with `draw` after binding the
+    /// pipeline, the recorded bind groups and `push`.
+    fn record_draw(&self, enc: &mut wgpu::CommandEncoder, groups: &[wgpu::BindGroup], push: &[u8], draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
+        let load = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store };
+        let attachments: Vec<_> =
+            self.rtv.iter().map(|layers| Some(wgpu::RenderPassColorAttachment { view: &layers[0], depth_slice: None, resolve_target: None, ops: load })).collect();
+        let depth = self.dsv.as_ref().map(|layers| wgpu::RenderPassDepthStencilAttachment {
+            view: &layers[0],
+            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+            stencil_ops: None,
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
+        pass.set_pipeline(&self.pipeline);
+        for (i, g) in groups.iter().enumerate() {
+            pass.set_bind_group(i as u32, g, &[]);
+        }
+        if let Some(data) = self.bindings.immediates(push) {
+            pass.set_immediates(0, &data);
+        }
+        draw(&mut pass);
+    }
+
+    /// Clear the targets to `color` and the depth target to `depth`, at the mip they show, over
+    /// every array layer: one clearing render pass per layer.
+    fn record_clear(&self, enc: &mut wgpu::CommandEncoder, color: [f32; 4], depth: f32) {
+        let color = wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color { r: color[0] as f64, g: color[1] as f64, b: color[2] as f64, a: color[3] as f64 }),
+            store: wgpu::StoreOp::Store,
+        };
+        let layers = self.rtv.iter().chain(&self.dsv).map(Vec::len).max().unwrap_or(0);
+        for layer in 0..layers {
             let attachments: Vec<_> = self
                 .rtv
                 .iter()
-                .map(|view| {
-                    Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: color, store: wgpu::StoreOp::Store },
-                    })
-                })
+                .map(|views| views.get(layer).map(|view| wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: color }))
                 .collect();
-            let depth = self.dsv.as_ref().map(|view| wgpu::RenderPassDepthStencilAttachment {
+            let depth = self.dsv.as_ref().and_then(|views| views.get(layer)).map(|view| wgpu::RenderPassDepthStencilAttachment {
                 view,
-                depth_ops: Some(wgpu::Operations { load: clear.map_or(wgpu::LoadOp::Load, |(_, d)| wgpu::LoadOp::Clear(d)), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(depth), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             });
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
-            if clear.is_none() {
-                pass.set_pipeline(&self.pipeline);
-                for (i, g) in groups.iter().enumerate() {
-                    pass.set_bind_group(i as u32, g, &[]);
-                }
-                if let Some(data) = self.bindings.immediates(push) {
-                    pass.set_immediates(0, &data);
-                }
-                draw(&mut pass);
-            }
-        })
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
+        }
     }
 }
 
 impl RasterizerImpl for WgpuRasterizer {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.pass(None, push, |p| p.draw(first_vertex..first_vertex + vertex_count, first_instance..first_instance + instance_count))
-    }
-
-    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
-        self.pass(Some((color, depth)), &[], |_| {})
-    }
-
-    fn draw_indirect_submit(
-        &self,
-        args: &dyn ResourceImpl,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-        count: Option<(&dyn ResourceImpl, u64)>,
-        push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        if count.is_some() {
-            return Err(Error::Unsupported("indirect draw counts on wgpu/WebGPU".into()));
-        }
-        let r = as_wgpu(args)?;
-        let Kind::Buffer { buffer, .. } = &r.kind else { return Err(Error::Value("indirect arguments must be a Buffer".into())) };
-        let buffer = buffer.clone();
-        // One drawIndirect per draw: WebGPU has no multi-draw.
-        self.pass(None, push, |p| {
-            for i in 0..draw_count as u64 {
-                p.draw_indirect(&buffer, offset + i * stride as u64);
-            }
-        })
+        self.bindings.snapshot()
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
@@ -1508,6 +1488,9 @@ impl DeviceImpl for WgpuDevice {
     }
     fn debug_messages(&self) -> Vec<String> {
         self.gpu().map(|g| std::mem::take(&mut *g.errors.lock().unwrap())).unwrap_or_default()
+    }
+    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+        Ok(Box::new(command_list::WgpuCommandList::new(self.gpu()?)))
     }
 
     unsafe fn create_swapchain(
