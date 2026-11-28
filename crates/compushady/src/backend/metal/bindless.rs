@@ -4,14 +4,13 @@
 //! `[[buffer(MSL_RESOURCE_HEAP_BUFFER)]]` whose entries are 8 bytes: a texture's `gpuResourceID`
 //! or a buffer's `gpuAddress`. In a bindless pipeline with `n` slots per class, CBV `i` is entry
 //! `i`, SRV `i` entry `n + i` and UAV `i` entry `2n + i` (as the D3D12 heap). A fresh table is
-//! built for every submission (bindings may change while earlier work is still running), and the
-//! resources it points to are made resident with `useResource` and kept alive until the command
+//! built for every recorded operation (from the bindings it recorded), and the resources it points
+//! to are made resident with `useResource` and kept alive by the command list until its command
 //! buffer completes (`useResource` does not retain them).
 
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use block2::RcBlock;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -70,14 +69,5 @@ impl HeapTable {
         }
         .ok_or_else(|| Error::Backend("unable to create the Metal resource heap table".into()))?;
         Ok(Self { buffer, used })
-    }
-
-    /// Keep the resources alive until `cb` completes.
-    pub fn keep_alive(self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
-        let keep = self.used;
-        let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            let _ = &keep;
-        });
-        unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
     }
 }

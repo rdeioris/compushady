@@ -6,10 +6,11 @@
 //! buffers); samplers take sequential sampler indices; push constants are `setBytes` at the
 //! buffer index after the last buffer. In bindless mode slot `i` of every class is bound at
 //! Metal index `i` (when it fits the argument table), and shaders using `ResourceDescriptorHeap`
-//! read every slot through a tier 2 argument buffer (see `bindless`). Every operation is
-//! committed and waited for (synchronous API).
+//! read every slot through a tier 2 argument buffer (see `bindless`). GPU work is recorded in
+//! command lists (see `command_list`): one command buffer per list, committed at submit.
 
 mod bindless;
+mod command_list;
 mod compute;
 mod rasterizer;
 mod raytracing;
@@ -106,34 +107,34 @@ pub fn discover(_options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
 pub(crate) struct Gpu {
     pub device: Retained<MtlDevice>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Serializes command submission (the API is synchronous).
+    /// Serializes commits (command buffers run in commit order).
     pub lock: Mutex<()>,
+    /// Orders the encoders that touch resources placed in heaps (untracked by Metal), across
+    /// every command list of the device (see `command_list`).
+    pub fence: Retained<ProtocolObject<dyn MTLFence>>,
 }
 
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 impl Gpu {
-    /// A command buffer, recorded by `f`, committed and waited for.
+    /// A command buffer, recorded by `f`, committed and waited for: work outside command lists
+    /// (presenting, the empty build of a new TLAS).
     pub fn submit(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
         use super::FenceImpl;
-        self.submit_async(f)?.wait()
-    }
-
-    /// A command buffer, recorded by `f` and committed without waiting.
-    pub fn submit_async(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<MetalFence> {
-        // Commits happen in order: one recording/commit at a time.
-        let _guard = self.lock.lock().unwrap();
         let cb = self.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
         f(&cb)?;
-        cb.commit();
-        Ok(MetalFence { cb })
+        {
+            let _guard = self.lock.lock().unwrap();
+            cb.commit();
+        }
+        MetalFence { cb }.wait()
     }
 }
 
 /// Completion of a committed Metal command buffer.
 pub(crate) struct MetalFence {
-    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    pub(crate) cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
 unsafe impl Send for MetalFence {}
@@ -180,7 +181,8 @@ impl MetalDevice {
             is_discrete: !unified && !low_power || removable,
         };
         let queue = device.newCommandQueue().expect("Metal command queue");
-        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()) }), info }
+        let fence = device.newFence().expect("Metal fence");
+        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence }), info }
     }
 }
 
@@ -275,5 +277,8 @@ impl DeviceImpl for MetalDevice {
         desc: &SwapchainDesc,
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Ok(Arc::new(unsafe { swapchain::MetalSwapchain::new(self.gpu.clone(), window, desc)? }))
+    }
+    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+        Ok(Box::new(command_list::MetalCommandList::new(self.gpu.clone())?))
     }
 }

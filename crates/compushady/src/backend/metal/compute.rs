@@ -9,9 +9,10 @@ use objc2_metal::*;
 
 use super::Gpu;
 use super::bindless::{HeapTable, check_support, uses_heap};
+use super::command_list::Residency;
 use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
-use crate::backend::{MSL_HEAP_PUSH_CONSTANTS, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, FenceImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{MSL_HEAP_PUSH_CONSTANTS, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -58,7 +59,7 @@ impl SamplerImpl for MetalSampler {
 const MAX_BUFFERS: usize = MSL_HEAP_PUSH_CONSTANTS as usize;
 const MAX_TEXTURES: usize = 128;
 
-type Slots = [Vec<Option<Arc<dyn ResourceImpl>>>; 3];
+pub(crate) type Slots = [Vec<Option<Arc<dyn ResourceImpl>>>; 3];
 
 pub struct MetalCompute {
     gpu: Arc<Gpu>,
@@ -135,107 +136,147 @@ impl MetalCompute {
         })
     }
 
-    fn encode(&self, push: &[u8], f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>)) -> Result<Arc<dyn FenceImpl>> {
-        self.encode_with(push, None, f)
+    /// The pipeline reaches resources through bindless slots (or the heap).
+    pub(crate) fn is_bindless(&self) -> bool {
+        self.bindless > 0
     }
 
-    /// `constants`: a constant buffer set inline right after the CBVs (the emulated
-    /// RayTracer's dispatch size).
-    fn encode_with(&self, push: &[u8], constants: Option<[u32; 4]>, f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>)) -> Result<Arc<dyn FenceImpl>> {
+    /// Set the pipeline, `resources`, the samplers and the push constants on `enc`, then
+    /// encode the work with `f`. `constants`: a constant buffer set inline right after the
+    /// CBVs (the emulated RayTracer's dispatch size).
+    pub(crate) fn encode_into(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        residency: &mut Residency<'_>,
+        resources: &MetalBindingVersion,
+        constants: Option<[u32; 4]>,
+        push: &[u8],
+        f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
+    ) -> Result<()> {
         if push.len() as u32 > self.push_size {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
-        let resources = self.resources.lock().unwrap().clone();
-        let fence = self.gpu.submit_async(|cb| {
-            let enc = cb.computeCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
-            enc.setComputePipelineState(&self.pipeline);
-            if self.heap {
-                let table = HeapTable::new(&self.gpu, self.bindless, &resources)?;
-                unsafe { enc.setBuffer_offset_atIndex(Some(&table.buffer), 0, MSL_RESOURCE_HEAP_BUFFER as usize) };
-                for r in &table.used {
-                    enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
-                }
-                table.keep_alive(cb);
+        let resources = &resources.slots;
+        enc.setComputePipelineState(&self.pipeline);
+        if self.heap {
+            let table = HeapTable::new(&self.gpu, self.bindless, resources)?;
+            unsafe { enc.setBuffer_offset_atIndex(Some(&table.buffer), 0, MSL_RESOURCE_HEAP_BUFFER as usize) };
+            for r in &table.used {
+                enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
             }
-            let (mut buffer_index, mut texture_index) = (0usize, 0usize);
-            for (class, list) in resources.iter().enumerate() {
-                if class == 1 {
-                    if let Some(c) = &constants {
-                        unsafe { enc.setBytes_length_atIndex(NonNull::new(c.as_ptr() as *mut _).unwrap(), 16, buffer_index) };
-                        buffer_index += 1;
-                    }
+            residency.keep.extend(table.used);
+        }
+        let (mut buffer_index, mut texture_index) = (0usize, 0usize);
+        for (class, list) in resources.iter().enumerate() {
+            if class == 1 {
+                if let Some(c) = &constants {
+                    unsafe { enc.setBytes_length_atIndex(NonNull::new(c.as_ptr() as *mut _).unwrap(), 16, buffer_index) };
+                    buffer_index += 1;
                 }
-                for (i, slot) in list.iter().enumerate() {
-                    let Some(r) = slot else { continue };
-                    if let Some(a) = r.as_any().downcast_ref::<MetalAccel>() {
-                        // Acceleration structures take a buffer slot.
+            }
+            for (i, slot) in list.iter().enumerate() {
+                let Some(r) = slot else { continue };
+                if let Some(a) = r.as_any().downcast_ref::<MetalAccel>() {
+                    // Acceleration structures take a buffer slot.
+                    let index = if self.bindless > 0 { i } else { buffer_index };
+                    buffer_index += 1;
+                    if index < MAX_BUFFERS {
+                        a.bind(enc, index, residency);
+                    }
+                    continue;
+                }
+                let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
+                unsafe {
+                    if let Some(t) = &r.texture {
+                        let index = if self.bindless > 0 { i } else { texture_index };
+                        texture_index += 1;
+                        // Bindless slots past the argument table are only reachable
+                        // through the heap.
+                        if index < MAX_TEXTURES {
+                            enc.setTexture_atIndex(Some(t), index);
+                        }
+                    } else if let Some(b) = &r.buffer {
                         let index = if self.bindless > 0 { i } else { buffer_index };
                         buffer_index += 1;
                         if index < MAX_BUFFERS {
-                            a.bind(&enc, index);
-                        }
-                        continue;
-                    }
-                    let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
-                    unsafe {
-                        if let Some(t) = &r.texture {
-                            let index = if self.bindless > 0 { i } else { texture_index };
-                            texture_index += 1;
-                            // Bindless slots past the argument table are only reachable
-                            // through the heap.
-                            if index < MAX_TEXTURES {
-                                enc.setTexture_atIndex(Some(t), index);
-                            }
-                        } else if let Some(b) = &r.buffer {
-                            let index = if self.bindless > 0 { i } else { buffer_index };
-                            buffer_index += 1;
-                            if index < MAX_BUFFERS {
-                                enc.setBuffer_offset_atIndex(Some(b), 0, index);
-                            }
+                            enc.setBuffer_offset_atIndex(Some(b), 0, index);
                         }
                     }
                 }
             }
-            for (i, s) in self.samplers.iter().enumerate() {
-                let s = s.as_any().downcast_ref::<MetalSampler>().unwrap();
-                unsafe { enc.setSamplerState_atIndex(Some(&s.sampler), i) };
+        }
+        for (i, s) in self.samplers.iter().enumerate() {
+            let s = s.as_any().downcast_ref::<MetalSampler>().unwrap();
+            unsafe { enc.setSamplerState_atIndex(Some(&s.sampler), i) };
+        }
+        if !push.is_empty() {
+            // Push constants follow the last buffer (as the generated MSL expects), at a
+            // fixed index in heap shaders.
+            let index = if self.heap { MSL_HEAP_PUSH_CONSTANTS as usize } else { buffer_index };
+            unsafe { enc.setBytes_length_atIndex(NonNull::new(push.as_ptr() as *mut _).unwrap(), push.len(), index) };
+        }
+        f(enc);
+        Ok(())
+    }
+
+    /// Encode a dispatch of `groups` thread groups.
+    pub(crate) fn encode_dispatch(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        residency: &mut Residency<'_>,
+        resources: &MetalBindingVersion,
+        groups: [u32; 3],
+        push: &[u8],
+    ) -> Result<()> {
+        let [x, y, z] = groups;
+        self.encode_into(enc, residency, resources, None, push, |enc| {
+            enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x as usize, height: y as usize, depth: z as usize }, self.threads)
+        })
+    }
+
+    /// Encode a dispatch whose group counts are read from `args` at `offset`.
+    pub(crate) fn encode_dispatch_indirect(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        residency: &mut Residency<'_>,
+        resources: &MetalBindingVersion,
+        args: &dyn ResourceImpl,
+        offset: u64,
+        push: &[u8],
+    ) -> Result<()> {
+        let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+        let buffer = r.buffer.clone().ok_or_else(|| Error::Value("Expected a Buffer object".into()))?;
+        self.encode_into(enc, residency, resources, None, push, |enc| unsafe {
+            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(&buffer, offset as usize, self.threads)
+        })
+    }
+}
+
+/// A frozen copy of a pipeline's bindings (CBVs, SRVs, UAVs), recorded in command lists:
+/// `bind` changes the pipeline's own table, never a version already taken.
+pub(crate) struct MetalBindingVersion {
+    pub slots: Slots,
+}
+
+impl MetalBindingVersion {
+    /// Whether a bound resource is placed in a heap (untracked by Metal): `(touched, written)`.
+    pub(crate) fn untracked(&self) -> (bool, bool) {
+        let mut out = (false, false);
+        for (class, list) in self.slots.iter().enumerate() {
+            for r in list.iter().flatten() {
+                if super::resource::is_untracked(r.as_ref()) {
+                    out.0 = true;
+                    out.1 |= class == 2;
+                }
             }
-            if !push.is_empty() {
-                // Push constants follow the last buffer (as the generated MSL expects), at a
-                // fixed index in heap shaders.
-                let index = if self.heap { MSL_HEAP_PUSH_CONSTANTS as usize } else { buffer_index };
-                unsafe { enc.setBytes_length_atIndex(NonNull::new(push.as_ptr() as *mut _).unwrap(), push.len(), index) };
-            }
-            f(&enc);
-            enc.endEncoding();
-            Ok(())
-        })?;
-        Ok(Arc::new(fence))
+        }
+        out
     }
 }
 
 impl ComputeImpl for MetalCompute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.dispatch_submit(x, y, z, push)?.wait()
-    }
-
-    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
-        self.dispatch_indirect_submit(args, offset, push)?.wait()
-    }
-
-    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.encode(push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x as usize, height: y as usize, depth: z as usize }, self.threads))
-    }
-
-    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
-        let buffer = r.buffer.clone().ok_or_else(|| Error::Value("Expected a Buffer object".into()))?;
-        self.encode(push, |enc| unsafe {
-            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(&buffer, offset as usize, self.threads)
-        })
+        Arc::new(MetalBindingVersion { slots: self.resources.lock().unwrap().clone() })
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
@@ -267,14 +308,30 @@ impl MetalRayTracer {
     }
 }
 
-impl crate::backend::RayTracerImpl for MetalRayTracer {
-    fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
+impl MetalRayTracer {
+    pub(crate) fn compute(&self) -> &MetalCompute {
+        &self.compute
     }
-    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
+
+    /// Encode `size` rays: a dispatch covering them, with the size as inline constants.
+    pub(crate) fn encode_rays(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        residency: &mut Residency<'_>,
+        resources: &MetalBindingVersion,
+        size: [u32; 3],
+        push: &[u8],
+    ) -> Result<()> {
+        let [x, y, z] = size;
         let t = self.compute.threads;
         let groups = MTLSize { width: (x as usize).div_ceil(t.width), height: (y as usize).div_ceil(t.height), depth: (z as usize).div_ceil(t.depth) };
-        self.compute.encode_with(push, Some([x, y, z, 0]), |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
+        self.compute.encode_into(enc, residency, resources, Some([x, y, z, 0]), push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
+    }
+}
+
+impl crate::backend::RayTracerImpl for MetalRayTracer {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        self.compute.snapshot()
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {

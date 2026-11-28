@@ -12,10 +12,11 @@ use objc2_metal::*;
 
 use super::Gpu;
 use super::bindless::{HeapTable, check_support, uses_heap};
-use super::compute::MetalSampler;
-use super::resource::MetalResource;
+use super::command_list::Residency;
+use super::compute::{MetalBindingVersion, MetalSampler, Slots};
+use super::resource::{MetalResource, is_untracked};
 use crate::backend::msl_graphics as slots;
-use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, FenceImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -27,7 +28,7 @@ pub struct MetalRasterizer {
     depth_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     rtv: Vec<Texture>,
     dsv: Option<Texture>,
-    resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
+    resources: Mutex<Slots>,
     samplers: Vec<Arc<dyn SamplerImpl>>,
     push_size: u32,
     wireframe: bool,
@@ -38,6 +39,8 @@ pub struct MetalRasterizer {
     bindless: u32,
     /// A stage reads `ResourceDescriptorHeap` (see `bindless`).
     heap: bool,
+    /// A target is placed in a heap (untracked by Metal).
+    targets_untracked: bool,
 }
 
 /// The geometry stages of a graphics pipeline.
@@ -109,6 +112,7 @@ fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u
 impl MetalRasterizer {
     pub fn new(gpu: Arc<Gpu>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let rtv = desc.rtv.iter().map(|r| texture_of(r, "render targets")).collect::<Result<Vec<_>>>()?;
+        let targets_untracked = desc.rtv.iter().chain(desc.dsv).any(|r| is_untracked(r.as_ref()));
         let dsv = desc.dsv.map(|r| texture_of(r, "the depth target")).transpose()?;
         let b = &desc.bindings;
         let lists = [b.cbv, b.srv, b.uav];
@@ -211,17 +215,18 @@ impl MetalRasterizer {
             mesh,
             bindless: b.bindless,
             heap,
+            targets_untracked,
         })
     }
 
     /// Pipeline, depth and rasterizer state of a pass, then the resources.
-    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, push: &[u8]) {
+    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8]) {
         enc.setRenderPipelineState(&self.pipeline);
         enc.setDepthStencilState(Some(&self.depth_state));
         enc.setCullMode(MTLCullMode::Back);
         enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
         enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
-        self.bind_all(enc, push);
+        self.bind_all(enc, resources, push);
     }
 
     fn check_push(&self, push: &[u8]) -> Result<()> {
@@ -237,8 +242,62 @@ impl MetalRasterizer {
         Ok((object.unwrap_or(MTLSize { width: 1, height: 1, depth: 1 }), mesh))
     }
 
-    /// A render pass over the targets: `clear` clears them, otherwise their contents are kept.
-    fn pass(&self, clear: Option<([f32; 4], f32)>, f: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>)) -> Result<Arc<dyn FenceImpl>> {
+    /// The pipeline reaches resources through bindless slots (or the heap).
+    pub(crate) fn is_bindless(&self) -> bool {
+        self.bindless > 0
+    }
+
+    /// A render or depth target is placed in a heap (untracked by Metal).
+    pub(crate) fn targets_untracked(&self) -> bool {
+        self.targets_untracked
+    }
+
+    /// The render stages of this pipeline (for fence waits and updates).
+    fn stages(&self) -> MTLRenderStages {
+        if self.mesh.is_some() { MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment } else { MTLRenderStages::Vertex | MTLRenderStages::Fragment }
+    }
+
+    /// Encode `op` in a render pass of its own on `cb`, over the pipeline's targets (a clear
+    /// clears them, other operations keep their contents). With `fence`, the pass waits for it
+    /// before its first stage and updates it after its last.
+    pub(crate) fn encode_pass(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        residency: &mut Residency<'_>,
+        resources: Option<&MetalBindingVersion>,
+        op: RenderOp<'_>,
+        push: &[u8],
+        fence: Option<&ProtocolObject<dyn MTLFence>>,
+    ) -> Result<()> {
+        // Everything that can fail runs before the encoder exists.
+        let clear = match op {
+            RenderOp::Clear { color, depth } => Some((color, depth)),
+            _ => None,
+        };
+        let empty: Slots = Default::default();
+        let resources = match (resources, clear) {
+            (Some(r), _) => &r.slots,
+            (None, Some(_)) => &empty,
+            (None, None) => return Err(Error::Value("a draw needs the pipeline's bindings".into())),
+        };
+        self.check_push(push)?;
+        let mesh_threads = match op {
+            RenderOp::Mesh { .. } | RenderOp::MeshIndirect { .. } => Some(self.mesh_threads()?),
+            _ => None,
+        };
+        let indirect = match op {
+            RenderOp::DrawIndirect { args, count, .. } | RenderOp::MeshIndirect { args, count, .. } => {
+                if count {
+                    let what = if mesh_threads.is_some() { "indirect mesh dispatch counts" } else { "indirect draw counts" };
+                    return Err(Error::Unsupported(format!("{what} on Metal")));
+                }
+                let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+                Some(r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?)
+            }
+            _ => None,
+        };
+        let heap = if self.heap && clear.is_none() { Some(HeapTable::new(&self.gpu, self.bindless, resources)?) } else { None };
+
         let rpd = MTLRenderPassDescriptor::new();
         for (i, t) in self.rtv.iter().enumerate() {
             let a = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(i) };
@@ -264,22 +323,78 @@ impl MetalRasterizer {
                 None => a.setLoadAction(MTLLoadAction::Load),
             }
         }
-        let fence = self.gpu.submit_async(|cb| {
-            let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
-            // Clear-only passes draw nothing.
-            if self.heap && clear.is_none() {
-                self.bind_heap(&enc, cb)?;
+        if clear.is_some() {
+            // A clear covers every array layer of the targets (draws render to layer 0).
+            let layers = self.rtv.iter().chain(&self.dsv).filter(|t| t.textureType() == MTLTextureType::Type2DArray).map(|t| t.arrayLength()).max();
+            if let Some(layers) = layers {
+                rpd.setRenderTargetArrayLength(layers);
             }
-            f(&enc);
-            enc.endEncoding();
-            Ok(())
-        })?;
-        Ok(Arc::new(fence))
+        }
+        let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+        if let Some(f) = fence {
+            enc.waitForFence_beforeStages(f, self.stages());
+        }
+        if let Some(table) = heap {
+            self.bind_heap(&enc, table, residency);
+        }
+        match op {
+            RenderOp::Clear { .. } => {}
+            RenderOp::Draw { vertices, instances, first_vertex, first_instance } => {
+                self.prepare(&enc, resources, push);
+                if vertices > 0 && instances > 0 {
+                    unsafe {
+                        enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::Triangle,
+                            first_vertex as usize,
+                            vertices as usize,
+                            instances as usize,
+                            first_instance as usize,
+                        )
+                    };
+                }
+            }
+            RenderOp::DrawIndirect { offset, draw_count, stride, .. } => {
+                self.prepare(&enc, resources, push);
+                let buffer = indirect.as_ref().unwrap();
+                // MTLDrawPrimitivesIndirectArguments has the same layout as D3D12/Vulkan draws.
+                for i in 0..draw_count as u64 {
+                    unsafe { enc.drawPrimitives_indirectBuffer_indirectBufferOffset(MTLPrimitiveType::Triangle, buffer, (offset + i * stride as u64) as usize) };
+                }
+            }
+            RenderOp::Mesh { groups: [x, y, z] } => {
+                self.prepare(&enc, resources, push);
+                let (object, mesh) = mesh_threads.unwrap();
+                if x > 0 && y > 0 && z > 0 {
+                    let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
+                    enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(groups, object, mesh);
+                }
+            }
+            RenderOp::MeshIndirect { offset, draw_count, stride, .. } => {
+                self.prepare(&enc, resources, push);
+                let (object, mesh) = mesh_threads.unwrap();
+                let buffer = indirect.as_ref().unwrap();
+                // MTLDispatchThreadgroupsIndirectArguments: 3 x u32, the D3D12/Vulkan layout.
+                for i in 0..draw_count as u64 {
+                    unsafe {
+                        enc.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            buffer,
+                            (offset + i * stride as u64) as usize,
+                            object,
+                            mesh,
+                        )
+                    };
+                }
+            }
+        }
+        if let Some(f) = fence {
+            enc.updateFence_afterStages(f, MTLRenderStages::Fragment);
+        }
+        enc.endEncoding();
+        Ok(())
     }
 
     /// The `ResourceDescriptorHeap` table, for every stage.
-    fn bind_heap(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
-        let table = HeapTable::new(&self.gpu, self.bindless, &self.resources.lock().unwrap())?;
+    fn bind_heap(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, table: HeapTable, residency: &mut Residency<'_>) {
         let index = MSL_RESOURCE_HEAP_BUFFER as usize;
         let stages = unsafe {
             if self.mesh.is_some() {
@@ -295,13 +410,11 @@ impl MetalRasterizer {
         for r in &table.used {
             enc.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
         }
-        table.keep_alive(cb);
-        Ok(())
+        residency.keep.extend(table.used);
     }
 
-    fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, push: &[u8]) {
+    fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8]) {
         let mesh = self.mesh.is_some();
-        let resources = self.resources.lock().unwrap();
         for (class, list) in resources.iter().enumerate() {
             for (i, slot) in list.iter().enumerate() {
                 let Some(r) = slot else { continue };
@@ -361,98 +474,20 @@ impl MetalRasterizer {
     }
 }
 
+/// A graphics operation recorded in a render pass of its own.
+#[derive(Clone, Copy)]
+pub(crate) enum RenderOp<'a> {
+    Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 },
+    /// `count`: a count buffer was given (unsupported on Metal).
+    DrawIndirect { args: &'a dyn ResourceImpl, offset: u64, draw_count: u32, stride: u32, count: bool },
+    Mesh { groups: [u32; 3] },
+    MeshIndirect { args: &'a dyn ResourceImpl, offset: u64, draw_count: u32, stride: u32, count: bool },
+    Clear { color: [f32; 4], depth: f32 },
+}
+
 impl RasterizerImpl for MetalRasterizer {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
-    }
-    fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.check_push(push)?;
-        let (object, mesh) = self.mesh_threads()?;
-        self.pass(None, |enc| {
-            self.prepare(enc, push);
-            if x > 0 && y > 0 && z > 0 {
-                let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
-                enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(groups, object, mesh);
-            }
-        })
-    }
-
-    fn dispatch_mesh_indirect_submit(
-        &self,
-        args: &dyn ResourceImpl,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-        count: Option<(&dyn ResourceImpl, u64)>,
-        push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        self.check_push(push)?;
-        let (object, mesh) = self.mesh_threads()?;
-        if count.is_some() {
-            return Err(Error::Unsupported("indirect mesh dispatch counts on Metal".into()));
-        }
-        let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
-        let buffer = r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
-        self.pass(None, |enc| {
-            self.prepare(enc, push);
-            // MTLDispatchThreadgroupsIndirectArguments: 3 x u32, the D3D12/Vulkan layout.
-            for i in 0..draw_count as u64 {
-                unsafe {
-                    enc.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                        &buffer,
-                        (offset + i * stride as u64) as usize,
-                        object,
-                        mesh,
-                    )
-                };
-            }
-        })
-    }
-
-    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.check_push(push)?;
-        self.pass(None, |enc| {
-            self.prepare(enc, push);
-            if vertex_count > 0 && instance_count > 0 {
-                unsafe {
-                    enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                        MTLPrimitiveType::Triangle,
-                        first_vertex as usize,
-                        vertex_count as usize,
-                        instance_count as usize,
-                        first_instance as usize,
-                    )
-                };
-            }
-        })
-    }
-
-    fn draw_indirect_submit(
-        &self,
-        args: &dyn ResourceImpl,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-        count: Option<(&dyn ResourceImpl, u64)>,
-        push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        self.check_push(push)?;
-        if count.is_some() {
-            return Err(Error::Unsupported("indirect draw counts on Metal".into()));
-        }
-        let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
-        let buffer = r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?;
-        self.pass(None, |enc| {
-            self.prepare(enc, push);
-            // MTLDrawPrimitivesIndirectArguments has the same layout as D3D12/Vulkan draws.
-            for i in 0..draw_count as u64 {
-                unsafe { enc.drawPrimitives_indirectBuffer_indirectBufferOffset(MTLPrimitiveType::Triangle, &buffer, (offset + i * stride as u64) as usize) };
-            }
-        })
-    }
-
-    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
-        self.pass(Some((color, depth)), |_| {})
+        Arc::new(MetalBindingVersion { slots: self.resources.lock().unwrap().clone() })
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {

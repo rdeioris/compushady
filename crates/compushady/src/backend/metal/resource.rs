@@ -54,6 +54,8 @@ pub struct MetalResource {
     _heap: Option<Arc<dyn HeapImpl>>,
     /// Set on mip views: the level they show and the texture they view (kept alive).
     view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
+    /// Placed in a heap: Metal does not track its hazards (see `is_untracked`).
+    untracked: bool,
 }
 
 unsafe impl Send for MetalResource {}
@@ -125,6 +127,7 @@ impl MetalResource {
             buffer: Some(buffer),
             texture,
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size, row_pitch: 0, heap_type: desc.heap_type },
+            untracked: heap_keep.is_some(),
             _heap: heap_keep,
             view_of: None,
         })
@@ -196,9 +199,79 @@ impl MetalResource {
             buffer: None,
             texture: Some(texture),
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size, row_pitch, heap_type: HeapType::Default },
+            untracked: heap_keep.is_some(),
             _heap: heap_keep,
             view_of: None,
         })
+    }
+
+    /// Placed in a heap (or a view of such a texture): heaps use untracked hazard mode, so
+    /// command lists order its uses with memory barriers and fences themselves.
+    pub(crate) fn is_untracked(&self) -> bool {
+        self.untracked
+    }
+
+    /// Encode a validated copy from this resource to `dst`.
+    pub(crate) fn record_copy(&self, blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
+        let dst = dst.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+        let missing = || Error::Value("copy between resources of the wrong kind".into());
+        unsafe {
+            match *copy {
+                ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } => {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        self.buffer.as_ref().ok_or_else(missing)?,
+                        src_offset as usize,
+                        dst.buffer.as_ref().ok_or_else(missing)?,
+                        dst_offset as usize,
+                        size as usize,
+                    );
+                }
+                ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip } => {
+                    let [w, h, depth] = dst.info.texture.ok_or_else(missing)?.mip_extent(dst_mip);
+                    let pitch = dst.info.mip_row_pitch(dst_mip, 1) as usize;
+                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        self.buffer.as_ref().ok_or_else(missing)?,
+                        src_offset as usize,
+                        pitch,
+                        pitch * h as usize,
+                        size3(w, h, depth),
+                        dst.texture.as_ref().ok_or_else(missing)?,
+                        dst_slice as usize,
+                        dst_mip as usize,
+                        origin([0, 0, 0]),
+                    );
+                }
+                ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip } => {
+                    let [w, h, depth] = self.info.texture.ok_or_else(missing)?.mip_extent(src_mip);
+                    let pitch = self.info.mip_row_pitch(src_mip, 1) as usize;
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                        self.texture.as_ref().ok_or_else(missing)?,
+                        src_slice as usize,
+                        src_mip as usize,
+                        origin([0, 0, 0]),
+                        size3(w, h, depth),
+                        dst.buffer.as_ref().ok_or_else(missing)?,
+                        dst_offset as usize,
+                        pitch,
+                        pitch * h as usize,
+                    );
+                }
+                ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip } => {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        self.texture.as_ref().ok_or_else(missing)?,
+                        src_slice as usize,
+                        src_mip as usize,
+                        origin(src),
+                        size3(extent[0], extent[1], extent[2]),
+                        dst.texture.as_ref().ok_or_else(missing)?,
+                        dst_slice as usize,
+                        dst_mip as usize,
+                        origin(at),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn contents(&self) -> Result<*mut u8> {
@@ -225,8 +298,8 @@ impl ResourceImpl for MetalResource {
         Ok(())
     }
 
-    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
-        self.copy_to_submit(dst, copy)?.wait()
+    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
+        Err(Error::Unsupported("metal copies are recorded in command lists".into()))
     }
 
     fn is_view(&self) -> bool {
@@ -261,73 +334,12 @@ impl ResourceImpl for MetalResource {
             },
             _heap: None,
             view_of: Some((mip, this.clone())),
+            untracked: self.untracked,
         }))
     }
+}
 
-    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
-        let dst = dst.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
-        let copy = *copy;
-        let fence = self.gpu.submit_async(|cb| {
-            let blit = cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
-            unsafe {
-                match copy {
-                    ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } => {
-                        blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                            self.buffer.as_ref().unwrap(),
-                            src_offset as usize,
-                            dst.buffer.as_ref().unwrap(),
-                            dst_offset as usize,
-                            size as usize,
-                        );
-                    }
-                    ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip } => {
-                        let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
-                        let pitch = dst.info.mip_row_pitch(dst_mip, 1) as usize;
-                        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                            self.buffer.as_ref().unwrap(),
-                            src_offset as usize,
-                            pitch,
-                            pitch * h as usize,
-                            size3(w, h, depth),
-                            dst.texture.as_ref().unwrap(),
-                            dst_slice as usize,
-                            dst_mip as usize,
-                            origin([0, 0, 0]),
-                        );
-                    }
-                    ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip } => {
-                        let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
-                        let pitch = self.info.mip_row_pitch(src_mip, 1) as usize;
-                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                            self.texture.as_ref().unwrap(),
-                            src_slice as usize,
-                            src_mip as usize,
-                            origin([0, 0, 0]),
-                            size3(w, h, depth),
-                            dst.buffer.as_ref().unwrap(),
-                            dst_offset as usize,
-                            pitch,
-                            pitch * h as usize,
-                        );
-                    }
-                    ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip } => {
-                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                            self.texture.as_ref().unwrap(),
-                            src_slice as usize,
-                            src_mip as usize,
-                            origin(src),
-                            size3(extent[0], extent[1], extent[2]),
-                            dst.texture.as_ref().unwrap(),
-                            dst_slice as usize,
-                            dst_mip as usize,
-                            origin(at),
-                        );
-                    }
-                }
-            }
-            blit.endEncoding();
-            Ok(())
-        })?;
-        Ok(Arc::new(fence))
-    }
+/// A resource Metal does not track hazards of (placed in a heap).
+pub(crate) fn is_untracked(r: &dyn ResourceImpl) -> bool {
+    r.as_any().downcast_ref::<MetalResource>().is_some_and(MetalResource::is_untracked)
 }

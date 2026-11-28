@@ -166,6 +166,8 @@ impl SwapchainImpl for MetalSwapchain {
                 attachment.setLoadAction(MTLLoadAction::Load);
                 attachment.setStoreAction(MTLStoreAction::Store);
                 let enc = cb.renderCommandEncoderWithDescriptor(&pass).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+                // After the command lists' work on heap-placed (untracked) textures.
+                enc.waitForFence_beforeStages(&self.gpu.fence, MTLRenderStages::Fragment);
                 enc.setRenderPipelineState(pipeline);
                 enc.setViewport(MTLViewport { originX: x as f64, originY: y as f64, width: width as f64, height: height as f64, znear: 0.0, zfar: 1.0 });
                 let offset = [x, y];
@@ -177,6 +179,8 @@ impl SwapchainImpl for MetalSwapchain {
                 enc.endEncoding();
             } else {
                 let blit = cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
+                // After the command lists' work on heap-placed (untracked) textures.
+                blit.waitForFence(&self.gpu.fence);
                 unsafe {
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                         src_texture,

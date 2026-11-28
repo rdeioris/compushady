@@ -96,6 +96,39 @@ fn storage_after_storage_on_the_same_buffer() {
     }
 }
 
+/// As above on a buffer placed in a heap (untracked by Metal: the list orders its uses itself),
+/// within a list, across lists and into a copy.
+#[test]
+fn storage_after_storage_on_a_buffer_placed_in_a_heap() {
+    for device in devices() {
+        if !device.capabilities().heaps {
+            continue;
+        }
+        let heap = device.create_heap(HeapType::Default, 64 * 1024).unwrap();
+        let buf = device.create_buffer_placed(BufferDesc { size: 256, stride: 4, ..Default::default() }, Some((&heap, 0))).unwrap();
+        let staging = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        staging.upload(&[0; 256], 0).unwrap();
+        staging.copy_to(&buf, &CopyRegion::default()).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..10 {
+            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        }
+        device.submit(list).unwrap();
+        // Submitted without waiting for the first list.
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..5 {
+            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        }
+        list.copy(&buf, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, vec![15; 64], "{:?}", device.backend());
+        no_hazards(&device);
+    }
+}
+
 #[test]
 fn copy_feeds_dispatch_and_dispatch_feeds_copy() {
     for device in devices() {
