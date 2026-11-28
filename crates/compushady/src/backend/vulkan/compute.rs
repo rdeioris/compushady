@@ -412,8 +412,9 @@ struct Graphics {
     framebuffer: vk::Framebuffer,
     width: u32,
     height: u32,
-    rtv: Vec<(vk::Image, vk::Format)>,
-    dsv: Option<(vk::Image, vk::Format)>,
+    /// Image, format and the mip level the target view shows.
+    rtv: Vec<(vk::Image, vk::Format, u32)>,
+    dsv: Option<(vk::Image, vk::Format, u32)>,
 }
 
 /// Types a bindless SRV/UAV slot can hold. One union list is used for every slot: drivers and
@@ -442,6 +443,8 @@ impl VulkanCompute {
     pub fn new_graphics(logical: Arc<Logical>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let rtv: Vec<&VulkanResource> = desc.rtv.iter().map(as_vk).collect::<Result<_>>()?;
         let dsv: Option<&VulkanResource> = desc.dsv.map(as_vk).transpose()?;
+        let rtv_mips: Vec<u32> = rtv.iter().map(|r| r.view_mip()).collect();
+        let dsv_mip = dsv.map_or(0, |r| r.view_mip());
         let image = |r: &VulkanResource| match r.kind {
             Kind::Image { image, format, .. } => Ok((image, r.single_level_view(), format)),
             _ => Err(Error::Value("render and depth targets must be textures".into())),
@@ -532,8 +535,8 @@ impl VulkanCompute {
             framebuffer,
             width,
             height,
-            rtv: rtv.iter().map(|t| (t.0, t.2)).collect(),
-            dsv: dsv.map(|t| (t.0, t.2)),
+            rtv: rtv.iter().zip(&rtv_mips).map(|(t, mip)| (t.0, t.2, *mip)).collect(),
+            dsv: dsv.map(|t| (t.0, t.2, dsv_mip)),
         };
         let color_count = rtv.len();
         let has_depth = dsv.is_some();
@@ -1208,10 +1211,10 @@ impl VulkanCompute {
         Ok(())
     }
 
-    /// Clear mip 0 of the render targets to `color` and of the depth target to `depth`, every
-    /// array layer (as the one-shot clear always did). The tracker sees attachment writes, as
-    /// for draws; the clear itself is a transfer, so it is wrapped in barriers from and back to
-    /// the attachment stages.
+    /// Clear the render targets to `color` and the depth target to `depth`: the mip level each
+    /// target view shows (the subresource the tracker records), every array layer. The
+    /// tracker sees attachment writes, as for draws; the clear itself is a transfer, so it is
+    /// wrapped in barriers from and back to the attachment stages.
     pub(crate) fn record_clear(&self, d: &ash::Device, cmd: vk::CommandBuffer, color: [f32; 4], depth: f32) -> Result<()> {
         let g = self.graphics()?;
         let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -1221,11 +1224,12 @@ impl VulkanCompute {
             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let images: Vec<(vk::Image, vk::Format)> = g.rtv.iter().copied().chain(g.dsv).collect();
+        let images: Vec<(vk::Image, vk::Format, u32)> = g.rtv.iter().copied().chain(g.dsv).collect();
+        let target = |format: vk::Format, mip: u32| super::resource::range(format, 0, vk::REMAINING_ARRAY_LAYERS).base_mip_level(mip);
         let barriers = |src_access, dst_access| -> Vec<vk::ImageMemoryBarrier<'static>> {
             images
                 .iter()
-                .map(|(image, format)| {
+                .map(|(image, format, mip)| {
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(src_access)
                         .dst_access_mask(dst_access)
@@ -1234,7 +1238,7 @@ impl VulkanCompute {
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(*image)
-                        .subresource_range(super::resource::range(*format, 0, vk::REMAINING_ARRAY_LAYERS))
+                        .subresource_range(target(*format, *mip))
                 })
                 .collect()
         };
@@ -1242,12 +1246,12 @@ impl VulkanCompute {
         unsafe {
             let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE);
             d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
-            for (image, format) in &g.rtv {
-                let range = super::resource::range(*format, 0, vk::REMAINING_ARRAY_LAYERS);
+            for (image, format, mip) in &g.rtv {
+                let range = target(*format, *mip);
                 d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: color }, &[range]);
             }
-            if let Some((image, format)) = g.dsv {
-                let range = super::resource::range(format, 0, vk::REMAINING_ARRAY_LAYERS);
+            if let Some((image, format, mip)) = g.dsv {
+                let range = target(format, mip);
                 d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range]);
             }
             let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access);

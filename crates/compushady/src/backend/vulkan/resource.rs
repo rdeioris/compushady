@@ -417,6 +417,11 @@ impl VulkanResource {
 
     /// The view for storage images and render targets: single-level (mip 0 of a texture
     /// with mipmaps).
+    /// The mip level a view shows (0 for a texture itself).
+    pub(crate) fn view_mip(&self) -> u32 {
+        self.view_of.as_ref().map_or(0, |(mip, _)| *mip)
+    }
+
     pub(crate) fn single_level_view(&self) -> vk::ImageView {
         match self.kind {
             Kind::Image { view, .. } if self.level0 == vk::ImageView::null() => view,
