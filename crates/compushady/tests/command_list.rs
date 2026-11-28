@@ -386,12 +386,17 @@ fn rebind_while_a_one_shot_dispatch_is_in_flight() {
     }
 }
 
-/// Every texel of slice `slice` (mip 0) of an RGBA8 texture.
+/// Every texel of mip 0 of slice `slice` of an RGBA8 texture.
 fn slice_texels(device: &Device, texture: &Texture, slice: u32) -> Vec<[u8; 4]> {
+    mip_texels(device, texture, slice, 0)
+}
+
+/// Every texel of mip `mip` of slice `slice` of an RGBA8 texture.
+fn mip_texels(device: &Device, texture: &Texture, slice: u32, mip: u32) -> Vec<[u8; 4]> {
     let rb = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
-    texture.copy_to(&rb, &CopyRegion { src_slice: slice, ..Default::default() }).unwrap();
-    let (w, h) = (texture.info().width(), texture.info().height());
-    rb.readback2d(texture.row_pitch(), w, h, 4).unwrap()[..(w * h * 4) as usize].chunks(4).map(|c| c.try_into().unwrap()).collect()
+    texture.copy_to(&rb, &CopyRegion { src_slice: slice, src_mip: mip, ..Default::default() }).unwrap();
+    let (w, h) = ((texture.info().width() >> mip).max(1), (texture.info().height() >> mip).max(1));
+    rb.readback2d(texture.mip_row_pitch(mip), w, h, 4).unwrap()[..(w * h * 4) as usize].chunks(4).map(|c| c.try_into().unwrap()).collect()
 }
 
 #[test]
@@ -420,6 +425,35 @@ fn clear_covers_every_array_layer() {
         device.submit(list).unwrap().wait().unwrap();
         for slice in 0..3 {
             assert!(slice_texels(&device, &target, slice).iter().all(|t| *t == [0, 0, 255, 255]), "{:?}: recorded clear, slice {slice}", device.backend());
+        }
+        no_hazards(&device);
+    }
+}
+
+#[test]
+fn clear_of_a_mip_view_clears_that_mip_only() {
+    if !shaders::dxc::available() {
+        eprintln!("DXC not available, skipping");
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let texture = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_mips(2).with_slices(2)).unwrap();
+        let level1 = texture.mip_view(1).unwrap();
+        let vs = shaders::hlsl(TRIANGLE, "vs", "vs_6_0");
+        let ps = shaders::hlsl(TRIANGLE, "ps", "ps_6_0");
+        let whole = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&texture], push_size: 32, ..Default::default() }).unwrap();
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&level1], push_size: 32, ..Default::default() }).unwrap();
+        // Mip 0 red, then (in the same list) mip 1 green through the view: mip 0 stays red.
+        let mut list = device.create_command_list().unwrap();
+        list.clear(&whole, [1.0, 0.0, 0.0, 1.0]).unwrap();
+        list.clear(&r, [0.0, 1.0, 0.0, 1.0]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        for slice in 0..2 {
+            assert!(mip_texels(&device, &texture, slice, 0).iter().all(|t| *t == [255, 0, 0, 255]), "{:?}: mip 0, slice {slice}", device.backend());
+            assert!(mip_texels(&device, &texture, slice, 1).iter().all(|t| *t == [0, 255, 0, 255]), "{:?}: mip 1, slice {slice}", device.backend());
         }
         no_hazards(&device);
     }
