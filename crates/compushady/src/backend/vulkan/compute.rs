@@ -1208,22 +1208,51 @@ impl VulkanCompute {
         Ok(())
     }
 
-    /// Clear the render targets to `color` and the depth target to `depth`, inside the
-    /// pipeline's render pass (attachment writes, as draws).
+    /// Clear mip 0 of the render targets to `color` and of the depth target to `depth`, every
+    /// array layer (as the one-shot clear always did). The tracker sees attachment writes, as
+    /// for draws; the clear itself is a transfer, so it is wrapped in barriers from and back to
+    /// the attachment stages.
     pub(crate) fn record_clear(&self, d: &ash::Device, cmd: vk::CommandBuffer, color: [f32; 4], depth: f32) -> Result<()> {
         let g = self.graphics()?;
-        let mut clears: Vec<vk::ClearAttachment> = (0..g.rtv.len() as u32)
-            .map(|i| vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: i, clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: color } } })
-            .collect();
-        if g.dsv.is_some() {
-            clears.push(vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::DEPTH,
-                color_attachment: 0,
-                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 } },
-            });
+        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let attachment_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let images: Vec<(vk::Image, vk::Format)> = g.rtv.iter().copied().chain(g.dsv).collect();
+        let barriers = |src_access, dst_access| -> Vec<vk::ImageMemoryBarrier<'static>> {
+            images
+                .iter()
+                .map(|(image, format)| {
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(super::resource::range(*format, 0, vk::REMAINING_ARRAY_LAYERS))
+                })
+                .collect()
+        };
+        let empty = vk::DependencyFlags::empty();
+        unsafe {
+            let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE);
+            d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
+            for (image, format) in &g.rtv {
+                let range = super::resource::range(*format, 0, vk::REMAINING_ARRAY_LAYERS);
+                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: color }, &[range]);
+            }
+            if let Some((image, format)) = g.dsv {
+                let range = super::resource::range(format, 0, vk::REMAINING_ARRAY_LAYERS);
+                d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range]);
+            }
+            let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access);
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, attachment_stages, empty, &[], &[], &after);
         }
-        let rect = vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } }, base_array_layer: 0, layer_count: 1 };
-        render_pass(g, d, cmd, || unsafe { d.cmd_clear_attachments(cmd, &clears, &[rect]) });
         Ok(())
     }
 }
