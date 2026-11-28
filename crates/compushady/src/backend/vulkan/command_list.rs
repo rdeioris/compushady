@@ -129,15 +129,18 @@ fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::
     (stages, access)
 }
 
-/// Record the hazards (and read widenings) among `barriers`, one `vkCmdPipelineBarrier` per stage pair (images stay
-/// in GENERAL; transitions alone need nothing). Returns how many barriers were emitted.
+/// Record the hazards and widenings among `barriers`, one `vkCmdPipelineBarrier` per stage
+/// pair (images stay in GENERAL; state changes alone need nothing). Returns how many barriers
+/// were emitted.
 fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[BarrierImpl<'_>]) -> Result<usize> {
     type Group = (vk::PipelineStageFlags, vk::PipelineStageFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>);
     let mut groups: Vec<Group> = Vec::new();
     let mut emitted = 0;
     for b in barriers.iter().filter(|b| b.hazard() || b.widens()) {
         let (src_stage, src_access) = vk_stage_access(logical, b.before);
-        let (dst_stage, dst_access) = vk_stage_access(logical, b.after);
+        // A widening of the same access already reaches `before.stages`: only the new stages.
+        let after = if !b.hazard() && b.before.access == b.after.access { State { stages: b.after.stages.minus(b.before.stages), ..b.after } } else { b.after };
+        let (dst_stage, dst_access) = vk_stage_access(logical, after);
         let index = match groups.iter().position(|g| g.0 == src_stage && g.1 == dst_stage) {
             Some(i) => i,
             None => {

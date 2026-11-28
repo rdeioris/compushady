@@ -187,7 +187,16 @@ pub enum Op<'a> {
     InitTexture { texture: &'a dyn ResourceImpl },
 }
 
-/// Barriers resolved to backend objects.
+/// Barriers resolved to backend objects. `after` is the state the tracker records from now on:
+/// the new use itself, or, after reads, the merge of the earlier reads and the new one.
+///
+/// Every backend applies each barrier as its model needs it:
+/// - a hazard (`hazard()`) is a memory and execution dependency everywhere;
+/// - a widening (`widens()`) makes a pending write of this list visible to a new read: stage
+///   based backends (Vulkan) depend from `before.stages` to the new stages, state based ones
+///   (D3D12) transition to the merged state; Metal may ignore it;
+/// - anything else is a state change only: state based backends transition when the mapped
+///   states differ, stage based ones need nothing.
 // The tracker types stay crate-private: every backend lives in this crate, and making them
 // public would only grow the public API for implementors that cannot exist outside it.
 #[allow(private_interfaces)]
@@ -204,8 +213,8 @@ impl BarrierImpl<'_> {
     pub fn hazard(&self) -> bool {
         crate::tracker::hazard(self.before, self.after)
     }
-    /// A read after reads in other stages or with another access: backends with stage masks
-    /// extend the visibility of the last write to the new stages (see `tracker::widens`).
+    /// A read in new stages, or with another access, while a write of this list is visible
+    /// only to the earlier reads (see `tracker::widens`).
     pub fn widens(&self) -> bool {
         crate::tracker::widens(self.before, self.after)
     }

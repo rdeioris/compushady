@@ -144,7 +144,7 @@ impl CommandList {
             None => (r.clone(), Sub::Whole),
         };
         let key = resource_key(&target);
-        let state = State { access, stages, dirty: false };
+        let state = State::new(access, stages);
         if let Some(u) = uses.iter_mut().find(|u| u.key == key && u.sub == sub) {
             // One resource in two places of one operation: the writing access wins.
             if access.writes() && !u.state.access.writes() {

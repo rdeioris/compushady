@@ -28,6 +28,9 @@ impl Stages {
     pub fn union(self, o: Stages) -> Stages {
         Stages(self.0 | o.0)
     }
+    pub fn minus(self, o: Stages) -> Stages {
+        Stages(self.0 & !o.0)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,10 +61,19 @@ pub(crate) struct State {
     pub stages: Stages,
     /// Something the tracker cannot see may have touched the resource since.
     pub dirty: bool,
+    /// A read after a write (or after unknown accesses) in this list: the write is visible
+    /// only to `access` in `stages` so far, and a read anywhere else must widen that
+    /// visibility. States committed to the device are flushed (every list ends with a host
+    /// barrier).
+    pub unflushed: bool,
 }
 
 impl State {
-    pub const COMMON: State = State { access: Access::Common, stages: Stages(0), dirty: false };
+    pub const COMMON: State = State { access: Access::Common, stages: Stages(0), dirty: false, unflushed: false };
+    /// A use as an operation declares it.
+    pub fn new(access: Access, stages: Stages) -> State {
+        State { access, stages, dirty: false, unflushed: false }
+    }
     fn dirtied(self) -> State {
         State { stages: Stages::ALL, dirty: true, ..self }
     }
@@ -80,11 +92,12 @@ pub(crate) fn hazard(before: State, after: State) -> bool {
     before.dirty || (before.access != Access::Common && (before.access.writes() || after.access.writes()))
 }
 
-/// A read after a read in other stages or with another access: no hazard of its own, but the
-/// last write must also be made visible to the new stages (Vulkan stage masks). Backends that
-/// track states rather than stages skip it.
+/// A read in new stages, or with another access, while a write of this list is visible only to
+/// the earlier reads: no hazard of its own, but that write must be made visible to the new
+/// read as well. `after` is the merged state. Without such a write, a read in new stages is a
+/// state change only (see `step`).
 pub(crate) fn widens(before: State, after: State) -> bool {
-    !before.dirty && before.access != Access::Common && !before.access.writes() && !after.access.writes()
+    !before.dirty && before.unflushed && !before.access.writes() && !after.access.writes() && before != after
 }
 
 impl Barrier {
@@ -139,13 +152,23 @@ impl Entry {
 
 /// `next` after `prev`: the new state and the barrier between them, if one is needed.
 fn step(key: ResourceKey, sub: Sub, prev: State, next: State) -> (State, Option<Barrier>) {
-    if !prev.dirty && prev.access == next.access && !next.access.writes() {
-        let merged = State { stages: prev.stages.union(next.stages), ..prev };
-        // New stages: the last write must reach them too (see `widens`).
-        let barrier = (merged != prev).then_some(Barrier { key, sub, before: prev, after: next });
+    if !prev.dirty && prev.access != Access::Common && !prev.access.writes() && !next.access.writes() {
+        // Reads since the last write accumulate their stages, so the next write waits for all
+        // of them, and a write still pending in this list stays pending. A barrier only when
+        // something changed: a widening while a write is pending, a state change otherwise.
+        let merged = State { access: next.access, stages: prev.stages.union(next.stages), dirty: false, unflushed: prev.unflushed };
+        let barrier = (merged != prev).then_some(Barrier { key, sub, before: prev, after: merged });
         return (merged, barrier);
     }
-    (next, Some(Barrier { key, sub, before: prev, after: next }))
+    // A read after a write (or after unknown accesses) sees it only where this barrier makes
+    // it visible.
+    let after = State { unflushed: !next.access.writes() && (prev.dirty || prev.access.writes()), ..next };
+    (after, Some(Barrier { key, sub, before: prev, after }))
+}
+
+/// The whole-resource state after per-mip steps: the stages and pending writes of every mip.
+fn whole_of(next: State, stages: Stages, unflushed: bool) -> State {
+    State { stages, unflushed: unflushed && !next.access.writes(), ..next }
 }
 
 fn apply(entry: &mut Entry, u: &Use, out: &mut Vec<Barrier>) {
@@ -157,12 +180,14 @@ fn apply(entry: &mut Entry, u: &Use, out: &mut Vec<Barrier>) {
         }
         (Sub::Whole, Entry::Mips(v)) => {
             let mut stages = u.state.stages;
+            let mut unflushed = false;
             for (m, s) in v.iter().enumerate() {
                 let (n, b) = step(u.key, Sub::Mip(m as u32), *s, u.state);
                 stages = stages.union(n.stages);
+                unflushed |= n.unflushed;
                 out.extend(b);
             }
-            *entry = Entry::Whole(State { stages, ..u.state });
+            *entry = Entry::Whole(whole_of(u.state, stages, unflushed));
         }
         (Sub::Mip(m), Entry::Whole(s)) => {
             let mut v = vec![*s; u.mips.max(1) as usize];
@@ -211,6 +236,7 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
     match u.sub {
         Sub::Whole => {
             let mut stages = u.state.stages;
+            let mut unflushed = false;
             for (i, slot) in v.iter_mut().enumerate() {
                 match *slot {
                     None => {
@@ -220,11 +246,12 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
                     Some(s) => {
                         let (n, b) = step(u.key, Sub::Mip(i as u32), s, u.state);
                         stages = stages.union(n.stages);
+                        unflushed |= n.unflushed;
                         out.barriers.extend(b);
                     }
                 }
             }
-            *entry = LEntry::Whole(State { stages, ..u.state });
+            *entry = LEntry::Whole(whole_of(u.state, stages, unflushed));
         }
         Sub::Mip(m) => {
             let i = m as usize;
@@ -390,20 +417,22 @@ impl DeviceState {
             self.states.values_mut().for_each(Entry::clean);
             self.fresh_dirty = false;
         }
+        // The list ended with a host barrier: its writes are visible everywhere.
+        let flushed = |s: &State| State { unflushed: false, ..*s };
         for (key, entry) in &list.last {
             match entry {
                 LEntry::Whole(s) => {
-                    self.states.insert(*key, Entry::Whole(*s));
+                    self.states.insert(*key, Entry::Whole(flushed(s)));
                 }
                 LEntry::Mips(v) if v.iter().all(Option::is_some) => {
-                    self.states.insert(*key, Entry::Mips(v.iter().flatten().copied().collect()));
+                    self.states.insert(*key, Entry::Mips(v.iter().flatten().map(flushed).collect()));
                 }
                 LEntry::Mips(v) => {
                     // Mips the list never touched keep the device's state.
                     let dev = self.mips_of(*key, v.len());
                     for (i, slot) in v.iter().enumerate() {
                         if let Some(s) = slot {
-                            dev[i] = *s;
+                            dev[i] = flushed(s);
                         }
                     }
                 }
@@ -442,7 +471,7 @@ mod tests {
     use super::*;
 
     fn st(access: Access, stages: Stages) -> State {
-        State { access, stages, dirty: false }
+        State::new(access, stages)
     }
 
     fn u(key: ResourceKey, access: Access, stages: Stages) -> Use {
@@ -477,10 +506,12 @@ mod tests {
     fn reads_of_the_same_kind_merge_stages() {
         let mut t = ListTracker::new();
         t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
-        // New stages: a widening (the last write must reach them), not a hazard.
-        let w = t.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]).barriers;
-        assert_eq!(w.len(), 1);
-        assert!(!w[0].hazard() && !w[0].is_transition() && widens(w[0].before, w[0].after));
+        // No write in this list: a state change to the merged stages, neither a hazard nor a
+        // widening (stage based backends emit nothing).
+        let s = t.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]).barriers;
+        assert_eq!(s.len(), 1);
+        assert!(!s[0].hazard() && !s[0].is_transition() && !widens(s[0].before, s[0].after));
+        assert_eq!(s[0].after.stages, Stages::COMPUTE.union(Stages::GRAPHICS));
         // Stages already covered: nothing.
         assert!(t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]).barriers.is_empty());
         let b = t.record(&[u(1, Access::Storage, Stages::COMPUTE)]).barriers;
@@ -493,7 +524,65 @@ mod tests {
         t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
         let b = t.record(&[u(1, Access::CopySrc, Stages::TRANSFER)]).barriers;
         assert_eq!(b.len(), 1);
-        assert!(!b[0].hazard() && b[0].is_transition());
+        assert!(!b[0].hazard() && b[0].is_transition() && !widens(b[0].before, b[0].after));
+    }
+
+    #[test]
+    fn a_read_in_new_stages_after_a_write_widens() {
+        // Build, ray query, then trace rays on the same TLAS.
+        let mut t = ListTracker::new();
+        t.record(&[u(1, Access::AccelWrite, Stages::ACCEL_BUILD)]);
+        let h = t.record(&[u(1, Access::AccelRead, Stages::COMPUTE)]).barriers;
+        assert!(h.len() == 1 && h[0].hazard());
+        let w = t.record(&[u(1, Access::AccelRead, Stages::RAY_TRACING)]).barriers;
+        assert_eq!(w.len(), 1);
+        assert!(!w[0].hazard() && widens(w[0].before, w[0].after));
+        assert_eq!(w[0].before.stages, Stages::COMPUTE);
+        assert_eq!(w[0].after.stages, Stages::COMPUTE.union(Stages::RAY_TRACING), "after is the merged state");
+        // Both stages see the write now.
+        assert!(t.record(&[u(1, Access::AccelRead, Stages::COMPUTE)]).barriers.is_empty());
+        assert!(t.record(&[u(1, Access::AccelRead, Stages::RAY_TRACING)]).barriers.is_empty());
+    }
+
+    #[test]
+    fn a_widening_in_graphics_then_compute_order_merges() {
+        let mut t = ListTracker::new();
+        t.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        t.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]);
+        let w = t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]).barriers;
+        assert_eq!(w.len(), 1);
+        assert!(widens(w[0].before, w[0].after));
+        assert_eq!(w[0].before.stages, Stages::GRAPHICS);
+        assert_eq!(w[0].after.stages, Stages::GRAPHICS.union(Stages::COMPUTE), "after is the merged state, not the compute use");
+        // A later graphics read is still covered.
+        assert!(t.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
+    }
+
+    #[test]
+    fn a_new_read_kind_after_a_write_widens_and_the_next_write_waits_for_every_read() {
+        let mut t = ListTracker::new();
+        t.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
+        let w = t.record(&[u(1, Access::CopySrc, Stages::TRANSFER)]).barriers;
+        assert!(w.len() == 1 && widens(w[0].before, w[0].after) && w[0].is_transition());
+        let b = t.record(&[u(1, Access::CopyDst, Stages::TRANSFER)]).barriers;
+        assert!(b[0].hazard());
+        assert_eq!(b[0].before.stages, Stages::COMPUTE.union(Stages::TRANSFER), "the compute read is ordered before the write");
+    }
+
+    #[test]
+    fn committed_writes_need_no_widening_in_the_next_list() {
+        let mut dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        a.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&a, false);
+        let mut b = ListTracker::new();
+        b.record(&[u(1, Access::ShaderRead, Stages::GRAPHICS)]);
+        let r = dev.fixups(&b);
+        assert!(r.barriers.iter().all(|x| !x.hazard() && !widens(x.before, x.after)));
+        let in_list = b.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]).barriers;
+        assert!(in_list.iter().all(|x| !x.hazard() && !widens(x.before, x.after)));
     }
 
     #[test]
@@ -514,9 +603,9 @@ mod tests {
         let b = t.record(&[whole(Access::ShaderRead, Stages::COMPUTE)]).barriers;
         assert_eq!(b.len(), 1, "only mip 1 changed");
         assert_eq!(b[0].sub, Sub::Mip(1));
-        // New stages for the whole texture: a widening, not a hazard.
+        // New stages for the whole texture: mip 1 was written in this list, so a widening.
         let w = t.record(&[whole(Access::ShaderRead, Stages::GRAPHICS)]).barriers;
-        assert!(w.len() == 1 && !w[0].hazard() && w[0].sub == Sub::Whole);
+        assert!(w.len() == 1 && !w[0].hazard() && w[0].sub == Sub::Whole && widens(w[0].before, w[0].after));
         assert!(t.record(&[whole(Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
     }
 
