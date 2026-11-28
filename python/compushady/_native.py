@@ -256,6 +256,23 @@ _sig("compushady_raytracer_free", [_vp], None)
 _sig("compushady_raytracer_dispatch_rays", [_vp, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_raytracer_dispatch_rays_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
 _sig("compushady_raytracer_bind", [_vp, _u32, _u32, _vp])
+_sig("compushady_device_create_command_list", [_vp, _out])
+_sig("compushady_command_list_free", [_vp], None)
+_sig("compushady_command_list_dispatch", [_vp, _vp, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_command_list_dispatch_indirect", [_vp, _vp, _vp, _u64, _vp, _usize])
+_sig("compushady_command_list_dispatch_rays", [_vp, _vp, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_command_list_draw", [_vp, _vp, _u32, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_command_list_draw_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
+_sig("compushady_command_list_dispatch_mesh", [_vp, _vp, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_command_list_dispatch_mesh_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
+_sig("compushady_command_list_clear", [_vp, _vp, ctypes.POINTER(ctypes.c_float)])
+_sig("compushady_command_list_copy", [_vp, _vp, _vp, ctypes.POINTER(_CopyRegion)])
+_sig(
+    "compushady_command_list_build_tlas",
+    [_vp, _vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), _usize],
+)
+_sig("compushady_command_list_barrier", [_vp, ctypes.POINTER(_vp), _usize])
+_sig("compushady_device_submit", [_vp, _vp, _out])
 if hasattr(_lib, "compushady_metal_create_layer"):
     _sig("compushady_metal_create_layer", [_vp], _vp)
 
@@ -590,6 +607,13 @@ class Device(_Handle):
         blas = Blas(_create(_lib.compushady_device_create_blas_aabbs, self, aabbs, offset, stride, count))
         blas._keep = [aabbs]
         return blas
+
+    def create_command_list(self):
+        return CommandList(_create(_lib.compushady_device_create_command_list, self))
+
+    def submit(self, command_list):
+        """Submit a ``CommandList``: returns a ``Fence``. The list cannot be used afterwards."""
+        return Fence(_create(_lib.compushady_device_submit, self, command_list))
 
     def create_tlas(self, max_instances):
         return Tlas(_create(_lib.compushady_device_create_tlas, self, max_instances))
@@ -1041,6 +1065,90 @@ class Swapchain(_Handle):
 
     def present(self, resource, x=0, y=0):
         _check(_lib.compushady_swapchain_present(self, resource, x, y))
+
+
+class CommandList(_Handle):
+    """Operations recorded to be submitted at once with ``Device.submit``."""
+
+    _free = _lib.compushady_command_list_free
+
+    def dispatch(self, compute, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_dispatch(self, compute, x, y, z, ptr, length))
+
+    def dispatch_indirect(self, compute, args, offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_dispatch_indirect(self, compute, args, offset, ptr, length))
+
+    def dispatch_rays(self, raytracer, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_dispatch_rays(self, raytracer, x, y, z, ptr, length))
+
+    def draw(self, rasterizer, vertices, instances=1, first_vertex=0, first_instance=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_draw(self, rasterizer, vertices, instances, first_vertex, first_instance, ptr, length))
+
+    def draw_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_draw_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length))
+
+    def dispatch_mesh(self, rasterizer, x, y, z, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_dispatch_mesh(self, rasterizer, x, y, z, ptr, length))
+
+    def dispatch_mesh_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=12, count=None, count_offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(
+            _lib.compushady_command_list_dispatch_mesh_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
+        )
+
+    def clear(self, rasterizer, color=(0.0, 0.0, 0.0, 0.0)):
+        _check(_lib.compushady_command_list_clear(self, rasterizer, (ctypes.c_float * 4)(*color)))
+
+    def copy(
+        self,
+        source,
+        destination,
+        size=0,
+        src_offset=0,
+        dst_offset=0,
+        width=0,
+        height=0,
+        depth=0,
+        src_x=0,
+        src_y=0,
+        src_z=0,
+        dst_x=0,
+        dst_y=0,
+        dst_z=0,
+        src_slice=0,
+        dst_slice=0,
+        src_mip=0,
+        dst_mip=0,
+    ):
+        region = _CopyRegion(
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
+        )
+        _check(_lib.compushady_command_list_copy(self, source, destination, ctypes.byref(region)))
+
+    def build_tlas(self, tlas, instances):
+        """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group) tuples."""
+        count = len(instances)
+        blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
+        transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
+        ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
+        masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
+        hit_groups = (_u32 * max(count, 1))(*[i[4] for i in instances])
+        _check(
+            _lib.compushady_command_list_build_tlas(
+                self, tlas, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, count
+            )
+        )
+
+    def barrier(self, resources):
+        count = len(resources)
+        handles = (_vp * max(count, 1))(*[r._as_parameter_ for r in resources])
+        _check(_lib.compushady_command_list_barrier(self, ctypes.cast(handles, ctypes.POINTER(_vp)), count))
 
 
 class Fence(_Handle):

@@ -1006,3 +1006,120 @@ class RayTracer(_NamedBind):
 
     def bind_uav(self, index, uav):
         self.handle.bind_uav(index, uav.handle)
+
+
+class CommandList:
+    """Many operations recorded, then submitted as one unit with ``submit()``. compushady
+    inserts the barriers between them from what each one binds. Each command uses the
+    resources its pipeline is bound to when it is recorded (a later ``bind_*`` only affects
+    later commands). The list cannot be used after ``submit``."""
+
+    def __init__(self, device=None):
+        self.device = device if device else get_current_device()
+        self.handle = self.device.create_command_list()
+
+    def dispatch(self, compute, x, y, z, push=None):
+        self.handle.dispatch(compute.handle, x, y, z, push if push else b"")
+
+    def dispatch_indirect(self, compute, indirect_buffer, offset=0, push=None):
+        self.handle.dispatch_indirect(compute.handle, indirect_buffer.handle, offset, push if push else b"")
+
+    def dispatch_rays(self, raytracer, x, y, z, push=None):
+        self.handle.dispatch_rays(raytracer.handle, x, y, z, push if push else b"")
+
+    def draw(self, rasterizer, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None):
+        self.handle.draw(rasterizer.handle, vertex_count, instance_count, first_vertex, first_instance, push if push is not None else b"")
+
+    def draw_indirect(self, rasterizer, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
+        self.handle.draw_indirect(
+            rasterizer.handle,
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+        )
+
+    def dispatch_mesh(self, rasterizer, x=1, y=1, z=1, push=None):
+        self.handle.dispatch_mesh(rasterizer.handle, x, y, z, push if push is not None else b"")
+
+    def dispatch_mesh_indirect(
+        self, rasterizer, indirect_buffer, offset=0, draw_count=1, stride=12, count_buffer=None, count_offset=0, push=None
+    ):
+        self.handle.dispatch_mesh_indirect(
+            rasterizer.handle,
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+        )
+
+    def clear(self, rasterizer, color=(0.0, 0.0, 0.0, 0.0)):
+        self.handle.clear(rasterizer.handle, color)
+
+    def copy(
+        self,
+        source,
+        destination,
+        size=0,
+        src_offset=0,
+        dst_offset=0,
+        width=0,
+        height=0,
+        depth=0,
+        src_x=0,
+        src_y=0,
+        src_z=0,
+        dst_x=0,
+        dst_y=0,
+        dst_z=0,
+        src_slice=0,
+        dst_slice=0,
+        src_mip=0,
+        dst_mip=0,
+    ):
+        """GPU copy with the keyword arguments of ``Resource.copy_to``."""
+        self.handle.copy(
+            source.handle,
+            destination.handle,
+            size,
+            src_offset,
+            dst_offset,
+            width,
+            height,
+            depth,
+            src_x,
+            src_y,
+            src_z,
+            dst_x,
+            dst_y,
+            dst_z,
+            src_slice,
+            dst_slice,
+            src_mip,
+            dst_mip,
+        )
+
+    def build_tlas(self, tlas, instances):
+        """Rebuild ``tlas`` with ``instances`` (as ``TLAS.build``)."""
+        self.handle.build_tlas(
+            tlas.tlas, [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group) for i in TLAS._instances(instances)]
+        )
+
+    def barrier(self, *resources):
+        """Make the next use of each resource wait for everything recorded before it."""
+        self.handle.barrier([r.handle for r in resources])
+
+    def submit(self):
+        """Submit the list; returns a ``Fence`` (``wait()``, ``done``, ``await``). The list
+        cannot be used afterwards."""
+        return self.device.submit(self.handle)
+
+    async def submit_async(self):
+        """``submit`` as an asyncio coroutine."""
+        await self.submit()
