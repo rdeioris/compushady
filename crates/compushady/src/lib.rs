@@ -27,6 +27,7 @@ pub mod format;
 mod rasterizer;
 mod raytracer;
 pub mod shaders;
+mod tracker;
 mod types;
 
 use std::sync::{Arc, Mutex};
