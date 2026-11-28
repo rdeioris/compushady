@@ -164,19 +164,6 @@ impl Device {
 }
 
 impl RayTracer {
-    fn track(&self, fence: &Arc<dyn crate::backend::FenceImpl>) {
-        if let Some(h) = &self.heap {
-            h.track(fence);
-        }
-    }
-
-    fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
-        let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
-        v.extend(self.bindings.lock().unwrap().iter().map(|(_, _, r)| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        v.extend(self._samplers.iter().map(|s| Arc::new(s.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        v
-    }
-
     pub(crate) fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
@@ -192,19 +179,12 @@ impl RayTracer {
 
     /// Launch `x * y * z` rays (one ray generation invocation each) and wait.
     pub fn dispatch_rays(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.dispatch_rays_submit(x, y, z, push)?.wait()
+        Device::finish(self.dispatch_rays_submit(x, y, z, push)?)
     }
 
     /// Queue `dispatch_rays` without waiting.
     pub fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.dispatch_rays(self, x, y, z, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_push(push)?;
-        let fence = self.inner.dispatch_rays_submit(x, y, z, push)?;
-        self.track(&fence);
-        Ok(Fence::new(fence, self.keep()))
+        self.device.one_shot(|l| l.dispatch_rays(self, x, y, z, push))
     }
 
     /// `dispatch_rays` as a future.

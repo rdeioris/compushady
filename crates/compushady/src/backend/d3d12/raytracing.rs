@@ -15,7 +15,6 @@ use windows::core::Interface;
 use super::resource::D3d12Resource;
 use super::{Logical, hr};
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
-use crate::copy::ResolvedCopy;
 use crate::types::{BufferDesc, HeapType};
 use crate::{Error, Result};
 
@@ -297,9 +296,6 @@ impl ResourceImpl for D3d12AccelerationStructure {
     }
     fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
         Err(Error::Value("acceleration structures are not CPU visible".into()))
-    }
-    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
-        Err(Error::Value("acceleration structures cannot be copied".into()))
     }
     fn is_acceleration_structure(&self) -> bool {
         true

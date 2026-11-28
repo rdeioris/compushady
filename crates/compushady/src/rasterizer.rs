@@ -47,12 +47,6 @@ pub struct RasterizerDesc<'a> {
     pub ccw: bool,
 }
 
-/// Wait for a synchronous call. Browsers cannot block: there the work is only queued (the queue
-/// runs it in order before any later readback), as synchronous compute dispatches do.
-fn finish(fence: Fence) -> Result<()> {
-    if cfg!(target_arch = "wasm32") { Ok(()) } else { fence.wait() }
-}
-
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
 /// vertex, first instance), the layout of `D3D12_DRAW_ARGUMENTS`, `VkDrawIndirectCommand`,
 /// `MTLDrawPrimitivesIndirectArguments` and WebGPU's `drawIndirect`.
@@ -303,12 +297,6 @@ impl Device {
 }
 
 impl Rasterizer {
-    fn track(&self, fence: &Arc<dyn crate::backend::FenceImpl>) {
-        if let Some(h) = &self.heap {
-            h.track(fence);
-        }
-    }
-
     /// Render targets and the depth target.
     pub(crate) fn targets(&self) -> (&[Arc<dyn ResourceImpl>], Option<&Arc<dyn ResourceImpl>>) {
         if self.depth {
@@ -351,7 +339,7 @@ impl Rasterizer {
     /// Run an `x * y * z` grid of amplification thread groups (or of mesh thread groups, without
     /// an amplification shader) and wait (in browsers: queue only).
     pub fn dispatch_mesh(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        finish(self.dispatch_mesh_submit(x, y, z, push)?)
+        Device::finish(self.dispatch_mesh_submit(x, y, z, push)?)
     }
 
     /// Validate a mesh dispatch (one-shot and command list).
@@ -388,13 +376,7 @@ impl Rasterizer {
 
     /// Queue a mesh dispatch without waiting.
     pub fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.dispatch_mesh(self, x, y, z, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_mesh(x, y, z, push)?;
-        let fence = self.inner.dispatch_mesh_submit(x, y, z, push)?;
-        Ok(Fence::new(fence, self.keep()))
+        self.device.one_shot(|l| l.dispatch_mesh(self, x, y, z, push))
     }
 
     /// `dispatch_mesh` as a future.
@@ -404,30 +386,12 @@ impl Rasterizer {
 
     /// Mesh dispatches with thread group counts from a GPU buffer, then wait (in browsers: queue only).
     pub fn dispatch_mesh_indirect(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
-        finish(self.dispatch_mesh_indirect_submit(indirect, push)?)
+        Device::finish(self.dispatch_mesh_indirect_submit(indirect, push)?)
     }
 
     /// Queue indirect mesh dispatches without waiting.
     pub fn dispatch_mesh_indirect_submit(&self, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.dispatch_mesh_indirect(self, indirect, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_mesh_indirect(&indirect, push)?;
-        let fence = self.inner.dispatch_mesh_indirect_submit(
-            indirect.args.backend_impl().as_ref(),
-            indirect.offset,
-            indirect.draw_count,
-            indirect.stride,
-            indirect.count.map(|(c, o)| (c.backend_impl().as_ref(), o)),
-            push,
-        )?;
-        let mut keep = self.keep();
-        keep.push(Arc::new(indirect.args.backend_impl().clone()));
-        if let Some((c, _)) = indirect.count {
-            keep.push(Arc::new(c.backend_impl().clone()));
-        }
-        Ok(Fence::new(fence, keep))
+        self.device.one_shot(|l| l.dispatch_mesh_indirect(self, indirect, push))
     }
 
     /// `dispatch_mesh_indirect` as a future.
@@ -435,31 +399,15 @@ impl Rasterizer {
         GpuFuture::from_result(self.dispatch_mesh_indirect_submit(indirect, push))
     }
 
-    fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
-        let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
-        v.extend(self.targets.iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        v.extend(self.bindings.lock().unwrap().iter().map(|(_, _, r)| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        v.extend(self._samplers.iter().map(|s| Arc::new(s.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        v
-    }
-
     /// Draw `vertex_count` vertices (a triangle list) `instance_count` times and wait (in browsers:
     /// queue only).
     pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
-        finish(self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?)
+        Device::finish(self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?)
     }
 
     /// Queue a draw without waiting.
     pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.draw(self, vertex_count, instance_count, first_vertex, first_instance, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_vertex()?;
-        self.check_push(push)?;
-        let fence = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push)?;
-        self.track(&fence);
-        Ok(Fence::new(fence, self.keep()))
+        self.device.one_shot(|l| l.draw(self, vertex_count, instance_count, first_vertex, first_instance, push))
     }
 
     /// `draw` as a future.
@@ -469,31 +417,12 @@ impl Rasterizer {
 
     /// Draw with arguments from a GPU buffer and wait (in browsers: queue only).
     pub fn draw_indirect(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
-        finish(self.draw_indirect_submit(indirect, push)?)
+        Device::finish(self.draw_indirect_submit(indirect, push)?)
     }
 
     /// Queue an indirect draw without waiting.
     pub fn draw_indirect_submit(&self, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.draw_indirect(self, indirect, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_draw_indirect(&indirect, push)?;
-        let fence = self.inner.draw_indirect_submit(
-            indirect.args.backend_impl().as_ref(),
-            indirect.offset,
-            indirect.draw_count,
-            indirect.stride,
-            indirect.count.map(|(c, o)| (c.backend_impl().as_ref(), o)),
-            push,
-        )?;
-        self.track(&fence);
-        let mut keep = self.keep();
-        keep.push(Arc::new(indirect.args.backend_impl().clone()));
-        if let Some((c, _)) = indirect.count {
-            keep.push(Arc::new(c.backend_impl().clone()));
-        }
-        Ok(Fence::new(fence, keep))
+        self.device.one_shot(|l| l.draw_indirect(self, indirect, push))
     }
 
     /// `draw_indirect` as a future.
@@ -503,18 +432,12 @@ impl Rasterizer {
 
     /// Clear the render targets to `color` and the depth target to 1.0, then wait.
     pub fn clear(&self, color: [f32; 4]) -> Result<()> {
-        finish(self.clear_submit(color)?)
+        Device::finish(self.clear_submit(color)?)
     }
 
     /// Queue a clear without waiting.
     pub fn clear_submit(&self, color: [f32; 4]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.clear(self, color))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        let fence = self.inner.clear_submit(color, 1.0)?;
-        self.track(&fence);
-        Ok(Fence::new(fence, self.keep()))
+        self.device.one_shot(|l| l.clear(self, color))
     }
 
     pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {

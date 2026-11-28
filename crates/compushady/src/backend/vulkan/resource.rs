@@ -541,9 +541,6 @@ impl ResourceImpl for VulkanResource {
         self.map(|ptr| unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), out.len()) })
     }
 
-    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
-        Err(Error::Unsupported("vulkan copies are recorded in command lists".into()))
-    }
 
     fn tiles(&self) -> TileInfo {
         self.tiles

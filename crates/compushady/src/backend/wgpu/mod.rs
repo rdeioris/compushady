@@ -5,9 +5,8 @@
 //! no sparse resources, no typed (texel) buffers, 256-byte aligned texture row pitch.
 //!
 //! In browsers (wasm32) nothing may block: devices come from [`request`], readbacks go through
-//! `read_async`, fences complete from WebGPU callbacks, and waiting on a fence only checks that
-//! the work is queued (the queue runs it in order before any later readback), so the
-//! "synchronous" dispatch/copy calls only queue work.
+//! `read_async`, fences complete from WebGPU callbacks, and the core's "synchronous" dispatch/copy
+//! calls only queue work (the queue runs it in order before any later readback).
 
 mod command_list;
 mod packed_vectors;
@@ -35,7 +34,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     pollster::block_on(f)
 }
 
-/// Browsers cannot block: waits are skipped (the queue keeps the order).
+/// Browsers cannot block: waits are skipped (the queue keeps the order) or refused.
 const WEB: bool = cfg!(target_arch = "wasm32");
 
 static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
@@ -254,10 +253,12 @@ impl FenceImpl for WgpuFence {
         WEB
     }
     fn wait(&self) -> Result<()> {
-        // Browsers cannot block: the work is queued, and the queue runs it before any later
-        // readback (which is asynchronous there). Await the fence to know it completed.
         if WEB {
-            return Ok(());
+            return if self.is_done() {
+                Ok(())
+            } else {
+                Err(Error::Unsupported("blocking on GPU work in a browser: await the fence instead".into()))
+            };
         }
         self.gpu
             .device
@@ -735,9 +736,6 @@ impl ResourceImpl for WgpuResource {
         }
     }
 
-    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
-        Err(Error::Unsupported("wgpu copies are recorded in command lists".into()))
-    }
 }
 
 /// A pending `map_async` read (browsers).

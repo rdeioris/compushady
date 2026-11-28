@@ -98,22 +98,17 @@ impl Device {
         GpuFuture::from_result(self.submit(list))
     }
 
-    /// A new command list, or `None` on a backend without command lists yet (whose one-shot
-    /// calls take their legacy path; removed in Task 9).
-    pub(crate) fn command_list_if_supported(&self) -> Result<Option<CommandList>> {
-        match self.create_command_list() {
-            Ok(list) => Ok(Some(list)),
-            Err(Error::Unsupported(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+    /// A one-shot call: `record` one operation in a new list and submit it.
+    pub(crate) fn one_shot(&self, record: impl FnOnce(&mut CommandList) -> Result<()>) -> Result<Fence> {
+        let mut list = self.create_command_list()?;
+        record(&mut list)?;
+        self.submit(list)
     }
 
-    /// A one-shot call: `record` one operation in a new list and submit it. `None` on a backend
-    /// without command lists yet (the caller takes the legacy path; removed in Task 9).
-    pub(crate) fn one_shot(&self, record: impl FnOnce(&mut CommandList) -> Result<()>) -> Result<Option<Fence>> {
-        let Some(mut list) = self.command_list_if_supported()? else { return Ok(None) };
-        record(&mut list)?;
-        self.submit(list).map(Some)
+    /// Wait for a synchronous one-shot call. Browsers cannot block: there the work is only queued
+    /// (the queue runs it in order before any later readback).
+    pub(crate) fn finish(fence: Fence) -> Result<()> {
+        if cfg!(target_arch = "wasm32") { Ok(()) } else { fence.wait() }
     }
 }
 
@@ -541,7 +536,6 @@ mod tests {
     //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
     use super::*;
     use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceInfo, SignaledFence};
-    use crate::copy::ResolvedCopy;
     use crate::{BackendKind, BufferDesc, Capabilities, ComputeDesc, DeviceInfo, HeapType, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
     use std::sync::Mutex;
 
@@ -595,9 +589,6 @@ mod tests {
         fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
             unimplemented!()
         }
-        fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
-            unimplemented!()
-        }
     }
 
     struct FakeCompute;
@@ -605,12 +596,6 @@ mod tests {
     impl ComputeImpl for FakeCompute {
         fn snapshot(&self) -> RecordedBindings {
             Arc::new(())
-        }
-        fn dispatch(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<()> {
-            unimplemented!()
-        }
-        fn dispatch_indirect(&self, _args: &dyn ResourceImpl, _offset: u64, _push: &[u8]) -> Result<()> {
-            unimplemented!()
         }
         fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
             Ok(())

@@ -440,10 +440,6 @@ impl ResourceImpl for D3d12Resource {
         })
     }
 
-    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
-        // Copies are recorded in command lists (`record_copy`).
-        Err(Error::Unsupported("one-shot copy outside a command list".into()))
-    }
 
     fn tiles(&self) -> TileInfo {
         self.tiles

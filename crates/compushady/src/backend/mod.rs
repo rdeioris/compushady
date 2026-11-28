@@ -141,9 +141,7 @@ pub trait DeviceImpl: Send + Sync {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
     }
     /// A command list recording work to submit as one unit.
-    fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
-        Err(crate::Error::Unsupported(format!("command lists on the {} backend", self.backend().name())))
-    }
+    fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>>;
     /// New textures need GPU work (an `Op::InitTexture` in a command list) before first use.
     fn needs_texture_init(&self) -> bool {
         false
@@ -355,8 +353,6 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn read_async(&self, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
         read_now(self, offset, len)
     }
-    /// Run a validated copy.
-    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()>;
     /// A texture view of one mip level (`this` is this resource, to keep it alive), to bind
     /// as an SRV, UAV or render target. Its info describes that level.
     fn mip_view(&self, _this: &Arc<dyn ResourceImpl>, _mip: u32) -> Result<Arc<dyn ResourceImpl>> {
@@ -374,11 +370,6 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
         None
     }
-    /// Queue a validated copy without waiting for it. The default runs it synchronously.
-    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
-        self.copy_to(dst, copy)?;
-        Ok(Arc::new(SignaledFence))
-    }
     fn tiles(&self) -> TileInfo {
         TileInfo::default()
     }
@@ -395,10 +386,6 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     fn is_acceleration_structure(&self) -> bool {
         false
-    }
-    /// Rebuild a TLAS from `instances` (TLAS resources only).
-    fn build_tlas(&self, _instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
-        Err(crate::Error::Value("not a TLAS".into()))
     }
 }
 
@@ -449,34 +436,13 @@ pub struct RayTracerDescImpl<'a> {
 pub trait RayTracerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
-    /// Legacy one-shot path (backends without command lists).
-    fn dispatch_rays_submit(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        Err(crate::Error::Unsupported("one-shot dispatch_rays outside a command list".into()))
-    }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
 }
 
 pub trait ComputeImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
-    /// Legacy one-shot path (backends without command lists), as the two below.
-    fn dispatch(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<()> {
-        Err(crate::Error::Unsupported("one-shot dispatch outside a command list".into()))
-    }
-    fn dispatch_indirect(&self, _args: &dyn ResourceImpl, _offset: u64, _push: &[u8]) -> Result<()> {
-        Err(crate::Error::Unsupported("one-shot dispatch outside a command list".into()))
-    }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
-    /// Queue a dispatch without waiting for it. The default runs it synchronously.
-    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.dispatch(x, y, z, push)?;
-        Ok(Arc::new(SignaledFence))
-    }
-    /// Queue an indirect dispatch without waiting for it. The default runs it synchronously.
-    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        self.dispatch_indirect(args, offset, push)?;
-        Ok(Arc::new(SignaledFence))
-    }
 }
 
 /// Targets and state of a graphics pipeline (validated by the core: same-size 2D textures,
@@ -514,47 +480,7 @@ pub struct RasterizerDescImpl<'a> {
 pub trait RasterizerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
-    /// Queue a draw of a triangle list (no vertex buffers: vertex shaders use SV_VertexID).
-    /// Legacy one-shot path (backends without command lists), as every `*_submit` below.
-    fn draw_submit(&self, _vertex_count: u32, _instance_count: u32, _first_vertex: u32, _first_instance: u32, _push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        Err(crate::Error::Unsupported("one-shot draw outside a command list".into()))
-    }
-    /// Queue a clear of the render targets to `color` and of the depth target to `depth`.
-    fn clear_submit(&self, _color: [f32; 4], _depth: f32) -> Result<Arc<dyn FenceImpl>> {
-        Err(crate::Error::Unsupported("one-shot clear outside a command list".into()))
-    }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
-    /// Queue `draw_count` draws whose arguments (4 x u32: vertex count, instance count, first
-    /// vertex, first instance) are read from `args` at `offset`, every `stride` bytes; with
-    /// `count`, the number of draws is the u32 there (no more than `draw_count`).
-    fn draw_indirect_submit(
-        &self,
-        _args: &dyn ResourceImpl,
-        _offset: u64,
-        _draw_count: u32,
-        _stride: u32,
-        _count: Option<(&dyn ResourceImpl, u64)>,
-        _push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        Err(crate::Error::Unsupported("indirect draws on this backend".into()))
-    }
-    /// Queue an `x * y * z` grid of amplification (or, without one, mesh) thread groups.
-    fn dispatch_mesh_submit(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        Err(crate::Error::Unsupported("mesh shaders on this backend".into()))
-    }
-    /// Queue `draw_count` mesh dispatches whose arguments (3 x u32: x, y, z) are read from `args`
-    /// at `offset`, every `stride` bytes; with `count`, the number is the u32 there.
-    fn dispatch_mesh_indirect_submit(
-        &self,
-        _args: &dyn ResourceImpl,
-        _offset: u64,
-        _draw_count: u32,
-        _stride: u32,
-        _count: Option<(&dyn ResourceImpl, u64)>,
-        _push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        Err(crate::Error::Unsupported("indirect mesh dispatches on this backend".into()))
-    }
 }
 
 /// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.

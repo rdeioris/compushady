@@ -35,7 +35,6 @@ impl BindingTable {
 mod tests {
     use super::*;
     use crate::backend::ResourceInfo;
-    use crate::copy::ResolvedCopy;
     use crate::types::HeapType;
     use std::any::Any;
 
@@ -52,9 +51,6 @@ mod tests {
             unimplemented!()
         }
         fn read(&self, _offset: u64, _out: &mut [u8]) -> crate::Result<()> {
-            unimplemented!()
-        }
-        fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> crate::Result<()> {
             unimplemented!()
         }
     }

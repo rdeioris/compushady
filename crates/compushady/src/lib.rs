@@ -362,25 +362,19 @@ impl Swapchain {
         // recorded as a new one, under the lock the submit holds: no other submission comes
         // between, and the device state is right whether the present succeeds or not.
         let key = tracked_key(&texture.inner);
-        if let Some(mut list) = self.device.command_list_if_supported()? {
-            list.full_barrier()?;
-            self.device.submit_with(
-                list,
-                |state, list| {
-                    for (sub, from) in state.states_of(key) {
-                        list.settle(texture, sub, from)?;
-                    }
-                    Ok(())
-                },
-                |state| state.set_common(key),
-            )?;
-            self.inner.present(texture.inner.as_ref(), x, y)
-        } else {
-            // Legacy path (backends without command lists), removed in Task 9.
-            self.inner.present(texture.inner.as_ref(), x, y)?;
-            self.device.state.lock().unwrap_or_else(|e| e.into_inner()).set_common(key);
-            Ok(())
-        }
+        let mut list = self.device.create_command_list()?;
+        list.full_barrier()?;
+        self.device.submit_with(
+            list,
+            |state, list| {
+                for (sub, from) in state.states_of(key) {
+                    list.settle(texture, sub, from)?;
+                }
+                Ok(())
+            },
+            |state| state.set_common(key),
+        )?;
+        self.inner.present(texture.inner.as_ref(), x, y)
     }
 }
 
@@ -463,14 +457,7 @@ impl Tlas {
     }
 
     pub fn build(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
-        match self.device.one_shot(|l| l.build_tlas(self, instances))? {
-            Some(fence) => fence.wait(),
-            // Legacy path (backends without command lists), removed in Task 9.
-            None => {
-                let list = self.instances_impl(instances)?;
-                self.resource.inner.build_tlas(&list)
-            }
-        }
+        Device::finish(self.device.one_shot(|l| l.build_tlas(self, instances))?)
     }
 
     /// Check `instances` and convert them for the backend (one-shot and command list builds).
@@ -490,14 +477,11 @@ impl Device {
         if geometry.is_empty() {
             return Err(Error::Value("a BLAS needs at least one geometry".into()));
         }
-        // Backends with command lists create the BLAS unbuilt, and a list builds it; the others
-        // build it at creation (legacy, removed in Task 9).
-        let list = self.command_list_if_supported()?;
+        // The BLAS is created unbuilt, and a list builds it.
+        let mut list = self.create_command_list()?;
         let blas = self.new_blas(self.inner.create_blas(&blas_geometry_impl(geometry))?);
-        if let Some(mut list) = list {
-            list.build_blas(&blas, geometry)?;
-            self.submit(list)?.wait()?;
-        }
+        list.build_blas(&blas, geometry)?;
+        Device::finish(self.submit(list)?)?;
         Ok(blas)
     }
 
@@ -699,14 +683,7 @@ impl Resource {
 
     /// GPU copy to another resource (buffer↔buffer, buffer↔texture, texture↔texture).
     pub fn copy_to(&self, dst: &Resource, region: &CopyRegion) -> Result<()> {
-        match self.device.one_shot(|l| l.copy(self, dst, region))? {
-            Some(fence) => fence.wait(),
-            // Legacy path (backends without command lists), removed in Task 9.
-            None => {
-                let resolved = self.check_copy(dst, region)?;
-                self.inner.copy_to(dst.inner.as_ref(), &resolved)
-            }
-        }
+        Device::finish(self.device.one_shot(|l| l.copy(self, dst, region))?)
     }
 
     /// Validate a copy to `dst` (one-shot and command list copies).
@@ -723,13 +700,7 @@ impl Resource {
     /// Queue a GPU copy without waiting: the returned [`Fence`] completes when it is done
     /// (and keeps both resources alive until then).
     pub fn copy_to_submit(&self, dst: &Resource, region: &CopyRegion) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.copy(self, dst, region))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        let resolved = self.check_copy(dst, region)?;
-        let fence = self.inner.copy_to_submit(dst.inner.as_ref(), &resolved)?;
-        Ok(Fence::new(fence, vec![keep(self.inner.clone()), keep(dst.inner.clone())]))
+        self.device.one_shot(|l| l.copy(self, dst, region))
     }
 
     /// `copy_to` as a future (works with any async runtime).
@@ -896,12 +867,6 @@ pub struct Compute {
 }
 
 impl Compute {
-    fn track(&self, fence: &Arc<dyn backend::FenceImpl>) {
-        if let Some(h) = &self.heap {
-            h.track(fence);
-        }
-    }
-
     fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!(
@@ -915,14 +880,7 @@ impl Compute {
 
     /// Run the shader on an `x * y * z` grid of thread groups and wait for completion.
     pub fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        match self.device.one_shot(|l| l.dispatch(self, x, y, z, push))? {
-            Some(fence) => fence.wait(),
-            // Legacy path (backends without command lists), removed in Task 9.
-            None => {
-                self.check_push(push)?;
-                self.inner.dispatch(x, y, z, push)
-            }
-        }
+        Device::finish(self.device.one_shot(|l| l.dispatch(self, x, y, z, push))?)
     }
 
     fn check_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
@@ -941,26 +899,12 @@ impl Compute {
 
     /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
     pub fn dispatch_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
-        match self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))? {
-            Some(fence) => fence.wait(),
-            // Legacy path (backends without command lists), removed in Task 9.
-            None => {
-                self.check_indirect(args, offset, push)?;
-                self.inner.dispatch_indirect(args.inner.as_ref(), offset, push)
-            }
-        }
+        Device::finish(self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))?)
     }
 
     /// Queue a dispatch without waiting: the returned [`Fence`] completes when the GPU is done.
     pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.dispatch(self, x, y, z, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_push(push)?;
-        let fence = self.inner.dispatch_submit(x, y, z, push)?;
-        self.track(&fence);
-        Ok(Fence::new(fence, self.keep()))
+        self.device.one_shot(|l| l.dispatch(self, x, y, z, push))
     }
 
     /// `dispatch` as a future (works with any async runtime).
@@ -970,29 +914,12 @@ impl Compute {
 
     /// Queue an indirect dispatch without waiting.
     pub fn dispatch_indirect_submit(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<Fence> {
-        if let Some(fence) = self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))? {
-            return Ok(fence);
-        }
-        // Legacy path (backends without command lists), removed in Task 9.
-        self.check_indirect(args, offset, push)?;
-        let fence = self.inner.dispatch_indirect_submit(args.inner.as_ref(), offset, push)?;
-        self.track(&fence);
-        let mut keep_list = self.keep();
-        keep_list.push(keep(args.inner.clone()));
-        Ok(Fence::new(fence, keep_list))
+        self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))
     }
 
     /// `dispatch_indirect` as a future.
     pub fn dispatch_indirect_async(&self, args: &Resource, offset: u64, push: &[u8]) -> GpuFuture {
         GpuFuture::from_result(self.dispatch_indirect_submit(args, offset, push))
-    }
-
-    /// The pipeline and everything bound to it, kept alive by a pending fence.
-    fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
-        let mut v = vec![keep(self.inner.clone())];
-        v.extend(self.bindings.lock().unwrap().iter().map(|(_, _, r)| keep(r.clone())));
-        v.extend(self._samplers.iter().map(|s| keep(s.clone())));
-        v
     }
 
     pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {
@@ -1020,6 +947,3 @@ impl Compute {
     }
 }
 
-fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Arc<dyn std::any::Any + Send + Sync> {
-    Arc::new(a)
-}

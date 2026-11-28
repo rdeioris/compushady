@@ -298,9 +298,6 @@ impl ResourceImpl for MetalResource {
         Ok(())
     }
 
-    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
-        Err(Error::Unsupported("metal copies are recorded in command lists".into()))
-    }
 
     fn is_view(&self) -> bool {
         self.view_of.is_some()
