@@ -1,6 +1,6 @@
 # Acceleration structures on command lists
 
-Status: design, awaiting approval. This is step 4 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1, command lists (`2026-11-28-command-lists-design.md`). Steps 2 and 3 (render passes; formats, views and samplers) don't depend on it.
+Status: approved by the user 2026-11-28. This is step 4 of the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1, command lists (`2026-11-28-command-lists-design.md`). Steps 2 and 3 (render passes; formats, views and samplers) don't depend on it.
 
 ## 1. Problem
 
