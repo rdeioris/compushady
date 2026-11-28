@@ -1,6 +1,6 @@
 {
   "name": "compushady",
-  "version": "1.0.0-alpha.2",
+  "version": "1.0.0-alpha.3",
   "description": "GPU compute in the browser (WebGPU) with compushady's tiny API: buffers, textures, WGSL/GLSL compute shaders, canvas swapchains",
   "type": "module",
   "main": "./compushady.js",

@@ -15,7 +15,7 @@ Join the Discord server for support: https://discord.gg/2WvdpkYXHW
 
 ```toml
 [dependencies]
-compushady = "1.0.0-alpha.2"
+compushady = "1.0.0-alpha.3"
 ```
 
 The version must be written in full: Cargo never picks a pre-release on its own. On Windows,
@@ -245,7 +245,7 @@ Binding by name (`ComputeDesc::named`) avoids all of this.
 To keep only what you need, turn off the defaults:
 
 ```toml
-compushady = { version = "1.0.0-alpha.2", default-features = false, features = ["vulkan", "naga"] }
+compushady = { version = "1.0.0-alpha.3", default-features = false, features = ["vulkan", "naga"] }
 ```
 
 ## Environment variables

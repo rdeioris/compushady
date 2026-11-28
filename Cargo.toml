@@ -5,7 +5,7 @@ members = ["crates/compushady", "crates/compushady-capi", "crates/compushady-was
 default-members = ["crates/compushady", "crates/compushady-capi", "crates/compushady-wasm", "examples/android-mandelbrot"]
 
 [workspace.package]
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -14,7 +14,7 @@ repository = "https://github.com/rdeioris/compushady"
 homepage = "https://github.com/rdeioris/compushady"
 
 [workspace.dependencies]
-compushady = { path = "crates/compushady", version = "1.0.0-alpha.2", default-features = false }
+compushady = { path = "crates/compushady", version = "1.0.0-alpha.3", default-features = false }
 # Same majors as shadewire, so naga modules and wgpu types are shared.
 naga = { version = "30", features = ["wgsl-in", "glsl-in", "spv-in", "spv-out", "hlsl-out", "msl-out", "wgsl-out"] }
 wgpu = { version = "30", default-features = false }

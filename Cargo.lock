@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "compushady"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 dependencies = [
  "ash",
  "ash-window",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "compushady-android-mandelbrot"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -388,14 +388,14 @@ dependencies = [
 
 [[package]]
 name = "compushady-capi"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 dependencies = [
  "compushady",
 ]
 
 [[package]]
 name = "compushady-red-screen"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 dependencies = [
  "compushady",
  "glfw",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "compushady-wasm"
-version = "1.0.0-alpha.2"
+version = "1.0.0-alpha.3"
 dependencies = [
  "compushady",
  "js-sys",
