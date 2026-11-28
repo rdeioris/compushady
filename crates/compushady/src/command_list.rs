@@ -459,6 +459,23 @@ impl CommandList {
         Ok(())
     }
 
+    /// Return `sub` of `r`, left in `from` by the submitted lists, to the state of a new
+    /// resource before the present path reads it (see `CommandListImpl::settle`).
+    pub(crate) fn settle(&mut self, r: &Resource, sub: Sub, from: State) -> Result<()> {
+        self.usable()?;
+        self.check_device(&r.device)?;
+        let target = match r.inner.view_of() {
+            Some((parent, _)) => parent.clone(),
+            None => r.inner.clone(),
+        };
+        let result = self.inner.settle(target.as_ref(), sub, from);
+        self.resources.entry(resource_key(&target)).or_insert(target);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
     /// Build `blas` from `geometry` (the build at `Device::create_blas`). Takes the core handle,
     /// which exists only once the BLAS is tracked (see `Device::track`).
     pub(crate) fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>]) -> Result<()> {

@@ -230,6 +230,13 @@ pub trait CommandListImpl: Send {
     fn debug_barrier_count(&self) -> usize {
         0
     }
+    /// Return `sub` of `resource`, which the submitted lists left in `from`, to the state of a
+    /// new resource before a submission the tracker does not see (the present path). Only state
+    /// based backends whose states persist across submissions need it (D3D12: COMMON).
+    #[allow(private_interfaces)]
+    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: crate::tracker::Sub, _from: crate::tracker::State) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Geometry of a bottom level acceleration structure (buffers in GPU memory).

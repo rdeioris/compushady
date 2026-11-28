@@ -1,17 +1,18 @@
 use std::any::Any;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::raytracing::D3d12AccelerationStructure;
-use super::resource::{D3d12Resource, transition};
-use super::{D3d12Fence, Logical, hr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, FenceImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use super::resource::D3d12Resource;
+use super::{Logical, hr};
+use crate::backend::{ComputeDescImpl, ComputeImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -119,8 +120,11 @@ pub struct D3d12Compute {
     logical: Arc<Logical>,
     root_signature: ID3D12RootSignature,
     pipeline: Pipeline,
-    resources_heap: Option<ID3D12DescriptorHeap>,
-    samplers_heap: Option<ID3D12DescriptorHeap>,
+    /// CPU-only copy of the resource descriptors, kept in sync on every bind: new binding
+    /// versions copy from it (shader-visible heaps cannot be a copy source).
+    staging: Option<ID3D12DescriptorHeap>,
+    /// The binding version later commands use (spec §4.2).
+    bindings: Mutex<Arc<D3d12BindingVersion>>,
     push_slot: u32,
     push_size: u32,
     bindless: u32,
@@ -128,13 +132,43 @@ pub struct D3d12Compute {
     counts: [u32; 3],
     /// Buffer view kinds declared by the shader.
     declared: Vec<(BindingClass, u32, u32, Declared)>,
-    /// Bound textures that need explicit transitions: (class, index, resource).
-    explicit: Mutex<Vec<(BindingClass, u32, ID3D12Resource)>>,
     /// Render and depth targets of a graphics pipeline (Rasterizer).
     graphics: Option<Graphics>,
-    /// The resource and sampler heaps of an application DescriptorHeap the pipeline reads from
-    /// (set on the command list instead of the pipeline's own heaps).
-    global_heaps: Option<[ID3D12DescriptorHeap; 2]>,
+}
+
+/// One version of a pipeline's bindings (spec §4.2): its shader-visible descriptor heaps,
+/// frozen once a command list recorded them. A `bind` while a list holds the version, or while
+/// submitted work uses it, makes a new one.
+pub(crate) struct D3d12BindingVersion {
+    logical: Arc<Logical>,
+    resources: Option<ID3D12DescriptorHeap>,
+    samplers: Option<ID3D12DescriptorHeap>,
+    /// The heaps of an application DescriptorHeap (shaders index them directly: no tables).
+    global: bool,
+    /// Fence value of the last submitted work using the heaps.
+    last_use: AtomicU64,
+}
+
+unsafe impl Send for D3d12BindingVersion {}
+unsafe impl Sync for D3d12BindingVersion {}
+
+impl D3d12BindingVersion {
+    /// Submitted work reading the heaps completes at fence value `value`.
+    pub fn used_until(&self, value: u64) {
+        self.last_use.fetch_max(value, Ordering::AcqRel);
+    }
+
+    fn busy(&self) -> bool {
+        !self.logical.value_done(self.last_use.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for D3d12BindingVersion {
+    fn drop(&mut self) {
+        // The GPU may still read the heaps (a fence dropped unwaited): free them after it.
+        let heaps = [self.resources.take(), self.samplers.take()].into_iter().flatten().filter_map(|h| h.cast::<IUnknown>().ok());
+        self.logical.defer(*self.last_use.get_mut(), heaps);
+    }
 }
 
 enum Pipeline {
@@ -156,7 +190,8 @@ struct Graphics {
     rtv_heap: Option<ID3D12DescriptorHeap>,
     dsv_heap: Option<ID3D12DescriptorHeap>,
     rtv: Vec<ID3D12Resource>,
-    dsv: Option<ID3D12Resource>,
+    /// Kept alive with the views of it.
+    _dsv: Option<ID3D12Resource>,
     width: u32,
     height: u32,
 }
@@ -285,7 +320,7 @@ impl D3d12Compute {
             rtv_heap,
             dsv_heap,
             rtv: rtv.iter().map(|r| r.resource.clone()).collect(),
-            dsv: dsv.map(|r| r.resource.clone()),
+            _dsv: dsv.map(|r| r.resource.clone()),
             width: tex.width,
             height: tex.height,
         };
@@ -626,20 +661,10 @@ impl D3d12Compute {
         let root_signature: ID3D12RootSignature = unsafe { d.CreateRootSignature(0, bytes) }.map_err(hr("Unable to create Root Signature"))?;
 
         let total: u32 = counts.iter().sum();
-        let resources_heap: Option<ID3D12DescriptorHeap> = if total > 0 {
-            Some(
-                unsafe {
-                    d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: total,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-                }
-                .map_err(hr("Unable to create Descriptor Heap"))?,
-            )
+        let (resources_heap, staging) = if total > 0 {
+            (Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?), Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?))
         } else {
-            None
+            (None, None)
         };
         let samplers_heap: Option<ID3D12DescriptorHeap> = if !desc.samplers.is_empty() {
             let heap: ID3D12DescriptorHeap = unsafe {
@@ -664,20 +689,24 @@ impl D3d12Compute {
 
         let pipeline = pipeline(d, &root_signature)?;
 
+        let version = match global_heaps {
+            Some([resources, samplers]) => {
+                D3d12BindingVersion { logical: logical.clone(), resources: Some(resources), samplers: Some(samplers), global: true, last_use: AtomicU64::new(0) }
+            }
+            None => D3d12BindingVersion { logical: logical.clone(), resources: resources_heap, samplers: samplers_heap, global: false, last_use: AtomicU64::new(0) },
+        };
         let compute = Self {
             logical: logical.clone(),
             root_signature,
             pipeline,
-            resources_heap,
-            samplers_heap,
+            staging,
+            bindings: Mutex::new(Arc::new(version)),
             push_slot,
             push_size: desc.push_size,
             bindless: desc.bindless,
             counts,
             declared: shaders.iter().flat_map(|s| dxil_bindings(&s.code)).collect(),
-            explicit: Mutex::new(Vec::new()),
             graphics,
-            global_heaps,
         };
         for (i, r) in cbv.iter().enumerate() {
             compute.write_view(BindingClass::Cbv, i as u32, r)?;
@@ -691,6 +720,48 @@ impl D3d12Compute {
         Ok(compute)
     }
 
+    /// The current binding version, ready to be written: when a command list holds it or
+    /// submitted work still uses it, a copy of it becomes the current one (copy on write).
+    fn writable(&self) -> Result<MutexGuard<'_, Arc<D3d12BindingVersion>>> {
+        let mut current = self.bindings.lock().unwrap();
+        if Arc::strong_count(&current) > 1 || current.busy() {
+            let Some(staging) = &self.staging else { return Err(Error::Value("this pipeline has no bindings to change".into())) };
+            let total: u32 = self.counts.iter().sum();
+            let heap = resource_heap(&self.logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+            unsafe {
+                self.logical.device.CopyDescriptorsSimple(
+                    total,
+                    heap.GetCPUDescriptorHandleForHeapStart(),
+                    staging.GetCPUDescriptorHandleForHeapStart(),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                )
+            };
+            *current = Arc::new(D3d12BindingVersion {
+                logical: self.logical.clone(),
+                resources: Some(heap),
+                samplers: current.samplers.clone(),
+                global: false,
+                last_use: AtomicU64::new(0),
+            });
+        }
+        Ok(current)
+    }
+
+    /// Write the descriptor at `slot` of the resource heap with `create` (into the staging heap,
+    /// then copied into the current version).
+    fn write_slot(&self, slot: u32, create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<()>) -> Result<()> {
+        let current = self.writable()?;
+        let (Some(staging), Some(heap)) = (&self.staging, &current.resources) else {
+            return Err(Error::Value("this pipeline has no bindings to change".into()));
+        };
+        let offset = (slot * self.logical.cbv_srv_uav_increment) as usize;
+        let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { staging.GetCPUDescriptorHandleForHeapStart() }.ptr + offset };
+        create(src)?;
+        let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + offset };
+        unsafe { self.logical.device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        Ok(())
+    }
+
     /// A view of any resource: acceleration structures (TLAS, SRV only) or buffers/textures.
     fn write_any(&self, class: BindingClass, index: u32, r: &Arc<dyn ResourceImpl>) -> Result<()> {
         let Some(accel) = r.as_any().downcast_ref::<D3d12AccelerationStructure>() else {
@@ -702,23 +773,13 @@ impl D3d12Compute {
         if index >= self.counts[1] {
             return Err(Error::Value(format!("Invalid bind index {index} (max: {})", self.counts[1] as i64 - 1)));
         }
-        self.explicit.lock().unwrap().retain(|(c, i, _)| !(*c == class && *i == index));
-        let heap = self.resources_heap.as_ref().unwrap();
-        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + ((self.counts[0] + index) * self.logical.cbv_srv_uav_increment) as usize,
-        };
-        create_accel_view(&self.logical, accel, handle);
-        Ok(())
+        self.write_slot(self.counts[0] + index, |handle| {
+            create_accel_view(&self.logical, accel, handle);
+            Ok(())
+        })
     }
 
     fn write_view(&self, class: BindingClass, index: u32, r: &D3d12Resource) -> Result<()> {
-        {
-            let mut explicit = self.explicit.lock().unwrap();
-            explicit.retain(|(c, i, _)| !(*c == class && *i == index));
-            if r.explicit_states && class != BindingClass::Cbv {
-                explicit.push((class, index, r.resource.clone()));
-            }
-        }
         let (slot, offset) = match class {
             BindingClass::Cbv => (0, 0),
             BindingClass::Srv => (1, self.counts[0]),
@@ -728,11 +789,8 @@ impl D3d12Compute {
         if index >= self.counts[slot] {
             return Err(Error::Value(format!("Invalid bind index {index} (max: {})", self.counts[slot] as i64 - 1)));
         }
-        let heap = self.resources_heap.as_ref().unwrap();
-        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + ((offset + index) * self.logical.cbv_srv_uav_increment) as usize,
-        };
-        create_view(&self.logical, class, r, self.declared_kind(class, index), handle)
+        let declared = self.declared_kind(class, index);
+        self.write_slot(offset + index, |handle| create_view(&self.logical, class, r, declared, handle))
     }
 
     fn declared_kind(&self, class: BindingClass, index: u32) -> Option<Declared> {
@@ -742,27 +800,18 @@ impl D3d12Compute {
         self.declared.iter().find(|(c, lo, hi, _)| *c == class && index >= *lo && index <= *hi).map(|d| d.3)
     }
 
-    fn record(&self, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
+    /// The current binding version (what a command list records).
+    fn snapshot_bindings(&self) -> crate::backend::RecordedBindings {
+        self.bindings.lock().unwrap().clone()
+    }
+
+    /// Record the state, bindings (`version`) and push constants of this pipeline into `list`,
+    /// then the work itself with `f`. Resource states are the command list's business.
+    pub(crate) fn record_into(&self, list: &ID3D12GraphicsCommandList, version: &D3d12BindingVersion, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
         if push.len() as u32 > self.push_size.next_multiple_of(4) {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
-        let explicit = self.explicit.lock().unwrap().clone();
-        let srv_state = if self.graphics.is_some() { D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
-        let state = |c: BindingClass| if c == BindingClass::Uav { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { srv_state };
-        let mut before: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, D3D12_RESOURCE_STATE_COMMON, state(*c))).collect();
-        let mut after: Vec<_> = explicit.iter().map(|(c, _, r)| transition(r, state(*c), D3D12_RESOURCE_STATE_COMMON)).collect();
-        if let Some(g) = &self.graphics {
-            let targets = g.rtv.iter().map(|r| (r, D3D12_RESOURCE_STATE_RENDER_TARGET)).chain(g.dsv.iter().map(|r| (r, D3D12_RESOURCE_STATE_DEPTH_WRITE)));
-            for (r, s) in targets {
-                before.push(transition(r, D3D12_RESOURCE_STATE_COMMON, s));
-                after.push(transition(r, s, D3D12_RESOURCE_STATE_COMMON));
-            }
-        }
-        let graphics = self.graphics.as_ref();
-        self.logical.submit_async(|list| unsafe {
-            if !before.is_empty() {
-                list.ResourceBarrier(&before);
-            }
+        unsafe {
             match &self.pipeline {
                 Pipeline::State(p) => list.SetPipelineState(p),
                 Pipeline::RayTracing { state, .. } => {
@@ -770,52 +819,83 @@ impl D3d12Compute {
                     list4.SetPipelineState1(state);
                 }
             }
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = match &self.global_heaps {
-                Some([resources, samplers]) => vec![Some(resources.clone()), Some(samplers.clone())],
-                None => [&self.resources_heap, &self.samplers_heap].into_iter().filter_map(|h| h.clone().map(Some)).collect(),
-            };
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = [&version.resources, &version.samplers].into_iter().filter_map(|h| h.clone().map(Some)).collect();
             if !heaps.is_empty() {
                 list.SetDescriptorHeaps(&heaps);
             }
-            if let Some(g) = graphics {
+            // Pipelines on an application DescriptorHeap index it directly: no tables.
+            let tables: Vec<D3D12_GPU_DESCRIPTOR_HANDLE> =
+                if version.global { Vec::new() } else { heaps.iter().flatten().map(|h| h.GetGPUDescriptorHandleForHeapStart()).collect() };
+            if let Some(g) = &self.graphics {
                 list.SetGraphicsRootSignature(&self.root_signature);
-                let mut param = 0;
-                for heap in [&self.resources_heap, &self.samplers_heap].into_iter().flatten() {
-                    list.SetGraphicsRootDescriptorTable(param, heap.GetGPUDescriptorHandleForHeapStart());
-                    param += 1;
+                for (param, table) in tables.iter().enumerate() {
+                    list.SetGraphicsRootDescriptorTable(param as u32, *table);
                 }
                 if !push.is_empty() {
                     list.SetGraphicsRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
                 }
                 let rtvs = g.rtv_handles(&self.logical);
                 let dsv = g.dsv_handle();
-                list.OMSetRenderTargets(
-                    rtvs.len() as u32,
-                    if rtvs.is_empty() { None } else { Some(rtvs.as_ptr()) },
-                    false,
-                    dsv.as_ref().map(|h| h as *const _),
-                );
+                list.OMSetRenderTargets(rtvs.len() as u32, if rtvs.is_empty() { None } else { Some(rtvs.as_ptr()) }, false, dsv.as_ref().map(|h| h as *const _));
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: g.width as f32, Height: g.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
                 list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: g.width as i32, bottom: g.height as i32 }]);
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             } else {
                 list.SetComputeRootSignature(&self.root_signature);
-                let mut param = 0;
-                for heap in [&self.resources_heap, &self.samplers_heap].into_iter().flatten() {
-                    list.SetComputeRootDescriptorTable(param, heap.GetGPUDescriptorHandleForHeapStart());
-                    param += 1;
+                for (param, table) in tables.iter().enumerate() {
+                    list.SetComputeRootDescriptorTable(param as u32, *table);
                 }
                 if !push.is_empty() {
                     list.SetComputeRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
                 }
             }
-            f(list);
-            if !after.is_empty() {
-                list.ResourceBarrier(&after);
+        }
+        f(list);
+        Ok(())
+    }
+
+    /// Clear the render targets to `color` and the depth target to `depth`. Each view covers
+    /// its mip over every array layer (as the one-shot clear always did).
+    pub(crate) fn record_clear(&self, list: &ID3D12GraphicsCommandList, color: [f32; 4], depth: f32) -> Result<()> {
+        let g = self.graphics.as_ref().ok_or_else(|| Error::Value("clear needs a Rasterizer".into()))?;
+        unsafe {
+            for h in g.rtv_handles(&self.logical) {
+                list.ClearRenderTargetView(h, &color, None);
             }
-            Ok(())
+            if let Some(h) = g.dsv_handle() {
+                list.ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// The `DispatchRays` arguments of a ray tracing pipeline for an `size` grid.
+    pub(crate) fn dispatch_rays_desc(&self, [x, y, z]: [u32; 3]) -> Result<D3D12_DISPATCH_RAYS_DESC> {
+        let Pipeline::RayTracing { table, miss, hit, callable, .. } = &self.pipeline else {
+            return Err(Error::Value("dispatch_rays needs a RayTracer".into()));
+        };
+        let base = unsafe { table.GetGPUVirtualAddress() };
+        let range = |(offset, size): (u64, u64)| D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+            StartAddress: if size > 0 { base + offset } else { 0 },
+            SizeInBytes: size,
+            StrideInBytes: RECORD,
+        };
+        Ok(D3D12_DISPATCH_RAYS_DESC {
+            RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: base, SizeInBytes: RECORD },
+            MissShaderTable: range(*miss),
+            HitGroupTable: range(*hit),
+            CallableShaderTable: range(*callable),
+            Width: x,
+            Height: y,
+            Depth: z,
         })
     }
+}
+
+/// A CBV/SRV/UAV descriptor heap of `count` descriptors.
+fn resource_heap(logical: &Logical, count: u32, flags: D3D12_DESCRIPTOR_HEAP_FLAGS) -> Result<ID3D12DescriptorHeap> {
+    unsafe { logical.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: count, Flags: flags, NodeMask: 0 }) }
+        .map_err(hr("Unable to create Descriptor Heap"))
 }
 
 /// Create the view of `r` as `class` at `handle` (any CBV/SRV/UAV descriptor heap). `declared`
@@ -941,153 +1021,28 @@ fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<De
 
 impl ComputeImpl for D3d12Compute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
+        self.snapshot_bindings()
     }
-    fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
-        self.dispatch_submit(x, y, z, push)?.wait()
-    }
-
-    fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let value = self.record(push, |list| unsafe { list.Dispatch(x, y, z) })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
-    fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
-        self.dispatch_indirect_submit(args, offset, push)?.wait()
-    }
-
-    fn dispatch_indirect_submit(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let r = args.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?;
-        if !r.is_buffer() {
-            return Err(Error::Value("Expected a Buffer object".into()));
-        }
-        let value = self.record(push, |list| unsafe { list.ExecuteIndirect(&self.logical.dispatch_signature, 1, &r.resource, offset, None, 0) })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        let _ = self.bindless;
         self.write_any(class, index, resource)
     }
 }
 
 impl RayTracerImpl for D3d12Compute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
+        self.snapshot_bindings()
     }
-    fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let Pipeline::RayTracing { table, miss, hit, callable, .. } = &self.pipeline else { unreachable!() };
-        let base = unsafe { table.GetGPUVirtualAddress() };
-        let desc = D3D12_DISPATCH_RAYS_DESC {
-            RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: base, SizeInBytes: RECORD },
-            MissShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE { StartAddress: if miss.1 > 0 { base + miss.0 } else { 0 }, SizeInBytes: miss.1, StrideInBytes: RECORD },
-            HitGroupTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE { StartAddress: if hit.1 > 0 { base + hit.0 } else { 0 }, SizeInBytes: hit.1, StrideInBytes: RECORD },
-            CallableShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
-                StartAddress: if callable.1 > 0 { base + callable.0 } else { 0 },
-                SizeInBytes: callable.1,
-                StrideInBytes: RECORD,
-            },
-            Width: x,
-            Height: y,
-            Depth: z,
-        };
-        let value = self.record(push, |list| unsafe {
-            if let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() {
-                list4.DispatchRays(&desc);
-            }
-        })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        self.write_view(class, index, as_d3d12(resource)?)
+        self.write_any(class, index, resource)
     }
 }
 
 impl RasterizerImpl for D3d12Compute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        std::sync::Arc::new(())
+        self.snapshot_bindings()
     }
-    fn draw_indirect_submit(
-        &self,
-        args: &dyn ResourceImpl,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-        count: Option<(&dyn ResourceImpl, u64)>,
-        push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        let as_buffer = |r: &dyn ResourceImpl| -> Result<ID3D12Resource> {
-            Ok(r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?.resource.clone())
-        };
-        let args = as_buffer(args)?;
-        let count = count.map(|(c, o)| as_buffer(c).map(|c| (c, o))).transpose()?;
-        let signature = self.logical.draw_signature(stride)?;
-        let value = self.record(push, |list| unsafe {
-            match &count {
-                Some((c, o)) => list.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
-                None => list.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
-            }
-        })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
-    fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let value = self.record(push, |list| unsafe { list.DrawInstanced(vertex_count, instance_count, first_vertex, first_instance) })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
-    fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
-        let value = self.record(push, |list| {
-            // Mesh pipelines exist only on devices whose command lists are ID3D12GraphicsCommandList6.
-            if let Ok(list6) = list.cast::<ID3D12GraphicsCommandList6>() {
-                unsafe { list6.DispatchMesh(x, y, z) };
-            }
-        })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
-    fn dispatch_mesh_indirect_submit(
-        &self,
-        args: &dyn ResourceImpl,
-        offset: u64,
-        draw_count: u32,
-        stride: u32,
-        count: Option<(&dyn ResourceImpl, u64)>,
-        push: &[u8],
-    ) -> Result<Arc<dyn FenceImpl>> {
-        let as_buffer = |r: &dyn ResourceImpl| -> Result<ID3D12Resource> {
-            Ok(r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?.resource.clone())
-        };
-        let args = as_buffer(args)?;
-        let count = count.map(|(c, o)| as_buffer(c).map(|c| (c, o))).transpose()?;
-        let signature = self.logical.dispatch_mesh_signature(stride)?;
-        let value = self.record(push, |list| unsafe {
-            match &count {
-                Some((c, o)) => list.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
-                None => list.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
-            }
-        })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
-    fn clear_submit(&self, color: [f32; 4], depth: f32) -> Result<Arc<dyn FenceImpl>> {
-        let g = self.graphics.as_ref().unwrap();
-        let rtvs = g.rtv_handles(&self.logical);
-        let dsv = g.dsv_handle();
-        let value = self.record(&[], |list| unsafe {
-            for h in &rtvs {
-                list.ClearRenderTargetView(*h, &color, None);
-            }
-            if let Some(h) = dsv {
-                list.ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None);
-            }
-        })?;
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value }))
-    }
-
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-        self.write_view(class, index, as_d3d12(resource)?)
+        self.write_any(class, index, resource)
     }
 }
 

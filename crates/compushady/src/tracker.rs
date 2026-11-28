@@ -493,6 +493,16 @@ impl DeviceState {
         self.states.entry(key).or_insert(Entry::Whole(State::COMMON)).dirty();
     }
 
+    /// The state submitted lists left `key` in, whole or per mip (empty for a resource no list
+    /// has used: a new one).
+    pub fn states_of(&self, key: ResourceKey) -> Vec<(Sub, State)> {
+        match self.states.get(&key) {
+            None => Vec::new(),
+            Some(Entry::Whole(s)) => vec![(Sub::Whole, *s)],
+            Some(Entry::Mips(v)) => v.iter().enumerate().map(|(m, s)| (Sub::Mip(m as u32), *s)).collect(),
+        }
+    }
+
     pub fn set_common(&mut self, key: ResourceKey) {
         self.states.insert(key, Entry::Whole(State::COMMON));
     }

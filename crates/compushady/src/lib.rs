@@ -357,9 +357,14 @@ impl Swapchain {
             return Err(Error::Value("Expected a Texture2D object".into()));
         }
         // The present path (swapchain or KMS) reads the texture with a submission of its own,
-        // whatever state the lists left it in: a list with only a full barrier settles it.
+        // whatever state the lists left it in: a list with only a full barrier settles it (and,
+        // on D3D12, returns it to COMMON).
         if let Some(mut list) = self.device.command_list_if_supported()? {
             list.full_barrier()?;
+            let states = self.device.state.lock().unwrap_or_else(|e| e.into_inner()).states_of(tracked_key(&texture.inner));
+            for (sub, from) in states {
+                list.settle(texture, sub, from)?;
+            }
             self.device.submit(list)?;
         }
         self.inner.present(texture.inner.as_ref(), x, y)?;

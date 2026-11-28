@@ -22,9 +22,12 @@ fn devices() -> Vec<Device> {
         .collect()
 }
 
-/// Fails on synchronization hazards reported by the validation layers (debug devices only).
+/// Fails on synchronization hazards reported by the validation layers (debug devices only):
+/// Vulkan's synchronization validation, and D3D12 errors (resource states included, checked by
+/// GPU-based validation too) and any message about a resource barrier.
 fn no_hazards(device: &Device) {
-    let hazards: Vec<String> = device.debug_messages().into_iter().filter(|m| m.contains("SYNC-HAZARD")).collect();
+    let hazard = |m: &str| m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER");
+    let hazards: Vec<String> = device.debug_messages().into_iter().filter(|m| hazard(m)).collect();
     assert!(hazards.is_empty(), "{:?}: {hazards:#?}", device.backend());
 }
 

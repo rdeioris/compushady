@@ -67,7 +67,7 @@ pub struct D3d12Resource {
     info: ResourceInfo,
     tiles: TileInfo,
     /// Textures without simultaneous access (sparse, depth) do not decay to COMMON after a
-    /// submission: they get explicit COMMON <-> X transitions around every use.
+    /// submission: their state persists from one command list to the next.
     pub(crate) explicit_states: bool,
     /// Heaps this resource is (partially) placed in, kept alive.
     heaps: Mutex<Vec<Arc<dyn HeapImpl>>>,
@@ -440,36 +440,9 @@ impl ResourceImpl for D3d12Resource {
         })
     }
 
-    fn copy_to(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<()> {
-        self.copy_to_submit(dst, copy)?.wait()
-    }
-
-    fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn crate::backend::FenceImpl>> {
-        let dst = dst.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?;
-        let copy = *copy;
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        let same = self.resource == dst.resource;
-        if self.explicit_states {
-            let state = if same { D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_COPY_SOURCE };
-            before.push(transition(&self.resource, D3D12_RESOURCE_STATE_COMMON, state));
-            after.push(transition(&self.resource, state, D3D12_RESOURCE_STATE_COMMON));
-        }
-        if dst.explicit_states && !same {
-            before.push(transition(&dst.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
-            after.push(transition(&dst.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
-        }
-        let value = self.logical.submit_async(|list| unsafe {
-            if !before.is_empty() {
-                list.ResourceBarrier(&before);
-            }
-            self.record_copy(list, dst, copy);
-            if !after.is_empty() {
-                list.ResourceBarrier(&after);
-            }
-            Ok(())
-        })?;
-        Ok(Arc::new(super::D3d12Fence { logical: self.logical.clone(), value }))
+    fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
+        // Copies are recorded in command lists (`record_copy`).
+        Err(Error::Unsupported("one-shot copy outside a command list".into()))
     }
 
     fn tiles(&self) -> TileInfo {
@@ -482,6 +455,10 @@ impl ResourceImpl for D3d12Resource {
 
     fn is_view(&self) -> bool {
         self.mip.is_some()
+    }
+
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
+        self.mip.as_ref().map(|(mip, texture)| (texture, *mip))
     }
 
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
@@ -567,12 +544,13 @@ impl ResourceImpl for D3d12Resource {
                 );
             }
         })?;
-        Ok(Arc::new(super::D3d12Fence { logical: self.logical.clone(), value }))
+        Ok(Arc::new(super::D3d12Fence { logical: self.logical.clone(), value, keep: Vec::new() }))
     }
 }
 
 impl D3d12Resource {
-    unsafe fn record_copy(&self, list: &ID3D12GraphicsCommandList, dst: &D3d12Resource, copy: ResolvedCopy) {
+    /// Record a validated copy to `dst` (both in the copy states already).
+    pub(crate) unsafe fn record_copy(&self, list: &ID3D12GraphicsCommandList, dst: &D3d12Resource, copy: ResolvedCopy) {
         unsafe {
             match copy {
                 ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } => {

@@ -1,7 +1,8 @@
 //! Direct3D 12 backend (windows-rs). Port of the legacy `d3d12.cpp`: one direct queue per
-//! device, every operation recorded, submitted and waited for; resources live in COMMON and rely
-//! on implicit state promotion/decay between submissions.
+//! device; GPU work is recorded in command lists (`command_list.rs`) whose resource states come
+//! from the core tracker.
 
+mod command_list;
 mod compute;
 mod heap;
 mod raytracing;
@@ -15,7 +16,7 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::CreateEventW;
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
@@ -41,6 +42,10 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
             if unsafe { D3D12GetDebugInterface(&mut d) }.is_ok() {
                 if let Some(d) = d {
                     unsafe { d.EnableDebugLayer() };
+                    // GPU-based validation checks resource states as shaders use them.
+                    if let Ok(d1) = d.cast::<ID3D12Debug1>() {
+                        unsafe { d1.SetEnableGPUBasedValidation(true) };
+                    }
                     return true;
                 }
             }
@@ -100,10 +105,15 @@ pub(crate) struct Logical {
 unsafe impl Send for Logical {}
 unsafe impl Sync for Logical {}
 
+/// A command allocator and the command list recording into it.
+pub(crate) type ListPair = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
 /// Command allocators/lists: free ones and those in flight (with the fence value that frees them).
 struct Submission {
-    free: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    free: Vec<ListPair>,
     pending: Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    /// Objects whose owners went away while the GPU could still use them, freed at that value.
+    garbage: Vec<(u64, IUnknown)>,
     fence_value: u64,
 }
 
@@ -138,13 +148,13 @@ impl Logical {
         self.wait_for(value)
     }
 
-    /// Record with `f` and execute without waiting; returns the fence value signaled when done.
-    pub fn submit_async(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<u64> {
-        let mut s = self.state.lock().unwrap();
+    /// A free allocator and list, reset and open for recording (recycling completed ones).
+    fn acquire(&self, s: &mut Submission) -> Result<ListPair> {
         let completed = unsafe { self.fence.GetCompletedValue() };
         let (done, still): (Vec<_>, Vec<_>) = s.pending.drain(..).partition(|(v, _, _)| *v <= completed);
         s.pending = still;
         s.free.extend(done.into_iter().map(|(_, a, l)| (a, l)));
+        s.garbage.retain(|(v, _)| *v > completed);
         let (allocator, list) = match s.free.pop() {
             Some(pair) => pair,
             None => unsafe {
@@ -156,10 +166,76 @@ impl Logical {
                 (allocator, list)
             },
         };
-        unsafe {
-            allocator.Reset().map_err(hr("unable to reset Command Allocator"))?;
-            list.Reset(&allocator, None).map_err(hr("unable to reset Command List"))?;
+        let reset = unsafe { allocator.Reset().and_then(|_| list.Reset(&allocator, None)) };
+        if let Err(e) = reset {
+            s.free.push((allocator, list));
+            return Err(hr("unable to reset Command List")(e));
         }
+        Ok((allocator, list))
+    }
+
+    /// An open command list for a `CommandList` (handed back with `submit_list` or `release_list`).
+    pub fn begin_list(&self) -> Result<ListPair> {
+        let mut s = self.state.lock().unwrap();
+        self.acquire(&mut s)
+    }
+
+    /// A list dropped unsubmitted: nothing ran, so it can be reused at once.
+    pub fn release_list(&self, (allocator, list): ListPair) {
+        let _ = unsafe { list.Close() };
+        self.state.lock().unwrap().free.push((allocator, list));
+    }
+
+    /// Close and execute `pair`, after a list recorded by `prefix` when there is one (both in
+    /// one ExecuteCommandLists, so resource states carry over from the prefix into the list).
+    /// Returns the fence value signaled when done.
+    pub fn submit_list(&self, (allocator, list): ListPair, prefix: Option<&mut dyn FnMut(&ID3D12GraphicsCommandList)>) -> Result<u64> {
+        let mut s = self.state.lock().unwrap();
+        if let Err(e) = unsafe { list.Close() } {
+            s.free.push((allocator, list));
+            return Err(hr("unable to close Command List")(e));
+        }
+        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
+        let mut used = Vec::with_capacity(2);
+        if let Some(record) = prefix {
+            let (pa, pl) = match self.acquire(&mut s) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    s.free.push((allocator, list));
+                    return Err(e);
+                }
+            };
+            record(&pl);
+            if let Err(e) = unsafe { pl.Close() } {
+                s.free.push((pa, pl));
+                s.free.push((allocator, list));
+                return Err(hr("unable to close Command List")(e));
+            }
+            lists.push(Some(pl.cast().map_err(hr("ID3D12CommandList"))?));
+            used.push((pa, pl));
+        }
+        lists.push(Some(list.cast().map_err(hr("ID3D12CommandList"))?));
+        used.push((allocator, list));
+        unsafe { self.queue.ExecuteCommandLists(&lists) };
+        s.fence_value += 1;
+        let value = s.fence_value;
+        let signaled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(hr("unable to signal Fence"));
+        s.pending.extend(used.into_iter().map(|(a, l)| (value, a, l)));
+        signaled.map(|_| value)
+    }
+
+    /// Free `items` once the fence reaches `value` (their owner is gone, the GPU may not be).
+    pub fn defer(&self, value: u64, items: impl IntoIterator<Item = IUnknown>) {
+        if self.value_done(value) {
+            return;
+        }
+        self.state.lock().unwrap().garbage.extend(items.into_iter().map(|i| (value, i)));
+    }
+
+    /// Record with `f` and execute without waiting; returns the fence value signaled when done.
+    pub fn submit_async(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<u64> {
+        let mut s = self.state.lock().unwrap();
+        let (allocator, list) = self.acquire(&mut s)?;
         let recorded = f(&list);
         let closed = unsafe { list.Close() }.map_err(hr("unable to close Command List"));
         if let Err(e) = recorded.and(closed) {
@@ -217,6 +293,20 @@ impl Logical {
 pub(crate) struct D3d12Fence {
     pub logical: Arc<Logical>,
     pub value: u64,
+    /// Objects the work uses (TLAS instance buffers, BLAS scratch): freed once it completes.
+    pub keep: Vec<IUnknown>,
+}
+
+// COM objects are free threaded in D3D12 (the kept ones are only released).
+unsafe impl Send for D3d12Fence {}
+unsafe impl Sync for D3d12Fence {}
+
+impl Drop for D3d12Fence {
+    fn drop(&mut self) {
+        if !self.keep.is_empty() {
+            self.logical.defer(self.value, std::mem::take(&mut self.keep));
+        }
+    }
 }
 
 impl super::FenceImpl for D3d12Fence {
@@ -323,7 +413,7 @@ impl D3d12Device {
                 queue,
                 fence,
                 event,
-                state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), fence_value: 0 }),
+                state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), garbage: Vec::new(), fence_value: 0 }),
                 _driver_release: super::DriverRelease,
             })
         }
@@ -432,6 +522,10 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(swapchain::D3d12Swapchain::new(self.logical()?, window, desc)?))
     }
 
+    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+        Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?)?))
+    }
+
     fn debug_messages(&self) -> Vec<String> {
         let Ok(l) = self.logical() else { return Vec::new() };
         let Some(q) = l.info_queue.as_ref() else { return Vec::new() };
@@ -446,8 +540,20 @@ impl DeviceImpl for D3d12Device {
                 let msg = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
                 if q.GetMessage(i, Some(msg), &mut len).is_ok() {
                     let m = &*msg;
+                    if m.ID == D3D12_MESSAGE_ID_CREATEDEVICE_DEBUG_LAYER_STARTUP_OPTIONS {
+                        // "GPU-based validation is enabled": a notice, not a finding.
+                        continue;
+                    }
                     let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    out.push(String::from_utf8_lossy(text).into_owned());
+                    // As the debug layer prints them ("D3D12 ERROR: ..."), so they can be told apart.
+                    let severity = match m.Severity {
+                        D3D12_MESSAGE_SEVERITY_CORRUPTION => "CORRUPTION",
+                        D3D12_MESSAGE_SEVERITY_ERROR => "ERROR",
+                        D3D12_MESSAGE_SEVERITY_WARNING => "WARNING",
+                        D3D12_MESSAGE_SEVERITY_INFO => "INFO",
+                        _ => "MESSAGE",
+                    };
+                    out.push(format!("D3D12 {severity}: {} [id {}]", String::from_utf8_lossy(text), m.ID.0));
                 }
             }
             q.ClearStoredMessages();
