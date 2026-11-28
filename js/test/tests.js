@@ -195,6 +195,75 @@ fn main() { data[0] = 42u; }`);
   assertEqual(u32(await rb.readback()), [42]);
 });
 
+const DOUBLE_WGSL = `
+@group(0) @binding(0) var<storage, read> input: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { output[id.x] = input[id.x] * 2u + 1u; }`;
+
+const INCREMENT_WGSL = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = data[id.x] + 1u; }`;
+
+function gpuU32(values) {
+  const up = new cs.Buffer(values.length * 4, cs.HEAP_UPLOAD);
+  up.upload(new Uint32Array(values));
+  const gpu = new cs.Buffer(values.length * 4, { stride: 4 });
+  up.copyTo(gpu);
+  return gpu;
+}
+
+async function readU32(buffer) {
+  const rb = new cs.Buffer(buffer.size, cs.HEAP_READBACK);
+  buffer.copyTo(rb);
+  return Array.from(u32(await rb.readback()));
+}
+
+test('command list: read after write', async () => {
+  const a = gpuU32(Array.from({ length: 64 }, (_, i) => i));
+  const b = gpuU32(new Array(64).fill(0));
+  const c = gpuU32(new Array(64).fill(0));
+  const shader = cs.wgsl.compile(DOUBLE_WGSL);
+  const first = new cs.Compute(shader, { srv: [a], uav: [b] });
+  const second = new cs.Compute(shader, { srv: [b], uav: [c] });
+  const list = cs.getCurrentDevice().createCommandList();
+  list.dispatch(first, 1, 1, 1);
+  list.dispatch(second, 1, 1, 1);
+  await list.submit();
+  assertEqual(await readU32(c), Array.from({ length: 64 }, (_, i) => (i * 2 + 1) * 2 + 1));
+});
+
+test('command list: uav after uav', async () => {
+  const buf = gpuU32(new Array(64).fill(0));
+  const inc = new cs.Compute(cs.wgsl.compile(INCREMENT_WGSL), { uav: [buf] });
+  const list = new cs.CommandList();
+  for (let i = 0; i < 10; i++) list.dispatch(inc, 1, 1, 1);
+  await list.submit();
+  assertEqual(await readU32(buf), new Array(64).fill(10));
+});
+
+test('command list: copy, then a one-shot dispatch and readback', async () => {
+  const up = new cs.Buffer(256, cs.HEAP_UPLOAD);
+  up.upload(new Uint32Array(Array.from({ length: 64 }, (_, i) => i)));
+  const gpu = new cs.Buffer(256, { stride: 4 });
+  const rb = new cs.Buffer(256, cs.HEAP_READBACK);
+  const list = new cs.CommandList();
+  list.copy(up, gpu);
+  list.barrier(gpu);
+  list.copy(gpu, rb);
+  await list.submit();
+  assertEqual(u32(await rb.readback()), Array.from({ length: 64 }, (_, i) => i));
+  await assertRejects(() => list.submit(), /already submitted/);
+  // A one-shot call (its own list inside) followed by a readback: the browser fence path.
+  const buf = gpuU32(new Array(64).fill(5));
+  const inc = new cs.Compute(cs.wgsl.compile(INCREMENT_WGSL), { uav: [buf] });
+  inc.dispatch(1, 1, 1);
+  const out = new cs.Buffer(256, cs.HEAP_READBACK);
+  await buf.copyToAsync(out);
+  assertEqual(u32(await out.readback()), new Array(64).fill(6));
+});
+
 test('errors', async () => {
   await assertRejects(() => cs.wgsl.compile('fn main( {'), /expected|error/i);
   const rb = new cs.Buffer(4, cs.HEAP_READBACK);

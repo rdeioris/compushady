@@ -76,6 +76,10 @@ export class Device {
   debugMessages() {
     return this.handle.debugMessages();
   }
+  /** A new, empty `CommandList`. */
+  createCommandList() {
+    return new CommandList(this);
+  }
 }
 
 function bytes(data) {
@@ -357,6 +361,46 @@ export class Rasterizer {
   }
   bindUav(index, resource) {
     this.handle.bindUav(index, resource.handle);
+  }
+}
+
+/**
+ * Many operations recorded, then submitted as one unit with `submit()`; compushady inserts the
+ * barriers between them from what each one binds. Each command uses the resources its pipeline is
+ * bound to when it is recorded (a later `bindUav` only affects later commands). The list cannot
+ * be used after `submit`. There is no ray tracing on WebGPU, so no `buildTlas` or `dispatchRays`.
+ */
+export class CommandList {
+  constructor(device = undefined) {
+    this.device = device || getCurrentDevice();
+    this.handle = this.device.handle.createCommandList();
+  }
+  dispatch(compute, x, y, z, push = undefined) {
+    this.handle.dispatch(compute.handle, x, y, z, bytes(push));
+  }
+  dispatchIndirect(compute, indirectBuffer, offset = 0, push = undefined) {
+    this.handle.dispatchIndirect(compute.handle, indirectBuffer.handle, offset, bytes(push));
+  }
+  draw(rasterizer, numVertices, numInstances = 1, startVertex = 0, startInstance = 0, push = undefined) {
+    this.handle.draw(rasterizer.handle, numVertices, numInstances, startVertex, startInstance, bytes(push));
+  }
+  drawIndirect(rasterizer, indirectBuffer, offset = 0, drawCount = 1, stride = 16, push = undefined) {
+    this.handle.drawIndirect(rasterizer.handle, indirectBuffer.handle, offset, drawCount, stride, bytes(push));
+  }
+  clear(rasterizer, color = [0, 0, 0, 0]) {
+    this.handle.clear(rasterizer.handle, new Float32Array(color));
+  }
+  /** GPU copy; `region` as in `Resource.copyTo`. */
+  copy(source, destination, region_ = {}) {
+    this.handle.copy(source.handle, destination.handle, region(region_));
+  }
+  /** Make the next use of each resource wait for everything recorded before it. */
+  barrier(...resources) {
+    for (const r of resources) this.handle.barrier(r.handle);
+  }
+  /** Submit the list; resolves when its work is done. The list cannot be used afterwards. */
+  async submit() {
+    await new Fence(this.handle.submit()).wait();
   }
 }
 

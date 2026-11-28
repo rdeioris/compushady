@@ -72,6 +72,12 @@ impl Device {
         self.inner.debug_messages()
     }
 
+    /// A new, empty command list.
+    #[wasm_bindgen(js_name = createCommandList)]
+    pub fn create_command_list(&self) -> Result<CommandList, JsError> {
+        Ok(CommandList { inner: Some(self.inner.create_command_list().map_err(js_err)?), device: self.inner.clone() })
+    }
+
     #[wasm_bindgen(js_name = createBuffer)]
     pub fn create_buffer(&self, size: f64, heap_type: u32, stride: u32, format: u32) -> Result<Resource, JsError> {
         let heap_type = cs::HeapType::from_u32(heap_type).ok_or_else(|| JsError::new("invalid heap type"))?;
@@ -430,6 +436,62 @@ impl Rasterizer {
 fn rgba(c: &[f32]) -> [f32; 4] {
     let v = |i: usize| c.get(i).copied().unwrap_or(if i == 3 { 1.0 } else { 0.0 });
     [v(0), v(1), v(2), v(3)]
+}
+
+/// Many operations recorded, then submitted as one unit. Holds `None` once submitted.
+#[wasm_bindgen]
+pub struct CommandList {
+    inner: Option<cs::CommandList>,
+    device: cs::Device,
+}
+
+impl CommandList {
+    fn list(&mut self) -> Result<&mut cs::CommandList, JsError> {
+        self.inner.as_mut().ok_or_else(|| JsError::new("the command list was already submitted"))
+    }
+}
+
+#[wasm_bindgen]
+impl CommandList {
+    pub fn dispatch(&mut self, compute: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<(), JsError> {
+        self.list()?.dispatch(&compute.inner, x, y, z, push).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = dispatchIndirect)]
+    pub fn dispatch_indirect(&mut self, compute: &Compute, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsError> {
+        self.list()?.dispatch_indirect(&compute.inner, &args.inner, offset as u64, push).map_err(js_err)
+    }
+
+    pub fn draw(&mut self, r: &Rasterizer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+        self.list()?.draw(&r.inner, vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = drawIndirect)]
+    pub fn draw_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsError> {
+        let indirect = cs::DrawIndirect::multi(&args.inner, offset as u64, draw_count, stride);
+        self.list()?.draw_indirect(&r.inner, indirect, push).map_err(js_err)
+    }
+
+    pub fn clear(&mut self, r: &Rasterizer, color: &[f32]) -> Result<(), JsError> {
+        self.list()?.clear(&r.inner, rgba(color)).map_err(js_err)
+    }
+
+    /// `region` as in `Resource.copyTo`.
+    pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &[f64]) -> Result<(), JsError> {
+        self.list()?.copy(&src.inner, &dst.inner, &copy_region(region)).map_err(js_err)
+    }
+
+    /// Mark one resource (call once per resource): its next use waits for everything before it.
+    pub fn barrier(&mut self, resource: &Resource) -> Result<(), JsError> {
+        self.list()?.barrier(&[&resource.inner]).map_err(js_err)
+    }
+
+    /// Submit the list (it cannot be used afterwards); the fence completes with its work.
+    pub fn submit(&mut self) -> Result<Fence, JsError> {
+        let list = self.inner.take().ok_or_else(|| JsError::new("the command list was already submitted"))?;
+        let inner = self.device.submit(list).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
 }
 
 /// Completion of queued GPU work.

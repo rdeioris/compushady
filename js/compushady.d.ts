@@ -34,6 +34,8 @@ export declare class Device {
   readonly backend: string;
   /** WebGPU validation errors collected since the last call. */
   debugMessages(): string[];
+  /** A new, empty command list. */
+  createCommandList(): CommandList;
 }
 
 /** Completion of queued GPU work; `await fence` works too. */
@@ -187,6 +189,26 @@ export interface RasterizerOptions extends ComputeOptions {
 }
 
 /** A graphics pipeline: triangle lists, no vertex buffers, back faces culled, y-up clip space. */
+/**
+ * Many operations recorded, then submitted as one unit; compushady inserts the barriers between
+ * them. Each command uses the resources its pipeline is bound to when it is recorded. The list
+ * cannot be used after `submit`. No ray tracing on WebGPU.
+ */
+export declare class CommandList {
+  constructor(device?: Device);
+  readonly device: Device;
+  dispatch(compute: Compute, x: number, y: number, z: number, push?: BytesLike): void;
+  dispatchIndirect(compute: Compute, indirectBuffer: Buffer, offset?: number, push?: BytesLike): void;
+  draw(rasterizer: Rasterizer, numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): void;
+  drawIndirect(rasterizer: Rasterizer, indirectBuffer: Buffer, offset?: number, drawCount?: number, stride?: number, push?: BytesLike): void;
+  clear(rasterizer: Rasterizer, color?: [number, number, number, number] | number[]): void;
+  copy(source: Resource, destination: Resource, region?: CopyRegion): void;
+  /** Make the next use of each resource wait for everything recorded before it. */
+  barrier(...resources: Resource[]): void;
+  /** Submit the list; resolves when its work is done. */
+  submit(): Promise<void>;
+}
+
 export declare class Rasterizer {
   constructor(vs: Shader, ps: Shader, options?: RasterizerOptions);
   readonly device: Device;
