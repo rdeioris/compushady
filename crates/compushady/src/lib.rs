@@ -66,6 +66,11 @@ pub(crate) fn resource_key(r: &Arc<dyn ResourceImpl>) -> usize {
 
 /// Forgets the tracked state of a resource when its backend object is freed, so that a later
 /// allocation at the same address does not inherit it. Shared by the clones of a handle.
+///
+/// The `Weak` is what makes this race free: it pins the object's allocation (the `ArcInner`)
+/// until the guard's fields drop, which is after `drop` below has run `forget`. So no new
+/// resource can get this address between the free and the forget. Do not replace it with the
+/// bare key.
 struct TrackGuard {
     key: usize,
     resource: Weak<dyn ResourceImpl>,
@@ -110,10 +115,28 @@ impl Device {
     }
 
     /// A new resource: drop any state left at its address, and forget it once it is freed.
+    ///
+    /// Only called by [`new_resource`](Self::new_resource) and [`new_blas`](Self::new_blas),
+    /// which take the backend object straight from its creation: tracking resets the state, so
+    /// it must come before any command list uses the object (creation-time lists such as
+    /// `init_texture` and `build_blas` take the core handle these return, never the bare
+    /// object), or the state that list committed would be wiped.
     fn track(&self, inner: &Arc<dyn ResourceImpl>) -> Arc<TrackGuard> {
         let key = resource_key(inner);
         self.state.lock().unwrap_or_else(|e| e.into_inner()).forget(key);
         Arc::new(TrackGuard { key, resource: Arc::downgrade(inner), state: Arc::downgrade(&self.state) })
+    }
+
+    /// The core handle of a backend object just created: tracked first (see [`track`](Self::track)).
+    fn new_resource(&self, inner: Arc<dyn ResourceImpl>, heap: Option<&Heap>) -> Resource {
+        let tracked = Some(self.track(&inner));
+        Resource { inner, _heap: heap.cloned(), device: self.clone(), _tracked: tracked }
+    }
+
+    /// The core handle of a BLAS just created: tracked first (see [`track`](Self::track)).
+    fn new_blas(&self, inner: Arc<dyn ResourceImpl>) -> Blas {
+        let tracked = self.track(&inner);
+        Blas { inner, device: self.clone(), _tracked: tracked }
     }
 
     /// Open the best device of a backend without blocking: the only way to get a device in a
@@ -187,9 +210,7 @@ impl Device {
                 return Err(Error::Buffer("Unsupported heap type".into()));
             }
         }
-        let inner = self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
-        let tracked = Some(self.track(&inner));
-        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone(), _tracked: tracked })
+        Ok(self.new_resource(self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o)))?, heap.map(|(h, _)| h)))
     }
 
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture> {
@@ -228,9 +249,7 @@ impl Device {
                 });
             }
         }
-        let inner = self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
-        let tracked = Some(self.track(&inner));
-        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone(), _tracked: tracked })
+        Ok(self.new_resource(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?, heap.map(|(h, _)| h)))
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
@@ -426,18 +445,14 @@ impl Device {
         if geometry.is_empty() {
             return Err(Error::Value("a BLAS needs at least one geometry".into()));
         }
-        let inner = self.inner.create_blas(&blas_geometry_impl(geometry))?;
-        let tracked = self.track(&inner);
-        Ok(Blas { inner, device: self.clone(), _tracked: tracked })
+        Ok(self.new_blas(self.inner.create_blas(&blas_geometry_impl(geometry))?))
     }
 
     pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
         if max_instances == 0 {
             return Err(Error::Value("a TLAS needs room for at least one instance".into()));
         }
-        let inner = self.inner.create_tlas(max_instances)?;
-        let tracked = Some(self.track(&inner));
-        Ok(Tlas { resource: Resource { inner, _heap: None, device: self.clone(), _tracked: tracked }, max_instances, device: self.clone() })
+        Ok(Tlas { resource: self.new_resource(self.inner.create_tlas(max_instances)?, None), max_instances, device: self.clone() })
     }
 }
 

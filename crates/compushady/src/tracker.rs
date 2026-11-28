@@ -284,6 +284,11 @@ impl ListTracker {
         out
     }
 
+    /// Operations recorded so far.
+    pub fn ops(&self) -> u64 {
+        self.ops
+    }
+
     pub fn full_barrier(&mut self) {
         if self.ops == 0 {
             self.leading_full = true;

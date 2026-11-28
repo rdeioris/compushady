@@ -11,7 +11,7 @@ use crate::bindings::BindingTable;
 use crate::fence::{Fence, GpuFuture};
 use crate::tracker::{Access, Barrier, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
-    BindingClass, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Rasterizer, RayTracer, Resource,
+    BindingClass, Blas, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Rasterizer, RayTracer, Resource,
     Result, Tlas, TlasInstance, resource_key,
 };
 
@@ -37,9 +37,13 @@ pub struct CommandList {
     heaps: Vec<DescriptorHeap>,
     /// Pipelines, binding versions, views and samplers, kept alive until the work completes.
     keep: Vec<Keep>,
-    /// Operations recorded so far.
-    ops: u64,
+    /// A backend call failed while recording: the backend list and the tracker may disagree,
+    /// so nothing more can be recorded or submitted.
+    poisoned: bool,
 }
+
+/// What recording or submitting a poisoned list returns.
+const POISONED: &str = "command list is unusable after an earlier backend error";
 
 const _: () = {
     const fn send<T: Send>() {}
@@ -50,7 +54,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: HashMap::new(), heaps: Vec::new(), keep: Vec::new(), ops: 0 })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: HashMap::new(), heaps: Vec::new(), keep: Vec::new(), poisoned: false })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -59,6 +63,7 @@ impl Device {
         if !list.device.same(self) {
             return Err(Error::Value("the command list was created by another device".into()));
         }
+        list.usable()?;
         let CommandList { inner, tracker, resources, heaps, keep: mut kept, .. } = list;
         let fence = {
             // Held across the backend submit: submissions and state updates happen in one order.
@@ -95,6 +100,14 @@ fn resolve<'a>(resources: &'a HashMap<ResourceKey, Arc<dyn ResourceImpl>>, barri
 }
 
 impl CommandList {
+    /// Fails once a backend error poisoned the list.
+    fn usable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Backend(POISONED.into()));
+        }
+        Ok(())
+    }
+
     fn check_device(&self, device: &Device) -> Result<()> {
         if !self.device.same(device) {
             return Err(Error::Value("an object of another device in a command list".into()));
@@ -172,12 +185,25 @@ impl CommandList {
 
     /// Record `op` after the barriers `uses` need. `fenced`: the pipeline reaches resources
     /// the tracker cannot see (a heap or bindless slots), so full barriers go around it.
+    ///
+    /// The tracker moves on before the backend calls, so any error from here on poisons the
+    /// list (validation errors happen before and leave it usable).
     fn run(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
+        let result = self.run_unchecked(uses, fenced, op);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn run_unchecked(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
         let mut full = false;
         if fenced {
+            // The tracker's own count: before its first operation, `full_barrier` sets
+            // leading_full and the submit fix-ups emit the barrier.
+            let first = self.tracker.ops() == 0;
             self.tracker.full_barrier();
-            // Before the first operation, the submit fix-ups emit it (the tracker's leading_full).
-            if self.ops > 0 {
+            if !first {
                 self.inner.full_barrier()?;
                 full = true;
             }
@@ -191,7 +217,6 @@ impl CommandList {
             self.inner.barriers(&resolved)?;
         }
         self.inner.record(op)?;
-        self.ops += 1;
         if fenced {
             self.tracker.mark_unknown_after();
         }
@@ -200,6 +225,7 @@ impl CommandList {
 
     /// Run `c` on an `x * y * z` grid of thread groups.
     pub fn dispatch(&mut self, c: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
         let (bindings, table) = c.snapshot();
@@ -213,6 +239,7 @@ impl CommandList {
 
     /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
     pub fn dispatch_indirect(&mut self, c: &Compute, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
         let (bindings, table) = c.snapshot();
@@ -227,6 +254,7 @@ impl CommandList {
 
     /// Launch `x * y * z` rays.
     pub fn dispatch_rays(&mut self, rt: &RayTracer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&rt.device)?;
         rt.check_push(push)?;
         let (bindings, table) = rt.snapshot();
@@ -257,6 +285,7 @@ impl CommandList {
 
     /// Draw `vertices` vertices (a triangle list) `instances` times, in a render pass of its own.
     pub fn draw(&mut self, r: &Rasterizer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&r.device)?;
         r.check_vertex()?;
         r.check_push(push)?;
@@ -269,6 +298,7 @@ impl CommandList {
 
     /// Draw with arguments from a GPU buffer.
     pub fn draw_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&r.device)?;
         r.check_draw_indirect(&indirect, push)?;
         let (bindings, mut uses) = self.draw_uses(r);
@@ -294,6 +324,7 @@ impl CommandList {
 
     /// Run an `x * y * z` grid of amplification (or mesh) thread groups.
     pub fn dispatch_mesh(&mut self, r: &Rasterizer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&r.device)?;
         r.check_mesh(x, y, z, push)?;
         let (bindings, uses) = self.draw_uses(r);
@@ -305,6 +336,7 @@ impl CommandList {
 
     /// Mesh dispatches with thread group counts from a GPU buffer.
     pub fn dispatch_mesh_indirect(&mut self, r: &Rasterizer, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
+        self.usable()?;
         self.check_device(&r.device)?;
         r.check_mesh_indirect(&indirect, push)?;
         let (bindings, mut uses) = self.draw_uses(r);
@@ -330,6 +362,7 @@ impl CommandList {
 
     /// Clear the render targets of `r` to `color` and its depth target to 1.0.
     pub fn clear(&mut self, r: &Rasterizer, color: [f32; 4]) -> Result<()> {
+        self.usable()?;
         self.check_device(&r.device)?;
         let mut uses = Vec::new();
         self.target_uses(&mut uses, r);
@@ -341,6 +374,7 @@ impl CommandList {
 
     /// GPU copy from `src` to `dst` (buffer to buffer, buffer to texture, texture to texture).
     pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &CopyRegion) -> Result<()> {
+        self.usable()?;
         self.check_device(&src.device)?;
         self.check_device(&dst.device)?;
         let resolved = src.check_copy(dst, region)?;
@@ -352,6 +386,7 @@ impl CommandList {
 
     /// Rebuild `tlas` from `instances`.
     pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>]) -> Result<()> {
+        self.usable()?;
         self.check_device(&tlas.device)?;
         for i in instances {
             self.check_device(&i.blas.device)?;
@@ -368,6 +403,7 @@ impl CommandList {
     /// Mark `resources` so that their next use waits for everything before it (an escape
     /// hatch; heap and bindless pipelines are already fenced automatically).
     pub fn barrier(&mut self, resources: &[&Resource]) -> Result<()> {
+        self.usable()?;
         let mut keys = Vec::with_capacity(resources.len());
         for r in resources {
             self.check_device(&r.device)?;
@@ -391,10 +427,13 @@ impl CommandList {
 // Creation-time work, recorded by the one-shot calls.
 #[allow(dead_code)] // used once the one-shot calls go through command lists
 impl CommandList {
-    /// Build `blas` from `geometry` (the build at `Device::create_blas`).
-    pub(crate) fn build_blas(&mut self, blas: &Arc<dyn ResourceImpl>, geometry: &[BlasGeometry<'_>]) -> Result<()> {
+    /// Build `blas` from `geometry` (the build at `Device::create_blas`). Takes the core handle,
+    /// which exists only once the BLAS is tracked (see `Device::track`).
+    pub(crate) fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>]) -> Result<()> {
+        self.usable()?;
+        self.check_device(&blas.device)?;
         let mut uses = Vec::new();
-        self.touch(&mut uses, blas, Access::AccelWrite, Stages::ACCEL_BUILD);
+        self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
         for g in geometry {
             let inputs = match *g {
                 BlasGeometry::Triangles { vertices, indices, .. } => [Some(vertices), indices],
@@ -405,13 +444,207 @@ impl CommandList {
             }
         }
         let list = crate::blas_geometry_impl(geometry);
-        self.run(&uses, false, Op::BuildBlas { blas: blas.as_ref(), geometry: &list })
+        self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list })
     }
 
-    /// Initial layout and zero fill of a new texture.
-    pub(crate) fn init_texture(&mut self, texture: &Arc<dyn ResourceImpl>) -> Result<()> {
+    /// Initial layout and zero fill of a new texture. Takes the core handle, which exists only
+    /// once the texture is tracked (see `Device::track`).
+    pub(crate) fn init_texture(&mut self, texture: &Resource) -> Result<()> {
+        self.usable()?;
         let mut uses = Vec::new();
-        self.touch(&mut uses, texture, Access::CopyDst, Stages::TRANSFER);
-        self.run(&uses, false, Op::InitTexture { texture: texture.as_ref() })
+        self.resource_use(&mut uses, texture, Access::CopyDst, Stages::TRANSFER)?;
+        self.run(&uses, false, Op::InitTexture { texture: texture.inner.as_ref() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
+    use super::*;
+    use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceInfo, SignaledFence};
+    use crate::copy::ResolvedCopy;
+    use crate::{BackendKind, BufferDesc, Capabilities, ComputeDesc, DeviceInfo, HeapType, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+    use std::sync::Mutex;
+
+    /// What the fake backend saw.
+    #[derive(Default)]
+    struct Log {
+        records: usize,
+        full_barriers: usize,
+        /// `full` of each submit.
+        submits: Vec<bool>,
+        /// Fail the record call with this index.
+        fail_record: Option<usize>,
+    }
+
+    struct FakeList(Arc<Mutex<Log>>);
+
+    impl CommandListImpl for FakeList {
+        fn barriers(&mut self, _barriers: &[BarrierImpl<'_>]) -> Result<()> {
+            Ok(())
+        }
+        fn full_barrier(&mut self) -> Result<()> {
+            self.0.lock().unwrap().full_barriers += 1;
+            Ok(())
+        }
+        fn record(&mut self, _op: Op<'_>) -> Result<()> {
+            let mut log = self.0.lock().unwrap();
+            log.records += 1;
+            if log.fail_record == Some(log.records - 1) {
+                return Err(Error::Backend("fake record failure".into()));
+            }
+            Ok(())
+        }
+        fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+            self.0.lock().unwrap().submits.push(full);
+            Ok(Arc::new(SignaledFence))
+        }
+    }
+
+    struct FakeResource(ResourceInfo);
+
+    impl ResourceImpl for FakeResource {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn info(&self) -> &ResourceInfo {
+            &self.0
+        }
+        fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+        fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+            unimplemented!()
+        }
+        fn copy_to(&self, _dst: &dyn ResourceImpl, _copy: &ResolvedCopy) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    struct FakeCompute;
+
+    impl ComputeImpl for FakeCompute {
+        fn snapshot(&self) -> RecordedBindings {
+            Arc::new(())
+        }
+        fn dispatch(&self, _x: u32, _y: u32, _z: u32, _push: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+        fn dispatch_indirect(&self, _args: &dyn ResourceImpl, _offset: u64, _push: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+        fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeDevice {
+        info: DeviceInfo,
+        log: Arc<Mutex<Log>>,
+    }
+
+    impl DeviceImpl for FakeDevice {
+        fn backend(&self) -> BackendKind {
+            BackendKind::Vulkan
+        }
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+        fn shader_binary_type(&self) -> ShaderBinaryType {
+            ShaderBinaryType::Spirv
+        }
+        fn create_heap(&self, _heap_type: HeapType, _size: u64) -> Result<Arc<dyn HeapImpl>> {
+            unimplemented!()
+        }
+        fn create_buffer(&self, desc: &BufferDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+            let info = ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: desc.size, row_pitch: 0, heap_type: desc.heap_type };
+            Ok(Arc::new(FakeResource(info)))
+        }
+        fn create_texture(&self, _desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+            unimplemented!()
+        }
+        fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+            unimplemented!()
+        }
+        fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
+            Ok(Arc::new(FakeCompute))
+        }
+        fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
+            Ok(Box::new(FakeList(self.log.clone())))
+        }
+    }
+
+    fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
+        let log = Arc::new(Mutex::new(Log { fail_record, ..Default::default() }));
+        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() })), log)
+    }
+
+    fn buffer(device: &Device) -> Resource {
+        device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap()
+    }
+
+    /// A pipeline the tracker cannot see through (bindless slots).
+    fn bindless_compute(device: &Device) -> Compute {
+        let blob = ShaderBlob { binary_type: ShaderBinaryType::Spirv, code: vec![0; 4], entry_point: None, workgroup_size: [1, 1, 1] };
+        device.create_compute(&blob, ComputeDesc { bindless: 4, ..Default::default() }).unwrap()
+    }
+
+    fn is_poisoned(r: Result<()>) -> bool {
+        r == Err(Error::Backend(POISONED.into()))
+    }
+
+    #[test]
+    fn a_backend_error_poisons_the_list() {
+        let (device, log) = fake(Some(0));
+        let (a, b) = (buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        assert_eq!(list.copy(&a, &b, &CopyRegion::default()), Err(Error::Backend("fake record failure".into())));
+        // Without poisoning, this dispatch would be recorded with no full barrier at all.
+        assert!(is_poisoned(list.dispatch(&compute, 1, 1, 1, &[])));
+        assert!(is_poisoned(list.copy(&a, &b, &CopyRegion::default())));
+        assert!(is_poisoned(list.barrier(&[&a])));
+        assert_eq!(device.submit(list).unwrap_err(), Error::Backend(POISONED.into()));
+        let log = log.lock().unwrap();
+        assert_eq!((log.records, log.full_barriers, log.submits.len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_validation_error_does_not_poison_the_list() {
+        let (device, log) = fake(None);
+        let (other, _) = fake(None);
+        let (a, b, c) = (buffer(&device), buffer(&device), buffer(&other));
+        let mut list = device.create_command_list().unwrap();
+        assert!(matches!(list.copy(&a, &c, &CopyRegion::default()), Err(Error::Value(_))));
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits, vec![false]);
+    }
+
+    #[test]
+    fn a_leading_fenced_operation_gets_its_full_barrier_at_submit() {
+        let (device, log) = fake(None);
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.full_barriers, log.submits.as_slice()), (0, &[true][..]));
+    }
+
+    #[test]
+    fn a_later_fenced_operation_gets_its_full_barrier_in_the_list() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.full_barriers, log.submits.as_slice()), (1, &[false][..]));
     }
 }
