@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["gpu", "compute", "shader", "vulkan", "webgpu"]
 categories = ["graphics", "rendering::graphics-api"]
 

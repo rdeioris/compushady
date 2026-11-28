@@ -13,6 +13,11 @@
 //! # Ok::<(), compushady::Error>(())
 //! ```
 
+/// Compiles the README's examples with the doctests (`cargo test --doc`).
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub mod backend;
 mod copy;
 mod error;

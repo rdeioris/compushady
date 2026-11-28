@@ -1,0 +1,266 @@
+# compushady
+
+Run GPU compute shaders (and graphics, mesh and ray tracing pipelines) on D3D12, Vulkan, Metal
+and WebGPU, with a tiny API.
+
+![compushadyMandlebrot](https://raw.githubusercontent.com/rdeioris/compushady/main/compushady_mandlebrot.gif "compushady Mandlebrot")
+
+This is the Rust crate. The same core powers the [Python module](https://github.com/rdeioris/compushady#readme)
+(`pip install compushady`) and the [JavaScript/WebAssembly package](https://github.com/rdeioris/compushady/blob/main/js/README.md).
+API documentation: [docs.rs/compushady](https://docs.rs/compushady).
+
+Join the Discord server for support: https://discord.gg/2WvdpkYXHW
+
+## Installing
+
+```toml
+[dependencies]
+compushady = { version = "1.0.0-alpha.1", features = ["dxc-download"] }
+```
+
+The `dxc-download` feature is optional. You need it only if you write HLSL and don't want to
+install DXC yourself (see [Shaders](#shaders)).
+
+## Features
+
+* **Four backends:** `d3d12` (Windows), `vulkan` (Windows, Linux, Android, and macOS through
+  MoltenVK), `metal` (macOS, iOS) and `wgpu` (everywhere wgpu runs, including WebGPU in browsers).
+* **Shaders in HLSL, WGSL or GLSL**, compiled for the device you run on: DXIL, SPIR-V, MSL or WGSL.
+  You can also pass precompiled SPIR-V or MSL.
+* **Resources:** buffers (raw, structured and typed), 1D/2D/3D textures with array slices and
+  mip chains, samplers, explicit memory heaps, and sparse (tiled) resources on D3D12 and Vulkan.
+* **Compute pipelines** (`Compute`): direct and indirect dispatches, and push constants.
+* **Graphics pipelines** (`Rasterizer`): vertex/pixel shaders, render targets, depth, wireframe,
+  indirect draws, and mesh/amplification shaders.
+* **Ray tracing** (`RayTracer`, `Blas`, `Tlas`): native on D3D12 (DXR) and Vulkan, emulated
+  on Metal.
+* **Bindless resources:** bindless slots per pipeline, or an application-owned `DescriptorHeap`
+  (Shader Model 6.6 `ResourceDescriptorHeap[i]`).
+* **Binding by name** through shader reflection (`named: &[("target", &texture)]`).
+* **Async work:** every operation has a `*_submit()` variant that returns a `Fence`, and an
+  `*_async()` variant that returns a future you can `.await` with any executor.
+* **Presentation:** swapchains for any [`raw-window-handle`](https://crates.io/crates/raw-window-handle)
+  window (winit, glfw, SDL3, ...): Win32, X11, Wayland, AppKit/UIKit, Android and HTML canvases.
+  On Linux there is also DRM/KMS, which presents to a display from the console.
+
+### Backend support
+
+| Feature | d3d12 | vulkan | metal | wgpu |
+|---|---|---|---|---|
+| Compute, textures, samplers, swapchain | ✅ | ✅ | ✅ | ✅ |
+| Typed buffers (`Buffer<float4>`) | ✅ | ✅ | ✅ | ✅ (emulated) |
+| Heaps | ✅ | ✅ | ✅ | ❌ |
+| Sparse (tiled) resources | ✅ | ✅ | ❌ | ❌ |
+| Push constants | ✅ | ✅ | ✅ | ✅ (if the adapter has them; not in browsers) |
+| Rasterizer, indirect draws and dispatches | ✅ | ✅ | ✅ | ✅ |
+| GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ❌ |
+| Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
+| Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
+| Bindless, `DescriptorHeap` | ✅ | ✅ | ✅ | ❌ |
+| KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
+
+When a device lacks a feature, you get an `Error` that names the missing feature.
+`Device::capabilities()` lets you check before you start.
+
+## Your first compute shader
+
+```rust,no_run
+use compushady::*;
+
+fn main() -> Result<()> {
+    // The best GPU of the platform's default backend: D3D12 on Windows, Metal on Apple, else Vulkan.
+    let device = Device::best(BackendKind::platform_default())?;
+    println!("running on {}", device.info().name);
+
+    let shader = shaders::hlsl(
+        "RWStructuredBuffer<uint> data : register(u0);
+         [numthreads(8, 1, 1)]
+         void main(uint3 id : SV_DispatchThreadID) { data[id.x] = id.x * 2; }",
+        "main",
+        "cs_6_0",
+    );
+
+    // GPU memory for 16 uints, and a buffer the CPU can read it back from.
+    let data = device.create_buffer(BufferDesc { size: 64, stride: 4, ..Default::default() })?;
+    let readback = device.create_buffer(BufferDesc { size: 64, heap_type: HeapType::Readback, ..Default::default() })?;
+
+    // The shader is compiled for the device here, with `data` bound to u0.
+    let compute = device.create_compute(&shader, ComputeDesc { uav: &[&data], ..Default::default() })?;
+    compute.dispatch(2, 1, 1, &[])?; // 2 groups of 8 threads
+
+    data.copy_to(&readback, &CopyRegion::default())?;
+    let bytes = readback.readback(0, 0)?; // size 0: the whole buffer
+    let values: Vec<u32> = bytes.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert_eq!(values[..4], [0, 2, 4, 6]);
+    Ok(())
+}
+```
+
+## Uploading and reading back data
+
+Memory is either GPU-only (`HeapType::Default`, the default), CPU-writable (`HeapType::Upload`)
+or CPU-readable (`HeapType::Readback`). You move data between them with `copy_to`:
+
+```rust,no_run
+use compushady::*;
+
+fn main() -> Result<()> {
+    let device = Device::best(BackendKind::platform_default())?;
+
+    // An 8x8 RGBA texture, and a staging buffer big enough for it.
+    let texture = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM))?;
+    let staging = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Upload, ..Default::default() })?;
+
+    // Texture rows can be padded (256 bytes on D3D12 and wgpu): upload2d lays the tightly packed
+    // pixels out with the texture's row pitch.
+    let pixels = [255u8, 0, 0, 255].repeat(8 * 8);
+    staging.upload2d(&pixels, texture.row_pitch(), 8, 8, 4)?;
+    staging.copy_to(&texture, &CopyRegion::default())?;
+
+    // ...and back.
+    let readback = device.create_buffer(BufferDesc { size: texture.size(), heap_type: HeapType::Readback, ..Default::default() })?;
+    texture.copy_to(&readback, &CopyRegion::default())?;
+    assert_eq!(readback.readback2d(texture.row_pitch(), 8, 8, 4)?, pixels);
+    Ok(())
+}
+```
+
+`TextureDesc::d1`, `d2` and `d3` make the other shapes, and `.with_slices(n)` and `.with_mips(n)`
+add array slices and mip chains.
+
+## Drawing a triangle
+
+The `Rasterizer` draws into render targets (textures) with a vertex and a pixel shader:
+
+```rust,no_run
+use compushady::*;
+
+const SHADER: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(0, 0.6), float2(0.6, -0.6), float2(-0.6, -0.6) };
+    return float4(p[id], 0, 1);
+}
+
+float4 ps() : SV_Target
+{
+    return float4(1, 0, 0, 1);
+}
+"#;
+
+fn main() -> Result<()> {
+    let device = Device::best(BackendKind::platform_default())?;
+    let target = device.create_texture(TextureDesc::d2(256, 256, Format::R8G8B8A8_UNORM))?;
+    let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+    let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+    let rasterizer = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], ..Default::default() })?;
+    rasterizer.clear([0.0, 0.0, 0.0, 1.0])?;
+    rasterizer.draw(3, 1, 0, 0, &[])?;
+    Ok(())
+}
+```
+
+## Presenting to a window
+
+`Device::create_swapchain` takes the raw display and window handles of any `raw-window-handle`
+window. Each frame, `present` copies a texture into the window:
+
+```rust,ignore
+let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width, height };
+// SAFETY: the swapchain must be dropped before the window.
+let swapchain = unsafe {
+    device.create_swapchain(window.display_handle()?.as_raw(), window.window_handle()?.as_raw(), desc)?
+};
+swapchain.present(&texture, 0, 0)?;
+```
+
+Complete programs that fill a window with red, on Windows, Linux (X11 and Wayland) and macOS:
+
+* winit: [red_screen.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady/examples/red_screen.rs),
+  and [red_screen_hlsl.rs](https://github.com/rdeioris/compushady/blob/main/crates/compushady/examples/red_screen_hlsl.rs)
+  with a compute shader;
+* [glfw](https://github.com/rdeioris/compushady/blob/main/examples/red-screen/src/bin/glfw.rs)
+  and [SDL3](https://github.com/rdeioris/compushady/blob/main/examples/red-screen/src/bin/sdl.rs).
+
+Window sizes are in physical pixels. Recreate the swapchain when the window is resized: Wayland
+surfaces and CAMetalLayers don't follow the window by themselves.
+
+## Async work
+
+Every operation blocks until the GPU is done, unless you use one of its variants:
+
+```rust,ignore
+let fence = compute.dispatch_submit(64, 1, 1, &[])?; // queued, returns at once
+// ... do something else on the CPU ...
+fence.wait()?;
+
+compute.dispatch_async(64, 1, 1, &[]).await?; // the same, as a future (any executor)
+let bytes = readback.readback_async(0, 0).await?;
+```
+
+## Shaders
+
+`shaders::hlsl`, `shaders::wgsl` and `shaders::glsl` only describe a shader. Creating a pipeline
+compiles it for the device:
+
+* **HLSL** goes through Microsoft's DXC (DXIL for D3D12, SPIR-V for Vulkan and wgpu, then MSL for
+  Metal). DXC is a native library loaded at run time, and it is too big to ship inside a crate.
+  * The `dxc-download` feature fetches it at build time from the compushady GitHub releases,
+    with a SHA-256 check, for Windows (x64, arm64), Linux x86_64 and macOS. The libraries are
+    copied next to your binaries in `target/<profile>/`, ready to ship with them.
+  * Without the feature, point `COMPUSHADY_DXC_PATH` at a DXC release. On Windows, D3D12 also
+    needs `dxil.dll` next to `dxcompiler.dll` to sign the DXIL. The DXC in the Vulkan SDK
+    doesn't have it.
+* **WGSL and GLSL** go through naga, in pure Rust: no setup.
+* **Precompiled code:** `shaders::spirv` and `shaders::msl`. `Device::shader_binary_type()` tells you which
+  format the device wants.
+
+`shaders::compile_hlsl`, `compile_wgsl` and `compile_glsl` compile ahead of time, and the
+`reflect_*` functions list a shader's bindings.
+
+### Bindings across backends
+
+HLSL registers map to the other backends like this:
+
+* **SPIR-V:** an offset is added per class. `b0` is binding 0, `t0` is 1024, `u0` is 2048 and
+  `s0` is 3072. Remember this when you write SPIR-V yourself.
+* **Metal:** resources are renumbered per kind (buffers, textures) in binding order.
+* **wgpu:** one bind group per class (0 CBV, 1 SRV, 2 UAV, 3 samplers).
+
+Binding by name (`ComputeDesc::named`) avoids all of this.
+
+## Cargo features
+
+| Feature | Default | What it does |
+|---|---|---|
+| `vulkan`, `d3d12`, `metal`, `wgpu` | ✅ | backends (`d3d12` only builds on Windows, `metal` only on Apple platforms) |
+| `kms` | ✅ | DRM/KMS presentation on Linux |
+| `dxc` | ✅ | HLSL through DXC, loaded at run time |
+| `naga` | ✅ | WGSL and GLSL |
+| `spirv-cross` | ✅ | SPIR-V to MSL for Metal (built from source, needs a C++ compiler) |
+| `dxc-download` | | downloads DXC at build time (skipped offline, on docs.rs, or with `COMPUSHADY_DXC_DOWNLOAD=0`) |
+
+To keep only what you need, turn off the defaults:
+
+```toml
+compushady = { version = "1.0.0-alpha.1", default-features = false, features = ["vulkan", "naga"] }
+```
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `COMPUSHADY_DXC_PATH` | DXC library (or folder) to load |
+| `COMPUSHADY_LIB_DIR` | folder searched first for DXC |
+| `COMPUSHADY_DXC_DOWNLOAD` | `0` skips the `dxc-download` feature's download |
+
+## Examples
+
+The [examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run
+from a clone of the repository with `cargo run -p compushady --example <name>`. They include
+`devices`, `mandelbrot`, `triangle`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
+[Android example](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
+
+## License
+
+MIT
