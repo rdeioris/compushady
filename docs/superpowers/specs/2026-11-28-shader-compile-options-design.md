@@ -1,6 +1,6 @@
 # Shader compile options and diagnostics
 
-Status: design, awaiting approval. This is step 5 of the work that lets a full renderer (Sandtable) run on compushady, with its shaders moved to HLSL. It is independent of steps 1–4.
+Status: approved by the user 2026-11-28. This is step 5 of the work that lets a full renderer (Sandtable) run on compushady, with its shaders moved to HLSL. It is independent of steps 1–4.
 
 ## 1. Problem
 
