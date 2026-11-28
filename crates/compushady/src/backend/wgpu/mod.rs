@@ -1257,6 +1257,9 @@ impl WgpuCompute {
 }
 
 impl ComputeImpl for WgpuCompute {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        std::sync::Arc::new(())
+    }
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         finish(self.dispatch_submit(x, y, z, push)?)
     }
@@ -1403,6 +1406,9 @@ impl WgpuRasterizer {
 }
 
 impl RasterizerImpl for WgpuRasterizer {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        std::sync::Arc::new(())
+    }
     fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         self.pass(None, push, |p| p.draw(first_vertex..first_vertex + vertex_count, first_instance..first_instance + instance_count))
     }

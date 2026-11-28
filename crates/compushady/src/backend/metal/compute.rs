@@ -215,6 +215,9 @@ impl MetalCompute {
 }
 
 impl ComputeImpl for MetalCompute {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        std::sync::Arc::new(())
+    }
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.dispatch_submit(x, y, z, push)?.wait()
     }
@@ -265,6 +268,9 @@ impl MetalRayTracer {
 }
 
 impl crate::backend::RayTracerImpl for MetalRayTracer {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        std::sync::Arc::new(())
+    }
     fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         let t = self.compute.threads;
         let groups = MTLSize { width: (x as usize).div_ceil(t.width), height: (y as usize).div_ceil(t.height), depth: (z as usize).div_ceil(t.depth) };

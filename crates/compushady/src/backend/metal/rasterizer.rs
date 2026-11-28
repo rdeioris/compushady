@@ -362,6 +362,9 @@ impl MetalRasterizer {
 }
 
 impl RasterizerImpl for MetalRasterizer {
+    fn snapshot(&self) -> crate::backend::RecordedBindings {
+        std::sync::Arc::new(())
+    }
     fn dispatch_mesh_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>> {
         self.check_push(push)?;
         let (object, mesh) = self.mesh_threads()?;

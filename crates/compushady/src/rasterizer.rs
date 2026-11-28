@@ -12,6 +12,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::bindings::BindingTable;
 use crate::backend::{self, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
@@ -147,12 +148,16 @@ impl<'a> DispatchMeshIndirect<'a> {
 pub struct Rasterizer {
     inner: Arc<dyn RasterizerImpl>,
     push_size: u32,
-    keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
+    bindings: Mutex<BindingTable>,
+    /// Render and depth targets (kept alive).
+    _targets: Vec<Arc<dyn ResourceImpl>>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
     /// Mesh pipelines: the device's limits.
     mesh: Option<crate::MeshShaderLimits>,
     heap: Option<crate::DescriptorHeap>,
+    #[allow(dead_code)]
+    device: Device,
 }
 
 impl Device {
@@ -275,19 +280,19 @@ impl Device {
                 ccw: desc.ccw,
             },
         )?;
-        let mut keep = rtv;
-        keep.extend(dsv);
-        keep.extend(cbv);
-        keep.extend(srv);
-        keep.extend(uav);
+        let bindings = BindingTable::new(&cbv, &srv, &uav);
+        let mut targets = rtv;
+        targets.extend(dsv);
         Ok(Rasterizer {
             inner,
             push_size: desc.push_size,
-            keep_alive: Mutex::new(keep),
+            bindings: Mutex::new(bindings),
+            _targets: targets,
             _samplers: samplers,
             reflection: lists.reflection,
             mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
             heap: desc.heap.cloned(),
+            device: self.clone(),
         })
     }
 }
@@ -384,7 +389,8 @@ impl Rasterizer {
 
     fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
         let mut v: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
-        v.extend(self.keep_alive.lock().unwrap().iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v.extend(self._targets.iter().map(|r| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
+        v.extend(self.bindings.lock().unwrap().iter().map(|(_, _, r)| Arc::new(r.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         v.extend(self._samplers.iter().map(|s| Arc::new(s.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         v
     }
@@ -471,7 +477,7 @@ impl Rasterizer {
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
         self.inner.bind(class, index, r.backend_impl())?;
-        self.keep_alive.lock().unwrap().push(r.backend_impl().clone());
+        self.bindings.lock().unwrap().set(class, index, r.backend_impl().clone());
         Ok(())
     }
 }

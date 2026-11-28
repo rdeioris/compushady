@@ -19,6 +19,7 @@
 struct ReadmeDoctests;
 
 pub mod backend;
+mod bindings;
 mod copy;
 mod error;
 mod fence;
@@ -33,6 +34,7 @@ mod types;
 use std::sync::{Arc, Mutex};
 
 pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
+use bindings::BindingTable;
 use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
 pub use raw_window_handle;
 pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
@@ -139,7 +141,7 @@ impl Device {
             }
         }
         let inner = self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
-        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()) })
+        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone() })
     }
 
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture> {
@@ -179,7 +181,7 @@ impl Device {
             }
         }
         let inner = self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?;
-        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()) })
+        Ok(Resource { inner, _heap: heap.map(|(h, _)| h.clone()), device: self.clone() })
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
@@ -222,10 +224,8 @@ impl Device {
                 heap: desc.heap.map(|h| &h.inner),
             },
         )?;
-        let mut keep = cbv;
-        keep.extend(srv);
-        keep.extend(uav);
-        Ok(Compute { inner, push_size: desc.push_size, keep_alive: Mutex::new(keep), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned() })
+        let bindings = BindingTable::new(&cbv, &srv, &uav);
+        Ok(Compute { inner, push_size: desc.push_size, bindings: Mutex::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
     }
 }
 
@@ -282,6 +282,8 @@ pub enum BlasGeometry<'a> {
 #[derive(Clone)]
 pub struct Blas {
     inner: Arc<dyn ResourceImpl>,
+    #[allow(dead_code)]
+    device: Device,
 }
 
 /// An instance of a [`Blas`] in a [`Tlas`].
@@ -313,6 +315,8 @@ impl<'a> TlasInstance<'a> {
 pub struct Tlas {
     resource: Resource,
     max_instances: u32,
+    #[allow(dead_code)]
+    device: Device,
 }
 
 impl Tlas {
@@ -356,14 +360,14 @@ impl Device {
                 BlasGeometry::Aabbs { aabbs, offset, stride, count } => backend::BlasGeometryImpl::Aabbs { aabbs: aabbs.inner.as_ref(), offset, stride, count },
             })
             .collect();
-        Ok(Blas { inner: self.inner.create_blas(&list)? })
+        Ok(Blas { inner: self.inner.create_blas(&list)?, device: self.clone() })
     }
 
     pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
         if max_instances == 0 {
             return Err(Error::Value("a TLAS needs room for at least one instance".into()));
         }
-        Ok(Tlas { resource: Resource { inner: self.inner.create_tlas(max_instances)?, _heap: None }, max_instances })
+        Ok(Tlas { resource: Resource { inner: self.inner.create_tlas(max_instances)?, _heap: None, device: self.clone() }, max_instances, device: self.clone() })
     }
 }
 
@@ -416,6 +420,8 @@ impl Heap {
 pub struct Resource {
     inner: Arc<dyn ResourceImpl>,
     _heap: Option<Heap>,
+    #[allow(dead_code)]
+    device: Device,
 }
 
 /// Buffers and textures share one type; these aliases document intent.
@@ -609,7 +615,7 @@ impl Resource {
         if mip >= self.mips() {
             return Err(Error::Value(format!("invalid mip level {mip} (the texture has {})", self.mips())));
         }
-        Ok(Resource { inner: self.inner.mip_view(&self.inner, mip)?, _heap: self._heap.clone() })
+        Ok(Resource { inner: self.inner.mip_view(&self.inner, mip)?, _heap: self._heap.clone(), device: self.device.clone() })
     }
 
     /// Map (or unmap) many tiles of a sparse resource in one queue operation and wait. GPU
@@ -718,11 +724,13 @@ pub(crate) fn named_slot(reflection: &Option<Arc<shaders::Reflection>>, name: &s
 pub struct Compute {
     inner: Arc<dyn ComputeImpl>,
     push_size: u32,
-    keep_alive: Mutex<Vec<Arc<dyn ResourceImpl>>>,
+    bindings: Mutex<BindingTable>,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<shaders::Reflection>>,
     /// The descriptor heap the pipeline reads from (kept alive, told about submitted work).
     heap: Option<DescriptorHeap>,
+    #[allow(dead_code)]
+    device: Device,
 }
 
 impl Compute {
@@ -792,7 +800,7 @@ impl Compute {
     /// The pipeline and everything bound to it, kept alive by a pending fence.
     fn keep(&self) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
         let mut v = vec![keep(self.inner.clone())];
-        v.extend(self.keep_alive.lock().unwrap().iter().map(|r| keep(r.clone())));
+        v.extend(self.bindings.lock().unwrap().iter().map(|(_, _, r)| keep(r.clone())));
         v.extend(self._samplers.iter().map(|s| keep(s.clone())));
         v
     }
@@ -815,7 +823,7 @@ impl Compute {
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
         self.inner.bind(class, index, &r.inner)?;
-        self.keep_alive.lock().unwrap().push(r.inner.clone());
+        self.bindings.lock().unwrap().set(class, index, r.inner.clone());
         Ok(())
     }
 }

@@ -140,6 +140,69 @@ pub trait DeviceImpl: Send + Sync {
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
     }
+    /// A command list recording work to submit as one unit.
+    fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
+        Err(crate::Error::Unsupported(format!("command lists on the {} backend", self.backend().name())))
+    }
+}
+
+/// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).
+pub type RecordedBindings = Arc<dyn Any + Send + Sync>;
+
+/// One command of a command list; borrows everything it refers to.
+pub enum Op<'a> {
+    Dispatch { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, groups: [u32; 3], push: &'a [u8] },
+    DispatchIndirect { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
+    DispatchRays { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, size: [u32; 3], push: &'a [u8] },
+    Draw { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &'a [u8] },
+    DrawIndirect {
+        pipeline: &'a Arc<dyn RasterizerImpl>,
+        bindings: &'a RecordedBindings,
+        args: &'a dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&'a dyn ResourceImpl, u64)>,
+        push: &'a [u8],
+    },
+    DispatchMesh { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, groups: [u32; 3], push: &'a [u8] },
+    DispatchMeshIndirect {
+        pipeline: &'a Arc<dyn RasterizerImpl>,
+        bindings: &'a RecordedBindings,
+        args: &'a dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&'a dyn ResourceImpl, u64)>,
+        push: &'a [u8],
+    },
+    Clear { pipeline: &'a Arc<dyn RasterizerImpl>, color: [f32; 4], depth: f32 },
+    Copy { src: &'a dyn ResourceImpl, dst: &'a dyn ResourceImpl, copy: &'a ResolvedCopy },
+    BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>] },
+    BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>] },
+    InitTexture { texture: &'a dyn ResourceImpl },
+}
+
+/// Barriers resolved to backend objects.
+// tracker types are crate-private until backends are ported; the trait is internal in practice.
+#[allow(private_interfaces)]
+pub struct BarrierImpl<'a> {
+    pub resource: &'a dyn ResourceImpl,
+    pub sub: crate::tracker::Sub,
+    pub before: crate::tracker::State,
+    pub after: crate::tracker::State,
+}
+
+pub trait CommandListImpl: Send {
+    fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()>;
+    fn full_barrier(&mut self) -> Result<()>;
+    fn record(&mut self, op: Op<'_>) -> Result<()>;
+    /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility barrier, submit.
+    fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
+    /// Barriers emitted so far (tests only; backends that emit none return 0).
+    fn debug_barrier_count(&self) -> usize {
+        0
+    }
 }
 
 /// Geometry of a bottom level acceleration structure (buffers in GPU memory).
@@ -273,6 +336,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn is_view(&self) -> bool {
         false
     }
+    /// `(parent, mip)` for a mip view; `None` for a whole resource.
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
+        None
+    }
     /// Queue a validated copy without waiting for it. The default runs it synchronously.
     fn copy_to_submit(&self, dst: &dyn ResourceImpl, copy: &ResolvedCopy) -> Result<Arc<dyn FenceImpl>> {
         self.copy_to(dst, copy)?;
@@ -346,11 +413,15 @@ pub struct RayTracerDescImpl<'a> {
 }
 
 pub trait RayTracerImpl: Send + Sync {
+    /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
+    fn snapshot(&self) -> RecordedBindings;
     fn dispatch_rays_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>>;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
 }
 
 pub trait ComputeImpl: Send + Sync {
+    /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
+    fn snapshot(&self) -> RecordedBindings;
     fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()>;
     fn dispatch_indirect(&self, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()>;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
@@ -399,6 +470,8 @@ pub struct RasterizerDescImpl<'a> {
 }
 
 pub trait RasterizerImpl: Send + Sync {
+    /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
+    fn snapshot(&self) -> RecordedBindings;
     /// Queue a draw of a triangle list (no vertex buffers: vertex shaders use SV_VertexID).
     fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Arc<dyn FenceImpl>>;
     /// Queue a clear of the render targets to `color` and of the depth target to `depth`.
