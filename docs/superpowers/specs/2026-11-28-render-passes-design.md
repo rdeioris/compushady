@@ -1,6 +1,6 @@
 # Render passes, raster state and index buffers
 
-Status: design, awaiting approval. Step 2 of the work that lets a full renderer (Sandtable) run on compushady. Builds on step 1, command lists (`2026-11-28-command-lists-design.md`).
+Status: approved by the user 2026-11-28. Step 2 of the work that lets a full renderer (Sandtable) run on compushady. Builds on step 1, command lists (`2026-11-28-command-lists-design.md`).
 
 ## 1. Problem
 
