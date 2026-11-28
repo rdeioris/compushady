@@ -15,7 +15,7 @@ Join the Discord server for support: https://discord.gg/2WvdpkYXHW
 
 ```toml
 [dependencies]
-compushady = { version = "1.0.0-alpha.1", features = ["dxc-download"] }
+compushady = { version = "1.0.0-alpha.2", features = ["dxc-download"] }
 ```
 
 The `dxc-download` feature is optional. You need it only if you write HLSL and don't want to
@@ -243,7 +243,7 @@ Binding by name (`ComputeDesc::named`) avoids all of this.
 To keep only what you need, turn off the defaults:
 
 ```toml
-compushady = { version = "1.0.0-alpha.1", default-features = false, features = ["vulkan", "naga"] }
+compushady = { version = "1.0.0-alpha.2", default-features = false, features = ["vulkan", "naga"] }
 ```
 
 ## Environment variables

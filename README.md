@@ -735,7 +735,7 @@ The Python module is a thin ctypes layer over the `compushady` crate, which you 
 
 ```toml
 [dependencies]
-compushady = { version = "1.0.0-alpha.1", features = ["dxc-download"] }
+compushady = { version = "1.0.0-alpha.2", features = ["dxc-download"] }
 ```
 
 DXC is too big to ship inside a crate, so HLSL needs it at run time. The `dxc-download` feature
