@@ -151,12 +151,14 @@ fn apply(entry: &mut Entry, u: &Use, out: &mut Vec<Barrier>) {
         }
         (Sub::Mip(m), Entry::Whole(s)) => {
             let mut v = vec![*s; u.mips.max(1) as usize];
+            debug_assert!((m as usize) < v.len());
             let (n, b) = step(u.key, Sub::Mip(m), v[m as usize], u.state);
             v[m as usize] = n;
             out.extend(b);
             *entry = Entry::Mips(v);
         }
         (Sub::Mip(m), Entry::Mips(v)) => {
+            debug_assert!((m as usize) < v.len());
             let (n, b) = step(u.key, Sub::Mip(m), v[m as usize], u.state);
             v[m as usize] = n;
             out.extend(b);
@@ -164,25 +166,80 @@ fn apply(entry: &mut Entry, u: &Use, out: &mut Vec<Barrier>) {
     }
 }
 
-fn fresh(u: &Use) -> Entry {
+/// One key as this list has used it. A mip the list has not touched yet is `None`: its
+/// state is the device's, and its first use is compared with the device at submit.
+enum LEntry {
+    Whole(State),
+    Mips(Vec<Option<State>>),
+}
+
+/// A first use inside a list: (key, sub, mips, state) as `fixups` compares it with the device.
+type FirstUse = (ResourceKey, Sub, u32, State);
+
+fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: bool, out: &mut Recorded) {
+    let mips = u.mips.max(1) as usize;
+    if let LEntry::Whole(s) = *entry {
+        match u.sub {
+            Sub::Whole => {
+                let (n, b) = step(u.key, Sub::Whole, s, u.state);
+                *entry = LEntry::Whole(n);
+                out.barriers.extend(b);
+                return;
+            }
+            Sub::Mip(_) => *entry = LEntry::Mips(vec![Some(s); mips]),
+        }
+    }
+    let v = match &mut *entry {
+        LEntry::Mips(v) => v,
+        LEntry::Whole(_) => unreachable!("split above"),
+    };
     match u.sub {
-        Sub::Whole => Entry::Whole(u.state),
+        Sub::Whole => {
+            let mut stages = u.state.stages;
+            for (i, slot) in v.iter_mut().enumerate() {
+                match *slot {
+                    None => {
+                        first.push((u.key, Sub::Mip(i as u32), u.mips, u.state));
+                        out.full |= unknown;
+                    }
+                    Some(s) => {
+                        let (n, b) = step(u.key, Sub::Mip(i as u32), s, u.state);
+                        stages = stages.union(n.stages);
+                        out.barriers.extend(b);
+                    }
+                }
+            }
+            *entry = LEntry::Whole(State { stages, ..u.state });
+        }
         Sub::Mip(m) => {
-            let mut v = vec![State::COMMON; u.mips.max(1) as usize];
-            v[m as usize] = u.state;
-            Entry::Mips(v)
+            let i = m as usize;
+            debug_assert!(i < v.len());
+            match v[i] {
+                None => {
+                    first.push((u.key, u.sub, u.mips, u.state));
+                    out.full |= unknown;
+                    v[i] = Some(u.state);
+                }
+                Some(s) => {
+                    let (n, b) = step(u.key, u.sub, s, u.state);
+                    v[i] = Some(n);
+                    out.barriers.extend(b);
+                }
+            }
         }
     }
 }
 
 /// The accesses of one command list, in recording order.
 pub(crate) struct ListTracker {
-    /// First use of each key (compared with the device state at submit).
-    first: Vec<(ResourceKey, Sub, u32, State)>,
-    last: HashMap<ResourceKey, Entry>,
-    /// Keys passed to `barrier_on` before their first use: dirty at submit.
+    /// First use of each key or mip (compared with the device state at submit).
+    first: Vec<FirstUse>,
+    last: HashMap<ResourceKey, LEntry>,
+    /// Keys passed to `barrier_on` before the list used them: dirty at submit.
     forced: HashSet<ResourceKey>,
-    /// `mark_unknown_after` was called: keys first seen from now on need a full barrier.
+    /// Mips passed to `barrier_on` while the list had not used them yet: dirty at submit.
+    pending: HashSet<(ResourceKey, u32)>,
+    /// `mark_unknown_after` was called: first uses from now on need a full barrier.
     unknown: bool,
     /// A full barrier before the first operation.
     pub leading_full: bool,
@@ -191,7 +248,15 @@ pub(crate) struct ListTracker {
 
 impl ListTracker {
     pub fn new() -> Self {
-        Self { first: Vec::new(), last: HashMap::new(), forced: HashSet::new(), unknown: false, leading_full: false, ops: 0 }
+        Self {
+            first: Vec::new(),
+            last: HashMap::new(),
+            forced: HashSet::new(),
+            pending: HashSet::new(),
+            unknown: false,
+            leading_full: false,
+            ops: 0,
+        }
     }
 
     pub fn record(&mut self, uses: &[Use]) -> Recorded {
@@ -199,11 +264,20 @@ impl ListTracker {
         let mut out = Recorded { barriers: Vec::new(), full: false };
         for u in uses {
             match self.last.get_mut(&u.key) {
-                Some(entry) => apply(entry, u, &mut out.barriers),
+                Some(entry) => list_apply(u, entry, &mut self.first, self.unknown, &mut out),
                 None => {
-                    out.full |= self.unknown;
                     self.first.push((u.key, u.sub, u.mips, u.state));
-                    self.last.insert(u.key, fresh(u));
+                    out.full |= self.unknown;
+                    let entry = match u.sub {
+                        Sub::Whole => LEntry::Whole(u.state),
+                        Sub::Mip(m) => {
+                            let mut v = vec![None; u.mips.max(1) as usize];
+                            debug_assert!((m as usize) < v.len());
+                            v[m as usize] = Some(u.state);
+                            LEntry::Mips(v)
+                        }
+                    };
+                    self.last.insert(u.key, entry);
                 }
             }
         }
@@ -218,15 +292,30 @@ impl ListTracker {
 
     pub fn mark_unknown_after(&mut self) {
         self.unknown = true;
-        self.last.values_mut().for_each(Entry::dirty);
+        for e in self.last.values_mut() {
+            match e {
+                LEntry::Whole(s) => *s = s.dirtied(),
+                LEntry::Mips(v) => v.iter_mut().flatten().for_each(|s| *s = s.dirtied()),
+            }
+        }
     }
 
     pub fn barrier_on(&mut self, keys: &[ResourceKey]) {
         for k in keys {
             match self.last.get_mut(k) {
-                Some(e) => e.dirty(),
                 None => {
                     self.forced.insert(*k);
+                }
+                Some(LEntry::Whole(s)) => *s = s.dirtied(),
+                Some(LEntry::Mips(v)) => {
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        match slot {
+                            Some(s) => *s = s.dirtied(),
+                            None => {
+                                self.pending.insert((*k, i as u32));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -255,7 +344,8 @@ impl DeviceState {
                     Entry::Whole(State::COMMON)
                 }
             };
-            if list.forced.contains(key) {
+            let pending = matches!(sub, Sub::Mip(m) if list.pending.contains(&(*key, *m)));
+            if list.forced.contains(key) || pending {
                 entry.dirty();
             }
             apply(&mut entry, &Use { key: *key, sub: *sub, mips: *mips, state: *state }, &mut out.barriers);
@@ -263,17 +353,50 @@ impl DeviceState {
         out
     }
 
+    /// The device entry for `key`, split into `mips` per-mip states if it was whole.
+    fn mips_of(&mut self, key: ResourceKey, mips: usize) -> &mut Vec<State> {
+        let entry = self.states.entry(key).or_insert(Entry::Whole(State::COMMON));
+        if let Entry::Whole(s) = *entry {
+            *entry = Entry::Mips(vec![s; mips]);
+        }
+        match entry {
+            Entry::Mips(v) => v,
+            Entry::Whole(_) => unreachable!("split above"),
+        }
+    }
+
     pub fn commit(&mut self, list: &ListTracker, submitted_with_full: bool) {
         if submitted_with_full {
             self.states.values_mut().for_each(Entry::clean);
             self.fresh_dirty = false;
         }
-        for (k, e) in &list.last {
-            let mut e = e.clone();
-            if !list.unknown {
-                e.clean();
+        for (key, entry) in &list.last {
+            match entry {
+                LEntry::Whole(s) => {
+                    self.states.insert(*key, Entry::Whole(*s));
+                }
+                LEntry::Mips(v) if v.iter().all(Option::is_some) => {
+                    self.states.insert(*key, Entry::Mips(v.iter().flatten().copied().collect()));
+                }
+                LEntry::Mips(v) => {
+                    // Mips the list never touched keep the device's state.
+                    let dev = self.mips_of(*key, v.len());
+                    for (i, slot) in v.iter().enumerate() {
+                        if let Some(s) = slot {
+                            dev[i] = *s;
+                        }
+                    }
+                }
             }
-            self.states.insert(*k, e);
+        }
+        // barrier_on named a mip the list never used: the device's copy stays dirty.
+        for (key, i) in &list.pending {
+            if let Some(LEntry::Mips(v)) = list.last.get(key) {
+                if v[*i as usize].is_none() {
+                    let dev = self.mips_of(*key, v.len());
+                    dev[*i as usize] = dev[*i as usize].dirtied();
+                }
+            }
         }
         if list.unknown {
             self.states.values_mut().for_each(Entry::dirty);
@@ -448,5 +571,86 @@ mod tests {
         let b = t.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]).barriers;
         assert_eq!(b.len(), 1);
         assert!(b[0].hazard());
+    }
+
+    fn mip(m: u32, access: Access, stages: Stages) -> Use {
+        Use { key: 1, sub: Sub::Mip(m), mips: 3, state: st(access, stages) }
+    }
+
+    fn whole3(access: Access, stages: Stages) -> Use {
+        Use { key: 1, sub: Sub::Whole, mips: 3, state: st(access, stages) }
+    }
+
+    #[test]
+    fn mip_first_use_keeps_device_state_of_other_mips() {
+        let mut dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.record(&[mip(0, Access::Storage, Stages::COMPUTE)]);
+        dev.commit(&a, false);
+        let mut b = ListTracker::new();
+        b.record(&[mip(1, Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&b, false);
+        let mut c = ListTracker::new();
+        c.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        let r = dev.fixups(&c);
+        assert!(
+            r.barriers
+                .iter()
+                .any(|b| b.sub == Sub::Mip(0) && b.hazard() && b.before.access == Access::Storage),
+            "mip 0 still holds list A's write"
+        );
+    }
+
+    #[test]
+    fn whole_after_first_mip_use_defers_untouched_mips_to_fixups() {
+        let mut t = ListTracker::new();
+        let r = t.record(&[mip(1, Access::Storage, Stages::COMPUTE)]);
+        assert!(r.barriers.is_empty());
+        let r = t.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(r.barriers.len(), 1);
+        assert_eq!(r.barriers[0].sub, Sub::Mip(1));
+        let subs: Vec<Sub> = DeviceState::new().fixups(&t).barriers.iter().map(|b| b.sub).collect();
+        assert!(subs.contains(&Sub::Mip(0)) && subs.contains(&Sub::Mip(2)));
+    }
+
+    #[test]
+    fn barrier_on_after_last_use_carries_to_next_list() {
+        let mut dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
+        a.barrier_on(&[1]);
+        dev.commit(&a, false);
+        let mut b = ListTracker::new();
+        b.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
+        let r = dev.fixups(&b);
+        assert_eq!(r.barriers.len(), 1);
+        assert!(r.barriers[0].hazard());
+    }
+
+    #[test]
+    fn forced_key_before_first_use() {
+        let mut dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&a, false);
+        let mut b = ListTracker::new();
+        b.barrier_on(&[1]);
+        b.record(&[u(1, Access::ShaderRead, Stages::COMPUTE)]);
+        let r = dev.fixups(&b);
+        assert_eq!(r.barriers.len(), 1);
+        assert!(r.barriers[0].hazard());
+    }
+
+    #[test]
+    fn leading_full_only_before_the_first_operation() {
+        let dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.full_barrier();
+        assert!(dev.fixups(&a).full);
+        let mut b = ListTracker::new();
+        b.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        b.full_barrier();
+        assert!(!b.leading_full);
+        assert!(!dev.fixups(&b).full);
     }
 }
