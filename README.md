@@ -887,14 +887,16 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
   constants.
 * In an indexed strip, index 0xFFFF / 0xFFFFFFFF restarts the strip on wgpu and Metal, not on
   Vulkan or D3D12.
-* Vulkan and Metal need a vertex shader that writes the point size for point lists; wgpu over
-  D3D12 refuses such shaders, so WebGPU points are always one pixel.
+* Vulkan and Metal need a vertex shader that writes the point size for point lists. WebGPU
+  points are always one pixel, on every backend; separately, wgpu over D3D12 refuses a shader
+  that writes the point size (naga's HLSL backend has no such builtin).
 * wgpu: `Min`/`Max` blending only with `One` factors, no depth bias on lines and points, and each
   strip pipeline is built twice (U16 and U32 indices).
-* Metal: blending 32-bit float targets needs an Apple7 GPU or later; U16 indices read from an
+* Metal: blending 32-bit float targets needs an Apple7 GPU or later, or a Mac2 one (Intel and
+  AMD Macs); U16 indices read from an
   offset that is not a multiple of 4 may be misaligned on Intel and AMD Macs.
 * Errors on every backend: a scissor outside the targets, an index offset that is not a multiple
-  of the index size, a mesh pipeline with a topology other than triangle lists, 3D targets,
+  of the index size, a mesh pipeline with a topology other than triangle lists, 1D and 3D targets,
   array targets in a render pass.
 
 ### wgpu / WebGPU limits

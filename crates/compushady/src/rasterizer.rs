@@ -14,7 +14,7 @@
 //! targets. Outside a pass (one-shot calls such as [`Rasterizer::draw`], and list draws outside a
 //! pass) a draw runs in a pass of its own on the baked targets, loading and storing them; a
 //! formats-only pipeline has none, so that is an `Error::Value`. Targets have one size; a pass
-//! takes 2D textures and mip views only, and 3D and sparse textures are never targets.
+//! takes 2D textures and mip views only, and 1D, 3D and sparse textures are never targets.
 //!
 //! # Raster state
 //!
@@ -47,13 +47,15 @@
 //! - In an indexed strip, index 0xFFFF (U16) or 0xFFFFFFFF (U32) restarts the strip on wgpu and
 //!   Metal, but not on Vulkan or D3D12: keep those values out of strips.
 //! - Vulkan and Metal need a vertex shader that writes the point size (`[[vk::builtin("PointSize")]]`)
-//!   for `PointList`. wgpu over D3D12 refuses such shaders (naga's HLSL output has no point
-//!   size), so WebGPU points are always one pixel.
+//!   for `PointList`. On wgpu points are always one pixel (WebGPU fixes the point size), and
+//!   wgpu over D3D12 refuses a shader that writes the point size (naga's HLSL backend has no
+//!   such builtin).
 //! - wgpu bakes the strip index format into a pipeline: each strip pipeline builds a U16 and a
 //!   U32 variant.
 //! - Metal: a U16 index buffer read from an offset that is not a multiple of 4 (an odd
 //!   `first_index`, say) may be misaligned on Intel and AMD Macs (only Apple GPUs were tested).
-//! - Metal: blending 32-bit float targets needs an Apple7 GPU or later.
+//! - Metal: blending 32-bit float targets needs an Apple7 GPU or later, or a Mac2 one (Intel and
+//!   AMD Macs).
 //! - Mesh pipelines take raster state from Rust only: the C and Python `rasterizer2` creates
 //!   vertex pipelines, and their mesh pipelines keep the defaults.
 
@@ -291,10 +293,10 @@ impl Device {
             let Some(info) = t.info().texture else {
                 return Err(Error::Value("render and depth targets must be textures".into()));
             };
-            // Metal could draw into a 3D texture's slices, the other backends cannot: refused
-            // everywhere, as in a render pass.
-            if info.dimension == crate::TextureDimension::D3 {
-                return Err(Error::Value("render and depth targets cannot be 3D textures".into()));
+            // As in a render pass: 2D only (baked arrays stay allowed). Some backends could draw
+            // into 1D textures or 3D slices, others cannot.
+            if info.dimension != crate::TextureDimension::D2 {
+                return Err(Error::Value("render and depth targets must be 2D textures (not 1D or 3D)".into()));
             }
             // As in a render pass (`CommandList::begin_render`): refused here, before any list.
             let texture = t.backend_impl().view_of().map_or(t.backend_impl(), |(parent, _)| parent);
