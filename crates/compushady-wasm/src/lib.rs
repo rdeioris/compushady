@@ -337,10 +337,13 @@ impl Bindings {
     /// Blend state of the next colour target (factors, ops and the write mask as numbers).
     #[allow(clippy::too_many_arguments)]
     pub fn blend(&mut self, color_src: u32, color_dst: u32, color_op: u32, alpha_src: u32, alpha_dst: u32, alpha_op: u32, write_mask: u32) -> Result<(), JsError> {
+        if write_mask > 15 {
+            return Err(JsError::new("blend writeMask must be 0 to 15"));
+        }
         self.blend.push(cs::BlendState {
             color: blend_component(color_src, color_dst, color_op)?,
             alpha: blend_component(alpha_src, alpha_dst, alpha_op)?,
-            write_mask: cs::ColorWrites((write_mask & 15) as u8),
+            write_mask: cs::ColorWrites(write_mask as u8),
         });
         Ok(())
     }
@@ -431,7 +434,7 @@ impl Resource {
     }
 
     pub fn upload(&self, data: &[u8], offset: f64) -> Result<(), JsError> {
-        self.inner.upload(data, offset as u64).map_err(js_err)
+        self.inner.upload(data, offset_u64(offset)?).map_err(js_err)
     }
 
     pub fn upload2d(&self, data: &[u8], pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<(), JsError> {
@@ -445,7 +448,11 @@ impl Resource {
 
     /// Resolves to a `Uint8Array` (`size == 0` reads up to the end).
     pub fn readback(&self, size: f64, offset: f64) -> Promise {
-        let fut = self.inner.readback_async(size as u64, offset as u64);
+        let offset = match offset_u64(offset) {
+            Ok(o) => o,
+            Err(e) => return Promise::reject(&e.into()),
+        };
+        let fut = self.inner.readback_async(size as u64, offset);
         promise(&self.device, async move { fut.await.map(|v| JsValue::from(Uint8Array::from(&v[..]))) })
     }
 
@@ -511,12 +518,12 @@ impl Compute {
 
     #[wasm_bindgen(js_name = dispatchIndirect)]
     pub fn dispatch_indirect(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsError> {
-        self.inner.dispatch_indirect(&args.inner, offset as u64, push).map_err(js_err)
+        self.inner.dispatch_indirect(&args.inner, offset_u64(offset)?, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = dispatchIndirectSubmit)]
     pub fn dispatch_indirect_submit(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<Fence, JsError> {
-        let inner = self.inner.dispatch_indirect_submit(&args.inner, offset as u64, push).map_err(js_err)?;
+        let inner = self.inner.dispatch_indirect_submit(&args.inner, offset_u64(offset)?, push).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 
@@ -557,13 +564,13 @@ impl Rasterizer {
     #[wasm_bindgen(js_name = drawIndexed)]
     #[allow(clippy::too_many_arguments)]
     pub fn draw_indexed(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
-        self.inner.draw_indexed(&index_buffer.inner, offset as u64, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)
+        self.inner.draw_indexed(&index_buffer.inner, offset_u64(offset)?, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndexedSubmit)]
     #[allow(clippy::too_many_arguments)]
     pub fn draw_indexed_submit(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence, JsError> {
-        let inner = self.inner.draw_indexed_submit(&index_buffer.inner, offset as u64, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)?;
+        let inner = self.inner.draw_indexed_submit(&index_buffer.inner, offset_u64(offset)?, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 
@@ -589,6 +596,15 @@ impl Rasterizer {
     #[wasm_bindgen(js_name = bindUav)]
     pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsError> {
         self.inner.bind_uav(index, &r.inner).map_err(js_err)
+    }
+}
+
+/// A byte offset: a non-negative integer (not saturated through `as`).
+fn offset_u64(v: f64) -> Result<u64, JsError> {
+    if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 9007199254740991.0 {
+        Ok(v as u64)
+    } else {
+        Err(JsError::new("offset must be a non-negative integer"))
     }
 }
 
@@ -618,7 +634,7 @@ impl CommandList {
 
     #[wasm_bindgen(js_name = dispatchIndirect)]
     pub fn dispatch_indirect(&mut self, compute: &Compute, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsError> {
-        self.list()?.dispatch_indirect(&compute.inner, &args.inner, offset as u64, push).map_err(js_err)
+        self.list()?.dispatch_indirect(&compute.inner, &args.inner, offset_u64(offset)?, push).map_err(js_err)
     }
 
     pub fn draw(&mut self, r: &Rasterizer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
@@ -627,7 +643,7 @@ impl CommandList {
 
     #[wasm_bindgen(js_name = drawIndirect)]
     pub fn draw_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsError> {
-        let indirect = cs::DrawIndirect::multi(&args.inner, offset as u64, draw_count, stride);
+        let indirect = cs::DrawIndirect::multi(&args.inner, offset_u64(offset)?, draw_count, stride);
         self.list()?.draw_indirect(&r.inner, indirect, push).map_err(js_err)
     }
 
@@ -666,7 +682,7 @@ impl CommandList {
     /// `format`: 0 = u16, 1 = u32.
     #[wasm_bindgen(js_name = setIndexBuffer)]
     pub fn set_index_buffer(&mut self, buffer: &Resource, offset: f64, format: u32) -> Result<(), JsError> {
-        self.list()?.set_index_buffer(&buffer.inner, offset as u64, index_format(format)?).map_err(js_err)
+        self.list()?.set_index_buffer(&buffer.inner, offset_u64(offset)?, index_format(format)?).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndexed)]
@@ -677,7 +693,7 @@ impl CommandList {
 
     #[wasm_bindgen(js_name = drawIndexedIndirect)]
     pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsError> {
-        let indirect = cs::DrawIndirect::multi(&args.inner, offset as u64, draw_count, stride);
+        let indirect = cs::DrawIndirect::multi(&args.inner, offset_u64(offset)?, draw_count, stride);
         self.list()?.draw_indexed_indirect(&r.inner, indirect, push).map_err(js_err)
     }
 

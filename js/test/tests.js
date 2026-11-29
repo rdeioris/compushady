@@ -530,6 +530,22 @@ fn main() { a[0] = 3u; a[1] = 1u; a[2] = 3u; a[3] = 0u; a[4] = 0u; }`), { uav: [
   assertEqual(await lr(targets[5]), [...OFF, ...ON_RED], 'index buffer offset');
 });
 
+test('render pass: argument errors', async () => {
+  const t = target();
+  const d = target(cs.D32_FLOAT);
+  const list = new cs.CommandList();
+  await assertRejects(() => list.beginRender({ color: [{ view: t, load: [1, 0, 0] }] }), /clear value/);
+  await assertRejects(() => list.beginRender({ color: [{ view: t, load: 0.5 }] }), /clear value/);
+  await assertRejects(() => list.beginRender({ color: [{ view: t, load: BLACK }], depth: { view: d, load: [1] } }), /clear value/);
+  await assertRejects(() => list.beginRender({ color: [{ view: t, load: BLACK }], depth: { view: d, load: 'clear' } }), /clear value/);
+  await assertRejects(() => passRaster(verts(TRI_L), { blend: [{ writeMask: 16 }] }), /writeMask/);
+  const ib = u32s([0, 1, 2]);
+  list.beginRender({ color: [{ view: t, load: BLACK }] });
+  await assertRejects(() => list.setIndexBuffer(ib, -4), /offset/);
+  await assertRejects(() => list.setIndexBuffer(ib, 2.5), /offset/);
+  await assertRejects(() => list.drawIndexedIndirect(passRaster(verts(TRI_L)), u32s([0, 0, 0, 0, 0]), -4), /offset/);
+});
+
 async function presented(canvas) {
   // The WebGPU canvas content is readable until the end of the current task.
   const c2d = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');

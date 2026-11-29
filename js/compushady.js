@@ -354,7 +354,9 @@ export class Rasterizer {
       const dsvFormat = opt(options, 'dsv_format', undefined);
       if (dsvFormat !== undefined && dsvFormat !== null) bindings.dsvFormat(dsvFormat);
       for (const b of opt(options, 'blend', [])) {
-        bindings.blend(...blendComponent(b.color), ...blendComponent(b.alpha), b.writeMask ?? b.write_mask ?? 15);
+        const mask = b.writeMask ?? b.write_mask ?? 15;
+        if (!Number.isInteger(mask) || mask < 0 || mask > 15) throw new RangeError('blend writeMask must be an integer from 0 to 15');
+        bindings.blend(...blendComponent(b.color), ...blendComponent(b.alpha), mask);
       }
       const depth = opt(options, 'depth', undefined);
       if (depth) {
@@ -429,7 +431,7 @@ function loadOp(load, what) {
   if (load === 'load') return [0, undefined];
   if (load === 'dont-care') return [2, undefined];
   if (typeof load === 'number' || (load && typeof load === 'object' && 'length' in load)) return [1, load];
-  throw new TypeError(`invalid load of a ${what}: expected 'load', 'dont-care' or a clear value`);
+  throw new TypeError(`invalid load of a ${what}: expected 'load', 'dont-care' or a clear value (${what === 'depth target' ? 'a number' : 'an array of 4 numbers'})`);
 }
 
 /**

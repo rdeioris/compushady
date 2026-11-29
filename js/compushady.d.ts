@@ -263,7 +263,7 @@ export declare class CommandList {
   submit(): Promise<void>;
 }
 
-/** A graphics pipeline: triangle lists, no vertex buffers, back faces culled, y-up clip space. */
+/** A graphics pipeline: no vertex buffers, y-up clip space. Triangle lists with back faces culled unless `topology`, `cull` and the other raster state options say otherwise. */
 export declare class Rasterizer {
   constructor(vs: Shader, ps: Shader, options?: RasterizerOptions);
   readonly device: Device;
