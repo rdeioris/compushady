@@ -1257,9 +1257,8 @@ impl WgpuCompute {
         Ok(Self { bindings, pipeline })
     }
 
-    /// A compute pass on `enc` with the pipeline, the recorded bind groups and `push`, running `f`.
-    fn record(&self, enc: &mut wgpu::CommandEncoder, groups: &[wgpu::BindGroup], push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
-        let mut pass = enc.begin_compute_pass(&Default::default());
+    /// Set the pipeline, the recorded bind groups and `push` on `pass`, then run `f` on it.
+    fn record(&self, pass: &mut wgpu::ComputePass<'_>, groups: &[wgpu::BindGroup], push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
         pass.set_pipeline(&self.pipeline);
         for (i, g) in groups.iter().enumerate() {
             pass.set_bind_group(i as u32, g, &[]);
@@ -1267,7 +1266,7 @@ impl WgpuCompute {
         if let Some(data) = self.bindings.immediates(push) {
             pass.set_immediates(0, &data);
         }
-        f(&mut pass);
+        f(pass);
     }
 }
 
