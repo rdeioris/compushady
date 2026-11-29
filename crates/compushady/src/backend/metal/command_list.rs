@@ -198,6 +198,11 @@ impl MetalCommandList {
     /// The encoder for an operation of `kind`: the open one when it can take it,
     /// a new one otherwise.
     fn encoder_for(&mut self, kind: Kind, touches: bool) -> Result<()> {
+        // Compute, blit and acceleration structure work would end the pass's encoder (the core
+        // refuses it in a pass first).
+        if self.in_pass {
+            return Err(Error::Value("this operation cannot run inside a render pass".into()));
+        }
         let reuse = self.open.as_ref().is_some_and(|o| {
             o.kind() == kind
                 // Blit and acceleration structure commands of one encoder are not ordered.
@@ -462,6 +467,11 @@ impl MetalCommandList {
 
     /// Open a render pass (`Op::BeginRender`): one render encoder over its targets, with the
     /// viewport and scissor of the whole target and a zero blend constant.
+    ///
+    /// `pass.untracked` is ignored: it is for backends that split their work around untracked
+    /// operations (D3D12 segments). Metal needs no split: the pass's encoder always waits for the
+    /// device fence and updates it when a draw touched an untracked resource (F8), which orders
+    /// heap-placed and bindless work against the encoders around the pass.
     fn begin_render(&mut self, pass: &RenderPassImpl<'_>) -> Result<()> {
         if self.in_pass {
             return Err(Error::Value("a render pass is already open".into()));

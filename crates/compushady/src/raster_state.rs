@@ -98,6 +98,8 @@ pub(crate) struct RasterState {
 }
 
 impl RasterState {
+    /// Today's state (the tests check that defaults reproduce it).
+    #[cfg(test)]
     pub fn is_default(&self) -> bool {
         self.blend.iter().all(|b| *b == BlendState::default())
             && (self.dsv_format.is_none() || self.depth == DepthState::default())

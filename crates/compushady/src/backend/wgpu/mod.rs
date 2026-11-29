@@ -28,6 +28,7 @@ use super::{
     ResourceInfo, SamplerImpl, SwapchainImpl,
 };
 use crate::copy::ResolvedCopy;
+use crate::raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Topology};
 use crate::types::*;
 use crate::{Error, Format, Result};
 
@@ -132,7 +133,8 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::SHADER_F16
         | wgpu::Features::SHADER_INT64
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
-        | wgpu::Features::POLYGON_MODE_LINE;
+        | wgpu::Features::POLYGON_MODE_LINE
+        | wgpu::Features::DUAL_SOURCE_BLENDING;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -210,6 +212,15 @@ impl Gpu {
         r.map_err(|e| Error::Backend(format!("unable to map buffer: {e}")))
     }
 
+    /// The features of `format` as wgpu validates them: the adapter's own when the device has
+    /// TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES (or is downlevel), WebGPU's guaranteed ones
+    /// otherwise.
+    fn format_features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
+        let specific = self.device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            || !self.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+        if specific { self.adapter.get_texture_format_features(format) } else { format.guaranteed_format_features(self.device.features()) }
+    }
+
     /// Run `f` inside an error scope; validation errors become `Err`.
     fn checked<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
         // Error scopes resolve asynchronously in browsers: errors arrive through
@@ -225,6 +236,24 @@ impl Gpu {
             match block_on(scope.pop()) {
                 Some(e) => Err(Error::Value(e.to_string())),
                 None => Ok(r),
+            }
+        }
+    }
+
+    /// `checked`, also catching internal errors (a backend shader compiler refusing naga's
+    /// output): otherwise an invalid pipeline only shows up when a list using it is submitted.
+    fn checked_internal<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(f())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let r = self.checked(f);
+            match block_on(scope.pop()) {
+                Some(e) => Err(Error::Value(e.to_string())),
+                None => r,
             }
         }
     }
@@ -492,6 +521,7 @@ impl WgpuResource {
                     | wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::INDEX
             }
         };
         let buffer = gpu
@@ -1157,6 +1187,34 @@ fn narrow_storage_access(module: &mut naga::Module, handle: naga::Handle<naga::G
     module.global_variables.get_mut(handle).ty = new_handle;
 }
 
+/// Dual-source outputs from SPIR-V: only the second output carries `Index = 1`, which naga reads
+/// as `@blend_src(1)`, while WGSL also wants `@blend_src(0)` on the first (location 0): add it.
+fn pair_blend_src(module: &mut naga::Module) {
+    let fixed: Vec<_> = module
+        .types
+        .iter()
+        .filter_map(|(handle, ty)| {
+            let naga::TypeInner::Struct { members, .. } = &ty.inner else { return None };
+            let has = |src: Option<u32>| members.iter().any(|m| matches!(m.binding, Some(naga::Binding::Location { location: 0, blend_src, .. }) if blend_src == src));
+            if !has(Some(1)) || !has(None) {
+                return None;
+            }
+            let mut ty = ty.clone();
+            if let naga::TypeInner::Struct { members, .. } = &mut ty.inner {
+                for m in members {
+                    if let Some(naga::Binding::Location { location: 0, blend_src: src @ None, .. }) = &mut m.binding {
+                        *src = Some(0);
+                    }
+                }
+            }
+            Some((handle, ty))
+        })
+        .collect();
+    for (handle, ty) in fixed {
+        module.types.replace(handle, ty);
+    }
+}
+
 /// Parse a SPIR-V or WGSL blob into a naga module (typed buffers are rewritten after the
 /// formats of the buffers in `desc`).
 fn parse_module(shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga::Module> {
@@ -1408,12 +1466,18 @@ impl ComputeImpl for WgpuCompute {
     }
 }
 
-/// A render pipeline with its targets: triangle lists without vertex buffers, back faces culled
-/// (clockwise front unless `ccw`), depth test LESS with writes, viewport = target size. WebGPU
-/// clip space is y-up like D3D12, so no flip is needed.
+/// A render pipeline without vertex buffers, with the raster state of `desc.state` (clockwise
+/// front unless `ccw`) and, optionally, baked targets for draws outside a render pass (viewport
+/// = target size). WebGPU clip space is y-up like D3D12, so no flip is needed.
 pub struct WgpuRasterizer {
     bindings: Bindings,
+    /// For strip topologies, the variant whose strip index format is U32 (non-indexed draws
+    /// ignore it).
     pipeline: wgpu::RenderPipeline,
+    /// Strip topologies only: the same pipeline for U16 indices. WebGPU bakes the index format
+    /// of indexed strip draws into the pipeline (and restarts strips at the format's maximum
+    /// index), while compushady takes it from the index buffer.
+    strip16: Option<wgpu::RenderPipeline>,
     /// One attachment view per array layer of each target (draws render to layer 0, clears
     /// cover them all).
     rtv: Vec<Vec<wgpu::TextureView>>,
@@ -1453,49 +1517,76 @@ impl WgpuRasterizer {
         let rtv: Vec<_> = desc.rtv.iter().map(|r| target(r, false)).collect::<Result<_>>()?;
         let dsv = desc.dsv.map(|r| target(r, true)).transpose()?;
 
-        let mut vm = parse_module(vs, &desc.bindings)?;
-        let mut pm = parse_module(ps, &desc.bindings)?;
-        let (bindings, layout) =
-            Bindings::new(gpu.clone(), &mut [(&mut vm, wgpu::ShaderStages::VERTEX), (&mut pm, wgpu::ShaderStages::FRAGMENT)], &desc.bindings)?;
-        let targets: Vec<Option<wgpu::ColorTargetState>> =
-            rtv.iter().map(|(_, format)| Some(wgpu::ColorTargetState { format: *format, blend: None, write_mask: wgpu::ColorWrites::ALL })).collect();
-        let depth_stencil = dsv.as_ref().map(|(_, format)| wgpu::DepthStencilState {
-            format: *format,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: Default::default(),
-            bias: Default::default(),
-        });
-        let primitive = wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
+        let state = desc.state;
+        let colors = state.rtv_formats.iter().zip(&state.blend).map(|(f, b)| color_target(&gpu, *f, b)).collect::<Result<Vec<_>>>()?;
+        let depth_stencil = match state.dsv_format {
+            Some(f) => {
+                let format = wgpu_format(f).filter(|w| w.is_depth_stencil_format()).ok_or_else(|| Error::Value(format!("{} cannot be a depth target", format_name(f))))?;
+                let d = &state.depth;
+                Some(wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(d.write),
+                    depth_compare: Some(compare_function(d.compare)),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: d.bias.constant, slope_scale: d.bias.slope, clamp: d.bias.clamp },
+                })
+            }
+            None => None,
+        };
+        let topology = match state.topology {
+            Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+            Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+            Topology::LineList => wgpu::PrimitiveTopology::LineList,
+            Topology::LineStrip => wgpu::PrimitiveTopology::LineStrip,
+            Topology::PointList => wgpu::PrimitiveTopology::PointList,
+        };
+        let primitive = |strip_index_format| wgpu::PrimitiveState {
+            topology,
+            strip_index_format,
             front_face: if desc.ccw { wgpu::FrontFace::Ccw } else { wgpu::FrontFace::Cw },
-            cull_mode: Some(wgpu::Face::Back),
+            cull_mode: match state.cull {
+                CullMode::None => None,
+                CullMode::Front => Some(wgpu::Face::Front),
+                CullMode::Back => Some(wgpu::Face::Back),
+            },
             unclipped_depth: false,
             polygon_mode: if desc.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
             conservative: false,
         };
-        let pipeline = gpu.checked(|| {
+
+        let mut vm = parse_module(vs, &desc.bindings)?;
+        let mut pm = parse_module(ps, &desc.bindings)?;
+        pair_blend_src(&mut pm);
+        let (bindings, layout) =
+            Bindings::new(gpu.clone(), &mut [(&mut vm, wgpu::ShaderStages::VERTEX), (&mut pm, wgpu::ShaderStages::FRAGMENT)], &desc.bindings)?;
+        let (pipeline, strip16) = gpu.checked_internal(|| {
             let module = |m: naga::Module| gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(m)) });
             let (vsm, psm) = (module(vm), module(pm));
-            gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &vsm, entry_point: vs.entry_point.as_deref(), compilation_options: Default::default(), buffers: &[] },
-                primitive,
-                depth_stencil,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &psm,
-                    entry_point: ps.entry_point.as_deref(),
-                    compilation_options: Default::default(),
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+            let create = |strip_index_format| {
+                gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState { module: &vsm, entry_point: vs.entry_point.as_deref(), compilation_options: Default::default(), buffers: &[] },
+                    primitive: primitive(strip_index_format),
+                    depth_stencil: depth_stencil.clone(),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &psm,
+                        entry_point: ps.entry_point.as_deref(),
+                        compilation_options: Default::default(),
+                        targets: &colors,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            if topology.is_strip() {
+                (create(Some(wgpu::IndexFormat::Uint32)), Some(create(Some(wgpu::IndexFormat::Uint16))))
+            } else {
+                (create(None), None)
+            }
         })?;
-        Ok(Self { bindings, pipeline, rtv: rtv.into_iter().map(|t| t.0).collect(), dsv: dsv.map(|t| t.0) })
+        Ok(Self { bindings, pipeline, strip16, rtv: rtv.into_iter().map(|t| t.0).collect(), dsv: dsv.map(|t| t.0) })
     }
 
     /// A render pass loading the targets (layer 0), drawing with `draw` after binding the
@@ -1510,14 +1601,24 @@ impl WgpuRasterizer {
             stencil_ops: None,
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
-        pass.set_pipeline(&self.pipeline);
+        self.prepare(&mut pass, groups, push, None);
+        draw(&mut pass);
+    }
+
+    /// Bind the pipeline (with strip topologies, the variant for the index format of the pass),
+    /// the recorded bind groups and `push` on `pass`, before a draw.
+    pub(crate) fn prepare(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[wgpu::BindGroup], push: &[u8], index: Option<wgpu::IndexFormat>) {
+        let pipeline = match (&self.strip16, index) {
+            (Some(p), Some(wgpu::IndexFormat::Uint16)) => p,
+            _ => &self.pipeline,
+        };
+        pass.set_pipeline(pipeline);
         for (i, g) in groups.iter().enumerate() {
             pass.set_bind_group(i as u32, g, &[]);
         }
         if let Some(data) = self.bindings.immediates(push) {
             pass.set_immediates(0, &data);
         }
-        draw(&mut pass);
     }
 
     /// Clear the targets to `color` and the depth target to `depth`, at the mip they show, over
@@ -1544,6 +1645,78 @@ impl WgpuRasterizer {
     }
 }
 
+/// A format's compushady name, for messages.
+fn format_name(f: Format) -> String {
+    f.name().map_or_else(|| format!("{f:?}"), str::to_string)
+}
+
+/// The state of one colour target. Formats the device cannot render to or blend (by its format
+/// features, as wgpu validates them) are refused with `Value`, as on the other backends; Min/Max
+/// with factors other than One (which WebGPU forbids) with `Unsupported`.
+fn color_target(gpu: &Gpu, f: Format, state: &BlendState) -> Result<Option<wgpu::ColorTargetState>> {
+    let refuse = |what: &str| Error::Value(format!("{} {what}", format_name(f)));
+    let format = wgpu_format(f).filter(|w| !w.is_depth_stencil_format()).ok_or_else(|| refuse("cannot be a render target"))?;
+    let features = gpu.format_features(format);
+    if !features.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        return Err(refuse("cannot be a render target"));
+    }
+    let blend = if state.is_disabled() {
+        None
+    } else if !features.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE) {
+        return Err(refuse("render targets cannot blend"));
+    } else {
+        Some(wgpu::BlendState { color: blend_component(&state.color)?, alpha: blend_component(&state.alpha)? })
+    };
+    // compushady's channel bits are WebGPU's (R = 1, G = 2, B = 4, A = 8).
+    Ok(Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::from_bits_truncate(state.write_mask.0 as u32) }))
+}
+
+fn blend_component(c: &BlendComponent) -> Result<wgpu::BlendComponent> {
+    let factor = |f| match f {
+        BlendFactor::Zero => wgpu::BlendFactor::Zero,
+        BlendFactor::One => wgpu::BlendFactor::One,
+        BlendFactor::Src => wgpu::BlendFactor::Src,
+        BlendFactor::OneMinusSrc => wgpu::BlendFactor::OneMinusSrc,
+        BlendFactor::SrcAlpha => wgpu::BlendFactor::SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha => wgpu::BlendFactor::OneMinusSrcAlpha,
+        BlendFactor::Dst => wgpu::BlendFactor::Dst,
+        BlendFactor::OneMinusDst => wgpu::BlendFactor::OneMinusDst,
+        BlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
+        BlendFactor::SrcAlphaSaturated => wgpu::BlendFactor::SrcAlphaSaturated,
+        BlendFactor::Constant => wgpu::BlendFactor::Constant,
+        BlendFactor::OneMinusConstant => wgpu::BlendFactor::OneMinusConstant,
+        BlendFactor::Src1 => wgpu::BlendFactor::Src1,
+        BlendFactor::OneMinusSrc1 => wgpu::BlendFactor::OneMinusSrc1,
+        BlendFactor::Src1Alpha => wgpu::BlendFactor::Src1Alpha,
+        BlendFactor::OneMinusSrc1Alpha => wgpu::BlendFactor::OneMinusSrc1Alpha,
+    };
+    let operation = match c.op {
+        BlendOp::Add => wgpu::BlendOperation::Add,
+        BlendOp::Subtract => wgpu::BlendOperation::Subtract,
+        BlendOp::ReverseSubtract => wgpu::BlendOperation::ReverseSubtract,
+        BlendOp::Min => wgpu::BlendOperation::Min,
+        BlendOp::Max => wgpu::BlendOperation::Max,
+    };
+    if matches!(c.op, BlendOp::Min | BlendOp::Max) && (c.src != BlendFactor::One || c.dst != BlendFactor::One) {
+        return Err(Error::Unsupported("Min/Max blending with factors other than One on wgpu".into()));
+    }
+    Ok(wgpu::BlendComponent { src_factor: factor(c.src), dst_factor: factor(c.dst), operation })
+}
+
+fn compare_function(c: CompareOp) -> wgpu::CompareFunction {
+    match c {
+        CompareOp::Never => wgpu::CompareFunction::Never,
+        CompareOp::Less => wgpu::CompareFunction::Less,
+        CompareOp::Equal => wgpu::CompareFunction::Equal,
+        CompareOp::LessEqual => wgpu::CompareFunction::LessEqual,
+        CompareOp::Greater => wgpu::CompareFunction::Greater,
+        CompareOp::NotEqual => wgpu::CompareFunction::NotEqual,
+        CompareOp::GreaterEqual => wgpu::CompareFunction::GreaterEqual,
+        CompareOp::Always => wgpu::CompareFunction::Always,
+    }
+}
+
 impl RasterizerImpl for WgpuRasterizer {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
         self.bindings.snapshot()
@@ -1567,7 +1740,7 @@ impl DeviceImpl for WgpuDevice {
             texture1d: true,
             rasterizer: true,
             mesh_shader: false,
-            dual_source_blending: false,
+            dual_source_blending: self.adapter.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             ..Default::default()
         }
     }
@@ -1614,7 +1787,6 @@ impl DeviceImpl for WgpuDevice {
         Ok(Arc::new(WgpuCompute::new(self.gpu()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
-        crate::backend::require_legacy(desc)?;
         Ok(Arc::new(WgpuRasterizer::new(self.gpu()?, vs, ps, desc)?))
     }
     fn debug_messages(&self) -> Vec<String> {

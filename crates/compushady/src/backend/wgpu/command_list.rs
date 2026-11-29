@@ -1,7 +1,8 @@
 //! Command lists on wgpu: one `CommandEncoder` per list, each operation a render pass or a copy
-//! on it, and each run of consecutive dispatches one compute pass (spec §6). No barriers: wgpu
-//! tracks hazards itself, within the encoder, between the dispatches of a compute pass (each is
-//! a usage scope of its own) and across submissions.
+//! on it, each run of consecutive dispatches one compute pass, and each compushady render pass
+//! (`BeginRender` to `EndRender`) one wgpu render pass (spec §6). No barriers: wgpu tracks
+//! hazards itself, within the encoder, between the dispatches of a compute pass (each is a usage
+//! scope of its own) and across submissions.
 //!
 //! One compute pass per run matters: wgpu-core encodes every pass as its own hal command buffers
 //! (the pass and a pre-pass for its barriers) when the encoder finishes, so a pass per dispatch
@@ -10,12 +11,18 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use super::{Gpu, WgpuBindingVersion, WgpuCompute, WgpuRasterizer, as_wgpu};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings};
+use super::{Gpu, Kind, WgpuBindingVersion, WgpuCompute, WgpuRasterizer, as_wgpu};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::render_pass::{IndexFormat, Load};
 use crate::{Error, Result};
 
 pub(crate) struct WgpuCommandList {
     gpu: Arc<Gpu>,
+    /// The open render pass (`BeginRender` to `EndRender`). It locks `encoder` until dropped,
+    /// and is declared before it so an unsubmitted list drops it first.
+    render: Option<wgpu::RenderPass<'static>>,
+    /// The index format of the open render pass's index buffer.
+    index_format: Option<wgpu::IndexFormat>,
     /// The compute pass of the current run of dispatches. It locks `encoder` until dropped, and
     /// is declared before it so an unsubmitted list drops it first.
     pass: Option<wgpu::ComputePass<'static>>,
@@ -25,19 +32,87 @@ pub(crate) struct WgpuCommandList {
 impl WgpuCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Self {
         let encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("compushady command list") });
-        Self { gpu, pass: None, encoder }
+        Self { gpu, render: None, index_format: None, pass: None, encoder }
     }
 
-    /// The open compute pass, begun if the last operation was not a dispatch.
-    fn pass(&mut self) -> &mut wgpu::ComputePass<'static> {
+    /// The open compute pass, begun if the last operation was not a dispatch. Refused while a
+    /// render pass is open (the core refuses dispatches in a pass first).
+    fn pass(&mut self) -> Result<&mut wgpu::ComputePass<'static>> {
+        if self.render.is_some() {
+            return Err(Error::Value("this operation cannot run inside a render pass".into()));
+        }
         let encoder = &mut self.encoder;
-        self.pass.get_or_insert_with(|| encoder.begin_compute_pass(&Default::default()).forget_lifetime())
+        Ok(self.pass.get_or_insert_with(|| encoder.begin_compute_pass(&Default::default()).forget_lifetime()))
     }
 
-    /// The encoder for a render pass or a copy: the compute pass (if any) ends first.
-    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+    /// The encoder for a render pass or a copy: the compute pass (if any) ends first. Refused
+    /// while a render pass is open (the core refuses such operations in a pass first).
+    fn encoder(&mut self) -> Result<&mut wgpu::CommandEncoder> {
+        if self.render.is_some() {
+            return Err(Error::Value("this operation cannot run inside a render pass".into()));
+        }
         self.pass = None;
-        &mut self.encoder
+        Ok(&mut self.encoder)
+    }
+
+    /// The open render pass.
+    fn render(&mut self) -> Result<&mut wgpu::RenderPass<'static>> {
+        self.render.as_mut().ok_or_else(|| Error::Value("no open render pass".into()))
+    }
+
+    /// Open a wgpu render pass over the pass's targets, with the whole-target viewport and
+    /// scissor and a zero blend constant.
+    fn begin_render(&mut self, pass: &RenderPassImpl<'_>) -> Result<()> {
+        if self.render.is_some() {
+            return Err(Error::Value("a render pass is already open".into()));
+        }
+        // A texture's first level, or a mip view's level, as a one-level view (the core refuses
+        // arrays). The render pass keeps its views alive itself.
+        let view = |r: &Arc<dyn ResourceImpl>| -> Result<wgpu::TextureView> {
+            match &as_wgpu(r.as_ref())?.kind {
+                Kind::Texture { single, .. } => Ok(single.clone()),
+                _ => Err(Error::Value("render and depth targets must be textures".into())),
+            }
+        };
+        let colors: Vec<wgpu::TextureView> = pass.color.iter().map(|c| view(c.view)).collect::<Result<_>>()?;
+        let depth = pass.depth.as_ref().map(|d| view(d.view)).transpose()?;
+        let store = |s| if s { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+        let attachments: Vec<_> = pass
+            .color
+            .iter()
+            .zip(&colors)
+            .map(|(c, view)| {
+                // DontCare clears to zero (spec §5).
+                let load = match c.load {
+                    Load::Load => wgpu::LoadOp::Load,
+                    Load::Clear([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
+                    Load::DontCare => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                };
+                Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: store(c.store) } })
+            })
+            .collect();
+        let depth_attachment = pass.depth.as_ref().zip(depth.as_ref()).map(|(d, view)| wgpu::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(wgpu::Operations {
+                load: match d.load {
+                    Load::Load => wgpu::LoadOp::Load,
+                    Load::Clear(v) => wgpu::LoadOp::Clear(v),
+                    Load::DontCare => wgpu::LoadOp::Clear(0.0),
+                },
+                store: store(d.store),
+            }),
+            stencil_ops: None,
+        });
+        let enc = self.encoder()?;
+        let mut render = enc
+            .begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth_attachment, ..Default::default() })
+            .forget_lifetime();
+        render.set_viewport(0.0, 0.0, pass.width as f32, pass.height as f32, 0.0, 1.0);
+        render.set_scissor_rect(0, 0, pass.width, pass.height);
+        render.set_blend_constant(wgpu::Color::TRANSPARENT);
+        self.render = Some(render);
+        self.index_format = None;
+        Ok(())
     }
 }
 
@@ -56,7 +131,7 @@ fn rasterizer(p: &dyn Any) -> Result<&WgpuRasterizer> {
 }
 
 /// The buffer of an indirect argument resource.
-fn indirect(r: &dyn crate::backend::ResourceImpl) -> Result<&wgpu::Buffer> {
+fn indirect(r: &dyn ResourceImpl) -> Result<&wgpu::Buffer> {
     as_wgpu(r)?.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))
 }
 
@@ -73,45 +148,99 @@ impl CommandListImpl for WgpuCommandList {
         match op {
             Op::Dispatch { pipeline, bindings, groups: [x, y, z], push } => {
                 let (c, groups) = (compute(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
-                c.record(self.pass(), groups, push, |p| p.dispatch_workgroups(x, y, z));
+                c.record(self.pass()?, groups, push, |p| p.dispatch_workgroups(x, y, z));
             }
             Op::DispatchIndirect { pipeline, bindings, args, offset, push } => {
                 let (c, groups, buffer) = (compute(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
-                c.record(self.pass(), groups, push, |p| p.dispatch_workgroups_indirect(buffer, offset));
+                c.record(self.pass()?, groups, push, |p| p.dispatch_workgroups_indirect(buffer, offset));
             }
             Op::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push } => {
-                let enc = self.encoder();
-                rasterizer(pipeline.as_ref() as &dyn Any)?.record_draw(enc, version(bindings)?, push, |p| {
-                    p.draw(first_vertex..first_vertex + vertices, first_instance..first_instance + instances)
-                });
+                let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
+                let draw = |p: &mut wgpu::RenderPass<'_>| p.draw(first_vertex..first_vertex + vertices, first_instance..first_instance + instances);
+                match self.render.as_mut() {
+                    // In a pass: into the pass's targets.
+                    Some(pass) => {
+                        r.prepare(pass, groups, push, None);
+                        draw(pass);
+                    }
+                    // Outside: a render pass of its own over the pipeline's baked targets.
+                    None => r.record_draw(self.encoder()?, groups, push, draw),
+                }
             }
             Op::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push } => {
                 if count.is_some() {
                     return Err(Error::Unsupported("indirect draw counts on wgpu/WebGPU".into()));
                 }
-                let buffer = indirect(args)?;
-                let enc = self.encoder();
+                let (r, groups, buffer) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
                 // One drawIndirect per draw: WebGPU has no multi-draw.
-                rasterizer(pipeline.as_ref() as &dyn Any)?.record_draw(enc, version(bindings)?, push, |p| {
+                let draw = |p: &mut wgpu::RenderPass<'_>| {
                     for i in 0..draw_count as u64 {
                         p.draw_indirect(buffer, offset + i * stride as u64);
                     }
-                });
+                };
+                match self.render.as_mut() {
+                    Some(pass) => {
+                        r.prepare(pass, groups, push, None);
+                        draw(pass);
+                    }
+                    None => r.record_draw(self.encoder()?, groups, push, draw),
+                }
             }
-            Op::Clear { pipeline, color, depth } => rasterizer(pipeline.as_ref() as &dyn Any)?.record_clear(self.encoder(), color, depth),
-            Op::Copy { src, dst, copy } => as_wgpu(src)?.record_copy(self.encoder(), as_wgpu(dst)?, copy),
+            Op::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push } => {
+                let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
+                let index = self.index_format;
+                let pass = self.render()?;
+                r.prepare(pass, groups, push, index);
+                pass.draw_indexed(first_index..first_index + indices, base_vertex, first_instance..first_instance + instances);
+            }
+            Op::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push } => {
+                if count.is_some() {
+                    return Err(Error::Unsupported("indexed indirect draw counts on wgpu/WebGPU".into()));
+                }
+                let (r, groups, buffer) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
+                let index = self.index_format;
+                let pass = self.render()?;
+                r.prepare(pass, groups, push, index);
+                // One drawIndexedIndirect per draw: WebGPU has no multi-draw.
+                for i in 0..draw_count as u64 {
+                    pass.draw_indexed_indirect(buffer, offset + i * stride as u64);
+                }
+            }
+            Op::BeginRender { pass } => self.begin_render(pass)?,
+            Op::EndRender => {
+                // Dropping the pass ends it.
+                if self.render.take().is_none() {
+                    return Err(Error::Value("end_render without a render pass".into()));
+                }
+                self.index_format = None;
+            }
+            // wgpu's viewport origin is top-left, like compushady's: no flip.
+            Op::SetViewport(v) => self.render()?.set_viewport(v.x, v.y, v.width, v.height, v.min_depth, v.max_depth),
+            Op::SetScissor(s) => self.render()?.set_scissor_rect(s.x, s.y, s.width, s.height),
+            Op::SetBlendConstant([r, g, b, a]) => self.render()?.set_blend_constant(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
+            Op::SetIndexBuffer { buffer, offset, format } => {
+                let b = as_wgpu(buffer)?.buffer().ok_or_else(|| Error::Value("index buffers must be Buffers".into()))?;
+                let format = match format {
+                    IndexFormat::U16 => wgpu::IndexFormat::Uint16,
+                    IndexFormat::U32 => wgpu::IndexFormat::Uint32,
+                };
+                self.render()?.set_index_buffer(b.slice(offset..), format);
+                self.index_format = Some(format);
+            }
+            Op::Clear { pipeline, color, depth } => rasterizer(pipeline.as_ref() as &dyn Any)?.record_clear(self.encoder()?, color, depth),
+            Op::Copy { src, dst, copy } => as_wgpu(src)?.record_copy(self.encoder()?, as_wgpu(dst)?, copy),
             Op::DispatchMesh { .. } | Op::DispatchMeshIndirect { .. } => return Err(Error::Unsupported("mesh shaders on wgpu".into())),
             Op::DispatchRays { .. } | Op::BuildTlas { .. } | Op::BuildBlas { .. } => return Err(Error::Unsupported("ray tracing on wgpu".into())),
             // Never issued: wgpu zero-fills new textures itself (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Err(Error::Unsupported("texture initialisation in a wgpu command list".into())),
-            _ => return Err(Error::Unsupported("render passes on the wgpu backend".into())),
         }
         Ok(())
     }
 
     fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool) -> Result<Arc<dyn FenceImpl>> {
         // Fix-ups and full barriers need nothing: wgpu orders submissions and their accesses.
-        let Self { gpu, pass, encoder } = *self;
+        let Self { gpu, render, pass, encoder, .. } = *self;
+        drop(render);
         drop(pass);
         Gpu::submit(&gpu, encoder)
     }

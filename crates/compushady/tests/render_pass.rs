@@ -448,6 +448,12 @@ fn blending() {
             let got = blended(&device, &v, b, "ps", dst, &src, None).unwrap();
             assert!(close(got, expected), "{backend:?}: {op:?} gave {got:?}, expected {expected:?}");
         }
+        if backend == BackendKind::Wgpu {
+            // WebGPU allows Min and Max with One/One factors only.
+            let min = BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::One, op: BlendOp::Min };
+            let b = BlendState { color: min, alpha: min, ..Default::default() };
+            assert!(raster(&device, &v, St { blend: &[b], ..Default::default() }).is_none(), "{backend:?}: Min with a SrcAlpha factor");
+        }
         let over = BlendState { color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add }, ..Default::default() };
         let got = blended(&device, &v, over, "ps", BLUE, &solid([1.0, 0.0, 0.0, 0.25]), None).unwrap();
         assert!(close(got, [64, 0, 191, 64]), "{backend:?}: alpha blending gave {got:?}");
@@ -578,15 +584,33 @@ fn topology() {
         let strip = raster(&device, &quad, St { topology: Some(Topology::TriangleStrip), cull: Some(CullMode::None), ..Default::default() }).unwrap();
         let px = |x: f32, y: f32| [(x + 0.5) / 8.0 - 1.0, 1.0 - (y + 0.5) / 8.0, 0.0, 1.0];
         let pts = verts(&device, &[px(3.0, 3.0), px(12.0, 12.0)]);
-        let points = raster(&device, &pts, St { vs: Some("vs_point"), topology: Some(Topology::PointList), ..Default::default() }).unwrap();
+        // wgpu's D3D12 backend refuses PointSize (naga's HLSL output has no such builtin), and
+        // WebGPU points are always one pixel: plain `vs` there.
+        let point_vs = if backend == BackendKind::Wgpu { "vs" } else { "vs_point" };
+        let points = raster(&device, &pts, St { vs: Some(point_vs), topology: Some(Topology::PointList), ..Default::default() }).unwrap();
         let (a, b, c) = (target(&device), target(&device), target(&device));
+        // Indexed strips, with both index formats (wgpu bakes the format into the pipeline).
+        let ib16 = gpu_bytes(&device, &[0u16, 1, 2, 3].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), 2);
+        let ib32 = u32s(&device, &[0, 1, 2, 3]);
+        let indexed: Vec<(Texture, &Buffer, IndexFormat)> = vec![(target(&device), &ib16, IndexFormat::U16), (target(&device), &ib32, IndexFormat::U32)];
         let mut list = device.create_command_list().unwrap();
         for (t, r, n) in [(&a, &lines, 2), (&b, &strip, 4), (&c, &points, 2)] {
             begin(&mut list, t, Load::Clear(BLACK));
             list.draw(r, n, 1, 0, 0, &solid(RED)).unwrap();
             list.end_render().unwrap();
         }
+        for (t, ib, format) in &indexed {
+            begin(&mut list, t, Load::Clear(BLACK));
+            list.set_index_buffer(*ib, 0, *format).unwrap();
+            list.draw_indexed(&strip, 4, 1, 0, 0, 0, &solid(RED)).unwrap();
+            list.end_render().unwrap();
+        }
         submit(&device, list);
+        for (t, _, format) in &indexed {
+            assert_eq!(pixel(&device, t, 12, 2), [255, 0, 0, 255], "{backend:?}: indexed strip ({format:?}), first triangle");
+            assert_eq!(pixel(&device, t, 12, 14), [255, 0, 0, 255], "{backend:?}: indexed strip ({format:?}), second triangle");
+            assert_eq!(pixel(&device, t, 3, 8), [0, 0, 0, 0], "{backend:?}: indexed strip ({format:?}), left half empty");
+        }
         assert_eq!(pixel(&device, &a, 5, 8), [255, 0, 0, 255], "{backend:?}: line");
         assert_eq!(pixel(&device, &a, 5, 4), [0, 0, 0, 0], "{backend:?}: off the line");
         assert_eq!(pixel(&device, &b, 12, 2), [255, 0, 0, 255], "{backend:?}: strip, first triangle");

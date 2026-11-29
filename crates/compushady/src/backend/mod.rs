@@ -575,17 +575,6 @@ pub struct RasterizerDescImpl<'a> {
     pub(crate) state: &'a crate::raster_state::RasterState,
 }
 
-/// Backends that do not yet implement raster state or formats-only pipelines call this first.
-pub fn require_legacy(desc: &RasterizerDescImpl<'_>) -> Result<()> {
-    if desc.rtv.is_empty() && desc.dsv.is_none() {
-        return Err(crate::Error::Unsupported("pipelines with target formats only (no rtv/dsv) on this backend yet".into()));
-    }
-    if !desc.state.is_default() {
-        return Err(crate::Error::Unsupported("blend, depth, cull and topology state on this backend yet".into()));
-    }
-    Ok(())
-}
-
 pub trait RasterizerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
@@ -697,49 +686,5 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         #[cfg(feature = "wgpu")]
         BackendKind::Wgpu => self::wgpu::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::raster_state::RasterState;
-    use crate::{CullMode, DepthState, Format, Topology};
-
-    struct Target(ResourceInfo);
-
-    impl ResourceImpl for Target {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn info(&self) -> &ResourceInfo {
-            &self.0
-        }
-        fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
-            unimplemented!()
-        }
-        fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
-            unimplemented!()
-        }
-    }
-
-    fn state(cull: CullMode) -> RasterState {
-        RasterState { rtv_formats: vec![Format::R8G8B8A8_UNORM], dsv_format: None, blend: vec![Default::default()], depth: DepthState::default(), cull, topology: Topology::TriangleList }
-    }
-
-    fn legacy(rtv: &[Arc<dyn ResourceImpl>], state: &RasterState) -> Result<()> {
-        let bindings = ComputeDescImpl { cbv: &[], srv: &[], uav: &[], samplers: &[], push_size: 0, bindless: 0, heap: None };
-        require_legacy(&RasterizerDescImpl { rtv, dsv: None, bindings, wireframe: false, ccw: false, state })
-    }
-
-    #[test]
-    fn require_legacy_refuses_formats_only_and_raster_state() {
-        let info = ResourceInfo { texture: Some(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)), buffer: None, size: 64, heap_size: 64, row_pitch: 16, heap_type: HeapType::Default };
-        let rtv: Vec<Arc<dyn ResourceImpl>> = vec![Arc::new(Target(info))];
-        assert!(legacy(&rtv, &state(CullMode::Back)).is_ok());
-        // A pipeline with baked targets, but state the backend cannot honour yet.
-        assert!(matches!(legacy(&rtv, &state(CullMode::None)), Err(crate::Error::Unsupported(_))));
-        // Formats only, default state.
-        assert!(matches!(legacy(&[], &state(CullMode::Back)), Err(crate::Error::Unsupported(_))));
     }
 }
