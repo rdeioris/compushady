@@ -28,6 +28,34 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 /// Each command uses the resources its pipeline is bound to when it is recorded (a later
 /// `bind_*` only affects later commands). The list keeps everything it uses alive; dropping
 /// it unsubmitted runs nothing.
+///
+/// # Render passes
+///
+/// [`begin_render`](Self::begin_render) and [`end_render`](Self::end_render) bracket a render
+/// pass (spec docs/superpowers/specs/2026-11-28-render-passes-design.md, §3.2 and §4):
+/// 1. Inside a pass only `draw*`, `dispatch_mesh*`, `set_viewport`, `set_scissor`,
+///    `set_blend_constant` and `set_index_buffer` are allowed. Anything else (`dispatch`,
+///    `dispatch_rays`, `copy`, `build_tlas`, `clear`, `barrier`, a nested `begin_render`) is an
+///    `Error::Value`, and so is submitting a list with an open pass.
+/// 2. A pass has up to 8 colour targets and an optional depth target (a depth format), all 2D
+///    textures or mip views of one size.
+/// 3. Draws inside a pass go to its targets: the pipeline's target formats must equal the
+///    pass's, in order.
+/// 4. Draws outside a pass run in a pass of their own on the pipeline's baked targets, loading
+///    and storing them; a pipeline with target formats only cannot draw there.
+/// 5. Dynamic state lasts until the pass ends: viewport and scissor start as the whole target,
+///    the blend constant as `[0; 4]`, and there is no index buffer until `set_index_buffer`.
+/// 6. Indices are read from the index buffer's offset plus `first_index` indices, checked against
+///    the buffer's size for direct draws; indirect indexed draws read
+///    [`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE) bytes each.
+///
+/// Barriers: Vulkan and D3D12 allow none inside a pass, so the list gathers the uses of every
+/// draw of the pass and puts all their barriers before it; the pass reaches the backend at
+/// `end_render`. A draw that would need a barrier against an earlier draw of the same pass (a
+/// UAV written by one and read by the next) is refused with `Error::Value`. Consecutive writes
+/// to the pass's targets are ordered by the hardware and need nothing. A pass with a draw on a
+/// descriptor heap or bindless slots is fenced as a whole: a full barrier before it, everything
+/// unknown after it.
 pub struct CommandList {
     device: Device,
     inner: Box<dyn CommandListImpl>,

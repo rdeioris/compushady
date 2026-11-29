@@ -599,6 +599,42 @@ rasterizer.draw(num_vertices=36, num_instances=10)
   draw. With `count_buffer`, the GPU decides how many draws run.
 * `ms=` (with an optional `amplification=`) instead of `vs` makes a mesh pipeline, run with
   `dispatch_mesh(x, y, z)` or `dispatch_mesh_indirect(...)`
+* `draw_indexed(index_buffer, num_indices, ..., offset=0, format=INDEX_U32)`: an indexed draw
+  into the targets, which keep their contents
+* raster state: `blend=[BlendState(...)]` (one per target), `depth=DepthState(compare, write,
+  bias)`, `cull=CULL_NONE|CULL_FRONT|CULL_BACK` and `topology=TOPOLOGY_*` (triangle, line and
+  point lists, triangle and line strips). The defaults are the ones above. Mesh pipelines take no
+  raster state from Python.
+
+#### Render passes
+
+A rasterizer can name only its target formats (`rtv_formats`, `dsv_format`) instead of baking
+targets. It then draws inside the render passes of a `CommandList`, into whatever targets the
+pass has, as long as their formats match:
+
+```py
+from compushady import CommandList, Rasterizer, BlendState, BlendComponent, DepthState, LOAD, DONT_CARE
+from compushady import BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA, COMPARE_LESS, CULL_NONE
+
+over = BlendState(color=BlendComponent(BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA))
+pipeline = Rasterizer(vs, ps, rtv_formats=[R8G8B8A8_UNORM], dsv_format=D32_FLOAT, srv=[vertices],
+                      blend=[over], depth=DepthState(COMPARE_LESS), cull=CULL_NONE)
+commands = CommandList()
+commands.begin_render(color=[(target, (0.1, 0.1, 0.1, 1.0))], depth=(depth, 1.0, False))
+commands.set_viewport(0, 0, 256, 256)
+commands.set_index_buffer(indices)
+commands.draw_indexed(pipeline, 36, num_instances=10)
+commands.end_render()
+commands.submit().wait()
+```
+
+A target's load is `LOAD`, `DONT_CARE` or a clear value, and a third item `False` lets the pass
+discard what it drew (`store`). Inside a pass only draws, mesh dispatches, `set_viewport`,
+`set_scissor`, `set_blend_constant` and `set_index_buffer` are allowed; the viewport and scissor
+start as the whole target. A draw that needs a barrier against an earlier draw of the same pass
+(a UAV written by one and read by the next) is an error: split the pass. The same API exists in
+Rust (`CommandList::begin_render`, see the [Rust](#rust) section), C
+(`compushady_command_list_begin_render`, ...) and JavaScript (`beginRender`).
 
 See [examples/rasterizer.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer.py), [examples/rasterizer_gltf.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer_gltf.py) and [examples/rasterizer_indirect.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer_indirect.py).
 
@@ -692,7 +728,8 @@ commands.submit().wait()  # or: await commands.submit_async()
 ```
 
 Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
-`dispatch_rays`, `clear`, `build_tlas` and `barrier`. Rust (`Device::create_command_list`), C
+`dispatch_rays`, `clear`, `build_tlas`, `barrier` and render passes (see
+[Render passes](#render-passes)). Rust (`Device::create_command_list`), C
 (`compushady_device_create_command_list`, `compushady_command_list_*` and
 `compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
 
@@ -783,6 +820,32 @@ data.copy_to(&readback, &CopyRegion::default())?;
 println!("{:?}", readback.readback(0, 0)?);
 ```
 
+A render pass in a command list, with a pipeline that names only its target formats:
+
+```rust
+let pipeline = device.create_rasterizer(&vs, &ps, RasterizerDesc {
+    rtv_formats: &[Format::R8G8B8A8_UNORM],
+    dsv_format: Some(Format::D32_FLOAT),
+    cull: CullMode::None,
+    srv: &[&vertices],
+    ..Default::default()
+})?;
+let mut list = device.create_command_list()?;
+list.begin_render(&RenderPassDesc {
+    color: &[ColorTarget { view: &target, load: Load::Clear([0.1, 0.1, 0.1, 1.0]), store: true }],
+    depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false }),
+})?;
+list.set_index_buffer(&indices, 0, IndexFormat::U32)?;
+list.draw_indexed(&pipeline, 36, 10, 0, 0, 0, &[])?;
+list.end_render()?;
+device.submit(list)?.wait()?;
+```
+
+`RasterizerDesc` gained fields for raster state (`blend`, `depth`, `cull`, `topology`) and
+target formats: a struct literal without `..Default::default()` no longer compiles. The module
+documentation of `rasterizer` lists how the backends differ (vertex IDs and base vertex, strip
+restart, point size).
+
 Cargo features select the backends (`vulkan`, `d3d12`, `metal`, `wgpu`, `kms`) and the shader
 compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default, as is `dxc-download`. Swapchains take any
 `raw-window-handle` window: winit (`cargo run -p compushady --example red_screen`), glfw or SDL3
@@ -817,6 +880,23 @@ becomes buffer(0). The numerical order always matters!
 
 On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs, 3 for samplers.
 
+### Drawing
+
+* `SV_VertexID` / `SV_InstanceID` include the first vertex, the first instance and the base
+  vertex of a draw on Vulkan, Metal and wgpu, not on D3D12: draw from 0, or pass offsets in push
+  constants.
+* In an indexed strip, index 0xFFFF / 0xFFFFFFFF restarts the strip on wgpu and Metal, not on
+  Vulkan or D3D12.
+* Vulkan and Metal need a vertex shader that writes the point size for point lists; wgpu over
+  D3D12 refuses such shaders, so WebGPU points are always one pixel.
+* wgpu: `Min`/`Max` blending only with `One` factors, no depth bias on lines and points, and each
+  strip pipeline is built twice (U16 and U32 indices).
+* Metal: blending 32-bit float targets needs an Apple7 GPU or later; U16 indices read from an
+  offset that is not a multiple of 4 may be misaligned on Intel and AMD Macs.
+* Errors on every backend: a scissor outside the targets, an index offset that is not a multiple
+  of the index size, a mesh pipeline with a topology other than triangle lists, 3D or array
+  targets.
+
 ### wgpu / WebGPU limits
 
 * no heaps, sparse resources or bindless
@@ -835,6 +915,9 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 | `COMPUSHADY_DXC_DOWNLOAD` | (Rust, building) `0` skips the `dxc-download` feature's download |
 | `COMPUSHADY_NATIVE_LIB` | native library to load instead of the bundled one (also used by `setup.py` to skip cargo) |
 | `COMPUSHADY_DXC_DIR` | (building) folder with the DXC libraries to bundle in the wheel |
+| `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists |
+| `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). For Vulkan synchronization validation, set the layer's `VK_LAYER_VALIDATE_SYNC=1` |
+| `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers |
 
 ## Building from source
 

@@ -1,17 +1,61 @@
-//! Graphics pipelines: a vertex and a pixel shader drawing triangles into render targets
+//! Graphics pipelines: a vertex (or mesh) shader and a pixel shader drawing into render targets
 //! (the `rasterizer2` API of the legacy module).
 //!
 //! There is no vertex input layout: vertex shaders fetch what they need from SRVs by
-//! `SV_VertexID` / `SV_InstanceID` (or generate it), as compute shaders do. Triangles are a
-//! list and back faces are culled by default (clockwise is front unless `ccw`; see
-//! [`RasterizerDesc::topology`] and [`RasterizerDesc::cull`]), the viewport is the size of
-//! the render targets.
+//! `SV_VertexID` / `SV_InstanceID` (or generate it), as compute shaders do.
+//!
+//! # Targets
+//!
+//! A pipeline bakes its targets ([`RasterizerDesc::rtv`], [`RasterizerDesc::dsv`]) or only
+//! names their formats ([`RasterizerDesc::rtv_formats`], [`RasterizerDesc::dsv_format`]); given
+//! both, they must agree. Inside a [`CommandList`](crate::CommandList) render pass
+//! ([`begin_render`](crate::CommandList::begin_render)) every draw goes to the pass's targets,
+//! whose formats must equal the pipeline's, in order: one pipeline draws into any number of
+//! targets. Outside a pass (one-shot calls such as [`Rasterizer::draw`], and list draws outside a
+//! pass) a draw runs in a pass of its own on the baked targets, loading and storing them; a
+//! formats-only pipeline has none, so that is an `Error::Value`. Targets are 2D textures (or mip
+//! views) of one size; arrays, 3D and sparse textures are refused.
+//!
+//! # Raster state
+//!
+//! The defaults are the state of earlier versions: no blending and every channel written
+//! ([`BlendState`]), depth test `Less` with writes when there is a depth target and no bias
+//! ([`DepthState`]), back faces culled with clockwise triangles in front (`ccw` flips that),
+//! triangle lists ([`Topology`]). Inside a pass the viewport and scissor start as the whole
+//! target and the blend constant as `[0; 4]`.
+//!
+//! Some checks go beyond the APIs' own, so that a backend limit fails early and the same way on
+//! every backend (all `Error::Value` unless noted):
+//! - mesh pipelines draw what the mesh shader outputs: their topology must be `TriangleList`;
+//! - wgpu allows `Min` and `Max` blending with `One` factors only (`Error::Unsupported`);
+//! - wgpu refuses depth bias on line and point topologies (WebGPU biases triangles only). The
+//!   other backends accept it, and whether lines and points move follows each API (Vulkan biases
+//!   polygons only). A clamp without a bias is accepted everywhere and does nothing;
+//! - a scissor outside the pass's targets, on every backend;
+//! - an index buffer offset that is not a multiple of the index size.
+//!
+//! # Vertex and instance IDs
 //!
 //! `SV_VertexID` and `SV_InstanceID` follow each API: on D3D12 they do not include a draw's first
 //! vertex/instance, on Vulkan, Metal and WebGPU they do. Indexed draws follow the same rule for
 //! the base vertex: on D3D12 `SV_VertexID` is the index read from the index buffer, elsewhere
 //! that index plus `base_vertex`. Shaders that rely on them should draw from vertex and
 //! instance 0 with a zero base vertex (or pass the offsets themselves, in push constants).
+//!
+//! # Other backend differences
+//!
+//! - In an indexed strip, index 0xFFFF (U16) or 0xFFFFFFFF (U32) restarts the strip on wgpu and
+//!   Metal, but not on Vulkan or D3D12: keep those values out of strips.
+//! - Vulkan and Metal need a vertex shader that writes the point size (`[[vk::builtin("PointSize")]]`)
+//!   for `PointList`. wgpu over D3D12 refuses such shaders (naga's HLSL output has no point
+//!   size), so WebGPU points are always one pixel.
+//! - wgpu bakes the strip index format into a pipeline: each strip pipeline builds a U16 and a
+//!   U32 variant.
+//! - Metal: a U16 index buffer read from an offset that is not a multiple of 4 (an odd
+//!   `first_index`, say) may be misaligned on Intel and AMD Macs (only Apple GPUs were tested).
+//! - Metal: blending 32-bit float targets needs an Apple7 GPU or later.
+//! - Mesh pipelines take raster state from Rust only: the C and Python `rasterizer2` creates
+//!   vertex pipelines, and their mesh pipelines keep the defaults.
 
 use std::sync::{Arc, Mutex};
 

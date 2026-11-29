@@ -251,7 +251,10 @@ pub struct RenderPassImpl<'a> {
     pub height: u32,
     /// A draw of the pass reaches resources the tracker cannot see (a heap or bindless slots):
     /// the core put a full barrier before the pass and treats everything as unknown after it.
-    /// Backends that split their work around such operations split around the whole pass.
+    /// Backends that split their work around such operations split around the whole pass
+    /// (D3D12). Metal ignores it: a pass's encoder always waits for the device fence when it opens
+    /// (its draws are not known yet) and updates it at the end if anything in the pass touched an
+    /// untracked resource, which orders the pass against every other encoder already.
     pub untracked: bool,
 }
 
