@@ -1242,34 +1242,230 @@ pub unsafe extern "C" fn compushady_device_create_rasterizer(
         let d = unsafe { obj(device)? };
         let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
-        let rtv: Vec<&cs::Resource> = unsafe { handles(rtv, rtv_count)? }.into_iter().map(|r| &r.0).collect();
-        let dsv = if dsv.is_null() { None } else { Some(&unsafe { obj(dsv)? }.0) };
-        let cbv: Vec<&cs::Resource> = unsafe { handles(cbv, cbv_count)? }.into_iter().map(|r| &r.0).collect();
-        let srv: Vec<&cs::Resource> = unsafe { handles(srv, srv_count)? }.into_iter().map(|r| &r.0).collect();
-        let uav: Vec<&cs::Resource> = unsafe { handles(uav, uav_count)? }.into_iter().map(|r| &r.0).collect();
-        let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
-        let r = d
-            .0
-            .create_rasterizer(
-                &vs,
-                &ps,
-                cs::RasterizerDesc {
-                    heap: unsafe { descriptor_heap_arg(descriptor_heap)? },
-                    rtv: &rtv,
-                    dsv,
-                    cbv: &cbv,
-                    srv: &srv,
-                    uav: &uav,
-                    samplers: &samplers,
-                    named: &[],
-                    named_samplers: &[],
-                    push_size,
-                    wireframe: wireframe != 0,
-                    ccw: ccw != 0,
-                    bindless,
-                },
-            )
-            .check()?;
+        let lists = unsafe { RasterizerLists::new(rtv, rtv_count, dsv, cbv, cbv_count, srv, srv_count, uav, uav_count, samplers, samplers_count, descriptor_heap)? };
+        let r = d.0.create_rasterizer(&vs, &ps, lists.desc(push_size, wireframe, ccw, bindless)).check()?;
+        unsafe { out(rasterizer, CompushadyRasterizer(r)) }
+    })
+}
+
+/// Blend factors (`BlendFactor` in declaration order, from 0: Zero, One, Src, OneMinusSrc,
+/// SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst, DstAlpha, OneMinusDstAlpha, SrcAlphaSaturated,
+/// Constant, OneMinusConstant, Src1, OneMinusSrc1, Src1Alpha, OneMinusSrc1Alpha) and operation
+/// (0 Add, 1 Subtract, 2 ReverseSubtract, 3 Min, 4 Max) of one blend component.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompushadyBlendComponent {
+    pub src: u32,
+    pub dst: u32,
+    pub op: u32,
+}
+
+/// Blending of one colour target; `write_mask`: R = 1, G = 2, B = 4, A = 8.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompushadyBlendState {
+    pub color: CompushadyBlendComponent,
+    pub alpha: CompushadyBlendComponent,
+    pub write_mask: u32,
+}
+
+/// What `compushady_device_create_rasterizer` takes after the shaders, then the raster state.
+/// A zeroed descriptor reproduces `compushady_device_create_rasterizer` with no targets.
+#[repr(C)]
+pub struct CompushadyRasterizerDesc {
+    pub rtv: *const *const CompushadyResource,
+    pub rtv_count: u32,
+    pub dsv: *const CompushadyResource,
+    pub cbv: *const *const CompushadyResource,
+    pub cbv_count: u32,
+    pub srv: *const *const CompushadyResource,
+    pub srv_count: u32,
+    pub uav: *const *const CompushadyResource,
+    pub uav_count: u32,
+    pub samplers: *const *const CompushadySampler,
+    pub samplers_count: u32,
+    pub push_size: u32,
+    pub wireframe: u32,
+    pub ccw: u32,
+    pub bindless: u32,
+    pub heap: *const CompushadyDescriptorHeap,
+    /// Formats of the colour targets (none: those of `rtv`).
+    pub rtv_formats: *const u32,
+    pub rtv_formats_count: u32,
+    /// Format of the depth target; 0: that of `dsv` (or no depth).
+    pub dsv_format: u32,
+    /// One per colour target, or none (no blending, all channels written).
+    pub blend: *const CompushadyBlendState,
+    pub blend_count: u32,
+    /// 0 = Less (the default), 1 Never, 2 Less, 3 Equal, 4 LessEqual, 5 Greater, 6 NotEqual,
+    /// 7 GreaterEqual, 8 Always.
+    pub depth_compare: u32,
+    /// Non-zero: do not write depth.
+    pub depth_write_disable: u32,
+    pub depth_bias_constant: i32,
+    pub depth_bias_slope: f32,
+    pub depth_bias_clamp: f32,
+    /// 0 = Back (the default), 1 None, 2 Front, 3 Back.
+    pub cull: u32,
+    /// 0 TriangleList, 1 TriangleStrip, 2 LineList, 3 LineStrip, 4 PointList.
+    pub topology: u32,
+}
+
+/// Targets and bindings of a graphics pipeline, as the create functions take them.
+struct RasterizerLists<'a> {
+    rtv: Vec<&'a cs::Resource>,
+    dsv: Option<&'a cs::Resource>,
+    cbv: Vec<&'a cs::Resource>,
+    srv: Vec<&'a cs::Resource>,
+    uav: Vec<&'a cs::Resource>,
+    samplers: Vec<&'a cs::Sampler>,
+    heap: Option<&'a cs::DescriptorHeap>,
+}
+
+impl<'a> RasterizerLists<'a> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn new(
+        rtv: *const *const CompushadyResource,
+        rtv_count: u32,
+        dsv: *const CompushadyResource,
+        cbv: *const *const CompushadyResource,
+        cbv_count: u32,
+        srv: *const *const CompushadyResource,
+        srv_count: u32,
+        uav: *const *const CompushadyResource,
+        uav_count: u32,
+        samplers: *const *const CompushadySampler,
+        samplers_count: u32,
+        heap: *const CompushadyDescriptorHeap,
+    ) -> Result<Self, i32> {
+        let resources = |p, n| -> Result<Vec<&'a cs::Resource>, i32> { Ok(unsafe { handles::<CompushadyResource>(p, n)? }.into_iter().map(|r| &r.0).collect()) };
+        Ok(Self {
+            rtv: resources(rtv, rtv_count)?,
+            dsv: if dsv.is_null() { None } else { Some(&unsafe { obj(dsv)? }.0) },
+            cbv: resources(cbv, cbv_count)?,
+            srv: resources(srv, srv_count)?,
+            uav: resources(uav, uav_count)?,
+            samplers: unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect(),
+            heap: unsafe { descriptor_heap_arg(heap)? },
+        })
+    }
+
+    fn desc(&self, push_size: u32, wireframe: u32, ccw: u32, bindless: u32) -> cs::RasterizerDesc<'_> {
+        cs::RasterizerDesc {
+            heap: self.heap,
+            rtv: &self.rtv,
+            dsv: self.dsv,
+            cbv: &self.cbv,
+            srv: &self.srv,
+            uav: &self.uav,
+            samplers: &self.samplers,
+            push_size,
+            wireframe: wireframe != 0,
+            ccw: ccw != 0,
+            bindless,
+            ..Default::default()
+        }
+    }
+}
+
+fn value_error(msg: String) -> i32 {
+    set_error(COMPUSHADY_ERROR_VALUE, msg)
+}
+
+fn blend_factor(v: u32) -> Result<cs::BlendFactor, i32> {
+    use cs::BlendFactor::*;
+    const FACTORS: [cs::BlendFactor; 17] = [
+        Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst, DstAlpha, OneMinusDstAlpha, SrcAlphaSaturated, Constant, OneMinusConstant, Src1, OneMinusSrc1,
+        Src1Alpha, OneMinusSrc1Alpha,
+    ];
+    FACTORS.get(v as usize).copied().ok_or_else(|| value_error(format!("invalid blend factor {v} (0..16)")))
+}
+
+fn blend_component(c: &CompushadyBlendComponent) -> Result<cs::BlendComponent, i32> {
+    use cs::BlendOp::*;
+    let op = [Add, Subtract, ReverseSubtract, Min, Max].get(c.op as usize).copied().ok_or_else(|| value_error(format!("invalid blend operation {} (0..4)", c.op)))?;
+    Ok(cs::BlendComponent { src: blend_factor(c.src)?, dst: blend_factor(c.dst)?, op })
+}
+
+fn blend_state(b: &CompushadyBlendState) -> Result<cs::BlendState, i32> {
+    let write_mask = u8::try_from(b.write_mask).map_err(|_| value_error(format!("invalid write mask {:#x}", b.write_mask)))?;
+    Ok(cs::BlendState { color: blend_component(&b.color)?, alpha: blend_component(&b.alpha)?, write_mask: cs::ColorWrites(write_mask) })
+}
+
+fn compare_op(v: u32) -> Result<cs::CompareOp, i32> {
+    use cs::CompareOp::*;
+    [Less, Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always].get(v as usize).copied().ok_or_else(|| value_error(format!("invalid depth compare {v} (0..8)")))
+}
+
+fn cull_mode(v: u32) -> Result<cs::CullMode, i32> {
+    use cs::CullMode::*;
+    [Back, None, Front, Back].get(v as usize).copied().ok_or_else(|| value_error(format!("invalid cull mode {v} (0..3)")))
+}
+
+fn topology(v: u32) -> Result<cs::Topology, i32> {
+    use cs::Topology::*;
+    [TriangleList, TriangleStrip, LineList, LineStrip, PointList].get(v as usize).copied().ok_or_else(|| value_error(format!("invalid topology {v} (0..4)")))
+}
+
+fn index_format(v: u32) -> Result<cs::IndexFormat, i32> {
+    match v {
+        0 => Ok(cs::IndexFormat::U16),
+        1 => Ok(cs::IndexFormat::U32),
+        _ => Err(value_error(format!("invalid index format {v} (0 U16, 1 U32)"))),
+    }
+}
+
+/// `count` items at `p` (NULL only when `count` is 0).
+unsafe fn array_arg<'a, T>(p: *const T, count: u32, what: &str) -> Result<&'a [T], i32> {
+    match (count, p.is_null()) {
+        (0, _) => Ok(&[]),
+        (_, true) => Err(value_error(format!("unexpected NULL {what}"))),
+        _ => Ok(unsafe { slice::from_raw_parts(p, count as usize) }),
+    }
+}
+
+/// Create a graphics pipeline with raster state (`desc` may be NULL: all zero). Shaders as in
+/// `compushady_device_create_rasterizer`. A pipeline with `rtv_formats`/`dsv_format` and no
+/// targets draws only inside command list render passes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_rasterizer2(
+    device: *const CompushadyDevice,
+    vs_code: *const u8,
+    vs_len: usize,
+    vs_binary_type: u32,
+    vs_entry_point: *const c_char,
+    ps_code: *const u8,
+    ps_len: usize,
+    ps_binary_type: u32,
+    ps_entry_point: *const c_char,
+    desc: *const CompushadyRasterizerDesc,
+    rasterizer: *mut *mut CompushadyRasterizer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
+        let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
+        // SAFETY: every field is an integer, a float or a nullable pointer: all zeros is valid.
+        let zeroed: CompushadyRasterizerDesc = unsafe { std::mem::zeroed() };
+        let x = unsafe { desc.as_ref() }.unwrap_or(&zeroed);
+        let lists = unsafe { RasterizerLists::new(x.rtv, x.rtv_count, x.dsv, x.cbv, x.cbv_count, x.srv, x.srv_count, x.uav, x.uav_count, x.samplers, x.samplers_count, x.heap)? };
+        let rtv_formats: Vec<cs::Format> = unsafe { array_arg(x.rtv_formats, x.rtv_formats_count, "rtv_formats")? }.iter().map(|f| cs::Format(*f)).collect();
+        let blend = unsafe { array_arg(x.blend, x.blend_count, "blend")? }.iter().map(blend_state).collect::<Result<Vec<_>, _>>()?;
+        let depth = cs::DepthState {
+            compare: compare_op(x.depth_compare)?,
+            write: x.depth_write_disable == 0,
+            bias: cs::DepthBias { constant: x.depth_bias_constant, slope: x.depth_bias_slope, clamp: x.depth_bias_clamp },
+        };
+        let desc = cs::RasterizerDesc {
+            rtv_formats: &rtv_formats,
+            dsv_format: if x.dsv_format == 0 { None } else { Some(cs::Format(x.dsv_format)) },
+            blend: &blend,
+            depth,
+            cull: cull_mode(x.cull)?,
+            topology: topology(x.topology)?,
+            ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
+        };
+        let r = d.0.create_rasterizer(&vs, &ps, desc).check()?;
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
@@ -1470,34 +1666,10 @@ pub unsafe extern "C" fn compushady_device_create_mesh_rasterizer(
         };
         let ms = unsafe { blob_with_size(ms_code, ms_len, ms_binary_type, ms_entry_point, ms_workgroup_size)? };
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
-        let rtv: Vec<&cs::Resource> = unsafe { handles(rtv, rtv_count)? }.into_iter().map(|r| &r.0).collect();
-        let dsv = if dsv.is_null() { None } else { Some(&unsafe { obj(dsv)? }.0) };
-        let cbv: Vec<&cs::Resource> = unsafe { handles(cbv, cbv_count)? }.into_iter().map(|r| &r.0).collect();
-        let srv: Vec<&cs::Resource> = unsafe { handles(srv, srv_count)? }.into_iter().map(|r| &r.0).collect();
-        let uav: Vec<&cs::Resource> = unsafe { handles(uav, uav_count)? }.into_iter().map(|r| &r.0).collect();
-        let samplers: Vec<&cs::Sampler> = unsafe { handles(samplers, samplers_count)? }.into_iter().map(|s| &s.0).collect();
+        let lists = unsafe { RasterizerLists::new(rtv, rtv_count, dsv, cbv, cbv_count, srv, srv_count, uav, uav_count, samplers, samplers_count, descriptor_heap)? };
         let r = d
             .0
-            .create_mesh_rasterizer(
-                amplification.as_ref().map(|a| a as &dyn cs::ShaderSource),
-                &ms,
-                &ps,
-                cs::RasterizerDesc {
-                    rtv: &rtv,
-                    dsv,
-                    cbv: &cbv,
-                    srv: &srv,
-                    uav: &uav,
-                    samplers: &samplers,
-                    named: &[],
-                    named_samplers: &[],
-                    push_size,
-                    wireframe: wireframe != 0,
-                    ccw: ccw != 0,
-                    bindless,
-                    heap: unsafe { descriptor_heap_arg(descriptor_heap)? },
-                },
-            )
+            .create_mesh_rasterizer(amplification.as_ref().map(|a| a as &dyn cs::ShaderSource), &ms, &ps, lists.desc(push_size, wireframe, ccw, bindless))
             .check()?;
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
@@ -1618,6 +1790,29 @@ pub unsafe extern "C" fn compushady_rasterizer_draw_indirect(
             let f = r.0.draw_indirect_submit(indirect, push).check()?;
             unsafe { out(fence, CompushadyFence(f)) }
         }
+    })
+}
+
+/// Draw `indices` indices of `buffer` from byte `offset` (`format` 0 = u16, 1 = u32), starting
+/// at index `first_index`, into the pipeline's targets, which keep their contents, and wait.
+/// On D3D12 `SV_VertexID` does not include `base_vertex` (on Vulkan, Metal and WebGPU it does).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_rasterizer_draw_indexed(
+    rasterizer: *const CompushadyRasterizer,
+    buffer: *const CompushadyResource,
+    offset: u64,
+    format: u32,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let (r, b) = unsafe { (obj(rasterizer)?, obj(buffer)?) };
+        r.0.draw_indexed(&b.0, offset, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, unsafe { bytes_arg(push, push_len) }).check()
     })
 }
 
@@ -2049,6 +2244,146 @@ pub unsafe extern "C" fn compushady_command_list_barrier(list: *mut CompushadyCo
         let rs = unsafe { handles(resources, u32::try_from(count).map_err(|_| set_error(COMPUSHADY_ERROR_VALUE, "too many resources".into()))?)? };
         let rs: Vec<&cs::Resource> = rs.into_iter().map(|r| &r.0).collect();
         unsafe { with_list(list, |l| l.barrier(&rs).check()) }
+    })
+}
+
+/// A colour target of a render pass. `load`: 0 Load, 1 Clear (to `clear`), 2 DontCare;
+/// `store` non-zero keeps what the pass drew.
+#[repr(C)]
+pub struct CompushadyColorTarget {
+    pub view: *const CompushadyResource,
+    pub load: u32,
+    pub clear: [f32; 4],
+    pub store: u32,
+}
+
+/// The depth target of a render pass (`load` and `store` as in `CompushadyColorTarget`).
+#[repr(C)]
+pub struct CompushadyDepthTarget {
+    pub view: *const CompushadyResource,
+    pub load: u32,
+    pub clear: f32,
+    pub store: u32,
+}
+
+/// `color_count` colour targets (at most 8) and an optional depth target (`depth` NULL: none).
+#[repr(C)]
+pub struct CompushadyRenderPassDesc {
+    pub color: *const CompushadyColorTarget,
+    pub color_count: u32,
+    pub depth: *const CompushadyDepthTarget,
+}
+
+fn load<T>(load: u32, clear: T) -> Result<cs::Load<T>, i32> {
+    match load {
+        0 => Ok(cs::Load::Load),
+        1 => Ok(cs::Load::Clear(clear)),
+        2 => Ok(cs::Load::DontCare),
+        _ => Err(value_error(format!("invalid load {load} (0 Load, 1 Clear, 2 DontCare)"))),
+    }
+}
+
+/// Open a render pass: the draws until `compushady_command_list_end_render` draw into its
+/// targets. Viewport and scissor start as the whole target, the blend constant as zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_begin_render(list: *mut CompushadyCommandList, desc: *const CompushadyRenderPassDesc) -> i32 {
+    guard(|| {
+        let desc = unsafe { obj(desc)? };
+        let color = unsafe { array_arg(desc.color, desc.color_count, "color targets")? }
+            .iter()
+            .map(|c| Ok(cs::ColorTarget { view: &unsafe { obj(c.view)? }.0, load: load(c.load, c.clear)?, store: c.store != 0 }))
+            .collect::<Result<Vec<_>, i32>>()?;
+        let depth = match unsafe { desc.depth.as_ref() } {
+            None => None,
+            Some(d) => Some(cs::DepthTarget { view: &unsafe { obj(d.view)? }.0, load: load(d.load, d.clear)?, store: d.store != 0 }),
+        };
+        unsafe { with_list(list, |l| l.begin_render(&cs::RenderPassDesc { color: &color, depth }).check()) }
+    })
+}
+
+/// Close the open render pass.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_end_render(list: *mut CompushadyCommandList) -> i32 {
+    guard(|| unsafe { with_list(list, |l| l.end_render().check()) })
+}
+
+/// Set the viewport of the open pass (pixels; depths in [0, 1]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_viewport(list: *mut CompushadyCommandList, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) -> i32 {
+    guard(|| unsafe { with_list(list, |l| l.set_viewport(cs::Viewport { x, y, width, height, min_depth, max_depth }).check()) })
+}
+
+/// Set the scissor rectangle of the open pass (pixels, within the targets).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_scissor(list: *mut CompushadyCommandList, x: u32, y: u32, width: u32, height: u32) -> i32 {
+    guard(|| unsafe { with_list(list, |l| l.set_scissor(cs::Rect { x, y, width, height }).check()) })
+}
+
+/// Set the blend constant (4 floats) of the open pass.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_blend_constant(list: *mut CompushadyCommandList, color: *const f32) -> i32 {
+    guard(|| {
+        if color.is_null() {
+            return Err(value_error("unexpected NULL blend constant".into()));
+        }
+        let color = unsafe { *(color as *const [f32; 4]) };
+        unsafe { with_list(list, |l| l.set_blend_constant(color).check()) }
+    })
+}
+
+/// Set the index buffer of the open pass: `buffer` from byte `offset`, `format` 0 = u16, 1 = u32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_index_buffer(list: *mut CompushadyCommandList, buffer: *const CompushadyResource, offset: u64, format: u32) -> i32 {
+    guard(|| {
+        let b = unsafe { obj(buffer)? };
+        let format = index_format(format)?;
+        unsafe { with_list(list, |l| l.set_index_buffer(&b.0, offset, format).check()) }
+    })
+}
+
+/// Record an indexed draw in the open pass, from its index buffer. On D3D12 `SV_VertexID` does
+/// not include `base_vertex` (on Vulkan, Metal and WebGPU it does).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_draw_indexed(
+    list: *mut CompushadyCommandList,
+    rasterizer: *const CompushadyRasterizer,
+    indices: u32,
+    instances: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        unsafe { with_list(list, |l| l.draw_indexed(&r.0, indices, instances, first_index, base_vertex, first_instance, bytes_arg(push, push_len)).check()) }
+    })
+}
+
+/// Record indexed draws in the open pass with arguments in `args` (5 x u32 per draw: index
+/// count, instance count, first index, base vertex, first instance) at `offset`, `draw_count`
+/// draws `stride` (at least 20) bytes apart; `count` (may be NULL) holds the actual number of
+/// draws (u32 at `count_offset`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_draw_indexed_indirect(
+    list: *mut CompushadyCommandList,
+    rasterizer: *const CompushadyRasterizer,
+    args: *const CompushadyResource,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+    count: *const CompushadyResource,
+    count_offset: u64,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let a = unsafe { obj(args)? };
+        let c = if count.is_null() { None } else { Some((&unsafe { obj(count)? }.0, count_offset)) };
+        let indirect = cs::DrawIndirect { args: &a.0, offset, draw_count, stride, count: c };
+        unsafe { with_list(list, |l| l.draw_indexed_indirect(&r.0, indirect, bytes_arg(push, push_len)).check()) }
     })
 }
 

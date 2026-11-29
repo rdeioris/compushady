@@ -22,6 +22,46 @@ SAMPLER_ADDRESS_MODE_WRAP = 0
 SAMPLER_ADDRESS_MODE_MIRROR = 1
 SAMPLER_ADDRESS_MODE_CLAMP = 2
 
+# Raster state and render passes (numbered as in the C API)
+(
+    BLEND_ZERO,
+    BLEND_ONE,
+    BLEND_SRC,
+    BLEND_ONE_MINUS_SRC,
+    BLEND_SRC_ALPHA,
+    BLEND_ONE_MINUS_SRC_ALPHA,
+    BLEND_DST,
+    BLEND_ONE_MINUS_DST,
+    BLEND_DST_ALPHA,
+    BLEND_ONE_MINUS_DST_ALPHA,
+    BLEND_SRC_ALPHA_SATURATED,
+    BLEND_CONSTANT,
+    BLEND_ONE_MINUS_CONSTANT,
+    BLEND_SRC1,
+    BLEND_ONE_MINUS_SRC1,
+    BLEND_SRC1_ALPHA,
+    BLEND_ONE_MINUS_SRC1_ALPHA,
+) = range(17)
+BLEND_OP_ADD, BLEND_OP_SUBTRACT, BLEND_OP_REVERSE_SUBTRACT, BLEND_OP_MIN, BLEND_OP_MAX = range(5)
+COLOR_WRITE_R, COLOR_WRITE_G, COLOR_WRITE_B, COLOR_WRITE_A, COLOR_WRITE_ALL = 1, 2, 4, 8, 15
+(
+    COMPARE_NEVER,
+    COMPARE_LESS,
+    COMPARE_EQUAL,
+    COMPARE_LESS_EQUAL,
+    COMPARE_GREATER,
+    COMPARE_NOT_EQUAL,
+    COMPARE_GREATER_EQUAL,
+    COMPARE_ALWAYS,
+) = range(1, 9)
+CULL_NONE, CULL_FRONT, CULL_BACK = 1, 2, 3
+TOPOLOGY_TRIANGLE_LIST, TOPOLOGY_TRIANGLE_STRIP, TOPOLOGY_LINE_LIST, TOPOLOGY_LINE_STRIP, TOPOLOGY_POINT_LIST = range(5)
+# Render pass loads: LOAD keeps the contents, DONT_CARE leaves them undefined, and a clear value
+# (4 floats for a colour target, a float for the depth target) clears.
+LOAD, DONT_CARE = "load", "dont_care"
+INDEX_U16, INDEX_U32 = 0, 1
+DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
+
 
 class UnknownBackend(Exception):
     pass
@@ -671,18 +711,88 @@ class Compute(_NamedBind):
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 
 
+class BlendComponent:
+    """``src * src_factor (op) dst * dst_factor`` (BLEND_* factors, BLEND_OP_* operation). The
+    default, ``src * ONE + dst * ZERO``, does not blend."""
+
+    def __init__(self, src=BLEND_ONE, dst=BLEND_ZERO, op=BLEND_OP_ADD):
+        self.src = src
+        self.dst = dst
+        self.op = op
+
+
+class BlendState:
+    """Blending of one colour target: ``color`` and ``alpha`` components (None: no blending) and
+    the channels written (COLOR_WRITE_*)."""
+
+    def __init__(self, color=None, alpha=None, write_mask=COLOR_WRITE_ALL):
+        self.color = color if color is not None else BlendComponent()
+        self.alpha = alpha if alpha is not None else BlendComponent()
+        self.write_mask = write_mask
+
+
+class DepthBias:
+    def __init__(self, constant=0, slope=0.0, clamp=0.0):
+        self.constant = constant
+        self.slope = slope
+        self.clamp = clamp
+
+
+class DepthState:
+    """Depth test (COMPARE_*), whether depth is written, and an optional ``DepthBias``."""
+
+    def __init__(self, compare=COMPARE_LESS, write=True, bias=None):
+        self.compare = compare
+        self.write = write
+        self.bias = bias
+
+
+def _load(load, size):
+    """(C load, clear value) of a render pass target; ``size`` floats in a colour clear, None for depth."""
+    if isinstance(load, str):
+        if load == LOAD:
+            return 0, (0.0,) * (size or 1)
+        if load == DONT_CARE:
+            return 2, (0.0,) * (size or 1)
+    elif size is None and isinstance(load, (int, float)):
+        return 1, (float(load),)
+    elif size is not None and isinstance(load, (tuple, list)) and len(load) == size and all(isinstance(c, (int, float)) for c in load):
+        return 1, tuple(float(c) for c in load)
+    raise ValueError(
+        "a render target load is LOAD, DONT_CARE or a clear value ({0}), not {1!r}".format(
+            "a float" if size is None else "{0} floats".format(size), load
+        )
+    )
+
+
+def _target(target, size):
+    target = tuple(target)
+    if len(target) not in (2, 3):
+        raise ValueError("a render target is (texture, load) or (texture, load, store)")
+    load, clear = _load(target[1], size)
+    store = target[2] if len(target) == 3 else True
+    return target[0].handle, load, clear if size else clear[0], store
+
+
 class Rasterizer(_NamedBind):
     """A graphics pipeline (the ``rasterizer2`` API): a vertex and a pixel shader drawing
-    triangle lists into ``rtv`` (2D textures of the same size) and an optional ``dsv``
-    (a ``D32_FLOAT`` texture: depth test LESS, depth writes).
+    into ``rtv`` (2D textures of the same size) and an optional ``dsv`` (a ``D32_FLOAT``
+    texture), or, with ``rtv_formats`` / ``dsv_format`` and no targets, into the targets of
+    ``CommandList.begin_render`` passes.
+
+    Raster state: ``blend`` (one ``BlendState`` per colour target; None: no blending),
+    ``depth`` (a ``DepthState``; None: test LESS, depth writes, no bias), ``cull``
+    (CULL_*; back faces by default, clockwise is front unless ``ccw``) and ``topology``
+    (TOPOLOGY_*; triangle lists by default).
 
     There is no vertex input: vertex shaders read their data from SRVs by ``SV_VertexID`` /
-    ``SV_InstanceID``. Back faces are culled (clockwise is front unless ``ccw``).
+    ``SV_InstanceID``.
 
     With ``ms`` (a mesh shader, ``ms_6_5``) instead of ``vs``, and optionally ``amplification``
     (``as_6_5``), it is a mesh pipeline: draw it with ``dispatch_mesh``. Mesh pipelines need
     D3D12 (mesh shader tier 1), Vulkan (VK_EXT_mesh_shader) or Metal 3, otherwise they raise
-    NotImplementedError; ``device.mesh_shader_limits`` is None then."""
+    NotImplementedError; ``device.mesh_shader_limits`` is None then. Mesh pipelines take no
+    raster state here (NotImplementedError)."""
 
     def __init__(
         self,
@@ -704,6 +814,12 @@ class Rasterizer(_NamedBind):
         bindings=None,
         amplification=b"",
         heap=None,
+        rtv_formats=None,
+        dsv_format=None,
+        blend=None,
+        depth=None,
+        cull=CULL_BACK,
+        topology=TOPOLOGY_TRIANGLE_LIST,
     ):
         if ms and vs:
             raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
@@ -714,9 +830,24 @@ class Rasterizer(_NamedBind):
         cbv, srv, uav, samplers, self._names = _resolve_bindings([s for s in stages if s], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         if ms:
+            if rtv_formats or dsv_format or blend or depth is not None or cull != CULL_BACK or topology != TOPOLOGY_TRIANGLE_LIST:
+                raise NotImplementedError("mesh pipelines take no raster state from Python")
             create = functools.partial(self.device.create_mesh_rasterizer, amplification or None, ms, ps)
         else:
-            create = functools.partial(self.device.create_rasterizer, vs, ps)
+            if depth is not None:
+                bias = depth.bias if depth.bias is not None else DepthBias()
+                depth = (depth.compare, depth.write, bias.constant, bias.slope, bias.clamp)
+            create = functools.partial(
+                self.device.create_rasterizer,
+                vs,
+                ps,
+                rtv_formats=rtv_formats or [],
+                dsv_format=dsv_format or 0,
+                blend=[((b.color.src, b.color.dst, b.color.op), (b.alpha.src, b.alpha.dst, b.alpha.op), b.write_mask) for b in blend or []],
+                depth=depth,
+                cull=cull,
+                topology=topology,
+            )
         self.handle = create(
             rtv=[resource.handle for resource in rtv],
             dsv=dsv.handle if dsv else None,
@@ -745,6 +876,17 @@ class Rasterizer(_NamedBind):
 
     async def draw_async(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
         await self.draw_submit(num_vertices, num_instances, start_vertex, start_instance, push)
+
+    def draw_indexed(
+        self, index_buffer, num_indices, num_instances=1, start_index=0, base_vertex=0, start_instance=0, push=None, offset=0, format=INDEX_U32
+    ):
+        """Draw ``num_indices`` indices of ``index_buffer`` (from byte ``offset``, INDEX_U16 or
+        INDEX_U32) from ``start_index``, ``num_instances`` times, into the targets, which keep
+        their contents. On D3D12 ``SV_VertexID`` does not include ``base_vertex``; on Vulkan,
+        Metal and wgpu it does."""
+        self.handle.draw_indexed(
+            index_buffer.handle, num_indices, num_instances, start_index, base_vertex, start_instance, push if push is not None else b"", offset, format
+        )
 
     def draw_indirect(self, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
         """Draw with arguments read from ``indirect_buffer`` at ``offset``: 4 uint32 per draw
@@ -1119,6 +1261,59 @@ class CommandList:
     def barrier(self, *resources):
         """Make the next use of each resource wait for everything recorded before it."""
         self.handle.barrier([r.handle for r in resources])
+
+    def begin_render(self, color=[], depth=None):
+        """Open a render pass: the draws until ``end_render`` go to its targets. ``color`` is a
+        list of ``(texture, load)`` or ``(texture, load, store)`` (at most 8), ``depth`` one or
+        None. ``load`` is LOAD, DONT_CARE or a clear value (4 floats for a colour target, a
+        float for the depth target); ``store=False`` lets the pass discard what it drew.
+        Viewport and scissor start as the whole target, the blend constant as zero."""
+        self.handle.begin_render([_target(c, 4) for c in color], _target(depth, None) if depth is not None else None)
+
+    def end_render(self):
+        """Close the open render pass."""
+        self.handle.end_render()
+
+    def set_viewport(self, x, y, width, height, min_depth=0.0, max_depth=1.0):
+        """Viewport of the open pass, in pixels."""
+        self.handle.set_viewport(x, y, width, height, min_depth, max_depth)
+
+    def set_scissor(self, x, y, width, height):
+        """Scissor rectangle of the open pass, in pixels."""
+        self.handle.set_scissor(x, y, width, height)
+
+    def set_blend_constant(self, color):
+        """Blend constant (4 floats, for BLEND_CONSTANT) of the open pass."""
+        self.handle.set_blend_constant(color)
+
+    def set_index_buffer(self, buffer, offset=0, format=INDEX_U32):
+        """Index buffer of the open pass, from byte ``offset`` (INDEX_U16 or INDEX_U32)."""
+        self.handle.set_index_buffer(buffer.handle, offset, format)
+
+    def draw_indexed(self, rasterizer, num_indices, num_instances=1, start_index=0, base_vertex=0, start_instance=0, push=None):
+        """Record an indexed draw in the open pass, from its index buffer. On D3D12
+        ``SV_VertexID`` does not include ``base_vertex``; on Vulkan, Metal and wgpu it does."""
+        self.handle.draw_indexed(
+            rasterizer.handle, num_indices, num_instances, start_index, base_vertex, start_instance, push if push is not None else b""
+        )
+
+    def draw_indexed_indirect(
+        self, rasterizer, indirect_buffer, offset=0, draw_count=1, stride=DRAW_INDEXED_INDIRECT_ARGS_SIZE, count_buffer=None, count_offset=0, push=None
+    ):
+        """Indexed draws in the open pass with arguments read from ``indirect_buffer`` at
+        ``offset``: 5 uint32 per draw (index count, instance count, first index, base vertex,
+        first instance), ``draw_count`` draws ``stride`` bytes apart. With ``count_buffer`` the
+        number of draws is the uint32 at ``count_offset`` there (at most ``draw_count``)."""
+        self.handle.draw_indexed_indirect(
+            rasterizer.handle,
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+        )
 
     def submit(self):
         """Submit the list; returns a ``Fence`` (``wait()``, ``done``, ``await``). The list

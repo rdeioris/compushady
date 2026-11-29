@@ -126,6 +126,59 @@ class _CopyRegion(ctypes.Structure):
     ]
 
 
+class _BlendComponent(ctypes.Structure):
+    _fields_ = [("src", ctypes.c_uint32), ("dst", ctypes.c_uint32), ("op", ctypes.c_uint32)]
+
+
+class _BlendState(ctypes.Structure):
+    _fields_ = [("color", _BlendComponent), ("alpha", _BlendComponent), ("write_mask", ctypes.c_uint32)]
+
+
+class _RasterizerDesc(ctypes.Structure):
+    _fields_ = [
+        ("rtv", ctypes.POINTER(_vp)),
+        ("rtv_count", ctypes.c_uint32),
+        ("dsv", _vp),
+        ("cbv", ctypes.POINTER(_vp)),
+        ("cbv_count", ctypes.c_uint32),
+        ("srv", ctypes.POINTER(_vp)),
+        ("srv_count", ctypes.c_uint32),
+        ("uav", ctypes.POINTER(_vp)),
+        ("uav_count", ctypes.c_uint32),
+        ("samplers", ctypes.POINTER(_vp)),
+        ("samplers_count", ctypes.c_uint32),
+        ("push_size", ctypes.c_uint32),
+        ("wireframe", ctypes.c_uint32),
+        ("ccw", ctypes.c_uint32),
+        ("bindless", ctypes.c_uint32),
+        ("heap", _vp),
+        ("rtv_formats", ctypes.POINTER(ctypes.c_uint32)),
+        ("rtv_formats_count", ctypes.c_uint32),
+        ("dsv_format", ctypes.c_uint32),
+        ("blend", ctypes.POINTER(_BlendState)),
+        ("blend_count", ctypes.c_uint32),
+        ("depth_compare", ctypes.c_uint32),
+        ("depth_write_disable", ctypes.c_uint32),
+        ("depth_bias_constant", ctypes.c_int32),
+        ("depth_bias_slope", ctypes.c_float),
+        ("depth_bias_clamp", ctypes.c_float),
+        ("cull", ctypes.c_uint32),
+        ("topology", ctypes.c_uint32),
+    ]
+
+
+class _ColorTarget(ctypes.Structure):
+    _fields_ = [("view", _vp), ("load", ctypes.c_uint32), ("clear", ctypes.c_float * 4), ("store", ctypes.c_uint32)]
+
+
+class _DepthTarget(ctypes.Structure):
+    _fields_ = [("view", _vp), ("load", ctypes.c_uint32), ("clear", ctypes.c_float), ("store", ctypes.c_uint32)]
+
+
+class _RenderPassDesc(ctypes.Structure):
+    _fields_ = [("color", ctypes.POINTER(_ColorTarget)), ("color_count", ctypes.c_uint32), ("depth", ctypes.POINTER(_DepthTarget))]
+
+
 def _sig(name, argtypes, restype=ctypes.c_int32):
     f = getattr(_lib, name)
     f.argtypes = argtypes
@@ -206,6 +259,11 @@ _sig(
     + [ctypes.POINTER(_vp), _u32] * 4
     + [_u32, _u32, _u32, _u32, _vp, _out],
 )
+_sig(
+    "compushady_device_create_rasterizer2",
+    [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_RasterizerDesc), _out],
+)
+_sig("compushady_rasterizer_draw_indexed", [_vp, _vp, _u64, _u32, _u32, _u32, _u32, ctypes.c_int32, _u32, _vp, _usize])
 _sig("compushady_rasterizer_free", [_vp], None)
 _sig("compushady_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _out])
@@ -272,6 +330,15 @@ _sig(
     [_vp, _vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), _usize],
 )
 _sig("compushady_command_list_barrier", [_vp, ctypes.POINTER(_vp), _usize])
+_sig("compushady_command_list_begin_render", [_vp, ctypes.POINTER(_RenderPassDesc)])
+_sig("compushady_command_list_end_render", [_vp])
+_f32 = ctypes.c_float
+_sig("compushady_command_list_set_viewport", [_vp, _f32, _f32, _f32, _f32, _f32, _f32])
+_sig("compushady_command_list_set_scissor", [_vp, _u32, _u32, _u32, _u32])
+_sig("compushady_command_list_set_blend_constant", [_vp, ctypes.POINTER(_f32)])
+_sig("compushady_command_list_set_index_buffer", [_vp, _vp, _u64, _u32])
+_sig("compushady_command_list_draw_indexed", [_vp, _vp, _u32, _u32, _u32, ctypes.c_int32, _u32, _vp, _usize])
+_sig("compushady_command_list_draw_indexed_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
 _sig("compushady_device_submit", [_vp, _vp, _out])
 if hasattr(_lib, "compushady_metal_create_layer"):
     _sig("compushady_metal_create_layer", [_vp], _vp)
@@ -509,8 +576,31 @@ class Device(_Handle):
         return compute
 
     def create_rasterizer(
-        self, vs, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None
+        self,
+        vs,
+        ps,
+        rtv=(),
+        dsv=None,
+        cbv=(),
+        srv=(),
+        uav=(),
+        samplers=(),
+        push_size=0,
+        wireframe=False,
+        ccw=False,
+        bindless=0,
+        heap=None,
+        rtv_formats=(),
+        dsv_format=0,
+        blend=(),
+        depth=None,
+        cull=0,
+        topology=0,
     ):
+        """``blend``: one ((src, dst, op), (src, dst, op), write_mask) per colour target (colour,
+        then alpha); ``depth``: (compare, write, bias constant, bias slope, bias clamp) or None
+        for the default (Less, write, no bias). Enums use the C numbering."""
+
         def blob(shader):
             code, length, keep = _readable(shader)
             binary_type = getattr(shader, "binary_type", None)
@@ -522,16 +612,39 @@ class Device(_Handle):
         def handles(items):
             items = list(items)
             array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return [ctypes.cast(array, ctypes.POINTER(_vp)), len(items)]
+            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
+
+        def handle(item):
+            return item._as_parameter_ if item is not None else None
 
         vs_args, vs_keep = blob(vs)
         ps_args, ps_keep = blob(ps)
-        args = vs_args + ps_args + handles(rtv) + [dsv]
-        args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
-        handle = _create(
-            _lib.compushady_device_create_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
-        )
-        rasterizer = Rasterizer(handle)
+        desc = _RasterizerDesc()
+        desc.rtv, desc.rtv_count = handles(rtv)
+        desc.dsv = handle(dsv)
+        desc.cbv, desc.cbv_count = handles(cbv)
+        desc.srv, desc.srv_count = handles(srv)
+        desc.uav, desc.uav_count = handles(uav)
+        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.push_size = push_size
+        desc.wireframe = 1 if wireframe else 0
+        desc.ccw = 1 if ccw else 0
+        desc.bindless = bindless
+        desc.heap = handle(heap)
+        rtv_formats = list(rtv_formats)
+        desc.rtv_formats = (_u32 * max(len(rtv_formats), 1))(*rtv_formats)
+        desc.rtv_formats_count = len(rtv_formats)
+        desc.dsv_format = dsv_format or 0
+        blend = list(blend)
+        desc.blend = (_BlendState * max(len(blend), 1))(*[_BlendState(_BlendComponent(*c), _BlendComponent(*a), m) for c, a, m in blend])
+        desc.blend_count = len(blend)
+        if depth is not None:
+            compare, write, desc.depth_bias_constant, desc.depth_bias_slope, desc.depth_bias_clamp = depth
+            desc.depth_compare = compare
+            desc.depth_write_disable = 0 if write else 1
+        desc.cull = cull
+        desc.topology = topology
+        rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer2, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc),))))
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         rasterizer._heap = heap
         return rasterizer
@@ -977,6 +1090,14 @@ class Rasterizer(_Handle):
         )
         return Fence(fence.value) if submit else None
 
+    def draw_indexed(self, index_buffer, indices, instances=1, first_index=0, base_vertex=0, first_instance=0, push=None, offset=0, format=1):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(
+            _lib.compushady_rasterizer_draw_indexed(
+                self, index_buffer, offset, format, indices, instances, first_index, base_vertex, first_instance, ptr, length
+            )
+        )
+
     def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
         _check(_lib.compushady_rasterizer_clear(self, (ctypes.c_float * 4)(*color)))
 
@@ -1149,6 +1270,44 @@ class CommandList(_Handle):
         count = len(resources)
         handles = (_vp * max(count, 1))(*[r._as_parameter_ for r in resources])
         _check(_lib.compushady_command_list_barrier(self, ctypes.cast(handles, ctypes.POINTER(_vp)), count))
+
+    def begin_render(self, color=(), depth=None):
+        """``color``: (resource, load, clear (4 floats), store) per target; ``depth``: the same with
+        one float, or None. ``load``: 0 Load, 1 Clear, 2 DontCare."""
+        color = list(color)
+        targets = (_ColorTarget * max(len(color), 1))(
+            *[_ColorTarget(view._as_parameter_, load, (ctypes.c_float * 4)(*clear), 1 if store else 0) for view, load, clear, store in color]
+        )
+        desc = _RenderPassDesc(targets, len(color), None)
+        if depth is not None:
+            view, load, clear, store = depth
+            desc.depth = ctypes.pointer(_DepthTarget(view._as_parameter_, load, clear, 1 if store else 0))
+        _check(_lib.compushady_command_list_begin_render(self, ctypes.byref(desc)))
+
+    def end_render(self):
+        _check(_lib.compushady_command_list_end_render(self))
+
+    def set_viewport(self, x, y, width, height, min_depth=0.0, max_depth=1.0):
+        _check(_lib.compushady_command_list_set_viewport(self, x, y, width, height, min_depth, max_depth))
+
+    def set_scissor(self, x, y, width, height):
+        _check(_lib.compushady_command_list_set_scissor(self, x, y, width, height))
+
+    def set_blend_constant(self, color):
+        _check(_lib.compushady_command_list_set_blend_constant(self, (ctypes.c_float * 4)(*color)))
+
+    def set_index_buffer(self, buffer, offset=0, format=1):
+        _check(_lib.compushady_command_list_set_index_buffer(self, buffer, offset, format))
+
+    def draw_indexed(self, rasterizer, indices, instances=1, first_index=0, base_vertex=0, first_instance=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_draw_indexed(self, rasterizer, indices, instances, first_index, base_vertex, first_instance, ptr, length))
+
+    def draw_indexed_indirect(self, rasterizer, args, offset=0, draw_count=1, stride=20, count=None, count_offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(
+            _lib.compushady_command_list_draw_indexed_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
+        )
 
 
 class Fence(_Handle):
