@@ -562,10 +562,13 @@ impl Drop for VulkanResource {
                     d.destroy_buffer(buffer, None);
                 }
                 Kind::Image { image, view, .. } => {
+                    // Framebuffers that attach a view go first (devices without dynamic rendering).
                     if view != vk::ImageView::null() {
+                        self.logical.forget_view(view);
                         d.destroy_image_view(view, None);
                     }
                     if self.level0 != vk::ImageView::null() {
+                        self.logical.forget_view(self.level0);
                         d.destroy_image_view(self.level0, None);
                     }
                     if self.view_of.is_none() {

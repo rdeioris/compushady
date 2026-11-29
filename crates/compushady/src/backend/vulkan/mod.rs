@@ -14,6 +14,7 @@ mod kms;
 mod resource;
 mod swapchain;
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -246,6 +247,10 @@ pub(crate) struct Logical {
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
+    /// Without dynamic rendering: render passes (they live as long as the device) and
+    /// framebuffers (until one of their views is destroyed, see `forget_view`).
+    pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
+    pub(crate) framebuffers: Mutex<HashMap<render_pass::FramebufferKey, vk::Framebuffer>>,
 }
 
 pub struct VulkanDevice {
@@ -578,6 +583,8 @@ impl VulkanDevice {
                 scratch_alignment,
                 mesh,
                 dynamic_rendering,
+                render_passes: Mutex::new(HashMap::new()),
+                framebuffers: Mutex::new(HashMap::new()),
             })
         }
     }
@@ -974,6 +981,12 @@ impl Drop for Logical {
             }
             for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
                 self.device.destroy_command_pool(p.pool, None);
+            }
+            for (_, f) in self.framebuffers.get_mut().unwrap().drain() {
+                self.device.destroy_framebuffer(f, None);
+            }
+            for (_, p) in self.render_passes.get_mut().unwrap().drain() {
+                self.device.destroy_render_pass(p, None);
             }
             self.device.destroy_fence(self.fence, None);
             if let Some(t) = self.timeline {

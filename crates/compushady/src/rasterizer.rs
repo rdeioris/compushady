@@ -247,6 +247,11 @@ impl Device {
             if t.info().texture.is_none() {
                 return Err(Error::Value("render and depth targets must be textures".into()));
             }
+            // As in a render pass (`CommandList::begin_render`): refused here, before any list.
+            let texture = t.backend_impl().view_of().map_or(t.backend_impl(), |(parent, _)| parent);
+            if !texture.can_be_target() {
+                return Err(Error::Value("this texture cannot be a render or depth target (sparse, 3D, or a format without attachment support)".into()));
+            }
         }
         if targets.iter().any(|t| size(t) != size(targets[0])) {
             return Err(Error::Value("render and depth targets must have the same size".into()));

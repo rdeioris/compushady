@@ -12,7 +12,7 @@ use crate::fence::{Fence, GpuFuture};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
-    BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Rasterizer,
+    BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
 };
 
@@ -568,7 +568,14 @@ impl CommandList {
             colors.push(self.check_target(c.view, false, &mut size)?);
         }
         let depth = match &desc.depth {
-            Some(d) => Some(self.check_target(d.view, true, &mut size)?),
+            Some(d) => {
+                if let Load::Clear(value) = d.load {
+                    if !(0.0..=1.0).contains(&value) {
+                        return Err(Error::Value(format!("depth clear value {value} is outside [0, 1]")));
+                    }
+                }
+                Some(self.check_target(d.view, true, &mut size)?)
+            }
             None => None,
         };
         let views: Vec<(ResourceKey, Sub)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
@@ -1279,6 +1286,36 @@ mod tests {
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&sparse)], depth: None })), "sparse");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&array)], depth: None })), "array");
         device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn depth_clear_values_are_in_zero_one() {
+        let (device, log) = fake(None);
+        let t = texture(&device);
+        let depth = device.create_texture(TextureDesc::d2(16, 16, crate::Format::D32_FLOAT)).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for bad in [1.5, -0.25, f32::NAN, f32::INFINITY] {
+            let d = DepthTarget { view: &depth, load: Load::Clear(bad), store: true };
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) })), "{bad}");
+        }
+        // Refused before the pass opened, without poisoning the list.
+        assert!(list.pass.is_none());
+        for good in [0.0, 1.0] {
+            list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(good), store: true }) }).unwrap();
+            list.end_render().unwrap();
+        }
+        device.submit(list).unwrap();
+        assert_eq!(ops(&log).iter().filter(|o| **o == "BeginRender").count(), 2);
+    }
+
+    #[test]
+    fn baked_targets_must_support_attachments() {
+        let (device, _) = fake(None);
+        let sparse = device.create_texture(TextureDesc { sparse: true, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
+        let r = device.create_rasterizer(&blob(), &blob(), RasterizerDesc { rtv: &[&sparse], ..Default::default() });
+        assert!(matches!(r, Err(Error::Value(_))), "a sparse baked target");
+        let t = texture(&device);
+        assert!(device.create_rasterizer(&blob(), &blob(), RasterizerDesc { rtv: &[&t], ..Default::default() }).is_ok());
     }
 
     #[test]

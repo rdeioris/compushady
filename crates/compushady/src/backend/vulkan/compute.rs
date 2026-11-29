@@ -434,10 +434,6 @@ unsafe impl Sync for ShaderBindingTable {}
 type Target = (vk::Image, vk::Format, u32, vk::ImageView);
 
 struct Graphics {
-    /// The pipeline's render pass and the framebuffer of its baked targets, without dynamic
-    /// rendering only (null otherwise; the framebuffer is null without baked targets too).
-    render_pass: vk::RenderPass,
-    framebuffer: vk::Framebuffer,
     /// Size of the baked targets (0 without).
     width: u32,
     height: u32,
@@ -471,17 +467,24 @@ impl VulkanCompute {
     /// them, see `render_pass::begin`); the viewport has a negative height, so clip space is
     /// y-up as in D3D (and the same HLSL works everywhere).
     ///
-    /// With dynamic rendering the pipeline names its formats only. Without it, it gets a render
-    /// pass of its formats and, for baked targets, a framebuffer.
+    /// With dynamic rendering the pipeline names its formats only. Without it, it is created
+    /// against the device's cached render pass of its formats (`Logical::compatible_render_pass`).
     pub fn new_graphics(logical: Arc<Logical>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
         let state = desc.state;
         let vk_format = |f: crate::Format| super::format::vk_format(f).ok_or_else(|| Error::Value(format!("{f:?} cannot be a render or depth target")));
         let color_formats: Vec<vk::Format> = state.rtv_formats.iter().map(|f| vk_format(*f)).collect::<Result<_>>()?;
         let depth_format = state.dsv_format.map(vk_format).transpose()?;
-        for format in &color_formats {
-            if aspect(*format) != vk::ImageAspectFlags::COLOR || !logical.format_features(*format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        for (format, blend) in color_formats.iter().zip(&state.blend) {
+            let features = logical.format_features(*format);
+            if aspect(*format) != vk::ImageAspectFlags::COLOR || !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
                 return Err(Error::Value(format!("{format:?} cannot be a render target")));
             }
+            if !blend.is_disabled() && !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND) {
+                return Err(Error::Value(format!("{format:?} render targets cannot blend")));
+            }
+        }
+        if state.depth.bias.clamp != 0.0 && logical.features.depth_bias_clamp == 0 {
+            return Err(Error::Unsupported("a depth bias clamp on this vulkan device (no depthBiasClamp)".into()));
         }
         if let Some(format) = depth_format {
             if !logical.format_features(format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
@@ -499,29 +502,10 @@ impl VulkanCompute {
         let dsv = desc.dsv.map(target).transpose()?;
         let (width, height) = desc.rtv.first().or(desc.dsv).map_or((0, 0), |t| (t.info().width(), t.info().height()));
 
-        let d = &logical.device;
         let dynamic = logical.dynamic_rendering.is_some();
-        let (render_pass, framebuffer) = if dynamic {
-            (vk::RenderPass::null(), vk::Framebuffer::null())
-        } else {
-            let render_pass = legacy_render_pass(d, &color_formats, depth_format)?;
-            let views: Vec<vk::ImageView> = rtv.iter().map(|t| t.3).chain(dsv.iter().map(|t| t.3)).collect();
-            let framebuffer = if views.is_empty() {
-                vk::Framebuffer::null()
-            } else {
-                match unsafe {
-                    d.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(render_pass).attachments(&views).width(width).height(height).layers(1), None)
-                } {
-                    Ok(f) => f,
-                    Err(e) => {
-                        unsafe { d.destroy_render_pass(render_pass, None) };
-                        return Err(Error::Value(format!("Unable to create Framebuffer: {e}")));
-                    }
-                }
-            };
-            (render_pass, framebuffer)
-        };
-        let graphics = Graphics { render_pass, framebuffer, width, height, rtv, dsv };
+        // Owned by the device's cache, so nothing to destroy with the pipeline.
+        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format)? };
+        let graphics = Graphics { width, height, rtv, dsv };
         let (wireframe, ccw) = (desc.wireframe, desc.ccw);
         let stages: Vec<(&ShaderBlob, vk::ShaderStageFlags)> = match geometry {
             GraphicsStages::Vertex(vs) => vec![(vs, vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)],
@@ -532,7 +516,7 @@ impl VulkanCompute {
                 .collect(),
         };
         let mesh = matches!(geometry, GraphicsStages::Mesh(..));
-        let result = Self::build(logical.clone(), &stages, &desc.bindings, Some(graphics), |d, layout, stages| {
+        Self::build(logical.clone(), &stages, &desc.bindings, Some(graphics), |d, layout, stages| {
             use super::render_pass as rp;
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(rp::topology(state.topology));
@@ -591,14 +575,7 @@ impl VulkanCompute {
             unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Graphics Pipeline: {e}")))
-        });
-        if result.is_err() {
-            unsafe {
-                d.destroy_framebuffer(framebuffer, None);
-                d.destroy_render_pass(render_pass, None);
-            }
-        }
-        result
+        })
     }
 
     /// A ray tracing pipeline from a SPIR-V library (every entry point in one module).
@@ -1137,8 +1114,9 @@ impl VulkanCompute {
     }
 
     /// Record `f` in the pass the command list has open (`in_pass`), or else in a pass of its
-    /// own on the pipeline's baked targets (loading and storing them).
-    fn around(&self, d: &ash::Device, cmd: vk::CommandBuffer, in_pass: bool, f: impl FnOnce()) -> Result<()> {
+    /// own on the pipeline's baked targets (loading and storing them; without dynamic
+    /// rendering, on the cached render pass and framebuffer, see `render_pass::begin_fallback`).
+    fn around(&self, cmd: vk::CommandBuffer, in_pass: bool, f: impl FnOnce()) -> Result<()> {
         if in_pass {
             f();
             return Ok(());
@@ -1147,29 +1125,17 @@ impl VulkanCompute {
         if g.rtv.is_empty() && g.dsv.is_none() {
             return Err(Error::Value("this Rasterizer has target formats only: it draws inside a render pass".into()));
         }
-        if self.logical.dynamic_rendering.is_some() {
-            let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
-            let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), width: g.width, height: g.height };
-            super::render_pass::begin(&self.logical, cmd, &targets)?;
-            f();
-            super::render_pass::end(&self.logical, cmd);
-        } else {
-            // Until the render pass cache: the pipeline's own render pass and framebuffer.
-            let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(g.render_pass)
-                .framebuffer(g.framebuffer)
-                .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: g.width, height: g.height } });
-            unsafe { d.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE) };
-            super::render_pass::set_defaults(d, cmd, g.width, g.height);
-            f();
-            unsafe { d.cmd_end_render_pass(cmd) };
-        }
+        let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
+        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), width: g.width, height: g.height };
+        super::render_pass::begin(&self.logical, cmd, &targets)?;
+        f();
+        super::render_pass::end(&self.logical, cmd);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_draw(&self, d: &ash::Device, cmd: vk::CommandBuffer, in_pass: bool, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
-        self.around(d, cmd, in_pass, || self.record_into(d, cmd, push, |d, cmd| unsafe { d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance) }))
+        self.around(cmd, in_pass, || self.record_into(d, cmd, push, |d, cmd| unsafe { d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance) }))
     }
 
     /// An indexed draw of the open pass (the command list bound the index buffer).
@@ -1208,7 +1174,7 @@ impl VulkanCompute {
         let count = count.map(|(c, o)| buffer_of(c).map(|c| (c, o))).transpose()?;
         let count_loader = self.count_loader(count)?;
         let multi = self.logical.features.multi_draw_indirect != 0;
-        self.around(d, cmd, in_pass, || {
+        self.around(cmd, in_pass, || {
             self.record_into(d, cmd, push, |d, cmd| unsafe {
                 match (count, &count_loader) {
                     (Some((count_buffer, count_offset)), Some(loader)) => loader.cmd_draw_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride),
@@ -1258,7 +1224,7 @@ impl VulkanCompute {
 
     pub(crate) fn record_dispatch_mesh(&self, d: &ash::Device, cmd: vk::CommandBuffer, in_pass: bool, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
         let (loader, _) = self.logical.mesh.as_ref().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
-        self.around(d, cmd, in_pass, || self.record_into(d, cmd, push, |_, cmd| unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }))
+        self.around(cmd, in_pass, || self.record_into(d, cmd, push, |_, cmd| unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1281,7 +1247,7 @@ impl VulkanCompute {
             return Err(Error::Unsupported("indirect mesh dispatch counts (VK_KHR_draw_indirect_count) on this device".into()));
         }
         let multi = self.logical.features.multi_draw_indirect != 0;
-        self.around(d, cmd, in_pass, || {
+        self.around(cmd, in_pass, || {
             self.record_into(d, cmd, push, |_, cmd| unsafe {
                 match count {
                     Some((count_buffer, count_offset)) => loader.cmd_draw_mesh_tasks_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride),
@@ -1355,54 +1321,6 @@ fn buffer_of(r: &dyn ResourceImpl) -> Result<vk::Buffer> {
         .ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))
 }
 
-/// A render pass of `colors` and `depth` (loaded and stored, in GENERAL) for devices without
-/// dynamic rendering.
-fn legacy_render_pass(d: &ash::Device, colors: &[vk::Format], depth: Option<vk::Format>) -> Result<vk::RenderPass> {
-    let general = vk::ImageLayout::GENERAL;
-    let attachment = |format: vk::Format| {
-        vk::AttachmentDescription::default()
-            .format(format)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(general)
-            .final_layout(general)
-    };
-    let attachments: Vec<vk::AttachmentDescription> = colors.iter().copied().chain(depth).map(attachment).collect();
-    let color_refs: Vec<_> = (0..colors.len() as u32).map(|i| vk::AttachmentReference { attachment: i, layout: general }).collect();
-    let depth_ref = vk::AttachmentReference { attachment: colors.len() as u32, layout: general };
-    let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_refs);
-    if depth.is_some() {
-        subpass = subpass.depth_stencil_attachment(&depth_ref);
-    }
-    let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-    let dependencies = [
-        vk::SubpassDependency {
-            src_subpass: vk::SUBPASS_EXTERNAL,
-            dst_subpass: 0,
-            src_stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
-            dst_stage_mask: vk::PipelineStageFlags::ALL_GRAPHICS,
-            src_access_mask: vk::AccessFlags::MEMORY_WRITE,
-            dst_access_mask: all,
-            dependency_flags: vk::DependencyFlags::empty(),
-        },
-        vk::SubpassDependency {
-            src_subpass: 0,
-            dst_subpass: vk::SUBPASS_EXTERNAL,
-            src_stage_mask: vk::PipelineStageFlags::ALL_GRAPHICS,
-            dst_stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
-            src_access_mask: vk::AccessFlags::MEMORY_WRITE,
-            dst_access_mask: all,
-            dependency_flags: vk::DependencyFlags::empty(),
-        },
-    ];
-    let subpasses = [subpass];
-    unsafe { d.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }
-        .map_err(|e| Error::Value(format!("Unable to create Render Pass: {e}")))
-}
-
 impl Drop for VulkanCompute {
     fn drop(&mut self) {
         let d = &self.logical.device;
@@ -1412,11 +1330,6 @@ impl Drop for VulkanCompute {
             d.destroy_pipeline_layout(self.layout, None);
             for m in &self.modules {
                 d.destroy_shader_module(*m, None);
-            }
-            // Null handles (dynamic rendering, formats only) are ignored.
-            if let Some(g) = &self.graphics {
-                d.destroy_framebuffer(g.framebuffer, None);
-                d.destroy_render_pass(g.render_pass, None);
             }
         }
     }

@@ -147,6 +147,9 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
     } else {
         desc.blend.to_vec()
     };
+    if let Some(b) = blend.iter().find(|b| b.write_mask.0 > ColorWrites::ALL.0) {
+        return Err(Error::Value(format!("write mask {:#x}: only R, G, B and A (0x1, 0x2, 0x4, 0x8) exist", b.write_mask.0)));
+    }
     let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology };
     if state.uses_dual_source() {
         if state.rtv_formats.len() != 1 {
@@ -244,6 +247,14 @@ mod tests {
         let d = RasterizerDesc { rtv_formats: &[RGBA], topology: Topology::LineList, ..Default::default() };
         assert!(value_err(resolve(&d, (&[], None), true, true)));
         assert!(resolve(&d, (&[], None), true, false).is_ok());
+    }
+
+    #[test]
+    fn write_mask_has_four_bits() {
+        let b = [BlendState { write_mask: ColorWrites(0x1F), ..Default::default() }];
+        assert!(value_err(resolve(&RasterizerDesc { rtv_formats: &[RGBA], blend: &b, ..Default::default() }, (&[], None), true, false)));
+        let b = [BlendState { write_mask: ColorWrites(0xF), ..Default::default() }];
+        assert!(resolve(&RasterizerDesc { rtv_formats: &[RGBA], blend: &b, ..Default::default() }, (&[], None), true, false).is_ok());
     }
 
     #[test]

@@ -223,6 +223,9 @@ fn pass_rules() {
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load), color(&small, Load::Load)], depth: None })), "{backend:?}: two sizes");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&d, Load::Load)], depth: None })), "{backend:?}: depth as colour");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Load, store: true }) })), "{backend:?}: colour as depth");
+        for bad in [1.5, -0.5, f32::NAN] {
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d, load: Load::Clear(bad), store: true }) })), "{backend:?}: depth clear {bad}");
+        }
         let mips = device.create_texture(TextureDesc { mips: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
         match mips.mip_view(1) {
             Ok(mip1) => {
@@ -594,16 +597,26 @@ fn viewport_and_scissor() {
         let backend = device.backend();
         let v = verts(&device, &FULL);
         let Some(r) = raster(&device, &v, St::default()) else { continue };
-        let (a, b) = (target(&device), target(&device));
+        let constant = BlendState { color: BlendComponent { src: BlendFactor::Constant, dst: BlendFactor::Zero, op: BlendOp::Add }, ..Default::default() };
+        let blend = raster(&device, &v, St { blend: &[constant], ..Default::default() }).unwrap();
+        let (a, b, c, e) = (target(&device), target(&device), target(&device), target(&device));
         let mut list = device.create_command_list().unwrap();
         begin(&mut list, &a, Load::Clear(BLACK));
         list.set_viewport(Viewport { x: 8.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
         list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
         list.end_render().unwrap();
-        // Dynamic state resets at begin_render: this pass sets a scissor only.
+        // Dynamic state resets at begin_render: this pass sets a scissor (and a blend constant) only...
         begin(&mut list, &b, Load::Clear(BLACK));
         list.set_scissor(Rect { x: 0, y: 8, width: 8, height: 8 }).unwrap();
+        list.set_blend_constant([0.2, 0.4, 0.6, 1.0]).unwrap();
         list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
+        // ...and these two set nothing: the whole target again, and a zero blend constant.
+        begin(&mut list, &c, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(BLUE)).unwrap();
+        list.end_render().unwrap();
+        begin(&mut list, &e, Load::Clear(RED));
+        list.draw(&blend, 3, 1, 0, 0, &solid([1.0, 1.0, 1.0, 1.0])).unwrap();
         list.end_render().unwrap();
         submit(&device, list);
         assert_eq!(pixel(&device, &a, 12, 4), [255, 0, 0, 255], "{backend:?}: inside the viewport (top right)");
@@ -611,6 +624,9 @@ fn viewport_and_scissor() {
         assert_eq!(pixel(&device, &a, 12, 12), [0, 0, 0, 0], "{backend:?}: below the viewport");
         assert_eq!(pixel(&device, &b, 4, 12), [0, 255, 0, 255], "{backend:?}: inside the scissor (bottom left)");
         assert_eq!(pixel(&device, &b, 12, 12), [0, 0, 0, 0], "{backend:?}: outside the scissor");
+        assert_eq!(pixel(&device, &c, 12, 4), [0, 0, 255, 255], "{backend:?}: the scissor reset (outside the old one)");
+        assert_eq!(pixel(&device, &c, 4, 12), [0, 0, 255, 255], "{backend:?}: the scissor reset (inside the old one)");
+        assert_eq!(pixel(&device, &e, 8, 8), [0, 0, 0, 255], "{backend:?}: the blend constant reset to zero");
     }
 }
 
@@ -677,5 +693,42 @@ fn indexed_draws() {
         assert_eq!(lr(&targets[3]), (red, red), "{backend:?}: instancing");
         assert_eq!(lr(&targets[4]), (none, red), "{backend:?}: draw_indexed_indirect");
         assert_eq!(lr(&targets[5]), (none, red), "{backend:?}: index buffer offset");
+    }
+}
+
+/// Vulkan refuses blending on colour formats that cannot blend (integer formats) when it
+/// creates the pipeline, before any list.
+#[test]
+fn blending_needs_a_blendable_format() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if device.backend() != BackendKind::Vulkan {
+            continue;
+        }
+        let v = verts(&device, &FULL);
+        let over = BlendState { color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add }, ..Default::default() };
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let desc = RasterizerDesc { rtv_formats: &[Format::R32_UINT], blend: &[over], srv: &[&v], push_size: 48, ..Default::default() };
+        assert!(value(device.create_rasterizer(&vs, &ps, desc)), "blending an R32_UINT target");
+    }
+}
+
+/// Spec §7.11: run the whole file again with COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1; this test
+/// proves the variable took effect.
+#[test]
+fn vulkan_render_path_follows_the_environment() {
+    for device in devices() {
+        if device.backend() != BackendKind::Vulkan {
+            continue;
+        }
+        let forced = std::env::var("COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING").as_deref() == Ok("1");
+        if forced {
+            assert_eq!(device.debug_render_path(), "render-pass");
+        } else {
+            assert!(["dynamic-rendering", "render-pass"].contains(&device.debug_render_path()));
+        }
     }
 }

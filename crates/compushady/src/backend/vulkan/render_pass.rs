@@ -1,5 +1,6 @@
-//! Render passes on Vulkan: raster state as `vk::` values, and opening and closing a pass
-//! (VK_KHR_dynamic_rendering; devices without it get the render pass path in a later change).
+//! Render passes on Vulkan: raster state as `vk::` values, and opening and closing a pass.
+//! Devices with VK_KHR_dynamic_rendering open passes on views; the others use render pass and
+//! framebuffer objects from caches on [`Logical`] (`begin_fallback`).
 //!
 //! Every pass sets the dynamic state the pipelines declare (viewport, scissor, blend constant)
 //! to its defaults when it opens. The viewport is flipped (negative height), so clip space is
@@ -7,8 +8,8 @@
 
 use ash::vk;
 
-use super::Logical;
-use crate::{BlendFactor, BlendOp, ColorWrites, CompareOp, CullMode, Error, IndexFormat, Load, Result, Topology, Viewport};
+use super::{Logical, vkerr};
+use crate::{BlendFactor, BlendOp, ColorWrites, CompareOp, CullMode, IndexFormat, Load, Result, Topology, Viewport};
 
 /// One attachment of a pass: view, format, load and store ops, and the clear value.
 pub(crate) type Attachment = (vk::ImageView, vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::ClearValue);
@@ -43,9 +44,105 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
     Ok(())
 }
 
-/// Passes without dynamic rendering (a cache of render passes and framebuffers) come next.
-fn begin_fallback(_logical: &Logical, _cmd: vk::CommandBuffer, _t: &PassTargets, _area: vk::Rect2D) -> Result<()> {
-    Err(Error::Unsupported("render passes on vulkan devices without VK_KHR_dynamic_rendering (yet)".into()))
+/// A pass's attachments as a render pass sees them: format, load and store op of each colour
+/// target, then of the depth target.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RenderPassKey {
+    pub color: Vec<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+}
+
+/// A framebuffer: its render pass, the views it attaches (colour targets, then depth) and size.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FramebufferKey {
+    pub render_pass: vk::RenderPass,
+    pub views: Vec<vk::ImageView>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Logical {
+    /// The render pass of `key` (cached): one subpass, every attachment in GENERAL from start
+    /// to end, no subpass dependencies (the tracker's barriers come before the pass).
+    pub(crate) fn render_pass_for(&self, key: &RenderPassKey) -> Result<vk::RenderPass> {
+        let mut cache = self.render_passes.lock().unwrap();
+        if let Some(p) = cache.get(key) {
+            return Ok(*p);
+        }
+        let general = vk::ImageLayout::GENERAL;
+        let attachment = |&(format, load, store): &(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)| {
+            vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(load)
+                .store_op(store)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(general)
+                .final_layout(general)
+        };
+        let attachments: Vec<vk::AttachmentDescription> = key.color.iter().chain(key.depth.iter()).map(attachment).collect();
+        let color_refs: Vec<vk::AttachmentReference> = (0..key.color.len() as u32).map(|i| vk::AttachmentReference { attachment: i, layout: general }).collect();
+        let depth_ref = vk::AttachmentReference { attachment: key.color.len() as u32, layout: general };
+        let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_refs);
+        if key.depth.is_some() {
+            subpass = subpass.depth_stencil_attachment(&depth_ref);
+        }
+        let subpasses = [subpass];
+        let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses);
+        let p = unsafe { self.device.create_render_pass(&info, None) }.map_err(vkerr)?;
+        cache.insert(key.clone(), p);
+        Ok(p)
+    }
+
+    /// For pipeline creation: a render pass of these formats that loads and stores (render
+    /// passes that differ only in load and store ops are compatible, so the pipeline draws in
+    /// every pass on these formats).
+    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>) -> Result<vk::RenderPass> {
+        let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
+        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth: depth.map(ops) })
+    }
+
+    /// The framebuffer of `key` (cached), one layer.
+    pub(crate) fn framebuffer_for(&self, key: &FramebufferKey) -> Result<vk::Framebuffer> {
+        let mut cache = self.framebuffers.lock().unwrap();
+        if let Some(f) = cache.get(key) {
+            return Ok(*f);
+        }
+        let info = vk::FramebufferCreateInfo::default().render_pass(key.render_pass).attachments(&key.views).width(key.width).height(key.height).layers(1);
+        let f = unsafe { self.device.create_framebuffer(&info, None) }.map_err(vkerr)?;
+        cache.insert(key.clone(), f);
+        Ok(f)
+    }
+
+    /// Destroy every cached framebuffer that attaches `view`, which is about to be destroyed.
+    /// Views are destroyed only once no submitted work uses them (lists keep their targets
+    /// alive until their fence), so neither are these framebuffers in use.
+    pub(crate) fn forget_view(&self, view: vk::ImageView) {
+        self.framebuffers.lock().unwrap().retain(|key, f| {
+            let keep = !key.views.contains(&view);
+            if !keep {
+                unsafe { self.device.destroy_framebuffer(*f, None) };
+            }
+            keep
+        });
+    }
+}
+
+/// Open a pass without dynamic rendering: a cached render pass of the targets' formats and
+/// ops, and a cached framebuffer of their views.
+pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets, area: vk::Rect2D) -> Result<()> {
+    let key = RenderPassKey {
+        color: t.color.iter().map(|(_, f, l, s, _)| (*f, *l, *s)).collect(),
+        depth: t.depth.map(|(_, f, l, s, _)| (f, l, s)),
+    };
+    let render_pass = logical.render_pass_for(&key)?;
+    let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).collect();
+    let framebuffer = logical.framebuffer_for(&FramebufferKey { render_pass, views, width: t.width, height: t.height })?;
+    let clears: Vec<vk::ClearValue> = t.color.iter().map(|c| c.4).chain(t.depth.map(|d| d.4)).collect();
+    let info = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(area).clear_values(&clears);
+    unsafe { logical.device.cmd_begin_render_pass(cmd, &info, vk::SubpassContents::INLINE) };
+    Ok(())
 }
 
 /// Close the pass `begin` opened.
