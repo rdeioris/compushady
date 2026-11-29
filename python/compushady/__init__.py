@@ -747,6 +747,10 @@ class DepthState:
         self.bias = bias
 
 
+def _number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def _load(load, size):
     """(C load, clear value) of a render pass target; ``size`` floats in a colour clear, None for depth."""
     if isinstance(load, str):
@@ -754,9 +758,9 @@ def _load(load, size):
             return 0, (0.0,) * (size or 1)
         if load == DONT_CARE:
             return 2, (0.0,) * (size or 1)
-    elif size is None and isinstance(load, (int, float)):
+    elif size is None and _number(load):
         return 1, (float(load),)
-    elif size is not None and isinstance(load, (tuple, list)) and len(load) == size and all(isinstance(c, (int, float)) for c in load):
+    elif size is not None and isinstance(load, (tuple, list)) and len(load) == size and all(_number(c) for c in load):
         return 1, tuple(float(c) for c in load)
     raise ValueError(
         "a render target load is LOAD, DONT_CARE or a clear value ({0}), not {1!r}".format(

@@ -6,6 +6,7 @@ from compushady import (
     HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, Compute, Rasterizer, Texture2D,
     BlendComponent, BlendState, DepthState, DepthBias,
     BLEND_ONE, BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA, BLEND_CONSTANT, BLEND_ZERO, BLEND_OP_ADD, BLEND_OP_MAX,
+    BLEND_OP_SUBTRACT, BLEND_OP_REVERSE_SUBTRACT, BLEND_OP_MIN,
     COLOR_WRITE_R, COMPARE_LESS, COMPARE_EQUAL, COMPARE_GREATER_EQUAL, CULL_NONE, CULL_FRONT, CULL_BACK,
     TOPOLOGY_LINE_LIST, TOPOLOGY_TRIANGLE_STRIP, TOPOLOGY_POINT_LIST, LOAD, DONT_CARE, INDEX_U16, INDEX_U32,
 )
@@ -181,10 +182,14 @@ class RenderPassTests(unittest.TestCase):
 
     def test_blending(self):
         v = verts(FULL)
-        add = BlendComponent(BLEND_ONE, BLEND_ONE, BLEND_OP_ADD)
+        one_one = lambda op: BlendState(BlendComponent(BLEND_ONE, BLEND_ONE, op), BlendComponent(BLEND_ONE, BLEND_ONE, op))
+        src, dst = (0.4, 0.2, 0.2, 0.0), (0.2, 0.4, 0.6, 1.0)
         cases = [
-            (BlendState(add, add), (0.4, 0.2, 0.2, 0.0), (0.2, 0.4, 0.6, 1.0), None, (153, 153, 204, 255)),
-            (BlendState(BlendComponent(BLEND_ONE, BLEND_ONE, BLEND_OP_MAX), BlendComponent(BLEND_ONE, BLEND_ONE, BLEND_OP_MAX)), (0.4, 0.2, 0.2, 0.0), (0.2, 0.4, 0.6, 1.0), None, (102, 102, 153, 255)),
+            (one_one(BLEND_OP_ADD), src, dst, None, (153, 153, 204, 255)),
+            (one_one(BLEND_OP_SUBTRACT), src, dst, None, (51, 0, 0, 0)),
+            (one_one(BLEND_OP_REVERSE_SUBTRACT), src, dst, None, (0, 51, 102, 255)),
+            (one_one(BLEND_OP_MIN), src, dst, None, (51, 51, 51, 0)),
+            (one_one(BLEND_OP_MAX), src, dst, None, (102, 102, 153, 255)),
             (BlendState(BlendComponent(BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA)), (1, 0, 0, 0.25), BLUE, None, (64, 0, 191, 64)),
             (BlendState(BlendComponent(BLEND_CONSTANT, BLEND_ZERO)), (1, 1, 1, 1), BLACK, (0.2, 0.4, 0.6, 1.0), (51, 102, 153, 255)),
             (BlendState(write_mask=COLOR_WRITE_R), (1, 1, 1, 1), BLACK, None, (255, 0, 0, 0)),
@@ -286,9 +291,10 @@ class RenderPassTests(unittest.TestCase):
         pts = verts([px(3, 3), px(12, 12)])
         try:
             points = self.raster(pts, vs="vs_point", topology=TOPOLOGY_POINT_LIST)
-        except Exception:
-            # wgpu over D3D12 refuses PointSize; WebGPU points are always one pixel.
-            if backend() != "wgpu":
+        except Exception as e:
+            # wgpu over D3D12 refuses PointSize at pipeline creation (a backend error, which
+            # Python raises as a plain Exception); WebGPU points are always one pixel.
+            if backend() != "wgpu" or type(e) is not Exception:
                 raise
             points = self.raster(pts, topology=TOPOLOGY_POINT_LIST)
         a, b, c, d = target(), target(), target(), target()
@@ -306,8 +312,8 @@ class RenderPassTests(unittest.TestCase):
         self.assertEqual(pixel(a, 5, 8), ON_RED, "line")
         self.assertEqual(pixel(a, 5, 4), OFF, "off the line")
         for t, what in [(b, "strip"), (d, "indexed strip")]:
-            self.assertEqual(pixel(t, 12, 2), ON_RED, f"{what}, first triangle")
-            self.assertEqual(pixel(t, 12, 14), ON_RED, f"{what}, second triangle")
+            self.assertEqual(pixel(t, 12, 2), ON_RED, f"{what}, second triangle")
+            self.assertEqual(pixel(t, 12, 14), ON_RED, f"{what}, first triangle")
             self.assertEqual(pixel(t, 3, 8), OFF, f"{what}, left half empty")
         self.assertEqual(pixel(c, 3, 3), ON_RED, "first point")
         self.assertEqual(pixel(c, 12, 12), ON_RED, "second point")
@@ -429,6 +435,8 @@ class RenderPassTests(unittest.TestCase):
             CommandList().begin_render(color=[(t, "clear")])
         with self.assertRaises(ValueError):
             CommandList().begin_render(color=[(t, BLACK)], depth=(target(D32_FLOAT), BLACK))
+        with self.assertRaises(ValueError):
+            CommandList().begin_render(color=[(t, BLACK)], depth=(target(D32_FLOAT), True))
         with self.assertRaises(ValueError):
             Rasterizer(hlsl.compile(SHADER, "vs", "vs_6_0"), hlsl.compile(SHADER, "ps", "ps_6_0"), rtv_formats=[R8G8B8A8_UNORM], blend=[BlendState(), BlendState()])
         # A UAV hazard between two draws of one pass.
