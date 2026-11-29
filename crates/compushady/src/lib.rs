@@ -572,6 +572,12 @@ impl Resource {
     }
 
     /// Copy `data` into an upload buffer at `offset`.
+    ///
+    /// On wgpu (natively), the first upload gives the buffer a mappable staging buffer as large
+    /// as itself, kept for the buffer's lifetime: wgpu cannot map a buffer shaders bind, so
+    /// uploads go through it. On wgpu, a write at a range not aligned to 4 bytes also writes
+    /// back the up to 3 bytes around it in the same 4-byte words, as the CPU last wrote them: if
+    /// the GPU wrote those bytes since, they are overwritten.
     pub fn upload(&self, data: &[u8], offset: u64) -> Result<()> {
         self.check_host_visible()?;
         if offset + data.len() as u64 > self.size() {
