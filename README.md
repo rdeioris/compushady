@@ -894,8 +894,8 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 * Metal: blending 32-bit float targets needs an Apple7 GPU or later; U16 indices read from an
   offset that is not a multiple of 4 may be misaligned on Intel and AMD Macs.
 * Errors on every backend: a scissor outside the targets, an index offset that is not a multiple
-  of the index size, a mesh pipeline with a topology other than triangle lists, 3D or array
-  targets.
+  of the index size, a mesh pipeline with a topology other than triangle lists, 3D targets,
+  array targets in a render pass.
 
 ### wgpu / WebGPU limits
 

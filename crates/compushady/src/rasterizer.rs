@@ -13,8 +13,8 @@
 //! whose formats must equal the pipeline's, in order: one pipeline draws into any number of
 //! targets. Outside a pass (one-shot calls such as [`Rasterizer::draw`], and list draws outside a
 //! pass) a draw runs in a pass of its own on the baked targets, loading and storing them; a
-//! formats-only pipeline has none, so that is an `Error::Value`. Targets are 2D textures (or mip
-//! views) of one size; arrays, 3D and sparse textures are refused.
+//! formats-only pipeline has none, so that is an `Error::Value`. Targets have one size; a pass
+//! takes 2D textures and mip views only, and 3D and sparse textures are never targets.
 //!
 //! # Raster state
 //!
