@@ -39,6 +39,30 @@ fn unaligned_uploads_keep_the_bytes_around_them() {
 }
 
 #[test]
+fn more_upload_memory_than_a_bar_holds() {
+    // 320 MB of upload buffers: more than a PCIe BAR without resizable BAR (256 MB), so on
+    // Vulkan the host-visible VRAM fills up and the later buffers fall back to system memory.
+    const SIZE: usize = 64 << 20;
+    for device in devices() {
+        let gpu = device.create_buffer(BufferDesc { size: SIZE as u64, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: SIZE as u64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let ups: Vec<Buffer> = (1..=5u8)
+            .map(|i| {
+                let up = device.create_buffer(BufferDesc { size: SIZE as u64, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+                up.upload(&vec![i; SIZE], 0).unwrap();
+                up
+            })
+            .collect();
+        for (i, up) in (1..=5u8).zip(&ups) {
+            up.copy_to(&gpu, &CopyRegion::default()).unwrap();
+            gpu.copy_to(&rb, &CopyRegion::default()).unwrap();
+            let out = rb.readback(0, 0).unwrap();
+            assert!(out.len() == SIZE && out.iter().all(|&b| b == i), "{:?}: buffer {i}", device.backend());
+        }
+    }
+}
+
+#[test]
 fn empty_reads_at_the_end_of_a_buffer() {
     for device in devices() {
         for heap_type in [HeapType::Upload, HeapType::Readback] {

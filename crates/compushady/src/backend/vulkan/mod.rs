@@ -845,21 +845,33 @@ impl Logical {
     }
 
     pub fn memory_type(&self, bits: u32, heap_type: HeapType) -> Result<u32> {
-        let wanted: &[vk::MemoryPropertyFlags] = match heap_type {
-            HeapType::Default => &[vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty()],
-            HeapType::Upload => &[vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT],
-            HeapType::Readback => &[
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            ],
+        self.memory_types(bits, heap_type).first().copied().ok_or_else(|| Error::Backend("no compatible vulkan memory type".into()))
+    }
+
+    /// The memory types to try for `heap_type`, best first. Only uploads have more than one:
+    /// host-visible VRAM (the PCIe BAR, or all of VRAM with resizable BAR) comes first, so the
+    /// GPU reads uploaded data at VRAM speed instead of over the bus, while CPU writes cost
+    /// the same; system memory follows, for when that heap is missing or full.
+    pub fn memory_types(&self, bits: u32, heap_type: HeapType) -> Vec<u32> {
+        use vk::MemoryPropertyFlags as F;
+        let (wanted, all): (&[F], bool) = match heap_type {
+            HeapType::Default => (&[F::DEVICE_LOCAL, F::empty()], false),
+            HeapType::Upload => (&[F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, F::HOST_VISIBLE | F::HOST_COHERENT], true),
+            HeapType::Readback => (&[F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::HOST_VISIBLE | F::HOST_COHERENT], false),
         };
         let types = &self.mem_props.memory_types[..self.mem_props.memory_type_count as usize];
+        let mut out = Vec::new();
         for flags in wanted {
             if let Some(i) = types.iter().enumerate().position(|(i, t)| bits & (1 << i) != 0 && t.property_flags.contains(*flags)) {
-                return Ok(i as u32);
+                if !out.contains(&(i as u32)) {
+                    out.push(i as u32);
+                }
+                if !all {
+                    break;
+                }
             }
         }
-        Err(Error::Backend("no compatible vulkan memory type".into()))
+        out
     }
 }
 

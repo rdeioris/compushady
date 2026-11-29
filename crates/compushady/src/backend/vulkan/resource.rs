@@ -55,6 +55,24 @@ fn address_flags<'a>(logical: &Logical, info: vk::MemoryAllocateInfo<'a>, flags:
     if logical.raytracing { info.push_next(flags) } else { info }
 }
 
+/// Allocate `size` bytes for `heap_type`, trying each suitable memory type in turn when one
+/// is out of memory (a full BAR heap falls back to system memory). Returns the memory and its
+/// type index.
+fn allocate(logical: &Logical, bits: u32, heap_type: HeapType, size: u64) -> std::result::Result<(vk::DeviceMemory, u32), String> {
+    let types = logical.memory_types(bits, heap_type);
+    let mut last = String::from("no compatible vulkan memory type");
+    for index in types {
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let info = address_flags(logical, vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index), &mut flags_info);
+        match unsafe { logical.device.allocate_memory(&info, None) } {
+            Ok(memory) => return Ok((memory, index)),
+            Err(e @ (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) => last = e.to_string(),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(last)
+}
+
 impl VulkanHeap {
     pub fn new(logical: Arc<Logical>, heap_type: HeapType, size: u64) -> Result<Self> {
         // Some drivers need more memory than a buffer's size (v3dv: +256 bytes): allocate what a
@@ -71,14 +89,7 @@ impl VulkanHeap {
             }
             Err(_) => size,
         };
-        let index = logical.memory_type(u32::MAX, heap_type)?;
-        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let memory = unsafe {
-            logical
-                .device
-                .allocate_memory(&address_flags(&logical, vk::MemoryAllocateInfo::default().allocation_size(allocated).memory_type_index(index), &mut flags_info), None)
-        }
-        .map_err(|e| Error::Heap(format!("unable to create vulkan Heap memory: {e}")))?;
+        let (memory, _) = allocate(&logical, u32::MAX, heap_type, allocated).map_err(|e| Error::Heap(format!("unable to create vulkan Heap memory: {e}")))?;
         Ok(Self { logical, memory, mapping: Mapping::new(memory), heap_type, size, allocated })
     }
 }
@@ -241,14 +252,7 @@ impl VulkanResource {
             self.offset = offset;
             self._heap = Some(heap_arc.clone());
         } else {
-            let index = self.logical.memory_type(req.memory_type_bits, heap_type)?;
-            let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            let memory = unsafe {
-                self.logical
-                    .device
-                    .allocate_memory(&address_flags(&self.logical, vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), &mut flags_info), None)
-            }
-            .map_err(|e| err(format!("unable to allocate vulkan memory: {e}")))?;
+            let (memory, _) = allocate(&self.logical, req.memory_type_bits, heap_type, req.size).map_err(|e| err(format!("unable to allocate vulkan memory: {e}")))?;
             self.owned_memory = memory;
             self.memory = memory;
             self.mapping = Some(Mapping::new(memory));
@@ -572,8 +576,11 @@ impl ResourceImpl for VulkanResource {
         Ok(())
     }
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_uninit(offset, crate::backend::as_uninit(out))
+    }
+    fn read_uninit(&self, offset: u64, out: &mut [std::mem::MaybeUninit<u8>]) -> Result<()> {
         let ptr = self.map()?;
-        unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), out.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr().cast(), out.len()) };
         Ok(())
     }
 
