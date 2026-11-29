@@ -637,9 +637,7 @@ impl Resource {
                 self.size()
             )));
         }
-        let mut out = vec![0u8; size as usize];
-        self.inner.read(offset, &mut out)?;
-        Ok(out)
+        crate::backend::read_vec(self.inner.as_ref(), offset, size as usize)
     }
 
     /// `readback` as a future: it never blocks the calling thread, so it also works in browsers.
@@ -681,10 +679,14 @@ impl Resource {
             )));
         }
         let row = (width * bytes_per_pixel) as usize;
-        let mut out = vec![0u8; row * height as usize];
+        let len = row * height as usize;
+        let mut out = Vec::with_capacity(len);
+        let spare = &mut out.spare_capacity_mut()[..len];
         for y in 0..height as usize {
-            self.inner.read(pitch as u64 * y as u64, &mut out[y * row..(y + 1) * row])?;
+            self.inner.read_uninit(pitch as u64 * y as u64, &mut spare[y * row..(y + 1) * row])?;
         }
+        // SAFETY: the rows cover all `len` bytes and read_uninit wrote each of them.
+        unsafe { out.set_len(len) };
         Ok(out)
     }
 

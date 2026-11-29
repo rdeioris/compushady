@@ -12,6 +12,7 @@ mod command_list;
 mod packed_vectors;
 mod texel_buffers;
 
+use std::mem::MaybeUninit;
 use std::any::Any;
 use std::borrow::Cow;
 use std::future::Future;
@@ -507,7 +508,7 @@ impl WgpuResource {
 
     /// Read `out.len()` bytes at `offset` of a buffer the CPU cannot map (an Upload buffer,
     /// natively): through a copy to a mappable buffer.
-    fn read_back(&self, buffer: &wgpu::Buffer, alloc: u64, offset: u64, out: &mut [u8]) -> Result<()> {
+    fn read_back(&self, buffer: &wgpu::Buffer, alloc: u64, offset: u64, out: &mut [MaybeUninit<u8>]) -> Result<()> {
         if out.is_empty() {
             return Ok(());
         }
@@ -527,7 +528,7 @@ impl WgpuResource {
         gpu.wait_map(Some(copy), &rx)?;
         let view = staging.get_mapped_range(..).map_err(|e| Error::Backend(format!("{e:?}")))?;
         let s = (offset - a) as usize;
-        out.copy_from_slice(&view[s..s + out.len()]);
+        fill(out, &view[s..s + out.len()]);
         Ok(())
     }
 
@@ -808,13 +809,17 @@ impl ResourceImpl for WgpuResource {
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_uninit(offset, crate::backend::as_uninit(out))
+    }
+
+    fn read_uninit(&self, offset: u64, out: &mut [MaybeUninit<u8>]) -> Result<()> {
         match &self.kind {
             Kind::Buffer { .. } if WEB && self.info.heap_type == HeapType::Readback => {
                 Err(Error::Unsupported("synchronous readback in a browser: use readback_async".into()))
             }
             Kind::Buffer { upload: Some(Upload::Shadow(shadow)), .. } => {
                 let shadow = shadow.lock().unwrap();
-                out.copy_from_slice(&shadow[offset as usize..offset as usize + out.len()]);
+                fill(out, &shadow[offset as usize..offset as usize + out.len()]);
                 Ok(())
             }
             Kind::Buffer { buffer, alloc, upload: Some(Upload::Staging(_)) } => self.read_back(buffer, *alloc, offset, out),
@@ -832,7 +837,7 @@ impl ResourceImpl for WgpuResource {
                 {
                     let view = buffer.get_mapped_range(a..b).map_err(|e| Error::Backend(format!("{e:?}")))?;
                     let s = (offset - a) as usize;
-                    out.copy_from_slice(&view[s..s + out.len()]);
+                    fill(out, &view[s..s + out.len()]);
                 }
                 buffer.unmap();
                 Ok(())
@@ -1850,4 +1855,11 @@ impl SwapchainImpl for WgpuSwapchain {
         self.gpu.queue.present(frame);
         Ok(())
     }
+}
+
+/// Copy `src` into `out` (same length), which may be uninitialised.
+fn fill(out: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(out.len(), src.len());
+    // SAFETY: both are `out.len()` bytes and cannot overlap (`out` is exclusively borrowed).
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast(), src.len()) };
 }

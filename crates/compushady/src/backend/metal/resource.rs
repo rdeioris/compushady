@@ -293,8 +293,11 @@ impl ResourceImpl for MetalResource {
         Ok(())
     }
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_uninit(offset, crate::backend::as_uninit(out))
+    }
+    fn read_uninit(&self, offset: u64, out: &mut [std::mem::MaybeUninit<u8>]) -> Result<()> {
         let p = self.contents()?;
-        unsafe { std::ptr::copy_nonoverlapping(p.add(offset as usize), out.as_mut_ptr(), out.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(p.add(offset as usize), out.as_mut_ptr().cast(), out.len()) };
         Ok(())
     }
 

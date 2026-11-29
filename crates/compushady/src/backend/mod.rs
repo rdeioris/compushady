@@ -5,6 +5,7 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Waker;
@@ -335,14 +336,27 @@ pub struct TileInfo {
     pub tile_depth: u32,
 }
 
+/// An initialised byte slice seen as possibly uninitialised (for `read` calling `read_uninit`).
+pub fn as_uninit(out: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: same layout; writes through the result keep every byte initialised.
+    unsafe { &mut *(out as *mut [u8] as *mut [MaybeUninit<u8>]) }
+}
+
 /// A boxed future returned by backends.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// `read` run immediately, as a future.
 pub fn read_now<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
-    let mut out = vec![0u8; len];
-    let r = resource.read(offset, &mut out).map(|_| out);
-    Box::pin(std::future::ready(r))
+    Box::pin(std::future::ready(read_vec(resource, offset, len)))
+}
+
+/// `len` bytes at `offset` in a new Vec, without zero-filling it first.
+pub fn read_vec<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    resource.read_uninit(offset, &mut out.spare_capacity_mut()[..len])?;
+    // SAFETY: read_uninit wrote all `len` bytes.
+    unsafe { out.set_len(len) };
+    Ok(out)
 }
 
 pub trait ResourceImpl: Any + Send + Sync {
@@ -352,6 +366,14 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
     /// Read `out.len()` bytes at `offset` of a CPU visible (readback) resource. Bounds already checked.
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;
+    /// `read` into memory that may be uninitialised; every byte of `out` is written on success.
+    /// The default zero-fills `out` first. Backends that copy from mapped memory override it,
+    /// which saves clearing a large output that the copy overwrites anyway.
+    fn read_uninit(&self, offset: u64, out: &mut [MaybeUninit<u8>]) -> Result<()> {
+        out.fill(MaybeUninit::new(0));
+        // SAFETY: every byte of `out` is initialised now.
+        self.read(offset, unsafe { &mut *(out as *mut [MaybeUninit<u8>] as *mut [u8]) })
+    }
     /// Read `len` bytes at `offset` without blocking the calling thread (required in browsers).
     /// The default reads synchronously.
     fn read_async(&self, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
