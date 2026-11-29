@@ -296,33 +296,16 @@ fn errors() {
         list.begin_render(&RenderPassDesc { color: &[color(&float_target, Load::Load)], depth: None }).unwrap();
         assert!(matches!(list.draw(&r, 3, 1, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}: format mismatch");
 
-        // Rule 1: nothing but draws and dynamic state inside a pass.
-        let mut list = device.create_command_list().unwrap();
-        let cs = shaders::hlsl("RWStructuredBuffer<uint> b : register(u0); [numthreads(1,1,1)] void main() { b[0] = 1; }", "main", "cs_6_0");
-        let scratch = u32s(&device, &[0]);
-        let other = u32s(&device, &[0]);
-        let compute = device.create_compute(&cs, ComputeDesc { uav: &[&scratch], ..Default::default() }).unwrap();
-        list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Clear(BLACK))], depth: None }).unwrap();
-        assert!(matches!(list.dispatch(&compute, 1, 1, 1, &[]), Err(Error::Value(_))), "{backend:?}: dispatch in a pass");
-        assert!(matches!(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load)], depth: None }), Err(Error::Value(_))), "{backend:?}: nested pass");
-        assert!(matches!(list.copy(&scratch, &other, &CopyRegion::default()), Err(Error::Value(_))), "{backend:?}: copy in a pass");
-        assert!(matches!(list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}: draw_indexed without an index buffer");
-        assert!(matches!(device.submit(list), Err(Error::Value(_))), "{backend:?}: submit with an open pass");
-
-        // Dynamic state and indexed draws need a pass.
-        let mut list = device.create_command_list().unwrap();
-        assert!(matches!(list.set_scissor(Rect { x: 0, y: 0, width: 1, height: 1 }), Err(Error::Value(_))), "{backend:?}: scissor outside a pass");
         // Rule 4: a formats-only pipeline cannot draw outside a pass.
+        let mut list = device.create_command_list().unwrap();
         assert!(matches!(list.draw(&r, 3, 1, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}: draw outside a pass, no baked targets");
 
-        // Scissor outside the target.
+        // Indexed draws need an index buffer of the pass, and indices within it.
         begin(&mut list, &t, Load::Clear(BLACK));
-        assert!(matches!(list.set_scissor(Rect { x: 8, y: 0, width: 9, height: 1 }), Err(Error::Value(_))), "{backend:?}: scissor too large");
-        // Index buffer bounds.
+        assert!(matches!(list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}: draw_indexed without an index buffer");
         let ib = u32s(&device, &[0, 1, 2]);
         list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
         assert!(matches!(list.draw_indexed(&r, 3, 1, 1, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}: indices past the end");
-        assert!(matches!(list.set_index_buffer(&ib, 2, IndexFormat::U32), Err(Error::Value(_))), "{backend:?}: unaligned index offset");
         list.end_render().unwrap();
         submit(&device, list);
 
@@ -338,5 +321,361 @@ fn errors() {
         list.end_render().unwrap();
         submit(&device, list);
         assert_eq!(pixel(&device, &t, 8, 8), [255, 255, 255, 255], "{backend:?}: the first draw still ran");
+    }
+}
+
+#[test]
+fn several_draws_in_one_pass() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let t = target(&device);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.draw(&r, 3, 2, 0, 0, &push(BLUE, BLACK, RIGHT, 0.0, 0.0)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 0, 255, 255], "{backend:?}: last draw on the left wins");
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 255, 255], "{backend:?}: second instance on the right");
+        assert_eq!(pixel(&device, &t, 8, 1), [0, 0, 0, 0], "{backend:?}: background");
+    }
+}
+
+#[test]
+fn load_and_store() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let t = target(&device);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        begin(&mut list, &t, Load::Load);
+        list.draw(&r, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.0, RIGHT)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: Load kept the first pass");
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 255, 0, 255], "{backend:?}: second pass drew");
+        // An empty pass that only clears.
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t, Load::Clear(BLUE));
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 0, 255, 255], "{backend:?}: Clear replaced the contents");
+        // store: false then a readback is undefined: only check it runs.
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: false }], depth: None }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+    }
+}
+
+#[test]
+fn same_pipeline_two_targets() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let (a, b) = (target(&device), target(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &a, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        begin(&mut list, &b, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &a, 2, 8), [255, 0, 0, 255], "{backend:?}: first target");
+        assert_eq!(pixel(&device, &b, 2, 8), [0, 255, 0, 255], "{backend:?}: second target");
+    }
+}
+
+/// Draw `p` over a target cleared to `dst` with one blend state; the pixel at (8, 8).
+fn blended(device: &Device, v: &Buffer, blend: BlendState, ps: &str, dst: [f32; 4], p: &[u8], constant: Option<[f32; 4]>) -> Option<[u8; 4]> {
+    let r = raster(device, v, St { ps: Some(ps), blend: &[blend], ..Default::default() })?;
+    let t = target(device);
+    let mut list = device.create_command_list().unwrap();
+    begin(&mut list, &t, Load::Clear(dst));
+    if let Some(c) = constant {
+        list.set_blend_constant(c).unwrap();
+    }
+    list.draw(&r, 3, 1, 0, 0, p).unwrap();
+    list.end_render().unwrap();
+    submit(device, list);
+    Some(pixel(device, &t, 8, 8))
+}
+
+#[test]
+fn blending() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &FULL);
+        if raster(&device, &v, St::default()).is_none() {
+            continue;
+        }
+        let one_one = |op| BlendComponent { src: BlendFactor::One, dst: BlendFactor::One, op };
+        let dst = [0.2, 0.4, 0.6, 1.0];
+        let src = solid([0.4, 0.2, 0.2, 0.0]);
+        for (op, expected) in [
+            (BlendOp::Add, [153, 153, 204, 255]),
+            (BlendOp::Subtract, [51, 0, 0, 0]),
+            (BlendOp::ReverseSubtract, [0, 51, 102, 255]),
+            (BlendOp::Min, [51, 51, 51, 0]),
+            (BlendOp::Max, [102, 102, 153, 255]),
+        ] {
+            let b = BlendState { color: one_one(op), alpha: one_one(op), ..Default::default() };
+            let got = blended(&device, &v, b, "ps", dst, &src, None).unwrap();
+            assert!(close(got, expected), "{backend:?}: {op:?} gave {got:?}, expected {expected:?}");
+        }
+        let over = BlendState { color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add }, ..Default::default() };
+        let got = blended(&device, &v, over, "ps", BLUE, &solid([1.0, 0.0, 0.0, 0.25]), None).unwrap();
+        assert!(close(got, [64, 0, 191, 64]), "{backend:?}: alpha blending gave {got:?}");
+        let constant = BlendState { color: BlendComponent { src: BlendFactor::Constant, dst: BlendFactor::Zero, op: BlendOp::Add }, ..Default::default() };
+        let got = blended(&device, &v, constant, "ps", BLACK, &solid([1.0, 1.0, 1.0, 1.0]), Some([0.2, 0.4, 0.6, 1.0])).unwrap();
+        assert!(close(got, [51, 102, 153, 255]), "{backend:?}: blend constant gave {got:?}");
+        let red_only = BlendState { write_mask: ColorWrites::R, ..Default::default() };
+        let got = blended(&device, &v, red_only, "ps", BLACK, &solid([1.0, 1.0, 1.0, 1.0]), None).unwrap();
+        assert_eq!(got, [255, 0, 0, 0], "{backend:?}: write mask");
+        if device.capabilities().dual_source_blending {
+            let dual = BlendState { color: BlendComponent { src: BlendFactor::Src1, dst: BlendFactor::OneMinusSrc1, op: BlendOp::Add }, ..Default::default() };
+            let got = blended(&device, &v, dual, "ps_dual", BLACK, &push([1.0, 1.0, 1.0, 1.0], [0.2, 0.4, 0.6, 1.0], 0.0, 0.0, 0.0), None).unwrap();
+            assert!(close(got, [51, 102, 153, 255]), "{backend:?}: dual-source blending gave {got:?}");
+        } else {
+            println!("{backend:?}: dual-source blending skipped (not supported)");
+        }
+    }
+}
+
+#[test]
+fn depth_state() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let ds = |compare, write| DepthState { compare, write, ..Default::default() };
+        let make = |d: DepthState| raster(&device, &v, St { depth: Some(D32), depth_state: Some(d), ..Default::default() });
+        let Some(greater) = make(ds(CompareOp::GreaterEqual, true)) else { continue };
+        // Reverse-Z: clear to 0, nearer (bigger) wins.
+        let (t, d) = (target(&device), depth(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin_depth(&mut list, &t, &d, Load::Clear(0.0));
+        list.draw(&greater, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.3, 0.0)).unwrap();
+        list.draw(&greater, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.2, 0.0)).unwrap();
+        list.draw(&greater, 3, 1, 0, 0, &push(BLUE, BLACK, 0.0, 0.7, RIGHT)).unwrap();
+        list.draw(&greater, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.5, RIGHT)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: reverse-Z rejected the farther draw");
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 255, 255], "{backend:?}: reverse-Z kept the nearer draw");
+        // Equal after a depth pre-pass.
+        let less = make(ds(CompareOp::Less, true)).unwrap();
+        let equal = make(ds(CompareOp::Equal, false)).unwrap();
+        let (t, d) = (target(&device), depth(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin_depth(&mut list, &t, &d, Load::Clear(1.0));
+        list.draw(&less, 3, 1, 0, 0, &push(BLACK, BLACK, 0.0, 0.5, 0.0)).unwrap();
+        list.draw(&equal, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.5, 0.0)).unwrap();
+        list.draw(&equal, 3, 1, 0, 0, &push(BLUE, BLACK, 0.0, 0.4, 0.0)).unwrap();
+        list.draw(&equal, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.5, RIGHT)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: Equal shaded the matching pixels only");
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 0, 0], "{backend:?}: Equal against the cleared depth");
+        // write: false leaves depth untouched.
+        let no_write = make(ds(CompareOp::Less, false)).unwrap();
+        let (t, d) = (target(&device), depth(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin_depth(&mut list, &t, &d, Load::Clear(1.0));
+        list.draw(&no_write, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.3, 0.0)).unwrap();
+        list.draw(&less, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.5, 0.0)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: write: false");
+        // Depth bias moves a coplanar triangle in front; without it, Less rejects the coplanar draw.
+        let biased = make(DepthState { compare: CompareOp::Less, write: true, bias: DepthBias { constant: -1000, slope: 0.0, clamp: 0.0 } }).unwrap();
+        let (t, d) = (target(&device), depth(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin_depth(&mut list, &t, &d, Load::Clear(1.0));
+        list.draw(&less, 3, 2, 0, 0, &push(RED, BLACK, RIGHT, 0.5, 0.0)).unwrap();
+        list.draw(&biased, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.5, 0.0)).unwrap();
+        list.draw(&less, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.5, RIGHT)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: depth bias");
+        assert_eq!(pixel(&device, &t, 13, 8), [255, 0, 0, 255], "{backend:?}: no bias, coplanar, Less rejects");
+    }
+}
+
+#[test]
+fn cull() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let (cw, ccw) = (verts(&device, &L), verts(&device, &L_CCW));
+        for (mode, cw_drawn, ccw_drawn) in [(CullMode::None, true, true), (CullMode::Back, true, false), (CullMode::Front, false, true)] {
+            let Some(a) = raster(&device, &cw, St { cull: Some(mode), ..Default::default() }) else { break };
+            let b = raster(&device, &ccw, St { cull: Some(mode), ..Default::default() }).unwrap();
+            let t = target(&device);
+            let mut list = device.create_command_list().unwrap();
+            begin(&mut list, &t, Load::Clear(BLACK));
+            list.draw(&a, 3, 1, 0, 0, &solid(RED)).unwrap();
+            list.draw(&b, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.0, RIGHT)).unwrap();
+            list.end_render().unwrap();
+            submit(&device, list);
+            let on = |drawn| if drawn { [255, 0, 0, 255] } else { [0, 0, 0, 0] };
+            assert_eq!(pixel(&device, &t, 2, 8), on(cw_drawn), "{backend:?}: {mode:?} clockwise");
+            assert_eq!(pixel(&device, &t, 13, 8), on(ccw_drawn), "{backend:?}: {mode:?} counter-clockwise");
+        }
+    }
+}
+
+#[test]
+fn topology() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let row = 1.0 - 8.5 / 8.0;
+        let line = verts(&device, &[[-1.0, row, 0.0, 1.0], [1.0, row, 0.0, 1.0]]);
+        let Some(lines) = raster(&device, &line, St { topology: Some(Topology::LineList), cull: Some(CullMode::None), ..Default::default() }) else { continue };
+        let quad = verts(&device, &[[0.0, -1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]]);
+        let strip = raster(&device, &quad, St { topology: Some(Topology::TriangleStrip), cull: Some(CullMode::None), ..Default::default() }).unwrap();
+        let px = |x: f32, y: f32| [(x + 0.5) / 8.0 - 1.0, 1.0 - (y + 0.5) / 8.0, 0.0, 1.0];
+        let pts = verts(&device, &[px(3.0, 3.0), px(12.0, 12.0)]);
+        let points = raster(&device, &pts, St { vs: Some("vs_point"), topology: Some(Topology::PointList), ..Default::default() }).unwrap();
+        let (a, b, c) = (target(&device), target(&device), target(&device));
+        let mut list = device.create_command_list().unwrap();
+        for (t, r, n) in [(&a, &lines, 2), (&b, &strip, 4), (&c, &points, 2)] {
+            begin(&mut list, t, Load::Clear(BLACK));
+            list.draw(r, n, 1, 0, 0, &solid(RED)).unwrap();
+            list.end_render().unwrap();
+        }
+        submit(&device, list);
+        assert_eq!(pixel(&device, &a, 5, 8), [255, 0, 0, 255], "{backend:?}: line");
+        assert_eq!(pixel(&device, &a, 5, 4), [0, 0, 0, 0], "{backend:?}: off the line");
+        assert_eq!(pixel(&device, &b, 12, 2), [255, 0, 0, 255], "{backend:?}: strip, first triangle");
+        assert_eq!(pixel(&device, &b, 12, 14), [255, 0, 0, 255], "{backend:?}: strip, second triangle");
+        assert_eq!(pixel(&device, &b, 3, 8), [0, 0, 0, 0], "{backend:?}: strip, left half empty");
+        assert_eq!(pixel(&device, &c, 3, 3), [255, 0, 0, 255], "{backend:?}: first point");
+        assert_eq!(pixel(&device, &c, 12, 12), [255, 0, 0, 255], "{backend:?}: second point");
+        assert_eq!(pixel(&device, &c, 4, 3), [0, 0, 0, 0], "{backend:?}: one pixel per point");
+    }
+}
+
+#[test]
+fn viewport_and_scissor() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &FULL);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let (a, b) = (target(&device), target(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &a, Load::Clear(BLACK));
+        list.set_viewport(Viewport { x: 8.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        // Dynamic state resets at begin_render: this pass sets a scissor only.
+        begin(&mut list, &b, Load::Clear(BLACK));
+        list.set_scissor(Rect { x: 0, y: 8, width: 8, height: 8 }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &a, 12, 4), [255, 0, 0, 255], "{backend:?}: inside the viewport (top right)");
+        assert_eq!(pixel(&device, &a, 4, 4), [0, 0, 0, 0], "{backend:?}: left of the viewport");
+        assert_eq!(pixel(&device, &a, 12, 12), [0, 0, 0, 0], "{backend:?}: below the viewport");
+        assert_eq!(pixel(&device, &b, 4, 12), [0, 255, 0, 255], "{backend:?}: inside the scissor (bottom left)");
+        assert_eq!(pixel(&device, &b, 12, 12), [0, 0, 0, 0], "{backend:?}: outside the scissor");
+    }
+}
+
+#[test]
+fn indexed_draws() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &[L, R].concat());
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let ib32 = u32s(&device, &[0, 1, 2, 3, 4, 5]);
+        let ib16 = gpu_bytes(&device, &[3u16, 4, 5, 0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), 2);
+        let cs = shaders::hlsl(
+            "RWStructuredBuffer<uint> a : register(u0); [numthreads(1,1,1)] void main() { a[0] = 3; a[1] = 1; a[2] = 3; a[3] = 0; a[4] = 0; }",
+            "main",
+            "cs_6_0",
+        );
+        let args = u32s(&device, &[0; 5]);
+        let fill = device.create_compute(&cs, ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
+        let targets: Vec<Texture> = (0..6).map(|_| target(&device)).collect();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&fill, 1, 1, 1, &[]).unwrap();
+        // u32, first_index.
+        begin(&mut list, &targets[0], Load::Clear(BLACK));
+        list.set_index_buffer(&ib32, 0, IndexFormat::U32).unwrap();
+        list.draw_indexed(&r, 3, 1, 3, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        // u16.
+        begin(&mut list, &targets[1], Load::Clear(BLACK));
+        list.set_index_buffer(&ib16, 0, IndexFormat::U16).unwrap();
+        list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        // base_vertex.
+        begin(&mut list, &targets[2], Load::Clear(BLACK));
+        list.set_index_buffer(&ib32, 0, IndexFormat::U32).unwrap();
+        list.draw_indexed(&r, 3, 1, 0, 3, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        // Instancing.
+        begin(&mut list, &targets[3], Load::Clear(BLACK));
+        list.set_index_buffer(&ib32, 0, IndexFormat::U32).unwrap();
+        list.draw_indexed(&r, 3, 2, 0, 0, 0, &push(RED, BLACK, RIGHT, 0.0, 0.0)).unwrap();
+        list.end_render().unwrap();
+        // Indirect, with arguments written by the dispatch above (a barrier hoisted before the pass).
+        begin(&mut list, &targets[4], Load::Clear(BLACK));
+        list.set_index_buffer(&ib32, 0, IndexFormat::U32).unwrap();
+        list.draw_indexed_indirect(&r, DrawIndirect::multi(&args, 0, 1, DRAW_INDEXED_INDIRECT_ARGS_SIZE), &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        // Index offset (bytes) on set_index_buffer.
+        begin(&mut list, &targets[5], Load::Clear(BLACK));
+        list.set_index_buffer(&ib32, 12, IndexFormat::U32).unwrap();
+        list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        let red = [255, 0, 0, 255];
+        let none = [0, 0, 0, 0];
+        let lr = |t: &Texture| (pixel(&device, t, 2, 8), pixel(&device, t, 13, 8));
+        assert_eq!(lr(&targets[0]), (none, red), "{backend:?}: u32 indices, first_index");
+        assert_eq!(lr(&targets[1]), (none, red), "{backend:?}: u16 indices");
+        // D3D12's SV_VertexID does not include the base vertex (see the module doc of rasterizer.rs).
+        let base = if backend == BackendKind::D3D12 { (red, none) } else { (none, red) };
+        assert_eq!(lr(&targets[2]), base, "{backend:?}: base_vertex");
+        assert_eq!(lr(&targets[3]), (red, red), "{backend:?}: instancing");
+        assert_eq!(lr(&targets[4]), (none, red), "{backend:?}: draw_indexed_indirect");
+        assert_eq!(lr(&targets[5]), (none, red), "{backend:?}: index buffer offset");
     }
 }

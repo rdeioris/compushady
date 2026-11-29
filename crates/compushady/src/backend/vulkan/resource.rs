@@ -183,6 +183,7 @@ impl VulkanResource {
                     | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
                     | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
                     | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
                     | if logical.raytracing && !desc.sparse {
                         vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
                     } else {
@@ -473,6 +474,15 @@ impl VulkanResource {
         match self.kind {
             Kind::Image { view, .. } if self.level0 == vk::ImageView::null() => view,
             _ => self.level0,
+        }
+    }
+
+    /// The view a render pass attaches: one mip level (the level of a mip view, mip 0 of a
+    /// texture), colour or depth aspect by format. Targets are never arrays (the core checks).
+    pub(crate) fn attachment_view(&self) -> Result<(vk::ImageView, vk::Format)> {
+        match self.kind {
+            Kind::Image { format, .. } => Ok((self.single_level_view(), format)),
+            _ => Err(Error::Value("render and depth targets must be textures".into())),
         }
     }
 

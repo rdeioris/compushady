@@ -10,8 +10,9 @@ use ash::vk;
 use super::compute::{Bound, VulkanBindingVersion, VulkanCompute};
 use super::raytracing::{PendingBlases, RawBuffer, VulkanAccelerationStructure};
 use super::resource::{VulkanResource, aspect};
+use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::tracker::{Access, Stages, State, Sub};
 use crate::{Error, Result};
 
@@ -30,12 +31,14 @@ pub(crate) struct VulkanCommandList {
     /// What the command buffer has bound: operations reusing a pipeline and its binding
     /// version skip binding them again.
     bound: Bound,
+    /// Between `BeginRender` and `EndRender`: draws record into the open pass.
+    in_pass: bool,
 }
 
 impl VulkanCommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
-        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new(), tlas_builds: Vec::new(), bound: Bound::default() })
+        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new(), tlas_builds: Vec::new(), bound: Bound::default(), in_pass: false })
     }
 
     fn cmd(&self) -> Result<vk::CommandBuffer> {
@@ -239,6 +242,25 @@ fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[Barrie
     Ok(emitted)
 }
 
+/// The attachments of a pass the core validated.
+fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
+    let mut color = Vec::with_capacity(pass.color.len());
+    for c in pass.color {
+        let (view, format) = resource(&**c.view)?.attachment_view()?;
+        let (load, clear) = render_pass::color_load(c.load);
+        color.push((view, format, load, render_pass::store_op(c.store), clear));
+    }
+    let depth = match &pass.depth {
+        Some(t) => {
+            let (view, format) = resource(&**t.view)?.attachment_view()?;
+            let (load, clear) = render_pass::depth_load(t.load);
+            Some((view, format, load, render_pass::store_op(t.store), clear))
+        }
+        None => None,
+    };
+    Ok(PassTargets { color, depth, width: pass.width, height: pass.height })
+}
+
 impl CommandListImpl for VulkanCommandList {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
         let cmd = self.cmd()?;
@@ -276,22 +298,22 @@ impl CommandListImpl for VulkanCommandList {
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings)?;
-                c.record_draw(d, cmd, vertices, instances, first_vertex, first_instance, push)?;
+                c.record_draw(d, cmd, self.in_pass, vertices, instances, first_vertex, first_instance, push)?;
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings)?;
-                c.record_draw_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
+                c.record_draw_indirect(d, cmd, self.in_pass, args, offset, draw_count, stride, count, push)?;
             }
             Op::DispatchMesh { pipeline: p, bindings, groups, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings)?;
-                c.record_dispatch_mesh(d, cmd, groups, push)?;
+                c.record_dispatch_mesh(d, cmd, self.in_pass, groups, push)?;
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings)?;
-                c.record_dispatch_mesh_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
+                c.record_dispatch_mesh_indirect(d, cmd, self.in_pass, args, offset, draw_count, stride, count, push)?;
             }
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
             Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
@@ -305,7 +327,34 @@ impl CommandListImpl for VulkanCommandList {
                 self.keep.push(scratch);
             }
             Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
-            _ => return Err(Error::Unsupported("render passes on the vulkan backend".into())),
+            Op::BeginRender { pass } => {
+                render_pass::begin(&logical, cmd, &pass_targets(pass)?)?;
+                self.in_pass = true;
+            }
+            Op::EndRender => {
+                render_pass::end(&logical, cmd);
+                self.in_pass = false;
+            }
+            Op::SetViewport(v) => render_pass::set_viewport(d, cmd, &v),
+            Op::SetScissor(r) => {
+                let rect = vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.width, height: r.height } };
+                unsafe { d.cmd_set_scissor(cmd, 0, &[rect]) };
+            }
+            Op::SetBlendConstant(c) => unsafe { d.cmd_set_blend_constants(cmd, &c) },
+            Op::SetIndexBuffer { buffer, offset, format } => {
+                let b = resource(buffer)?.buffer().ok_or_else(|| Error::Value("the index buffer must be a Buffer".into()))?;
+                unsafe { d.cmd_bind_index_buffer(cmd, b, offset, render_pass::index_type(format)) };
+            }
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push } => {
+                let c = pipeline(p.as_ref() as &dyn Any)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_draw_indexed(d, cmd, indices, instances, first_index, base_vertex, first_instance, push);
+            }
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
+                let c = pipeline(p.as_ref() as &dyn Any)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_draw_indexed_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
+            }
         }
         Ok(())
     }

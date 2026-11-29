@@ -8,6 +8,7 @@ mod compute;
 mod format;
 mod heap;
 mod raytracing;
+mod render_pass;
 #[cfg(all(feature = "kms", target_os = "linux"))]
 mod kms;
 mod resource;
@@ -242,6 +243,9 @@ pub(crate) struct Logical {
     pub scratch_alignment: u64,
     /// Mesh and task shaders (VK_EXT_mesh_shader) and their limits.
     pub mesh: Option<(ash::ext::mesh_shader::Device, crate::MeshShaderLimits)>,
+    /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
+    /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
+    pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
 }
 
 pub struct VulkanDevice {
@@ -427,6 +431,19 @@ impl VulkanDevice {
             } else {
                 None
             };
+            // Render passes: VK_KHR_dynamic_rendering (its dependencies are Vulkan 1.2 core).
+            let dynamic_rendering = vulkan12
+                && has(ash::khr::dynamic_rendering::NAME)
+                && !std::env::var("COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING").is_ok_and(|v| v == "1")
+                && {
+                    let mut r = vk::PhysicalDeviceDynamicRenderingFeatures::default();
+                    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut r);
+                    i.get_physical_device_features2(self.physical, &mut f2);
+                    r.dynamic_rendering != 0
+                };
+            if dynamic_rendering {
+                extensions.push(ash::khr::dynamic_rendering::NAME.as_ptr());
+            }
             let families = i.get_physical_device_queue_family_properties(self.physical);
             let family = families
                 .iter()
@@ -485,6 +502,7 @@ impl VulkanDevice {
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
             let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
             let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
+            let mut rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
@@ -501,8 +519,11 @@ impl VulkanDevice {
             if mesh_limits.is_some() {
                 features2 = features2.push_next(&mut mesh_features);
             }
+            if dynamic_rendering {
+                features2 = features2.push_next(&mut rendering_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() {
+            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -531,6 +552,7 @@ impl VulkanDevice {
             let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
+            let dynamic_rendering = dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -555,6 +577,7 @@ impl VulkanDevice {
                 draw_indirect_count,
                 scratch_alignment,
                 mesh,
+                dynamic_rendering,
             })
         }
     }
@@ -983,7 +1006,8 @@ impl DeviceImpl for VulkanDevice {
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
-            dual_source_blending: false,
+            // Every supported feature is enabled at device creation, dualSrcBlend included.
+            dual_source_blending: l.as_ref().is_some_and(|l| l.features.dual_src_blend != 0),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -1011,11 +1035,16 @@ impl DeviceImpl for VulkanDevice {
     fn draw_indirect_count(&self) -> bool {
         self.logical().is_ok_and(|l| l.draw_indirect_count.is_some())
     }
+    fn render_path(&self) -> &'static str {
+        match self.logical() {
+            Ok(l) if l.dynamic_rendering.is_some() => "dynamic-rendering",
+            _ => "render-pass",
+        }
+    }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
-        crate::backend::require_legacy(desc)?;
         Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
@@ -1028,7 +1057,6 @@ impl DeviceImpl for VulkanDevice {
         ps: &ShaderBlob,
         desc: &crate::backend::RasterizerDescImpl<'_>,
     ) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
-        crate::backend::require_legacy(desc)?;
         let logical = self.logical()?;
         if logical.mesh.is_none() {
             return Err(Error::Unsupported("mesh shaders (VK_EXT_mesh_shader) on this vulkan device".into()));

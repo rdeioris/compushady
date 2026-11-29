@@ -8,8 +8,10 @@
 //! the render targets.
 //!
 //! `SV_VertexID` and `SV_InstanceID` follow each API: on D3D12 they do not include a draw's first
-//! vertex/instance, on Vulkan, Metal and WebGPU they do. Shaders that rely on them should draw
-//! from vertex and instance 0 (or pass the offsets themselves, in push constants).
+//! vertex/instance, on Vulkan, Metal and WebGPU they do. Indexed draws follow the same rule for
+//! the base vertex: on D3D12 `SV_VertexID` is the index read from the index buffer, elsewhere
+//! that index plus `base_vertex`. Shaders that rely on them should draw from vertex and
+//! instance 0 with a zero base vertex (or pass the offsets themselves, in push constants).
 
 use std::sync::{Arc, Mutex};
 
@@ -96,7 +98,6 @@ impl<'a> DrawIndirect<'a> {
     pub fn multi(args: &'a Resource, offset: u64, draw_count: u32, stride: u32) -> Self {
         Self { args, offset, draw_count, stride, count: None }
     }
-
 }
 
 fn validate_indirect(args: &Resource, offset: u64, draw_count: u32, stride: u32, count: Option<(&Resource, u64)>, size: u32) -> Result<()> {
