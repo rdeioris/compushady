@@ -1302,7 +1302,7 @@ impl VulkanCompute {
             d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
             for (image, format, mip, _) in &g.rtv {
                 let range = target(*format, *mip);
-                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: color }, &[range]);
+                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &super::render_pass::clear_color(*format, color), &[range]);
             }
             if let Some((image, format, mip, _)) = g.dsv {
                 let range = target(format, mip);

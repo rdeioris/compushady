@@ -238,11 +238,41 @@ pub(crate) fn topology(t: Topology) -> vk::PrimitiveTopology {
     }
 }
 
-/// Load op and clear value of a colour target.
-pub(crate) fn color_load(l: Load<[f32; 4]>) -> (vk::AttachmentLoadOp, vk::ClearValue) {
+/// A colour clear value for a target of `format`. Integer formats take the value converted
+/// (saturating, as D3D12 converts): Vulkan reads the union as `uint32`/`int32` for them, where
+/// a float's bits would land.
+pub(crate) fn clear_color(format: vk::Format, c: [f32; 4]) -> vk::ClearColorValue {
+    match format {
+        vk::Format::R8_UINT
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R16_UINT
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R32_UINT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R32G32B32_UINT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::A2B10G10R10_UINT_PACK32 => vk::ClearColorValue { uint32: c.map(|v| v as u32) },
+        vk::Format::R8_SINT
+        | vk::Format::R8G8_SINT
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::R16_SINT
+        | vk::Format::R16G16_SINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R32_SINT
+        | vk::Format::R32G32_SINT
+        | vk::Format::R32G32B32_SINT
+        | vk::Format::R32G32B32A32_SINT => vk::ClearColorValue { int32: c.map(|v| v as i32) },
+        _ => vk::ClearColorValue { float32: c },
+    }
+}
+
+/// Load op and clear value of a colour target of `format`.
+pub(crate) fn color_load(l: Load<[f32; 4]>, format: vk::Format) -> (vk::AttachmentLoadOp, vk::ClearValue) {
     match l {
         Load::Load => (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default()),
-        Load::Clear(c) => (vk::AttachmentLoadOp::CLEAR, vk::ClearValue { color: vk::ClearColorValue { float32: c } }),
+        Load::Clear(c) => (vk::AttachmentLoadOp::CLEAR, vk::ClearValue { color: clear_color(format, c) }),
         Load::DontCare => (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default()),
     }
 }

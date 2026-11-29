@@ -247,7 +247,7 @@ fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
     let mut color = Vec::with_capacity(pass.color.len());
     for c in pass.color {
         let (view, format) = resource(&**c.view)?.attachment_view()?;
-        let (load, clear) = render_pass::color_load(c.load);
+        let (load, clear) = render_pass::color_load(c.load, format);
         color.push((view, format, load, render_pass::store_op(c.store), clear));
     }
     let depth = match &pass.depth {
