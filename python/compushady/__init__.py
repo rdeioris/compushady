@@ -1288,7 +1288,10 @@ class CommandList:
 
     def set_blend_constant(self, color):
         """Blend constant (4 floats, for BLEND_CONSTANT) of the open pass."""
-        self.handle.set_blend_constant(color)
+        color = tuple(color)
+        if len(color) != 4 or not all(_number(c) for c in color):
+            raise ValueError("a blend constant is 4 floats, not {0!r}".format(color))
+        self.handle.set_blend_constant(tuple(float(c) for c in color))
 
     def set_index_buffer(self, buffer, offset=0, format=INDEX_U32):
         """Index buffer of the open pass, from byte ``offset`` (INDEX_U16 or INDEX_U32)."""

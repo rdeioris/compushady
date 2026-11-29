@@ -676,7 +676,8 @@ impl CommandList {
 
     #[wasm_bindgen(js_name = setBlendConstant)]
     pub fn set_blend_constant(&mut self, color: &[f32]) -> Result<(), JsError> {
-        self.list()?.set_blend_constant(rgba(color)).map_err(js_err)
+        let color: [f32; 4] = color.try_into().map_err(|_| JsError::new("a blend constant is 4 numbers"))?;
+        self.list()?.set_blend_constant(color).map_err(js_err)
     }
 
     /// `format`: 0 = u16, 1 = u32.

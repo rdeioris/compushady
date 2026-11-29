@@ -543,6 +543,9 @@ test('render pass: argument errors', async () => {
   list.beginRender({ color: [{ view: t, load: BLACK }] });
   await assertRejects(() => list.setIndexBuffer(ib, -4), /offset/);
   await assertRejects(() => list.setIndexBuffer(ib, 2.5), /offset/);
+  await assertRejects(() => list.setBlendConstant([1, 1, 1]), /blend constant/);
+  await assertRejects(() => list.setBlendConstant([1, 1, 1, 1, 1]), /blend constant/);
+  list.setBlendConstant([1, 1, 1, 1]);
   await assertRejects(() => list.drawIndexedIndirect(passRaster(verts(TRI_L)), u32s([0, 0, 0, 0, 0]), -4), /offset/);
 });
 

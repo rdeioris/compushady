@@ -431,6 +431,14 @@ class RenderPassTests(unittest.TestCase):
             cl.submit()
         with self.assertRaises(ValueError):
             CommandList().set_scissor(0, 0, 1, 1)
+        # A blend constant is exactly 4 floats (no padding, no truncation).
+        cl = CommandList()
+        cl.begin_render(color=[(t, BLACK)])
+        for bad in ((1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 1.0, 1.0), ()):
+            with self.assertRaises(ValueError):
+                cl.set_blend_constant(bad)
+        cl.set_blend_constant((1.0, 1.0, 1.0, 1.0))
+        cl.end_render()
         with self.assertRaises(ValueError):
             CommandList().begin_render(color=[(t, "clear")])
         with self.assertRaises(ValueError):

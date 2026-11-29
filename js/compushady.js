@@ -329,10 +329,10 @@ export class Compute {
 export class Rasterizer {
   /**
    * `new Rasterizer(vs, ps, {rtv, dsv, cbv, srv, uav, samplers, push_size, wireframe, ccw, device})`:
-   * a vertex and a pixel shader drawing triangle lists (no vertex buffers: vertex shaders use the
-   * vertex/instance index) into `rtv` (2D textures of the same size) and an optional `dsv`
-   * (a `D32_FLOAT` texture: depth test less, depth writes). Back faces are culled, clockwise is
-   * front unless `ccw`; clip space is y-up.
+   * a vertex and a pixel shader (no vertex buffers: vertex shaders use the vertex/instance index)
+   * drawing into `rtv` (2D textures of the same size) and an optional `dsv` (a `D32_FLOAT` texture).
+   * By default it draws triangle lists, tests depth less with depth writes, and culls back faces,
+   * clockwise being front unless `ccw`; clip space is y-up.
    *
    * Raster state: `rtvFormats` / `dsvFormat` (pipelines for render passes of a `CommandList` need no
    * textures), `blend` (one `{color, alpha, writeMask}` per target), `depth` (`{compare, write, bias}`),
@@ -500,6 +500,10 @@ export class CommandList {
   }
   /** The colour of the `'constant'` blend factors. */
   setBlendConstant(color) {
+    if (!(Array.isArray(color) || ArrayBuffer.isView(color)) || color.length !== 4
+      || !Array.from(color).every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      throw new TypeError('invalid blend constant: expected an array of 4 finite numbers');
+    }
     this.handle.setBlendConstant(new Float32Array(color));
   }
   /** The index buffer of the following indexed draws of the pass (`offset` in bytes). */
