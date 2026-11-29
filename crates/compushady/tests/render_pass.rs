@@ -855,7 +855,6 @@ fn placed_resources_in_a_pass() {
         let at = |x: usize, y: usize| -> [u8; 4] { all[(y * 16 + x) * 4..][..4].try_into().unwrap() };
         assert_eq!(at(2, 8), [255, 0, 0, 255], "{backend:?}: drawn from placed vertices and indices");
         assert_eq!(at(13, 8), [0, 0, 0, 0], "{backend:?}: placed target cleared");
-        for m in device.debug_messages() { println!("TMPMSG {backend:?}: {m}"); } // TEMP
     }
 }
 
