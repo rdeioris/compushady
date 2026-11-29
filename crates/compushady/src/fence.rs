@@ -13,8 +13,13 @@ use std::any::Any;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::mpsc::{Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::backend::FenceImpl;
@@ -25,6 +30,9 @@ use crate::backend::FenceImpl;
 pub struct Fence {
     inner: Arc<dyn FenceImpl>,
     _keep: Arc<Vec<Arc<dyn Any + Send + Sync>>>,
+    /// The device's recent waits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    waits: Arc<WaitStats>,
 }
 
 impl std::fmt::Debug for Fence {
@@ -34,8 +42,8 @@ impl std::fmt::Debug for Fence {
 }
 
 impl Fence {
-    pub(crate) fn new(inner: Arc<dyn FenceImpl>, keep: Vec<Arc<dyn Any + Send + Sync>>) -> Self {
-        Self { inner, _keep: Arc::new(keep) }
+    pub(crate) fn new(inner: Arc<dyn FenceImpl>, keep: Vec<Arc<dyn Any + Send + Sync>>, waits: &Arc<WaitStats>) -> Self {
+        Self { inner, _keep: Arc::new(keep), waits: waits.clone() }
     }
 
     /// Has the work completed? Never blocks.
@@ -44,8 +52,132 @@ impl Fence {
     }
 
     /// Block until the work has completed.
+    ///
+    /// When the device's work typically completes within 200 us, polls for about twice that
+    /// first: short work completes before the thread would have gone to sleep, and blocking
+    /// costs a wake-up from the OS and the clock ramp-down of a sleeping core, more than the
+    /// work itself for a small dispatch. Longer work blocks at once.
+    ///
+    /// Polling never yields: each waiting thread keeps a core busy for at most 450 us per wait
+    /// (and on some drivers every poll is a system call). Work queued behind other work takes
+    /// longer than 200 us to complete, so under load waits block. `COMPUSHADY_WAIT_SPIN_US` sets
+    /// a fixed polling time instead, in microseconds: 0 never polls, values are capped at 10000
+    /// (10 ms), and an invalid value is reported once (as a `log` warning) and ignored.
+    ///
+    /// Futures (`.await`) never poll: their waiter thread blocks. Apple platforms never poll
+    /// unless `COMPUSHADY_WAIT_SPIN_US` asks for it (polling there was slower on a busy machine).
     pub fn wait(&self) -> Result<()> {
+        // Browsers cannot block (nor read the time this way).
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.inner.is_done() {
+            let start = Instant::now();
+            let budget = self.waits.budget();
+            let mut done = false;
+            while !done && start.elapsed() < budget {
+                std::hint::spin_loop();
+                done = self.inner.is_done();
+            }
+            let result = self.inner.wait();
+            self.waits.record(start.elapsed(), !done);
+            return result;
+        }
+        // Also when done: the backend reports a lost device.
         self.inner.wait()
+    }
+
+    /// `wait` without polling and without feeding the device's wait times (the futures'
+    /// waiter thread: one thread for every pending future, which must not spin for them).
+    fn wait_blocking(&self) -> Result<()> {
+        self.inner.wait()
+    }
+}
+
+/// How long the waits on a device's fences took recently, which sets how long
+/// [`Fence::wait`] polls before blocking.
+#[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct WaitStats {
+    /// A moving average of the waits (work not done when waited for), in nanoseconds; 0 before
+    /// the first.
+    typical: AtomicU64,
+    /// Waits block at once (the average went above `POLL_UNTIL`; it must come back under
+    /// `POLL_FROM` to poll again).
+    blocking: AtomicBool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WaitStats {
+    /// Polling stops when the average goes above this...
+    const POLL_UNTIL: Duration = Duration::from_micros(250);
+    /// ...and starts again when it falls under this: an average near the limit does not
+    /// switch mode at every wait.
+    const POLL_FROM: Duration = Duration::from_micros(200);
+    /// The longest polling (twice the average plus 50 us, at most this).
+    const MAX_POLL: Duration = Duration::from_micros(450);
+    /// Taken off the time of a wait that blocked: about what the OS takes to wake the thread,
+    /// which is not the work's. Without it work of 150-200 us that blocked once could look
+    /// longer than `POLL_FROM` and keep blocking.
+    const WAKE_UP: Duration = Duration::from_micros(50);
+    /// Waits count as at most this: anything longer only means "long", and one outlier (a
+    /// 10 ms job among short ones) then wears off within a couple of waits.
+    const LONGEST: Duration = Duration::from_micros(800);
+    /// Cap of `COMPUSHADY_WAIT_SPIN_US`.
+    const MAX_FIXED_US: u64 = 10_000;
+
+    /// `COMPUSHADY_WAIT_SPIN_US`, read once.
+    fn fixed() -> Option<Duration> {
+        static FIXED: OnceLock<Option<Duration>> = OnceLock::new();
+        *FIXED.get_or_init(|| {
+            let value = std::env::var("COMPUSHADY_WAIT_SPIN_US").ok()?;
+            match value.trim().parse::<u64>() {
+                Ok(us) if us > Self::MAX_FIXED_US => {
+                    log::warn!("compushady: COMPUSHADY_WAIT_SPIN_US={us} capped to {} us", Self::MAX_FIXED_US);
+                    Some(Duration::from_micros(Self::MAX_FIXED_US))
+                }
+                Ok(us) => Some(Duration::from_micros(us)),
+                Err(_) => {
+                    log::warn!("compushady: ignoring COMPUSHADY_WAIT_SPIN_US={value:?} (expected microseconds)");
+                    None
+                }
+            }
+        })
+    }
+
+    fn budget(&self) -> Duration {
+        if let Some(fixed) = Self::fixed() {
+            return fixed;
+        }
+        // Apple platforms block by default: on an M2 Pro polling saved 9% of a one-shot call
+        // when the machine was otherwise idle (129 against 141 us) but cost 20-35% while other
+        // applications kept it busy (153-173 against 125-134 us), where blocking was faster.
+        if cfg!(target_vendor = "apple") || self.blocking.load(Ordering::Relaxed) {
+            return Duration::ZERO;
+        }
+        let typical = Duration::from_nanos(self.typical.load(Ordering::Relaxed));
+        (typical * 2 + Duration::from_micros(50)).min(Self::MAX_POLL)
+    }
+
+    /// A wait of work not done when waited for took `took`; `blocked`: polling did not see it
+    /// complete.
+    fn record(&self, took: Duration, blocked: bool) {
+        let took = if blocked { took.saturating_sub(Self::WAKE_UP) } else { took }.min(Self::LONGEST);
+        let took = took.as_nanos() as u64;
+        // Racing waits may lose an update: it is only an estimate.
+        let old = self.typical.load(Ordering::Relaxed);
+        let new = match old {
+            0 => took,
+            // Up slowly (one long wait among short ones), down fast.
+            _ if took > old => old / 4 * 3 + took / 4,
+            _ => old / 2 + took / 2,
+        }
+        .max(1);
+        self.typical.store(new, Ordering::Relaxed);
+        let new = Duration::from_nanos(new);
+        if new > Self::POLL_UNTIL {
+            self.blocking.store(true, Ordering::Relaxed);
+        } else if new < Self::POLL_FROM {
+            self.blocking.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -137,7 +269,7 @@ fn waiter() -> &'static Sender<Job> {
             .name("compushady-fence-waiter".into())
             .spawn(move || {
                 for (fence, slot) in rx {
-                    let result = fence.wait();
+                    let result = fence.wait_blocking();
                     let waker = {
                         let mut s = slot.lock().unwrap();
                         s.result = Some(result);

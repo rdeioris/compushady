@@ -92,7 +92,7 @@ impl Device {
         }
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
-        Ok(Fence::new(fence, kept))
+        Ok(Fence::new(fence, kept, &self.waits))
     }
 
     /// `submit` as a future.

@@ -57,6 +57,8 @@ pub struct Device {
     /// What the submitted command lists left each resource in (automatic barriers). Locked
     /// across a submission, which orders submissions with their state updates.
     state: Arc<Mutex<DeviceState>>,
+    /// How long waiting for its fences took recently.
+    waits: Arc<fence::WaitStats>,
 }
 
 /// The tracker key of a resource: the address of its backend object.
@@ -114,7 +116,7 @@ impl Device {
     }
 
     fn wrap(inner: Arc<dyn DeviceImpl>) -> Device {
-        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())) }
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default() }
     }
 
     /// Both handles are the same device.
@@ -766,7 +768,7 @@ impl Resource {
         self.mark_dirty();
         let mut keep: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
         keep.extend(tiles.iter().filter_map(|t| t.heap).map(|(h, _)| Arc::new(h.inner.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        Ok(Fence::new(fence, keep))
+        Ok(Fence::new(fence, keep, &self.device.waits))
     }
 
     /// `bind_tiles` as a future.

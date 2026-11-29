@@ -1,6 +1,7 @@
 //! Command lists on D3D12: one `ID3D12GraphicsCommandList` per list, the tracker's barriers as
-//! resource state transitions and UAV barriers (spec §6), submitted after a prefix list that
-//! holds the submit-time fix-ups, in one ExecuteCommandLists.
+//! resource state transitions and UAV barriers (spec §6), submitted in one ExecuteCommandLists,
+//! after a prefix list holding the submit-time fix-ups when they need any barrier (often none:
+//! buffers are left to implicit promotion, see below).
 //!
 //! Resource states:
 //! - a tracked access maps to one D3D12 state whatever its stages: every shader read is
@@ -10,8 +11,10 @@
 //!   so the `before` of every barrier matches the state the resource is really in, and a
 //!   widening needs nothing: the transition to the read state already reached every shader;
 //! - buffers and simultaneous-access textures decay to COMMON when an ExecuteCommandLists
-//!   completes. Each list takes them from COMMON (the fix-ups transition them to the state the
-//!   list starts from), whatever the device state says;
+//!   completes, so each list starts with them in COMMON whatever the device state says. In the
+//!   first segment (below) buffers are promoted implicitly from COMMON by their first use;
+//!   simultaneous-access textures, and buffers in later segments, get a prefix transition from
+//!   COMMON to the state the segment starts from;
 //! - other textures (depth, sparse) keep their state from list to list: the device state the
 //!   fix-ups start from is their real state;
 //! - Upload (GENERIC_READ) and Readback (COPY_DEST) resources and acceleration structures
@@ -24,7 +27,7 @@
 //! COMMON when the operation starts (implicit promotion works whatever it accesses), and again
 //! after it (whatever it promoted them to decays), so the barriers that follow start from a
 //! known state. Each segment has its own prefix, from COMMON to the state the segment starts
-//! from; the submit-time fix-ups go in the first one.
+//! from (in the first one, buffers excepted), and the submit-time fix-ups go in the first one.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -57,6 +60,9 @@ struct Decaying {
     current: Vec<Option<D3D12_RESOURCE_STATES>>,
     /// Something the tracker cannot see wrote it (fix-ups only): a UAV barrier too.
     dirty: bool,
+    /// The list moves it before using it (a copy within the resource): its prefix transition
+    /// cannot be left to implicit promotion.
+    pinned: bool,
 }
 
 impl Decaying {
@@ -71,6 +77,7 @@ impl Decaying {
             first: vec![None; mips as usize],
             current: vec![None; mips as usize],
             dirty: false,
+            pinned: false,
         }
     }
 
@@ -85,6 +92,7 @@ impl Decaying {
             first: vec![None; self.mips as usize],
             current: vec![None; self.mips as usize],
             dirty: false,
+            pinned: false,
         }
     }
 }
@@ -156,6 +164,7 @@ impl D3d12CommandList {
     fn assume_copy_dest(&mut self, r: &D3d12Resource) {
         if let Class::Decaying(_) = class(r) {
             let d = self.decaying.entry(key(r)).or_insert_with(|| Decaying::new(r));
+            d.pinned = true;
             for (first, current) in d.first.iter_mut().zip(d.current.iter_mut()) {
                 if current.is_none() {
                     *first = Some(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -190,9 +199,25 @@ impl D3d12CommandList {
 
     /// The prefix of a segment: from COMMON to the state each mip of `decaying` starts from in
     /// it (`targets`: the fix-ups' states, first segment only), with UAV barriers on the dirty.
-    fn prefix(mut targets: HashMap<usize, Decaying>, decaying: &HashMap<usize, Decaying>, prefix: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    ///
+    /// `promote` (the first segment): buffers are left in COMMON for implicit promotion, which
+    /// takes a buffer from COMMON to any single state on its first access. The first segment
+    /// holds no heap or bindless operation, so every barrier its list records on a buffer comes
+    /// after a use that promoted it, except the copies within a buffer (`pinned`). A buffer the
+    /// segment does not use decays at its end anyway. A one-shot call then needs no prefix list.
+    ///
+    /// An accepted deviation: the `before` of the first barrier the list records on such a
+    /// buffer is the state the tracker's access maps to, not exactly the one D3D12 promoted it
+    /// to. A compute read maps to ALL_SHADER_RESOURCE | VERTEX_AND_CONSTANT_BUFFER but promotes
+    /// to NON_PIXEL_SHADER_RESOURCE only, and a use that never reaches the buffer on the GPU (no
+    /// groups, an unreferenced descriptor, a branch, an indirect count of 0) leaves it in
+    /// COMMON. Buffers have no layout and their caches are clean after the decay, so neither is
+    /// a hazard; the debug layer and GPU-based validation accept both. Only buffers rely on
+    /// this, never textures.
+    fn prefix(mut targets: HashMap<usize, Decaying>, decaying: &HashMap<usize, Decaying>, promote: bool, prefix: &mut Vec<D3D12_RESOURCE_BARRIER>) {
         for (k, d) in decaying {
             let t = targets.entry(*k).or_insert_with(|| d.fresh());
+            t.pinned |= d.pinned;
             for (target, first) in t.first.iter_mut().zip(&d.first) {
                 if target.is_none() {
                     *target = *first;
@@ -202,6 +227,7 @@ impl D3d12CommandList {
         for d in targets.values() {
             let uniform = d.first.iter().all(|s| *s == d.first[0]);
             match d.first[0] {
+                _ if promote && d.buffer && !d.pinned => {}
                 Some(s) if uniform => transitions(prefix, &d.resource, Sub::Whole, d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, s),
                 _ => {
                     for (m, s) in d.first.iter().enumerate() {
@@ -554,10 +580,11 @@ impl CommandListImpl for D3d12CommandList {
         let mut segments = std::mem::take(&mut self.done);
         let last_empty = !self.content && !segments.is_empty();
         segments.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
-        // The first segment's prefix: the fix-ups. Decaying resources are COMMON now, to go to
-        // the state the list starts from (the fix-up's `after`, or the `before` of the list's
-        // first barrier); the fix-up's `before` (the device state) is what the last list left,
-        // which decayed since.
+        // The first segment's prefix: the fix-ups. Decaying resources are COMMON now; the
+        // state the list starts from (the fix-up's `after`, or the `before` of the list's
+        // first barrier) is reached by implicit promotion for buffers and by a prefix
+        // transition for simultaneous-access textures (see `prefix`). The fix-up's `before` (the
+        // device state) is what the last list left, which decayed since.
         let mut first = Vec::new();
         if full {
             push_unique_global_uav(&mut first);
@@ -582,7 +609,7 @@ impl CommandListImpl for D3d12CommandList {
         let mut targets = Some(targets);
         for (i, segment) in segments.into_iter().enumerate() {
             let mut prefix = if i == 0 { std::mem::take(&mut first) } else { Vec::new() };
-            Self::prefix(targets.take().unwrap_or_default(), &segment.decaying, &mut prefix);
+            Self::prefix(targets.take().unwrap_or_default(), &segment.decaying, i == 0, &mut prefix);
             if i == count - 1 && last_empty && prefix.is_empty() {
                 // Nothing after the last heap or bindless operation.
                 self.logical.release_list(segment.list);

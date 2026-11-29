@@ -771,8 +771,8 @@ impl Logical {
         }
         inflight.value = value;
         inflight.sparse_wait = None;
+        // Recycled by the next `begin_list` (one query of the timeline per list, not two).
         inflight.lists_pending.push((value, list));
-        self.collect(&mut inflight);
         Ok(value)
     }
 
@@ -825,6 +825,11 @@ impl Logical {
 
     pub fn wait_value(&self, value: u64) -> Result<()> {
         let Some(t) = self.timeline else { return Ok(()) };
+        // Reached already (`Fence::wait` polls first): no wait call. A lost device fails the
+        // query, and the wait reports it.
+        if self.value_done(value) {
+            return Ok(());
+        }
         let semaphores = [t];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);

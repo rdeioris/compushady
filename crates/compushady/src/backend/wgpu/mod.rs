@@ -16,6 +16,7 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
@@ -138,7 +139,7 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         ..Default::default()
     };
     let (device, queue) = adapter.request_device(&desc).await.map_err(|e| format!("unable to create wgpu device: {e}"))?;
-    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()) });
+    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()), last_poll: AtomicU64::new(0) });
     let weak = Arc::downgrade(&gpu);
     gpu.device.on_uncaptured_error(Arc::new(move |e| {
         if let Some(g) = weak.upgrade() {
@@ -160,9 +161,25 @@ pub(crate) struct Gpu {
     pub queue: wgpu::Queue,
     pub adapter: wgpu::Adapter,
     pub errors: Mutex<Vec<String>>,
+    /// When `poll_due` last allowed a non-blocking poll, in nanoseconds since `POLL_EPOCH`.
+    last_poll: AtomicU64,
 }
 
+/// The origin of `Gpu::last_poll`.
+static POLL_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
 impl Gpu {
+    /// At most one non-blocking poll per 5 us across the device's fences: `Fence::wait` asks
+    /// `is_done` in a loop, and every poll takes wgpu's device locks (and runs its maintenance),
+    /// which other threads recording and submitting need too. Natively only.
+    fn poll_due(&self) -> bool {
+        const EVERY_NS: u64 = 5_000;
+        let now = POLL_EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + EVERY_NS;
+        let last = self.last_poll.load(Ordering::Relaxed);
+        // Another thread may have stored a later time since `now` was read.
+        now.saturating_sub(last) >= EVERY_NS && self.last_poll.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+
     fn wait(&self) -> Result<()> {
         if WEB {
             return Ok(());
@@ -258,7 +275,7 @@ struct WgpuFence {
 
 impl FenceImpl for WgpuFence {
     fn is_done(&self) -> bool {
-        if !WEB && self.state.lock().unwrap().result.is_none() {
+        if !WEB && self.state.lock().unwrap().result.is_none() && self.gpu.poll_due() {
             // Natively callbacks run from poll: give them a chance without blocking.
             let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         }
