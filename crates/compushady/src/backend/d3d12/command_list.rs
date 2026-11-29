@@ -356,6 +356,7 @@ fn single_state(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::ShaderRead | Access::Constant | Access::AccelRead => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
         Access::Storage | Access::AccelWrite => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         Access::Indirect => D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        Access::Index => D3D12_RESOURCE_STATE_INDEX_BUFFER,
         Access::CopySrc => D3D12_RESOURCE_STATE_COPY_SOURCE,
         Access::CopyDst => D3D12_RESOURCE_STATE_COPY_DEST,
         // The copy moves its source to COPY_SOURCE around itself (see `record`).
@@ -566,6 +567,7 @@ impl CommandListImpl for D3d12CommandList {
             }
             // D3D12 textures need no initialisation (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Ok(()),
+            _ => return Err(Error::Unsupported("render passes on the d3d12 backend".into())),
         }
         self.content = true;
         if untracked {

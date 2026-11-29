@@ -1,0 +1,298 @@
+//! Render passes of command lists (spec docs/superpowers/specs/2026-11-28-render-passes-design.md §3.2, §4).
+
+use std::sync::Arc;
+
+use crate::backend::{Op, RasterizerImpl, RecordedBindings, ResourceImpl};
+use crate::tracker::{Sub, Use};
+use crate::{Error, Format, Result, Texture};
+
+/// Size of the arguments of one indexed indirect draw: 5 x u32 (index count, instance count,
+/// first index, base vertex (i32), first instance), the layout of `D3D12_DRAW_INDEXED_ARGUMENTS`,
+/// `VkDrawIndexedIndirectCommand`, `MTLDrawIndexedPrimitivesIndirectArguments` and WebGPU's
+/// `drawIndexedIndirect`.
+pub const DRAW_INDEXED_INDIRECT_ARGS_SIZE: u32 = 20;
+
+/// What a render pass does with a target's contents when it begins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Load<T> {
+    /// Keep them.
+    Load,
+    /// Replace them with this value.
+    Clear(T),
+    /// They are undefined (the pass overwrites them). wgpu clears to zero.
+    DontCare,
+}
+
+/// A colour target of a render pass (`SV_Target0..` in order).
+#[derive(Clone, Copy)]
+pub struct ColorTarget<'a> {
+    /// A 2D texture or a mip view of one.
+    pub view: &'a Texture,
+    pub load: Load<[f32; 4]>,
+    /// Keep what the pass drew (otherwise the contents are undefined after it).
+    pub store: bool,
+}
+
+/// The depth target of a render pass.
+#[derive(Clone, Copy)]
+pub struct DepthTarget<'a> {
+    /// A 2D texture with a depth format, or a mip view of one.
+    pub view: &'a Texture,
+    pub load: Load<f32>,
+    pub store: bool,
+}
+
+/// The targets of [`CommandList::begin_render`](crate::CommandList::begin_render): up to 8
+/// colour targets and an optional depth target, all of the same size.
+#[derive(Clone, Copy, Default)]
+pub struct RenderPassDesc<'a> {
+    pub color: &'a [ColorTarget<'a>],
+    pub depth: Option<DepthTarget<'a>>,
+}
+
+/// A viewport in pixels, with its depth range (within 0..=1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+/// A scissor rectangle in pixels (inside the targets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The type of the indices of an index buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexFormat {
+    U16,
+    U32,
+}
+
+impl IndexFormat {
+    /// Bytes per index.
+    pub fn size(self) -> u64 {
+        match self {
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
+}
+
+/// A command buffered inside an open pass (owned: the pass reaches the backend at `end_render`).
+pub(crate) enum PassCommand {
+    SetViewport(Viewport),
+    SetScissor(Rect),
+    SetBlendConstant([f32; 4]),
+    SetIndexBuffer { buffer: Arc<dyn ResourceImpl>, offset: u64, format: IndexFormat },
+    Draw { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: Vec<u8> },
+    DrawIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+    DrawIndexed { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: Vec<u8> },
+    DrawIndexedIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+    DispatchMesh { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, groups: [u32; 3], push: Vec<u8> },
+    DispatchMeshIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+}
+
+impl PassCommand {
+    /// The command as the backend records it.
+    pub fn op(&self) -> Op<'_> {
+        match self {
+            Self::SetViewport(v) => Op::SetViewport(*v),
+            Self::SetScissor(r) => Op::SetScissor(*r),
+            Self::SetBlendConstant(c) => Op::SetBlendConstant(*c),
+            Self::SetIndexBuffer { buffer, offset, format } => Op::SetIndexBuffer { buffer: &**buffer, offset: *offset, format: *format },
+            Self::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push } => {
+                Op::Draw { pipeline, bindings, vertices: *vertices, instances: *instances, first_vertex: *first_vertex, first_instance: *first_instance, push }
+            }
+            Self::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
+                Op::DrawIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
+            }
+            Self::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push } => Op::DrawIndexed {
+                pipeline,
+                bindings,
+                indices: *indices,
+                instances: *instances,
+                first_index: *first_index,
+                base_vertex: *base_vertex,
+                first_instance: *first_instance,
+                push,
+            },
+            Self::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
+                Op::DrawIndexedIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
+            }
+            Self::DispatchMesh { pipeline, bindings, groups, push } => Op::DispatchMesh { pipeline, bindings, groups: *groups, push },
+            Self::DispatchMeshIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
+                Op::DispatchMeshIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
+            }
+        }
+    }
+}
+
+fn count(c: &Option<(Arc<dyn ResourceImpl>, u64)>) -> Option<(&dyn ResourceImpl, u64)> {
+    c.as_ref().map(|(r, o)| (&**r, *o))
+}
+
+/// A pass between `begin_render` and `end_render`: its targets, the commands recorded so far
+/// and the merged uses of all of them (spec §4: their barriers all go before the pass).
+pub(crate) struct OpenPass {
+    /// (view, load, store) of each colour target.
+    pub color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool)>,
+    pub depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool)>,
+    /// Colour formats in order, and the depth format.
+    pub formats: (Vec<Format>, Option<Format>),
+    pub size: (u32, u32),
+    /// The index buffer bound by `set_index_buffer`: (format, offset, buffer size).
+    pub index: Option<(IndexFormat, u64, u64)>,
+    /// A draw reaches resources the tracker cannot see (a heap or bindless slots).
+    pub untracked: bool,
+    pub commands: Vec<PassCommand>,
+    uses: Vec<Use>,
+}
+
+impl OpenPass {
+    pub fn new(
+        color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool)>,
+        depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool)>,
+        formats: (Vec<Format>, Option<Format>),
+        size: (u32, u32),
+        target_uses: Vec<Use>,
+    ) -> Self {
+        Self { color, depth, formats, size, index: None, untracked: false, commands: Vec::new(), uses: target_uses }
+    }
+
+    /// Merge one command's uses into the pass. A use that would need a barrier against an
+    /// earlier use in the pass (a write on either side: a storage write, or a read of one of
+    /// the pass's targets) cannot be honoured inside a pass: `Error::Value`. Reads merge their
+    /// kinds and stages, as the reads of one operation do (`Access::merge_reads`): the whole
+    /// pass reaches the tracker as one operation. Everything is checked before anything is
+    /// merged, so a refused command leaves the pass unchanged.
+    pub fn add_uses(&mut self, uses: &[Use]) -> Result<()> {
+        for u in uses {
+            if let Some(e) = self.uses.iter().find(|e| e.key == u.key && overlaps(e.sub, u.sub) && (e.state.access.writes() || u.state.access.writes())) {
+                return Err(Error::Value(format!(
+                    "a resource used as {:?} earlier in this render pass is used as {:?}: that needs a barrier, which cannot be recorded inside a pass (end the pass first)",
+                    e.state.access, u.state.access
+                )));
+            }
+        }
+        for u in uses {
+            match self.uses.iter_mut().find(|e| e.key == u.key && e.sub == u.sub) {
+                Some(e) => {
+                    e.state.access = e.state.access.merge_reads(u.state.access);
+                    e.state.stages = e.state.stages.union(u.state.stages);
+                }
+                None => self.uses.push(u.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn uses(&self) -> &[Use] {
+        &self.uses
+    }
+}
+
+/// Two subresources of one resource overlap (a whole resource overlaps each of its mips).
+pub(crate) fn overlaps(a: Sub, b: Sub) -> bool {
+    match (a, b) {
+        (Sub::Mip(x), Sub::Mip(y)) => x == y,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracker::{Access, ResourceKey, Stages, State};
+
+    fn u(key: ResourceKey, access: Access) -> Use {
+        Use { key, sub: Sub::Whole, mips: 1, state: State::new(access, Stages::GRAPHICS) }
+    }
+
+    fn pass() -> OpenPass {
+        OpenPass::new(Vec::new(), None, (vec![Format::R8G8B8A8_UNORM], None), (16, 16), vec![u(100, Access::ColorTarget)])
+    }
+
+    #[test]
+    fn reads_merge() {
+        let mut p = pass();
+        p.add_uses(&[u(1, Access::ShaderRead)]).unwrap();
+        p.add_uses(&[u(1, Access::ShaderRead), u(2, Access::Index)]).unwrap();
+        assert_eq!(p.uses().len(), 3);
+    }
+
+    #[test]
+    fn reads_of_different_kinds_merge_into_one_use() {
+        let mut p = pass();
+        p.add_uses(&[u(1, Access::ShaderRead)]).unwrap();
+        p.add_uses(&[u(1, Access::ShaderRead.merge_reads(Access::Constant))]).unwrap();
+        let mut index = u(1, Access::Index);
+        index.state.stages = Stages::INDEX;
+        p.add_uses(&[index]).unwrap();
+        assert_eq!(p.uses().len(), 2);
+        let merged = p.uses()[1].state;
+        assert_eq!(merged.access.kinds().collect::<Vec<_>>(), [Access::ShaderRead, Access::Constant, Access::Index]);
+        assert_eq!(merged.stages, Stages::GRAPHICS.union(Stages::INDEX));
+    }
+
+    #[test]
+    fn storage_twice_is_refused() {
+        let mut p = pass();
+        p.add_uses(&[u(1, Access::Storage)]).unwrap();
+        assert!(matches!(p.add_uses(&[u(1, Access::Storage)]), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn read_after_storage_is_refused() {
+        let mut p = pass();
+        p.add_uses(&[u(1, Access::Storage)]).unwrap();
+        assert!(matches!(p.add_uses(&[u(1, Access::ShaderRead)]), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn storage_after_read_is_refused() {
+        let mut p = pass();
+        p.add_uses(&[u(1, Access::ShaderRead)]).unwrap();
+        assert!(matches!(p.add_uses(&[u(1, Access::Storage)]), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn sampling_a_target_of_the_pass_is_refused() {
+        let mut p = pass();
+        assert!(matches!(p.add_uses(&[u(100, Access::ShaderRead)]), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn a_refused_command_changes_nothing() {
+        let mut p = pass();
+        p.add_uses(&[u(1, Access::Storage)]).unwrap();
+        assert!(p.add_uses(&[u(2, Access::ShaderRead), u(1, Access::ShaderRead)]).is_err());
+        assert_eq!(p.uses().len(), 2);
+    }
+
+    #[test]
+    fn different_mips_do_not_conflict() {
+        let mut p = pass();
+        let mut a = u(1, Access::Storage);
+        a.sub = Sub::Mip(0);
+        let mut b = u(1, Access::ShaderRead);
+        b.sub = Sub::Mip(1);
+        p.add_uses(&[a]).unwrap();
+        p.add_uses(&[b]).unwrap();
+        // The whole texture overlaps the written mip.
+        assert!(p.add_uses(&[u(1, Access::ShaderRead)]).is_err());
+    }
+
+    #[test]
+    fn index_format_sizes() {
+        assert_eq!((IndexFormat::U16.size(), IndexFormat::U32.size()), (2, 4));
+    }
+}

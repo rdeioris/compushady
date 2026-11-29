@@ -67,7 +67,9 @@ impl Stages {
     pub const INDIRECT: Stages = Stages(32);
     #[cfg_attr(not(all(feature = "vulkan", not(target_arch = "wasm32"))), allow(dead_code))] // Vulkan barriers only.
     pub const HOST: Stages = Stages(64);
-    pub const ALL: Stages = Stages(127);
+    /// Index buffer reads (Vulkan VERTEX_INPUT).
+    pub const INDEX: Stages = Stages(128);
+    pub const ALL: Stages = Stages(255);
     pub fn union(self, o: Stages) -> Stages {
         Stages(self.0 | o.0)
     }
@@ -93,6 +95,8 @@ pub(crate) enum Access {
     AccelWrite,
     /// A new resource (D3D12 COMMON, Vulkan GENERAL), or one the present path settled.
     Common,
+    /// An index buffer of a render pass (a read).
+    Index,
     /// Reads of more than one kind by one operation (an indirect arguments buffer the pipeline
     /// also binds, a buffer bound as CBV and SRV): the `read_bit`s of each kind. Every one of
     /// those reads must see the resource (`kinds`).
@@ -100,7 +104,7 @@ pub(crate) enum Access {
 }
 
 /// The accesses that only read, in `Access::read_bit` order.
-const READ_KINDS: [Access; 5] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc];
+const READ_KINDS: [Access; 6] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc, Access::Index];
 
 impl Access {
     pub fn writes(self) -> bool {
@@ -199,6 +203,7 @@ impl Barrier {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Use {
     pub key: ResourceKey,
     pub sub: Sub,
@@ -625,6 +630,24 @@ mod tests {
 
     fn u(key: ResourceKey, access: Access, stages: Stages) -> Use {
         Use { key, sub: Sub::Whole, mips: 1, state: st(access, stages) }
+    }
+
+    #[test]
+    fn index_reads_after_a_compute_write_need_a_barrier() {
+        let mut t = ListTracker::new();
+        t.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        let b = t.record(&[u(1, Access::Index, Stages::INDEX)]).barriers;
+        assert_eq!(b.len(), 1);
+        assert!(b[0].hazard() && b[0].is_transition());
+        assert!(t.record(&[u(1, Access::Index, Stages::INDEX)]).barriers.is_empty());
+    }
+
+    #[test]
+    fn index_reads_merge_with_other_reads() {
+        let both = Access::ShaderRead.merge_reads(Access::Index);
+        assert!(matches!(both, Access::Reads(_)) && !both.writes());
+        assert_eq!(both.kinds().collect::<Vec<_>>(), [Access::ShaderRead, Access::Index]);
+        assert_eq!(Access::Index.merge_reads(Access::Index), Access::Index);
     }
 
     #[test]

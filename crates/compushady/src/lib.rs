@@ -29,6 +29,7 @@ pub mod format;
 mod raster_state;
 mod rasterizer;
 mod raytracer;
+mod render_pass;
 pub mod shaders;
 mod tracker;
 mod types;
@@ -49,6 +50,7 @@ pub use format::Format;
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
+pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Shader, ShaderSource};
 pub use types::*;
 
@@ -194,6 +196,12 @@ impl Device {
     }
     pub fn debug_messages(&self) -> Vec<String> {
         self.inner.debug_messages()
+    }
+    /// How render passes are recorded (tests): Vulkan "dynamic-rendering" or "render-pass",
+    /// "native" elsewhere.
+    #[doc(hidden)]
+    pub fn debug_render_path(&self) -> &'static str {
+        self.inner.render_path()
     }
 
     pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {

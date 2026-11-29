@@ -27,7 +27,7 @@ pub struct RasterizerDesc<'a> {
     pub heap: Option<&'a crate::DescriptorHeap>,
     /// Render targets (`SV_Target0..`), 2D textures of the same size (up to 8).
     pub rtv: &'a [&'a Texture],
-    /// Optional depth target (a `D32_FLOAT` texture): depth testing (less) and writing.
+    /// Optional depth target (a `D32_FLOAT` texture), tested and written as `depth` says.
     pub dsv: Option<&'a Texture>,
     pub cbv: &'a [&'a Resource],
     pub srv: &'a [&'a Resource],
@@ -76,7 +76,10 @@ pub struct DrawIndirect<'a> {
     pub offset: u64,
     /// Number of draws (the maximum when `count` is set).
     pub draw_count: u32,
-    /// Bytes from one draw's arguments to the next (at least 16, multiple of 4).
+    /// Bytes from one draw's arguments to the next (multiple of 4): at least 16, and at least
+    /// [`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE) (20) for
+    /// [`CommandList::draw_indexed_indirect`](crate::CommandList::draw_indexed_indirect), so
+    /// indexed draws spell it out with [`multi`](Self::multi).
     pub stride: u32,
     /// A u32 in a buffer (and its byte offset) holding the number of draws, so the GPU can
     /// decide it too. D3D12 and Vulkan (`VK_KHR_draw_indirect_count`) only.
@@ -161,7 +164,6 @@ pub struct Rasterizer {
     pub(crate) bindless: u32,
     bindings: Mutex<BindingTable>,
     /// Resolved target formats and raster state.
-    #[allow(dead_code)] // read by render passes (the next tasks)
     pub(crate) state: Arc<RasterState>,
     /// Render targets (kept alive, tracked by command lists); empty for a formats-only pipeline.
     pub(crate) targets: Vec<Texture>,
@@ -377,6 +379,22 @@ impl Rasterizer {
             return Err(Error::Unsupported(format!("indirect draw counts on this {} device", self.device.backend().name())));
         }
         Ok(())
+    }
+
+    /// Validate indexed indirect draws (command lists): 20-byte arguments.
+    pub(crate) fn check_draw_indexed_indirect(&self, indirect: &DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        self.check_vertex()?;
+        self.check_push(push)?;
+        validate_indirect(indirect.args, indirect.offset, indirect.draw_count, indirect.stride, indirect.count, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
+        if indirect.count.is_some() && !self.device.inner.draw_indirect_count() {
+            return Err(Error::Unsupported(format!("indirect draw counts on this {} device", self.device.backend().name())));
+        }
+        Ok(())
+    }
+
+    /// Whether the pipeline has no baked targets (only formats): it draws only inside a render pass.
+    pub(crate) fn formats_only(&self) -> bool {
+        self.targets.is_empty() && self.depth_target.is_none()
     }
 
     /// Queue a mesh dispatch without waiting.

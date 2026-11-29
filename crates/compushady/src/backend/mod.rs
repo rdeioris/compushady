@@ -13,6 +13,8 @@ use std::task::Waker;
 use crate::types::*;
 use crate::{Result, copy::ResolvedCopy};
 
+pub use crate::render_pass::{IndexFormat, Load, Rect, Viewport};
+
 #[cfg(all(feature = "d3d12", windows))]
 pub mod d3d12;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
@@ -151,6 +153,11 @@ pub trait DeviceImpl: Send + Sync {
     fn draw_indirect_count(&self) -> bool {
         false
     }
+    /// How render passes are recorded (tests): Vulkan "dynamic-rendering" or "render-pass",
+    /// "native" elsewhere.
+    fn render_path(&self) -> &'static str {
+        "native"
+    }
 }
 
 /// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).
@@ -188,6 +195,64 @@ pub enum Op<'a> {
     BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>] },
     BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>] },
     InitTexture { texture: &'a dyn ResourceImpl },
+    /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
+    /// blend constant to [0; 4]. Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*
+    /// draw into this pass (not into the pipeline's baked targets, and with no pass of their own).
+    /// The core emits every barrier of the pass before it: none is recorded until `EndRender`.
+    BeginRender { pass: &'a RenderPassImpl<'a> },
+    EndRender,
+    SetViewport(Viewport),
+    SetScissor(Rect),
+    SetBlendConstant([f32; 4]),
+    /// The index buffer of the following indexed draws of this pass.
+    SetIndexBuffer { buffer: &'a dyn ResourceImpl, offset: u64, format: IndexFormat },
+    DrawIndexed {
+        pipeline: &'a Arc<dyn RasterizerImpl>,
+        bindings: &'a RecordedBindings,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+        push: &'a [u8],
+    },
+    DrawIndexedIndirect {
+        pipeline: &'a Arc<dyn RasterizerImpl>,
+        bindings: &'a RecordedBindings,
+        args: &'a dyn ResourceImpl,
+        offset: u64,
+        draw_count: u32,
+        stride: u32,
+        count: Option<(&'a dyn ResourceImpl, u64)>,
+        push: &'a [u8],
+    },
+}
+
+/// A colour target of a render pass: the texture or mip view drawn into.
+pub struct ColorTargetImpl<'a> {
+    pub view: &'a Arc<dyn ResourceImpl>,
+    pub load: Load<[f32; 4]>,
+    pub store: bool,
+}
+
+/// The depth target of a render pass.
+pub struct DepthTargetImpl<'a> {
+    pub view: &'a Arc<dyn ResourceImpl>,
+    pub load: Load<f32>,
+    pub store: bool,
+}
+
+/// A render pass as `Op::BeginRender` opens it (validated by the core: same-size 2D targets,
+/// at most 8 colour targets, a depth format for `depth`).
+pub struct RenderPassImpl<'a> {
+    pub color: &'a [ColorTargetImpl<'a>],
+    pub depth: Option<DepthTargetImpl<'a>>,
+    pub width: u32,
+    pub height: u32,
+    /// A draw of the pass reaches resources the tracker cannot see (a heap or bindless slots):
+    /// the core put a full barrier before the pass and treats everything as unknown after it.
+    /// Backends that split their work around such operations split around the whole pass.
+    pub untracked: bool,
 }
 
 /// Barriers resolved to backend objects. `after` is the state the tracker records from now on:
@@ -627,5 +692,49 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         #[cfg(feature = "wgpu")]
         BackendKind::Wgpu => self::wgpu::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raster_state::RasterState;
+    use crate::{CullMode, DepthState, Format, Topology};
+
+    struct Target(ResourceInfo);
+
+    impl ResourceImpl for Target {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn info(&self) -> &ResourceInfo {
+            &self.0
+        }
+        fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+        fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    fn state(cull: CullMode) -> RasterState {
+        RasterState { rtv_formats: vec![Format::R8G8B8A8_UNORM], dsv_format: None, blend: vec![Default::default()], depth: DepthState::default(), cull, topology: Topology::TriangleList }
+    }
+
+    fn legacy(rtv: &[Arc<dyn ResourceImpl>], state: &RasterState) -> Result<()> {
+        let bindings = ComputeDescImpl { cbv: &[], srv: &[], uav: &[], samplers: &[], push_size: 0, bindless: 0, heap: None };
+        require_legacy(&RasterizerDescImpl { rtv, dsv: None, bindings, wireframe: false, ccw: false, state })
+    }
+
+    #[test]
+    fn require_legacy_refuses_formats_only_and_raster_state() {
+        let info = ResourceInfo { texture: Some(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)), buffer: None, size: 64, heap_size: 64, row_pitch: 16, heap_type: HeapType::Default };
+        let rtv: Vec<Arc<dyn ResourceImpl>> = vec![Arc::new(Target(info))];
+        assert!(legacy(&rtv, &state(CullMode::Back)).is_ok());
+        // A pipeline with baked targets, but state the backend cannot honour yet.
+        assert!(matches!(legacy(&rtv, &state(CullMode::None)), Err(crate::Error::Unsupported(_))));
+        // Formats only, default state.
+        assert!(matches!(legacy(&[], &state(CullMode::Back)), Err(crate::Error::Unsupported(_))));
     }
 }

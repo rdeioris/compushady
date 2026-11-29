@@ -104,6 +104,9 @@ fn vk_stages(logical: &Logical, s: Stages) -> vk::PipelineStageFlags {
     if has(Stages::HOST) {
         out |= vk::PipelineStageFlags::HOST;
     }
+    if has(Stages::INDEX) {
+        out |= vk::PipelineStageFlags::VERTEX_INPUT;
+    }
     out
 }
 
@@ -119,6 +122,7 @@ fn vk_access(access: Access) -> vk::AccessFlags {
         Access::CopySrc => vk::AccessFlags::TRANSFER_READ,
         Access::CopyDst => vk::AccessFlags::TRANSFER_WRITE,
         Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+        Access::Index => vk::AccessFlags::INDEX_READ,
         Access::ColorTarget | Access::DepthTarget | Access::Common | Access::Reads(_) => unreachable!("handled by vk_stage_access"),
     }
 }
@@ -301,6 +305,7 @@ impl CommandListImpl for VulkanCommandList {
                 self.keep.push(scratch);
             }
             Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
+            _ => return Err(Error::Unsupported("render passes on the vulkan backend".into())),
         }
         Ok(())
     }

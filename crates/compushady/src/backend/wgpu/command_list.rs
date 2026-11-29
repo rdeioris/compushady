@@ -104,6 +104,7 @@ impl CommandListImpl for WgpuCommandList {
             Op::DispatchRays { .. } | Op::BuildTlas { .. } | Op::BuildBlas { .. } => return Err(Error::Unsupported("ray tracing on wgpu".into())),
             // Never issued: wgpu zero-fills new textures itself (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Err(Error::Unsupported("texture initialisation in a wgpu command list".into())),
+            _ => return Err(Error::Unsupported("render passes on the wgpu backend".into())),
         }
         Ok(())
     }

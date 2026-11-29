@@ -373,6 +373,7 @@ impl MetalCommandList {
                 a.record_build_blas(e, geometry, &mut residency)
             }
             Op::InitTexture { .. } => Err(Error::Unsupported("texture initialisation on Metal (textures need none)".into())),
+            _ => Err(Error::Unsupported("render passes on the metal backend".into())),
         }
     }
 

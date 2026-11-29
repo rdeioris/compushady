@@ -5,14 +5,15 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::backend::{BarrierImpl, CommandListImpl, Op, RecordedBindings, ResourceImpl, SamplerImpl};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
 use crate::bindings::BindingTable;
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
+use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
-    BindingClass, Blas, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, HeapType, Rasterizer, RayTracer, Resource,
-    Result, Tlas, TlasInstance, resource_key,
+    BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Rasterizer,
+    RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
 };
 
 type Keep = Arc<dyn Any + Send + Sync>;
@@ -43,6 +44,8 @@ pub struct CommandList {
     /// The pipeline and binding version `hold` kept last (by address): repeating them keeps
     /// nothing new.
     last_held: (usize, usize),
+    /// The render pass between `begin_render` and `end_render`.
+    pass: Option<OpenPass>,
 }
 
 /// What recording or submitting a poisoned list returns.
@@ -57,7 +60,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_held: (0, 0) })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_held: (0, 0), pass: None })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -74,6 +77,9 @@ impl Device {
             return Err(Error::Value("the command list was created by another device".into()));
         }
         list.usable()?;
+        if list.pass.is_some() {
+            return Err(Error::Value("submit of a command list with an open render pass: call end_render first".into()));
+        }
         // Held across the backend submit: submissions and state updates happen in one order.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
@@ -132,6 +138,19 @@ impl CommandList {
             return Err(Error::Backend(POISONED.into()));
         }
         Ok(())
+    }
+
+    /// Fails inside a render pass (spec §3.2 rule 1).
+    fn not_in_pass(&self, what: &str) -> Result<()> {
+        if self.pass.is_some() {
+            return Err(Error::Value(format!("{what} inside a render pass: end the pass first")));
+        }
+        Ok(())
+    }
+
+    /// The open render pass, for what only a pass allows.
+    fn open_pass(&mut self, what: &str) -> Result<&mut OpenPass> {
+        self.pass.as_mut().ok_or_else(|| Error::Value(format!("{what} outside a render pass: call begin_render first")))
     }
 
     fn check_device(&self, device: &Device) -> Result<()> {
@@ -231,6 +250,17 @@ impl CommandList {
     }
 
     fn run_unchecked(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
+        self.barriers_before(uses, fenced)?;
+        self.inner.record(op)?;
+        if fenced {
+            self.tracker.mark_unknown_after();
+        }
+        Ok(())
+    }
+
+    /// The tracker records `uses` as one operation, and the backend gets the barriers it needs
+    /// (full barriers around a `fenced` one, see `run`).
+    fn barriers_before(&mut self, uses: &[Use], fenced: bool) -> Result<()> {
         let mut full = false;
         if fenced {
             // The tracker's own count: before its first operation, `full_barrier` sets
@@ -250,16 +280,13 @@ impl CommandList {
         if !resolved.is_empty() {
             self.inner.barriers(&resolved)?;
         }
-        self.inner.record(op)?;
-        if fenced {
-            self.tracker.mark_unknown_after();
-        }
         Ok(())
     }
 
     /// Run `c` on an `x * y * z` grid of thread groups.
     pub fn dispatch(&mut self, c: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("dispatch")?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
         let (bindings, table) = c.snapshot();
@@ -274,6 +301,7 @@ impl CommandList {
     /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
     pub fn dispatch_indirect(&mut self, c: &Compute, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("dispatch_indirect")?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
         let (bindings, table) = c.snapshot();
@@ -289,6 +317,7 @@ impl CommandList {
     /// Launch `x * y * z` rays.
     pub fn dispatch_rays(&mut self, rt: &RayTracer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("dispatch_rays")?;
         self.check_device(&rt.device)?;
         // Feature checks before the tracker moves: a backend refusal would poison the list.
         if !self.device.capabilities().raytracing_pipeline {
@@ -303,7 +332,7 @@ impl CommandList {
         Ok(())
     }
 
-    /// The uses of a draw-like operation: bindings and targets.
+    /// The uses of a draw-like operation outside a pass: bindings and baked targets.
     fn draw_uses(&mut self, r: &Rasterizer) -> (RecordedBindings, Vec<Use>) {
         let (bindings, table) = r.snapshot();
         let mut uses = Vec::new();
@@ -321,14 +350,57 @@ impl CommandList {
         Ok(())
     }
 
-    /// Draw `vertices` vertices (a triangle list) `instances` times, in a render pass of its own.
-    /// On D3D12 `SV_VertexID`/`SV_InstanceID` do not include `first_vertex`/`first_instance`
-    /// (see [`Rasterizer`]).
+    /// Rule 4: outside a pass, a pipeline draws into its baked targets.
+    fn check_baked(&self, r: &Rasterizer) -> Result<()> {
+        if self.pass.is_none() && r.formats_only() {
+            return Err(Error::Value("this Rasterizer has target formats only: draw it inside a render pass (begin_render)".into()));
+        }
+        Ok(())
+    }
+
+    /// Buffer a draw-like command in the open pass (spec §3.2 rule 3, §4): the pipeline's formats
+    /// must be the pass's, and its uses (bindings and `indirect` buffers, not its baked targets:
+    /// the pass's replace them) must not need a barrier against the earlier ones of the pass.
+    fn pass_draw(
+        &mut self,
+        r: &Rasterizer,
+        indirect: Option<(&Resource, Option<(&Resource, u64)>)>,
+        command: impl FnOnce(Arc<dyn RasterizerImpl>, RecordedBindings) -> PassCommand,
+    ) -> Result<()> {
+        let pass = self.pass.as_ref().ok_or_else(|| Error::Value("no render pass is open".into()))?;
+        if r.state.rtv_formats != pass.formats.0 || r.state.dsv_format != pass.formats.1 {
+            return Err(Error::Value(format!(
+                "the pipeline's targets ({:?}, {:?}) do not match the render pass ({:?}, {:?})",
+                r.state.rtv_formats, r.state.dsv_format, pass.formats.0, pass.formats.1
+            )));
+        }
+        let (bindings, table) = r.snapshot();
+        let mut uses = Vec::new();
+        self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
+        if let Some((args, count)) = indirect {
+            self.indirect_uses(&mut uses, args, count)?;
+        }
+        let pass = self.pass.as_mut().unwrap();
+        pass.add_uses(&uses)?;
+        pass.untracked |= r.heap.is_some() || r.bindless > 0;
+        pass.commands.push(command(r.inner.clone(), bindings.clone()));
+        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        Ok(())
+    }
+
+    /// Draw `vertices` vertices `instances` times: into the targets of the open render pass, or
+    /// outside one, in a pass of its own on the pipeline's targets. On D3D12
+    /// `SV_VertexID`/`SV_InstanceID` do not include `first_vertex`/`first_instance` (see
+    /// [`Rasterizer`]).
     pub fn draw(&mut self, r: &Rasterizer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_vertex()?;
         r.check_push(push)?;
+        if self.pass.is_some() {
+            return self.pass_draw(r, None, |pipeline, bindings| PassCommand::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: push.to_vec() });
+        }
+        self.check_baked(r)?;
         let (bindings, uses) = self.draw_uses(r);
         let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(&uses, fenced, Op::Draw { pipeline: &r.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
@@ -336,12 +408,26 @@ impl CommandList {
         Ok(())
     }
 
-    /// Draw with arguments from a GPU buffer. On D3D12 `SV_VertexID`/`SV_InstanceID` do not
-    /// include the first vertex/instance of the arguments (see [`Rasterizer`]).
+    /// Draw with arguments from a GPU buffer (in the open render pass, or in a pass of its own).
+    /// On D3D12 `SV_VertexID`/`SV_InstanceID` do not include the first vertex/instance of the
+    /// arguments (see [`Rasterizer`]).
     pub fn draw_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_draw_indirect(&indirect, push)?;
+        if self.pass.is_some() {
+            return self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndirect {
+                pipeline,
+                bindings,
+                args: indirect.args.inner.clone(),
+                offset: indirect.offset,
+                draw_count: indirect.draw_count,
+                stride: indirect.stride,
+                count: indirect.count.map(|(c, o)| (c.inner.clone(), o)),
+                push: push.to_vec(),
+            });
+        }
+        self.check_baked(r)?;
         let (bindings, mut uses) = self.draw_uses(r);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
         let fenced = r.heap.is_some() || r.bindless > 0;
@@ -363,11 +449,16 @@ impl CommandList {
         Ok(())
     }
 
-    /// Run an `x * y * z` grid of amplification (or mesh) thread groups.
+    /// Run an `x * y * z` grid of amplification (or mesh) thread groups (in the open render
+    /// pass, or in a pass of its own).
     pub fn dispatch_mesh(&mut self, r: &Rasterizer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_mesh(x, y, z, push)?;
+        if self.pass.is_some() {
+            return self.pass_draw(r, None, |pipeline, bindings| PassCommand::DispatchMesh { pipeline, bindings, groups: [x, y, z], push: push.to_vec() });
+        }
+        self.check_baked(r)?;
         let (bindings, uses) = self.draw_uses(r);
         let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(&uses, fenced, Op::DispatchMesh { pipeline: &r.inner, bindings: &bindings, groups: [x, y, z], push })?;
@@ -375,11 +466,25 @@ impl CommandList {
         Ok(())
     }
 
-    /// Mesh dispatches with thread group counts from a GPU buffer.
+    /// Mesh dispatches with thread group counts from a GPU buffer (in the open render pass, or
+    /// in a pass of its own).
     pub fn dispatch_mesh_indirect(&mut self, r: &Rasterizer, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_mesh_indirect(&indirect, push)?;
+        if self.pass.is_some() {
+            return self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DispatchMeshIndirect {
+                pipeline,
+                bindings,
+                args: indirect.args.inner.clone(),
+                offset: indirect.offset,
+                draw_count: indirect.draw_count,
+                stride: indirect.stride,
+                count: indirect.count.map(|(c, o)| (c.inner.clone(), o)),
+                push: push.to_vec(),
+            });
+        }
+        self.check_baked(r)?;
         let (bindings, mut uses) = self.draw_uses(r);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
         let fenced = r.heap.is_some() || r.bindless > 0;
@@ -401,10 +506,212 @@ impl CommandList {
         Ok(())
     }
 
+    /// The tracker key and subresource of a texture or mip view.
+    fn tracked(r: &Arc<dyn ResourceImpl>) -> (ResourceKey, Sub) {
+        match r.view_of() {
+            Some((parent, mip)) => (resource_key(parent), Sub::Mip(mip)),
+            None => (resource_key(r), Sub::Whole),
+        }
+    }
+
+    /// Rule 2: a target is a single 2D texture (or a mip view of one) of the pass's size, with a
+    /// depth format exactly when it is the depth target.
+    fn check_target(&self, t: &Texture, depth: bool, size: &mut Option<(u32, u32)>) -> Result<Format> {
+        self.check_device(&t.device)?;
+        let tex = t.info().texture.ok_or_else(|| Error::Value("render pass targets must be textures".into()))?;
+        if tex.dimension != TextureDimension::D2 || tex.slices > 1 {
+            return Err(Error::Value("render pass targets must be 2D textures (no arrays) or mip views of them".into()));
+        }
+        if tex.format.is_depth() != depth {
+            return Err(Error::Value(if depth {
+                format!("the depth target needs a depth format ({:?} given)", tex.format)
+            } else {
+                format!("{:?} is a depth format: use it as the depth target", tex.format)
+            }));
+        }
+        // A mip view's info describes its level.
+        let s = (t.info().width(), t.info().height());
+        if *size.get_or_insert(s) != s {
+            return Err(Error::Value("render pass targets must have the same size".into()));
+        }
+        Ok(tex.format)
+    }
+
+    /// Open a render pass on `desc`'s targets (spec §3.2). Until [`end_render`](Self::end_render)
+    /// the list accepts only draws, mesh dispatches and the pass's dynamic state; viewport and
+    /// scissor start as the whole target, the blend constant as `[0; 4]`. The pass reaches the
+    /// GPU at `end_render`, after the barriers of all its draws: a draw that would need a
+    /// barrier against an earlier one of the pass (a UAV written by one and read by the next,
+    /// say) is refused.
+    pub fn begin_render(&mut self, desc: &RenderPassDesc<'_>) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("begin_render")?;
+        if desc.color.len() > 8 {
+            return Err(Error::Value(format!("at most 8 colour targets ({} given)", desc.color.len())));
+        }
+        if desc.color.is_empty() && desc.depth.is_none() {
+            return Err(Error::Value("a render pass needs a colour or a depth target (a Rasterizer with target formats only draws inside a pass on such targets)".into()));
+        }
+        let mut size = None;
+        let mut colors = Vec::with_capacity(desc.color.len());
+        for c in desc.color {
+            colors.push(self.check_target(c.view, false, &mut size)?);
+        }
+        let depth = match &desc.depth {
+            Some(d) => Some(self.check_target(d.view, true, &mut size)?),
+            None => None,
+        };
+        let views: Vec<(ResourceKey, Sub)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
+        for (i, a) in views.iter().enumerate() {
+            if views[..i].iter().any(|b| a.0 == b.0 && overlaps(a.1, b.1)) {
+                return Err(Error::Value("a texture is a target of this render pass twice".into()));
+            }
+        }
+        let mut target_uses = Vec::new();
+        for c in desc.color {
+            self.touch(&mut target_uses, c.view.backend_impl(), Access::ColorTarget, Stages::GRAPHICS);
+        }
+        if let Some(d) = &desc.depth {
+            self.touch(&mut target_uses, d.view.backend_impl(), Access::DepthTarget, Stages::GRAPHICS);
+        }
+        self.pass = Some(OpenPass::new(
+            desc.color.iter().map(|c| (c.view.backend_impl().clone(), c.load, c.store)).collect(),
+            desc.depth.map(|d| (d.view.backend_impl().clone(), d.load, d.store)),
+            (colors, depth),
+            size.unwrap_or((0, 0)),
+            target_uses,
+        ));
+        Ok(())
+    }
+
+    /// End the open render pass: its barriers, then the pass and every command recorded in it.
+    pub fn end_render(&mut self) -> Result<()> {
+        self.usable()?;
+        let pass = self.pass.take().ok_or_else(|| Error::Value("end_render without begin_render".into()))?;
+        // The tracker moves on before the backend calls: any error from here on poisons the list.
+        let result = self.flush_pass(&pass);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    /// `run` for a whole pass: one operation for the tracker (the merged uses of every command),
+    /// fenced if any draw reaches resources the tracker cannot see.
+    fn flush_pass(&mut self, pass: &OpenPass) -> Result<()> {
+        self.barriers_before(pass.uses(), pass.untracked)?;
+        let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
+        let depth = pass.depth.as_ref().map(|(view, load, store)| DepthTargetImpl { view, load: *load, store: *store });
+        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, untracked: pass.untracked };
+        self.inner.record(Op::BeginRender { pass: &rp })?;
+        for c in &pass.commands {
+            self.inner.record(c.op())?;
+        }
+        self.inner.record(Op::EndRender)?;
+        if pass.untracked {
+            self.tracker.mark_unknown_after();
+        }
+        Ok(())
+    }
+
+    /// Set the viewport of the open render pass (until it ends or the next `set_viewport`).
+    pub fn set_viewport(&mut self, v: Viewport) -> Result<()> {
+        self.usable()?;
+        let pass = self.open_pass("set_viewport")?;
+        if !(v.width > 0.0 && v.height > 0.0) || !(0.0 <= v.min_depth && v.min_depth <= v.max_depth && v.max_depth <= 1.0) {
+            return Err(Error::Value(format!("invalid viewport {v:?}: positive size, 0 <= min_depth <= max_depth <= 1")));
+        }
+        pass.commands.push(PassCommand::SetViewport(v));
+        Ok(())
+    }
+
+    /// Set the scissor rectangle of the open render pass (inside its targets).
+    pub fn set_scissor(&mut self, r: Rect) -> Result<()> {
+        self.usable()?;
+        let pass = self.open_pass("set_scissor")?;
+        if r.x as u64 + r.width as u64 > pass.size.0 as u64 || r.y as u64 + r.height as u64 > pass.size.1 as u64 {
+            return Err(Error::Value(format!("scissor {r:?} is outside the {} x {} targets", pass.size.0, pass.size.1)));
+        }
+        pass.commands.push(PassCommand::SetScissor(r));
+        Ok(())
+    }
+
+    /// Set the blend constant (`BlendFactor::Constant`) of the open render pass.
+    pub fn set_blend_constant(&mut self, c: [f32; 4]) -> Result<()> {
+        self.usable()?;
+        self.open_pass("set_blend_constant")?.commands.push(PassCommand::SetBlendConstant(c));
+        Ok(())
+    }
+
+    /// Bind the index buffer of the following indexed draws of the open render pass: indices
+    /// of `format` from `offset` (a multiple of the index size).
+    pub fn set_index_buffer(&mut self, buffer: &Buffer, offset: u64, format: IndexFormat) -> Result<()> {
+        self.usable()?;
+        self.open_pass("set_index_buffer")?;
+        self.check_device(&buffer.device)?;
+        if !buffer.info().is_buffer() {
+            return Err(Error::Value("the index buffer must be a Buffer".into()));
+        }
+        if offset % format.size() != 0 || offset > buffer.size() {
+            return Err(Error::Value(format!("invalid index buffer offset {offset}: a multiple of {} within the {} bytes of the buffer", format.size(), buffer.size())));
+        }
+        let mut uses = Vec::new();
+        self.touch(&mut uses, &buffer.inner, Access::Index, Stages::INDEX);
+        let pass = self.pass.as_mut().unwrap();
+        pass.add_uses(&uses)?;
+        pass.index = Some((format, offset, buffer.size()));
+        pass.commands.push(PassCommand::SetIndexBuffer { buffer: buffer.inner.clone(), offset, format });
+        Ok(())
+    }
+
+    /// Draw `indices` indices of the pass's index buffer from `first_index`, `instances` times,
+    /// each index plus `base_vertex` giving `SV_VertexID` (see [`Rasterizer`] for D3D12's
+    /// `first_instance`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed(&mut self, r: &Rasterizer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<()> {
+        self.usable()?;
+        let index = self.open_pass("draw_indexed")?.index;
+        self.check_device(&r.device)?;
+        let (format, offset, size) = index.ok_or_else(|| Error::Value("draw_indexed needs set_index_buffer first (in this pass)".into()))?;
+        r.check_vertex()?;
+        r.check_push(push)?;
+        let end = offset + (first_index as u64 + indices as u64) * format.size();
+        if end > size {
+            return Err(Error::Value(format!("{indices} indices from index {first_index} at offset {offset} need {end} bytes, the index buffer has {size}")));
+        }
+        self.pass_draw(r, None, |pipeline, bindings| PassCommand::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push: push.to_vec() })
+    }
+
+    /// Indexed draws with arguments from a GPU buffer ([`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)
+    /// bytes each: build `indirect` with [`DrawIndirect::multi`] and a stride of at least 20).
+    pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        self.usable()?;
+        let index = self.open_pass("draw_indexed_indirect")?.index;
+        self.check_device(&r.device)?;
+        if index.is_none() {
+            return Err(Error::Value("draw_indexed_indirect needs set_index_buffer first (in this pass)".into()));
+        }
+        r.check_draw_indexed_indirect(&indirect, push)?;
+        self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndexedIndirect {
+            pipeline,
+            bindings,
+            args: indirect.args.inner.clone(),
+            offset: indirect.offset,
+            draw_count: indirect.draw_count,
+            stride: indirect.stride,
+            count: indirect.count.map(|(c, o)| (c.inner.clone(), o)),
+            push: push.to_vec(),
+        })
+    }
+
     /// Clear the render targets of `r` to `color` and its depth target to 1.0.
     pub fn clear(&mut self, r: &Rasterizer, color: [f32; 4]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("clear")?;
         self.check_device(&r.device)?;
+        if r.formats_only() {
+            return Err(Error::Value("this Rasterizer has target formats only: nothing to clear (clear with Load::Clear in a render pass)".into()));
+        }
         let mut uses = Vec::new();
         self.target_uses(&mut uses, r);
         // No shader runs: the pipeline's heap or bindless slots are not involved.
@@ -416,6 +723,7 @@ impl CommandList {
     /// GPU copy from `src` to `dst` (buffer to buffer, buffer to texture, texture to texture).
     pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &CopyRegion) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("copy")?;
         self.check_device(&src.device)?;
         self.check_device(&dst.device)?;
         let resolved = src.check_copy(dst, region)?;
@@ -447,6 +755,7 @@ impl CommandList {
     /// Rebuild `tlas` from `instances`.
     pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("build_tlas")?;
         self.check_device(&tlas.resource.device)?;
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
@@ -467,6 +776,7 @@ impl CommandList {
     /// hatch; heap and bindless pipelines are already fenced automatically).
     pub fn barrier(&mut self, resources: &[&Resource]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("barrier")?;
         let mut keys = Vec::with_capacity(resources.len());
         for r in resources {
             self.check_device(&r.device)?;
@@ -525,6 +835,7 @@ impl CommandList {
     /// which exists only once the BLAS is tracked (see `Device::track`).
     pub(crate) fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>]) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("build_blas")?;
         self.check_device(&blas.device)?;
         let mut uses = Vec::new();
         self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
@@ -545,6 +856,7 @@ impl CommandList {
     /// once the texture is tracked (see `Device::track`).
     pub(crate) fn init_texture(&mut self, texture: &Resource) -> Result<()> {
         self.usable()?;
+        self.not_in_pass("init_texture")?;
         let mut uses = Vec::new();
         self.resource_use(&mut uses, texture, Access::CopyDst, Stages::TRANSFER)?;
         self.run(&uses, false, Op::InitTexture { texture: texture.inner.as_ref() })
@@ -555,14 +867,18 @@ impl CommandList {
 mod tests {
     //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
     use super::*;
-    use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, ResourceInfo, SignaledFence};
-    use crate::{BackendKind, BufferDesc, Capabilities, ComputeDesc, DeviceInfo, HeapType, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+    use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, ResourceInfo, SignaledFence};
+    use crate::{BackendKind, BufferDesc, Capabilities, ColorTarget, ComputeDesc, DepthTarget, DeviceInfo, HeapType, Load, RasterizerDesc, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
     use std::sync::Mutex;
 
     /// What the fake backend saw.
     #[derive(Default)]
     struct Log {
         records: usize,
+        /// The recorded operations by name, with barrier batches ("barriers") and full barriers.
+        ops: Vec<&'static str>,
+        /// `untracked` of the last `BeginRender`.
+        untracked: Option<bool>,
         full_barriers: usize,
         /// `full` of each submit.
         submits: Vec<bool>,
@@ -574,15 +890,33 @@ mod tests {
 
     impl CommandListImpl for FakeList {
         fn barriers(&mut self, _barriers: &[BarrierImpl<'_>]) -> Result<()> {
+            self.0.lock().unwrap().ops.push("barriers");
             Ok(())
         }
         fn full_barrier(&mut self) -> Result<()> {
-            self.0.lock().unwrap().full_barriers += 1;
+            let mut log = self.0.lock().unwrap();
+            log.full_barriers += 1;
+            log.ops.push("full_barrier");
             Ok(())
         }
-        fn record(&mut self, _op: Op<'_>) -> Result<()> {
+        fn record(&mut self, op: Op<'_>) -> Result<()> {
             let mut log = self.0.lock().unwrap();
             log.records += 1;
+            let name = match op {
+                Op::BeginRender { pass } => {
+                    log.untracked = Some(pass.untracked);
+                    "BeginRender"
+                }
+                Op::EndRender => "EndRender",
+                Op::Draw { .. } => "Draw",
+                Op::DrawIndexed { .. } => "DrawIndexed",
+                Op::SetIndexBuffer { .. } => "SetIndexBuffer",
+                Op::SetViewport(_) => "SetViewport",
+                Op::Copy { .. } => "Copy",
+                Op::Dispatch { .. } => "Dispatch",
+                _ => "other",
+            };
+            log.ops.push(name);
             if log.fail_record == Some(log.records - 1) {
                 return Err(Error::Backend("fake record failure".into()));
             }
@@ -622,6 +956,17 @@ mod tests {
         }
     }
 
+    struct FakeRasterizer;
+
+    impl RasterizerImpl for FakeRasterizer {
+        fn snapshot(&self) -> RecordedBindings {
+            Arc::new(())
+        }
+        fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+            Ok(())
+        }
+    }
+
     struct FakeDevice {
         info: DeviceInfo,
         log: Arc<Mutex<Log>>,
@@ -635,7 +980,7 @@ mod tests {
             &self.info
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities::default()
+            Capabilities { rasterizer: true, bindless: true, ..Default::default() }
         }
         fn shader_binary_type(&self) -> ShaderBinaryType {
             ShaderBinaryType::Spirv
@@ -647,14 +992,19 @@ mod tests {
             let info = ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: desc.size, row_pitch: 0, heap_type: desc.heap_type };
             Ok(Arc::new(FakeResource(info)))
         }
-        fn create_texture(&self, _desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
-            unimplemented!()
+        fn create_texture(&self, desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+            let size = desc.width as u64 * desc.height as u64 * desc.depth as u64 * 4;
+            let info = ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch: desc.width * 4, heap_type: HeapType::Default };
+            Ok(Arc::new(FakeResource(info)))
         }
         fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
             unimplemented!()
         }
         fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
             Ok(Arc::new(FakeCompute))
+        }
+        fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+            Ok(Arc::new(FakeRasterizer))
         }
         fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
             Ok(Box::new(FakeList(self.log.clone())))
@@ -731,5 +1081,174 @@ mod tests {
         device.submit(list).unwrap();
         let log = log.lock().unwrap();
         assert_eq!((log.full_barriers, log.submits.as_slice()), (1, &[false][..]));
+    }
+
+    const RGBA: crate::Format = crate::Format::R8G8B8A8_UNORM;
+
+    fn blob() -> ShaderBlob {
+        ShaderBlob { binary_type: ShaderBinaryType::Spirv, code: vec![0; 4], entry_point: None, workgroup_size: [1, 1, 1] }
+    }
+
+    fn texture(device: &Device) -> Texture {
+        device.create_texture(TextureDesc::d2(16, 16, RGBA)).unwrap()
+    }
+
+    /// A formats-only pipeline (one RGBA target) reading `srv` and writing `uav`.
+    fn raster(device: &Device, srv: &[&Resource], uav: &[&Resource], bindless: u32) -> Rasterizer {
+        device.create_rasterizer(&blob(), &blob(), RasterizerDesc { rtv_formats: &[RGBA], srv, uav, bindless, ..Default::default() }).unwrap()
+    }
+
+    fn color(view: &Texture) -> ColorTarget<'_> {
+        ColorTarget { view, load: Load::Clear([0.0; 4]), store: true }
+    }
+
+    fn begin(list: &mut CommandList, t: &Texture) {
+        list.begin_render(&RenderPassDesc { color: &[color(t)], depth: None }).unwrap();
+    }
+
+    fn ops(log: &Arc<Mutex<Log>>) -> Vec<&'static str> {
+        log.lock().unwrap().ops.clone()
+    }
+
+    fn value(r: Result<()>) -> bool {
+        matches!(r, Err(Error::Value(_)))
+    }
+
+    #[test]
+    fn a_pass_reaches_the_backend_at_end_render_after_its_barriers() {
+        let (device, log) = fake(None);
+        let (a, b, ib) = (buffer(&device), buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let r = raster(&device, &[&a], &[], 0);
+        let mut list = device.create_command_list().unwrap();
+        // b is written first: the pass's read of it needs a barrier, before the pass.
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        begin(&mut list, &t);
+        list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
+        r.bind_srv(0, &b).unwrap();
+        list.draw_indexed(&r, 3, 1, 0, 0, 0, &[]).unwrap();
+        assert_eq!(ops(&log), ["Copy"], "nothing of the pass before end_render");
+        list.end_render().unwrap();
+        assert_eq!(ops(&log), ["Copy", "barriers", "BeginRender", "SetViewport", "Draw", "SetIndexBuffer", "DrawIndexed", "EndRender"]);
+        assert_eq!(log.lock().unwrap().untracked, Some(false));
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn an_empty_pass_still_clears() {
+        let (device, log) = fake(None);
+        let t = texture(&device);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        list.end_render().unwrap();
+        assert_eq!(ops(&log), ["BeginRender", "EndRender"]);
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn a_fenced_pass_gets_full_barriers_around_it() {
+        let (device, log) = fake(None);
+        let (a, b, c, d) = (buffer(&device), buffer(&device), buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 4);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        begin(&mut list, &t);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        // After the pass everything is unknown: the next first use waits for it.
+        list.copy(&c, &d, &CopyRegion::default()).unwrap();
+        assert_eq!(ops(&log), ["Copy", "full_barrier", "BeginRender", "Draw", "EndRender", "full_barrier", "Copy"]);
+        assert_eq!(log.lock().unwrap().untracked, Some(true));
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn a_leading_fenced_pass_gets_its_full_barrier_at_submit() {
+        let (device, log) = fake(None);
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 4);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.full_barriers, log.submits.as_slice()), (0, &[true][..]));
+    }
+
+    #[test]
+    fn a_backend_error_at_end_render_poisons_the_list() {
+        let (device, log) = fake(Some(1));
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 0);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        assert_eq!(list.end_render(), Err(Error::Backend("fake record failure".into())));
+        assert!(is_poisoned(list.end_render()));
+        assert!(is_poisoned(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None })));
+        assert_eq!(device.submit(list).unwrap_err(), Error::Backend(POISONED.into()));
+        assert_eq!(log.lock().unwrap().submits.len(), 0);
+    }
+
+    #[test]
+    fn pass_rules_are_validation_errors() {
+        let (device, log) = fake(None);
+        let (a, b, counter) = (buffer(&device), buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let r = raster(&device, &[], &[&counter], 0);
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        // Outside a pass.
+        assert!(value(list.draw(&r, 3, 1, 0, 0, &[])), "rule 4");
+        assert!(value(list.clear(&r, [0.0; 4])), "rule 4, clear");
+        assert!(value(list.set_scissor(Rect { x: 0, y: 0, width: 1, height: 1 })));
+        assert!(value(list.end_render()));
+        // Inside one.
+        begin(&mut list, &t);
+        assert!(value(list.dispatch(&compute, 1, 1, 1, &[])));
+        assert!(value(list.copy(&a, &b, &CopyRegion::default())));
+        assert!(value(list.barrier(&[&a])));
+        assert!(value(list.draw_indexed(&r, 3, 1, 0, 0, 0, &[])), "no index buffer");
+        assert!(value(list.set_index_buffer(&a, 2, IndexFormat::U32)), "unaligned index offset");
+        assert!(value(list.set_index_buffer(&t, 0, IndexFormat::U32)), "a texture as index buffer");
+        list.set_index_buffer(&a, 0, IndexFormat::U16).unwrap();
+        assert!(value(list.draw_indexed(&r, 128, 1, 1, 0, 0, &[])), "indices past the end");
+        assert!(value(list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 0.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 })));
+        assert!(value(list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.5, max_depth: 0.4 })));
+        assert!(value(list.set_scissor(Rect { x: 8, y: 0, width: 9, height: 1 })));
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        assert!(value(list.draw(&r, 3, 1, 0, 0, &[])), "UAV hazard in a pass");
+        let mut open = device.create_command_list().unwrap();
+        begin(&mut open, &t);
+        assert!(value(device.submit(open).map(|_| ())), "submit with an open pass");
+        // None of this poisoned the list: the pass ends and submits.
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(ops(&log).iter().filter(|o| **o == "Draw").count(), 1);
+    }
+
+    #[test]
+    fn pass_targets_are_validated() {
+        let (device, _) = fake(None);
+        let (t, small, buf) = (texture(&device), device.create_texture(TextureDesc::d2(8, 8, RGBA)).unwrap(), buffer(&device));
+        let depth = device.create_texture(TextureDesc::d2(16, 16, crate::Format::D32_FLOAT)).unwrap();
+        let volume = device.create_texture(TextureDesc::d3(16, 16, 2, RGBA)).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        let mut refused = |color: &[ColorTarget<'_>], depth: Option<DepthTarget<'_>>| value(list.begin_render(&RenderPassDesc { color, depth }));
+        assert!(refused(&[], None), "no target");
+        assert!(refused(&[color(&t); 9], None), "nine targets");
+        assert!(refused(&[color(&t), color(&small)], None), "two sizes");
+        assert!(refused(&[color(&depth)], None), "depth as colour");
+        assert!(refused(&[color(&buf)], None), "a buffer");
+        assert!(refused(&[color(&volume)], None), "a 3D texture");
+        assert!(refused(&[color(&t), color(&t)], None), "one texture twice");
+        assert!(refused(&[], Some(DepthTarget { view: &t, load: Load::Load, store: true })), "colour as depth");
+        list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false }) }).unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None })), "nested");
+        list.end_render().unwrap();
     }
 }
