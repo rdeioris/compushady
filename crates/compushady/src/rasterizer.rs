@@ -288,8 +288,13 @@ impl Device {
         let mut targets: Vec<&Texture> = desc.rtv.to_vec();
         targets.extend(desc.dsv);
         for t in &targets {
-            if t.info().texture.is_none() {
+            let Some(info) = t.info().texture else {
                 return Err(Error::Value("render and depth targets must be textures".into()));
+            };
+            // Metal could draw into a 3D texture's slices, the other backends cannot: refused
+            // everywhere, as in a render pass.
+            if info.dimension == crate::TextureDimension::D3 {
+                return Err(Error::Value("render and depth targets cannot be 3D textures".into()));
             }
             // As in a render pass (`CommandList::begin_render`): refused here, before any list.
             let texture = t.backend_impl().view_of().map_or(t.backend_impl(), |(parent, _)| parent);
