@@ -333,6 +333,29 @@ impl Drop for SetPool {
     }
 }
 
+/// What a command buffer has bound at one bind point (null handles: nothing known).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct BoundSlot {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set: vk::DescriptorSet,
+}
+
+/// What a command buffer has bound at the compute, graphics and ray tracing bind points, so
+/// that operations reusing a pipeline and binding version do not bind them again.
+#[derive(Default)]
+pub(crate) struct Bound([BoundSlot; 3]);
+
+impl Bound {
+    fn slot(&mut self, point: vk::PipelineBindPoint) -> &mut BoundSlot {
+        match point {
+            vk::PipelineBindPoint::COMPUTE => &mut self.0[0],
+            vk::PipelineBindPoint::GRAPHICS => &mut self.0[1],
+            _ => &mut self.0[2],
+        }
+    }
+}
+
 /// One version of a pipeline's bindings (spec §4.2): a descriptor set, frozen once a command
 /// list recorded it. It goes back to its pool when the last holder drops it.
 pub(crate) struct VulkanBindingVersion {
@@ -1081,13 +1104,27 @@ impl VulkanCompute {
         Ok(())
     }
 
-    /// Bind the pipeline, descriptor set `set` (a binding version) and the push constants, then
-    /// record the work with `f`.
-    pub(crate) fn record_into(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
+    /// Bind the pipeline and descriptor set `set` (a binding version), skipping what `bound`
+    /// says the command buffer already has at this bind point.
+    pub(crate) fn bind_into(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, bound: &mut Bound) {
         let point = self.bind_point;
+        let slot = bound.slot(point);
         unsafe {
-            d.cmd_bind_pipeline(cmd, point, self.pipeline);
-            d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[set], &[]);
+            if slot.pipeline != self.pipeline {
+                d.cmd_bind_pipeline(cmd, point, self.pipeline);
+                slot.pipeline = self.pipeline;
+            }
+            if (slot.layout, slot.set) != (self.layout, set) {
+                d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[set], &[]);
+                (slot.layout, slot.set) = (self.layout, set);
+            }
+        }
+    }
+
+    /// Set the push constants (the pipeline and its set are bound by `bind_into`), then record
+    /// the work with `f`.
+    pub(crate) fn record_into(&self, d: &ash::Device, cmd: vk::CommandBuffer, push: &[u8], f: impl FnOnce(&ash::Device, vk::CommandBuffer)) {
+        unsafe {
             if !push.is_empty() && self.push_size > 0 {
                 d.cmd_push_constants(cmd, self.layout, self.stages, 0, push);
             }
@@ -1099,27 +1136,27 @@ impl VulkanCompute {
         self.graphics.as_ref().ok_or_else(|| Error::Value("not a graphics pipeline".into()))
     }
 
-    pub(crate) fn record_dispatch(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, [x, y, z]: [u32; 3], push: &[u8]) {
-        self.record_into(d, cmd, set, push, |d, cmd| unsafe { d.cmd_dispatch(cmd, x, y, z) });
+    pub(crate) fn record_dispatch(&self, d: &ash::Device, cmd: vk::CommandBuffer, [x, y, z]: [u32; 3], push: &[u8]) {
+        self.record_into(d, cmd, push, |d, cmd| unsafe { d.cmd_dispatch(cmd, x, y, z) });
     }
 
-    pub(crate) fn record_dispatch_indirect(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+    pub(crate) fn record_dispatch_indirect(&self, d: &ash::Device, cmd: vk::CommandBuffer, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
         let buffer = buffer_of(args)?;
-        self.record_into(d, cmd, set, push, |d, cmd| unsafe { d.cmd_dispatch_indirect(cmd, buffer, offset) });
+        self.record_into(d, cmd, push, |d, cmd| unsafe { d.cmd_dispatch_indirect(cmd, buffer, offset) });
         Ok(())
     }
 
-    pub(crate) fn record_dispatch_rays(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
+    pub(crate) fn record_dispatch_rays(&self, d: &ash::Device, cmd: vk::CommandBuffer, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
         let sbt = self.sbt.as_ref().ok_or_else(|| Error::Value("not a ray tracing pipeline".into()))?;
         let rt = self.logical.rt_pipeline.as_ref().ok_or_else(|| Error::Unsupported("ray tracing pipelines on this vulkan device".into()))?;
-        self.record_into(d, cmd, set, push, |_, cmd| unsafe { rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &sbt.callable, x, y, z) });
+        self.record_into(d, cmd, push, |_, cmd| unsafe { rt.cmd_trace_rays(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &sbt.callable, x, y, z) });
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_draw(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
+    pub(crate) fn record_draw(&self, d: &ash::Device, cmd: vk::CommandBuffer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
         let g = self.graphics()?;
-        self.record_into(d, cmd, set, push, |d, cmd| render_pass(g, d, cmd, || unsafe { d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance) }));
+        self.record_into(d, cmd, push, |d, cmd| render_pass(g, d, cmd, || unsafe { d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance) }));
         Ok(())
     }
 
@@ -1128,7 +1165,6 @@ impl VulkanCompute {
         &self,
         d: &ash::Device,
         cmd: vk::CommandBuffer,
-        set: vk::DescriptorSet,
         args: &dyn ResourceImpl,
         offset: u64,
         draw_count: u32,
@@ -1149,7 +1185,7 @@ impl VulkanCompute {
             None => None,
         };
         let multi = self.logical.features.multi_draw_indirect != 0;
-        self.record_into(d, cmd, set, push, |d, cmd| {
+        self.record_into(d, cmd, push, |d, cmd| {
             render_pass(g, d, cmd, || unsafe {
                 match (count, &count_loader) {
                     (Some((count_buffer, count_offset)), Some(loader)) => loader.cmd_draw_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride),
@@ -1166,10 +1202,10 @@ impl VulkanCompute {
         Ok(())
     }
 
-    pub(crate) fn record_dispatch_mesh(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
+    pub(crate) fn record_dispatch_mesh(&self, d: &ash::Device, cmd: vk::CommandBuffer, [x, y, z]: [u32; 3], push: &[u8]) -> Result<()> {
         let g = self.graphics()?;
         let (loader, _) = self.logical.mesh.as_ref().ok_or_else(|| Error::Unsupported("mesh shaders on this vulkan device".into()))?;
-        self.record_into(d, cmd, set, push, |d, cmd| render_pass(g, d, cmd, || unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }));
+        self.record_into(d, cmd, push, |d, cmd| render_pass(g, d, cmd, || unsafe { loader.cmd_draw_mesh_tasks(cmd, x, y, z) }));
         Ok(())
     }
 
@@ -1178,7 +1214,6 @@ impl VulkanCompute {
         &self,
         d: &ash::Device,
         cmd: vk::CommandBuffer,
-        set: vk::DescriptorSet,
         args: &dyn ResourceImpl,
         offset: u64,
         draw_count: u32,
@@ -1194,7 +1229,7 @@ impl VulkanCompute {
             return Err(Error::Unsupported("indirect mesh dispatch counts (VK_KHR_draw_indirect_count) on this device".into()));
         }
         let multi = self.logical.features.multi_draw_indirect != 0;
-        self.record_into(d, cmd, set, push, |d, cmd| {
+        self.record_into(d, cmd, push, |d, cmd| {
             render_pass(g, d, cmd, || unsafe {
                 match count {
                     Some((count_buffer, count_offset)) => loader.cmd_draw_mesh_tasks_indirect_count(cmd, args, offset, count_buffer, count_offset, draw_count, stride),

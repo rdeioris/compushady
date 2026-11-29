@@ -3,14 +3,13 @@
 //! docs/superpowers/specs/2026-11-28-command-lists-design.md, §3 to §6).
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::backend::{BarrierImpl, CommandListImpl, Op, RecordedBindings, ResourceImpl, SamplerImpl};
 use crate::bindings::BindingTable;
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
-use crate::tracker::{Access, Barrier, DeviceState, ListTracker, ResourceKey, Stages, State, Sub, Use};
+use crate::tracker::{Access, Barrier, DeviceState, KeyMap, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
     BindingClass, Blas, BlasGeometry, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, HeapType, Rasterizer, RayTracer, Resource,
     Result, Tlas, TlasInstance, resource_key,
@@ -33,7 +32,7 @@ pub struct CommandList {
     inner: Box<dyn CommandListImpl>,
     tracker: ListTracker,
     /// Every resource (the texture, for mip views) the list touched, by tracker key.
-    resources: HashMap<ResourceKey, Arc<dyn ResourceImpl>>,
+    resources: KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
     /// Descriptor heaps of the recorded pipelines: told about the submission.
     heaps: Vec<DescriptorHeap>,
     /// Pipelines, binding versions, views and samplers, kept alive until the work completes.
@@ -41,6 +40,9 @@ pub struct CommandList {
     /// A backend call failed while recording: the backend list and the tracker may disagree,
     /// so nothing more can be recorded or submitted.
     poisoned: bool,
+    /// The pipeline and binding version `hold` kept last (by address): repeating them keeps
+    /// nothing new.
+    last_held: (usize, usize),
 }
 
 /// What recording or submitting a poisoned list returns.
@@ -55,7 +57,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: HashMap::new(), heaps: Vec::new(), keep: Vec::new(), poisoned: false })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_held: (0, 0) })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -113,7 +115,7 @@ impl Device {
 }
 
 /// The barriers resolved to the resources the list holds.
-fn resolve<'a>(resources: &'a HashMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier]) -> Result<Vec<BarrierImpl<'a>>> {
+fn resolve<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier]) -> Result<Vec<BarrierImpl<'a>>> {
     barriers
         .iter()
         .map(|b| {
@@ -197,12 +199,18 @@ impl CommandList {
     }
 
     /// Keep a recorded pipeline alive and remember its heap.
-    fn hold(&mut self, pipeline: Keep, bindings: Option<RecordedBindings>, samplers: &[Arc<dyn SamplerImpl>], heap: Option<&DescriptorHeap>) {
-        self.keep.push(pipeline);
-        if let Some(b) = bindings {
-            self.keep.push(Arc::new(b));
+    fn hold<T: ?Sized + Send + Sync + 'static>(&mut self, pipeline: &Arc<T>, bindings: Option<RecordedBindings>, samplers: &[Arc<dyn SamplerImpl>], heap: Option<&DescriptorHeap>) {
+        let held = (Arc::as_ptr(pipeline) as *const () as usize, bindings.as_ref().map_or(0, |b| Arc::as_ptr(b) as *const () as usize));
+        // Operations repeating the last pipeline and binding version (its samplers are the
+        // pipeline's) need nothing more kept.
+        if held != self.last_held || held.1 == 0 {
+            self.last_held = held;
+            self.keep.push(keep(pipeline.clone()));
+            if let Some(b) = bindings {
+                self.keep.push(Arc::new(b));
+            }
+            self.keep.extend(samplers.iter().map(|s| keep(s.clone())));
         }
-        self.keep.extend(samplers.iter().map(|s| keep(s.clone())));
         if let Some(h) = heap
             && !self.heaps.iter().any(|known| Arc::ptr_eq(&known.inner, &h.inner))
         {
@@ -260,7 +268,7 @@ impl CommandList {
         self.binding_uses(&mut uses, &table, Stages::COMPUTE);
         let fenced = c.heap.is_some() || c.bindless > 0;
         self.run(&uses, fenced, Op::Dispatch { pipeline: &c.inner, bindings: &bindings, groups: [x, y, z], push })?;
-        self.hold(keep(c.inner.clone()), Some(bindings), &c._samplers, c.heap.as_ref());
+        self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
         Ok(())
     }
 
@@ -275,7 +283,7 @@ impl CommandList {
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
         let fenced = c.heap.is_some() || c.bindless > 0;
         self.run(&uses, fenced, Op::DispatchIndirect { pipeline: &c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
-        self.hold(keep(c.inner.clone()), Some(bindings), &c._samplers, c.heap.as_ref());
+        self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
         Ok(())
     }
 
@@ -292,7 +300,7 @@ impl CommandList {
         let mut uses = Vec::new();
         self.binding_uses(&mut uses, &table, Stages::RAY_TRACING);
         self.run(&uses, rt.heap.is_some(), Op::DispatchRays { pipeline: &rt.inner, bindings: &bindings, size: [x, y, z], push })?;
-        self.hold(keep(rt.inner.clone()), Some(bindings), &rt._samplers, rt.heap.as_ref());
+        self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
         Ok(())
     }
 
@@ -325,7 +333,7 @@ impl CommandList {
         let (bindings, uses) = self.draw_uses(r);
         let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(&uses, fenced, Op::Draw { pipeline: &r.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
-        self.hold(keep(r.inner.clone()), Some(bindings), &r._samplers, r.heap.as_ref());
+        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
         Ok(())
     }
 
@@ -352,7 +360,7 @@ impl CommandList {
                 push,
             },
         )?;
-        self.hold(keep(r.inner.clone()), Some(bindings), &r._samplers, r.heap.as_ref());
+        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
         Ok(())
     }
 
@@ -364,7 +372,7 @@ impl CommandList {
         let (bindings, uses) = self.draw_uses(r);
         let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(&uses, fenced, Op::DispatchMesh { pipeline: &r.inner, bindings: &bindings, groups: [x, y, z], push })?;
-        self.hold(keep(r.inner.clone()), Some(bindings), &r._samplers, r.heap.as_ref());
+        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
         Ok(())
     }
 
@@ -390,7 +398,7 @@ impl CommandList {
                 push,
             },
         )?;
-        self.hold(keep(r.inner.clone()), Some(bindings), &r._samplers, r.heap.as_ref());
+        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
         Ok(())
     }
 
@@ -402,7 +410,7 @@ impl CommandList {
         self.target_uses(&mut uses, r);
         // No shader runs: the pipeline's heap or bindless slots are not involved.
         self.run(&uses, false, Op::Clear { pipeline: &r.inner, color, depth: 1.0 })?;
-        self.hold(keep(r.inner.clone()), None, &[], None);
+        self.hold(&r.inner, None, &[], None);
         Ok(())
     }
 

@@ -171,6 +171,20 @@ impl Drop for D3d12BindingVersion {
     }
 }
 
+/// What a command list has set (raw interface pointers, 0: nothing known), so that operations
+/// reusing a pipeline and binding version do not set them again.
+#[derive(Default)]
+pub(crate) struct Bound {
+    /// The pipeline state or ray tracing state object.
+    pipeline: usize,
+    /// The resource and sampler descriptor heaps.
+    heaps: [usize; 2],
+    /// The compute and graphics root signatures.
+    root: [usize; 2],
+    /// The heaps the compute and graphics descriptor tables point into.
+    tables: [Option<[usize; 2]>; 2],
+}
+
 enum Pipeline {
     State(ID3D12PipelineState),
     /// A ray tracing state object and its shader table (upload heap): the ray generation
@@ -812,30 +826,60 @@ impl D3d12Compute {
     }
 
     /// Record the state, bindings (`version`) and push constants of this pipeline into `list`,
-    /// then the work itself with `f`. Resource states are the command list's business.
-    pub(crate) fn record_into(&self, list: &ID3D12GraphicsCommandList, version: &D3d12BindingVersion, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+    /// then the work itself with `f`, skipping the state and bindings `bound` says the list
+    /// already has. Resource states are the command list's business.
+    pub(crate) fn record_into(&self, list: &ID3D12GraphicsCommandList, version: &D3d12BindingVersion, bound: &mut Bound, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
         if push.len() as u32 > self.push_size.next_multiple_of(4) {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
         unsafe {
-            match &self.pipeline {
-                Pipeline::State(p) => list.SetPipelineState(p),
-                Pipeline::RayTracing { state, .. } => {
-                    let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
-                    list4.SetPipelineState1(state);
+            let raw = match &self.pipeline {
+                Pipeline::State(p) => p.as_raw(),
+                Pipeline::RayTracing { state, .. } => state.as_raw(),
+            } as usize;
+            if bound.pipeline != raw {
+                match &self.pipeline {
+                    Pipeline::State(p) => list.SetPipelineState(p),
+                    Pipeline::RayTracing { state, .. } => {
+                        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
+                        list4.SetPipelineState1(state);
+                    }
                 }
+                bound.pipeline = raw;
             }
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = [&version.resources, &version.samplers].into_iter().filter_map(|h| h.clone().map(Some)).collect();
-            if !heaps.is_empty() {
-                list.SetDescriptorHeaps(&heaps);
+            let heap_raw = |h: &Option<ID3D12DescriptorHeap>| h.as_ref().map_or(0, |h| h.as_raw() as usize);
+            let heaps_key = [heap_raw(&version.resources), heap_raw(&version.samplers)];
+            let has_heaps = heaps_key != [0, 0];
+            let heaps = || [&version.resources, &version.samplers].into_iter().flatten();
+            if has_heaps && bound.heaps != heaps_key {
+                let list_heaps: Vec<Option<ID3D12DescriptorHeap>> = heaps().map(|h| Some(h.clone())).collect();
+                list.SetDescriptorHeaps(&list_heaps);
+                bound.heaps = heaps_key;
             }
-            // Pipelines on an application DescriptorHeap index it directly: no tables.
-            let tables: Vec<D3D12_GPU_DESCRIPTOR_HANDLE> =
-                if version.global { Vec::new() } else { heaps.iter().flatten().map(|h| h.GetGPUDescriptorHandleForHeapStart()).collect() };
+            // The tables are set again unless the root signature still holds them (same root
+            // signature, tables into the same heaps). Pipelines on an application
+            // DescriptorHeap index it directly: no tables.
+            let kind = self.graphics.is_some() as usize;
+            let root = self.root_signature.as_raw() as usize;
+            let new_root = bound.root[kind] != root;
+            if new_root {
+                bound.root[kind] = root;
+                bound.tables[kind] = None;
+            }
+            let tables_key = (has_heaps && !version.global).then_some(heaps_key);
+            let set_tables = tables_key.is_some() && bound.tables[kind] != tables_key;
+            if set_tables {
+                bound.tables[kind] = tables_key;
+            }
+            let tables = || heaps().map(|h| h.GetGPUDescriptorHandleForHeapStart()).enumerate();
             if let Some(g) = &self.graphics {
-                list.SetGraphicsRootSignature(&self.root_signature);
-                for (param, table) in tables.iter().enumerate() {
-                    list.SetGraphicsRootDescriptorTable(param as u32, *table);
+                if new_root {
+                    list.SetGraphicsRootSignature(&self.root_signature);
+                }
+                if set_tables {
+                    for (param, table) in tables() {
+                        list.SetGraphicsRootDescriptorTable(param as u32, table);
+                    }
                 }
                 if !push.is_empty() {
                     list.SetGraphicsRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
@@ -847,9 +891,13 @@ impl D3d12Compute {
                 list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: g.width as i32, bottom: g.height as i32 }]);
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             } else {
-                list.SetComputeRootSignature(&self.root_signature);
-                for (param, table) in tables.iter().enumerate() {
-                    list.SetComputeRootDescriptorTable(param as u32, *table);
+                if new_root {
+                    list.SetComputeRootSignature(&self.root_signature);
+                }
+                if set_tables {
+                    for (param, table) in tables() {
+                        list.SetComputeRootDescriptorTable(param as u32, table);
+                    }
                 }
                 if !push.is_empty() {
                     list.SetComputeRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);

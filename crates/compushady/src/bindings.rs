@@ -6,24 +6,26 @@ use std::sync::Arc;
 use crate::backend::ResourceImpl;
 use crate::types::BindingClass;
 
+/// Shared between the pipeline and the commands that recorded it: a snapshot is a reference
+/// count, and a `set` after one copies the slots.
 #[derive(Clone, Default)]
 pub(crate) struct BindingTable {
-    slots: HashMap<(BindingClass, u32), Arc<dyn ResourceImpl>>,
+    slots: Arc<HashMap<(BindingClass, u32), Arc<dyn ResourceImpl>>>,
 }
 
 impl BindingTable {
     pub fn new(cbv: &[Arc<dyn ResourceImpl>], srv: &[Arc<dyn ResourceImpl>], uav: &[Arc<dyn ResourceImpl>]) -> Self {
-        let mut t = Self::default();
+        let mut slots = HashMap::new();
         for (class, list) in [(BindingClass::Cbv, cbv), (BindingClass::Srv, srv), (BindingClass::Uav, uav)] {
             for (i, r) in list.iter().enumerate() {
-                t.slots.insert((class, i as u32), r.clone());
+                slots.insert((class, i as u32), r.clone());
             }
         }
-        t
+        Self { slots: Arc::new(slots) }
     }
 
     pub fn set(&mut self, class: BindingClass, slot: u32, r: Arc<dyn ResourceImpl>) {
-        self.slots.insert((class, slot), r);
+        Arc::make_mut(&mut self.slots).insert((class, slot), r);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (BindingClass, u32, &Arc<dyn ResourceImpl>)> {

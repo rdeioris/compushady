@@ -2,8 +2,52 @@
 //! barriers between conflicting operations, and the device-wide state lists start from.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) type ResourceKey = usize;
+
+/// A cheap hash for resource keys (addresses) and the small values next to them: the maps
+/// keyed by them are hit for every resource of every recorded operation.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct KeyHasher(u64);
+
+impl KeyHasher {
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        // The multiply leaves the address alignment's zero bits at the bottom, where the
+        // table picks its bucket: rotate the well-mixed high bits down.
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.add(*b as u64);
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.add(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+    fn write_isize(&mut self, v: isize) {
+        self.add(v as u64);
+    }
+}
+
+/// Maps and sets keyed by resource keys.
+pub(crate) type KeyMap<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
+pub(crate) type KeySet<K> = HashSet<K, BuildHasherDefault<KeyHasher>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Sub {
@@ -324,14 +368,14 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
 pub(crate) struct ListTracker {
     /// First use of each key or mip (compared with the device state at submit).
     first: Vec<FirstUse>,
-    last: HashMap<ResourceKey, LEntry>,
+    last: KeyMap<ResourceKey, LEntry>,
     /// Keys passed to `barrier_on` before the list used them: dirty at submit.
-    forced: HashSet<ResourceKey>,
+    forced: KeySet<ResourceKey>,
     /// (key, sub) the list wrote, or made unknown: their final state does not continue the
     /// device's (see `DeviceState::commit`).
-    written: HashSet<(ResourceKey, Sub)>,
+    written: KeySet<(ResourceKey, Sub)>,
     /// Mips passed to `barrier_on` while the list had not used them yet: dirty at submit.
-    pending: HashSet<(ResourceKey, u32)>,
+    pending: KeySet<(ResourceKey, u32)>,
     /// `mark_unknown_after` was called: first uses from now on need a full barrier.
     unknown: bool,
     /// A full barrier before the first operation.
@@ -343,10 +387,10 @@ impl ListTracker {
     pub fn new() -> Self {
         Self {
             first: Vec::new(),
-            last: HashMap::new(),
-            forced: HashSet::new(),
-            written: HashSet::new(),
-            pending: HashSet::new(),
+            last: KeyMap::default(),
+            forced: KeySet::default(),
+            written: KeySet::default(),
+            pending: KeySet::default(),
             unknown: false,
             leading_full: false,
             ops: 0,
@@ -428,14 +472,14 @@ impl ListTracker {
 
 /// The state every resource was left in by the submitted lists (one per device).
 pub(crate) struct DeviceState {
-    states: HashMap<ResourceKey, Entry>,
+    states: KeyMap<ResourceKey, Entry>,
     /// Resources this map has never seen count as dirty (a list ended after a heap operation).
     fresh_dirty: bool,
 }
 
 impl DeviceState {
     pub fn new() -> Self {
-        Self { states: HashMap::new(), fresh_dirty: false }
+        Self { states: KeyMap::default(), fresh_dirty: false }
     }
 
     pub fn fixups(&self, list: &ListTracker) -> Recorded {

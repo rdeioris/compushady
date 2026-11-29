@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
-use super::compute::{VulkanBindingVersion, VulkanCompute};
+use super::compute::{Bound, VulkanBindingVersion, VulkanCompute};
 use super::raytracing::{PendingBlases, RawBuffer, VulkanAccelerationStructure};
 use super::resource::{VulkanResource, aspect};
 use super::{ListPool, Logical, VulkanFence};
@@ -27,23 +27,31 @@ pub(crate) struct VulkanCommandList {
     versions: Vec<Arc<VulkanBindingVersion>>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingBlases>,
+    /// What the command buffer has bound: operations reusing a pipeline and its binding
+    /// version skip binding them again.
+    bound: Bound,
 }
 
 impl VulkanCommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
-        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new(), tlas_builds: Vec::new() })
+        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new(), tlas_builds: Vec::new(), bound: Bound::default() })
     }
 
     fn cmd(&self) -> Result<vk::CommandBuffer> {
         self.list.as_ref().map(|l| l.cmd).ok_or_else(|| Error::Backend("command list already submitted".into()))
     }
 
-    fn version(&mut self, bindings: &RecordedBindings) -> Result<vk::DescriptorSet> {
+    /// Bind `c` with its binding version `bindings` (unless the command buffer already has
+    /// them), which the list stamps at submit.
+    fn bind(&mut self, c: &VulkanCompute, cmd: vk::CommandBuffer, bindings: &RecordedBindings) -> Result<()> {
         let v = bindings.clone().downcast::<VulkanBindingVersion>().map_err(|_| Error::Value("Expected vulkan bindings".into()))?;
-        let set = v.set;
-        self.versions.push(v);
-        Ok(set)
+        c.bind_into(&self.logical.device, cmd, v.set, &mut self.bound);
+        // One stamp per version is enough.
+        if !self.versions.last().is_some_and(|last| Arc::ptr_eq(last, &v)) {
+            self.versions.push(v);
+        }
+        Ok(())
     }
 }
 
@@ -141,18 +149,73 @@ fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::
     (stages, access)
 }
 
+/// One tracker barrier as Vulkan sees it: its stage pair and a memory or image barrier.
+enum VkBarrier {
+    Memory(vk::MemoryBarrier<'static>),
+    Image(vk::ImageMemoryBarrier<'static>),
+}
+
+fn vk_barrier(logical: &Logical, b: &BarrierImpl<'_>) -> (vk::PipelineStageFlags, vk::PipelineStageFlags, VkBarrier) {
+    let (src_stage, src_access) = vk_stage_access(logical, b.before);
+    // A widening of the same access already reaches `before.stages`: only the new stages.
+    let after = if !b.hazard() && b.before.access == b.after.access { State { stages: b.after.stages.minus(b.before.stages), ..b.after } } else { b.after };
+    let (dst_stage, dst_access) = vk_stage_access(logical, after);
+    let image = match b.resource.as_any().downcast_ref::<VulkanResource>() {
+        Some(r) => r.image(),
+        None => None,
+    };
+    let barrier = match image {
+        Some((image, format)) => {
+            let (base, count) = match b.sub {
+                Sub::Whole => (0, vk::REMAINING_MIP_LEVELS),
+                Sub::Mip(m) => (m, 1),
+            };
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect(format))
+                .base_mip_level(base)
+                .level_count(count)
+                .base_array_layer(0)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS);
+            VkBarrier::Image(
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range),
+            )
+        }
+        None => VkBarrier::Memory(vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access)),
+    };
+    (src_stage, dst_stage, barrier)
+}
+
 /// Record the hazards and widenings among `barriers`, one `vkCmdPipelineBarrier` per stage
 /// pair (images stay in GENERAL; state changes alone need nothing). Returns how many barriers
 /// were emitted.
 fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[BarrierImpl<'_>]) -> Result<usize> {
+    let d = &logical.device;
+    let relevant = barriers.iter().filter(|b| b.hazard() || b.widens());
+    // The common case, one barrier (an operation after another on the same resource): no
+    // grouping.
+    if let (Some(b), None) = (relevant.clone().next(), relevant.clone().nth(1)) {
+        let (src, dst, barrier) = vk_barrier(logical, b);
+        unsafe {
+            match &barrier {
+                VkBarrier::Memory(m) => d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), std::slice::from_ref(m), &[], &[]),
+                VkBarrier::Image(i) => d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), &[], &[], std::slice::from_ref(i)),
+            }
+        }
+        return Ok(1);
+    }
     type Group = (vk::PipelineStageFlags, vk::PipelineStageFlags, Vec<vk::MemoryBarrier<'static>>, Vec<vk::ImageMemoryBarrier<'static>>);
     let mut groups: Vec<Group> = Vec::new();
     let mut emitted = 0;
-    for b in barriers.iter().filter(|b| b.hazard() || b.widens()) {
-        let (src_stage, src_access) = vk_stage_access(logical, b.before);
-        // A widening of the same access already reaches `before.stages`: only the new stages.
-        let after = if !b.hazard() && b.before.access == b.after.access { State { stages: b.after.stages.minus(b.before.stages), ..b.after } } else { b.after };
-        let (dst_stage, dst_access) = vk_stage_access(logical, after);
+    for b in relevant {
+        let (src_stage, dst_stage, barrier) = vk_barrier(logical, b);
         let index = match groups.iter().position(|g| g.0 == src_stage && g.1 == dst_stage) {
             Some(i) => i,
             None => {
@@ -160,39 +223,12 @@ fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[Barrie
                 groups.len() - 1
             }
         };
-        let image = match b.resource.as_any().downcast_ref::<VulkanResource>() {
-            Some(r) => r.image(),
-            None => None,
-        };
-        match image {
-            Some((image, format)) => {
-                let (base, count) = match b.sub {
-                    Sub::Whole => (0, vk::REMAINING_MIP_LEVELS),
-                    Sub::Mip(m) => (m, 1),
-                };
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(aspect(format))
-                    .base_mip_level(base)
-                    .level_count(count)
-                    .base_array_layer(0)
-                    .layer_count(vk::REMAINING_ARRAY_LAYERS);
-                groups[index].3.push(
-                    vk::ImageMemoryBarrier::default()
-                        .src_access_mask(src_access)
-                        .dst_access_mask(dst_access)
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::GENERAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(range),
-                );
-            }
-            None => groups[index].2.push(vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access)),
+        match barrier {
+            VkBarrier::Image(i) => groups[index].3.push(i),
+            VkBarrier::Memory(m) => groups[index].2.push(m),
         }
         emitted += 1;
     }
-    let d = &logical.device;
     for (src, dst, memory, images) in &groups {
         unsafe { d.cmd_pipeline_barrier(cmd, *src, *dst, vk::DependencyFlags::empty(), memory, &[], images) };
     }
@@ -220,38 +256,38 @@ impl CommandListImpl for VulkanCommandList {
         match op {
             Op::Dispatch { pipeline: p, bindings, groups, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_dispatch(d, cmd, set, groups, push);
+                self.bind(c, cmd, bindings)?;
+                c.record_dispatch(d, cmd, groups, push);
             }
             Op::DispatchIndirect { pipeline: p, bindings, args, offset, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_dispatch_indirect(d, cmd, set, args, offset, push)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_dispatch_indirect(d, cmd, args, offset, push)?;
             }
             Op::DispatchRays { pipeline: p, bindings, size, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_dispatch_rays(d, cmd, set, size, push)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_dispatch_rays(d, cmd, size, push)?;
             }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_draw(d, cmd, set, vertices, instances, first_vertex, first_instance, push)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_draw(d, cmd, vertices, instances, first_vertex, first_instance, push)?;
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_draw_indirect(d, cmd, set, args, offset, draw_count, stride, count, push)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_draw_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
             }
             Op::DispatchMesh { pipeline: p, bindings, groups, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_dispatch_mesh(d, cmd, set, groups, push)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_dispatch_mesh(d, cmd, groups, push)?;
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                let set = self.version(bindings)?;
-                c.record_dispatch_mesh_indirect(d, cmd, set, args, offset, draw_count, stride, count, push)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_dispatch_mesh_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
             }
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
             Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
