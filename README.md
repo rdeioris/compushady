@@ -693,7 +693,8 @@ commands.submit().wait()  # or: await commands.submit_async()
 
 Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
 `dispatch_rays`, `clear`, `build_tlas` and `barrier`. Rust (`Device::create_command_list`), C
-(`compushady_command_list_*`) and JavaScript (`CommandList`) have the same feature.
+(`compushady_device_create_command_list`, `compushady_command_list_*` and
+`compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
 
 ### compushady.Swapchain
 

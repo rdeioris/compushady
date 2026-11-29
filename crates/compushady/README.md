@@ -212,9 +212,10 @@ list.copy(&data, &readback, &CopyRegion::default())?;
 device.submit(list)?.wait()?; // or `device.submit_async(list).await?`
 ```
 
-Lists also record `draw*`, `dispatch_mesh*`, `dispatch_rays`, `clear`, `build_tlas` and `barrier`.
-The Python (`CommandList`), C (`compushady_command_list_*`) and JavaScript (`CommandList`) APIs have
-the same feature.
+Lists also record `dispatch_indirect`, `draw*`, `dispatch_mesh*`, `dispatch_rays`, `clear`, `build_tlas`
+and `barrier`.
+The Python (`CommandList`), C (`compushady_device_create_command_list`, `compushady_command_list_*`
+and `compushady_device_submit`) and JavaScript (`CommandList`) APIs have the same feature.
 
 ## Shaders
 

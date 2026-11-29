@@ -315,6 +315,8 @@ impl CommandList {
     }
 
     /// Draw `vertices` vertices (a triangle list) `instances` times, in a render pass of its own.
+    /// On D3D12 `SV_VertexID`/`SV_InstanceID` do not include `first_vertex`/`first_instance`
+    /// (see [`Rasterizer`]).
     pub fn draw(&mut self, r: &Rasterizer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
@@ -327,7 +329,8 @@ impl CommandList {
         Ok(())
     }
 
-    /// Draw with arguments from a GPU buffer.
+    /// Draw with arguments from a GPU buffer. On D3D12 `SV_VertexID`/`SV_InstanceID` do not
+    /// include the first vertex/instance of the arguments (see [`Rasterizer`]).
     pub fn draw_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;

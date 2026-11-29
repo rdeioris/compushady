@@ -1278,6 +1278,8 @@ pub unsafe extern "C" fn compushady_rasterizer_free(rasterizer: *mut CompushadyR
     unsafe { free(rasterizer) }
 }
 
+/// Draw `vertices` vertices `instances` times. On D3D12 `SV_VertexID`/`SV_InstanceID` do not
+/// include `first_vertex`/`first_instance` (on Vulkan, Metal and WebGPU they do).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_rasterizer_draw(
     rasterizer: *const CompushadyRasterizer,
@@ -1896,7 +1898,8 @@ pub unsafe extern "C" fn compushady_command_list_dispatch_rays(
     })
 }
 
-/// Record a draw.
+/// Record a draw. On D3D12 `SV_VertexID`/`SV_InstanceID` do not include
+/// `first_vertex`/`first_instance` (on Vulkan, Metal and WebGPU they do).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_command_list_draw(
     list: *mut CompushadyCommandList,
