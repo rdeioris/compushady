@@ -258,6 +258,8 @@ pub struct VulkanDevice {
     physical: vk::PhysicalDevice,
     info: DeviceInfo,
     logical: OnceLock<std::result::Result<Arc<Logical>, String>>,
+    /// Never use dynamic rendering (tests, as `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
+    no_dynamic_rendering: bool,
 }
 
 impl VulkanDevice {
@@ -285,7 +287,7 @@ impl VulkanDevice {
             is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
             is_discrete,
         };
-        Self { instance, physical, info, logical: OnceLock::new() }
+        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false }
     }
 
     pub(crate) fn logical(&self) -> Result<Arc<Logical>> {
@@ -439,6 +441,7 @@ impl VulkanDevice {
             // Render passes: VK_KHR_dynamic_rendering (its dependencies are Vulkan 1.2 core).
             let dynamic_rendering = vulkan12
                 && has(ash::khr::dynamic_rendering::NAME)
+                && !self.no_dynamic_rendering
                 && !std::env::var("COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING").is_ok_and(|v| v == "1")
                 && {
                     let mut r = vk::PhysicalDeviceDynamicRenderingFeatures::default();
@@ -1052,6 +1055,15 @@ impl DeviceImpl for VulkanDevice {
         match self.logical() {
             Ok(l) if l.dynamic_rendering.is_some() => "dynamic-rendering",
             _ => "render-pass",
+        }
+    }
+    fn render_pass_fallback(&self) -> Option<Arc<dyn super::DeviceImpl>> {
+        Some(Arc::new(VulkanDevice { instance: self.instance.clone(), physical: self.physical, info: self.info.clone(), logical: OnceLock::new(), no_dynamic_rendering: true }))
+    }
+    fn framebuffer_count(&self) -> usize {
+        match self.logical.get() {
+            Some(Ok(l)) => l.framebuffers.lock().unwrap().len(),
+            _ => 0,
         }
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {

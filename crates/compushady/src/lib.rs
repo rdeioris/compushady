@@ -203,6 +203,17 @@ impl Device {
     pub fn debug_render_path(&self) -> &'static str {
         self.inner.render_path()
     }
+    /// A new device on the same adapter that records render passes as
+    /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1` makes it (tests: Vulkan only).
+    #[doc(hidden)]
+    pub fn debug_render_pass_fallback(&self) -> Option<Device> {
+        self.inner.render_pass_fallback().map(Device::wrap)
+    }
+    /// Framebuffers in the render pass cache (tests: Vulkan only, 0 elsewhere).
+    #[doc(hidden)]
+    pub fn debug_framebuffer_count(&self) -> usize {
+        self.inner.framebuffer_count()
+    }
 
     pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {
         if size == 0 {

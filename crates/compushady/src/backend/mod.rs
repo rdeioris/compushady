@@ -158,6 +158,15 @@ pub trait DeviceImpl: Send + Sync {
     fn render_path(&self) -> &'static str {
         "native"
     }
+    /// The same adapter as a new device that records render passes with render pass objects and
+    /// framebuffers (tests: Vulkan only).
+    fn render_pass_fallback(&self) -> Option<Arc<dyn DeviceImpl>> {
+        None
+    }
+    /// Framebuffers in the render pass cache (tests: Vulkan only).
+    fn framebuffer_count(&self) -> usize {
+        0
+    }
 }
 
 /// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).

@@ -244,6 +244,10 @@ fn pass_rules() {
         if shaders::dxc::available() {
             let (vs, ps) = (shaders::hlsl(SHADER, "vs", "vs_6_0"), shaders::hlsl(SHADER, "ps", "ps_6_0"));
             assert!(value(device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&volume], srv: &[&a], push_size: 48, ..Default::default() })), "{backend:?}: a baked 3D target");
+            // 1D textures neither.
+            let line = device.create_texture(TextureDesc::d1(16, RGBA)).unwrap();
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&line, Load::Load)], depth: None })), "{backend:?}: a 1D target");
+            assert!(value(device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&line], srv: &[&a], push_size: 48, ..Default::default() })), "{backend:?}: a baked 1D target");
         }
         if device.capabilities().sparse {
             // Sparse textures are never attachments.
@@ -833,7 +837,10 @@ fn heap_draws_in_a_pass() {
         let hd = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), heap: Some(&heap), push_size: 4, depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() }).unwrap();
         list.draw(&hd, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
-        // Load and store: false: only the end of a pass with a heap draw discards.
+        // Load and store: false: only the end of a pass with a heap draw discards. What it
+        // discards is undefined, so (2, 8), which only the discard decides, is not read and no
+        // later draw covers it; the green draw over the heap draw's pixel checks ordering only:
+        // the next pass runs after the discard, not before it.
         let w = target(&device);
         begin(&mut list, &w, Load::Clear(RED));
         list.end_render().unwrap();
@@ -841,10 +848,10 @@ fn heap_draws_in_a_pass() {
         list.draw(&h, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
         begin(&mut list, &w, Load::Load);
-        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.0, RIGHT)).unwrap();
         list.end_render().unwrap();
         submit(&device, list);
-        assert_eq!(pixel(&device, &w, 2, 8), [0, 255, 0, 255], "{backend:?}: a pass after the discarding one");
+        assert_eq!(pixel(&device, &w, 13, 8), [0, 255, 0, 255], "{backend:?}: a pass after the discarding one");
         assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 255, 255], "{backend:?}: the heap draw");
         assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: the slot draw after the heap draw, same pass");
         assert_eq!(pixel(&device, &a, 2, 8), [0, 255, 0, 255], "{backend:?}: the pass before");
@@ -1043,9 +1050,10 @@ fn indirect_and_mesh_draws_in_a_pass() {
     }
 }
 
-/// A target dropped after its pass, then a new one of the same format and size: on the Vulkan
-/// fallback the new view may reuse the old handle, so the framebuffer cache must have forgotten
-/// it (`forget_view`).
+/// A target dropped after its pass, then a new one of the same format and size. On the Vulkan
+/// fallback (forced here, as `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1` would) the cached
+/// framebuffer of the dropped target leaves the cache (`forget_view`): a new view may reuse the
+/// old handle, and a stale framebuffer would then attach a destroyed view.
 #[test]
 fn new_target_after_a_dropped_one() {
     if !shaders::dxc::available() {
@@ -1053,18 +1061,37 @@ fn new_target_after_a_dropped_one() {
     }
     for device in devices() {
         let backend = device.backend();
+        let device = match device.debug_render_pass_fallback() {
+            Some(fallback) => {
+                assert_eq!(fallback.debug_render_path(), "render-pass", "{backend:?}");
+                fallback
+            }
+            None => device,
+        };
+        let cached = device.debug_render_path() == "render-pass";
         let v = verts(&device, &L);
         let Some(r) = raster(&device, &v, St::default()) else { continue };
-        for (c, expected) in [(RED, [255, 0, 0, 255]), (GREEN, [0, 255, 0, 255]), (BLUE, [0, 0, 255, 255])] {
-            let t = target(&device);
+        let draw = |t: &Texture, c: [f32; 4], expected: [u8; 4]| {
             let mut list = device.create_command_list().unwrap();
-            begin(&mut list, &t, Load::Clear(BLACK));
+            begin(&mut list, t, Load::Clear(BLACK));
             list.draw(&r, 3, 1, 0, 0, &solid(c)).unwrap();
             list.end_render().unwrap();
             submit(&device, list);
-            assert_eq!(pixel(&device, &t, 2, 8), expected, "{backend:?}: a new target of the same size");
-            assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 0, 0], "{backend:?}: cleared");
+            assert_eq!(pixel(&device, t, 2, 8), expected, "{backend:?}: drawn");
+            assert_eq!(pixel(&device, t, 13, 8), [0, 0, 0, 0], "{backend:?}: cleared");
+        };
+        let t1 = target(&device);
+        draw(&t1, RED, [255, 0, 0, 255]);
+        if cached {
+            // The first target this device drew into: the only framebuffer in the cache.
+            assert_eq!(device.debug_framebuffer_count(), 1, "{backend:?}: the framebuffer of T1 is cached");
         }
+        drop(t1);
+        if cached {
+            assert_eq!(device.debug_framebuffer_count(), 0, "{backend:?}: dropping T1 forgot its framebuffer");
+        }
+        let t2 = target(&device);
+        draw(&t2, GREEN, [0, 255, 0, 255]);
     }
 }
 
