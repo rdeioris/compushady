@@ -6,8 +6,9 @@
 //! Conventions:
 //! - Objects are opaque pointers created by `compushady_*_create*`/`compushady_compile_*` and released with the
 //!   matching `compushady_*_free`. Resources keep what they need alive internally.
-//! - Every fallible function returns a status (`CS_OK` = 0, otherwise one of the `CS_ERROR_*`
-//!   codes); the message is available from `compushady_last_error()` on the same thread.
+//! - Every fallible function returns a status (`COMPUSHADY_OK` = 0, otherwise one of the
+//!   `COMPUSHADY_ERROR_*` codes); the message is available from `compushady_last_error()` on the
+//!   same thread.
 //! - Strings are UTF-8, NUL terminated.
 
 #![allow(clippy::missing_safety_doc)]
@@ -21,18 +22,18 @@ use std::slice;
 use compushady as cs;
 use compushady::{BackendKind, BackendOptions};
 
-pub const CS_OK: i32 = 0;
-pub const CS_ERROR_BUFFER: i32 = 1;
-pub const CS_ERROR_TEXTURE1D: i32 = 2;
-pub const CS_ERROR_TEXTURE2D: i32 = 3;
-pub const CS_ERROR_TEXTURE3D: i32 = 4;
-pub const CS_ERROR_SAMPLER: i32 = 5;
-pub const CS_ERROR_HEAP: i32 = 6;
-pub const CS_ERROR_VALUE: i32 = 7;
-pub const CS_ERROR_UNSUPPORTED: i32 = 8;
-pub const CS_ERROR_BACKEND: i32 = 9;
-pub const CS_ERROR_UNKNOWN_BACKEND: i32 = 10;
-pub const CS_ERROR_COMPILER: i32 = 11;
+pub const COMPUSHADY_OK: i32 = 0;
+pub const COMPUSHADY_ERROR_BUFFER: i32 = 1;
+pub const COMPUSHADY_ERROR_TEXTURE1D: i32 = 2;
+pub const COMPUSHADY_ERROR_TEXTURE2D: i32 = 3;
+pub const COMPUSHADY_ERROR_TEXTURE3D: i32 = 4;
+pub const COMPUSHADY_ERROR_SAMPLER: i32 = 5;
+pub const COMPUSHADY_ERROR_HEAP: i32 = 6;
+pub const COMPUSHADY_ERROR_VALUE: i32 = 7;
+pub const COMPUSHADY_ERROR_UNSUPPORTED: i32 = 8;
+pub const COMPUSHADY_ERROR_BACKEND: i32 = 9;
+pub const COMPUSHADY_ERROR_UNKNOWN_BACKEND: i32 = 10;
+pub const COMPUSHADY_ERROR_COMPILER: i32 = 11;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -46,24 +47,24 @@ fn set_error(code: i32, msg: String) -> i32 {
 
 fn fail(e: cs::Error) -> i32 {
     let code = match &e {
-        cs::Error::Buffer(_) => CS_ERROR_BUFFER,
-        cs::Error::Texture1D(_) => CS_ERROR_TEXTURE1D,
-        cs::Error::Texture2D(_) => CS_ERROR_TEXTURE2D,
-        cs::Error::Texture3D(_) => CS_ERROR_TEXTURE3D,
-        cs::Error::Sampler(_) => CS_ERROR_SAMPLER,
-        cs::Error::Heap(_) => CS_ERROR_HEAP,
-        cs::Error::Value(_) => CS_ERROR_VALUE,
-        cs::Error::Unsupported(_) => CS_ERROR_UNSUPPORTED,
-        cs::Error::Backend(_) => CS_ERROR_BACKEND,
-        cs::Error::UnknownBackend(_) => CS_ERROR_UNKNOWN_BACKEND,
-        cs::Error::Compiler(_) => CS_ERROR_COMPILER,
+        cs::Error::Buffer(_) => COMPUSHADY_ERROR_BUFFER,
+        cs::Error::Texture1D(_) => COMPUSHADY_ERROR_TEXTURE1D,
+        cs::Error::Texture2D(_) => COMPUSHADY_ERROR_TEXTURE2D,
+        cs::Error::Texture3D(_) => COMPUSHADY_ERROR_TEXTURE3D,
+        cs::Error::Sampler(_) => COMPUSHADY_ERROR_SAMPLER,
+        cs::Error::Heap(_) => COMPUSHADY_ERROR_HEAP,
+        cs::Error::Value(_) => COMPUSHADY_ERROR_VALUE,
+        cs::Error::Unsupported(_) => COMPUSHADY_ERROR_UNSUPPORTED,
+        cs::Error::Backend(_) => COMPUSHADY_ERROR_BACKEND,
+        cs::Error::UnknownBackend(_) => COMPUSHADY_ERROR_UNKNOWN_BACKEND,
+        cs::Error::Compiler(_) => COMPUSHADY_ERROR_COMPILER,
     };
     set_error(code, e.to_string())
 }
 
 fn fail_shader(e: cs::Error) -> i32 {
     match e {
-        cs::Error::Compiler(m) => set_error(CS_ERROR_COMPILER, m),
+        cs::Error::Compiler(m) => set_error(COMPUSHADY_ERROR_COMPILER, m),
         other => fail(other),
     }
 }
@@ -71,11 +72,11 @@ fn fail_shader(e: cs::Error) -> i32 {
 /// Run `f`, turning panics and errors into status codes.
 fn guard(f: impl FnOnce() -> Result<(), i32>) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => CS_OK,
+        Ok(Ok(())) => COMPUSHADY_OK,
         Ok(Err(code)) => code,
         Err(p) => {
             let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-            set_error(CS_ERROR_BACKEND, format!("internal error (panic): {msg}"))
+            set_error(COMPUSHADY_ERROR_BACKEND, format!("internal error (panic): {msg}"))
         }
     }
 }
@@ -91,9 +92,9 @@ impl<T> Check<T> for cs::Result<T> {
 
 unsafe fn str_arg<'a>(p: *const c_char) -> Result<&'a str, i32> {
     if p.is_null() {
-        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL string".into()));
+        return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL string".into()));
     }
-    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| set_error(CS_ERROR_VALUE, "string is not valid UTF-8".into()))
+    unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| set_error(COMPUSHADY_ERROR_VALUE, "string is not valid UTF-8".into()))
 }
 
 unsafe fn bytes_arg<'a>(p: *const u8, len: usize) -> &'a [u8] {
@@ -106,14 +107,14 @@ unsafe fn bytes_mut_arg<'a>(p: *mut u8, len: usize) -> &'a mut [u8] {
 
 unsafe fn out<T>(dst: *mut *mut T, value: T) -> Result<(), i32> {
     if dst.is_null() {
-        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL output pointer".into()));
+        return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL output pointer".into()));
     }
     unsafe { *dst = Box::into_raw(Box::new(value)) };
     Ok(())
 }
 
 unsafe fn obj<'a, T>(p: *const T) -> Result<&'a T, i32> {
-    unsafe { p.as_ref() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "unexpected NULL object".into()))
+    unsafe { p.as_ref() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL object".into()))
 }
 
 unsafe fn free<T>(p: *mut T) {
@@ -192,7 +193,7 @@ pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, d
         let name = unsafe { str_arg(backend)? };
         let kind = BackendKind::from_name(name)
             .filter(|k| BackendKind::available().contains(k))
-            .ok_or_else(|| set_error(CS_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
+            .ok_or_else(|| set_error(COMPUSHADY_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
         let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0 }).check()?;
         unsafe { out(list, CompushadyDeviceList(devices)) }
     })
@@ -208,7 +209,7 @@ pub unsafe extern "C" fn compushady_device_list_len(list: *const CompushadyDevic
 pub unsafe extern "C" fn compushady_device_list_get(list: *const CompushadyDeviceList, index: u32, device: *mut *mut CompushadyDevice) -> i32 {
     guard(|| {
         let list = unsafe { obj(list)? };
-        let d = list.0.get(index as usize).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid device index {index}")))?;
+        let d = list.0.get(index as usize).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid device index {index}")))?;
         unsafe { out(device, CompushadyDevice(d.clone())) }
     })
 }
@@ -227,7 +228,7 @@ pub unsafe extern "C" fn compushady_device_free(device: *mut CompushadyDevice) {
 pub unsafe extern "C" fn compushady_device_info(device: *const CompushadyDevice, info: *mut CompushadyDeviceInfo) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL info".into()))?;
+        let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL info".into()))?;
         let i = d.0.info();
         info.name = [0; 256];
         for (dst, src) in info.name.iter_mut().zip(i.name.bytes().take(255)) {
@@ -358,7 +359,7 @@ pub unsafe extern "C" fn compushady_device_create_texture(
             1 => cs::TextureDesc::d1(width, cs::Format(format)),
             2 => cs::TextureDesc::d2(width, height, cs::Format(format)),
             3 => cs::TextureDesc::d3(width, height, depth, cs::Format(format)),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid texture dimension {dimension}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid texture dimension {dimension}"))),
         };
         desc.slices = slices;
         desc.sparse = sparse != 0;
@@ -399,7 +400,7 @@ pub struct CompushadyResourceInfo {
 pub unsafe extern "C" fn compushady_resource_info(resource: *const CompushadyResource, info: *mut CompushadyResourceInfo) -> i32 {
     guard(|| {
         let r = unsafe { obj(resource)? };
-        let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL info".into()))?;
+        let info = unsafe { info.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL info".into()))?;
         let i = r.0.info();
         let t = r.0.tiles();
         *info = CompushadyResourceInfo {
@@ -453,7 +454,7 @@ pub unsafe extern "C" fn compushady_resource_readback(resource: *const Compushad
         let data = unsafe { obj(resource)? }.0.readback(size, offset).check()?;
         let dst = unsafe { bytes_mut_arg(dst, dst_len) };
         if dst.len() < data.len() {
-            return Err(set_error(CS_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
         }
         dst[..data.len()].copy_from_slice(&data);
         if let Some(w) = unsafe { written.as_mut() } {
@@ -476,7 +477,7 @@ pub unsafe extern "C" fn compushady_resource_readback2d(resource: *const Compush
         let data = unsafe { obj(resource)? }.0.readback2d(pitch, width, height, bytes_per_pixel).check()?;
         let dst = unsafe { bytes_mut_arg(dst, dst_len) };
         if dst.len() < data.len() {
-            return Err(set_error(CS_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("destination too small ({} < {})", dst.len(), data.len())));
         }
         dst[..data.len()].copy_from_slice(&data);
         Ok(())
@@ -592,7 +593,7 @@ unsafe fn handles<'a, T>(p: *const *const T, n: u32) -> Result<Vec<&'a T>, i32> 
         return Ok(Vec::new());
     }
     if p.is_null() {
-        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL array".into()));
+        return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL array".into()));
     }
     unsafe { slice::from_raw_parts(p, n as usize) }.iter().map(|h| unsafe { obj(*h) }).collect()
 }
@@ -622,7 +623,7 @@ pub unsafe extern "C" fn compushady_device_create_compute(
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let entry_point = if entry_point.is_null() { None } else { Some(unsafe { str_arg(entry_point)? }.to_string()) };
         let workgroup_size = if workgroup_size.is_null() {
             [0; 3]
@@ -670,7 +671,7 @@ pub unsafe extern "C" fn compushady_compute_bind(compute: *const CompushadyCompu
             0 => c.0.bind_cbv(index, &r.0),
             1 => c.0.bind_srv(index, &r.0),
             2 => c.0.bind_uav(index, &r.0),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid binding class {class}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid binding class {class}"))),
         }
         .check()
     })
@@ -694,7 +695,7 @@ unsafe fn shader_out(shader: *mut *mut CompushadyShader, r: cs::Result<cs::Shade
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_compile_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
     guard(|| {
-        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e, tg) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
         unsafe { shader_out(shader, cs::shaders::compile_hlsl(s, e, tg, t)) }
     })
@@ -703,7 +704,7 @@ pub unsafe extern "C" fn compushady_compile_hlsl(source: *const c_char, entry_po
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_compile_wgsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
     guard(|| {
-        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
         unsafe { shader_out(shader, cs::shaders::compile_wgsl(s, e, t)) }
     })
@@ -712,7 +713,7 @@ pub unsafe extern "C" fn compushady_compile_wgsl(source: *const c_char, entry_po
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_compile_glsl(source: *const c_char, entry_point: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
     guard(|| {
-        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
         unsafe { shader_out(shader, cs::shaders::compile_glsl(s, e, t)) }
     })
@@ -796,7 +797,7 @@ pub unsafe extern "C" fn compushady_device_create_swapchain(
     use cs::raw_window_handle::*;
     guard(|| {
         let d = unsafe { obj(device)? };
-        let invalid = |what: &str| set_error(CS_ERROR_VALUE, format!("invalid {what} handle"));
+        let invalid = |what: &str| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid {what} handle"));
         let ptr = |v: usize, what: &str| NonNull::new(v as *mut c_void).ok_or_else(|| invalid(what));
         let (display, window) = match kind {
             CS_WINDOW_WIN32 => (
@@ -827,7 +828,7 @@ pub unsafe extern "C" fn compushady_device_create_swapchain(
                 RawDisplayHandle::Android(AndroidDisplayHandle::new()),
                 RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(ptr(window, "window")?)),
             ),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("unknown window kind {kind}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown window kind {kind}"))),
         };
         let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height };
         // SAFETY: the caller guarantees the handles outlive the swapchain.
@@ -1029,7 +1030,7 @@ pub unsafe extern "C" fn compushady_tlas_build(
         let blases = unsafe { handles(blases, count)? };
         let n = count as usize;
         if n > 0 && (transforms.is_null() || ids.is_null()) {
-            return Err(set_error(CS_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
         }
         let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
         let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
@@ -1072,7 +1073,7 @@ unsafe fn names<'a>(p: *const *const c_char, n: u32) -> Result<Vec<Option<&'a st
         return Ok(Vec::new());
     }
     if p.is_null() {
-        return Err(set_error(CS_ERROR_VALUE, "unexpected NULL name array".into()));
+        return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL name array".into()));
     }
     unsafe { slice::from_raw_parts(p, n as usize) }.iter().map(|s| if s.is_null() { Ok(None) } else { unsafe { str_arg(*s) }.map(Some) }).collect()
 }
@@ -1111,7 +1112,7 @@ pub unsafe extern "C" fn compushady_device_create_raytracer(
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let blob = cs::ShaderBlob { binary_type, code: unsafe { bytes_arg(code, code_len) }.to_vec(), entry_point: None, workgroup_size: [0; 3] };
         let raygen = unsafe { str_arg(raygen)? };
         let miss: Vec<&str> = unsafe { names(miss, miss_count)? }.into_iter().map(|m| m.unwrap_or_default()).collect();
@@ -1188,7 +1189,7 @@ pub unsafe extern "C" fn compushady_raytracer_bind(raytracer: *const CompushadyR
             0 => t.0.bind_cbv(index, &r.0),
             1 => t.0.bind_srv(index, &r.0),
             2 => t.0.bind_uav(index, &r.0),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid binding class {class}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid binding class {class}"))),
         }
         .check()
     })
@@ -1200,7 +1201,7 @@ pub unsafe extern "C" fn compushady_raytracer_bind(raytracer: *const CompushadyR
 pub struct CompushadyRasterizer(cs::Rasterizer);
 
 unsafe fn blob_arg(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char) -> Result<cs::ShaderBlob, i32> {
-    let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(CS_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+    let binary_type = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
     let entry_point = if entry_point.is_null() { None } else { Some(unsafe { str_arg(entry_point)? }.to_string()) };
     Ok(cs::ShaderBlob { binary_type, code: unsafe { bytes_arg(code, code_len) }.to_vec(), entry_point, workgroup_size: [0; 3] })
 }
@@ -1340,7 +1341,7 @@ pub unsafe extern "C" fn compushady_rasterizer_bind(rasterizer: *const Compushad
             0 => t.0.bind_cbv(index, &r.0),
             1 => t.0.bind_srv(index, &r.0),
             2 => t.0.bind_uav(index, &r.0),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid binding class {class}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid binding class {class}"))),
         }
         .check()
     })
@@ -1375,7 +1376,7 @@ unsafe fn reflection_out(out_string: *mut *mut c_char, r: cs::Result<cs::shaders
         }
         None => {
             unsafe { compushady_string_free(ptr) };
-            Err(set_error(CS_ERROR_VALUE, "NULL output pointer".into()))
+            Err(set_error(COMPUSHADY_ERROR_VALUE, "NULL output pointer".into()))
         }
     }
 }
@@ -1424,7 +1425,7 @@ unsafe fn blob_with_size(code: *const u8, code_len: usize, binary_type: u32, ent
 
 /// Create a mesh pipeline from an optional amplification shader (`as_code` NULL: none), a mesh
 /// shader and a pixel shader blob; targets and bindings as `compushady_device_create_rasterizer`. Draw with
-/// `compushady_rasterizer_dispatch_mesh`. CS_ERROR_UNSUPPORTED without mesh shaders.
+/// `compushady_rasterizer_dispatch_mesh`. COMPUSHADY_ERROR_UNSUPPORTED without mesh shaders.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_mesh_rasterizer(
     device: *const CompushadyDevice,
@@ -1515,13 +1516,13 @@ pub struct CompushadyMeshShaderLimits {
     pub indirect_count: u32,
 }
 
-/// Mesh pipeline limits of the device; CS_ERROR_UNSUPPORTED without mesh shaders.
+/// Mesh pipeline limits of the device; COMPUSHADY_ERROR_UNSUPPORTED without mesh shaders.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_mesh_shader_limits(device: *const CompushadyDevice, limits: *mut CompushadyMeshShaderLimits) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let l = d.0.mesh_shader_limits().ok_or_else(|| set_error(CS_ERROR_UNSUPPORTED, format!("mesh shaders on {}", d.0.info().name)))?;
-        let out = unsafe { limits.as_mut() }.ok_or_else(|| set_error(CS_ERROR_VALUE, "limits is NULL".into()))?;
+        let l = d.0.mesh_shader_limits().ok_or_else(|| set_error(COMPUSHADY_ERROR_UNSUPPORTED, format!("mesh shaders on {}", d.0.info().name)))?;
+        let out = unsafe { limits.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "limits is NULL".into()))?;
         *out = CompushadyMeshShaderLimits {
             max_threads_per_group: l.max_threads_per_group,
             max_output_vertices: l.max_output_vertices,
@@ -1629,7 +1630,7 @@ pub unsafe extern "C" fn compushady_resource_mip_layout(resource: *const Compush
     guard(|| {
         let r = unsafe { obj(resource)? };
         if mip >= r.0.mips() {
-            return Err(set_error(CS_ERROR_VALUE, format!("invalid mip level {mip} (the resource has {})", r.0.mips())));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid mip level {mip} (the resource has {})", r.0.mips())));
         }
         unsafe {
             if let Some(p) = row_pitch.as_mut() {
@@ -1675,7 +1676,7 @@ pub unsafe extern "C" fn compushady_resource_bind_tiles(
         let r = unsafe { obj(resource)? };
         let n = count as usize;
         if n > 0 && (xs.is_null() || ys.is_null() || zs.is_null() || slices.is_null() || heaps.is_null() || offsets.is_null()) {
-            return Err(set_error(CS_ERROR_VALUE, "unexpected NULL tile array".into()));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL tile array".into()));
         }
         let at = |p: *const u32, i: usize| unsafe { *p.add(i) };
         let mut tiles = Vec::with_capacity(n);
@@ -1725,10 +1726,10 @@ pub unsafe extern "C" fn compushady_descriptor_heap_add(heap: *const CompushadyD
             0 => h.0.add_cbv(&r.0),
             1 => h.0.add_srv(&r.0),
             2 => h.0.add_uav(&r.0),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid descriptor class {class}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid descriptor class {class}"))),
         }
         .check()?;
-        unsafe { *index.as_mut().ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL index".into()))? = i };
+        unsafe { *index.as_mut().ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL index".into()))? = i };
         Ok(())
     })
 }
@@ -1738,7 +1739,7 @@ pub unsafe extern "C" fn compushady_descriptor_heap_add_sampler(heap: *const Com
     guard(|| {
         let (h, s) = unsafe { (obj(heap)?, obj(sampler)?) };
         let i = h.0.add_sampler(&s.0).check()?;
-        unsafe { *index.as_mut().ok_or_else(|| set_error(CS_ERROR_VALUE, "NULL index".into()))? = i };
+        unsafe { *index.as_mut().ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL index".into()))? = i };
         Ok(())
     })
 }
@@ -1752,7 +1753,7 @@ pub unsafe extern "C" fn compushady_descriptor_heap_set(heap: *const CompushadyD
             0 => h.0.set_cbv(index, &r.0),
             1 => h.0.set_srv(index, &r.0),
             2 => h.0.set_uav(index, &r.0),
-            _ => return Err(set_error(CS_ERROR_VALUE, format!("invalid descriptor class {class}"))),
+            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid descriptor class {class}"))),
         }
         .check()
     })
@@ -1806,7 +1807,7 @@ unsafe fn with_list<R>(list: *mut CompushadyCommandList, f: impl FnOnce(&mut cs:
     let mut guard = l.0.lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_mut() {
         Some(list) => f(list),
-        None => Err(set_error(CS_ERROR_VALUE, "the command list was already submitted".into())),
+        None => Err(set_error(COMPUSHADY_ERROR_VALUE, "the command list was already submitted".into())),
     }
 }
 
@@ -2015,9 +2016,9 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas(
     guard(|| {
         let t = unsafe { obj(tlas)? };
         let n = count;
-        let blases = unsafe { handles(blases, u32::try_from(n).map_err(|_| set_error(CS_ERROR_VALUE, "too many instances".into()))?)? };
+        let blases = unsafe { handles(blases, u32::try_from(n).map_err(|_| set_error(COMPUSHADY_ERROR_VALUE, "too many instances".into()))?)? };
         if n > 0 && (transforms.is_null() || ids.is_null()) {
-            return Err(set_error(CS_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
         }
         let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
         let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
@@ -2045,7 +2046,7 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_command_list_barrier(list: *mut CompushadyCommandList, resources: *const *const CompushadyResource, count: usize) -> i32 {
     guard(|| {
-        let rs = unsafe { handles(resources, u32::try_from(count).map_err(|_| set_error(CS_ERROR_VALUE, "too many resources".into()))?)? };
+        let rs = unsafe { handles(resources, u32::try_from(count).map_err(|_| set_error(COMPUSHADY_ERROR_VALUE, "too many resources".into()))?)? };
         let rs: Vec<&cs::Resource> = rs.into_iter().map(|r| &r.0).collect();
         unsafe { with_list(list, |l| l.barrier(&rs).check()) }
     })
@@ -2059,7 +2060,7 @@ pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevic
         let d = unsafe { obj(device)? };
         let taken = unsafe { obj(list as *const CompushadyCommandList)? }.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(l) = taken else {
-            return Err(set_error(CS_ERROR_VALUE, "the command list was already submitted".into()));
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "the command list was already submitted".into()));
         };
         let f = d.0.submit(l).check()?;
         unsafe { out(fence, CompushadyFence(f)) }
