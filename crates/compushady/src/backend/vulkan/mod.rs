@@ -987,6 +987,9 @@ impl DeviceImpl for VulkanDevice {
     fn needs_texture_init(&self) -> bool {
         true
     }
+    fn draw_indirect_count(&self) -> bool {
+        self.logical().is_ok_and(|l| l.draw_indirect_count.is_some())
+    }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
     }

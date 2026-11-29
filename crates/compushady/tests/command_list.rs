@@ -806,6 +806,38 @@ fn indirect_arguments_also_bound_as_cbv_and_srv() {
     }
 }
 
+/// A feature the device lacks (an indirect draw count on wgpu and Metal) is refused when it is
+/// recorded, before the list changes: the list stays usable.
+#[test]
+fn an_unsupported_feature_leaves_the_list_usable() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let backend = device.backend();
+        let target = device.create_texture(TextureDesc::d2(64, 32, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device
+            .create_rasterizer(&shaders::hlsl(TRIANGLE, "vs", "vs_6_0"), &shaders::hlsl(TRIANGLE, "ps", "ps_6_0"), RasterizerDesc { rtv: &[&target], push_size: 32, ..Default::default() })
+            .unwrap();
+        let args = gpu_u32(&device, &[3, 1, 0, 0]);
+        let count = gpu_u32(&device, &[1]);
+        let buf = gpu_u32(&device, &[0; 64]);
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        match list.draw_indirect(&r, DrawIndirect { count: Some((&count, 0)), ..DrawIndirect::new(&args, 0) }, &push([1.0, 0.0, 0.0, 1.0], 0.5)) {
+            Err(Error::Unsupported(m)) => eprintln!("{backend:?}: {m}"),
+            other => other.unwrap(),
+        }
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &buf), vec![1; 64], "{backend:?}");
+        no_hazards(&device);
+    }
+}
+
 /// Upload and Readback buffers have fixed states: a copy within one is refused.
 #[test]
 fn copy_within_an_upload_or_readback_buffer_is_refused() {

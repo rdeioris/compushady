@@ -371,7 +371,11 @@ impl Rasterizer {
     pub(crate) fn check_draw_indirect(&self, indirect: &DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         self.check_vertex()?;
         self.check_push(push)?;
-        indirect.validate()
+        indirect.validate()?;
+        if indirect.count.is_some() && !self.device.inner.draw_indirect_count() {
+            return Err(Error::Unsupported(format!("indirect draw counts on this {} device", self.device.backend().name())));
+        }
+        Ok(())
     }
 
     /// Queue a mesh dispatch without waiting.

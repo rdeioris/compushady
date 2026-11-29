@@ -481,6 +481,10 @@ impl DeviceImpl for D3d12Device {
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
         Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
     }
+    /// ExecuteIndirect always takes a count buffer.
+    fn draw_indirect_count(&self) -> bool {
+        true
+    }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         // Fixed by the D3D12 mesh shader spec.
         self.logical().ok().filter(|l| l.mesh_shader).map(|_| crate::MeshShaderLimits {

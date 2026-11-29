@@ -146,6 +146,10 @@ pub trait DeviceImpl: Send + Sync {
     fn needs_texture_init(&self) -> bool {
         false
     }
+    /// Indirect draws can take their draw count from a GPU buffer (`DrawIndirect::count`).
+    fn draw_indirect_count(&self) -> bool {
+        false
+    }
 }
 
 /// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).

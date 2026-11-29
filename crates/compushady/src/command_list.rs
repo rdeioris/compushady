@@ -283,6 +283,10 @@ impl CommandList {
     pub fn dispatch_rays(&mut self, rt: &RayTracer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&rt.device)?;
+        // Feature checks before the tracker moves: a backend refusal would poison the list.
+        if !self.device.capabilities().raytracing_pipeline {
+            return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
+        }
         rt.check_push(push)?;
         let (bindings, table) = rt.snapshot();
         let mut uses = Vec::new();
@@ -434,6 +438,9 @@ impl CommandList {
     pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>]) -> Result<()> {
         self.usable()?;
         self.check_device(&tlas.device)?;
+        if !self.device.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
         for i in instances {
             self.check_device(&i.blas.device)?;
         }
