@@ -141,6 +141,18 @@ fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
     heap.as_any().downcast_ref::<VulkanHeap>().ok_or_else(|| Error::Value("Expected a vulkan Heap object".into()))
 }
 
+/// The attachment usage of a new texture: depth target for depth formats, colour target for
+/// non-sparse 1D/2D textures of formats that support it.
+fn attachment_usage(desc: &TextureDesc, features: vk::FormatFeatureFlags) -> vk::ImageUsageFlags {
+    if desc.format.is_depth() {
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+    } else if !desc.sparse && desc.dimension != TextureDimension::D3 && features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+    } else {
+        vk::ImageUsageFlags::empty()
+    }
+}
+
 fn texture_error(dim: TextureDimension, msg: String) -> Error {
     match dim {
         TextureDimension::D1 => Error::Texture1D(msg),
@@ -275,15 +287,10 @@ impl VulkanResource {
         };
         let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
         let features = logical.format_features(format);
-        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        if desc.format.is_depth() {
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | attachment_usage(desc, features);
+        if !desc.format.is_depth() {
             // Depth textures: depth targets and SRVs (no storage).
-            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        } else {
             usage |= vk::ImageUsageFlags::STORAGE;
-            if !desc.sparse && desc.dimension != TextureDimension::D3 && features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-                usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-            }
         }
         let mut info = vk::ImageCreateInfo::default()
             .image_type(image_type)
@@ -590,6 +597,13 @@ impl ResourceImpl for VulkanResource {
 
     fn is_view(&self) -> bool {
         self.view_of.is_some()
+    }
+
+    fn can_be_target(&self) -> bool {
+        match (self.info.texture, &self.kind) {
+            (Some(t), Kind::Image { format, .. }) => !attachment_usage(&t, self.logical.format_features(*format)).is_empty(),
+            _ => false,
+        }
     }
 
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {

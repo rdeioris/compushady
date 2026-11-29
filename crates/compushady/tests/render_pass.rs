@@ -201,6 +201,12 @@ fn value<T>(r: Result<T>) -> bool {
 #[test]
 fn pass_rules() {
     for device in list_devices() {
+        if !device.capabilities().rasterizer {
+            let mut list = device.create_command_list().unwrap();
+            let t = target(&device);
+            assert!(matches!(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load)], depth: None }), Err(Error::Unsupported(_))));
+            continue;
+        }
         let backend = device.backend();
         let t = target(&device);
         let small = device.create_texture(TextureDesc::d2(8, 8, RGBA)).unwrap();
@@ -217,13 +223,24 @@ fn pass_rules() {
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load), color(&small, Load::Load)], depth: None })), "{backend:?}: two sizes");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&d, Load::Load)], depth: None })), "{backend:?}: depth as colour");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Load, store: true }) })), "{backend:?}: colour as depth");
-        if let Ok(mips) = device.create_texture(TextureDesc { mips: 2, ..TextureDesc::d2(16, 16, RGBA) })
-            && let Ok(mip1) = mips.mip_view(1)
-        {
-            // A mip view has its level's size.
-            assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&mip1, Load::Load), color(&t, Load::Load)], depth: None })), "{backend:?}: mip 1 is 8 x 8");
-            let mut other = device.create_command_list().unwrap();
-            other.begin_render(&RenderPassDesc { color: &[color(&mip1, Load::Load), color(&small, Load::Load)], depth: None }).unwrap();
+        let mips = device.create_texture(TextureDesc { mips: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
+        match mips.mip_view(1) {
+            Ok(mip1) => {
+                // A mip view has its level's size.
+                assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&mip1, Load::Load), color(&t, Load::Load)], depth: None })), "{backend:?}: mip 1 is 8 x 8");
+                let mut other = device.create_command_list().unwrap();
+                other.begin_render(&RenderPassDesc { color: &[color(&mip1, Load::Load), color(&small, Load::Load)], depth: None }).unwrap();
+            }
+            Err(e) => println!("{backend:?}: mip views skipped ({e:?})"),
+        }
+        let array = device.create_texture(TextureDesc { slices: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&array, Load::Load)], depth: None })), "{backend:?}: an array target");
+        if device.capabilities().sparse {
+            // Sparse textures are never attachments.
+            let sparse = device.create_texture(TextureDesc { sparse: true, ..TextureDesc::d2(256, 256, RGBA) }).unwrap();
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&sparse, Load::Load)], depth: None })), "{backend:?}: a sparse target");
+        } else {
+            println!("{backend:?}: sparse targets skipped (no sparse resources)");
         }
 
         list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Clear(BLACK))], depth: Some(DepthTarget { view: &d, load: Load::Clear(1.0), store: true }) }).unwrap();
@@ -242,17 +259,21 @@ fn pass_rules() {
             let cs = shaders::hlsl("RWStructuredBuffer<uint> b : register(u0); [numthreads(1,1,1)] void main() { b[0] = 1; }", "main", "cs_6_0");
             let compute = device.create_compute(&cs, ComputeDesc { uav: &[&b], ..Default::default() }).unwrap();
             assert!(value(list.dispatch(&compute, 1, 1, 1, &[])), "{backend:?}: dispatch in a pass");
-            if device.capabilities().rasterizer {
+            {
                 // A pipeline with baked targets: its formats (RGBA, no depth) are not the pass's.
                 let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
                 let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
-                let r = match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&small], srv: &[&a], push_size: 48, ..Default::default() }) {
-                    Err(Error::Unsupported(_)) => continue,
-                    other => other.unwrap(),
-                };
-                assert!(value(list.draw(&r, 3, 1, 0, 0, &solid(RED))), "{backend:?}: format mismatch");
-                assert!(value(list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED))), "{backend:?}: format mismatch, indexed");
+                match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&small], srv: &[&a], push_size: 48, ..Default::default() }) {
+                    Err(Error::Unsupported(e)) => println!("{backend:?}: format mismatch skipped ({e})"),
+                    r => {
+                        let r = r.unwrap();
+                        assert!(value(list.draw(&r, 3, 1, 0, 0, &solid(RED))), "{backend:?}: format mismatch");
+                        assert!(value(list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED))), "{backend:?}: format mismatch, indexed");
+                    }
+                }
             }
+        } else {
+            println!("{backend:?}: shader checks skipped (no DXC)");
         }
         assert!(value(device.submit(list)), "{backend:?}: submit with an open pass");
     }

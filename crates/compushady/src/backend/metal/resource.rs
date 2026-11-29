@@ -301,6 +301,10 @@ impl ResourceImpl for MetalResource {
         Ok(())
     }
 
+    fn can_be_target(&self) -> bool {
+        self.info.texture.is_some() && self.texture.as_ref().is_some_and(|t| t.usage().contains(MTLTextureUsage::RenderTarget))
+    }
+
     fn is_view(&self) -> bool {
         self.view_of.is_some()
     }

@@ -376,6 +376,8 @@ impl CommandList {
         }
         let (bindings, table) = r.snapshot();
         let mut uses = Vec::new();
+        // These register their resources before `add_uses` decides: a refused draw leaves map
+        // entries (and kept mip views) behind, which `resolve` simply never looks up.
         self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
         if let Some((args, count)) = indirect {
             self.indirect_uses(&mut uses, args, count)?;
@@ -414,7 +416,7 @@ impl CommandList {
     pub fn draw_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
-        r.check_draw_indirect(&indirect, push)?;
+        r.check_draw_indirect(&indirect, push, crate::DRAW_INDIRECT_ARGS_SIZE)?;
         if self.pass.is_some() {
             return self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndirect {
                 pipeline,
@@ -529,6 +531,10 @@ impl CommandList {
                 format!("{:?} is a depth format: use it as the depth target", tex.format)
             }));
         }
+        let texture = t.backend_impl().view_of().map_or(t.backend_impl(), |(parent, _)| parent);
+        if !texture.can_be_target() {
+            return Err(Error::Value(format!("this {:?} texture cannot be a render pass target (sparse, or a format without attachment support)", tex.format)));
+        }
         // A mip view's info describes its level.
         let s = (t.info().width(), t.info().height());
         if *size.get_or_insert(s) != s {
@@ -546,6 +552,10 @@ impl CommandList {
     pub fn begin_render(&mut self, desc: &RenderPassDesc<'_>) -> Result<()> {
         self.usable()?;
         self.not_in_pass("begin_render")?;
+        // Before anything reaches the backend: a refusal there would poison the list.
+        if !self.device.capabilities().rasterizer {
+            return Err(Error::Unsupported(format!("render passes on the {} backend", self.device.backend().name())));
+        }
         if desc.color.len() > 8 {
             return Err(Error::Value(format!("at most 8 colour targets ({} given)", desc.color.len())));
         }
@@ -618,8 +628,11 @@ impl CommandList {
     pub fn set_viewport(&mut self, v: Viewport) -> Result<()> {
         self.usable()?;
         let pass = self.open_pass("set_viewport")?;
-        if !(v.width > 0.0 && v.height > 0.0) || !(0.0 <= v.min_depth && v.min_depth <= v.max_depth && v.max_depth <= 1.0) {
-            return Err(Error::Value(format!("invalid viewport {v:?}: positive size, 0 <= min_depth <= max_depth <= 1")));
+        // D3D12_VIEWPORT_BOUNDS_MIN/MAX; Vulkan's viewportBoundsRange is at least as wide.
+        let bounded = |f: f32| f.is_finite() && (-32768.0..=32767.0).contains(&f);
+        let inside = v.width.is_finite() && v.height.is_finite() && [v.x, v.y, v.x + v.width, v.y + v.height].into_iter().all(bounded);
+        if !inside || !(v.width > 0.0 && v.height > 0.0) || !(0.0 <= v.min_depth && v.min_depth <= v.max_depth && v.max_depth <= 1.0) {
+            return Err(Error::Value(format!("invalid viewport {v:?}: positive size, corners within [-32768, 32767], 0 <= min_depth <= max_depth <= 1")));
         }
         pass.commands.push(PassCommand::SetViewport(v));
         Ok(())
@@ -691,7 +704,7 @@ impl CommandList {
         if index.is_none() {
             return Err(Error::Value("draw_indexed_indirect needs set_index_buffer first (in this pass)".into()));
         }
-        r.check_draw_indexed_indirect(&indirect, push)?;
+        r.check_draw_indirect(&indirect, push, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
         self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndexedIndirect {
             pipeline,
             bindings,
@@ -879,6 +892,8 @@ mod tests {
         ops: Vec<&'static str>,
         /// `untracked` of the last `BeginRender`.
         untracked: Option<bool>,
+        /// The device reports no graphics pipelines.
+        no_rasterizer: bool,
         full_barriers: usize,
         /// `full` of each submit.
         submits: Vec<bool>,
@@ -934,6 +949,9 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+        fn can_be_target(&self) -> bool {
+            self.0.texture.is_some_and(|t| !t.sparse)
+        }
         fn info(&self) -> &ResourceInfo {
             &self.0
         }
@@ -980,7 +998,7 @@ mod tests {
             &self.info
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities { rasterizer: true, bindless: true, ..Default::default() }
+            Capabilities { rasterizer: !self.log.lock().unwrap().no_rasterizer, bindless: true, ..Default::default() }
         }
         fn shader_binary_type(&self) -> ShaderBinaryType {
             ShaderBinaryType::Spirv
@@ -1250,5 +1268,79 @@ mod tests {
         list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false }) }).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None })), "nested");
         list.end_render().unwrap();
+    }
+
+    #[test]
+    fn targets_must_support_attachments() {
+        let (device, _) = fake(None);
+        let sparse = device.create_texture(TextureDesc { sparse: true, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
+        let array = device.create_texture(TextureDesc { slices: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&sparse)], depth: None })), "sparse");
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&array)], depth: None })), "array");
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn a_device_without_rasterizers_has_no_passes() {
+        let (device, log) = fake(None);
+        let t = texture(&device);
+        log.lock().unwrap().no_rasterizer = true;
+        let mut list = device.create_command_list().unwrap();
+        assert!(matches!(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None }), Err(Error::Unsupported(_))));
+        // Refused before the pass opened: the list is usable and empty.
+        device.submit(list).unwrap();
+        assert!(ops(&log).is_empty());
+    }
+
+    #[test]
+    fn indexed_indirect_draws_take_20_byte_arguments() {
+        let (device, log) = fake(None);
+        let (args, ib) = (buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 0);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        assert!(value(list.draw_indexed_indirect(&r, DrawIndirect::multi(&args, 0, 1, 20), &[])), "no index buffer");
+        list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
+        assert!(value(list.set_index_buffer(&ib, 260, IndexFormat::U32)), "offset past the end");
+        assert!(value(list.draw_indexed_indirect(&r, DrawIndirect::new(&args, 0), &[])), "stride 16");
+        list.draw_indexed_indirect(&r, DrawIndirect::multi(&args, 0, 2, 20), &[]).unwrap();
+        // Overflowing ranges are refused, not wrapped.
+        assert!(value(list.draw_indexed_indirect(&r, DrawIndirect::multi(&args, u64::MAX - 3, 1, 20), &[])), "offset overflow");
+        assert!(value(list.draw_indirect(&r, DrawIndirect::new(&args, u64::MAX - 3), &[])), "offset overflow, not indexed");
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
+        assert!(ops(&log).contains(&"other"), "DrawIndexedIndirect reached the backend");
+    }
+
+    #[test]
+    fn viewports_must_be_finite_and_bounded() {
+        let (device, _) = fake(None);
+        let t = texture(&device);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        let v = Viewport { x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 };
+        list.set_viewport(v).unwrap();
+        list.set_viewport(Viewport { x: -32768.0, width: 65535.0, ..v }).unwrap();
+        assert!(value(list.set_viewport(Viewport { x: f32::NAN, ..v })));
+        assert!(value(list.set_viewport(Viewport { width: f32::INFINITY, ..v })));
+        assert!(value(list.set_viewport(Viewport { x: -40000.0, ..v })));
+        assert!(value(list.set_viewport(Viewport { y: 32760.0, height: 16.0, ..v })));
+        list.end_render().unwrap();
+    }
+
+    #[test]
+    fn a_baked_pipeline_in_a_pass_does_not_use_its_baked_targets() {
+        let (device, _) = fake(None);
+        let (t, baked) = (texture(&device), texture(&device));
+        let r = device.create_rasterizer(&blob(), &blob(), RasterizerDesc { rtv: &[&baked], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        let keys: Vec<ResourceKey> = list.pass.as_ref().unwrap().uses().iter().map(|u| u.key).collect();
+        assert_eq!(keys, [resource_key(t.backend_impl())]);
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
     }
 }

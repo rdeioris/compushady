@@ -719,6 +719,10 @@ impl ResourceImpl for WgpuResource {
         self.view_of.is_some()
     }
 
+    fn can_be_target(&self) -> bool {
+        matches!(&self.kind, Kind::Texture { texture, .. } if texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+    }
+
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
         self.view_of.as_ref().map(|(mip, texture)| (texture, *mip))
     }

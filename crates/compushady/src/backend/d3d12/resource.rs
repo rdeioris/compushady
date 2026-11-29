@@ -455,6 +455,11 @@ impl ResourceImpl for D3d12Resource {
         self.mip.is_some()
     }
 
+    fn can_be_target(&self) -> bool {
+        let flags = unsafe { self.resource.GetDesc() }.Flags;
+        self.info.texture.is_some() && (flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)) != 0
+    }
+
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
         self.mip.as_ref().map(|(mip, texture)| (texture, *mip))
     }

@@ -478,6 +478,11 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn is_acceleration_structure(&self) -> bool {
         false
     }
+    /// A texture created as a colour or depth attachment (render pass target). The core asks
+    /// the texture itself, never a mip view.
+    fn can_be_target(&self) -> bool {
+        false
+    }
 }
 
 pub trait HeapImpl: Any + Send + Sync {

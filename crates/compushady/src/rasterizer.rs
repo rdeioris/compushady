@@ -97,9 +97,6 @@ impl<'a> DrawIndirect<'a> {
         Self { args, offset, draw_count, stride, count: None }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
-        validate_indirect(self.args, self.offset, self.draw_count, self.stride, self.count, DRAW_INDIRECT_ARGS_SIZE)
-    }
 }
 
 fn validate_indirect(args: &Resource, offset: u64, draw_count: u32, stride: u32, count: Option<(&Resource, u64)>, size: u32) -> Result<()> {
@@ -110,13 +107,16 @@ fn validate_indirect(args: &Resource, offset: u64, draw_count: u32, stride: u32,
         return Err(Error::Value(format!("invalid indirect offset ({offset}) or stride ({stride}): multiples of 4, stride at least {size}")));
     }
     if draw_count > 0 {
-        let end = offset + stride as u64 * (draw_count as u64 - 1) + size as u64;
+        let end = (stride as u64 * (draw_count as u64 - 1)).checked_add(size as u64).and_then(|n| n.checked_add(offset));
+        let Some(end) = end else {
+            return Err(Error::Value(format!("{draw_count} indirect draws from offset {offset} overflow the buffer range")));
+        };
         if end > args.size() {
             return Err(Error::Value(format!("{draw_count} indirect draws from offset {offset} need {end} bytes, the buffer has {}", args.size())));
         }
     }
     if let Some((count, offset)) = count {
-        if !count.info().is_buffer() || offset % 4 != 0 || offset + 4 > count.size() {
+        if !count.info().is_buffer() || offset % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > count.size()) {
             return Err(Error::Value("invalid draw count buffer or offset".into()));
         }
     }
@@ -370,22 +370,12 @@ impl Rasterizer {
         Ok(())
     }
 
-    /// Validate indirect draws (one-shot and command list).
-    pub(crate) fn check_draw_indirect(&self, indirect: &DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+    /// Validate indirect draws of `size`-byte arguments (`DRAW_INDIRECT_ARGS_SIZE`, or
+    /// `DRAW_INDEXED_INDIRECT_ARGS_SIZE` for indexed draws).
+    pub(crate) fn check_draw_indirect(&self, indirect: &DrawIndirect<'_>, push: &[u8], size: u32) -> Result<()> {
         self.check_vertex()?;
         self.check_push(push)?;
-        indirect.validate()?;
-        if indirect.count.is_some() && !self.device.inner.draw_indirect_count() {
-            return Err(Error::Unsupported(format!("indirect draw counts on this {} device", self.device.backend().name())));
-        }
-        Ok(())
-    }
-
-    /// Validate indexed indirect draws (command lists): 20-byte arguments.
-    pub(crate) fn check_draw_indexed_indirect(&self, indirect: &DrawIndirect<'_>, push: &[u8]) -> Result<()> {
-        self.check_vertex()?;
-        self.check_push(push)?;
-        validate_indirect(indirect.args, indirect.offset, indirect.draw_count, indirect.stride, indirect.count, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
+        validate_indirect(indirect.args, indirect.offset, indirect.draw_count, indirect.stride, indirect.count, size)?;
         if indirect.count.is_some() && !self.device.inner.draw_indirect_count() {
             return Err(Error::Unsupported(format!("indirect draw counts on this {} device", self.device.backend().name())));
         }
