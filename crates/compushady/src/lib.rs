@@ -261,7 +261,7 @@ impl Device {
         if self.inner.needs_texture_init() {
             let mut list = self.create_command_list()?;
             list.init_texture(&texture)?;
-            self.submit(list)?.wait()?;
+            Device::finish(self.submit(list)?)?;
         }
         Ok(texture)
     }
@@ -443,7 +443,6 @@ impl<'a> TlasInstance<'a> {
 pub struct Tlas {
     resource: Resource,
     max_instances: u32,
-    device: Device,
 }
 
 impl Tlas {
@@ -457,7 +456,7 @@ impl Tlas {
     }
 
     pub fn build(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
-        Device::finish(self.device.one_shot(|l| l.build_tlas(self, instances))?)
+        Device::finish(self.resource.device.one_shot(|l| l.build_tlas(self, instances))?)
     }
 
     /// Check `instances` and convert them for the backend (one-shot and command list builds).
@@ -489,7 +488,7 @@ impl Device {
         if max_instances == 0 {
             return Err(Error::Value("a TLAS needs room for at least one instance".into()));
         }
-        Ok(Tlas { resource: self.new_resource(self.inner.create_tlas(max_instances)?, None), max_instances, device: self.clone() })
+        Ok(Tlas { resource: self.new_resource(self.inner.create_tlas(max_instances)?, None), max_instances })
     }
 }
 
@@ -939,6 +938,9 @@ impl Compute {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        if self.heap.is_some() {
+            return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
+        }
         // Under the table lock, so that a snapshot sees the backend and the table agree.
         let mut table = self.bindings.lock().unwrap();
         self.inner.bind(class, index, &r.inner)?;
@@ -946,4 +948,3 @@ impl Compute {
         Ok(())
     }
 }
-

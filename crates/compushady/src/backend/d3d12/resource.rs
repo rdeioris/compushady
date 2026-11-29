@@ -440,7 +440,6 @@ impl ResourceImpl for D3d12Resource {
         })
     }
 
-
     fn tiles(&self) -> TileInfo {
         self.tiles
     }

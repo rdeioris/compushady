@@ -24,7 +24,6 @@ use super::Gpu;
 use super::command_list::Residency;
 use super::resource::MetalResource;
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
-use crate::copy::ResolvedCopy;
 use crate::types::*;
 use crate::{Error, Result};
 

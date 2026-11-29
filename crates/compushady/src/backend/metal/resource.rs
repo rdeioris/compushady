@@ -298,7 +298,6 @@ impl ResourceImpl for MetalResource {
         Ok(())
     }
 
-
     fn is_view(&self) -> bool {
         self.view_of.is_some()
     }

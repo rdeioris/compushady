@@ -440,7 +440,7 @@ impl CommandList {
     /// Rebuild `tlas` from `instances`.
     pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>]) -> Result<()> {
         self.usable()?;
-        self.check_device(&tlas.device)?;
+        self.check_device(&tlas.resource.device)?;
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
@@ -680,7 +680,8 @@ mod tests {
         let compute = bindless_compute(&device);
         let mut list = device.create_command_list().unwrap();
         assert_eq!(list.copy(&a, &b, &CopyRegion::default()), Err(Error::Backend("fake record failure".into())));
-        // Without poisoning, this dispatch would be recorded with no full barrier at all.
+        // The tracker counted the failed copy but the backend never recorded it: without
+        // poisoning, later operations would get barriers for work that is not in the list.
         assert!(is_poisoned(list.dispatch(&compute, 1, 1, 1, &[])));
         assert!(is_poisoned(list.copy(&a, &b, &CopyRegion::default())));
         assert!(is_poisoned(list.barrier(&[&a])));

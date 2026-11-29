@@ -735,7 +735,6 @@ impl ResourceImpl for WgpuResource {
             _ => super::read_now(self, offset, len),
         }
     }
-
 }
 
 /// A pending `map_async` read (browsers).

@@ -188,7 +188,6 @@ export interface RasterizerOptions extends ComputeOptions {
   ccw?: boolean;
 }
 
-/** A graphics pipeline: triangle lists, no vertex buffers, back faces culled, y-up clip space. */
 /**
  * Many operations recorded, then submitted as one unit; compushady inserts the barriers between
  * them. Each command uses the resources its pipeline is bound to when it is recorded. The list
@@ -209,6 +208,7 @@ export declare class CommandList {
   submit(): Promise<void>;
 }
 
+/** A graphics pipeline: triangle lists, no vertex buffers, back faces culled, y-up clip space. */
 export declare class Rasterizer {
   constructor(vs: Shader, ps: Shader, options?: RasterizerOptions);
   readonly device: Device;
