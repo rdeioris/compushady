@@ -209,6 +209,9 @@ impl RayTracer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        if self.heap.is_some() {
+            return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
+        }
         // Under the table lock, so that a snapshot sees the backend and the table agree.
         let mut table = self.bindings.lock().unwrap();
         self.inner.bind(class, index, r.backend_impl())?;
