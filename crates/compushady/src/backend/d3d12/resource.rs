@@ -85,9 +85,14 @@ pub(crate) fn weak(r: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
 
 /// Whether `format` can be a render target on this device.
 fn supports_render_target(logical: &Logical, format: DXGI_FORMAT) -> bool {
+    (format_support1(logical, format) & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) != 0
+}
+
+/// The `D3D12_FORMAT_SUPPORT1` bits of `format` (0 if the device does not know it).
+pub(crate) fn format_support1(logical: &Logical, format: DXGI_FORMAT) -> i32 {
     let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     let ok = unsafe { logical.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut data as *mut _ as *mut _, std::mem::size_of_val(&data) as u32) };
-    ok.is_ok() && (data.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) != 0
+    if ok.is_ok() { data.Support1.0 } else { 0 }
 }
 
 /// Transition `resource` (all subresources) between two states.

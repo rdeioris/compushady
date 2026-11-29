@@ -126,6 +126,11 @@ impl Logical {
         self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, stride)
     }
 
+    /// The command signature of indexed indirect draws `stride` bytes apart (created once).
+    pub(crate) fn draw_indexed_signature(&self, stride: u32) -> Result<ID3D12CommandSignature> {
+        self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, stride)
+    }
+
     /// The command signature of indirect mesh dispatches `stride` bytes apart (created once).
     pub(crate) fn dispatch_mesh_signature(&self, stride: u32) -> Result<ID3D12CommandSignature> {
         self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, stride)
@@ -458,7 +463,8 @@ impl DeviceImpl for D3d12Device {
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
-            dual_source_blending: false,
+            // Every D3D12 device blends with a second pixel shader output (on target 0).
+            dual_source_blending: true,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -480,7 +486,6 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(compute::D3d12Compute::new(self.logical()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
-        crate::backend::require_legacy(desc)?;
         Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
     }
     /// ExecuteIndirect always takes a count buffer.
@@ -506,7 +511,6 @@ impl DeviceImpl for D3d12Device {
         ps: &ShaderBlob,
         desc: &RasterizerDescImpl<'_>,
     ) -> Result<Arc<dyn RasterizerImpl>> {
-        crate::backend::require_legacy(desc)?;
         let logical = self.logical()?;
         if !logical.mesh_shader {
             return Err(Error::Unsupported("mesh shaders on this D3D12 device".into()));

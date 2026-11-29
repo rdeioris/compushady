@@ -28,13 +28,20 @@
 //! after it (whatever it promoted them to decays), so the barriers that follow start from a
 //! known state. Each segment has its own prefix, from COMMON to the state the segment starts
 //! from (in the first one, buffers excepted), and the submit-time fix-ups go in the first one.
+//!
+//! A render pass is `OMSetRenderTargets` and its dynamic state, set at `BeginRender` and used by
+//! every draw of the pass. A segment never ends inside a pass (a new list would lose all of
+//! that): a pass with a heap or bindless draw (`RenderPassImpl::untracked`, which the core
+//! fences as a whole) is a segment of its own, as one such operation is outside a pass.
 
 use std::any::Any;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
 use windows::core::{IUnknown, Interface};
 
 use super::compute::{Bound, D3d12BindingVersion, D3d12Compute};
@@ -43,6 +50,7 @@ use super::resource::{D3d12Resource, weak};
 use super::{D3d12Fence, ListPair, Logical};
 use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
+use crate::render_pass::Load;
 use crate::tracker::{Access, State, Sub};
 use crate::types::HeapType;
 use crate::{Error, Result};
@@ -97,6 +105,44 @@ impl Decaying {
     }
 }
 
+/// CPU-only RTV or DSV descriptors for the targets of a list's passes. `OMSetRenderTargets` and
+/// the clears read them as they are recorded; a full heap is replaced by one twice its size.
+struct TargetHeap {
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    heap: Option<ID3D12DescriptorHeap>,
+    capacity: u32,
+    next: u32,
+    increment: usize,
+}
+
+impl TargetHeap {
+    /// Created on the first pass, with `capacity` descriptors.
+    fn new(kind: D3D12_DESCRIPTOR_HEAP_TYPE, capacity: u32) -> Self {
+        Self { kind, heap: None, capacity, next: 0, increment: 0 }
+    }
+
+    /// A free descriptor; a replaced heap goes to `keep` (freed with the list's fence).
+    fn alloc(&mut self, logical: &Logical, keep: &mut Vec<IUnknown>) -> Result<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if self.heap.is_none() || self.next == self.capacity {
+            let capacity = if self.heap.is_some() { self.capacity * 2 } else { self.capacity };
+            let heap: ID3D12DescriptorHeap = unsafe {
+                logical.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: self.kind, NumDescriptors: capacity, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 })
+            }
+            .map_err(super::hr("Unable to create a render target descriptor heap"))?;
+            if let Some(old) = self.heap.replace(heap) {
+                keep.push(unknown(&old)?);
+            }
+            self.capacity = capacity;
+            self.next = 0;
+            self.increment = unsafe { logical.device.GetDescriptorHandleIncrementSize(self.kind) } as usize;
+        }
+        let start = unsafe { self.heap.as_ref().unwrap().GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + self.next as usize * self.increment };
+        self.next += 1;
+        Ok(handle)
+    }
+}
+
 /// A segment of a list closed by a heap or bindless operation (see the module comment).
 struct Segment {
     list: ListPair,
@@ -126,6 +172,14 @@ pub(crate) struct D3d12CommandList {
     bound: Bound,
     /// The D3D12 barriers of one `barriers` call (kept for its allocation).
     scratch: Vec<D3D12_RESOURCE_BARRIER>,
+    /// Between `BeginRender` and `EndRender`.
+    in_pass: bool,
+    /// The open pass is `untracked`: its segment ends after it.
+    pass_untracked: bool,
+    /// Subresources of the open pass's targets that are not stored (discarded at `EndRender`).
+    discards: Vec<(ID3D12Resource, u32)>,
+    rtvs: TargetHeap,
+    dsvs: TargetHeap,
 }
 
 unsafe impl Send for D3d12CommandList {}
@@ -133,7 +187,24 @@ unsafe impl Send for D3d12CommandList {}
 impl D3d12CommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
-        Ok(Self { logical, list: Some(list), done: Vec::new(), content: false, barriers_emitted: 0, versions: Vec::new(), keep: Vec::new(), tlas_builds: Vec::new(), decaying: HashMap::new(), bound: Bound::default(), scratch: Vec::new() })
+        Ok(Self {
+            logical,
+            list: Some(list),
+            done: Vec::new(),
+            content: false,
+            barriers_emitted: 0,
+            versions: Vec::new(),
+            keep: Vec::new(),
+            tlas_builds: Vec::new(),
+            decaying: HashMap::new(),
+            bound: Bound::default(),
+            scratch: Vec::new(),
+            in_pass: false,
+            pass_untracked: false,
+            discards: Vec::new(),
+            rtvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
+            dsvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16),
+        })
     }
 
     fn list(&self) -> Result<ID3D12GraphicsCommandList> {
@@ -187,14 +258,78 @@ impl D3d12CommandList {
 
     /// Before a pipeline operation: its binding version, whether it reaches untracked resources
     /// (then it starts a segment: one before it, if any, ends; the first segment always ends, so
-    /// that the submit-time fix-ups run before it), and the list to record into.
+    /// that the submit-time fix-ups run before it), and the list to record into. Inside a pass
+    /// the pass is the segment: nothing splits (see `BeginRender`).
     fn begin_op(&mut self, p: &dyn Any, bindings: &RecordedBindings) -> Result<(Arc<D3d12BindingVersion>, bool, ID3D12GraphicsCommandList)> {
         let v = self.version(bindings)?;
-        let untracked = compute(p)?.reaches_untracked(&v);
-        if untracked && (self.content || self.done.is_empty()) {
-            self.split()?;
+        let untracked = !self.in_pass && compute(p)?.reaches_untracked(&v);
+        if untracked {
+            self.start_segment()?;
         }
         Ok((v, untracked, self.list()?))
+    }
+
+    /// Before an untracked operation or pass: end the current segment if it has content, and
+    /// always the first one (the submit-time fix-ups run before it).
+    fn start_segment(&mut self) -> Result<()> {
+        if self.content || self.done.is_empty() {
+            self.split()?;
+        }
+        Ok(())
+    }
+
+    /// Open a pass (`Op::BeginRender`): its targets' views, the loads, the dynamic state.
+    fn begin_render(&mut self, pass: &crate::backend::RenderPassImpl<'_>) -> Result<()> {
+        if pass.untracked {
+            self.start_segment()?;
+        }
+        let list = self.list()?;
+        let device = self.logical.device.clone();
+        let mut rtvs = Vec::with_capacity(pass.color.len());
+        for c in pass.color {
+            let r = resource(c.view.as_ref())?;
+            let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
+            let handle = self.rtvs.alloc(&self.logical, &mut self.keep)?;
+            let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: r.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
+            desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+            unsafe { device.CreateRenderTargetView(&r.resource, Some(&desc), handle) };
+            rtvs.push(handle);
+            match c.load {
+                Load::Load => {}
+                Load::Clear(color) => unsafe { list.ClearRenderTargetView(handle, &color, None) },
+                Load::DontCare => discard(&list, &r.resource, mip),
+            }
+            if !c.store {
+                self.discards.push((r.resource.clone(), mip));
+            }
+        }
+        let mut dsv = None;
+        if let Some(d) = &pass.depth {
+            let r = resource(d.view.as_ref())?;
+            let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
+            let handle = self.dsvs.alloc(&self.logical, &mut self.keep)?;
+            let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
+            desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: mip };
+            unsafe { device.CreateDepthStencilView(&r.resource, Some(&desc), handle) };
+            dsv = Some(handle);
+            match d.load {
+                Load::Load => {}
+                Load::Clear(depth) => unsafe { list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None) },
+                Load::DontCare => discard(&list, &r.resource, mip),
+            }
+            if !d.store {
+                self.discards.push((r.resource.clone(), mip));
+            }
+        }
+        unsafe {
+            list.OMSetRenderTargets(rtvs.len() as u32, if rtvs.is_empty() { None } else { Some(rtvs.as_ptr()) }, false, dsv.as_ref().map(|h| h as *const _));
+            list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: pass.width as f32, Height: pass.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: pass.width as i32, bottom: pass.height as i32 }]);
+            list.OMSetBlendFactor(Some(&[0.0; 4]));
+        }
+        self.in_pass = true;
+        self.pass_untracked = pass.untracked;
+        Ok(())
     }
 
     /// The prefix of a segment: from COMMON to the state each mip of `decaying` starts from in
@@ -408,6 +543,13 @@ fn push_unique_global_uav(out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     }
 }
 
+/// Discard mip `mip` (slice 0: pass targets are not arrays) of a target: its contents become
+/// undefined. The target is in RENDER_TARGET or DEPTH_WRITE (the pass's barriers).
+fn discard(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, mip: u32) {
+    let region = D3D12_DISCARD_REGION { NumRects: 0, pRects: std::ptr::null(), FirstSubresource: mip, NumSubresources: 1 };
+    unsafe { list.DiscardResource(resource, Some(&region)) };
+}
+
 fn compute(p: &dyn Any) -> Result<&D3d12Compute> {
     p.downcast_ref::<D3d12Compute>().ok_or_else(|| Error::Value("Expected a d3d12 pipeline".into()))
 }
@@ -461,13 +603,13 @@ impl CommandListImpl for D3d12CommandList {
             Op::Dispatch { pipeline: p, bindings, groups: [x, y, z], push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, |l| unsafe { l.Dispatch(x, y, z) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, false, |l| unsafe { l.Dispatch(x, y, z) })?;
             }
             Op::DispatchIndirect { pipeline: p, bindings, args, offset, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, |l| unsafe { l.ExecuteIndirect(&logical.dispatch_signature, 1, &args, offset, None, 0) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, false, |l| unsafe { l.ExecuteIndirect(&logical.dispatch_signature, 1, &args, offset, None, 0) })?;
             }
             Op::DispatchRays { pipeline: p, bindings, size, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
@@ -475,12 +617,12 @@ impl CommandListImpl for D3d12CommandList {
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let desc = c.dispatch_rays_desc(size)?;
                 let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
-                c.record_into(&list, &v, &mut self.bound, push, |_| unsafe { list4.DispatchRays(&desc) })?;
+                c.record_into(&list, &v, &mut self.bound, push, false, |_| unsafe { list4.DispatchRays(&desc) })?;
             }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
@@ -488,7 +630,7 @@ impl CommandListImpl for D3d12CommandList {
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.draw_signature(stride)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, |l| unsafe {
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
                     match &count {
                         Some((c, o)) => l.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
                         None => l.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
@@ -500,7 +642,7 @@ impl CommandListImpl for D3d12CommandList {
                 untracked = u;
                 // Mesh pipelines exist only on devices whose command lists are ID3D12GraphicsCommandList6.
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(|_| Error::Unsupported("mesh shaders (ID3D12GraphicsCommandList6)".into()))?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, |_| unsafe { list6.DispatchMesh(x, y, z) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |_| unsafe { list6.DispatchMesh(x, y, z) })?;
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
@@ -508,7 +650,7 @@ impl CommandListImpl for D3d12CommandList {
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.dispatch_mesh_signature(stride)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, |l| unsafe {
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
                     match &count {
                         Some((c, o)) => l.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
                         None => l.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
@@ -567,7 +709,52 @@ impl CommandListImpl for D3d12CommandList {
             }
             // D3D12 textures need no initialisation (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Ok(()),
-            _ => return Err(Error::Unsupported("render passes on the d3d12 backend".into())),
+            Op::BeginRender { pass } => self.begin_render(pass)?,
+            Op::EndRender => {
+                let list = self.list()?;
+                for (r, mip) in self.discards.drain(..) {
+                    discard(&list, &r, mip);
+                }
+                self.in_pass = false;
+                // What the pass's heap or bindless draws promoted decays before the rest.
+                untracked = std::mem::take(&mut self.pass_untracked);
+            }
+            Op::SetViewport(v) => unsafe {
+                self.list()?.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: v.x, TopLeftY: v.y, Width: v.width, Height: v.height, MinDepth: v.min_depth, MaxDepth: v.max_depth }]);
+            },
+            Op::SetScissor(r) => unsafe {
+                self.list()?.RSSetScissorRects(&[RECT { left: r.x as i32, top: r.y as i32, right: (r.x + r.width) as i32, bottom: (r.y + r.height) as i32 }]);
+            },
+            Op::SetBlendConstant(c) => unsafe { self.list()?.OMSetBlendFactor(Some(&c)) },
+            Op::SetIndexBuffer { buffer, offset, format } => {
+                let r = resource(buffer)?;
+                if !r.is_buffer() {
+                    return Err(Error::Value("Expected a Buffer object".into()));
+                }
+                let size = r.info().size.saturating_sub(offset).min(u32::MAX as u64) as u32;
+                let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: unsafe { r.resource.GetGPUVirtualAddress() } + offset, SizeInBytes: size, Format: super::compute::index_format(format) };
+                unsafe { self.list()?.IASetIndexBuffer(Some(&view)) };
+            }
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push } => {
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
+                    l.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance)
+                })?;
+            }
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
+                let args = buffer(args)?;
+                let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
+                let signature = logical.draw_indexed_signature(stride)?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
+                    match &count {
+                        Some((c, o)) => l.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
+                        None => l.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
+                    }
+                })?;
+            }
         }
         self.content = true;
         if untracked {

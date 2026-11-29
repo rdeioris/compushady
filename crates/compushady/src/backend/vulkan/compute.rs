@@ -483,7 +483,9 @@ impl VulkanCompute {
                 return Err(Error::Value(format!("{format:?} render targets cannot blend")));
             }
         }
-        if state.depth.bias.clamp != 0.0 && logical.features.depth_bias_clamp == 0 {
+        // A clamp matters only with a bias: without one, depth bias stays disabled (below).
+        let bias_enabled = state.depth.bias.constant != 0 || state.depth.bias.slope != 0.0;
+        if bias_enabled && state.depth.bias.clamp != 0.0 && logical.features.depth_bias_clamp == 0 {
             return Err(Error::Unsupported("a depth bias clamp on this vulkan device (no depthBiasClamp)".into()));
         }
         if let Some(format) = depth_format {
@@ -526,10 +528,10 @@ impl VulkanCompute {
                 .polygon_mode(if wireframe { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
                 .cull_mode(rp::cull_mode(state.cull))
                 .front_face(if ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
-                .depth_bias_enable(!bias.is_zero())
+                .depth_bias_enable(bias_enabled)
                 .depth_bias_constant_factor(bias.constant as f32)
                 .depth_bias_slope_factor(bias.slope)
-                .depth_bias_clamp(bias.clamp)
+                .depth_bias_clamp(if bias_enabled { bias.clamp } else { 0.0 })
                 .line_width(1.0);
             let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let has_depth = depth_format.is_some();

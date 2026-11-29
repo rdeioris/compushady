@@ -696,23 +696,98 @@ fn indexed_draws() {
     }
 }
 
-/// Vulkan refuses blending on colour formats that cannot blend (integer formats) when it
-/// creates the pipeline, before any list.
+/// A pixel shader reading its colour from a descriptor heap (`push.color` is the index), over
+/// the right triangle.
+const HEAP_SHADER: &str = r#"
+struct Push { uint color; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(0.1, 0), float2(1, 1), float2(1, -1) };
+    return float4(p[id], 0, 1);
+}
+float4 ps() : SV_Target0
+{
+    StructuredBuffer<float4> c = ResourceDescriptorHeap[push.color];
+    return c[0];
+}
+"#;
+
+/// A heap draw between two slot draws of one pass, after a pass and before another in the same
+/// list: the pass state survives it (D3D12 keeps an untracked pass in one segment).
+#[test]
+fn heap_draws_in_a_pass() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        if !device.capabilities().heaps {
+            continue;
+        }
+        let heap = match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
+            Ok(h) => h,
+            Err(Error::Unsupported(e)) => {
+                println!("{backend:?}: heap draws skipped ({e})");
+                continue;
+            }
+            Err(e) => panic!("{backend:?}: {e:?}"),
+        };
+        let (vs, ps) = (shaders::hlsl(HEAP_SHADER, "vs", "vs_6_6"), shaders::hlsl(HEAP_SHADER, "ps", "ps_6_6"));
+        if let Err(e) = ps.compile(device.shader_binary_type()) {
+            println!("{backend:?}: heap draws skipped ({e})");
+            continue;
+        }
+        let blue = gpu_bytes(&device, &BLUE.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>(), 16);
+        let index = heap.add_srv(&blue).unwrap();
+        let h = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], heap: Some(&heap), push_size: 4, ..Default::default() }).unwrap();
+        let (a, t) = (target(&device), target(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &a, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
+        begin(&mut list, &t, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        list.draw(&h, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
+        begin(&mut list, &a, Load::Load);
+        list.draw(&r, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.0, RIGHT)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 255, 255], "{backend:?}: the heap draw");
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: the slot draw after the heap draw, same pass");
+        assert_eq!(pixel(&device, &a, 2, 8), [0, 255, 0, 255], "{backend:?}: the pass before");
+        assert_eq!(pixel(&device, &a, 13, 8), [255, 0, 0, 255], "{backend:?}: the pass after");
+    }
+}
+
+/// Backends refuse blending on colour formats that cannot blend (integer formats) when they
+/// create the pipeline, before any list; blendable formats are accepted.
 #[test]
 fn blending_needs_a_blendable_format() {
     if !shaders::dxc::available() {
         return;
     }
     for device in devices() {
-        if device.backend() != BackendKind::Vulkan {
+        let backend = device.backend();
+        let v = verts(&device, &FULL);
+        if raster(&device, &v, St::default()).is_none() {
             continue;
         }
-        let v = verts(&device, &FULL);
         let over = BlendState { color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add }, ..Default::default() };
         let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
         let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
-        let desc = RasterizerDesc { rtv_formats: &[Format::R32_UINT], blend: &[over], srv: &[&v], push_size: 48, ..Default::default() };
-        assert!(value(device.create_rasterizer(&vs, &ps, desc)), "blending an R32_UINT target");
+        let (blend, srv): ([BlendState; 1], [&Resource; 1]) = ([over], [&v]);
+        let desc = |format: &'static [Format]| RasterizerDesc { rtv_formats: format, blend: &blend, srv: &srv, push_size: 48, ..Default::default() };
+        match device.create_rasterizer(&vs, &ps, desc(&[Format::R32_UINT])) {
+            Err(Error::Value(e)) => assert!(e.contains("R32_UINT") && e.contains("cannot blend"), "{backend:?}: unexpected message: {e}"),
+            Err(e) => panic!("{backend:?}: blending an R32_UINT target gave {e:?}"),
+            Ok(_) => panic!("{backend:?}: blending an R32_UINT target was accepted"),
+        }
+        device.create_rasterizer(&vs, &ps, desc(&[RGBA])).unwrap_or_else(|e| panic!("{backend:?}: blending an RGBA target: {e:?}"));
     }
 }
 

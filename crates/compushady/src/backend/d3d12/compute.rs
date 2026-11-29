@@ -5,16 +5,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
 use windows::core::{IUnknown, Interface};
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_LINESTRIP, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::raytracing::D3d12AccelerationStructure;
 use super::resource::D3d12Resource;
 use super::{Logical, hr};
 use crate::backend::{ComputeDescImpl, ComputeImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
-use crate::{Error, Result};
+use crate::{BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Error, IndexFormat, Result, Topology};
 
 /// Kind of a resource binding as declared by the shader (DXIL `PSV0` part).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +208,88 @@ struct Graphics {
     _dsv: Option<ID3D12Resource>,
     width: u32,
     height: u32,
+    /// What `IASetPrimitiveTopology` sets before each draw.
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+}
+
+/// The D3D12 blend factor of `f` in the colour equation, or in the alpha equation (`alpha`),
+/// where D3D12 refuses `*_COLOR` factors: they become their alpha twins there, which is what
+/// Vulkan, Metal and WebGPU read from a colour factor in the alpha equation.
+fn blend_factor(f: BlendFactor, alpha: bool) -> D3D12_BLEND {
+    match f {
+        BlendFactor::Zero => D3D12_BLEND_ZERO,
+        BlendFactor::One => D3D12_BLEND_ONE,
+        BlendFactor::Src if alpha => D3D12_BLEND_SRC_ALPHA,
+        BlendFactor::Src => D3D12_BLEND_SRC_COLOR,
+        BlendFactor::OneMinusSrc if alpha => D3D12_BLEND_INV_SRC_ALPHA,
+        BlendFactor::OneMinusSrc => D3D12_BLEND_INV_SRC_COLOR,
+        BlendFactor::SrcAlpha => D3D12_BLEND_SRC_ALPHA,
+        BlendFactor::OneMinusSrcAlpha => D3D12_BLEND_INV_SRC_ALPHA,
+        BlendFactor::Dst if alpha => D3D12_BLEND_DEST_ALPHA,
+        BlendFactor::Dst => D3D12_BLEND_DEST_COLOR,
+        BlendFactor::OneMinusDst if alpha => D3D12_BLEND_INV_DEST_ALPHA,
+        BlendFactor::OneMinusDst => D3D12_BLEND_INV_DEST_COLOR,
+        BlendFactor::DstAlpha => D3D12_BLEND_DEST_ALPHA,
+        BlendFactor::OneMinusDstAlpha => D3D12_BLEND_INV_DEST_ALPHA,
+        BlendFactor::SrcAlphaSaturated => D3D12_BLEND_SRC_ALPHA_SAT,
+        BlendFactor::Constant => D3D12_BLEND_BLEND_FACTOR,
+        BlendFactor::OneMinusConstant => D3D12_BLEND_INV_BLEND_FACTOR,
+        BlendFactor::Src1 if alpha => D3D12_BLEND_SRC1_ALPHA,
+        BlendFactor::Src1 => D3D12_BLEND_SRC1_COLOR,
+        BlendFactor::OneMinusSrc1 if alpha => D3D12_BLEND_INV_SRC1_ALPHA,
+        BlendFactor::OneMinusSrc1 => D3D12_BLEND_INV_SRC1_COLOR,
+        BlendFactor::Src1Alpha => D3D12_BLEND_SRC1_ALPHA,
+        BlendFactor::OneMinusSrc1Alpha => D3D12_BLEND_INV_SRC1_ALPHA,
+    }
+}
+
+fn blend_op(op: BlendOp) -> D3D12_BLEND_OP {
+    match op {
+        BlendOp::Add => D3D12_BLEND_OP_ADD,
+        BlendOp::Subtract => D3D12_BLEND_OP_SUBTRACT,
+        BlendOp::ReverseSubtract => D3D12_BLEND_OP_REV_SUBTRACT,
+        BlendOp::Min => D3D12_BLEND_OP_MIN,
+        BlendOp::Max => D3D12_BLEND_OP_MAX,
+    }
+}
+
+fn compare_op(op: CompareOp) -> D3D12_COMPARISON_FUNC {
+    match op {
+        CompareOp::Never => D3D12_COMPARISON_FUNC_NEVER,
+        CompareOp::Less => D3D12_COMPARISON_FUNC_LESS,
+        CompareOp::Equal => D3D12_COMPARISON_FUNC_EQUAL,
+        CompareOp::LessEqual => D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        CompareOp::Greater => D3D12_COMPARISON_FUNC_GREATER,
+        CompareOp::NotEqual => D3D12_COMPARISON_FUNC_NOT_EQUAL,
+        CompareOp::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        CompareOp::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+    }
+}
+
+fn cull_mode(c: CullMode) -> D3D12_CULL_MODE {
+    match c {
+        CullMode::None => D3D12_CULL_MODE_NONE,
+        CullMode::Front => D3D12_CULL_MODE_FRONT,
+        CullMode::Back => D3D12_CULL_MODE_BACK,
+    }
+}
+
+/// The PSO's topology type and what `IASetPrimitiveTopology` sets.
+fn topology(t: Topology) -> (D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D_PRIMITIVE_TOPOLOGY) {
+    match t {
+        Topology::TriangleList => (D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST),
+        Topology::TriangleStrip => (D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP),
+        Topology::LineList => (D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D_PRIMITIVE_TOPOLOGY_LINELIST),
+        Topology::LineStrip => (D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D_PRIMITIVE_TOPOLOGY_LINESTRIP),
+        Topology::PointList => (D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D_PRIMITIVE_TOPOLOGY_POINTLIST),
+    }
+}
+
+pub(crate) fn index_format(f: IndexFormat) -> DXGI_FORMAT {
+    match f {
+        IndexFormat::U16 => DXGI_FORMAT_R16_UINT,
+        IndexFormat::U32 => DXGI_FORMAT_R32_UINT,
+    }
 }
 
 impl Graphics {
@@ -305,13 +387,35 @@ impl D3d12Compute {
         })
     }
 
-    /// A graphics pipeline: VS (or optional AS + MS) and PS, triangle lists, no vertex input.
+    /// A graphics pipeline: VS (or optional AS + MS) and PS, no vertex input, with the raster
+    /// state of `desc.state`. Baked targets (`desc.rtv`/`desc.dsv`) are optional: a pipeline
+    /// with formats only draws in render passes.
     pub fn new_graphics(logical: Arc<Logical>, stages: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+        let state = desc.state;
         let rtv: Vec<&D3d12Resource> = desc.rtv.iter().map(as_d3d12).collect::<Result<_>>()?;
         let dsv: Option<&D3d12Resource> = desc.dsv.map(as_d3d12).transpose()?;
         let d = &logical.device;
-        let first = rtv.first().copied().or(dsv).unwrap();
-        let tex = first.info().texture.unwrap();
+        let dxgi = |f: crate::Format| super::dxgi_format(f).ok_or_else(|| Error::Value(format!("{f:?} cannot be a render target")));
+        let rtv_formats: Vec<DXGI_FORMAT> = state.rtv_formats.iter().map(|f| dxgi(*f)).collect::<Result<_>>()?;
+        let default_blend = BlendState::default();
+        for (i, (f, format)) in state.rtv_formats.iter().zip(&rtv_formats).enumerate() {
+            let f = f.name().map_or_else(|| format!("{f:?}"), str::to_string);
+            let support = super::resource::format_support1(&logical, *format);
+            if support & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 == 0 {
+                return Err(Error::Value(format!("{f} cannot be a render target")));
+            }
+            if !state.blend.get(i).unwrap_or(&default_blend).is_disabled() && support & D3D12_FORMAT_SUPPORT1_BLENDABLE.0 == 0 {
+                return Err(Error::Value(format!("{f} render targets cannot blend")));
+            }
+        }
+        // The only depth format is D32_FLOAT (depth textures are R32_TYPELESS).
+        let dsv_format = match state.dsv_format {
+            Some(f) if f.is_depth() => DXGI_FORMAT_D32_FLOAT,
+            Some(f) => return Err(Error::Value(format!("{f:?} cannot be a depth target"))),
+            None => DXGI_FORMAT_UNKNOWN,
+        };
+        let has_depth = state.dsv_format.is_some();
+        let (width, height) = rtv.first().copied().or(dsv).and_then(|t| t.info().texture).map_or((0, 0), |t| (t.width, t.height));
         let rtv_heap = if rtv.is_empty() {
             None
         } else {
@@ -330,13 +434,15 @@ impl D3d12Compute {
             .map_err(hr("Unable to create Heap Descriptor for DSV"))?;
             Some(heap)
         };
+        let (topology_type, ia_topology) = topology(state.topology);
         let graphics = Graphics {
             rtv_heap,
             dsv_heap,
             rtv: rtv.iter().map(|r| r.resource.clone()).collect(),
             _dsv: dsv.map(|r| r.resource.clone()),
-            width: tex.width,
-            height: tex.height,
+            width,
+            height,
+            topology: ia_topology,
         };
         for (r, handle) in rtv.iter().zip(graphics.rtv_handles(&logical)) {
             if r.info().texture.is_some_and(|t| t.format.is_depth()) {
@@ -364,65 +470,56 @@ impl D3d12Compute {
             };
             unsafe { d.CreateDepthStencilView(&r.resource, Some(&view), handle) };
         }
-        let rtv_formats: Vec<_> = rtv.iter().map(|r| r.format).collect();
         let wireframe = desc.wireframe;
         let ccw = desc.ccw;
-        let has_depth = dsv.is_some();
         let shaders: Vec<&ShaderBlob> = match stages {
             GraphicsStages::Vertex(vs) => vec![vs, ps],
             GraphicsStages::Mesh(amplification, ms) => amplification.into_iter().chain([ms, ps]).collect(),
         };
+        let mut blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: true.into(), RenderTarget: [Self::blend_target(&default_blend); 8] };
+        for (target, b) in blend.RenderTarget.iter_mut().zip(&state.blend) {
+            *target = Self::blend_target(b);
+        }
+        let bias = state.depth.bias;
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: if wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
+            CullMode: cull_mode(state.cull),
+            FrontCounterClockwise: ccw.into(),
+            DepthBias: bias.constant,
+            DepthBiasClamp: bias.clamp,
+            SlopeScaledDepthBias: bias.slope,
+            DepthClipEnable: true.into(),
+            MultisampleEnable: false.into(),
+            AntialiasedLineEnable: false.into(),
+            ForcedSampleCount: 0,
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+        };
+        let stencil_op = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: has_depth.into(),
+            DepthWriteMask: if has_depth && state.depth.write { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
+            DepthFunc: compare_op(state.depth.compare),
+            StencilEnable: false.into(),
+            StencilReadMask: 0xff,
+            StencilWriteMask: 0xff,
+            FrontFace: stencil_op,
+            BackFace: stencil_op,
+        };
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
+        let target_count = rtv_formats.len() as u32;
         Self::build(logical.clone(), &shaders, &desc.bindings, Some(graphics), move |d, root_signature| {
-            let blend_target = D3D12_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: false.into(),
-                LogicOpEnable: false.into(),
-                SrcBlend: D3D12_BLEND_ONE,
-                DestBlend: D3D12_BLEND_ZERO,
-                BlendOp: D3D12_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D12_BLEND_ONE,
-                DestBlendAlpha: D3D12_BLEND_ZERO,
-                BlendOpAlpha: D3D12_BLEND_OP_ADD,
-                LogicOp: D3D12_LOGIC_OP_NOOP,
-                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            let stencil_op = D3D12_DEPTH_STENCILOP_DESC {
-                StencilFailOp: D3D12_STENCIL_OP_KEEP,
-                StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
-                StencilPassOp: D3D12_STENCIL_OP_KEEP,
-                StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-            };
-            let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
-            formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
-            let blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: false.into(), RenderTarget: [blend_target; 8] };
-            let rasterizer = D3D12_RASTERIZER_DESC {
-                FillMode: if wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
-                CullMode: D3D12_CULL_MODE_BACK,
-                FrontCounterClockwise: ccw.into(),
-                DepthBias: 0,
-                DepthBiasClamp: 0.0,
-                SlopeScaledDepthBias: 0.0,
-                DepthClipEnable: true.into(),
-                MultisampleEnable: false.into(),
-                AntialiasedLineEnable: false.into(),
-                ForcedSampleCount: 0,
-                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-            };
-            let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
-                DepthEnable: has_depth.into(),
-                DepthWriteMask: if has_depth { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
-                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
-                StencilEnable: false.into(),
-                StencilReadMask: 0xff,
-                StencilWriteMask: 0xff,
-                FrontFace: stencil_op,
-                BackFace: stencil_op,
-            };
-            let dsv_format = if has_depth { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN };
             let bytecode = |b: &ShaderBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.code.as_ptr() as *const _, BytecodeLength: b.code.len() };
             let vs = match stages {
                 GraphicsStages::Vertex(vs) => vs,
                 GraphicsStages::Mesh(amplification, ms) => {
-                    // Mesh pipelines exist only as pipeline state streams (ID3D12Device2).
+                    // Mesh pipelines exist only as pipeline state streams (ID3D12Device2). The
+                    // core keeps them on TriangleList (the mesh shader decides what it emits).
                     let device2: ID3D12Device2 = d.cast().map_err(|_| Error::Unsupported("mesh shaders (ID3D12Device2)".into()))?;
                     let mut stream = PipelineStream::default();
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root_signature.as_raw());
@@ -436,10 +533,7 @@ impl D3d12Compute {
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rasterizer);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &depth_stencil);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-                    stream.push(
-                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
-                        &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: rtv_formats.len() as u32 },
-                    );
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: target_count });
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv_format);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
                     let words = stream.words();
@@ -455,33 +549,12 @@ impl D3d12Compute {
                 PS: bytecode(ps),
                 BlendState: blend,
                 SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: if wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
-                    CullMode: D3D12_CULL_MODE_BACK,
-                    FrontCounterClockwise: ccw.into(),
-                    DepthBias: 0,
-                    DepthBiasClamp: 0.0,
-                    SlopeScaledDepthBias: 0.0,
-                    DepthClipEnable: true.into(),
-                    MultisampleEnable: false.into(),
-                    AntialiasedLineEnable: false.into(),
-                    ForcedSampleCount: 0,
-                    ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-                },
-                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                    DepthEnable: has_depth.into(),
-                    DepthWriteMask: if has_depth { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
-                    DepthFunc: D3D12_COMPARISON_FUNC_LESS,
-                    StencilEnable: false.into(),
-                    StencilReadMask: 0xff,
-                    StencilWriteMask: 0xff,
-                    FrontFace: stencil_op,
-                    BackFace: stencil_op,
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                NumRenderTargets: rtv_formats.len() as u32,
+                RasterizerState: rasterizer,
+                DepthStencilState: depth_stencil,
+                PrimitiveTopologyType: topology_type,
+                NumRenderTargets: target_count,
                 RTVFormats: formats,
-                DSVFormat: if has_depth { DXGI_FORMAT_D32_FLOAT } else { DXGI_FORMAT_UNKNOWN },
+                DSVFormat: dsv_format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
@@ -489,6 +562,21 @@ impl D3d12Compute {
             let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
             pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Graphics Pipeline State: {e}")))
         })
+    }
+
+    fn blend_target(b: &BlendState) -> D3D12_RENDER_TARGET_BLEND_DESC {
+        D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: (!b.is_disabled()).into(),
+            LogicOpEnable: false.into(),
+            SrcBlend: blend_factor(b.color.src, false),
+            DestBlend: blend_factor(b.color.dst, false),
+            BlendOp: blend_op(b.color.op),
+            SrcBlendAlpha: blend_factor(b.alpha.src, true),
+            DestBlendAlpha: blend_factor(b.alpha.dst, true),
+            BlendOpAlpha: blend_op(b.alpha.op),
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: b.write_mask.0,
+        }
     }
 
     /// A ray tracing pipeline (DXR state object) from a DXIL library.
@@ -828,7 +916,19 @@ impl D3d12Compute {
     /// Record the state, bindings (`version`) and push constants of this pipeline into `list`,
     /// then the work itself with `f`, skipping the state and bindings `bound` says the list
     /// already has. Resource states are the command list's business.
-    pub(crate) fn record_into(&self, list: &ID3D12GraphicsCommandList, version: &D3d12BindingVersion, bound: &mut Bound, push: &[u8], f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<()> {
+    ///
+    /// A graphics pipeline sets its baked targets, a viewport and scissor of their size and its
+    /// topology, except `in_pass`, where the pass set the targets and the dynamic state: only
+    /// the topology then.
+    pub(crate) fn record_into(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        version: &D3d12BindingVersion,
+        bound: &mut Bound,
+        push: &[u8],
+        in_pass: bool,
+        f: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Result<()> {
         if push.len() as u32 > self.push_size.next_multiple_of(4) {
             return Err(Error::Value(format!("Invalid push constant size: {}, expected max {}", push.len(), self.push_size)));
         }
@@ -886,12 +986,16 @@ impl D3d12Compute {
                 if !push.is_empty() {
                     list.SetGraphicsRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
                 }
-                let rtvs = g.rtv_handles(&self.logical);
-                let dsv = g.dsv_handle();
-                list.OMSetRenderTargets(rtvs.len() as u32, if rtvs.is_empty() { None } else { Some(rtvs.as_ptr()) }, false, dsv.as_ref().map(|h| h as *const _));
-                list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: g.width as f32, Height: g.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
-                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: g.width as i32, bottom: g.height as i32 }]);
-                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if !in_pass {
+                    let rtvs = g.rtv_handles(&self.logical);
+                    let dsv = g.dsv_handle();
+                    list.OMSetRenderTargets(rtvs.len() as u32, if rtvs.is_empty() { None } else { Some(rtvs.as_ptr()) }, false, dsv.as_ref().map(|h| h as *const _));
+                    list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: g.width as f32, Height: g.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+                    list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: g.width as i32, bottom: g.height as i32 }]);
+                    // Out of a pass the blend constant is 0, as at the start of a pass.
+                    list.OMSetBlendFactor(Some(&[0.0; 4]));
+                }
+                list.IASetPrimitiveTopology(g.topology);
             } else {
                 if new_root {
                     list.SetComputeRootSignature(&self.root_signature);
