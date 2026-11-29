@@ -238,6 +238,13 @@ fn pass_rules() {
         }
         let array = device.create_texture(TextureDesc { slices: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&array, Load::Load)], depth: None })), "{backend:?}: an array target");
+        // 3D textures are never targets, in a pass or baked (wgpu passes no depth slice).
+        let volume = device.create_texture(TextureDesc::d3(16, 16, 2, RGBA)).unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&volume, Load::Load)], depth: None })), "{backend:?}: a 3D target");
+        if shaders::dxc::available() {
+            let (vs, ps) = (shaders::hlsl(SHADER, "vs", "vs_6_0"), shaders::hlsl(SHADER, "ps", "ps_6_0"));
+            assert!(value(device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&volume], srv: &[&a], push_size: 48, ..Default::default() })), "{backend:?}: a baked 3D target");
+        }
         if device.capabilities().sparse {
             // Sparse textures are never attachments.
             let sparse = device.create_texture(TextureDesc { sparse: true, ..TextureDesc::d2(256, 256, RGBA) }).unwrap();
@@ -826,7 +833,18 @@ fn heap_draws_in_a_pass() {
         let hd = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), heap: Some(&heap), push_size: 4, depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() }).unwrap();
         list.draw(&hd, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
+        // Load and store: false: only the end of a pass with a heap draw discards.
+        let w = target(&device);
+        begin(&mut list, &w, Load::Clear(RED));
+        list.end_render().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &w, load: Load::Load, store: false }], depth: None }).unwrap();
+        list.draw(&h, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
+        list.end_render().unwrap();
+        begin(&mut list, &w, Load::Load);
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
         submit(&device, list);
+        assert_eq!(pixel(&device, &w, 2, 8), [0, 255, 0, 255], "{backend:?}: a pass after the discarding one");
         assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 255, 255], "{backend:?}: the heap draw");
         assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: the slot draw after the heap draw, same pass");
         assert_eq!(pixel(&device, &a, 2, 8), [0, 255, 0, 255], "{backend:?}: the pass before");
@@ -965,5 +983,194 @@ fn one_shot_draw_indexed() {
         // A formats-only pipeline has nothing to draw into outside a pass.
         let f = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], srv: &[&v], push_size: 48, ..Default::default() }).unwrap();
         assert!(matches!(f.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}");
+    }
+}
+
+/// A mesh shader drawing the right triangle `R` in `push.color`.
+const MESH: &str = r#"
+struct Push { float4 color; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+struct V { float4 pos : SV_Position; };
+[outputtopology("triangle")]
+[numthreads(3, 1, 1)]
+void ms(uint gi : SV_GroupIndex, out vertices V v[3], out indices uint3 tri[1])
+{
+    SetMeshOutputCounts(3, 1);
+    float2 p[3] = { float2(0.1, 0), float2(1, 1), float2(1, -1) };
+    v[gi].pos = float4(p[gi], 0, 1);
+    if (gi == 0) tri[0] = uint3(0, 1, 2);
+}
+float4 ps() : SV_Target0 { return push.color; }
+"#;
+
+/// `draw_indirect` and `dispatch_mesh` inside a pass (mesh where the device has mesh shaders).
+#[test]
+fn indirect_and_mesh_draws_in_a_pass() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let mesh = if device.capabilities().mesh_shader {
+            let (ms, ps) = (shaders::hlsl(MESH, "ms", "ms_6_5"), shaders::hlsl(MESH, "ps", "ps_6_5"));
+            Some(device.create_mesh_rasterizer(None, &ms, &ps, RasterizerDesc { rtv_formats: &[RGBA], push_size: 16, ..Default::default() }).unwrap_or_else(|e| panic!("{backend:?}: {e}")))
+        } else {
+            println!("{backend:?}: in-pass mesh dispatch skipped (no mesh shaders)");
+            None
+        };
+        // 3 vertices, 2 instances: the second instance lands on the right.
+        let args = u32s(&device, &[3, 2, 0, 0]);
+        let (a, b) = (target(&device), target(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &a, Load::Clear(BLACK));
+        list.draw_indirect(&r, DrawIndirect::new(&args, 0), &push(RED, BLACK, RIGHT, 0.0, 0.0)).unwrap();
+        list.end_render().unwrap();
+        if let Some(m) = &mesh {
+            begin(&mut list, &b, Load::Clear(BLACK));
+            list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+            list.dispatch_mesh(m, 1, 1, 1, &GREEN.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            list.end_render().unwrap();
+        }
+        submit(&device, list);
+        assert_eq!(pixel(&device, &a, 2, 8), [255, 0, 0, 255], "{backend:?}: draw_indirect, first instance");
+        assert_eq!(pixel(&device, &a, 13, 8), [255, 0, 0, 255], "{backend:?}: draw_indirect, second instance");
+        if mesh.is_some() {
+            assert_eq!(pixel(&device, &b, 2, 8), [255, 0, 0, 255], "{backend:?}: the draw before the mesh dispatch");
+            assert_eq!(pixel(&device, &b, 13, 8), [0, 255, 0, 255], "{backend:?}: the mesh dispatch");
+        }
+    }
+}
+
+/// A target dropped after its pass, then a new one of the same format and size: on the Vulkan
+/// fallback the new view may reuse the old handle, so the framebuffer cache must have forgotten
+/// it (`forget_view`).
+#[test]
+fn new_target_after_a_dropped_one() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        for (c, expected) in [(RED, [255, 0, 0, 255]), (GREEN, [0, 255, 0, 255]), (BLUE, [0, 0, 255, 255])] {
+            let t = target(&device);
+            let mut list = device.create_command_list().unwrap();
+            begin(&mut list, &t, Load::Clear(BLACK));
+            list.draw(&r, 3, 1, 0, 0, &solid(c)).unwrap();
+            list.end_render().unwrap();
+            submit(&device, list);
+            assert_eq!(pixel(&device, &t, 2, 8), expected, "{backend:?}: a new target of the same size");
+            assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 0, 0], "{backend:?}: cleared");
+        }
+    }
+}
+
+/// One-shot indexed draws into baked colour and depth targets: each one loads and stores the
+/// depth target, and `draw_indexed_async` resolves when its draw is done.
+#[test]
+fn one_shot_draw_indexed_with_depth() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &[L, R].concat());
+        let (t, d) = (target(&device), depth(&device));
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let r = match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&t], dsv: Some(&d), srv: &[&v], push_size: 48, ..Default::default() }) {
+            Err(Error::Unsupported(_)) => continue,
+            other => other.unwrap(),
+        };
+        let ib = u32s(&device, &[0, 1, 2, 3, 4, 5]);
+        r.clear(BLACK).unwrap();
+        pollster::block_on(r.draw_indexed_async(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &push(RED, BLACK, 0.0, 0.5, 0.0))).unwrap();
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: draw_indexed_async");
+        // Farther (Less): rejected by the depth the first draw stored.
+        r.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &push(GREEN, BLACK, 0.0, 0.7, 0.0)).unwrap();
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: depth kept between one-shot draws");
+        r.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &push(BLUE, BLACK, 0.0, 0.3, 0.0)).unwrap();
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 0, 255, 255], "{backend:?}: nearer draw");
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 0, 0], "{backend:?}: right half untouched");
+    }
+}
+
+/// WebGPU allows depth bias on triangles only: wgpu refuses it on lines and points (`Value`),
+/// the other backends accept it. A clamp without a bias is accepted everywhere.
+#[test]
+fn depth_bias_on_lines_and_points() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &L);
+        if raster(&device, &v, St::default()).is_none() {
+            continue;
+        }
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        for topology in [Topology::LineList, Topology::LineStrip, Topology::PointList] {
+            // Vulkan needs a point size for points; wgpu over D3D12 refuses one (see `topology`).
+            let vs = shaders::hlsl(SHADER, if topology == Topology::PointList && backend != BackendKind::Wgpu { "vs_point" } else { "vs" }, "vs_6_0");
+            let make = |bias| {
+                let depth = DepthState { bias, ..Default::default() };
+                device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), depth, topology, srv: &[&v], push_size: 48, ..Default::default() })
+            };
+            let biased = make(DepthBias { constant: -1000, slope: 0.0, clamp: 0.0 });
+            if backend == BackendKind::Wgpu {
+                assert!(value(biased), "{backend:?}: depth bias on {topology:?}");
+            } else {
+                biased.unwrap_or_else(|e| panic!("{backend:?}: depth bias on {topology:?}: {e:?}"));
+            }
+            make(DepthBias { constant: 0, slope: 0.0, clamp: 0.5 }).unwrap_or_else(|e| panic!("{backend:?}: a clamp alone on {topology:?}: {e:?}"));
+        }
+    }
+}
+
+/// Spec §7.12: on debug devices (`COMPUSHADY_TEST_DEBUG=1`) a pass-heavy list leaves no
+/// validation reports. D3D12 GPU-based validation runs with `COMPUSHADY_SYNC_VALIDATION=1`, Vulkan
+/// synchronization validation with the layer's `VK_LAYER_VALIDATE_SYNC=1`. Vulkan messages are
+/// process-wide, so this also sees what the tests before it reported (all of them with
+/// `--test-threads=1`).
+#[test]
+fn validation_is_clean() {
+    if !shaders::dxc::available() || std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() != Ok("1") {
+        println!("validation_is_clean skipped (needs COMPUSHADY_TEST_DEBUG=1)");
+        return;
+    }
+    // The hazards of tests/command_list.rs::no_hazards, plus Vulkan validation errors.
+    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
+    let hazard = |m: &str| {
+        !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"))
+    };
+    // Validation layer 1.3.280 (the Windows SDK's) looks mutable descriptor type lists up by
+    // binding number and reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    let reported = |m: &str| (hazard(m) || m.contains("VUID-")) && !known_false(m);
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &[L, R].concat());
+        let Some(r) = raster(&device, &v, St { depth: Some(D32), ..Default::default() }) else { continue };
+        let (t, d) = (target(&device), depth(&device));
+        let ib = u32s(&device, &[0, 1, 2, 3, 4, 5]);
+        let mut list = device.create_command_list().unwrap();
+        for i in 0..3 {
+            list.begin_render(&RenderPassDesc { color: &[color(&t, if i == 0 { Load::Clear(BLACK) } else { Load::Load })], depth: Some(DepthTarget { view: &d, load: Load::Clear(1.0), store: true }) }).unwrap();
+            list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
+            list.draw_indexed(&r, 6, 1, 0, 0, 0, &push(RED, BLACK, 0.0, 0.1 * i as f32, 0.0)).unwrap();
+            list.end_render().unwrap();
+        }
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: drawn");
+        let messages = device.debug_messages();
+        let reports: Vec<&String> = messages.iter().filter(|m| reported(m)).collect();
+        println!("{backend:?}: {} validation messages, {} reported", messages.len(), reports.len());
+        for m in messages.iter().filter(|m| !reported(m)) {
+            println!("  not reported: {}", m.chars().take(160).collect::<String>());
+        }
+        assert!(reports.is_empty(), "{backend:?} validation reports:\n{reports:#?}");
     }
 }
