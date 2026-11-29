@@ -806,6 +806,36 @@ fn indirect_arguments_also_bound_as_cbv_and_srv() {
     }
 }
 
+/// A dispatch, a draw with other descriptor heaps, then the same dispatch again: the second
+/// dispatch must get its descriptor tables again (D3D12 tables do not survive a heap change).
+#[test]
+fn dispatch_after_a_draw_with_other_heaps() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let backend = device.backend();
+        let buf = gpu_u32(&device, &[0; 64]);
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let args = gpu_u32(&device, &[0, 0, 0, 0, 3, 0, 0, 0]);
+        let target = device.create_texture(TextureDesc::d2(64, 32, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device
+            .create_rasterizer(&shaders::hlsl(ARGS_DRAW, "vs", "vs_6_0"), &shaders::hlsl(ARGS_DRAW, "ps", "ps_6_0"), RasterizerDesc { rtv: &[&target], srv: &[&args], ..Default::default() })
+            .unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &buf), vec![2; 64], "{backend:?}");
+        assert_eq!(slice_texels(&device, &target, 0)[16 * 64 + 16], [255, 0, 0, 255], "{backend:?}: draw");
+        no_hazards(&device);
+    }
+}
+
 /// A feature the device lacks (an indirect draw count on wgpu and Metal) is refused when it is
 /// recorded, before the list changes: the list stays usable.
 #[test]

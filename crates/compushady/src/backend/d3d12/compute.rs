@@ -855,6 +855,8 @@ impl D3d12Compute {
                 let list_heaps: Vec<Option<ID3D12DescriptorHeap>> = heaps().map(|h| Some(h.clone())).collect();
                 list.SetDescriptorHeaps(&list_heaps);
                 bound.heaps = heaps_key;
+                // Descriptor tables do not survive a heap change: set both kinds again.
+                bound.tables = [None, None];
             }
             // The tables are set again unless the root signature still holds them (same root
             // signature, tables into the same heaps). Pipelines on an application
