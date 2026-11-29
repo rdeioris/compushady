@@ -241,7 +241,8 @@ impl Gpu {
     }
 
     /// `checked`, also catching internal errors (a backend shader compiler refusing naga's
-    /// output): otherwise an invalid pipeline only shows up when a list using it is submitted.
+    /// output) as `Backend`: otherwise an invalid pipeline only shows up when a list using it is
+    /// submitted.
     fn checked_internal<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -252,7 +253,8 @@ impl Gpu {
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
             let r = self.checked(f);
             match block_on(scope.pop()) {
-                Some(e) => Err(Error::Value(e.to_string())),
+                // Valid by WebGPU's rules, refused by the backend underneath.
+                Some(e) => Err(Error::Backend(e.to_string())),
                 None => r,
             }
         }
@@ -1429,7 +1431,7 @@ impl WgpuCompute {
     fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
         let mut module = parse_module(shader, desc)?;
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut module, wgpu::ShaderStages::COMPUTE)], desc)?;
-        let pipeline = gpu.checked(|| {
+        let pipeline = gpu.checked_internal(|| {
             let sm = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(module)) });
             gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: None,

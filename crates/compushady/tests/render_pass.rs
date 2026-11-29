@@ -584,10 +584,23 @@ fn topology() {
         let strip = raster(&device, &quad, St { topology: Some(Topology::TriangleStrip), cull: Some(CullMode::None), ..Default::default() }).unwrap();
         let px = |x: f32, y: f32| [(x + 0.5) / 8.0 - 1.0, 1.0 - (y + 0.5) / 8.0, 0.0, 1.0];
         let pts = verts(&device, &[px(3.0, 3.0), px(12.0, 12.0)]);
-        // wgpu's D3D12 backend refuses PointSize (naga's HLSL output has no such builtin), and
-        // WebGPU points are always one pixel: plain `vs` there.
-        let point_vs = if backend == BackendKind::Wgpu { "vs" } else { "vs_point" };
-        let points = raster(&device, &pts, St { vs: Some(point_vs), topology: Some(Topology::PointList), ..Default::default() }).unwrap();
+        let point = |vs| raster(&device, &pts, St { vs: Some(vs), topology: Some(Topology::PointList), ..Default::default() });
+        let points = if backend == BackendKind::Wgpu {
+            // wgpu over D3D12 refuses PointSize at pipeline creation (naga's HLSL output has no
+            // such builtin): an error then, and plain `vs` (WebGPU points are always one pixel).
+            let vs = shaders::hlsl(SHADER, "vs_point", "vs_6_0");
+            let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+            let desc = RasterizerDesc { rtv_formats: &[RGBA], topology: Topology::PointList, srv: &[&pts], push_size: 48, ..Default::default() };
+            match device.create_rasterizer(&vs, &ps, desc) {
+                Ok(r) => r,
+                Err(e) => {
+                    println!("{backend:?}: PointSize refused ({e:?}), points drawn with vs");
+                    point("vs").unwrap()
+                }
+            }
+        } else {
+            point("vs_point").unwrap()
+        };
         let (a, b, c) = (target(&device), target(&device), target(&device));
         // Indexed strips, with both index formats (wgpu bakes the format into the pipeline).
         let ib16 = gpu_bytes(&device, &[0u16, 1, 2, 3].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), 2);
