@@ -247,6 +247,32 @@ mod tests {
     }
 
     #[test]
+    fn dsv_format_must_match_dsv() {
+        let d = RasterizerDesc { dsv_format: Some(Format::R32_FLOAT), ..Default::default() };
+        match resolve(&d, (&[RGBA], Some(D32)), true, false) {
+            Err(Error::Value(m)) => assert!(m.contains("dsv_format"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_non_default_field_is_not_default() {
+        let blended = [BlendState { color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add }, ..Default::default() }];
+        let red_only = [BlendState { write_mask: ColorWrites::R, ..Default::default() }];
+        let reverse_z = DepthState { compare: CompareOp::GreaterEqual, ..Default::default() };
+        let cases = [
+            ("blend", RasterizerDesc { blend: &blended, ..Default::default() }),
+            ("write mask", RasterizerDesc { blend: &red_only, ..Default::default() }),
+            ("cull", RasterizerDesc { cull: CullMode::None, ..Default::default() }),
+            ("topology", RasterizerDesc { topology: Topology::LineList, ..Default::default() }),
+            ("depth", RasterizerDesc { depth: reverse_z, ..Default::default() }),
+        ];
+        for (what, d) in cases {
+            assert!(!ok(d, (&[RGBA], Some(D32))).is_default(), "{what}");
+        }
+    }
+
+    #[test]
     fn depth_state_is_irrelevant_without_depth() {
         let d = RasterizerDesc { rtv_formats: &[RGBA], depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() };
         assert!(ok(d, (&[], None)).is_default());
