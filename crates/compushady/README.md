@@ -198,6 +198,24 @@ compute.dispatch_async(64, 1, 1, &[]).await?; // the same, as a future (any exec
 let bytes = readback.readback_async(0, 0).await?;
 ```
 
+## Command lists
+
+One-shot calls submit one operation each. To run many operations as one unit, record them in a
+`CommandList` and submit it. compushady inserts the barriers between the operations from what
+each one binds. A command uses the resources its pipeline is bound to when it is recorded, and a
+list is used once (`submit` consumes it).
+
+```rust,ignore
+let mut list = device.create_command_list()?;
+list.dispatch(&compute, 64, 1, 1, &[])?;
+list.copy(&data, &readback, &CopyRegion::default())?;
+device.submit(list)?.wait()?; // or `device.submit_async(list).await?`
+```
+
+Lists also record `draw*`, `dispatch_mesh*`, `dispatch_rays`, `clear`, `build_tlas` and `barrier`.
+The Python (`CommandList`), C (`compushady_command_list_*`) and JavaScript (`CommandList`) APIs have
+the same feature.
+
 ## Shaders
 
 `shaders::hlsl`, `shaders::wgsl` and `shaders::glsl` only describe a shader. Creating a pipeline

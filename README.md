@@ -676,6 +676,25 @@ async def frame():
     await target.copy_to_async(readback)
 ```
 
+### Command lists
+
+To run many operations as one unit, record them in a `CommandList` and submit it. compushady
+inserts the barriers between them from what each one binds. A command uses the resources its
+pipeline is bound to when it is recorded, and a list is used once.
+
+```py
+from compushady import CommandList
+
+commands = CommandList()
+commands.dispatch(compute, 64, 64, 1)
+commands.copy(target, readback)
+commands.submit().wait()  # or: await commands.submit_async()
+```
+
+Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
+`dispatch_rays`, `clear`, `build_tlas` and `barrier`. Rust (`Device::create_command_list`), C
+(`compushady_command_list_*`) and JavaScript (`CommandList`) have the same feature.
+
 ### compushady.Swapchain
 
 compushady most probably runs in a headless environment for you, but it also exposes a Swapchain
