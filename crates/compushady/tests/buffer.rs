@@ -39,6 +39,17 @@ fn unaligned_uploads_keep_the_bytes_around_them() {
 }
 
 #[test]
+fn empty_reads_at_the_end_of_a_buffer() {
+    for device in devices() {
+        for heap_type in [HeapType::Upload, HeapType::Readback] {
+            let buf = device.create_buffer(BufferDesc { size: 20, heap_type, ..Default::default() }).unwrap();
+            assert_eq!(buf.readback(0, 20).unwrap(), Vec::<u8>::new(), "{:?}: {heap_type:?}", device.backend());
+            buf.readback_into(&mut [], 20).unwrap();
+        }
+    }
+}
+
+#[test]
 fn texture_roundtrip() {
     for device in devices() {
         let t = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UINT)).unwrap();

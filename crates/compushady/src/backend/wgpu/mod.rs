@@ -173,6 +173,25 @@ impl Gpu {
             .map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))
     }
 
+    /// Wait until the map whose callback sends to `rx` completes: it needs `after` (the last
+    /// submission using the buffer) done, or nothing when `None`. Natively only.
+    fn wait_map(&self, after: Option<wgpu::SubmissionIndex>, rx: &std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>) -> Result<()> {
+        let poll = match after {
+            Some(index) => wgpu::PollType::Wait { submission_index: Some(index), timeout: None },
+            None => wgpu::PollType::Poll,
+        };
+        self.device.poll(poll).map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))?;
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            // Not delivered by that poll: wait for the device.
+            Err(_) => {
+                self.wait()?;
+                rx.recv().map_err(|_| Error::Backend("map callback dropped".into()))?
+            }
+        };
+        r.map_err(|e| Error::Backend(format!("unable to map buffer: {e}")))
+    }
+
     /// Run `f` inside an error scope; validation errors become `Err`.
     fn checked<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
         // Error scopes resolve asynchronously in browsers: errors arrive through
@@ -421,7 +440,8 @@ enum Upload {
     /// the CPU wrote. A write maps the range, fills it and copies it over (its own bytes around
     /// an unaligned write). Reusing it spares the fresh staging memory wgpu allocates, and the
     /// system zeroes, for every `queue.write_buffer`.
-    Staging(Mutex<Option<wgpu::Buffer>>),
+    /// The buffer, and the submission of its last copy (what the next map waits for).
+    Staging(Mutex<Option<(wgpu::Buffer, Option<wgpu::SubmissionIndex>)>>),
 }
 
 enum Kind {
@@ -471,6 +491,9 @@ impl WgpuResource {
     /// Read `out.len()` bytes at `offset` of a buffer the CPU cannot map (an Upload buffer,
     /// natively): through a copy to a mappable buffer.
     fn read_back(&self, buffer: &wgpu::Buffer, alloc: u64, offset: u64, out: &mut [u8]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
         let a = offset & !3;
         let b = (offset + out.len() as u64).next_multiple_of(4).min(alloc).max(a + 4);
         let gpu = &self.gpu;
@@ -479,15 +502,12 @@ impl WgpuResource {
         })?;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(buffer, a, &staging, 0, b - a);
-        gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
+        let copy = gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
         let (tx, rx) = std::sync::mpsc::channel();
         staging.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r);
         });
-        gpu.wait()?;
-        rx.recv()
-            .map_err(|_| Error::Backend("map callback dropped".into()))?
-            .map_err(|e| Error::Backend(format!("unable to map buffer: {e}")))?;
+        gpu.wait_map(Some(copy), &rx)?;
         let view = staging.get_mapped_range(..).map_err(|e| Error::Backend(format!("{e:?}")))?;
         let s = (offset - a) as usize;
         out.copy_from_slice(&view[s..s + out.len()]);
@@ -734,41 +754,37 @@ impl ResourceImpl for WgpuResource {
                 gpu.wait()
             }
             Upload::Staging(staging) => {
-                let mut staging = staging.lock().unwrap();
-                let staging = match &*staging {
-                    Some(s) => s.clone(),
-                    None => {
-                        let s = gpu.checked(|| {
-                            gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                                label: None,
-                                size: *alloc,
-                                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-                                mapped_at_creation: false,
-                            })
-                        })?;
-                        staging.insert(s).clone()
-                    }
-                };
+                let mut slot = staging.lock().unwrap();
+                if slot.is_none() {
+                    let buffer = gpu.checked(|| {
+                        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: None,
+                            size: *alloc,
+                            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                            mapped_at_creation: false,
+                        })
+                    })?;
+                    *slot = Some((buffer, None));
+                }
+                let Some((staging, last_copy)) = slot.as_mut() else { unreachable!("set above") };
                 // Mapped ranges start at a multiple of MAP_ALIGNMENT.
                 let m = start & !(wgpu::MAP_ALIGNMENT as usize - 1);
                 let (tx, rx) = std::sync::mpsc::channel();
                 staging.map_async(wgpu::MapMode::Write, m as u64..b as u64, move |r| {
                     let _ = tx.send(r);
                 });
-                // The map completes once earlier copies out of the staging buffer are done.
-                gpu.wait()?;
-                rx.recv()
-                    .map_err(|_| Error::Backend("map callback dropped".into()))?
-                    .map_err(|e| Error::Backend(format!("unable to map buffer: {e}")))?;
+                // The map completes once the last copy out of the staging buffer is done (the
+                // first write has nothing to wait for).
+                gpu.wait_map(last_copy.clone(), &rx)?;
                 {
                     let mut view = staging.get_mapped_range_mut(m as u64..b as u64).map_err(|e| Error::Backend(format!("{e:?}")))?;
                     view.slice(start - m..end - m).copy_from_slice(data);
                 }
                 staging.unmap();
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                encoder.copy_buffer_to_buffer(&staging, a as u64, buffer, a as u64, (b - a) as u64);
+                encoder.copy_buffer_to_buffer(staging, a as u64, buffer, a as u64, (b - a) as u64);
                 // The queue runs the copy before any later submission: no need to wait for it.
-                gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
+                *last_copy = Some(gpu.checked(|| gpu.queue.submit([encoder.finish()]))?);
                 Ok(())
             }
         }
