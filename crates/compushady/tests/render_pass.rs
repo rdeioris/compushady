@@ -1,6 +1,5 @@
 //! Render passes, raster state and index buffers
 //! (spec docs/superpowers/specs/2026-11-28-render-passes-design.md §7).
-#![allow(dead_code)] // the helpers serve tests that later tasks append
 use compushady::*;
 
 /// Every backend with command lists (debug devices with `COMPUSHADY_TEST_DEBUG=1`).
@@ -265,6 +264,9 @@ fn pass_rules() {
         assert!(value(list.set_scissor(Rect { x: 8, y: 0, width: 9, height: 1 })), "{backend:?}: scissor too large");
         assert!(value(list.set_index_buffer(&a, 2, IndexFormat::U32)), "{backend:?}: unaligned index offset");
         assert!(value(list.set_index_buffer(&t, 0, IndexFormat::U32)), "{backend:?}: a texture as index buffer");
+        assert!(value(list.set_index_buffer(&a, 16, IndexFormat::U32)), "{backend:?}: index offset at the end of the buffer");
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        assert!(value(list.set_index_buffer(&rb, 0, IndexFormat::U32)), "{backend:?}: a readback buffer as index buffer");
         list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 4.0, height: 4.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
         list.set_scissor(Rect { x: 8, y: 8, width: 8, height: 8 }).unwrap();
         list.set_blend_constant(RED).unwrap();
@@ -993,6 +995,102 @@ fn one_shot_draw_indexed() {
     }
 }
 
+/// A validation message the tests fail on: the hazards of tests/command_list.rs::no_hazards,
+/// plus Vulkan validation errors.
+fn reported(m: &str) -> bool {
+    let simultaneous_uav = m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
+    let hazard = !simultaneous_uav && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
+    // Validation layer 1.3.280 (the Windows SDK's) looks mutable descriptor type lists up by
+    // binding number and reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
+    let known_false = m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    (hazard || m.contains("VUID-")) && !known_false
+}
+
+/// No reported validation message so far (on debug devices). Vulkan's are process-wide: a
+/// report may come from an earlier test of the process.
+fn assert_clean(device: &Device, what: &str) {
+    let messages = device.debug_messages();
+    let reports: Vec<&String> = messages.iter().filter(|m| reported(m)).collect();
+    assert!(reports.is_empty(), "{:?}: {what} (or a test before it): validation reports:
+{reports:#?}", device.backend());
+}
+
+/// One-shot draws on a pipeline baked on 2D array targets go to slice 0, indexed or not.
+#[test]
+fn one_shot_draws_on_array_targets() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &[L, R].concat());
+        let t = device.create_texture(TextureDesc::d2(16, 16, RGBA).with_slices(2)).unwrap();
+        let d = device.create_texture(TextureDesc::d2(16, 16, D32).with_slices(2)).unwrap();
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let r = match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&t], dsv: Some(&d), srv: &[&v], push_size: 48, ..Default::default() }) {
+            Err(Error::Unsupported(_)) => continue,
+            other => other.unwrap(),
+        };
+        let ib = u32s(&device, &[0, 1, 2, 3, 4, 5]);
+        r.clear(BLACK).unwrap();
+        r.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 3, 0, 0, &solid(RED)).unwrap();
+        r.draw(3, 1, 0, 0, &solid(GREEN)).unwrap();
+        assert_eq!(pixel(&device, &t, 13, 8), [255, 0, 0, 255], "{backend:?}: one-shot indexed draw into slice 0");
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: one-shot draw into slice 0");
+        // Still refused in a pass of the caller's.
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load)], depth: None })), "{backend:?}: an array target in a pass");
+        assert_clean(&device, "array targets");
+    }
+}
+
+/// Clears of integer targets store the clear value converted, on every backend: through a pass's
+/// `Load::Clear` and through `Rasterizer::clear`.
+#[test]
+fn integer_clears() {
+    const UINT_SHADER: &str = "float4 vs(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); } uint4 ps() : SV_Target0 { return 0; }";
+    const SINT_SHADER: &str = "float4 vs(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); } int4 ps() : SV_Target0 { return 0; }";
+    for device in devices() {
+        let backend = device.backend();
+        for (format, value_f, expected, shader) in [(Format::R32_UINT, 7.0, 7u32, UINT_SHADER), (Format::R32_SINT, -5.0, (-5i32) as u32, SINT_SHADER)] {
+            let t = match device.create_texture(TextureDesc::d2(16, 16, format)) {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("{backend:?}: {format:?} skipped ({e:?})");
+                    continue;
+                }
+            };
+            let read = |t: &Texture| u32::from_le_bytes(pixel(&device, t, 5, 5));
+            let mut list = device.create_command_list().unwrap();
+            match list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Clear([value_f, 0.0, 0.0, 0.0]))], depth: None }) {
+                Ok(()) => {}
+                Err(Error::Value(e)) | Err(Error::Unsupported(e)) => {
+                    println!("{backend:?}: {format:?} target skipped ({e})");
+                    continue;
+                }
+                Err(e) => panic!("{backend:?}: {e:?}"),
+            }
+            list.end_render().unwrap();
+            submit(&device, list);
+            assert_eq!(read(&t), expected, "{backend:?}: {format:?} cleared in a pass");
+            if shaders::dxc::available() {
+                let t2 = device.create_texture(TextureDesc::d2(16, 16, format)).unwrap();
+                let vs = shaders::hlsl(shader, "vs", "vs_6_0");
+                let ps = shaders::hlsl(shader, "ps", "ps_6_0");
+                match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&t2], ..Default::default() }) {
+                    Err(Error::Unsupported(e)) => println!("{backend:?}: {format:?} Rasterizer::clear skipped ({e})"),
+                    r => {
+                        r.unwrap().clear([value_f, 0.0, 0.0, 0.0]).unwrap();
+                        assert_eq!(read(&t2), expected, "{backend:?}: {format:?} cleared by Rasterizer::clear");
+                    }
+                }
+            }
+        }
+        assert_clean(&device, "integer clears");
+    }
+}
+
 /// A mesh shader drawing the right triangle `R` in `push.color`.
 const MESH: &str = r#"
 struct Push { float4 color; };
@@ -1161,22 +1259,13 @@ fn depth_bias_on_lines_and_points() {
 /// validation reports. D3D12 GPU-based validation runs with `COMPUSHADY_SYNC_VALIDATION=1`, Vulkan
 /// synchronization validation with the layer's `VK_LAYER_VALIDATE_SYNC=1`. Vulkan messages are
 /// process-wide, so this also sees what the tests before it reported (all of them with
-/// `--test-threads=1`).
+/// `--test-threads=1`; `assert_clean` checks and drains them earlier in some tests).
 #[test]
 fn validation_is_clean() {
     if !shaders::dxc::available() || std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() != Ok("1") {
         println!("validation_is_clean skipped (needs COMPUSHADY_TEST_DEBUG=1)");
         return;
     }
-    // The hazards of tests/command_list.rs::no_hazards, plus Vulkan validation errors.
-    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
-    let hazard = |m: &str| {
-        !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"))
-    };
-    // Validation layer 1.3.280 (the Windows SDK's) looks mutable descriptor type lists up by
-    // binding number and reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
-    let reported = |m: &str| (hazard(m) || m.contains("VUID-")) && !known_false(m);
     for device in devices() {
         let backend = device.backend();
         let v = verts(&device, &[L, R].concat());

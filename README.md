@@ -615,6 +615,7 @@ pass has, as long as their formats match:
 ```py
 from compushady import CommandList, Rasterizer, BlendState, BlendComponent, DepthState, LOAD, DONT_CARE
 from compushady import BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA, COMPARE_LESS, CULL_NONE
+from compushady.formats import R8G8B8A8_UNORM, D32_FLOAT
 
 over = BlendState(color=BlendComponent(BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA))
 pipeline = Rasterizer(vs, ps, rtv_formats=[R8G8B8A8_UNORM], dsv_format=D32_FLOAT, srv=[vertices],
@@ -891,13 +892,17 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
   points are always one pixel, on every backend; separately, wgpu over D3D12 refuses a shader
   that writes the point size (naga's HLSL backend has no such builtin).
 * wgpu: `Min`/`Max` blending only with `One` factors, no depth bias on lines and points, and each
-  strip pipeline is built twice (U16 and U32 indices).
+  strip pipeline is built twice (U16 and U32 indices). A viewport wider or taller than the
+  adapter's `max_texture_dimension_2d` (often 8192 or 16384) is refused, at submit rather than at
+  `set_viewport`; D3D12 and Vulkan accept it.
 * Metal: blending 32-bit float targets needs an Apple7 GPU or later, or a Mac2 one (Intel and
   AMD Macs); U16 indices read from an
   offset that is not a multiple of 4 may be misaligned on Intel and AMD Macs.
 * Errors on every backend: a scissor outside the targets, an index offset that is not a multiple
-  of the index size, a mesh pipeline with a topology other than triangle lists, 1D and 3D targets,
-  array targets in a render pass.
+  of the index size, an index offset at or past the end of the index buffer, a READBACK buffer as
+  index buffer, a mesh pipeline with a topology other than triangle lists, 1D and 3D targets,
+  array targets in a render pass (a pipeline's baked array targets take its one-shot draws,
+  indexed or not, in slice 0).
 
 ### wgpu / WebGPU limits
 

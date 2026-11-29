@@ -195,7 +195,7 @@ export type Load<T> = "load" | "dont-care" | T;
 export interface RasterizerOptions extends ComputeOptions {
   /** Render targets (`@location(0..)` / `SV_Target0..`): 2D textures of the same size, up to 8. */
   rtv?: Texture2D[];
-  /** Depth target: a `D32_FLOAT` texture (depth test less, depth writes). */
+  /** Depth target: a `D32_FLOAT` texture (by default depth test less, with depth writes). */
   dsv?: Texture2D | null;
   /** Draw triangle edges only (when the adapter supports it). */
   wireframe?: boolean;
