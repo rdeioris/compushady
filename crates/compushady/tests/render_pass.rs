@@ -938,3 +938,32 @@ fn vulkan_render_path_follows_the_environment() {
         }
     }
 }
+
+#[test]
+fn one_shot_draw_indexed() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let v = verts(&device, &[L, R].concat());
+        let t = target(&device);
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let r = match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&t], srv: &[&v], push_size: 48, ..Default::default() }) {
+            Err(Error::Unsupported(_)) => continue,
+            other => other.unwrap(),
+        };
+        let ib = u32s(&device, &[0, 1, 2, 3, 4, 5]);
+        r.clear(BLACK).unwrap();
+        r.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 3, 0, 0, &solid(RED)).unwrap();
+        assert_eq!(pixel(&device, &t, 13, 8), [255, 0, 0, 255], "{backend:?}: one-shot indexed draw");
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 0, 0, 0], "{backend:?}: loaded, not cleared");
+        r.draw_indexed_submit(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &solid(GREEN)).unwrap().wait().unwrap();
+        assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: draw_indexed_submit");
+        assert_eq!(pixel(&device, &t, 13, 8), [255, 0, 0, 255], "{backend:?}: earlier draw kept");
+        // A formats-only pipeline has nothing to draw into outside a pass.
+        let f = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], srv: &[&v], push_size: 48, ..Default::default() }).unwrap();
+        assert!(matches!(f.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &solid(RED)), Err(Error::Value(_))), "{backend:?}");
+    }
+}

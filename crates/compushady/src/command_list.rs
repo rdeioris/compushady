@@ -560,7 +560,7 @@ impl CommandList {
             return Err(Error::Value(format!("at most 8 colour targets ({} given)", desc.color.len())));
         }
         if desc.color.is_empty() && desc.depth.is_none() {
-            return Err(Error::Value("a render pass needs a colour or a depth target (a Rasterizer with target formats only draws inside a pass on such targets)".into()));
+            return Err(Error::Value("a render pass needs a colour or a depth target (a Rasterizer with target formats only has none of its own: it draws inside a pass on yours)".into()));
         }
         let mut size = None;
         let mut colors = Vec::with_capacity(desc.color.len());

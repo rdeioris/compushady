@@ -20,7 +20,7 @@ use crate::backend::{self, RasterizerImpl, SamplerImpl};
 use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
 use crate::raster_state::RasterState;
-use crate::{BindingClass, BlendState, CullMode, DepthState, Device, Error, Format, Resource, Result, Sampler, Texture, Topology};
+use crate::{BindingClass, BlendState, Buffer, ColorTarget, DepthTarget, IndexFormat, Load, RenderPassDesc, CullMode, DepthState, Device, Error, Format, Resource, Result, Sampler, Texture, Topology};
 
 /// Targets, resources and state of a [`Rasterizer`].
 #[derive(Default, Clone, Copy)]
@@ -432,6 +432,31 @@ impl Rasterizer {
     /// `draw` as a future.
     pub fn draw_async(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> GpuFuture {
         GpuFuture::from_result(self.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push))
+    }
+
+    /// One indexed draw into the baked targets, keeping their contents (a one-operation
+    /// [`CommandList`](crate::CommandList): a render pass that loads and stores) and wait (in
+    /// browsers: queue only). A pipeline with target formats only has no targets of its own:
+    /// draw it inside a render pass.
+    pub fn draw_indexed(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<()> {
+        Device::finish(self.draw_indexed_submit(index_buffer, index_offset, format, indices, instances, first_index, base_vertex, first_instance, push)?)
+    }
+
+    /// Queue an indexed draw without waiting.
+    pub fn draw_indexed_submit(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence> {
+        let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true }).collect();
+        let depth = self.depth_target.as_ref().map(|t| DepthTarget { view: t, load: Load::Load, store: true });
+        self.device.one_shot(|l| {
+            l.begin_render(&RenderPassDesc { color: &color, depth })?;
+            l.set_index_buffer(index_buffer, index_offset, format)?;
+            l.draw_indexed(self, indices, instances, first_index, base_vertex, first_instance, push)?;
+            l.end_render()
+        })
+    }
+
+    /// `draw_indexed` as a future.
+    pub fn draw_indexed_async(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.draw_indexed_submit(index_buffer, index_offset, format, indices, instances, first_index, base_vertex, first_instance, push))
     }
 
     /// Draw with arguments from a GPU buffer and wait (in browsers: queue only).
