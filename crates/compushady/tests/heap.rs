@@ -210,6 +210,8 @@ fn sampler_heap() {
         let (it, io) = (heap.add_srv(&texture).unwrap(), heap.add_uav(&out).unwrap());
         let is = heap.add_sampler(&linear_clamp).unwrap();
         let pipeline = device.create_compute(&shader, ComputeDesc { heap: Some(&heap), push_size: 12, ..Default::default() }).unwrap();
+        // A heap pipeline has no slots: binding one is refused up front.
+        assert!(matches!(pipeline.bind_uav(0, &out), Err(Error::Value(_))), "{:?}", device.backend());
         pipeline.dispatch(1, 1, 1, &push(&[it, is, io])).unwrap();
         let rb = device.create_buffer(BufferDesc { size: 32, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
         out.copy_to(&rb, &CopyRegion::default()).unwrap();
