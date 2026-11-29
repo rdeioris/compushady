@@ -141,7 +141,24 @@ impl Device {
         let srv: Vec<_> = bindings.srv.iter().collect();
         let uav: Vec<_> = bindings.uav.iter().collect();
         let samplers: Vec<_> = bindings.samplers.iter().collect();
-        let desc = cs::RasterizerDesc { rtv: &rtv, dsv: bindings.dsv.as_ref(), cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, wireframe, ccw, ..Default::default() };
+        let desc = cs::RasterizerDesc {
+            rtv: &rtv,
+            dsv: bindings.dsv.as_ref(),
+            cbv: &cbv,
+            srv: &srv,
+            uav: &uav,
+            samplers: &samplers,
+            push_size,
+            wireframe,
+            ccw,
+            rtv_formats: &bindings.rtv_formats,
+            dsv_format: bindings.dsv_format,
+            blend: &bindings.blend,
+            depth: bindings.depth.unwrap_or_default(),
+            cull: bindings.cull.unwrap_or_default(),
+            topology: bindings.topology.unwrap_or_default(),
+            ..Default::default()
+        };
         let inner = self.inner.create_rasterizer(&vs.blob, &ps.blob, desc).map_err(js_err)?;
         Ok(Rasterizer { inner, device: self.inner.clone() })
     }
@@ -215,6 +232,73 @@ pub struct Bindings {
     srv: Vec<cs::Resource>,
     uav: Vec<cs::Resource>,
     samplers: Vec<cs::Sampler>,
+    rtv_formats: Vec<cs::Format>,
+    dsv_format: Option<cs::Format>,
+    blend: Vec<cs::BlendState>,
+    depth: Option<cs::DepthState>,
+    cull: Option<cs::CullMode>,
+    topology: Option<cs::Topology>,
+}
+
+const BLEND_FACTORS: [cs::BlendFactor; 17] = [
+    cs::BlendFactor::Zero,
+    cs::BlendFactor::One,
+    cs::BlendFactor::Src,
+    cs::BlendFactor::OneMinusSrc,
+    cs::BlendFactor::SrcAlpha,
+    cs::BlendFactor::OneMinusSrcAlpha,
+    cs::BlendFactor::Dst,
+    cs::BlendFactor::OneMinusDst,
+    cs::BlendFactor::DstAlpha,
+    cs::BlendFactor::OneMinusDstAlpha,
+    cs::BlendFactor::SrcAlphaSaturated,
+    cs::BlendFactor::Constant,
+    cs::BlendFactor::OneMinusConstant,
+    cs::BlendFactor::Src1,
+    cs::BlendFactor::OneMinusSrc1,
+    cs::BlendFactor::Src1Alpha,
+    cs::BlendFactor::OneMinusSrc1Alpha,
+];
+const BLEND_OPS: [cs::BlendOp; 5] = [cs::BlendOp::Add, cs::BlendOp::Subtract, cs::BlendOp::ReverseSubtract, cs::BlendOp::Min, cs::BlendOp::Max];
+const COMPARE_OPS: [cs::CompareOp; 8] = [
+    cs::CompareOp::Never,
+    cs::CompareOp::Less,
+    cs::CompareOp::Equal,
+    cs::CompareOp::LessEqual,
+    cs::CompareOp::Greater,
+    cs::CompareOp::NotEqual,
+    cs::CompareOp::GreaterEqual,
+    cs::CompareOp::Always,
+];
+const CULL_MODES: [cs::CullMode; 3] = [cs::CullMode::None, cs::CullMode::Front, cs::CullMode::Back];
+const TOPOLOGIES: [cs::Topology; 5] =
+    [cs::Topology::TriangleList, cs::Topology::TriangleStrip, cs::Topology::LineList, cs::Topology::LineStrip, cs::Topology::PointList];
+
+/// The `index`th of `table` (the numbers are the order of the arrays in `js/compushady.js`).
+fn pick<T: Copy>(table: &[T], index: u32, what: &str) -> Result<T, JsError> {
+    table.get(index as usize).copied().ok_or_else(|| JsError::new(&format!("invalid {what}")))
+}
+
+fn blend_component(src: u32, dst: u32, op: u32) -> Result<cs::BlendComponent, JsError> {
+    Ok(cs::BlendComponent { src: pick(&BLEND_FACTORS, src, "blend factor")?, dst: pick(&BLEND_FACTORS, dst, "blend factor")?, op: pick(&BLEND_OPS, op, "blend op")? })
+}
+
+fn index_format(format: u32) -> Result<cs::IndexFormat, JsError> {
+    match format {
+        0 => Ok(cs::IndexFormat::U16),
+        1 => Ok(cs::IndexFormat::U32),
+        _ => Err(JsError::new("invalid index format")),
+    }
+}
+
+/// 0 = load, 1 = clear to the given value, 2 = don't care.
+fn load<T>(mode: u32, value: T) -> Result<cs::Load<T>, JsError> {
+    match mode {
+        0 => Ok(cs::Load::Load),
+        1 => Ok(cs::Load::Clear(value)),
+        2 => Ok(cs::Load::DontCare),
+        _ => Err(JsError::new("invalid load operation")),
+    }
 }
 
 #[wasm_bindgen]
@@ -240,6 +324,67 @@ impl Bindings {
     }
     pub fn dsv(&mut self, r: &Resource) {
         self.dsv = Some(r.inner.clone());
+    }
+    /// Format of the next colour target (a pipeline with formats and no `rtv` draws in render passes only).
+    #[wasm_bindgen(js_name = rtvFormat)]
+    pub fn rtv_format(&mut self, format: u32) {
+        self.rtv_formats.push(cs::Format(format));
+    }
+    #[wasm_bindgen(js_name = dsvFormat)]
+    pub fn dsv_format(&mut self, format: u32) {
+        self.dsv_format = Some(cs::Format(format));
+    }
+    /// Blend state of the next colour target (factors, ops and the write mask as numbers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend(&mut self, color_src: u32, color_dst: u32, color_op: u32, alpha_src: u32, alpha_dst: u32, alpha_op: u32, write_mask: u32) -> Result<(), JsError> {
+        self.blend.push(cs::BlendState {
+            color: blend_component(color_src, color_dst, color_op)?,
+            alpha: blend_component(alpha_src, alpha_dst, alpha_op)?,
+            write_mask: cs::ColorWrites((write_mask & 15) as u8),
+        });
+        Ok(())
+    }
+    pub fn depth(&mut self, compare: u32, write: bool, bias_constant: i32, bias_slope: f32, bias_clamp: f32) -> Result<(), JsError> {
+        self.depth = Some(cs::DepthState {
+            compare: pick(&COMPARE_OPS, compare, "compare op")?,
+            write,
+            bias: cs::DepthBias { constant: bias_constant, slope: bias_slope, clamp: bias_clamp },
+        });
+        Ok(())
+    }
+    pub fn cull(&mut self, mode: u32) -> Result<(), JsError> {
+        self.cull = Some(pick(&CULL_MODES, mode, "cull mode")?);
+        Ok(())
+    }
+    pub fn topology(&mut self, topology: u32) -> Result<(), JsError> {
+        self.topology = Some(pick(&TOPOLOGIES, topology, "topology")?);
+        Ok(())
+    }
+}
+
+/// The targets of a render pass, collected by reference (see `CommandList.beginRender`).
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct RenderTargets {
+    colors: Vec<(cs::Resource, cs::Load<[f32; 4]>, bool)>,
+    depth_target: Option<(cs::Resource, cs::Load<f32>, bool)>,
+}
+
+#[wasm_bindgen]
+impl RenderTargets {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> RenderTargets {
+        Self::default()
+    }
+    /// Add a colour target; `load_op`: 0 = load, 1 = clear to `color`, 2 = don't care.
+    pub fn color(&mut self, view: &Resource, load_op: u32, color: &[f32], store: bool) -> Result<(), JsError> {
+        self.colors.push((view.inner.clone(), load(load_op, rgba(color))?, store));
+        Ok(())
+    }
+    /// Set the depth target; `load_op`: 0 = load, 1 = clear to `value`, 2 = don't care.
+    pub fn depth(&mut self, view: &Resource, load_op: u32, value: f32, store: bool) -> Result<(), JsError> {
+        self.depth_target = Some((view.inner.clone(), load(load_op, value)?, store));
+        Ok(())
     }
 }
 
@@ -408,6 +553,20 @@ impl Rasterizer {
         Ok(Fence { inner, device: self.device.clone() })
     }
 
+    /// Queue an indexed draw (`format`: 0 = u16, 1 = u32; `offset` in bytes).
+    #[wasm_bindgen(js_name = drawIndexed)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+        self.inner.draw_indexed(&index_buffer.inner, offset as u64, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = drawIndexedSubmit)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_submit(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence, JsError> {
+        let inner = self.inner.draw_indexed_submit(&index_buffer.inner, offset as u64, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
+
     /// Queue a clear of the render targets to `color` (r, g, b, a) and of the depth target to 1.
     pub fn clear(&self, color: &[f32]) -> Result<(), JsError> {
         self.inner.clear(rgba(color)).map_err(js_err)
@@ -474,6 +633,52 @@ impl CommandList {
 
     pub fn clear(&mut self, r: &Rasterizer, color: &[f32]) -> Result<(), JsError> {
         self.list()?.clear(&r.inner, rgba(color)).map_err(js_err)
+    }
+
+    /// Open a render pass on `targets`.
+    #[wasm_bindgen(js_name = beginRender)]
+    pub fn begin_render(&mut self, targets: &RenderTargets) -> Result<(), JsError> {
+        let color: Vec<cs::ColorTarget<'_>> = targets.colors.iter().map(|(view, load, store)| cs::ColorTarget { view, load: *load, store: *store }).collect();
+        let depth = targets.depth_target.as_ref().map(|(view, load, store)| cs::DepthTarget { view, load: *load, store: *store });
+        self.list()?.begin_render(&cs::RenderPassDesc { color: &color, depth }).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = endRender)]
+    pub fn end_render(&mut self) -> Result<(), JsError> {
+        self.list()?.end_render().map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = setViewport)]
+    pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) -> Result<(), JsError> {
+        self.list()?.set_viewport(cs::Viewport { x, y, width, height, min_depth, max_depth }).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = setScissor)]
+    pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), JsError> {
+        self.list()?.set_scissor(cs::Rect { x, y, width, height }).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = setBlendConstant)]
+    pub fn set_blend_constant(&mut self, color: &[f32]) -> Result<(), JsError> {
+        self.list()?.set_blend_constant(rgba(color)).map_err(js_err)
+    }
+
+    /// `format`: 0 = u16, 1 = u32.
+    #[wasm_bindgen(js_name = setIndexBuffer)]
+    pub fn set_index_buffer(&mut self, buffer: &Resource, offset: f64, format: u32) -> Result<(), JsError> {
+        self.list()?.set_index_buffer(&buffer.inner, offset as u64, index_format(format)?).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = drawIndexed)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed(&mut self, r: &Rasterizer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+        self.list()?.draw_indexed(&r.inner, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = drawIndexedIndirect)]
+    pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsError> {
+        let indirect = cs::DrawIndirect::multi(&args.inner, offset as u64, draw_count, stride);
+        self.list()?.draw_indexed_indirect(&r.inner, indirect, push).map_err(js_err)
     }
 
     /// `region` as in `Resource.copyTo`.

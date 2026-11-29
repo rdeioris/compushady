@@ -351,6 +351,185 @@ test('rasterizer: depth, winding, two targets', async () => {
   assertEqual(await pixel(a, 8, 8), [255, 255, 255, 255], 'ccw: true draws it');
 });
 
+// Render passes of command lists. Vertices come from verts by vertex_index; each instance moves right
+// by dx, each draw right by shift and forward by dz (no push constants on WebGPU: every draw rebinds
+// its own uniform buffer).
+const PASS_WGSL = `
+struct Params { color: vec4<f32>, color1: vec4<f32>, dx: f32, dz: f32, shift: f32, pad: f32 }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+    let v = verts[id];
+    return vec4<f32>(v.x + f32(inst) * params.dx + params.shift, v.y, v.z + params.dz, 1.0);
+}
+
+@fragment
+fn ps() -> @location(0) vec4<f32> { return params.color; }`;
+
+// Left triangle, clockwise: covers pixel (2, 8) of a 16x16 target, not (13, 8).
+const TRI_L = [[-1, -1, 0, 1], [-1, 1, 0, 1], [-0.1, 0, 0, 1]];
+// Right triangle (the mirror of L): covers pixel (13, 8).
+const TRI_R = [[0.1, 0, 0, 1], [1, 1, 0, 1], [1, -1, 0, 1]];
+const TRI_FULL = [[-1, -1, 0, 1], [-1, 3, 0, 1], [3, -1, 0, 1]];
+// Moves the left triangle onto the right half: a shift, or a dx per instance.
+const RIGHT = 1.1;
+const RED = [1, 0, 0, 1];
+const GREEN = [0, 1, 0, 1];
+const BLUE = [0, 0, 1, 1];
+const BLACK = [0, 0, 0, 0];
+const ON_RED = [255, 0, 0, 255];
+const OFF = [0, 0, 0, 0];
+
+function uniform(color, { color1 = BLACK, dx = 0, dz = 0, shift = 0 } = {}) {
+  const b = new cs.Buffer(256, cs.HEAP_UPLOAD);
+  b.upload(new Float32Array([...color, ...color1, dx, dz, shift, 0]));
+  return b;
+}
+
+function gpuBytes(data, stride) {
+  const up = new cs.Buffer(data.byteLength, cs.HEAP_UPLOAD);
+  up.upload(data);
+  const gpu = new cs.Buffer(data.byteLength, { stride });
+  up.copyTo(gpu);
+  return gpu;
+}
+
+const verts = (v) => gpuBytes(new Float32Array(v.flat()), 16);
+const u32s = (values) => gpuBytes(new Uint32Array(values), 4);
+const u16s = (values) => gpuBytes(new Uint16Array(values), 2);
+const target = (format = cs.R8G8B8A8_UNORM) => new cs.Texture2D(16, 16, format);
+
+// A pipeline for render passes (formats, no textures) that draws `v`.
+function passRaster(v, options = {}) {
+  return new cs.Rasterizer(cs.wgsl.compile(PASS_WGSL, 'vs'), cs.wgsl.compile(PASS_WGSL, 'ps'),
+    { rtvFormats: [cs.R8G8B8A8_UNORM], cbv: [uniform(BLACK)], srv: [v], ...options });
+}
+
+// Draw `(rasterizer, uniform)` pairs into a target cleared to black and a depth target cleared to `clear`.
+async function depthPass(clear, draws) {
+  const t = target();
+  const d = target(cs.D32_FLOAT);
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: t, load: BLACK }], depth: { view: d, load: clear } });
+  for (const [r, u] of draws) {
+    r.bindCbv(0, u);
+    list.draw(r, 3);
+  }
+  list.endRender();
+  await list.submit();
+  return t;
+}
+
+test('render pass: several draws in one pass', async () => {
+  const r = passRaster(verts(TRI_L));
+  const t = target();
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: t, load: BLACK }] });
+  r.bindCbv(0, uniform(RED));
+  list.draw(r, 3);
+  r.bindCbv(0, uniform(BLUE, { dx: RIGHT }));
+  list.draw(r, 3, 2);
+  list.endRender();
+  await list.submit();
+  assertEqual(await pixel(t, 2, 8), [0, 0, 255, 255], 'second draw, first instance');
+  assertEqual(await pixel(t, 13, 8), [0, 0, 255, 255], 'second draw, second instance');
+});
+
+test('render pass: reverse-Z', async () => {
+  const greater = passRaster(verts(TRI_L), { dsvFormat: cs.D32_FLOAT, depth: { compare: 'greater-equal' } });
+  // Cleared to 0: the nearer (bigger) draw wins.
+  const t = await depthPass(0, [
+    [greater, uniform(RED, { dz: 0.3 })],
+    [greater, uniform(GREEN, { dz: 0.2 })],
+    [greater, uniform(BLUE, { dz: 0.7, shift: RIGHT })],
+    [greater, uniform(GREEN, { dz: 0.5, shift: RIGHT })],
+  ]);
+  assertEqual(await pixel(t, 2, 8), ON_RED, 'reverse-Z rejected the farther draw');
+  assertEqual(await pixel(t, 13, 8), [0, 0, 255, 255], 'reverse-Z kept the nearer draw');
+});
+
+test('render pass: viewport and scissor', async () => {
+  const r = passRaster(verts(TRI_FULL));
+  const a = target();
+  const b = target();
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: a, load: BLACK }] });
+  list.setViewport(8, 0, 8, 8);
+  r.bindCbv(0, uniform(RED));
+  list.draw(r, 3);
+  list.endRender();
+  list.beginRender({ color: [{ view: b, load: BLACK }] });
+  list.setScissor(0, 8, 8, 8);
+  r.bindCbv(0, uniform(GREEN));
+  list.draw(r, 3);
+  list.endRender();
+  await list.submit();
+  assertEqual(await pixel(a, 12, 4), ON_RED, 'inside the viewport');
+  assertEqual(await pixel(a, 4, 4), OFF, 'outside the viewport');
+  assertEqual(await pixel(b, 4, 12), [0, 255, 0, 255], 'inside the scissor');
+  assertEqual(await pixel(b, 12, 12), OFF, 'outside the scissor');
+});
+
+test('render pass: indexed draws', async () => {
+  const r = passRaster(verts([...TRI_L, ...TRI_R]));
+  const ib32 = u32s([0, 1, 2, 3, 4, 5]);
+  const ib16 = u16s([3, 4, 5, 0]);
+  const args = u32s([0, 0, 0, 0, 0]);
+  const fill = new cs.Compute(cs.wgsl.compile(`
+@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+@compute @workgroup_size(1)
+fn main() { a[0] = 3u; a[1] = 1u; a[2] = 3u; a[3] = 0u; a[4] = 0u; }`), { uav: [args] });
+  const targets = Array.from({ length: 6 }, () => target());
+  const red = uniform(RED);
+  const redRight = uniform(RED, { dx: RIGHT });
+  const list = new cs.CommandList();
+  list.dispatch(fill, 1, 1, 1);
+  // u32, firstIndex.
+  list.beginRender({ color: [{ view: targets[0], load: BLACK }] });
+  r.bindCbv(0, red);
+  list.setIndexBuffer(ib32);
+  list.drawIndexed(r, 3, 1, 3);
+  list.endRender();
+  // u16.
+  list.beginRender({ color: [{ view: targets[1], load: BLACK }] });
+  list.setIndexBuffer(ib16, 0, 'u16');
+  list.drawIndexed(r, 3);
+  list.endRender();
+  // baseVertex.
+  list.beginRender({ color: [{ view: targets[2], load: BLACK }] });
+  list.setIndexBuffer(ib32, 0, 'u32');
+  list.drawIndexed(r, 3, 1, 0, 3);
+  list.endRender();
+  // Instancing.
+  list.beginRender({ color: [{ view: targets[3], load: BLACK }] });
+  r.bindCbv(0, redRight);
+  list.setIndexBuffer(ib32);
+  list.drawIndexed(r, 3, 2);
+  list.endRender();
+  // Indirect, with arguments written by the dispatch above.
+  list.beginRender({ color: [{ view: targets[4], load: BLACK }] });
+  r.bindCbv(0, red);
+  list.setIndexBuffer(ib32);
+  list.drawIndexedIndirect(r, args);
+  list.endRender();
+  // Index buffer offset (bytes).
+  list.beginRender({ color: [{ view: targets[5], load: BLACK }] });
+  list.setIndexBuffer(ib32, 12);
+  list.drawIndexed(r, 3);
+  list.endRender();
+  await list.submit();
+  const lr = async (t) => [...(await pixel(t, 2, 8)), ...(await pixel(t, 13, 8))];
+  assertEqual(await lr(targets[0]), [...OFF, ...ON_RED], 'u32 indices, firstIndex');
+  assertEqual(await lr(targets[1]), [...OFF, ...ON_RED], 'u16 indices');
+  // WebGPU's vertex_index includes the base vertex.
+  assertEqual(await lr(targets[2]), [...OFF, ...ON_RED], 'baseVertex');
+  assertEqual(await lr(targets[3]), [...ON_RED, ...ON_RED], 'instancing');
+  assertEqual(await lr(targets[4]), [...OFF, ...ON_RED], 'drawIndexedIndirect');
+  assertEqual(await lr(targets[5]), [...OFF, ...ON_RED], 'index buffer offset');
+});
+
 async function presented(canvas) {
   // The WebGPU canvas content is readable until the end of the current task.
   const c2d = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');

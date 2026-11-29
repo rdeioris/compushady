@@ -177,6 +177,21 @@ export declare class Compute {
   bindUav(index: number, resource: Resource): void;
 }
 
+export type BlendFactor = "zero" | "one" | "src" | "one-minus-src" | "src-alpha" | "one-minus-src-alpha" | "dst" | "one-minus-dst" | "dst-alpha" | "one-minus-dst-alpha" | "src-alpha-saturated" | "constant" | "one-minus-constant" | "src1" | "one-minus-src1" | "src1-alpha" | "one-minus-src1-alpha";
+export type BlendOp = "add" | "subtract" | "reverse-subtract" | "min" | "max";
+/** `src * srcFactor (op) dst * dstFactor`; the defaults (one, zero, add) do not blend. */
+export interface BlendComponent { src?: BlendFactor; dst?: BlendFactor; op?: BlendOp }
+/** Blending of one colour target; `writeMask` is R = 1, G = 2, B = 4, A = 8 (default 15). */
+export interface BlendState { color?: BlendComponent; alpha?: BlendComponent; writeMask?: number }
+export type CompareOp = "never" | "less" | "equal" | "less-equal" | "greater" | "not-equal" | "greater-equal" | "always";
+/** Defaults: `less`, write on, no bias. */
+export interface DepthState { compare?: CompareOp; write?: boolean; bias?: { constant?: number; slope?: number; clamp?: number } }
+export type CullMode = "none" | "front" | "back";
+export type Topology = "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list";
+export type IndexFormat = "u16" | "u32";
+/** What a render pass does with a target at the start: keep it, don't care, or clear to a value (`[r, g, b, a]` or a depth number). */
+export type Load<T> = "load" | "dont-care" | T;
+
 export interface RasterizerOptions extends ComputeOptions {
   /** Render targets (`@location(0..)` / `SV_Target0..`): 2D textures of the same size, up to 8. */
   rtv?: Texture2D[];
@@ -186,6 +201,34 @@ export interface RasterizerOptions extends ComputeOptions {
   wireframe?: boolean;
   /** Counter-clockwise triangles are front facing (default: clockwise). */
   ccw?: boolean;
+  /** Formats of the colour targets (default: those of `rtv`); with no `rtv` the pipeline draws in `CommandList` render passes only. */
+  rtvFormats?: number[];
+  /** Format of the depth target (default: that of `dsv`). */
+  dsvFormat?: number;
+  /** One per colour target (default: no blending, all channels written). */
+  blend?: BlendState[];
+  depth?: DepthState;
+  /** Default `"back"`. */
+  cull?: CullMode;
+  /** Default `"triangle-list"`. */
+  topology?: Topology;
+}
+
+export interface RenderPassDesc {
+  color: { view: Texture2D; load: Load<number[]>; store?: boolean }[];
+  depth?: { view: Texture2D; load: Load<number>; store?: boolean };
+}
+
+export interface DrawIndexedOptions {
+  instances?: number;
+  firstIndex?: number;
+  baseVertex?: number;
+  firstInstance?: number;
+  push?: BytesLike;
+  /** Byte offset into the index buffer (a multiple of the index size). */
+  offset?: number;
+  /** Default `"u32"`. */
+  format?: IndexFormat;
 }
 
 /**
@@ -201,6 +244,18 @@ export declare class CommandList {
   draw(rasterizer: Rasterizer, numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): void;
   drawIndirect(rasterizer: Rasterizer, indirectBuffer: Buffer, offset?: number, drawCount?: number, stride?: number, push?: BytesLike): void;
   clear(rasterizer: Rasterizer, color?: [number, number, number, number] | number[]): void;
+  /** Open a render pass on up to 8 colour targets and an optional depth target (all of one size). */
+  beginRender(desc: RenderPassDesc): void;
+  endRender(): void;
+  /** Viewport in pixels of the open pass (depth range default 0 to 1). */
+  setViewport(x: number, y: number, width: number, height: number, minDepth?: number, maxDepth?: number): void;
+  setScissor(x: number, y: number, width: number, height: number): void;
+  /** The colour of the `"constant"` blend factors. */
+  setBlendConstant(color: number[]): void;
+  setIndexBuffer(buffer: Buffer, offset?: number, format?: IndexFormat): void;
+  drawIndexed(rasterizer: Rasterizer, indices: number, instances?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number, push?: BytesLike): void;
+  /** Indexed draws from 20 byte arguments (WebGPU has no draw counts: `drawCount` draws are issued). */
+  drawIndexedIndirect(rasterizer: Rasterizer, args: Buffer, offset?: number, drawCount?: number, stride?: number, push?: BytesLike): void;
   copy(source: Resource, destination: Resource, region?: CopyRegion): void;
   /** Make the next use of each resource wait for everything recorded before it. */
   barrier(...resources: Resource[]): void;
@@ -216,6 +271,10 @@ export declare class Rasterizer {
   draw(numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): void;
   drawSubmit(numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): Fence;
   drawAsync(numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): Promise<void>;
+  /** Queue an indexed draw of `indices` indices of `indexBuffer`. */
+  drawIndexed(indexBuffer: Buffer, indices: number, options?: DrawIndexedOptions): void;
+  drawIndexedSubmit(indexBuffer: Buffer, indices: number, options?: DrawIndexedOptions): Fence;
+  drawIndexedAsync(indexBuffer: Buffer, indices: number, options?: DrawIndexedOptions): Promise<void>;
   /** Queue a clear of the render targets to `color` (default transparent black) and of depth to 1. */
   clear(color?: [number, number, number, number] | number[]): void;
   clearSubmit(color?: [number, number, number, number] | number[]): Fence;

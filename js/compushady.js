@@ -111,6 +111,27 @@ function region(options = {}) {
   return Float64Array.from(REGION, (k) => opt(options, k, 0));
 }
 
+// Raster state names; the order of each array is the numbering of the wasm layer.
+const BLEND_FACTORS = ['zero', 'one', 'src', 'one-minus-src', 'src-alpha', 'one-minus-src-alpha', 'dst', 'one-minus-dst',
+  'dst-alpha', 'one-minus-dst-alpha', 'src-alpha-saturated', 'constant', 'one-minus-constant', 'src1', 'one-minus-src1',
+  'src1-alpha', 'one-minus-src1-alpha'];
+const BLEND_OPS = ['add', 'subtract', 'reverse-subtract', 'min', 'max'];
+const COMPARE_OPS = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
+const CULL_MODES = ['none', 'front', 'back'];
+const TOPOLOGIES = ['triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list'];
+const INDEX_FORMATS = ['u16', 'u32'];
+
+function named(table, name, what) {
+  const i = table.indexOf(name);
+  if (i < 0) throw new TypeError(`invalid ${what} ${JSON.stringify(name)} (expected one of ${table.join(', ')})`);
+  return i;
+}
+
+function blendComponent(c = {}) {
+  return [named(BLEND_FACTORS, c.src ?? 'one', 'blend factor'), named(BLEND_FACTORS, c.dst ?? 'zero', 'blend factor'),
+    named(BLEND_OPS, c.op ?? 'add', 'blend op')];
+}
+
 /** Completion of queued GPU work: `done`, `wait()`, or simply `await fence`. */
 export class Fence {
   constructor(handle) {
@@ -312,6 +333,11 @@ export class Rasterizer {
    * vertex/instance index) into `rtv` (2D textures of the same size) and an optional `dsv`
    * (a `D32_FLOAT` texture: depth test less, depth writes). Back faces are culled, clockwise is
    * front unless `ccw`; clip space is y-up.
+   *
+   * Raster state: `rtvFormats` / `dsvFormat` (pipelines for render passes of a `CommandList` need no
+   * textures), `blend` (one `{color, alpha, writeMask}` per target), `depth` (`{compare, write, bias}`),
+   * `cull` (`'none' | 'front' | 'back'`) and `topology` (`'triangle-list'`, `'triangle-strip'`, `'line-list'`,
+   * `'line-strip'`, `'point-list'`).
    */
   constructor(vs, ps, options = {}) {
     this.device = options.device || getCurrentDevice();
@@ -324,6 +350,22 @@ export class Rasterizer {
     for (const r of opt(options, 'uav', [])) bindings.uav(r.handle);
     for (const s of opt(options, 'samplers', [])) bindings.sampler(s.handle);
     try {
+      for (const f of opt(options, 'rtv_formats', [])) bindings.rtvFormat(f);
+      const dsvFormat = opt(options, 'dsv_format', undefined);
+      if (dsvFormat !== undefined && dsvFormat !== null) bindings.dsvFormat(dsvFormat);
+      for (const b of opt(options, 'blend', [])) {
+        bindings.blend(...blendComponent(b.color), ...blendComponent(b.alpha), b.writeMask ?? b.write_mask ?? 15);
+      }
+      const depth = opt(options, 'depth', undefined);
+      if (depth) {
+        const bias = depth.bias ?? {};
+        bindings.depth(named(COMPARE_OPS, depth.compare ?? 'less', 'compare op'), depth.write ?? true,
+          bias.constant ?? 0, bias.slope ?? 0, bias.clamp ?? 0);
+      }
+      const cull = opt(options, 'cull', undefined);
+      if (cull !== undefined) bindings.cull(named(CULL_MODES, cull, 'cull mode'));
+      const topology = opt(options, 'topology', undefined);
+      if (topology !== undefined) bindings.topology(named(TOPOLOGIES, topology, 'topology'));
       this.handle = this.device.handle.createRasterizer(
         vs.handle,
         ps.handle,
@@ -346,6 +388,19 @@ export class Rasterizer {
   async drawAsync(numVertices, numInstances = 1, startVertex = 0, startInstance = 0, push = undefined) {
     await this.drawSubmit(numVertices, numInstances, startVertex, startInstance, push).wait();
   }
+  /**
+   * Queue an indexed draw of `indices` indices from `indexBuffer`; options `{instances = 1, firstIndex,
+   * baseVertex, firstInstance, push, offset (bytes into the buffer), format ('u16' | 'u32', default 'u32')}`.
+   */
+  drawIndexed(indexBuffer, indices, options = {}) {
+    this.handle.drawIndexed(indexBuffer.handle, ...indexedArgs(indices, options));
+  }
+  drawIndexedSubmit(indexBuffer, indices, options = {}) {
+    return new Fence(this.handle.drawIndexedSubmit(indexBuffer.handle, ...indexedArgs(indices, options)));
+  }
+  async drawIndexedAsync(indexBuffer, indices, options = {}) {
+    await this.drawIndexedSubmit(indexBuffer, indices, options).wait();
+  }
   /** Queue a clear of the render targets to `color` and of the depth target to 1. */
   clear(color = [0, 0, 0, 0]) {
     this.handle.clear(new Float32Array(color));
@@ -362,6 +417,19 @@ export class Rasterizer {
   bindUav(index, resource) {
     this.handle.bindUav(index, resource.handle);
   }
+}
+
+// offset, format, indices, instances, firstIndex, baseVertex, firstInstance, push (of `Rasterizer.drawIndexed`)
+function indexedArgs(indices, o) {
+  return [o.offset ?? 0, named(INDEX_FORMATS, o.format ?? 'u32', 'index format'), indices, o.instances ?? 1,
+    o.firstIndex ?? 0, o.baseVertex ?? 0, o.firstInstance ?? 0, bytes(o.push)];
+}
+
+function loadOp(load, what) {
+  if (load === 'load') return [0, undefined];
+  if (load === 'dont-care') return [2, undefined];
+  if (typeof load === 'number' || (load && typeof load === 'object' && 'length' in load)) return [1, load];
+  throw new TypeError(`invalid load of a ${what}: expected 'load', 'dont-care' or a clear value`);
 }
 
 /**
@@ -389,6 +457,54 @@ export class CommandList {
   }
   clear(rasterizer, color = [0, 0, 0, 0]) {
     this.handle.clear(rasterizer.handle, new Float32Array(color));
+  }
+  /**
+   * Open a render pass: `{color: [{view, load, store = true}], depth: {view, load, store = true}}`,
+   * where `load` is `'load'`, `'dont-care'`, or a clear value (`[r, g, b, a]` / a depth number). Draw
+   * with `draw` / `drawIndexed` / `drawIndirect` / `drawIndexedIndirect` of rasterizers made for the
+   * targets' formats, then `endRender()`.
+   */
+  beginRender(desc) {
+    const targets = new native.RenderTargets();
+    try {
+      for (const c of desc.color ?? []) {
+        const [op, value] = loadOp(c.load, 'colour target');
+        targets.color(c.view.handle, op, new Float32Array(op === 1 ? value : []), c.store ?? true);
+      }
+      if (desc.depth) {
+        const [op, value] = loadOp(desc.depth.load, 'depth target');
+        targets.depth(desc.depth.view.handle, op, op === 1 ? value : 0, desc.depth.store ?? true);
+      }
+      this.handle.beginRender(targets);
+    } finally {
+      targets.free();
+    }
+  }
+  endRender() {
+    this.handle.endRender();
+  }
+  /** Viewport in pixels (default depth range 0 to 1) of the open pass. */
+  setViewport(x, y, width, height, minDepth = 0, maxDepth = 1) {
+    this.handle.setViewport(x, y, width, height, minDepth, maxDepth);
+  }
+  setScissor(x, y, width, height) {
+    this.handle.setScissor(x, y, width, height);
+  }
+  /** The colour of the `'constant'` blend factors. */
+  setBlendConstant(color) {
+    this.handle.setBlendConstant(new Float32Array(color));
+  }
+  /** The index buffer of the following indexed draws of the pass (`offset` in bytes). */
+  setIndexBuffer(buffer, offset = 0, format = 'u32') {
+    this.handle.setIndexBuffer(buffer.handle, offset, named(INDEX_FORMATS, format, 'index format'));
+  }
+  /** Draw `indices` indices of the index buffer set with `setIndexBuffer`. */
+  drawIndexed(rasterizer, indices, instances = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0, push = undefined) {
+    this.handle.drawIndexed(rasterizer.handle, indices, instances, firstIndex, baseVertex, firstInstance, bytes(push));
+  }
+  /** Indexed draws from 20 byte arguments in `args` (there are no draw counts on WebGPU: `drawCount` draws are issued). */
+  drawIndexedIndirect(rasterizer, args, offset = 0, drawCount = 1, stride = 20, push = undefined) {
+    this.handle.drawIndexedIndirect(rasterizer.handle, args.handle, offset, drawCount, stride, bytes(push));
   }
   /** GPU copy; `region` as in `Resource.copyTo`. */
   copy(source, destination, region_ = {}) {
