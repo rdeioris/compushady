@@ -203,10 +203,10 @@ impl CommandList {
             self.keep.push(Arc::new(b));
         }
         self.keep.extend(samplers.iter().map(|s| keep(s.clone())));
-        if let Some(h) = heap {
-            if !self.heaps.iter().any(|known| Arc::ptr_eq(&known.inner, &h.inner)) {
-                self.heaps.push(h.clone());
-            }
+        if let Some(h) = heap
+            && !self.heaps.iter().any(|known| Arc::ptr_eq(&known.inner, &h.inner))
+        {
+            self.heaps.push(h.clone());
         }
     }
 
@@ -488,11 +488,11 @@ impl CommandList {
         self.usable()?;
         let first = self.tracker.ops() == 0;
         self.tracker.full_barrier();
-        if !first {
-            if let Err(e) = self.inner.full_barrier() {
-                self.poisoned = true;
-                return Err(e);
-            }
+        if !first
+            && let Err(e) = self.inner.full_barrier()
+        {
+            self.poisoned = true;
+            return Err(e);
         }
         Ok(())
     }

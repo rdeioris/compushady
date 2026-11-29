@@ -39,18 +39,18 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let debug = *DEBUG.get_or_init(|| {
         if options.debug {
             let mut d: Option<ID3D12Debug> = None;
-            if unsafe { D3D12GetDebugInterface(&mut d) }.is_ok() {
-                if let Some(d) = d {
-                    unsafe { d.EnableDebugLayer() };
-                    // GPU-based validation checks resource states as shaders use them, at a
-                    // large cost: only on request.
-                    if std::env::var("COMPUSHADY_SYNC_VALIDATION").is_ok_and(|v| v == "1") {
-                        if let Ok(d1) = d.cast::<ID3D12Debug1>() {
-                            unsafe { d1.SetEnableGPUBasedValidation(true) };
-                        }
-                    }
-                    return true;
+            if unsafe { D3D12GetDebugInterface(&mut d) }.is_ok()
+                && let Some(d) = d
+            {
+                unsafe { d.EnableDebugLayer() };
+                // GPU-based validation checks resource states as shaders use them, at a
+                // large cost: only on request.
+                if std::env::var("COMPUSHADY_SYNC_VALIDATION").is_ok_and(|v| v == "1")
+                    && let Ok(d1) = d.cast::<ID3D12Debug1>()
+                {
+                    unsafe { d1.SetEnableGPUBasedValidation(true) };
                 }
+                return true;
             }
         }
         false

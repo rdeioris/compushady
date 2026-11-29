@@ -560,6 +560,9 @@ impl VulkanDevice {
     }
 }
 
+/// Records the submit-time fix-ups into a command buffer of their own (see `Logical::submit_list`).
+pub(crate) type Prefix<'a> = &'a mut dyn FnMut(&ash::Device, vk::CommandBuffer);
+
 impl Logical {
     /// Record with `f`, submit and wait (the KMS present path; everything else goes through
     /// command lists).
@@ -715,7 +718,7 @@ impl Logical {
     /// command buffer of its own that runs first in the same `vkQueueSubmit`. Returns the
     /// timeline value signaled when the work completes; without timeline semaphores it waits
     /// (value 0).
-    pub(crate) fn submit_list(&self, list: ListPool, prefix: Option<&mut dyn FnMut(&ash::Device, vk::CommandBuffer)>) -> Result<u64> {
+    pub(crate) fn submit_list(&self, list: ListPool, prefix: Option<Prefix<'_>>) -> Result<u64> {
         let d = &self.device;
         let with_prefix = prefix.is_some();
         let recorded = unsafe {

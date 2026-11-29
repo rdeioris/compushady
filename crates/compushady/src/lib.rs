@@ -89,10 +89,10 @@ impl Drop for TrackGuard {
     fn drop(&mut self) {
         // Pipelines, fences or lists may still hold the object: then its state stays (a new
         // resource at the same address resets it at creation instead).
-        if self.resource.strong_count() == 0 {
-            if let Some(state) = self.state.upgrade() {
-                state.lock().unwrap_or_else(|e| e.into_inner()).forget(self.key);
-            }
+        if self.resource.strong_count() == 0
+            && let Some(state) = self.state.upgrade()
+        {
+            state.lock().unwrap_or_else(|e| e.into_inner()).forget(self.key);
         }
     }
 }
