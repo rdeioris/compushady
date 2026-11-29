@@ -412,8 +412,21 @@ fn storage_format(f: naga::StorageFormat) -> Option<wgpu::TextureFormat> {
 
 const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
+/// How the CPU writes an Upload buffer (wgpu cannot map a buffer that shaders bind).
+enum Upload {
+    /// Browsers: a CPU copy, written with `queue.write_buffer` (in 4-byte aligned spans, its
+    /// bytes around an unaligned write) and read by synchronous readbacks.
+    Shadow(Mutex<Vec<u8>>),
+    /// Natively: a mappable buffer of the same size, made on the first write, that keeps what
+    /// the CPU wrote. A write maps the range, fills it and copies it over (its own bytes around
+    /// an unaligned write). Reusing it spares the fresh staging memory wgpu allocates, and the
+    /// system zeroes, for every `queue.write_buffer`.
+    Staging(Mutex<Option<wgpu::Buffer>>),
+}
+
 enum Kind {
-    Buffer { buffer: wgpu::Buffer, alloc: u64, shadow: Option<Mutex<Vec<u8>>> },
+    /// `upload`: set on Upload buffers.
+    Buffer { buffer: wgpu::Buffer, alloc: u64, upload: Option<Upload> },
     /// `view` sees every mip level (SRVs); `single` only the first one (storage bindings and
     /// render targets need single-level views).
     Texture { texture: wgpu::Texture, view: wgpu::TextureView, single: wgpu::TextureView, format: wgpu::TextureFormat },
@@ -446,13 +459,39 @@ impl WgpuResource {
         let buffer = gpu
             .checked(|| gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: alloc, usage, mapped_at_creation: false }))
             .map_err(|e| Error::Buffer(e.to_string()))?;
-        let shadow = (desc.heap_type == HeapType::Upload).then(|| Mutex::new(vec![0u8; alloc as usize]));
+        let upload = (desc.heap_type == HeapType::Upload).then(|| if WEB { Upload::Shadow(Mutex::new(vec![0u8; alloc as usize])) } else { Upload::Staging(Mutex::new(None)) });
         Ok(Self {
             gpu,
-            kind: Kind::Buffer { buffer, alloc, shadow },
+            kind: Kind::Buffer { buffer, alloc, upload },
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: alloc, row_pitch: 0, heap_type: desc.heap_type },
             view_of: None,
         })
+    }
+
+    /// Read `out.len()` bytes at `offset` of a buffer the CPU cannot map (an Upload buffer,
+    /// natively): through a copy to a mappable buffer.
+    fn read_back(&self, buffer: &wgpu::Buffer, alloc: u64, offset: u64, out: &mut [u8]) -> Result<()> {
+        let a = offset & !3;
+        let b = (offset + out.len() as u64).next_multiple_of(4).min(alloc).max(a + 4);
+        let gpu = &self.gpu;
+        let staging = gpu.checked(|| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: b - a, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        })?;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(buffer, a, &staging, 0, b - a);
+        gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        gpu.wait()?;
+        rx.recv()
+            .map_err(|_| Error::Backend("map callback dropped".into()))?
+            .map_err(|e| Error::Backend(format!("unable to map buffer: {e}")))?;
+        let view = staging.get_mapped_range(..).map_err(|e| Error::Backend(format!("{e:?}")))?;
+        let s = (offset - a) as usize;
+        out.copy_from_slice(&view[s..s + out.len()]);
+        Ok(())
     }
 
     fn new_texture(gpu: Arc<Gpu>, desc: &TextureDesc) -> Result<Self> {
@@ -674,18 +713,65 @@ impl ResourceImpl for WgpuResource {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
-        let Kind::Buffer { buffer, shadow: Some(shadow), .. } = &self.kind else {
+        let Kind::Buffer { buffer, alloc, upload: Some(upload) } = &self.kind else {
             return Err(Error::Unsupported("writing to HEAP_READBACK buffers on wgpu".into()));
         };
-        let mut shadow = shadow.lock().unwrap();
+        if data.is_empty() {
+            return Ok(());
+        }
+        let gpu = &self.gpu;
         let start = offset as usize;
-        shadow[start..start + data.len()].copy_from_slice(data);
-        // queue.write_buffer needs 4-byte aligned ranges: flush the enclosing aligned span.
+        let end = start + data.len();
+        // Copies and queue.write_buffer need 4-byte aligned ranges: the enclosing aligned span.
         let a = start & !3;
-        let b = (start + data.len()).next_multiple_of(4).min(shadow.len());
-        self.gpu.checked(|| self.gpu.queue.write_buffer(buffer, a as u64, &shadow[a..b]))?;
-        self.gpu.queue.submit([]);
-        self.gpu.wait()
+        let b = end.next_multiple_of(4).min(*alloc as usize);
+        match upload {
+            Upload::Shadow(shadow) => {
+                let mut shadow = shadow.lock().unwrap();
+                shadow[start..end].copy_from_slice(data);
+                gpu.checked(|| gpu.queue.write_buffer(buffer, a as u64, &shadow[a..b]))?;
+                gpu.queue.submit([]);
+                gpu.wait()
+            }
+            Upload::Staging(staging) => {
+                let mut staging = staging.lock().unwrap();
+                let staging = match &*staging {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = gpu.checked(|| {
+                            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: None,
+                                size: *alloc,
+                                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                                mapped_at_creation: false,
+                            })
+                        })?;
+                        staging.insert(s).clone()
+                    }
+                };
+                // Mapped ranges start at a multiple of MAP_ALIGNMENT.
+                let m = start & !(wgpu::MAP_ALIGNMENT as usize - 1);
+                let (tx, rx) = std::sync::mpsc::channel();
+                staging.map_async(wgpu::MapMode::Write, m as u64..b as u64, move |r| {
+                    let _ = tx.send(r);
+                });
+                // The map completes once earlier copies out of the staging buffer are done.
+                gpu.wait()?;
+                rx.recv()
+                    .map_err(|_| Error::Backend("map callback dropped".into()))?
+                    .map_err(|e| Error::Backend(format!("unable to map buffer: {e}")))?;
+                {
+                    let mut view = staging.get_mapped_range_mut(m as u64..b as u64).map_err(|e| Error::Backend(format!("{e:?}")))?;
+                    view.slice(start - m..end - m).copy_from_slice(data);
+                }
+                staging.unmap();
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&staging, a as u64, buffer, a as u64, (b - a) as u64);
+                // The queue runs the copy before any later submission: no need to wait for it.
+                gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
+                Ok(())
+            }
+        }
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
@@ -693,7 +779,13 @@ impl ResourceImpl for WgpuResource {
             Kind::Buffer { .. } if WEB && self.info.heap_type == HeapType::Readback => {
                 Err(Error::Unsupported("synchronous readback in a browser: use readback_async".into()))
             }
-            Kind::Buffer { buffer, alloc, shadow: None } => {
+            Kind::Buffer { upload: Some(Upload::Shadow(shadow)), .. } => {
+                let shadow = shadow.lock().unwrap();
+                out.copy_from_slice(&shadow[offset as usize..offset as usize + out.len()]);
+                Ok(())
+            }
+            Kind::Buffer { buffer, alloc, upload: Some(Upload::Staging(_)) } => self.read_back(buffer, *alloc, offset, out),
+            Kind::Buffer { buffer, alloc, upload: None } => {
                 let a = offset & !(wgpu::MAP_ALIGNMENT - 1);
                 let b = (offset + out.len() as u64).next_multiple_of(4).min(*alloc).max(a + 4);
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -712,11 +804,6 @@ impl ResourceImpl for WgpuResource {
                 buffer.unmap();
                 Ok(())
             }
-            Kind::Buffer { shadow: Some(shadow), .. } => {
-                let shadow = shadow.lock().unwrap();
-                out.copy_from_slice(&shadow[offset as usize..offset as usize + out.len()]);
-                Ok(())
-            }
             Kind::Texture { .. } => Err(Error::Value("textures are not CPU visible".into())),
         }
     }
@@ -724,7 +811,7 @@ impl ResourceImpl for WgpuResource {
     fn read_async(&self, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
         match &self.kind {
             // Natively the blocking map is as good (and needs no device polling).
-            Kind::Buffer { buffer, alloc, shadow: None } if WEB => {
+            Kind::Buffer { buffer, alloc, upload: None } if WEB => {
                 let a = offset & !(wgpu::MAP_ALIGNMENT - 1);
                 let b = (offset + len as u64).next_multiple_of(4).min(*alloc).max(a + 4);
                 let state = Arc::new(Mutex::new(Signal::default()));

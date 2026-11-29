@@ -20,6 +20,25 @@ fn upload_copy_readback() {
 }
 
 #[test]
+fn unaligned_uploads_keep_the_bytes_around_them() {
+    for device in devices() {
+        let up = device.create_buffer(BufferDesc { size: 20, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let gpu = device.create_buffer(BufferDesc { size: 20, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 20, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        up.upload(&[1; 20], 0).unwrap();
+        up.upload(&[9, 9, 9], 5).unwrap();
+        up.upload(&[7], 17).unwrap();
+        let expected = [1, 1, 1, 1, 1, 9, 9, 9, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 1, 1];
+        // The Upload buffer itself, and what a copy of it sees.
+        assert_eq!(up.readback(0, 0).unwrap(), expected, "{:?}", device.backend());
+        assert_eq!(up.readback(3, 4).unwrap(), expected[4..7], "{:?}", device.backend());
+        up.copy_to(&gpu, &CopyRegion::default()).unwrap();
+        gpu.copy_to(&rb, &CopyRegion::default()).unwrap();
+        assert_eq!(rb.readback(0, 0).unwrap(), expected, "{:?}", device.backend());
+    }
+}
+
+#[test]
 fn texture_roundtrip() {
     for device in devices() {
         let t = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UINT)).unwrap();
