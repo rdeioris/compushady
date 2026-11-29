@@ -1525,12 +1525,19 @@ impl WgpuRasterizer {
             Some(f) => {
                 let format = wgpu_format(f).filter(|w| w.is_depth_stencil_format()).ok_or_else(|| Error::Value(format!("{} cannot be a depth target", format_name(f))))?;
                 let d = &state.depth;
+                // WebGPU biases triangles only. Refused here too, so browsers (where pipeline
+                // errors are not caught) refuse it the same way. A clamp alone does nothing.
+                let biased = d.bias.constant != 0 || d.bias.slope != 0.0;
+                if biased && !matches!(state.topology, Topology::TriangleList | Topology::TriangleStrip) {
+                    return Err(Error::Value(format!("depth bias on {:?}: WebGPU allows it on triangle topologies only", state.topology)));
+                }
+                let bias = if biased { wgpu::DepthBiasState { constant: d.bias.constant, slope_scale: d.bias.slope, clamp: d.bias.clamp } } else { wgpu::DepthBiasState::default() };
                 Some(wgpu::DepthStencilState {
                     format,
                     depth_write_enabled: Some(d.write),
                     depth_compare: Some(compare_function(d.compare)),
                     stencil: Default::default(),
-                    bias: wgpu::DepthBiasState { constant: d.bias.constant, slope_scale: d.bias.slope, clamp: d.bias.clamp },
+                    bias,
                 })
             }
             None => None,
