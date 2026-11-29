@@ -820,7 +820,8 @@ fn copy_within_an_upload_or_readback_buffer_is_refused() {
     }
 }
 
-/// 1000 dispatches one at a time, then 1000 in one list. Run with
+/// 1000 dispatches one at a time, then 1000 in one list, twice: cold (first use of the device's
+/// pools) and warm. Run with
 /// `cargo test -p compushady --test command_list bench_list_versus_one_shot -- --ignored --nocapture`.
 #[test]
 #[ignore]
@@ -828,19 +829,21 @@ fn bench_list_versus_one_shot() {
     for device in devices() {
         let buf = gpu_u32(&device, &[0; 64]);
         let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
-        let t = std::time::Instant::now();
-        for _ in 0..1000 {
-            inc.dispatch(1, 1, 1, &[]).unwrap();
+        for round in ["cold", "warm"] {
+            let t = std::time::Instant::now();
+            for _ in 0..1000 {
+                inc.dispatch(1, 1, 1, &[]).unwrap();
+            }
+            let one_shot = t.elapsed();
+            let t = std::time::Instant::now();
+            let mut list = device.create_command_list().unwrap();
+            for _ in 0..1000 {
+                list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+            }
+            device.submit(list).unwrap().wait().unwrap();
+            let listed = t.elapsed();
+            println!("{:?} ({round}): 1000 one-shot dispatches {:?}, one list {:?}", device.backend(), one_shot, listed);
         }
-        let one_shot = t.elapsed();
-        let t = std::time::Instant::now();
-        let mut list = device.create_command_list().unwrap();
-        for _ in 0..1000 {
-            list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
-        }
-        device.submit(list).unwrap().wait().unwrap();
-        let listed = t.elapsed();
-        assert_eq!(read_u32(&device, &buf), vec![2000; 64], "{:?}", device.backend());
-        println!("{:?}: 1000 one-shot dispatches {:?}, one list {:?}", device.backend(), one_shot, listed);
+        assert_eq!(read_u32(&device, &buf), vec![4000; 64], "{:?}", device.backend());
     }
 }
