@@ -100,6 +100,8 @@ pub struct Capabilities {
     /// mesh shaders with optional amplification (task) shaders. Limits in
     /// [`Device::mesh_shader_limits`](crate::Device::mesh_shader_limits).
     pub mesh_shader: bool,
+    /// Dual-source blending (`BlendFactor::Src1*`).
+    pub dual_source_blending: bool,
 }
 
 /// Limits of mesh pipelines (D3D12: the fixed values of the spec; Vulkan:

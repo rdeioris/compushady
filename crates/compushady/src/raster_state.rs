@@ -1,0 +1,254 @@
+//! Raster state of graphics pipelines: blending, depth, culling and topology
+//! (spec docs/superpowers/specs/2026-11-28-render-passes-design.md §3.1).
+
+use crate::{Error, Format, RasterizerDesc, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst, DstAlpha, OneMinusDstAlpha,
+    SrcAlphaSaturated, Constant, OneMinusConstant,
+    /// Dual-source blending: the pixel shader's second output for target 0
+    /// (`SV_Target1` with `[[vk::location(0)]] [[vk::index(1)]]`).
+    Src1, OneMinusSrc1, Src1Alpha, OneMinusSrc1Alpha,
+}
+
+impl BlendFactor {
+    pub fn is_dual_source(self) -> bool {
+        matches!(self, Self::Src1 | Self::OneMinusSrc1 | Self::Src1Alpha | Self::OneMinusSrc1Alpha)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BlendOp { #[default] Add, Subtract, ReverseSubtract, Min, Max }
+
+/// Channels written to a colour target: R = 1, G = 2, B = 4, A = 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorWrites(pub u8);
+
+impl ColorWrites {
+    pub const R: Self = Self(1);
+    pub const G: Self = Self(2);
+    pub const B: Self = Self(4);
+    pub const A: Self = Self(8);
+    pub const ALL: Self = Self(15);
+    pub const NONE: Self = Self(0);
+}
+
+impl Default for ColorWrites {
+    fn default() -> Self { Self::ALL }
+}
+
+/// `src * src_factor (op) dst * dst_factor`. The default is `src * One + dst * Zero` (no blending).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlendComponent { pub src: BlendFactor, pub dst: BlendFactor, pub op: BlendOp }
+
+impl Default for BlendComponent {
+    fn default() -> Self { Self { src: BlendFactor::One, dst: BlendFactor::Zero, op: BlendOp::Add } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct BlendState { pub color: BlendComponent, pub alpha: BlendComponent, pub write_mask: ColorWrites }
+
+impl BlendState {
+    /// No blending (both components are `One`/`Zero`/`Add`); the write mask may still differ.
+    pub fn is_disabled(&self) -> bool {
+        self.color == BlendComponent::default() && self.alpha == BlendComponent::default()
+    }
+    fn uses_dual_source(&self) -> bool {
+        [self.color.src, self.color.dst, self.alpha.src, self.alpha.dst].iter().any(|f| f.is_dual_source())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompareOp { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct DepthBias { pub constant: i32, pub slope: f32, pub clamp: f32 }
+
+impl DepthBias {
+    pub fn is_zero(&self) -> bool { *self == Self::default() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthState {
+    pub compare: CompareOp,
+    /// Write depth (ignored without a depth target).
+    pub write: bool,
+    pub bias: DepthBias,
+}
+
+impl Default for DepthState {
+    fn default() -> Self { Self { compare: CompareOp::Less, write: true, bias: DepthBias::default() } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum CullMode { None, Front, #[default] Back }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Topology { #[default] TriangleList, TriangleStrip, LineList, LineStrip, PointList }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RasterState {
+    pub rtv_formats: Vec<Format>,
+    pub dsv_format: Option<Format>,
+    pub blend: Vec<BlendState>,
+    pub depth: DepthState,
+    pub cull: CullMode,
+    pub topology: Topology,
+}
+
+impl RasterState {
+    pub fn is_default(&self) -> bool {
+        self.blend.iter().all(|b| *b == BlendState::default())
+            && (self.dsv_format.is_none() || self.depth == DepthState::default())
+            && self.cull == CullMode::Back
+            && self.topology == Topology::TriangleList
+    }
+
+    pub fn uses_dual_source(&self) -> bool {
+        self.blend.iter().any(|b| b.uses_dual_source())
+    }
+}
+
+/// Merge a descriptor's formats and state with the formats of its targets and validate them.
+///
+/// Beyond what the spec lists, it refuses mesh pipelines whose topology is not `TriangleList`
+/// (D3D12 mesh PSOs take no topology; the mesh shader decides what it emits).
+pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<Format>), dual_source: bool, mesh: bool) -> Result<RasterState> {
+    let (target_colors, target_depth) = targets;
+    if !desc.rtv_formats.is_empty() && !target_colors.is_empty() && desc.rtv_formats != target_colors {
+        return Err(Error::Value(format!("rtv_formats {:?} do not match the formats of rtv {:?}", desc.rtv_formats, target_colors)));
+    }
+    if let (Some(a), Some(b)) = (desc.dsv_format, target_depth) {
+        if a != b {
+            return Err(Error::Value(format!("dsv_format {a:?} does not match the format of dsv {b:?}")));
+        }
+    }
+    let rtv_formats: Vec<Format> = if desc.rtv_formats.is_empty() { target_colors.to_vec() } else { desc.rtv_formats.to_vec() };
+    let dsv_format = desc.dsv_format.or(target_depth);
+    if rtv_formats.is_empty() && dsv_format.is_none() {
+        return Err(Error::Value("a Rasterizer needs at least one render target or a depth target (or their formats)".into()));
+    }
+    if rtv_formats.len() > 8 {
+        return Err(Error::Value(format!("at most 8 render targets ({} given)", rtv_formats.len())));
+    }
+    if let Some(f) = rtv_formats.iter().find(|f| f.is_depth()) {
+        return Err(Error::Value(format!("{f:?} is a depth format: it cannot be a colour target")));
+    }
+    if let Some(f) = dsv_format {
+        if !f.is_depth() {
+            return Err(Error::Value(format!("the depth target needs a depth format ({f:?} given)")));
+        }
+    }
+    let blend = if desc.blend.is_empty() {
+        vec![BlendState::default(); rtv_formats.len()]
+    } else if desc.blend.len() != rtv_formats.len() {
+        return Err(Error::Value(format!("{} blend states for {} colour targets", desc.blend.len(), rtv_formats.len())));
+    } else {
+        desc.blend.to_vec()
+    };
+    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology };
+    if state.uses_dual_source() {
+        if state.rtv_formats.len() != 1 {
+            return Err(Error::Value("dual-source blending (Src1 factors) needs exactly one colour target".into()));
+        }
+        if !dual_source {
+            return Err(Error::Unsupported("dual-source blending on this device".into()));
+        }
+    }
+    if mesh && state.topology != Topology::TriangleList {
+        return Err(Error::Value("mesh pipelines draw what the mesh shader outputs: topology must be TriangleList".into()));
+    }
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RGBA: Format = Format::R8G8B8A8_UNORM;
+    const D32: Format = Format::D32_FLOAT;
+
+    fn ok(desc: RasterizerDesc<'_>, targets: (&[Format], Option<Format>)) -> RasterState {
+        resolve(&desc, targets, true, false).unwrap()
+    }
+
+    fn value_err(r: Result<RasterState>) -> bool {
+        matches!(r, Err(Error::Value(_)))
+    }
+
+    #[test]
+    fn defaults_reproduce_today() {
+        let s = ok(RasterizerDesc::default(), (&[RGBA], Some(D32)));
+        assert_eq!(s.rtv_formats, [RGBA]);
+        assert_eq!(s.dsv_format, Some(D32));
+        assert_eq!(s.blend, [BlendState::default()]);
+        assert!(s.is_default());
+    }
+
+    #[test]
+    fn formats_only() {
+        let s = ok(RasterizerDesc { rtv_formats: &[RGBA, RGBA], dsv_format: Some(D32), ..Default::default() }, (&[], None));
+        assert_eq!(s.rtv_formats, [RGBA, RGBA]);
+        assert_eq!(s.blend.len(), 2);
+    }
+
+    #[test]
+    fn formats_must_agree_with_targets() {
+        let d = RasterizerDesc { rtv_formats: &[Format::R32_FLOAT], ..Default::default() };
+        assert!(value_err(resolve(&d, (&[RGBA], None), true, false)));
+        let d = RasterizerDesc { dsv_format: Some(D32), ..Default::default() };
+        assert!(resolve(&d, (&[RGBA], Some(D32)), true, false).is_ok());
+    }
+
+    #[test]
+    fn nothing_to_draw_into() {
+        assert!(value_err(resolve(&RasterizerDesc::default(), (&[], None), true, false)));
+    }
+
+    #[test]
+    fn depth_format_must_be_depth_and_colour_must_not() {
+        let d = RasterizerDesc { dsv_format: Some(RGBA), ..Default::default() };
+        assert!(value_err(resolve(&d, (&[], None), true, false)));
+        let d = RasterizerDesc { rtv_formats: &[D32], ..Default::default() };
+        assert!(value_err(resolve(&d, (&[], None), true, false)));
+    }
+
+    #[test]
+    fn at_most_eight_targets() {
+        let d = RasterizerDesc { rtv_formats: &[RGBA; 9], ..Default::default() };
+        assert!(value_err(resolve(&d, (&[], None), true, false)));
+    }
+
+    #[test]
+    fn blend_count_must_match() {
+        let b = [BlendState::default(); 2];
+        let d = RasterizerDesc { rtv_formats: &[RGBA], blend: &b, ..Default::default() };
+        assert!(value_err(resolve(&d, (&[], None), true, false)));
+    }
+
+    #[test]
+    fn dual_source_rules() {
+        let dual = BlendState { color: BlendComponent { src: BlendFactor::One, dst: BlendFactor::Src1, op: BlendOp::Add }, ..Default::default() };
+        let one = [dual];
+        let d = RasterizerDesc { rtv_formats: &[RGBA], blend: &one, ..Default::default() };
+        assert!(resolve(&d, (&[], None), true, false).unwrap().uses_dual_source());
+        assert!(matches!(resolve(&d, (&[], None), false, false), Err(Error::Unsupported(_))));
+        let two = [dual, BlendState::default()];
+        let d = RasterizerDesc { rtv_formats: &[RGBA, RGBA], blend: &two, ..Default::default() };
+        assert!(value_err(resolve(&d, (&[], None), true, false)));
+    }
+
+    #[test]
+    fn mesh_pipelines_take_triangle_lists_only() {
+        let d = RasterizerDesc { rtv_formats: &[RGBA], topology: Topology::LineList, ..Default::default() };
+        assert!(value_err(resolve(&d, (&[], None), true, true)));
+        assert!(resolve(&d, (&[], None), true, false).is_ok());
+    }
+
+    #[test]
+    fn depth_state_is_irrelevant_without_depth() {
+        let d = RasterizerDesc { rtv_formats: &[RGBA], depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() };
+        assert!(ok(d, (&[], None)).is_default());
+    }
+}

@@ -1563,6 +1563,7 @@ impl DeviceImpl for WgpuDevice {
             texture1d: true,
             rasterizer: true,
             mesh_shader: false,
+            dual_source_blending: false,
             ..Default::default()
         }
     }
@@ -1609,6 +1610,7 @@ impl DeviceImpl for WgpuDevice {
         Ok(Arc::new(WgpuCompute::new(self.gpu()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        crate::backend::require_legacy(desc)?;
         Ok(Arc::new(WgpuRasterizer::new(self.gpu()?, vs, ps, desc)?))
     }
     fn debug_messages(&self) -> Vec<String> {

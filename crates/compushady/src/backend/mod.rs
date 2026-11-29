@@ -501,6 +501,19 @@ pub struct RasterizerDescImpl<'a> {
     pub bindings: ComputeDescImpl<'a>,
     pub wireframe: bool,
     pub ccw: bool,
+    /// Resolved formats and raster state.
+    pub(crate) state: &'a crate::raster_state::RasterState,
+}
+
+/// Backends that do not yet implement raster state or formats-only pipelines call this first.
+pub fn require_legacy(desc: &RasterizerDescImpl<'_>) -> Result<()> {
+    if desc.rtv.is_empty() && desc.dsv.is_none() {
+        return Err(crate::Error::Unsupported("pipelines with target formats only (no rtv/dsv) on this backend yet".into()));
+    }
+    if !desc.state.is_default() {
+        return Err(crate::Error::Unsupported("blend, depth, cull and topology state on this backend yet".into()));
+    }
+    Ok(())
 }
 
 pub trait RasterizerImpl: Any + Send + Sync {

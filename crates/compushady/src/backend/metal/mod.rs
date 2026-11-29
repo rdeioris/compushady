@@ -196,7 +196,7 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some() }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: false }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
@@ -217,6 +217,7 @@ impl DeviceImpl for MetalDevice {
         Ok(Arc::new(compute::MetalCompute::new(self.gpu.clone(), shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &super::RasterizerDescImpl<'_>) -> Result<Arc<dyn super::RasterizerImpl>> {
+        super::require_legacy(desc)?;
         Ok(Arc::new(rasterizer::MetalRasterizer::new(self.gpu.clone(), rasterizer::GraphicsStages::Vertex(vs), ps, desc)?))
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
@@ -250,6 +251,7 @@ impl DeviceImpl for MetalDevice {
         ps: &ShaderBlob,
         desc: &super::RasterizerDescImpl<'_>,
     ) -> Result<Arc<dyn super::RasterizerImpl>> {
+        super::require_legacy(desc)?;
         if self.mesh_shader_limits().is_none() {
             return Err(Error::Unsupported(format!("mesh shaders on {} (Metal 3 needed)", self.info.name)));
         }

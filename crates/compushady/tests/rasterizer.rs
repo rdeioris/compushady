@@ -34,6 +34,21 @@ fn pixel(device: &Device, target: &Texture, x: u32, y: u32) -> Vec<u8> {
     all[((y * w + x) * 4) as usize..][..4].to_vec()
 }
 
+/// Formats and blend state are validated before any shader is looked at.
+#[test]
+fn raster_state_validation() {
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let blob = ShaderBlob { code: vec![], binary_type: device.shader_binary_type(), entry_point: None, workgroup_size: [1; 3] };
+        let mismatch = device.create_rasterizer(&blob, &blob, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], blend: &[BlendState::default(); 2], ..Default::default() });
+        assert!(matches!(mismatch, Err(Error::Value(_))), "{:?}", device.backend());
+        let depth_as_colour = device.create_rasterizer(&blob, &blob, RasterizerDesc { rtv_formats: &[Format::D32_FLOAT], ..Default::default() });
+        assert!(matches!(depth_as_colour, Err(Error::Value(_))), "{:?}", device.backend());
+    }
+}
+
 #[test]
 fn depth_test_and_push_constants() {
     if !shaders::dxc::available() {

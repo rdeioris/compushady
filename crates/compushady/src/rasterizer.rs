@@ -3,7 +3,8 @@
 //!
 //! There is no vertex input layout: vertex shaders fetch what they need from SRVs by
 //! `SV_VertexID` / `SV_InstanceID` (or generate it), as compute shaders do. Triangles are a
-//! list, back faces are culled (clockwise is front unless `ccw`), the viewport is the size of
+//! list and back faces are culled by default (clockwise is front unless `ccw`; see
+//! [`RasterizerDesc::topology`] and [`RasterizerDesc::cull`]), the viewport is the size of
 //! the render targets.
 //!
 //! `SV_VertexID` and `SV_InstanceID` follow each API: on D3D12 they do not include a draw's first
@@ -13,10 +14,11 @@
 use std::sync::{Arc, Mutex};
 
 use crate::bindings::BindingTable;
-use crate::backend::{self, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{self, RasterizerImpl, SamplerImpl};
 use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
-use crate::{BindingClass, Device, Error, Resource, Result, Sampler, Texture};
+use crate::raster_state::RasterState;
+use crate::{BindingClass, BlendState, CullMode, DepthState, Device, Error, Format, Resource, Result, Sampler, Texture, Topology};
 
 /// Targets, resources and state of a [`Rasterizer`].
 #[derive(Default, Clone, Copy)]
@@ -45,6 +47,19 @@ pub struct RasterizerDesc<'a> {
     pub wireframe: bool,
     /// Counter-clockwise triangles are front facing.
     pub ccw: bool,
+    /// Formats of the colour targets; empty = the formats of `rtv`. A pipeline with formats
+    /// and no `rtv` draws only inside [`CommandList`](crate::CommandList) render passes.
+    pub rtv_formats: &'a [Format],
+    /// Format of the depth target; `None` = the format of `dsv` (or no depth).
+    pub dsv_format: Option<Format>,
+    /// Per colour target; empty = no blending, all channels written.
+    pub blend: &'a [BlendState],
+    /// Default: `Less`, write on when there is a depth target, no bias.
+    pub depth: DepthState,
+    /// Default: `Back`.
+    pub cull: CullMode,
+    /// Default: `TriangleList`.
+    pub topology: Topology,
 }
 
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
@@ -145,9 +160,12 @@ pub struct Rasterizer {
     /// Bindless slots per class (0: classic binding).
     pub(crate) bindless: u32,
     bindings: Mutex<BindingTable>,
-    /// Render targets, then the depth target if `depth` (kept alive, tracked by command lists).
-    targets: Vec<Arc<dyn ResourceImpl>>,
-    depth: bool,
+    /// Resolved target formats and raster state.
+    #[allow(dead_code)] // read by render passes (the next tasks)
+    pub(crate) state: Arc<RasterState>,
+    /// Render targets (kept alive, tracked by command lists); empty for a formats-only pipeline.
+    pub(crate) targets: Vec<Texture>,
+    pub(crate) depth_target: Option<Texture>,
     pub(crate) _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
     /// Mesh pipelines: the device's limits.
@@ -206,12 +224,6 @@ impl Device {
         mesh: bool,
         create: impl FnOnce(&[Arc<crate::ShaderBlob>], &backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>>,
     ) -> Result<Rasterizer> {
-        if desc.rtv.is_empty() && desc.dsv.is_none() {
-            return Err(Error::Value("a Rasterizer needs at least one render target or a depth target".into()));
-        }
-        if desc.rtv.len() > 8 {
-            return Err(Error::Value(format!("at most 8 render targets ({} given)", desc.rtv.len())));
-        }
         if desc.bindless > 0 {
             if !self.capabilities().bindless || !matches!(self.backend(), crate::BackendKind::D3D12 | crate::BackendKind::Vulkan | crate::BackendKind::Metal) {
                 return Err(Error::Unsupported(format!("bindless graphics pipelines on the {} backend", self.backend().name())));
@@ -236,11 +248,9 @@ impl Device {
         if targets.iter().any(|t| size(t) != size(targets[0])) {
             return Err(Error::Value("render and depth targets must have the same size".into()));
         }
-        if let Some(d) = desc.dsv {
-            if !d.info().texture.is_some_and(|t| t.format.is_depth()) {
-                return Err(Error::Value("the depth target needs a depth format (D32_FLOAT)".into()));
-            }
-        }
+        let target_colors: Vec<Format> = desc.rtv.iter().filter_map(|t| t.info().texture.map(|x| x.format)).collect();
+        let target_depth = desc.dsv.and_then(|t| t.info().texture.map(|x| x.format));
+        let state = Arc::new(crate::raster_state::resolve(&desc, (&target_colors, target_depth), self.capabilities().dual_source_blending, mesh)?);
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
         // Names are looked up in every stage.
         let lists = crate::binding_lists(
@@ -260,6 +270,8 @@ impl Device {
         )?;
         let desc = RasterizerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
         let blobs = stages.iter().map(|s| s.blob_for(self.shader_binary_type())).collect::<Result<Vec<_>>>()?;
+        let color_targets: Vec<Texture> = desc.rtv.iter().map(|t| (*t).clone()).collect();
+        let depth_target = desc.dsv.cloned();
         let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();
         let dsv = desc.dsv.map(|r| r.backend_impl().clone());
         let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
@@ -274,19 +286,18 @@ impl Device {
                 bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: desc.bindless, heap: desc.heap.map(|h| &h.inner) },
                 wireframe: desc.wireframe,
                 ccw: desc.ccw,
+                state: &state,
             },
         )?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
-        let depth = dsv.is_some();
-        let mut targets = rtv;
-        targets.extend(dsv);
         Ok(Rasterizer {
             inner,
             push_size: desc.push_size,
             bindless: desc.bindless,
             bindings: Mutex::new(bindings),
-            targets,
-            depth,
+            state,
+            targets: color_targets,
+            depth_target,
             _samplers: samplers,
             reflection: lists.reflection,
             mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
@@ -297,16 +308,6 @@ impl Device {
 }
 
 impl Rasterizer {
-    /// Render targets and the depth target.
-    pub(crate) fn targets(&self) -> (&[Arc<dyn ResourceImpl>], Option<&Arc<dyn ResourceImpl>>) {
-        if self.depth {
-            let (rtv, dsv) = self.targets.split_at(self.targets.len() - 1);
-            (rtv, dsv.first())
-        } else {
-            (&self.targets, None)
-        }
-    }
-
     /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
     pub(crate) fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
         let table = self.bindings.lock().unwrap();

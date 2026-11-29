@@ -183,12 +183,11 @@ impl CommandList {
     }
 
     fn target_uses(&mut self, uses: &mut Vec<Use>, r: &Rasterizer) {
-        let (rtv, dsv) = r.targets();
-        for t in rtv {
-            self.touch(uses, t, Access::ColorTarget, Stages::GRAPHICS);
+        for t in &r.targets {
+            self.touch(uses, t.backend_impl(), Access::ColorTarget, Stages::GRAPHICS);
         }
-        if let Some(d) = dsv {
-            self.touch(uses, d, Access::DepthTarget, Stages::GRAPHICS);
+        if let Some(d) = &r.depth_target {
+            self.touch(uses, d.backend_impl(), Access::DepthTarget, Stages::GRAPHICS);
         }
     }
 

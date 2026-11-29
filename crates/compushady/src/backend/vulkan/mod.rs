@@ -983,6 +983,7 @@ impl DeviceImpl for VulkanDevice {
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
+            dual_source_blending: false,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -1014,6 +1015,7 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(compute::VulkanCompute::new(self.logical()?, shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
+        crate::backend::require_legacy(desc)?;
         Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
@@ -1026,6 +1028,7 @@ impl DeviceImpl for VulkanDevice {
         ps: &ShaderBlob,
         desc: &crate::backend::RasterizerDescImpl<'_>,
     ) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
+        crate::backend::require_legacy(desc)?;
         let logical = self.logical()?;
         if logical.mesh.is_none() {
             return Err(Error::Unsupported("mesh shaders (VK_EXT_mesh_shader) on this vulkan device".into()));
