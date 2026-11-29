@@ -395,11 +395,12 @@ impl D3d12Compute {
         let rtv: Vec<&D3d12Resource> = desc.rtv.iter().map(as_d3d12).collect::<Result<_>>()?;
         let dsv: Option<&D3d12Resource> = desc.dsv.map(as_d3d12).transpose()?;
         let d = &logical.device;
-        let dxgi = |f: crate::Format| super::dxgi_format(f).ok_or_else(|| Error::Value(format!("{f:?} cannot be a render target")));
+        let name = |f: crate::Format| f.name().map_or_else(|| format!("{f:?}"), str::to_string);
+        let dxgi = |f: crate::Format| super::dxgi_format(f).ok_or_else(|| Error::Value(format!("{} cannot be a render target", name(f))));
         let rtv_formats: Vec<DXGI_FORMAT> = state.rtv_formats.iter().map(|f| dxgi(*f)).collect::<Result<_>>()?;
         let default_blend = BlendState::default();
         for (i, (f, format)) in state.rtv_formats.iter().zip(&rtv_formats).enumerate() {
-            let f = f.name().map_or_else(|| format!("{f:?}"), str::to_string);
+            let f = name(*f);
             let support = super::resource::format_support1(&logical, *format);
             if support & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 == 0 {
                 return Err(Error::Value(format!("{f} cannot be a render target")));
@@ -411,7 +412,7 @@ impl D3d12Compute {
         // The only depth format is D32_FLOAT (depth textures are R32_TYPELESS).
         let dsv_format = match state.dsv_format {
             Some(f) if f.is_depth() => DXGI_FORMAT_D32_FLOAT,
-            Some(f) => return Err(Error::Value(format!("{f:?} cannot be a depth target"))),
+            Some(f) => return Err(Error::Value(format!("{} cannot be a depth target", name(f)))),
             None => DXGI_FORMAT_UNKNOWN,
         };
         let has_depth = state.dsv_format.is_some();

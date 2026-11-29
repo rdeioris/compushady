@@ -279,9 +279,26 @@ impl D3d12CommandList {
     }
 
     /// Open a pass (`Op::BeginRender`): its targets' views, the loads, the dynamic state.
+    ///
+    /// An untracked pass starts an empty segment, after the one holding the pass's barriers:
+    /// its colour targets (simultaneous-access) decayed to COMMON in between. They move to
+    /// RENDER_TARGET explicitly here, before the clears, discards and draws (implicit promotion
+    /// covers clears and draws, not obviously `DiscardResource`), and decay again when the
+    /// segment ends at `EndRender`, which the tracker expects (everything is unknown after an
+    /// untracked pass). The depth target keeps its state across segments (not simultaneous).
     fn begin_render(&mut self, pass: &crate::backend::RenderPassImpl<'_>) -> Result<()> {
         if pass.untracked {
             self.start_segment()?;
+            let list = self.list()?;
+            let mut out = Vec::new();
+            for c in pass.color {
+                if let Class::Decaying(r) = class(c.view.as_ref()) {
+                    // Pass targets are single 2D subresources: mip `mip` of slice 0.
+                    let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
+                    out.push(transition(&r.resource, mip, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                }
+            }
+            self.emit(&list, &out);
         }
         let list = self.list()?;
         let device = self.logical.device.clone();
@@ -543,8 +560,10 @@ fn push_unique_global_uav(out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     }
 }
 
-/// Discard mip `mip` (slice 0: pass targets are not arrays) of a target: its contents become
-/// undefined. The target is in RENDER_TARGET or DEPTH_WRITE (the pass's barriers).
+/// Discard mip `mip` (slice 0: pass targets are not arrays) of a pass target: its contents become
+/// undefined. Inside a pass the target is in RENDER_TARGET or DEPTH_WRITE: from the pass's
+/// barriers, or for the colour targets of an untracked pass from the transitions at the top of
+/// its segment (see `begin_render`).
 fn discard(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, mip: u32) {
     let region = D3D12_DISCARD_REGION { NumRects: 0, pRects: std::ptr::null(), FirstSubresource: mip, NumSubresources: 1 };
     unsafe { list.DiscardResource(resource, Some(&region)) };

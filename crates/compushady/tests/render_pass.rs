@@ -526,6 +526,16 @@ fn depth_state() {
         submit(&device, list);
         assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: depth bias");
         assert_eq!(pixel(&device, &t, 13, 8), [255, 0, 0, 255], "{backend:?}: no bias, coplanar, Less rejects");
+        // A clamp without a bias is accepted (even without Vulkan's depthBiasClamp) and does nothing.
+        let clamp_only = make(DepthState { compare: CompareOp::Less, write: true, bias: DepthBias { constant: 0, slope: 0.0, clamp: 0.5 } }).unwrap();
+        let (t, d) = (target(&device), depth(&device));
+        let mut list = device.create_command_list().unwrap();
+        begin_depth(&mut list, &t, &d, Load::Clear(1.0));
+        list.draw(&less, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.5, 0.0)).unwrap();
+        list.draw(&clamp_only, 3, 1, 0, 0, &push(GREEN, BLACK, 0.0, 0.5, 0.0)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: a clamp alone adds no bias");
     }
 }
 
@@ -648,7 +658,7 @@ fn indexed_draws() {
         );
         let args = u32s(&device, &[0; 5]);
         let fill = device.create_compute(&cs, ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
-        let targets: Vec<Texture> = (0..6).map(|_| target(&device)).collect();
+        let targets: Vec<Texture> = (0..7).map(|_| target(&device)).collect();
         let mut list = device.create_command_list().unwrap();
         list.dispatch(&fill, 1, 1, 1, &[]).unwrap();
         // u32, first_index.
@@ -681,6 +691,20 @@ fn indexed_draws() {
         list.set_index_buffer(&ib32, 12, IndexFormat::U32).unwrap();
         list.draw_indexed(&r, 3, 1, 0, 0, 0, &solid(RED)).unwrap();
         list.end_render().unwrap();
+        // Indirect with a GPU draw count: 1 of at most 2 (the second record would draw the left).
+        let two = u32s(&device, &[3, 1, 3, 0, 0, 3, 1, 0, 0, 0]);
+        let count = u32s(&device, &[1]);
+        begin(&mut list, &targets[6], Load::Clear(BLACK));
+        list.set_index_buffer(&ib32, 0, IndexFormat::U32).unwrap();
+        let counted = match list.draw_indexed_indirect(&r, DrawIndirect { count: Some((&count, 0)), ..DrawIndirect::multi(&two, 0, 2, DRAW_INDEXED_INDIRECT_ARGS_SIZE) }, &solid(RED)) {
+            Ok(()) => true,
+            Err(Error::Unsupported(e)) => {
+                println!("{backend:?}: indexed draw count skipped ({e})");
+                false
+            }
+            Err(e) => panic!("{backend:?}: {e:?}"),
+        };
+        list.end_render().unwrap();
         submit(&device, list);
         let red = [255, 0, 0, 255];
         let none = [0, 0, 0, 0];
@@ -693,6 +717,9 @@ fn indexed_draws() {
         assert_eq!(lr(&targets[3]), (red, red), "{backend:?}: instancing");
         assert_eq!(lr(&targets[4]), (none, red), "{backend:?}: draw_indexed_indirect");
         assert_eq!(lr(&targets[5]), (none, red), "{backend:?}: index buffer offset");
+        if counted {
+            assert_eq!(lr(&targets[6]), (none, red), "{backend:?}: draw_indexed_indirect with a draw count");
+        }
     }
 }
 
@@ -755,6 +782,12 @@ fn heap_draws_in_a_pass() {
         list.end_render().unwrap();
         begin(&mut list, &a, Load::Load);
         list.draw(&r, 3, 1, 0, 0, &push(RED, BLACK, 0.0, 0.0, RIGHT)).unwrap();
+        list.end_render().unwrap();
+        // DontCare and store: false in a pass with a heap draw (both discard the target).
+        let (u, d) = (target(&device), depth(&device));
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &u, load: Load::DontCare, store: false }], depth: Some(DepthTarget { view: &d, load: Load::DontCare, store: false }) }).unwrap();
+        let hd = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), heap: Some(&heap), push_size: 4, depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() }).unwrap();
+        list.draw(&hd, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
         submit(&device, list);
         assert_eq!(pixel(&device, &t, 13, 8), [0, 0, 255, 255], "{backend:?}: the heap draw");
