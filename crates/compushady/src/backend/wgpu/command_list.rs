@@ -66,10 +66,20 @@ impl WgpuCommandList {
         if self.render.is_some() {
             return Err(Error::Value("a render pass is already open".into()));
         }
-        // A texture's first level, or a mip view's level, as a one-level view (the core refuses
-        // arrays). The render pass keeps its views alive itself.
+        // A texture's first level, or a mip view's level, as a one-level view; slice 0 of a
+        // baked array target (one-shot draws only: the core refuses arrays in a user's pass).
+        // The render pass keeps its views alive itself.
         let view = |r: &Arc<dyn ResourceImpl>| -> Result<wgpu::TextureView> {
-            match &as_wgpu(r.as_ref())?.kind {
+            let w = as_wgpu(r.as_ref())?;
+            match &w.kind {
+                Kind::Texture { texture, .. } if w.info.slices() > 1 => Ok(texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: w.view_of.as_ref().map_or(0, |(m, _)| *m),
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })),
                 Kind::Texture { single, .. } => Ok(single.clone()),
                 _ => Err(Error::Value("render and depth targets must be textures".into())),
             }

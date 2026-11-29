@@ -293,7 +293,8 @@ impl D3d12CommandList {
             let mut out = Vec::new();
             for c in pass.color {
                 if let Class::Decaying(r) = class(c.view.as_ref()) {
-                    // Pass targets are single 2D subresources: mip `mip` of slice 0.
+                    // Pass targets are single 2D subresources: mip `mip` of slice 0 (a baked
+                    // array target of a one-shot draw too).
                     let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
                     out.push(transition(&r.resource, mip, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 }
@@ -308,7 +309,13 @@ impl D3d12CommandList {
             let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
             let handle = self.rtvs.alloc(&self.logical, &mut self.keep)?;
             let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: r.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
-            desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+            if c.view.info().slices() > 1 {
+                // A baked array target of a one-shot draw: slice 0.
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: 0 };
+            } else {
+                desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+            }
             unsafe { device.CreateRenderTargetView(&r.resource, Some(&desc), handle) };
             rtvs.push(handle);
             match c.load {
@@ -326,7 +333,12 @@ impl D3d12CommandList {
             let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
             let handle = self.dsvs.alloc(&self.logical, &mut self.keep)?;
             let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
-            desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: mip };
+            if d.view.info().slices() > 1 {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: 0, ArraySize: 1 };
+            } else {
+                desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: mip };
+            }
             unsafe { device.CreateDepthStencilView(&r.resource, Some(&desc), handle) };
             dsv = Some(handle);
             match d.load {
@@ -560,7 +572,7 @@ fn push_unique_global_uav(out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     }
 }
 
-/// Discard mip `mip` (slice 0: pass targets are not arrays) of a pass target: its contents become
+/// Discard mip `mip` (slice 0: the slice a pass draws into) of a pass target: its contents become
 /// undefined. Inside a pass the target is in RENDER_TARGET or DEPTH_WRITE: from the pass's
 /// barriers, or for the colour targets of an untracked pass from the transitions at the top of
 /// its segment (see `begin_render`).

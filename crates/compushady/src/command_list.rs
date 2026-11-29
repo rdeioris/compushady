@@ -545,11 +545,12 @@ impl CommandList {
     }
 
     /// Rule 2: a target is a single 2D texture (or a mip view of one) of the pass's size, with a
-    /// depth format exactly when it is the depth target.
-    fn check_target(&self, t: &Texture, depth: bool, size: &mut Option<(u32, u32)>) -> Result<Format> {
+    /// depth format exactly when it is the depth target. `arrays` lets a 2D array through (the
+    /// one-shot `Rasterizer::draw_indexed` on baked targets: slice 0, like `Rasterizer::draw`).
+    fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>) -> Result<Format> {
         self.check_device(&t.device)?;
         let tex = t.info().texture.ok_or_else(|| Error::Value("render pass targets must be textures".into()))?;
-        if tex.dimension != TextureDimension::D2 || tex.slices > 1 {
+        if tex.dimension != TextureDimension::D2 || (tex.slices > 1 && !arrays) {
             return Err(Error::Value("render pass targets must be 2D textures (no arrays) or mip views of them".into()));
         }
         if tex.format.is_depth() != depth {
@@ -578,6 +579,16 @@ impl CommandList {
     /// barrier against an earlier one of the pass (a UAV written by one and read by the next,
     /// say) is refused.
     pub fn begin_render(&mut self, desc: &RenderPassDesc<'_>) -> Result<()> {
+        self.begin_render_on(desc, false)
+    }
+
+    /// `begin_render` on a pipeline's baked targets, which may be 2D arrays: the pass draws
+    /// into their slice 0, as the baked `Rasterizer::draw` does.
+    pub(crate) fn begin_render_baked(&mut self, desc: &RenderPassDesc<'_>) -> Result<()> {
+        self.begin_render_on(desc, true)
+    }
+
+    fn begin_render_on(&mut self, desc: &RenderPassDesc<'_>, arrays: bool) -> Result<()> {
         self.usable()?;
         self.not_in_pass("begin_render")?;
         // Before anything reaches the backend: a refusal there would poison the list.
@@ -593,7 +604,7 @@ impl CommandList {
         let mut size = None;
         let mut colors = Vec::with_capacity(desc.color.len());
         for c in desc.color {
-            colors.push(self.check_target(c.view, false, &mut size)?);
+            colors.push(self.check_target(c.view, false, arrays, &mut size)?);
         }
         let depth = match &desc.depth {
             Some(d) => {
@@ -602,7 +613,7 @@ impl CommandList {
                         return Err(Error::Value(format!("depth clear value {value} is outside [0, 1]")));
                     }
                 }
-                Some(self.check_target(d.view, true, &mut size)?)
+                Some(self.check_target(d.view, true, arrays, &mut size)?)
             }
             None => None,
         };
@@ -700,8 +711,13 @@ impl CommandList {
         if !buffer.info().is_buffer() {
             return Err(Error::Value("the index buffer must be a Buffer".into()));
         }
-        if offset % format.size() != 0 || offset > buffer.size() {
-            return Err(Error::Value(format!("invalid index buffer offset {offset}: a multiple of {} within the {} bytes of the buffer", format.size(), buffer.size())));
+        if buffer.info().heap_type == HeapType::Readback {
+            return Err(Error::Value("a READBACK buffer cannot be an index buffer".into()));
+        }
+        // The offset must leave at least one byte: Vulkan requires offset < size, and wgpu
+        // panics on an empty slice.
+        if offset % format.size() != 0 || offset >= buffer.size() {
+            return Err(Error::Value(format!("invalid index buffer offset {offset}: a multiple of {} below the {} bytes of the buffer", format.size(), buffer.size())));
         }
         let mut uses = Vec::new();
         self.touch(&mut uses, &buffer.inner, Access::Index, Stages::INDEX);
@@ -1268,6 +1284,8 @@ mod tests {
         assert!(value(list.draw_indexed(&r, 3, 1, 0, 0, 0, &[])), "no index buffer");
         assert!(value(list.set_index_buffer(&a, 2, IndexFormat::U32)), "unaligned index offset");
         assert!(value(list.set_index_buffer(&t, 0, IndexFormat::U32)), "a texture as index buffer");
+        let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        assert!(value(list.set_index_buffer(&rb, 0, IndexFormat::U32)), "a readback buffer as index buffer");
         list.set_index_buffer(&a, 0, IndexFormat::U16).unwrap();
         assert!(value(list.draw_indexed(&r, 128, 1, 1, 0, 0, &[])), "indices past the end");
         assert!(value(list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 0.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 })));
@@ -1369,6 +1387,9 @@ mod tests {
         assert!(value(list.draw_indexed_indirect(&r, DrawIndirect::multi(&args, 0, 1, 20), &[])), "no index buffer");
         list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
         assert!(value(list.set_index_buffer(&ib, 260, IndexFormat::U32)), "offset past the end");
+        assert!(value(list.set_index_buffer(&ib, 256, IndexFormat::U32)), "offset at the end (an empty index buffer)");
+        list.set_index_buffer(&ib, 252, IndexFormat::U32).unwrap();
+        list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
         assert!(value(list.draw_indexed_indirect(&r, DrawIndirect::new(&args, 0), &[])), "stride 16");
         list.draw_indexed_indirect(&r, DrawIndirect::multi(&args, 0, 2, 20), &[]).unwrap();
         // Overflowing ranges are refused, not wrapped.

@@ -201,10 +201,11 @@ impl OpenPass {
 }
 
 /// Two subresources of one resource overlap (a whole resource overlaps each of its mips).
+/// Every pair is spelled out, with no catch-all: a new `Sub` kind must decide here.
 pub(crate) fn overlaps(a: Sub, b: Sub) -> bool {
     match (a, b) {
         (Sub::Mip(x), Sub::Mip(y)) => x == y,
-        _ => true,
+        (Sub::Whole, Sub::Whole) | (Sub::Whole, Sub::Mip(_)) | (Sub::Mip(_), Sub::Whole) => true,
     }
 }
 

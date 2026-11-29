@@ -478,7 +478,8 @@ impl VulkanResource {
     }
 
     /// The view a render pass attaches: one mip level (the level of a mip view, mip 0 of a
-    /// texture), colour or depth aspect by format. Targets are never arrays (the core checks).
+    /// texture), colour or depth aspect by format. A baked array target of a one-shot draw
+    /// attaches its array view: the pass renders one layer, slice 0.
     pub(crate) fn attachment_view(&self) -> Result<(vk::ImageView, vk::Format)> {
         match self.kind {
             Kind::Image { format, .. } => Ok((self.single_level_view(), format)),

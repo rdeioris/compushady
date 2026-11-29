@@ -14,7 +14,8 @@
 //! targets. Outside a pass (one-shot calls such as [`Rasterizer::draw`], and list draws outside a
 //! pass) a draw runs in a pass of its own on the baked targets, loading and storing them; a
 //! formats-only pipeline has none, so that is an `Error::Value`. Targets have one size; a pass
-//! takes 2D textures and mip views only, and 1D, 3D and sparse textures are never targets.
+//! takes 2D textures and mip views only, and 1D, 3D and sparse textures are never targets. A
+//! pipeline may bake 2D arrays: its one-shot draws (indexed or not) go to their slice 0.
 //!
 //! # Raster state
 //!
@@ -52,6 +53,8 @@
 //!   such builtin).
 //! - wgpu bakes the strip index format into a pipeline: each strip pipeline builds a U16 and a
 //!   U32 variant.
+//! - wgpu refuses a viewport wider or taller than the adapter's `max_texture_dimension_2d`
+//!   (often 8192 or 16384), at submit rather than at `set_viewport`; D3D12 and Vulkan accept it.
 //! - Metal: a U16 index buffer read from an offset that is not a multiple of 4 (an odd
 //!   `first_index`, say) may be misaligned on Intel and AMD Macs (only Apple GPUs were tested).
 //! - Metal: blending 32-bit float targets needs an Apple7 GPU or later, or a Mac2 one (Intel and
@@ -487,8 +490,8 @@ impl Rasterizer {
 
     /// One indexed draw into the baked targets, keeping their contents (a one-operation
     /// [`CommandList`](crate::CommandList): a render pass that loads and stores) and wait (in
-    /// browsers: queue only). A pipeline with target formats only has no targets of its own:
-    /// draw it inside a render pass.
+    /// browsers: queue only). Baked array targets take the draw in slice 0, as in [`draw`](Self::draw).
+    /// A pipeline with target formats only has no targets of its own: draw it inside a render pass.
     pub fn draw_indexed(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<()> {
         Device::finish(self.draw_indexed_submit(index_buffer, index_offset, format, indices, instances, first_index, base_vertex, first_instance, push)?)
     }
@@ -498,7 +501,7 @@ impl Rasterizer {
         let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true }).collect();
         let depth = self.depth_target.as_ref().map(|t| DepthTarget { view: t, load: Load::Load, store: true });
         self.device.one_shot(|l| {
-            l.begin_render(&RenderPassDesc { color: &color, depth })?;
+            l.begin_render_baked(&RenderPassDesc { color: &color, depth })?;
             l.set_index_buffer(index_buffer, index_offset, format)?;
             l.draw_indexed(self, indices, instances, first_index, base_vertex, first_instance, push)?;
             l.end_render()
