@@ -21,11 +21,13 @@ impl Stages {
     pub const TRANSFER: Stages = Stages(8);
     pub const ACCEL_BUILD: Stages = Stages(16);
     pub const INDIRECT: Stages = Stages(32);
+    #[cfg_attr(not(all(feature = "vulkan", not(target_arch = "wasm32"))), allow(dead_code))] // Vulkan barriers only.
     pub const HOST: Stages = Stages(64);
     pub const ALL: Stages = Stages(127);
     pub fn union(self, o: Stages) -> Stages {
         Stages(self.0 | o.0)
     }
+    #[cfg_attr(not(all(feature = "vulkan", not(target_arch = "wasm32"))), allow(dead_code))] // Vulkan barriers only.
     pub fn minus(self, o: Stages) -> Stages {
         Stages(self.0 & !o.0)
     }
@@ -79,6 +81,7 @@ impl Access {
     }
 
     /// The single accesses this one stands for: the kinds of `Reads`, or itself.
+    #[cfg_attr(not(any(all(feature = "vulkan", not(target_arch = "wasm32")), all(feature = "d3d12", windows), test)), allow(dead_code))] // Vulkan and D3D12 barriers.
     pub fn kinds(self) -> impl Iterator<Item = Access> {
         let bits = match self {
             Access::Reads(bits) => bits,
