@@ -4,7 +4,8 @@
 //!
 //! Resource states:
 //! - a tracked access maps to one D3D12 state whatever its stages: every shader read is
-//!   `ALL_SHADER_RESOURCE` (plus `VERTEX_AND_CONSTANT_BUFFER` on buffers). Stages that merge
+//!   `ALL_SHADER_RESOURCE` (plus `VERTEX_AND_CONSTANT_BUFFER` on buffers), and one operation's
+//!   reads of several kinds (`Access::Reads`) are the union of their states. Stages that merge
 //!   (in a list, in the submit-time fix-ups, in the device state) never change the D3D12 state,
 //!   so the `before` of every barrier matches the state the resource is really in, and a
 //!   widening needs nothing: the transition to the read state already reached every shader;
@@ -312,7 +313,12 @@ fn uav_capable(r: &D3d12Resource) -> bool {
 
 /// The D3D12 state of a tracked access (stages do not matter, see the module comment).
 fn state(s: State, buffer: bool) -> D3D12_RESOURCE_STATES {
-    match s.access {
+    // Reads of several kinds: all their read states at once (legal together).
+    s.access.kinds().fold(D3D12_RESOURCE_STATES(0), |all, a| all | single_state(a, buffer))
+}
+
+fn single_state(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
+    match access {
         Access::ShaderRead | Access::Constant | Access::AccelRead if buffer => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
         Access::ShaderRead | Access::Constant | Access::AccelRead => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
         Access::Storage | Access::AccelWrite => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -324,6 +330,7 @@ fn state(s: State, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::ColorTarget => D3D12_RESOURCE_STATE_RENDER_TARGET,
         Access::DepthTarget => D3D12_RESOURCE_STATE_DEPTH_WRITE,
         Access::Common => D3D12_RESOURCE_STATE_COMMON,
+        Access::Reads(_) => unreachable!("split into kinds by `state`"),
     }
 }
 

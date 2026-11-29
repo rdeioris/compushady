@@ -152,9 +152,12 @@ impl CommandList {
         let key = resource_key(&target);
         let state = State::new(access, stages);
         if let Some(u) = uses.iter_mut().find(|u| u.key == key && u.sub == sub) {
-            // One resource in two places of one operation: the writing access wins.
+            // One resource in two places of one operation: the writing access wins, and reads
+            // keep every kind (each must see the resource).
             if access.writes() && !u.state.access.writes() {
                 u.state.access = access;
+            } else if !access.writes() && !u.state.access.writes() {
+                u.state.access = u.state.access.merge_reads(access);
             }
             u.state.stages = u.state.stages.union(stages);
         } else {

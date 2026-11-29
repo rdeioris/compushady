@@ -99,6 +99,22 @@ fn vk_stages(logical: &Logical, s: Stages) -> vk::PipelineStageFlags {
     out
 }
 
+/// The access mask of a single shader, indirect, transfer or acceleration structure access.
+fn vk_access(access: Access) -> vk::AccessFlags {
+    match access {
+        Access::ShaderRead => vk::AccessFlags::SHADER_READ,
+        Access::Storage => vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+        Access::Constant => vk::AccessFlags::UNIFORM_READ,
+        Access::AccelRead => vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
+        Access::AccelWrite => vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
+        Access::Indirect => vk::AccessFlags::INDIRECT_COMMAND_READ,
+        Access::CopySrc => vk::AccessFlags::TRANSFER_READ,
+        Access::CopyDst => vk::AccessFlags::TRANSFER_WRITE,
+        Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+        Access::ColorTarget | Access::DepthTarget | Access::Common | Access::Reads(_) => unreachable!("handled by vk_stage_access"),
+    }
+}
+
 /// Stage and access masks of a tracked state.
 fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::AccessFlags) {
     if s.dirty {
@@ -115,15 +131,8 @@ fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::
             );
         }
         Access::Common => return (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
-        Access::ShaderRead => vk::AccessFlags::SHADER_READ,
-        Access::Storage => vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-        Access::Constant => vk::AccessFlags::UNIFORM_READ,
-        Access::AccelRead => vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
-        Access::AccelWrite => vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR,
-        Access::Indirect => vk::AccessFlags::INDIRECT_COMMAND_READ,
-        Access::CopySrc => vk::AccessFlags::TRANSFER_READ,
-        Access::CopyDst => vk::AccessFlags::TRANSFER_WRITE,
-        Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+        // Reads of several kinds: every kind's access (each is supported by one of the stages).
+        a => a.kinds().fold(vk::AccessFlags::empty(), |all, k| all | vk_access(k)),
     };
     let stages = vk_stages(logical, s.stages);
     if stages.is_empty() {

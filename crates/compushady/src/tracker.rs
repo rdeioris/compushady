@@ -49,11 +49,45 @@ pub(crate) enum Access {
     AccelWrite,
     /// A new resource (D3D12 COMMON, Vulkan GENERAL), or one the present path settled.
     Common,
+    /// Reads of more than one kind by one operation (an indirect arguments buffer the pipeline
+    /// also binds, a buffer bound as CBV and SRV): the `read_bit`s of each kind. Every one of
+    /// those reads must see the resource (`kinds`).
+    Reads(u8),
 }
+
+/// The accesses that only read, in `Access::read_bit` order.
+const READ_KINDS: [Access; 5] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc];
 
 impl Access {
     pub fn writes(self) -> bool {
         matches!(self, Access::Storage | Access::CopyDst | Access::CopyWithin | Access::ColorTarget | Access::DepthTarget | Access::AccelWrite)
+    }
+
+    /// The bit of a single read kind in `Reads` (0 for anything else).
+    fn read_bit(self) -> u8 {
+        match self {
+            Access::Reads(bits) => bits,
+            a => READ_KINDS.iter().position(|k| *k == a).map_or(0, |i| 1 << i),
+        }
+    }
+
+    /// Two reads of one resource in one operation: both kinds (one access if they agree).
+    pub fn merge_reads(self, other: Access) -> Access {
+        let bits = self.read_bit() | other.read_bit();
+        match READ_KINDS.iter().position(|k| k.read_bit() == bits) {
+            Some(i) => READ_KINDS[i],
+            None => Access::Reads(bits),
+        }
+    }
+
+    /// The single accesses this one stands for: the kinds of `Reads`, or itself.
+    pub fn kinds(self) -> impl Iterator<Item = Access> {
+        let bits = match self {
+            Access::Reads(bits) => bits,
+            _ => 0,
+        };
+        let single = (bits == 0).then_some(self);
+        single.into_iter().chain(READ_KINDS.into_iter().filter(move |k| bits & k.read_bit() != 0))
     }
 }
 
@@ -158,6 +192,9 @@ fn step(key: ResourceKey, sub: Sub, prev: State, next: State) -> (State, Option<
         // Reads since the last write accumulate their stages, so the next write waits for all
         // of them, and a write still pending in this list stays pending. A barrier only when
         // something changed: a widening while a write is pending, a state change otherwise.
+        // The access is the new read's (only one operation's reads merge their kinds, see
+        // `Access::Reads`): a merge across operations would leave a list's first use, compared
+        // with the device at submit, short of the state the fix-ups move the resource to.
         let merged = State { access: next.access, stages: prev.stages.union(next.stages), dirty: false, unflushed: prev.unflushed };
         let barrier = (merged != prev).then_some(Barrier { key, sub, before: prev, after: merged });
         return (merged, barrier);
@@ -573,6 +610,23 @@ mod tests {
         let b = t.record(&[u(1, Access::CopySrc, Stages::TRANSFER)]).barriers;
         assert_eq!(b.len(), 1);
         assert!(!b[0].hazard() && b[0].is_transition() && !widens(b[0].before, b[0].after));
+    }
+
+    #[test]
+    fn reads_of_one_operation_keep_every_kind() {
+        assert_eq!(Access::ShaderRead.merge_reads(Access::ShaderRead), Access::ShaderRead);
+        let two = Access::ShaderRead.merge_reads(Access::Indirect);
+        assert!(matches!(two, Access::Reads(_)) && !two.writes());
+        assert_eq!(two.kinds().collect::<Vec<_>>(), vec![Access::ShaderRead, Access::Indirect]);
+        let three = two.merge_reads(Access::Constant);
+        assert_eq!(three.kinds().collect::<Vec<_>>(), vec![Access::ShaderRead, Access::Constant, Access::Indirect]);
+        assert_eq!(three.merge_reads(Access::Indirect), three);
+        assert_eq!(Access::Storage.kinds().collect::<Vec<_>>(), vec![Access::Storage]);
+        // A write before them makes the merged read one hazard.
+        let mut t = ListTracker::new();
+        t.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        let b = t.record(&[u(1, three, Stages::COMPUTE.union(Stages::INDIRECT))]).barriers;
+        assert!(b.len() == 1 && b[0].hazard() && b[0].after.access == three);
     }
 
     #[test]

@@ -727,6 +727,85 @@ fn copies_within_one_resource_after_a_bindless_dispatch() {
     }
 }
 
+/// Writes indirect dispatch arguments (2, 1, 1) and a payload (7) into `args`, then the
+/// arguments of a draw of one triangle: args[4..8] = (3, 1, 0, 0).
+const ARGS_WRITER: &str = r#"
+RWStructuredBuffer<uint> args : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    args[0] = 2; args[1] = 1; args[2] = 1; args[3] = 7;
+    args[4] = 3; args[5] = 1; args[6] = 0; args[7] = 0;
+}
+"#;
+
+/// Reads the arguments buffer it was dispatched from, as a CBV and as an SRV:
+/// out[group] = head.w * 100 + args[3] * 10 + group.
+const ARGS_READER: &str = r#"
+cbuffer Head : register(b0) { uint4 head; };
+StructuredBuffer<uint> args : register(t0);
+RWStructuredBuffer<uint> result : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID) { result[group.x] = head.w * 100 + args[3] * 10 + group.x; }
+"#;
+
+/// A triangle on the left half, red where the pixel shader reads the draw's vertex count (3)
+/// from the arguments buffer it is drawn from.
+const ARGS_DRAW: &str = r#"
+StructuredBuffer<uint> args : register(t0);
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-0.9, -0.9), float2(-0.5, 0.9), float2(-0.1, -0.9) };
+    return float4(p[id % 3], 0, 1);
+}
+float4 ps() : SV_Target { return float4(args[4] == 3 ? 1 : 0, 0, 0, 1); }
+"#;
+
+/// An indirect dispatch (and draw) whose arguments buffer the pipeline also reads, as a CBV and
+/// an SRV: one operation reads the buffer three ways, and each of those reads must see the
+/// write before it (D3D12 needs INDIRECT_ARGUMENT in the merged state, Vulkan
+/// INDIRECT_COMMAND_READ in the barrier). In a list after the write, and as one-shot calls.
+#[test]
+fn indirect_arguments_also_bound_as_cbv_and_srv() {
+    for device in devices() {
+        let backend = device.backend();
+        let args = device.create_buffer(BufferDesc { size: 256, stride: 4, ..Default::default() }).unwrap();
+        let writer = device.create_compute(&shaders::hlsl(ARGS_WRITER, "main", "cs_6_0"), ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
+        let out = gpu_u32(&device, &[0; 4]);
+        let reader = device.create_compute(&shaders::hlsl(ARGS_READER, "main", "cs_6_0"), ComputeDesc { cbv: &[&args], srv: &[&args], uav: &[&out], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&writer, 1, 1, 1, &[]).unwrap();
+        list.dispatch_indirect(&reader, &args, 0, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &out), vec![770, 771, 0, 0], "{backend:?}: list");
+        no_hazards(&device);
+
+        // One-shot calls: the write and the indirect dispatch in two submissions (the
+        // submit-time fix-ups).
+        let out2 = gpu_u32(&device, &[0; 4]);
+        let reader2 = device.create_compute(&shaders::hlsl(ARGS_READER, "main", "cs_6_0"), ComputeDesc { cbv: &[&args], srv: &[&args], uav: &[&out2], ..Default::default() }).unwrap();
+        writer.dispatch(1, 1, 1, &[]).unwrap();
+        reader2.dispatch_indirect(&args, 0, &[]).unwrap();
+        assert_eq!(read_u32(&device, &out2), vec![770, 771, 0, 0], "{backend:?}: one-shot");
+        no_hazards(&device);
+
+        if !device.capabilities().rasterizer || !shaders::dxc::available() {
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(64, 32, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device
+            .create_rasterizer(&shaders::hlsl(ARGS_DRAW, "vs", "vs_6_0"), &shaders::hlsl(ARGS_DRAW, "ps", "ps_6_0"), RasterizerDesc { rtv: &[&target], srv: &[&args], ..Default::default() })
+            .unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.clear(&r, [0.0, 0.0, 0.0, 1.0]).unwrap();
+        list.dispatch(&writer, 1, 1, 1, &[]).unwrap();
+        list.draw_indirect(&r, DrawIndirect::new(&args, 16), &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(slice_texels(&device, &target, 0)[16 * 64 + 16], [255, 0, 0, 255], "{backend:?}: draw");
+        no_hazards(&device);
+    }
+}
+
 /// Upload and Readback buffers have fixed states: a copy within one is refused.
 #[test]
 fn copy_within_an_upload_or_readback_buffer_is_refused() {
