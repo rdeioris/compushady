@@ -19,6 +19,7 @@ mod swapchain;
 
 pub use swapchain::create_metal_layer;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
@@ -27,7 +28,7 @@ use objc2_metal::*;
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
 use crate::types::*;
-use crate::{Error, Format, Result};
+use crate::{CompareOp, Error, Format, Result};
 
 pub(crate) type MtlDevice = ProtocolObject<dyn MTLDevice>;
 
@@ -112,12 +113,38 @@ pub(crate) struct Gpu {
     /// Orders the encoders that touch resources placed in heaps (untracked by Metal), across
     /// every command list of the device (see `command_list`).
     pub fence: Retained<ProtocolObject<dyn MTLFence>>,
+    /// Depth-stencil states shared by the pipelines, by depth compare and write (`Always`,
+    /// no write without a depth target).
+    depth_states: Mutex<HashMap<(CompareOp, bool), Retained<ProtocolObject<dyn MTLDepthStencilState>>>>,
 }
 
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 impl Gpu {
+    /// The depth-stencil state of a depth compare and write (created once per device).
+    pub fn depth_state(&self, compare: CompareOp, write: bool) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
+        let mut states = self.depth_states.lock().unwrap();
+        if let Some(s) = states.get(&(compare, write)) {
+            return Ok(s.clone());
+        }
+        let dd = MTLDepthStencilDescriptor::new();
+        dd.setDepthCompareFunction(match compare {
+            CompareOp::Never => MTLCompareFunction::Never,
+            CompareOp::Less => MTLCompareFunction::Less,
+            CompareOp::Equal => MTLCompareFunction::Equal,
+            CompareOp::LessEqual => MTLCompareFunction::LessEqual,
+            CompareOp::Greater => MTLCompareFunction::Greater,
+            CompareOp::NotEqual => MTLCompareFunction::NotEqual,
+            CompareOp::GreaterEqual => MTLCompareFunction::GreaterEqual,
+            CompareOp::Always => MTLCompareFunction::Always,
+        });
+        dd.setDepthWriteEnabled(write);
+        let state = self.device.newDepthStencilStateWithDescriptor(&dd).ok_or_else(|| Error::Backend("unable to create the Metal depth state".into()))?;
+        states.insert((compare, write), state.clone());
+        Ok(state)
+    }
+
     /// A command buffer, recorded by `f`, committed and waited for: work outside command lists
     /// (presenting, the empty build of a new TLAS).
     pub fn submit(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
@@ -182,7 +209,7 @@ impl MetalDevice {
         };
         let queue = device.newCommandQueue().expect("Metal command queue");
         let fence = device.newFence().expect("Metal fence");
-        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence }), info }
+        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()) }), info }
     }
 }
 
@@ -196,7 +223,7 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: false }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
@@ -217,7 +244,6 @@ impl DeviceImpl for MetalDevice {
         Ok(Arc::new(compute::MetalCompute::new(self.gpu.clone(), shader, desc)?))
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &super::RasterizerDescImpl<'_>) -> Result<Arc<dyn super::RasterizerImpl>> {
-        super::require_legacy(desc)?;
         Ok(Arc::new(rasterizer::MetalRasterizer::new(self.gpu.clone(), rasterizer::GraphicsStages::Vertex(vs), ps, desc)?))
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
@@ -251,7 +277,6 @@ impl DeviceImpl for MetalDevice {
         ps: &ShaderBlob,
         desc: &super::RasterizerDescImpl<'_>,
     ) -> Result<Arc<dyn super::RasterizerImpl>> {
-        super::require_legacy(desc)?;
         if self.mesh_shader_limits().is_none() {
             return Err(Error::Unsupported(format!("mesh shaders on {} (Metal 3 needed)", self.info.name)));
         }

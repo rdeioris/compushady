@@ -797,6 +797,68 @@ fn heap_draws_in_a_pass() {
     }
 }
 
+/// Writes the left triangle `L` into u0 and its indices into u1, after spinning for `push.spin`
+/// iterations (so that work which does not wait for it reads zeros).
+const FILL_L: &str = r#"
+struct Push { uint spin; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+RWStructuredBuffer<float4> v : register(u0);
+RWStructuredBuffer<uint> i : register(u1);
+[numthreads(1, 1, 1)]
+void main()
+{
+    uint x = 1;
+    for (uint k = 0; k < push.spin; k++) x = x * 1664525 + 1013904223;
+    if (x == 7) return;
+    v[0] = float4(-1, -1, 0, 1); v[1] = float4(-1, 1, 0, 1); v[2] = float4(-0.1, 0, 0, 1);
+    i[0] = 0; i[1] = 1; i[2] = 2;
+}
+"#;
+
+/// Resources placed in a heap (untracked on Metal) in a pass: vertices and indices written by a
+/// dispatch of the same list, drawn into a placed target, which a later copy reads. On Metal the
+/// pass waits for the fence the dispatch updated and updates it for the copy.
+#[test]
+fn placed_resources_in_a_pass() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        if !device.capabilities().heaps {
+            continue;
+        }
+        const ALIGN: u64 = 1 << 16;
+        let heap = device.create_heap(HeapType::Default, 8 * ALIGN).unwrap();
+        let v = device.create_buffer_placed(BufferDesc { size: 48, stride: 16, ..Default::default() }, Some((&heap, 0))).unwrap();
+        let ib = device.create_buffer_placed(BufferDesc { size: 12, stride: 4, ..Default::default() }, Some((&heap, ALIGN))).unwrap();
+        let t = match device.create_texture_placed(TextureDesc::d2(16, 16, RGBA), Some((&heap, 4 * ALIGN))) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{backend:?}: placed targets skipped ({e:?})");
+                continue;
+            }
+        };
+        let Some(r) = raster(&device, &v, St::default()) else { continue };
+        let fill = device.create_compute(&shaders::hlsl(FILL_L, "main", "cs_6_0"), ComputeDesc { uav: &[&v, &ib], push_size: 4, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&fill, 1, 1, 1, &(1u32 << 20).to_le_bytes()).unwrap();
+        begin(&mut list, &t, Load::Clear(BLACK));
+        list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
+        // Many instances of one triangle: a pass that takes a while, for the copy after it.
+        list.draw_indexed(&r, 3, 1 << 14, 0, 0, 0, &solid(RED)).unwrap();
+        list.end_render().unwrap();
+        let rb = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        list.copy(&t, &rb, &CopyRegion::default()).unwrap();
+        submit(&device, list);
+        let all = rb.readback2d(t.row_pitch(), 16, 16, 4).unwrap();
+        let at = |x: usize, y: usize| -> [u8; 4] { all[(y * 16 + x) * 4..][..4].try_into().unwrap() };
+        assert_eq!(at(2, 8), [255, 0, 0, 255], "{backend:?}: drawn from placed vertices and indices");
+        assert_eq!(at(13, 8), [0, 0, 0, 0], "{backend:?}: placed target cleared");
+        for m in device.debug_messages() { println!("TMPMSG {backend:?}: {m}"); } // TEMP
+    }
+}
+
 /// Backends refuse blending on colour formats that cannot blend (integer formats) when they
 /// create the pipeline, before any list; blendable formats are accepted.
 #[test]

@@ -1,6 +1,8 @@
-//! Graphics pipelines (Rasterizer) on Metal: a render pipeline drawing triangle lists into the
-//! render targets (from a vertex shader, or from object and mesh shaders), resources bound to
-//! every stage at the fixed slots of [`msl_graphics`](crate::backend::msl_graphics).
+//! Graphics pipelines (Rasterizer) on Metal: a render pipeline with the raster state of the
+//! descriptor (blend, formats, topology class), drawing from a vertex shader or from object and
+//! mesh shaders, resources bound to every stage at the fixed slots of
+//! [`msl_graphics`](crate::backend::msl_graphics). Depth-stencil state comes from the device's
+//! cache; primitive type, cull mode and depth bias are set on the encoder at every draw.
 
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -10,7 +12,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
-use super::Gpu;
+use super::{Gpu, mtl_format};
 use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
 use super::compute::{MetalBindingVersion, MetalSampler, Slots};
@@ -18,14 +20,18 @@ use super::resource::{MetalResource, is_untracked};
 use crate::backend::msl_graphics as slots;
 use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
-use crate::{Error, Result};
+use crate::{BlendFactor, BlendOp, CompareOp, CullMode, DepthBias, Error, Format, IndexFormat, Result, Topology};
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
 pub struct MetalRasterizer {
     gpu: Arc<Gpu>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    depth_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    /// From the device cache (`Gpu::depth_state`).
+    depth_stencil: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    primitive: MTLPrimitiveType,
+    cull: MTLCullMode,
+    bias: DepthBias,
     rtv: Vec<Texture>,
     dsv: Option<Texture>,
     resources: Mutex<Slots>,
@@ -62,6 +68,96 @@ fn threads(blob: &ShaderBlob, stage: &str) -> Result<MTLSize> {
 
 unsafe impl Send for MetalRasterizer {}
 unsafe impl Sync for MetalRasterizer {}
+
+fn blend_factor(f: BlendFactor) -> MTLBlendFactor {
+    match f {
+        BlendFactor::Zero => MTLBlendFactor::Zero,
+        BlendFactor::One => MTLBlendFactor::One,
+        BlendFactor::Src => MTLBlendFactor::SourceColor,
+        BlendFactor::OneMinusSrc => MTLBlendFactor::OneMinusSourceColor,
+        BlendFactor::SrcAlpha => MTLBlendFactor::SourceAlpha,
+        BlendFactor::OneMinusSrcAlpha => MTLBlendFactor::OneMinusSourceAlpha,
+        BlendFactor::Dst => MTLBlendFactor::DestinationColor,
+        BlendFactor::OneMinusDst => MTLBlendFactor::OneMinusDestinationColor,
+        BlendFactor::DstAlpha => MTLBlendFactor::DestinationAlpha,
+        BlendFactor::OneMinusDstAlpha => MTLBlendFactor::OneMinusDestinationAlpha,
+        BlendFactor::SrcAlphaSaturated => MTLBlendFactor::SourceAlphaSaturated,
+        BlendFactor::Constant => MTLBlendFactor::BlendColor,
+        BlendFactor::OneMinusConstant => MTLBlendFactor::OneMinusBlendColor,
+        BlendFactor::Src1 => MTLBlendFactor::Source1Color,
+        BlendFactor::OneMinusSrc1 => MTLBlendFactor::OneMinusSource1Color,
+        BlendFactor::Src1Alpha => MTLBlendFactor::Source1Alpha,
+        BlendFactor::OneMinusSrc1Alpha => MTLBlendFactor::OneMinusSource1Alpha,
+    }
+}
+
+fn blend_op(op: BlendOp) -> MTLBlendOperation {
+    match op {
+        BlendOp::Add => MTLBlendOperation::Add,
+        BlendOp::Subtract => MTLBlendOperation::Subtract,
+        BlendOp::ReverseSubtract => MTLBlendOperation::ReverseSubtract,
+        BlendOp::Min => MTLBlendOperation::Min,
+        BlendOp::Max => MTLBlendOperation::Max,
+    }
+}
+
+/// The primitive type of the draws and the pipeline's topology class.
+fn topology(t: Topology) -> (MTLPrimitiveType, MTLPrimitiveTopologyClass) {
+    match t {
+        Topology::TriangleList => (MTLPrimitiveType::Triangle, MTLPrimitiveTopologyClass::Triangle),
+        Topology::TriangleStrip => (MTLPrimitiveType::TriangleStrip, MTLPrimitiveTopologyClass::Triangle),
+        Topology::LineList => (MTLPrimitiveType::Line, MTLPrimitiveTopologyClass::Line),
+        Topology::LineStrip => (MTLPrimitiveType::LineStrip, MTLPrimitiveTopologyClass::Line),
+        Topology::PointList => (MTLPrimitiveType::Point, MTLPrimitiveTopologyClass::Point),
+    }
+}
+
+fn cull_mode(c: CullMode) -> MTLCullMode {
+    match c {
+        CullMode::None => MTLCullMode::None,
+        CullMode::Front => MTLCullMode::Front,
+        CullMode::Back => MTLCullMode::Back,
+    }
+}
+
+pub(crate) fn index_type(f: IndexFormat) -> MTLIndexType {
+    match f {
+        IndexFormat::U16 => MTLIndexType::UInt16,
+        IndexFormat::U32 => MTLIndexType::UInt32,
+    }
+}
+
+fn format_name(f: Format) -> String {
+    f.name().map_or_else(|| format!("{f:?}"), str::to_string)
+}
+
+/// Set the colour attachments (formats, blending, write masks) of a pipeline descriptor and
+/// return its depth format. Metal has no format query: the integer formats are the ones that
+/// cannot blend (and every Metal colour format can be a render target).
+fn set_targets(colors: &MTLRenderPipelineColorAttachmentDescriptorArray, state: &crate::raster_state::RasterState) -> Result<Option<MTLPixelFormat>> {
+    for (i, (f, b)) in state.rtv_formats.iter().zip(&state.blend).enumerate() {
+        let name = format_name(*f);
+        let format = mtl_format(*f).filter(|_| !f.is_depth()).ok_or_else(|| Error::Value(format!("{name} cannot be a render target")))?;
+        let a = unsafe { colors.objectAtIndexedSubscript(i) };
+        a.setPixelFormat(format);
+        if !b.is_disabled() {
+            if name.ends_with("UINT") || name.ends_with("SINT") {
+                return Err(Error::Value(format!("{name} render targets cannot blend")));
+            }
+            a.setBlendingEnabled(true);
+            a.setSourceRGBBlendFactor(blend_factor(b.color.src));
+            a.setDestinationRGBBlendFactor(blend_factor(b.color.dst));
+            a.setRgbBlendOperation(blend_op(b.color.op));
+            a.setSourceAlphaBlendFactor(blend_factor(b.alpha.src));
+            a.setDestinationAlphaBlendFactor(blend_factor(b.alpha.dst));
+            a.setAlphaBlendOperation(blend_op(b.alpha.op));
+        }
+        // compushady's R, G, B, A bits are 1, 2, 4, 8; Metal's are 8, 4, 2, 1.
+        let m = b.write_mask.0 as usize;
+        a.setWriteMask(MTLColorWriteMask((m & 1) << 3 | (m & 2) << 1 | (m & 4) >> 1 | (m & 8) >> 3));
+    }
+    state.dsv_format.map(|f| mtl_format(f).filter(|_| f.is_depth()).ok_or_else(|| Error::Value(format!("{} cannot be a depth target", format_name(f))))).transpose()
+}
 
 fn function(gpu: &Gpu, blob: &ShaderBlob, stage: &str) -> Result<Retained<ProtocolObject<dyn MTLFunction>>> {
     if blob.binary_type != ShaderBinaryType::Msl {
@@ -140,6 +236,7 @@ impl MetalRasterizer {
             s.as_any().downcast_ref::<MetalSampler>().ok_or_else(|| Error::Value("Expected a metal Sampler object".into()))?;
         }
 
+        let state = desc.state;
         let ff = function(&gpu, ps, "pixel")?;
         let (pipeline, mesh) = match geometry {
             GraphicsStages::Vertex(vs) => {
@@ -147,12 +244,10 @@ impl MetalRasterizer {
                 let vf = function(&gpu, vs, "vertex")?;
                 pd.setVertexFunction(Some(&vf));
                 pd.setFragmentFunction(Some(&ff));
-                for (i, t) in rtv.iter().enumerate() {
-                    unsafe { pd.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(t.pixelFormat());
+                if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
+                    pd.setDepthAttachmentPixelFormat(d);
                 }
-                if let Some(d) = &dsv {
-                    pd.setDepthAttachmentPixelFormat(d.pixelFormat());
-                }
+                unsafe { pd.setInputPrimitiveTopology(topology(state.topology).1) };
                 let pipeline = gpu
                     .device
                     .newRenderPipelineStateWithDescriptor_error(&pd)
@@ -174,11 +269,9 @@ impl MetalRasterizer {
                     pd.setMeshFunction(Some(&mf));
                     pd.setFragmentFunction(Some(&ff));
                 }
-                for (i, t) in rtv.iter().enumerate() {
-                    unsafe { pd.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(t.pixelFormat());
-                }
-                if let Some(d) = &dsv {
-                    pd.setDepthAttachmentPixelFormat(d.pixelFormat());
+                // Mesh pipelines are TriangleList (the core checks it): no topology class.
+                if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
+                    pd.setDepthAttachmentPixelFormat(d);
                 }
                 let pipeline = gpu
                     .device
@@ -187,12 +280,10 @@ impl MetalRasterizer {
                 (pipeline, Some((object_threads, mesh_threads)))
             }
         };
-        let dd = MTLDepthStencilDescriptor::new();
-        if dsv.is_some() {
-            dd.setDepthCompareFunction(MTLCompareFunction::Less);
-            dd.setDepthWriteEnabled(true);
-        }
-        let depth_state = gpu.device.newDepthStencilStateWithDescriptor(&dd).ok_or_else(|| Error::Backend("unable to create the Metal depth state".into()))?;
+        let depth_stencil = match state.dsv_format {
+            Some(_) => gpu.depth_state(state.depth.compare, state.depth.write)?,
+            None => gpu.depth_state(CompareOp::Always, false)?,
+        };
         let slots = |list: &[Arc<dyn ResourceImpl>]| -> Vec<Option<Arc<dyn ResourceImpl>>> {
             let mut v: Vec<_> = list.iter().cloned().map(Some).collect();
             if v.len() < b.bindless as usize {
@@ -204,7 +295,10 @@ impl MetalRasterizer {
         Ok(Self {
             gpu,
             pipeline,
-            depth_state,
+            depth_stencil,
+            primitive: topology(state.topology).0,
+            cull: cull_mode(state.cull),
+            bias: state.depth.bias,
             rtv,
             dsv,
             resources: Mutex::new(resources),
@@ -219,13 +313,17 @@ impl MetalRasterizer {
         })
     }
 
-    /// Pipeline, depth and rasterizer state of a pass, then the resources.
+    /// Pipeline, depth and rasterizer state of a draw, then the resources.
     fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8]) {
         enc.setRenderPipelineState(&self.pipeline);
-        enc.setDepthStencilState(Some(&self.depth_state));
-        enc.setCullMode(MTLCullMode::Back);
+        enc.setDepthStencilState(Some(&self.depth_stencil));
+        enc.setCullMode(self.cull);
         enc.setFrontFacingWinding(if self.ccw { MTLWinding::CounterClockwise } else { MTLWinding::Clockwise });
         enc.setTriangleFillMode(if self.wireframe { MTLTriangleFillMode::Lines } else { MTLTriangleFillMode::Fill });
+        // A clamp matters only with a bias (as on Vulkan, where bias is otherwise disabled).
+        let b = self.bias;
+        let clamp = if b.constant != 0 || b.slope != 0.0 { b.clamp } else { 0.0 };
+        enc.setDepthBias_slopeScale_clamp(b.constant as f32, b.slope, clamp);
         self.bind_all(enc, resources, push);
     }
 
@@ -257,6 +355,143 @@ impl MetalRasterizer {
         if self.mesh.is_some() { MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment } else { MTLRenderStages::Vertex | MTLRenderStages::Fragment }
     }
 
+    /// Check a draw and gather what it needs, before anything is encoded.
+    fn plan<'a>(&self, resources: &'a MetalBindingVersion, op: RenderOp<'_>, push: &[u8], index: Option<&IndexBinding>) -> Result<Planned<'a>> {
+        self.check_push(push)?;
+        let mesh_threads = match op {
+            RenderOp::Mesh { .. } | RenderOp::MeshIndirect { .. } => Some(self.mesh_threads()?),
+            _ => None,
+        };
+        let indirect = match op {
+            RenderOp::DrawIndirect { args, count, .. } | RenderOp::MeshIndirect { args, count, .. } | RenderOp::DrawIndexedIndirect { args, count, .. } => {
+                if count {
+                    let what = match op {
+                        RenderOp::MeshIndirect { .. } => "indirect mesh dispatch counts",
+                        RenderOp::DrawIndexedIndirect { .. } => "indexed indirect draw counts",
+                        _ => "indirect draw counts",
+                    };
+                    return Err(Error::Unsupported(format!("{what} on Metal")));
+                }
+                let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+                Some(r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?)
+            }
+            _ => None,
+        };
+        if matches!(op, RenderOp::DrawIndexed { .. } | RenderOp::DrawIndexedIndirect { .. }) && index.is_none() {
+            return Err(Error::Value("indexed draws need an index buffer (set_index_buffer in the pass)".into()));
+        }
+        let heap = if self.heap { Some(HeapTable::new(&self.gpu, self.bindless, &resources.slots)?) } else { None };
+        Ok(Planned { resources: &resources.slots, indirect, mesh_threads, heap })
+    }
+
+    /// Encode a planned draw on `enc` (the encoder of a render pass, or of a pass of its own).
+    fn encode_draw(
+        &self,
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        residency: &mut Residency<'_>,
+        planned: Planned<'_>,
+        op: RenderOp<'_>,
+        push: &[u8],
+        index: Option<&IndexBinding>,
+    ) {
+        if let Some(table) = planned.heap {
+            self.bind_heap(enc, table, residency);
+        }
+        self.prepare(enc, planned.resources, push);
+        let primitive = self.primitive;
+        match op {
+            RenderOp::Clear { .. } => {}
+            RenderOp::Draw { vertices, instances, first_vertex, first_instance } => {
+                if vertices > 0 && instances > 0 {
+                    unsafe { enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(primitive, first_vertex as usize, vertices as usize, instances as usize, first_instance as usize) };
+                }
+            }
+            RenderOp::DrawIndirect { offset, draw_count, stride, .. } => {
+                let buffer = planned.indirect.as_ref().unwrap();
+                // MTLDrawPrimitivesIndirectArguments has the same layout as D3D12/Vulkan draws.
+                for i in 0..draw_count as u64 {
+                    unsafe { enc.drawPrimitives_indirectBuffer_indirectBufferOffset(primitive, buffer, (offset + i * stride as u64) as usize) };
+                }
+            }
+            RenderOp::DrawIndexed { indices, instances, first_index, base_vertex, first_instance } => {
+                let ib = index.unwrap();
+                if indices > 0 && instances > 0 {
+                    unsafe {
+                        enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                            primitive,
+                            indices as usize,
+                            ib.format,
+                            &ib.buffer,
+                            ib.offset + first_index as usize * ib.size,
+                            instances as usize,
+                            base_vertex as isize,
+                            first_instance as usize,
+                        )
+                    };
+                }
+            }
+            RenderOp::DrawIndexedIndirect { offset, draw_count, stride, .. } => {
+                let ib = index.unwrap();
+                let buffer = planned.indirect.as_ref().unwrap();
+                // MTLDrawIndexedPrimitivesIndirectArguments: the D3D12/Vulkan layout (first index
+                // relative to the index buffer offset).
+                for i in 0..draw_count as u64 {
+                    unsafe {
+                        enc.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                            primitive,
+                            ib.format,
+                            &ib.buffer,
+                            ib.offset,
+                            buffer,
+                            (offset + i * stride as u64) as usize,
+                        )
+                    };
+                }
+            }
+            RenderOp::Mesh { groups: [x, y, z] } => {
+                let (object, mesh) = planned.mesh_threads.unwrap();
+                if x > 0 && y > 0 && z > 0 {
+                    let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
+                    enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(groups, object, mesh);
+                }
+            }
+            RenderOp::MeshIndirect { offset, draw_count, stride, .. } => {
+                let (object, mesh) = planned.mesh_threads.unwrap();
+                let buffer = planned.indirect.as_ref().unwrap();
+                // MTLDispatchThreadgroupsIndirectArguments: 3 x u32, the D3D12/Vulkan layout.
+                for i in 0..draw_count as u64 {
+                    unsafe {
+                        enc.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            buffer,
+                            (offset + i * stride as u64) as usize,
+                            object,
+                            mesh,
+                        )
+                    };
+                }
+            }
+        }
+    }
+
+    /// Encode a draw in an open render pass (`enc`: its targets, viewport, scissor and blend
+    /// constant), with the pass's index buffer for indexed draws.
+    pub(crate) fn encode_in_pass(
+        &self,
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        residency: &mut Residency<'_>,
+        resources: &MetalBindingVersion,
+        op: RenderOp<'_>,
+        push: &[u8],
+        index: Option<&IndexBinding>,
+    ) -> Result<()> {
+        if matches!(op, RenderOp::Clear { .. }) {
+            return Err(Error::Value("a clear is not a draw of a render pass".into()));
+        }
+        let planned = self.plan(resources, op, push, index)?;
+        self.encode_draw(enc, residency, planned, op, push, index);
+        Ok(())
+    }
+
     /// Encode `op` in a render pass of its own on `cb`, over the pipeline's targets (a clear
     /// clears them, other operations keep their contents). With `fence`, the pass waits for it
     /// before its first stage and updates it after its last.
@@ -270,33 +505,18 @@ impl MetalRasterizer {
         fence: Option<&ProtocolObject<dyn MTLFence>>,
     ) -> Result<()> {
         // Everything that can fail runs before the encoder exists.
+        if self.rtv.is_empty() && self.dsv.is_none() {
+            return Err(Error::Value("a pipeline with target formats only draws in render passes".into()));
+        }
         let clear = match op {
             RenderOp::Clear { color, depth } => Some((color, depth)),
             _ => None,
         };
-        let empty: Slots = Default::default();
-        let resources = match (resources, clear) {
-            (Some(r), _) => &r.slots,
-            (None, Some(_)) => &empty,
+        let planned = match (resources, clear) {
+            (_, Some(_)) => None,
+            (Some(r), None) => Some(self.plan(r, op, push, None)?),
             (None, None) => return Err(Error::Value("a draw needs the pipeline's bindings".into())),
         };
-        self.check_push(push)?;
-        let mesh_threads = match op {
-            RenderOp::Mesh { .. } | RenderOp::MeshIndirect { .. } => Some(self.mesh_threads()?),
-            _ => None,
-        };
-        let indirect = match op {
-            RenderOp::DrawIndirect { args, count, .. } | RenderOp::MeshIndirect { args, count, .. } => {
-                if count {
-                    let what = if mesh_threads.is_some() { "indirect mesh dispatch counts" } else { "indirect draw counts" };
-                    return Err(Error::Unsupported(format!("{what} on Metal")));
-                }
-                let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
-                Some(r.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))?)
-            }
-            _ => None,
-        };
-        let heap = if self.heap && clear.is_none() { Some(HeapTable::new(&self.gpu, self.bindless, resources)?) } else { None };
 
         let rpd = MTLRenderPassDescriptor::new();
         for (i, t) in self.rtv.iter().enumerate() {
@@ -334,57 +554,9 @@ impl MetalRasterizer {
         if let Some(f) = fence {
             enc.waitForFence_beforeStages(f, self.stages());
         }
-        if let Some(table) = heap {
-            self.bind_heap(&enc, table, residency);
-        }
-        match op {
-            RenderOp::Clear { .. } => {}
-            RenderOp::Draw { vertices, instances, first_vertex, first_instance } => {
-                self.prepare(&enc, resources, push);
-                if vertices > 0 && instances > 0 {
-                    unsafe {
-                        enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                            MTLPrimitiveType::Triangle,
-                            first_vertex as usize,
-                            vertices as usize,
-                            instances as usize,
-                            first_instance as usize,
-                        )
-                    };
-                }
-            }
-            RenderOp::DrawIndirect { offset, draw_count, stride, .. } => {
-                self.prepare(&enc, resources, push);
-                let buffer = indirect.as_ref().unwrap();
-                // MTLDrawPrimitivesIndirectArguments has the same layout as D3D12/Vulkan draws.
-                for i in 0..draw_count as u64 {
-                    unsafe { enc.drawPrimitives_indirectBuffer_indirectBufferOffset(MTLPrimitiveType::Triangle, buffer, (offset + i * stride as u64) as usize) };
-                }
-            }
-            RenderOp::Mesh { groups: [x, y, z] } => {
-                self.prepare(&enc, resources, push);
-                let (object, mesh) = mesh_threads.unwrap();
-                if x > 0 && y > 0 && z > 0 {
-                    let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
-                    enc.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(groups, object, mesh);
-                }
-            }
-            RenderOp::MeshIndirect { offset, draw_count, stride, .. } => {
-                self.prepare(&enc, resources, push);
-                let (object, mesh) = mesh_threads.unwrap();
-                let buffer = indirect.as_ref().unwrap();
-                // MTLDispatchThreadgroupsIndirectArguments: 3 x u32, the D3D12/Vulkan layout.
-                for i in 0..draw_count as u64 {
-                    unsafe {
-                        enc.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                            buffer,
-                            (offset + i * stride as u64) as usize,
-                            object,
-                            mesh,
-                        )
-                    };
-                }
-            }
+        // The encoder's defaults are the whole target and a zero blend constant.
+        if let Some(planned) = planned {
+            self.encode_draw(&enc, residency, planned, op, push, None);
         }
         if let Some(f) = fence {
             enc.updateFence_afterStages(f, MTLRenderStages::Fragment);
@@ -474,12 +646,35 @@ impl MetalRasterizer {
     }
 }
 
-/// A graphics operation recorded in a render pass of its own.
+/// What a draw needs besides the encoder, checked before anything is encoded.
+struct Planned<'a> {
+    resources: &'a Slots,
+    indirect: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    mesh_threads: Option<(MTLSize, MTLSize)>,
+    heap: Option<HeapTable>,
+}
+
+/// The index buffer of a render pass (`Op::SetIndexBuffer`): Metal has no bind call, every
+/// indexed draw names it.
+pub(crate) struct IndexBinding {
+    pub buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Bytes.
+    pub offset: usize,
+    pub format: MTLIndexType,
+    /// Bytes per index.
+    pub size: usize,
+    /// Placed in a heap (untracked by Metal).
+    pub untracked: bool,
+}
+
+/// A graphics operation: in a render pass, or in a render pass of its own (not the indexed draws).
 #[derive(Clone, Copy)]
 pub(crate) enum RenderOp<'a> {
     Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 },
     /// `count`: a count buffer was given (unsupported on Metal).
     DrawIndirect { args: &'a dyn ResourceImpl, offset: u64, draw_count: u32, stride: u32, count: bool },
+    DrawIndexed { indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32 },
+    DrawIndexedIndirect { args: &'a dyn ResourceImpl, offset: u64, draw_count: u32, stride: u32, count: bool },
     Mesh { groups: [u32; 3] },
     MeshIndirect { args: &'a dyn ResourceImpl, offset: u64, draw_count: u32, stride: u32, count: bool },
     Clear { color: [f32; 4], depth: f32 },

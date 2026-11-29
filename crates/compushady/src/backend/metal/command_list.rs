@@ -1,7 +1,7 @@
 //! Command lists on Metal (spec §6): one `MTLCommandBuffer` per list, committed at submit, with
-//! one encoder per run of consecutive compute (or blit, or acceleration structure) operations and
-//! a render encoder of its own for every graphics operation (its targets are baked into the
-//! pipeline's render pass).
+//! one encoder per run of consecutive compute (or blit, or acceleration structure) operations,
+//! one render encoder per render pass (`BeginRender` to `EndRender`), and a render encoder of its
+//! own for every graphics operation outside a pass (over the pipeline's baked targets).
 //!
 //! Hazards:
 //! - Resources created by the device use Metal's tracked hazard mode: Metal orders their uses
@@ -13,6 +13,9 @@
 //!   covers the hazards between encoders and between lists (the submit-time fix-ups add nothing).
 //!   Inside a compute encoder a hazard on such a resource is a `memoryBarrierWithScope`. Operations
 //!   on bindless pipelines may reach any resource: they count as touching untracked ones.
+//! - A render pass's encoder always waits for the fence when it opens (its draws are not known
+//!   yet) and updates it when the pass ends if a target, an index buffer or a draw of the pass
+//!   touched an untracked resource. Hazards inside a pass are refused by the core.
 
 use std::any::Any;
 use std::ptr::NonNull;
@@ -24,11 +27,12 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
 use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
-use super::rasterizer::{MetalRasterizer, RenderOp};
+use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::{Gpu, MetalFence};
-use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
+use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::render_pass::Load;
 use crate::{Error, Result};
 
 /// What encoding needs besides the encoder: the TLAS builds recorded so far in the list (a TLAS
@@ -45,12 +49,15 @@ enum Kind {
     Compute,
     Blit,
     Accel,
+    Render,
 }
 
 enum Encoder {
     Compute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
     Blit(Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>),
     Accel(Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>),
+    /// The encoder of the open render pass.
+    Render(Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>),
 }
 
 /// The encoder operations are appended to.
@@ -68,6 +75,7 @@ impl Open {
             Encoder::Compute(_) => Kind::Compute,
             Encoder::Blit(_) => Kind::Blit,
             Encoder::Accel(_) => Kind::Accel,
+            Encoder::Render(_) => Kind::Render,
         }
     }
 
@@ -88,6 +96,12 @@ impl Open {
             Encoder::Accel(e) => {
                 if self.touched {
                     e.updateFence(fence);
+                }
+                e.endEncoding();
+            }
+            Encoder::Render(e) => {
+                if self.touched {
+                    e.updateFence_afterStages(fence, MTLRenderStages::Fragment);
                 }
                 e.endEncoding();
             }
@@ -114,6 +128,10 @@ pub(crate) struct MetalCommandList {
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingTlas>,
     barriers_emitted: usize,
+    /// Between `BeginRender` and `EndRender`: draws go to the pass's encoder.
+    in_pass: bool,
+    /// The index buffer of the open pass.
+    index: Option<IndexBinding>,
 }
 
 // The command buffer and encoders are used by one thread at a time (CommandList is not Sync).
@@ -123,7 +141,20 @@ impl MetalCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
         // Command buffers run in commit order, not creation order: created here, committed at submit.
         let cb = gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
-        Ok(Self { gpu, cb, open: None, hazard: false, untracked_hazard: false, untracked_hazards: Vec::new(), split: false, keep: Vec::new(), tlas_builds: Vec::new(), barriers_emitted: 0 })
+        Ok(Self {
+            gpu,
+            cb,
+            open: None,
+            hazard: false,
+            untracked_hazard: false,
+            untracked_hazards: Vec::new(),
+            split: false,
+            keep: Vec::new(),
+            tlas_builds: Vec::new(),
+            barriers_emitted: 0,
+            in_pass: false,
+            index: None,
+        })
     }
 
     /// End the open encoder (updating the fence if it touched untracked resources).
@@ -158,6 +189,7 @@ impl MetalCommandList {
                 }
                 Encoder::Accel(e)
             }
+            Kind::Render => return Err(Error::Backend("render encoders open with a render pass".into())),
         };
         self.open = Some(Open { encoder, waited: touches, touched: false });
         Ok(())
@@ -247,7 +279,8 @@ impl CommandListImpl for MetalCommandList {
 
     fn full_barrier(&mut self) -> Result<()> {
         // The next operation starts a new encoder: Metal orders tracked resources between
-        // encoders, and the fence covers untracked ones when it touches them.
+        // encoders, and the fence covers untracked ones when it touches them. (The core never
+        // puts one inside a pass; it would end the pass's encoder.)
         self.close();
         self.barriers_emitted += 1;
         Ok(())
@@ -317,24 +350,67 @@ impl MetalCommandList {
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                self.render_op(r, Some(v), &[], RenderOp::Draw { vertices, instances, first_vertex, first_instance }, push)
+                self.draw_op(r, v, &[], RenderOp::Draw { vertices, instances, first_vertex, first_instance }, push)
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::DrawIndirect { args, offset, draw_count, stride, count: count.is_some() };
-                self.render_op(r, Some(v), &[Some(args), count.map(|c| c.0)], op, push)
+                self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push)
             }
             Op::DispatchMesh { pipeline: p, bindings, groups, push } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                self.render_op(r, Some(v), &[], RenderOp::Mesh { groups }, push)
+                self.draw_op(r, v, &[], RenderOp::Mesh { groups }, push)
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::MeshIndirect { args, offset, draw_count, stride, count: count.is_some() };
-                self.render_op(r, Some(v), &[Some(args), count.map(|c| c.0)], op, push)
+                self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push)
+            }
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push } => {
+                let r = rasterizer(p.as_ref() as &dyn Any)?;
+                let v = version(bindings)?;
+                self.pass_draw(r, v, &[], RenderOp::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, push)
+            }
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
+                let r = rasterizer(p.as_ref() as &dyn Any)?;
+                let v = version(bindings)?;
+                let op = RenderOp::DrawIndexedIndirect { args, offset, draw_count, stride, count: count.is_some() };
+                self.pass_draw(r, v, &[Some(args), count.map(|c| c.0)], op, push)
+            }
+            Op::BeginRender { pass } => self.begin_render(pass),
+            Op::EndRender => {
+                if !self.in_pass {
+                    return Err(Error::Value("end_render without a render pass".into()));
+                }
+                // Ends the pass's encoder (updating the fence if the pass touched untracked resources).
+                self.close();
+                self.in_pass = false;
+                self.index = None;
+                Ok(())
+            }
+            Op::SetViewport(v) => {
+                let enc = self.pass_encoder()?;
+                enc.setViewport(MTLViewport { originX: v.x as f64, originY: v.y as f64, width: v.width as f64, height: v.height as f64, znear: v.min_depth as f64, zfar: v.max_depth as f64 });
+                Ok(())
+            }
+            Op::SetScissor(r) => {
+                let enc = self.pass_encoder()?;
+                enc.setScissorRect(MTLScissorRect { x: r.x as usize, y: r.y as usize, width: r.width as usize, height: r.height as usize });
+                Ok(())
+            }
+            Op::SetBlendConstant([r, g, b, a]) => {
+                self.pass_encoder()?.setBlendColorRed_green_blue_alpha(r, g, b, a);
+                Ok(())
+            }
+            Op::SetIndexBuffer { buffer, offset, format } => {
+                self.pass_encoder()?;
+                let r = resource(buffer)?;
+                let b = r.buffer.clone().ok_or_else(|| Error::Value("Expected a Buffer object".into()))?;
+                self.index = Some(IndexBinding { buffer: b, offset: offset as usize, format: index_type(format), size: format.size() as usize, untracked: r.is_untracked() });
+                Ok(())
             }
             Op::Clear { pipeline: p, color, depth } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
@@ -373,8 +449,106 @@ impl MetalCommandList {
                 a.record_build_blas(e, geometry, &mut residency)
             }
             Op::InitTexture { .. } => Err(Error::Unsupported("texture initialisation on Metal (textures need none)".into())),
-            _ => Err(Error::Unsupported("render passes on the metal backend".into())),
         }
+    }
+
+    /// The encoder of the open render pass.
+    fn pass_encoder(&self) -> Result<&ProtocolObject<dyn MTLRenderCommandEncoder>> {
+        match &self.open {
+            Some(Open { encoder: Encoder::Render(e), .. }) if self.in_pass => Ok(e),
+            _ => Err(Error::Value("no open render pass".into())),
+        }
+    }
+
+    /// Open a render pass (`Op::BeginRender`): one render encoder over its targets, with the
+    /// viewport and scissor of the whole target and a zero blend constant.
+    fn begin_render(&mut self, pass: &RenderPassImpl<'_>) -> Result<()> {
+        if self.in_pass {
+            return Err(Error::Value("a render pass is already open".into()));
+        }
+        // Everything that can fail runs before the encoder exists.
+        let rpd = MTLRenderPassDescriptor::new();
+        let mut touches = false;
+        for (i, c) in pass.color.iter().enumerate() {
+            let r = resource(c.view.as_ref())?;
+            // A mip view is a texture view of its one level.
+            let t = r.texture.as_ref().ok_or_else(|| Error::Value("render targets must be textures".into()))?;
+            touches |= r.is_untracked();
+            let a = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(i) };
+            a.setTexture(Some(t));
+            match c.load {
+                Load::Load => a.setLoadAction(MTLLoadAction::Load),
+                Load::Clear(c) => {
+                    a.setLoadAction(MTLLoadAction::Clear);
+                    a.setClearColor(MTLClearColor { red: c[0] as f64, green: c[1] as f64, blue: c[2] as f64, alpha: c[3] as f64 });
+                }
+                Load::DontCare => a.setLoadAction(MTLLoadAction::DontCare),
+            }
+            a.setStoreAction(if c.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+        }
+        if let Some(d) = &pass.depth {
+            let r = resource(d.view.as_ref())?;
+            let t = r.texture.as_ref().ok_or_else(|| Error::Value("the depth target must be a texture".into()))?;
+            touches |= r.is_untracked();
+            let a = rpd.depthAttachment();
+            a.setTexture(Some(t));
+            match d.load {
+                Load::Load => a.setLoadAction(MTLLoadAction::Load),
+                Load::Clear(depth) => {
+                    a.setLoadAction(MTLLoadAction::Clear);
+                    a.setClearDepth(depth as f64);
+                }
+                Load::DontCare => a.setLoadAction(MTLLoadAction::DontCare),
+            }
+            a.setStoreAction(if d.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+        }
+        if self.open.is_some() && self.hazard {
+            self.barriers_emitted += 1;
+        }
+        self.close();
+        let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+        // The pass's draws are not known yet: wait for the fence in case one touches an untracked
+        // resource (cheap when it is already updated).
+        let mut stages = MTLRenderStages::Vertex | MTLRenderStages::Fragment;
+        if self.gpu.device.supportsFamily(MTLGPUFamily::Metal3) {
+            stages |= MTLRenderStages::Object | MTLRenderStages::Mesh;
+        }
+        enc.waitForFence_beforeStages(&self.gpu.fence, stages);
+        let (w, h) = (pass.width, pass.height);
+        enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
+        enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: w as usize, height: h as usize });
+        enc.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, 0.0);
+        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches });
+        self.in_pass = true;
+        self.index = None;
+        Ok(())
+    }
+
+    /// A draw: in the open pass, or in a render pass of its own over the pipeline's targets.
+    fn draw_op(&mut self, r: &MetalRasterizer, bindings: &MetalBindingVersion, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8]) -> Result<()> {
+        if self.in_pass {
+            self.pass_draw(r, bindings, buffers, op, push)
+        } else {
+            self.render_op(r, Some(bindings), buffers, op, push)
+        }
+    }
+
+    /// A draw in the open pass, on its encoder.
+    fn pass_draw(&mut self, r: &MetalRasterizer, bindings: &MetalBindingVersion, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8]) -> Result<()> {
+        let indexed = matches!(op, RenderOp::DrawIndexed { .. } | RenderOp::DrawIndexedIndirect { .. });
+        // The pipeline's baked targets are not drawn into: the pass's were counted at BeginRender.
+        let touches = r.is_bindless()
+            || bindings.untracked().0
+            || buffers.iter().flatten().any(|b| is_untracked(*b))
+            || (indexed && self.index.as_ref().is_some_and(|i| i.untracked));
+        let index = if indexed { self.index.as_ref() } else { None };
+        let Some(Open { encoder: Encoder::Render(enc), touched, .. }) = self.open.as_mut().filter(|_| self.in_pass) else {
+            return Err(Error::Value("draws of a render pass need the pass open".into()));
+        };
+        let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
+        r.encode_in_pass(enc, &mut residency, bindings, op, push, index)?;
+        *touched |= touches;
+        Ok(())
     }
 
     /// A compute operation on the open compute encoder (or a new one).
@@ -393,6 +567,9 @@ impl MetalCommandList {
 
     /// A graphics operation in a render pass (and encoder) of its own.
     fn render_op(&mut self, r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8]) -> Result<()> {
+        if self.in_pass {
+            return Err(Error::Value("this operation cannot run inside a render pass".into()));
+        }
         let touches = render_touches(r, bindings, buffers);
         if self.open.is_some() && self.hazard {
             self.barriers_emitted += 1;
