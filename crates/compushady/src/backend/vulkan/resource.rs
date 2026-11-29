@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
@@ -10,9 +10,39 @@ use crate::copy::ResolvedCopy;
 use crate::types::*;
 use crate::{Error, Result};
 
+/// The CPU mapping of a memory object, made on first use and kept until the memory is freed
+/// (which unmaps it): mapping on every upload or readback made the driver map, and the CPU
+/// fault in, the whole range again each time. Upload and Readback memory is HOST_COHERENT
+/// (see `Logical::memory_type`), so writes and reads need no flush or invalidate.
+///
+/// One per memory object: resources placed in a heap share the heap's (a memory object can
+/// be mapped only once).
+pub(crate) struct Mapping {
+    memory: vk::DeviceMemory,
+    /// The address of the whole memory object; 0 until mapped.
+    ptr: Mutex<usize>,
+}
+
+impl Mapping {
+    fn new(memory: vk::DeviceMemory) -> Arc<Self> {
+        Arc::new(Self { memory, ptr: Mutex::new(0) })
+    }
+
+    fn ptr(&self, d: &ash::Device) -> Result<*mut u8> {
+        let mut ptr = self.ptr.lock().unwrap();
+        if *ptr == 0 {
+            let mapped = unsafe { d.map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+                .map_err(|e| Error::Backend(format!("Unable to Map VkDeviceMemory: {e}")))?;
+            *ptr = mapped as usize;
+        }
+        Ok(*ptr as *mut u8)
+    }
+}
+
 pub struct VulkanHeap {
     pub(crate) logical: Arc<Logical>,
     pub(crate) memory: vk::DeviceMemory,
+    mapping: Arc<Mapping>,
     pub(crate) heap_type: HeapType,
     /// Size as requested (and reported).
     pub(crate) size: u64,
@@ -49,7 +79,7 @@ impl VulkanHeap {
                 .allocate_memory(&address_flags(&logical, vk::MemoryAllocateInfo::default().allocation_size(allocated).memory_type_index(index), &mut flags_info), None)
         }
         .map_err(|e| Error::Heap(format!("unable to create vulkan Heap memory: {e}")))?;
-        Ok(Self { logical, memory, heap_type, size, allocated })
+        Ok(Self { logical, memory, mapping: Mapping::new(memory), heap_type, size, allocated })
     }
 }
 
@@ -82,6 +112,8 @@ pub struct VulkanResource {
     /// Memory owned by this resource (null when placed in a heap or sparse).
     owned_memory: vk::DeviceMemory,
     memory: vk::DeviceMemory,
+    /// The CPU mapping of `memory` (its heap's for placed resources).
+    mapping: Option<Arc<Mapping>>,
     offset: u64,
     info: ResourceInfo,
     tiles: TileInfo,
@@ -144,6 +176,7 @@ impl VulkanResource {
             kind: Kind::Buffer { buffer, view: vk::BufferView::null() },
             owned_memory: vk::DeviceMemory::null(),
             memory: vk::DeviceMemory::null(),
+            mapping: None,
             offset: 0,
             info: ResourceInfo {
                 texture: None,
@@ -204,6 +237,7 @@ impl VulkanResource {
                 )));
             }
             self.memory = h.memory;
+            self.mapping = Some(h.mapping.clone());
             self.offset = offset;
             self._heap = Some(heap_arc.clone());
         } else {
@@ -217,6 +251,7 @@ impl VulkanResource {
             .map_err(|e| err(format!("unable to allocate vulkan memory: {e}")))?;
             self.owned_memory = memory;
             self.memory = memory;
+            self.mapping = Some(Mapping::new(memory));
             self.offset = 0;
         }
         Ok(())
@@ -275,6 +310,7 @@ impl VulkanResource {
             kind: Kind::Image { image, view: vk::ImageView::null(), extent, format },
             owned_memory: vk::DeviceMemory::null(),
             memory: vk::DeviceMemory::null(),
+            mapping: None,
             offset: 0,
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: req.size, row_pitch, heap_type: HeapType::Default },
             tiles: TileInfo::default(),
@@ -436,16 +472,12 @@ impl VulkanResource {
         }
     }
 
-    fn map<R>(&self, f: impl FnOnce(*mut u8) -> R) -> Result<R> {
-        if self.memory == vk::DeviceMemory::null() {
+    /// The CPU address of the resource's memory.
+    fn map(&self) -> Result<*mut u8> {
+        let Some(mapping) = &self.mapping else {
             return Err(Error::Value("resource has no memory bound".into()));
-        }
-        let d = &self.logical.device;
-        let ptr = unsafe { d.map_memory(self.memory, self.offset, self.info.size, vk::MemoryMapFlags::empty()) }
-            .map_err(|e| Error::Backend(format!("Unable to Map VkDeviceMemory: {e}")))?;
-        let r = f(ptr as *mut u8);
-        unsafe { d.unmap_memory(self.memory) };
-        Ok(r)
+        };
+        Ok(unsafe { mapping.ptr(&self.logical.device)?.add(self.offset as usize) })
     }
 }
 
@@ -535,10 +567,14 @@ impl ResourceImpl for VulkanResource {
         &self.info
     }
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
-        self.map(|ptr| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()) })
+        let ptr = self.map()?;
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()) };
+        Ok(())
     }
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
-        self.map(|ptr| unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), out.len()) })
+        let ptr = self.map()?;
+        unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr(), out.len()) };
+        Ok(())
     }
 
     fn tiles(&self) -> TileInfo {
@@ -574,6 +610,7 @@ impl ResourceImpl for VulkanResource {
             kind: Kind::Image { image, view, extent: vk::Extent3D { width, height, depth }, format },
             owned_memory: vk::DeviceMemory::null(),
             memory: vk::DeviceMemory::null(),
+            mapping: None,
             offset: 0,
             info: ResourceInfo {
                 texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
