@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Command lists (a later task) use this module; it is unused until then.
-
 //! Automatic barriers for command lists (spec §6): what each recorded operation touches, the
 //! barriers between conflicting operations, and the device-wide state lists start from.
 
@@ -138,14 +136,17 @@ pub(crate) fn widens(before: State, after: State) -> bool {
 
 impl Barrier {
     /// The second use must wait for the first (memory and execution dependency).
+    #[cfg(test)]
     pub fn hazard(&self) -> bool {
         hazard(self.before, self.after)
     }
     /// Two unordered-access writes in a row (D3D12 UAV barrier).
+    #[cfg(test)]
     pub fn is_uav(&self) -> bool {
         self.before.access == Access::Storage && self.after.access == Access::Storage
     }
     /// The resource changes state (layout on Vulkan, resource state on D3D12).
+    #[cfg(test)]
     pub fn is_transition(&self) -> bool {
         self.before.access != self.after.access
     }
@@ -480,8 +481,9 @@ impl DeviceState {
             };
             State { unflushed: false, ..s }
         };
+        let written_keys: HashSet<ResourceKey> = list.written.iter().map(|(k, _)| *k).collect();
         for (key, entry) in &list.last {
-            let wrote_any = list.written.iter().any(|(k, _)| k == key);
+            let wrote_any = written_keys.contains(key);
             let wrote_mip = |m: usize| list.written.contains(&(*key, Sub::Whole)) || list.written.contains(&(*key, Sub::Mip(m as u32)));
             let new = match (entry, self.states.get(key)) {
                 (LEntry::Whole(s), None) => Entry::Whole(settle(None, *s, true)),
@@ -515,11 +517,26 @@ impl DeviceState {
         }
         // barrier_on named a mip the list never used: the device's copy stays dirty.
         for (key, i) in &list.pending {
-            if let Some(LEntry::Mips(v)) = list.last.get(key) {
-                if v[*i as usize].is_none() {
+            if let Some(LEntry::Mips(v)) = list.last.get(key)
+                && v[*i as usize].is_none()
+            {
+                let dev = self.mips_of(*key, v.len());
+                dev[*i as usize] = dev[*i as usize].dirtied();
+            }
+        }
+        // barrier_on named a key before the list used it: whatever of it the list never used
+        // (every mip, or the mips it did not reach) stays dirty too.
+        for key in &list.forced {
+            match list.last.get(key) {
+                None => self.mark_dirty(*key),
+                Some(LEntry::Mips(v)) => {
+                    let unused: Vec<usize> = v.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(m, _)| m).collect();
                     let dev = self.mips_of(*key, v.len());
-                    dev[*i as usize] = dev[*i as usize].dirtied();
+                    for m in unused {
+                        dev[m] = dev[m].dirtied();
+                    }
                 }
+                Some(LEntry::Whole(_)) => {}
             }
         }
         if list.unknown {
@@ -907,6 +924,83 @@ mod tests {
         let r = dev.fixups(&b);
         assert_eq!(r.barriers.len(), 1);
         assert!(r.barriers[0].hazard());
+    }
+
+    /// The submit-time barriers (sub, hazard) of a list recording `next` on `dev`, in mip order.
+    fn hazard_by_mip(dev: &DeviceState, next: &[Use]) -> Vec<(Sub, bool)> {
+        let mut l = ListTracker::new();
+        l.record(next);
+        let mut v: Vec<(Sub, bool)> = dev.fixups(&l).barriers.iter().map(|b| (b.sub, b.hazard())).collect();
+        v.sort_by_key(|(s, _)| match s {
+            Sub::Whole => 0,
+            Sub::Mip(m) => m + 1,
+        });
+        v
+    }
+
+    fn read_everything(dev: &mut DeviceState) {
+        let mut a = ListTracker::new();
+        a.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&a, false);
+    }
+
+    #[test]
+    fn barrier_on_a_split_key_dirties_its_unused_mips_on_the_device() {
+        // pending: the list used mip 0 only when barrier_on named the key.
+        let mut dev = DeviceState::new();
+        read_everything(&mut dev);
+        let mut b = ListTracker::new();
+        b.record(&[mip(0, Access::ShaderRead, Stages::COMPUTE)]);
+        b.barrier_on(&[1]);
+        assert!(b.pending.contains(&(1, 1)) && b.pending.contains(&(1, 2)));
+        dev.commit(&b, false);
+        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(h, vec![(Sub::Mip(0), true), (Sub::Mip(1), true), (Sub::Mip(2), true)]);
+    }
+
+    #[test]
+    fn a_forced_key_used_through_one_mip_dirties_the_other_mips_on_the_device() {
+        let mut dev = DeviceState::new();
+        read_everything(&mut dev);
+        let mut b = ListTracker::new();
+        b.barrier_on(&[1]);
+        b.record(&[mip(0, Access::ShaderRead, Stages::COMPUTE)]);
+        // The forced first use is a hazard at submit.
+        assert!(dev.fixups(&b).barriers.iter().all(|x| x.sub == Sub::Mip(0) && x.hazard()));
+        dev.commit(&b, false);
+        // Mip 0 was waited for in list b; mips 1 and 2 were not, and stay dirty.
+        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(h, vec![(Sub::Mip(1), true), (Sub::Mip(2), true)]);
+    }
+
+    #[test]
+    fn a_forced_key_the_list_never_uses_stays_dirty_on_the_device() {
+        let mut dev = DeviceState::new();
+        read_everything(&mut dev);
+        let mut b = ListTracker::new();
+        b.barrier_on(&[1]);
+        b.record(&[u(2, Access::Storage, Stages::COMPUTE)]);
+        dev.commit(&b, false);
+        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(h, vec![(Sub::Whole, true)]);
+    }
+
+    #[test]
+    fn barrier_on_and_unknown_accesses_count_as_writes_of_every_mip() {
+        // A split key named by barrier_on: its later read does not continue the device's state.
+        let mut b = ListTracker::new();
+        b.record(&[mip(0, Access::ShaderRead, Stages::COMPUTE), mip(1, Access::ShaderRead, Stages::COMPUTE)]);
+        b.barrier_on(&[1]);
+        assert!(b.written.contains(&(1, Sub::Whole)));
+        // Unknown accesses after a split key: written too, and the device is dirty after.
+        let mut dev = DeviceState::new();
+        let mut c = ListTracker::new();
+        c.record(&[mip(2, Access::Storage, Stages::COMPUTE)]);
+        c.mark_unknown_after();
+        assert!(c.written.contains(&(1, Sub::Whole)));
+        dev.commit(&c, false);
+        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert!(h.iter().all(|(_, hazard)| *hazard) && h.len() == 3, "{h:?}");
     }
 
     #[test]
