@@ -430,8 +430,14 @@ function indexedArgs(indices, o) {
 function loadOp(load, what) {
   if (load === 'load') return [0, undefined];
   if (load === 'dont-care') return [2, undefined];
-  if (typeof load === 'number' || (load && typeof load === 'object' && 'length' in load)) return [1, load];
-  throw new TypeError(`invalid load of a ${what}: expected 'load', 'dont-care' or a clear value (${what === 'depth target' ? 'a number' : 'an array of 4 numbers'})`);
+  const depth = what === 'depth target';
+  if (depth) {
+    if (typeof load === 'number' && Number.isFinite(load)) return [1, load];
+  } else if ((Array.isArray(load) || ArrayBuffer.isView(load)) && load.length === 4
+    && Array.from(load).every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return [1, load];
+  }
+  throw new TypeError(`invalid load of a ${what}: expected 'load', 'dont-care' or a clear value (${depth ? 'a finite number' : 'an array of 4 finite numbers'})`);
 }
 
 /**
