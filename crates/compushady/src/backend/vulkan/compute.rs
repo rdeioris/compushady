@@ -23,7 +23,8 @@ fn address(m: AddressMode) -> vk::SamplerAddressMode {
     match m {
         AddressMode::Wrap => vk::SamplerAddressMode::REPEAT,
         AddressMode::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,
-        AddressMode::Clamp | AddressMode::Border => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        AddressMode::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        AddressMode::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
     }
 }
 
@@ -35,15 +36,29 @@ fn filter(f: Filter) -> vk::Filter {
 }
 
 impl VulkanSampler {
+    /// Every field of `desc` (spec §6). Anisotropy needs samplerAnisotropy, which device creation
+    /// enables when the device has it: without it the sampler filters linearly, and with it the
+    /// level is clamped to maxSamplerAnisotropy.
     pub fn new(logical: Arc<Logical>, desc: &SamplerDesc) -> Result<Self> {
+        let anisotropy = desc.anisotropy > 1 && logical.features.sampler_anisotropy != 0;
         let info = vk::SamplerCreateInfo::default()
             .address_mode_u(address(desc.address_mode_u))
             .address_mode_v(address(desc.address_mode_v))
             .address_mode_w(address(desc.address_mode_w))
             .min_filter(filter(desc.filter_min))
             .mag_filter(filter(desc.filter_mag))
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .max_lod(vk::LOD_CLAMP_NONE);
+            .mipmap_mode(if desc.filter_mip == Filter::Linear { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+            .anisotropy_enable(anisotropy)
+            .max_anisotropy(if anisotropy { (desc.anisotropy as f32).min(logical.max_anisotropy) } else { 1.0 })
+            .compare_enable(desc.compare.is_some())
+            .compare_op(desc.compare.map_or(vk::CompareOp::NEVER, super::render_pass::compare_op))
+            .min_lod(desc.lod_min)
+            .max_lod(if desc.lod_max == f32::MAX { vk::LOD_CLAMP_NONE } else { desc.lod_max })
+            .border_color(match desc.border {
+                BorderColor::TransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+                BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+                BorderColor::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            });
         let sampler = unsafe { logical.device.create_sampler(&info, None) }.map_err(|e| Error::Sampler(format!("unable to create vulkan Sampler: {e}")))?;
         Ok(Self { logical, sampler })
     }
@@ -560,7 +575,8 @@ impl VulkanCompute {
             let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(&color_formats)
-                .depth_attachment_format(depth_format.unwrap_or(vk::Format::UNDEFINED));
+                .depth_attachment_format(depth_format.unwrap_or(vk::Format::UNDEFINED))
+                .stencil_attachment_format(depth_format.filter(|f| rp::has_stencil(*f)).unwrap_or(vk::Format::UNDEFINED));
             let mut info = vk::GraphicsPipelineCreateInfo::default().stages(stages);
             // Mesh pipelines have no vertex input or input assembly.
             if !mesh {
@@ -1129,7 +1145,8 @@ impl VulkanCompute {
             return Err(Error::Value("this Rasterizer has target formats only: it draws inside a render pass".into()));
         }
         let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
-        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), width: g.width, height: g.height };
+        let stencil = g.dsv.as_ref().filter(|t| super::render_pass::has_stencil(t.1)).map(|_| vk::AttachmentLoadOp::LOAD);
+        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height };
         super::render_pass::begin(&self.logical, cmd, &targets)?;
         f();
         super::render_pass::end(&self.logical, cmd);
@@ -1319,7 +1336,7 @@ impl VulkanCompute {
         if !in_pass.is_empty() {
             // An attachment write, as the tracker records it: no barrier of its own.
             let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) });
-            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, width: g.width, height: g.height };
+            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height };
             super::render_pass::begin(&self.logical, cmd, &targets)?;
             super::render_pass::end(&self.logical, cmd);
         }

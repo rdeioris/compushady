@@ -706,10 +706,6 @@ impl Logical {
             _ => true,
         };
         let Some(vk) = format::vk_format(format).filter(|_| feature_on) else { return FormatCaps::default() };
-        // Staged (plan Tasks 7–18): depth-stencil waits for the stencil attachment.
-        if format.has_stencil() {
-            return FormatCaps::default();
-        }
         let read_without_format = self.features.shader_storage_image_read_without_format != 0;
         let caps_of = |f: vk::FormatFeatureFlags| FormatCaps {
             sampled: f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
@@ -1149,7 +1145,6 @@ impl DeviceImpl for VulkanDevice {
         self.logical().map_or(FormatCaps::default(), |l| l.format_caps(format))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
-        super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {

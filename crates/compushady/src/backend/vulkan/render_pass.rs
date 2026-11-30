@@ -18,6 +18,9 @@ pub(crate) type Attachment = (vk::ImageView, vk::Format, vk::AttachmentLoadOp, v
 pub(crate) struct PassTargets {
     pub color: Vec<Attachment>,
     pub depth: Option<Attachment>,
+    /// The stencil plane's load op when the depth target's format has one (always stored; the
+    /// depth attachment's clear value carries the stencil clear).
+    pub stencil: Option<vk::AttachmentLoadOp>,
     pub width: u32,
     pub height: u32,
 }
@@ -32,9 +35,14 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             };
             let colors: Vec<vk::RenderingAttachmentInfo> = t.color.iter().map(attachment).collect();
             let depth = t.depth.as_ref().map(attachment);
+            // The same view, in the same layout, with the stencil's own load op.
+            let stencil = t.depth.as_ref().zip(t.stencil).map(|(d, load)| attachment(d).load_op(load).store_op(vk::AttachmentStoreOp::STORE));
             let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
             if let Some(depth) = depth.as_ref() {
                 info = info.depth_attachment(depth);
+            }
+            if let Some(stencil) = stencil.as_ref() {
+                info = info.stencil_attachment(stencil);
             }
             unsafe { dr.cmd_begin_rendering(cmd, &info) };
         }
@@ -45,11 +53,12 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
 }
 
 /// A pass's attachments as a render pass sees them: format, load and store op of each colour
-/// target, then of the depth target.
+/// target, then of the depth target, then its stencil load and store ops (`DONT_CARE` for
+/// depth-only formats).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RenderPassKey {
     pub color: Vec<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
-    pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
 }
 
 /// A framebuffer: its render pass, the views it attaches (colour targets, then depth) and size.
@@ -70,18 +79,24 @@ impl Logical {
             return Ok(*p);
         }
         let general = vk::ImageLayout::GENERAL;
-        let attachment = |&(format, load, store): &(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)| {
+        let attachment = |format, load, store, stencil_load, stencil_store| {
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(load)
                 .store_op(store)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(stencil_load)
+                .stencil_store_op(stencil_store)
                 .initial_layout(general)
                 .final_layout(general)
         };
-        let attachments: Vec<vk::AttachmentDescription> = key.color.iter().chain(key.depth.iter()).map(attachment).collect();
+        let (dont_load, dont_store) = (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE);
+        let attachments: Vec<vk::AttachmentDescription> = key
+            .color
+            .iter()
+            .map(|&(f, l, s)| attachment(f, l, s, dont_load, dont_store))
+            .chain(key.depth.iter().map(|&(f, l, s, sl, ss)| attachment(f, l, s, sl, ss)))
+            .collect();
         let color_refs: Vec<vk::AttachmentReference> = (0..key.color.len() as u32).map(|i| vk::AttachmentReference { attachment: i, layout: general }).collect();
         let depth_ref = vk::AttachmentReference { attachment: key.color.len() as u32, layout: general };
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_refs);
@@ -100,7 +115,11 @@ impl Logical {
     /// every pass on these formats).
     pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>) -> Result<vk::RenderPass> {
         let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
-        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth: depth.map(ops) })
+        let depth = depth.map(|f| {
+            let (sl, ss) = if has_stencil(f) { (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE) } else { (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE) };
+            (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss)
+        });
+        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth })
     }
 
     /// The framebuffer of `key` (cached), one layer.
@@ -134,7 +153,10 @@ impl Logical {
 pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets, area: vk::Rect2D) -> Result<()> {
     let key = RenderPassKey {
         color: t.color.iter().map(|(_, f, l, s, _)| (*f, *l, *s)).collect(),
-        depth: t.depth.map(|(_, f, l, s, _)| (f, l, s)),
+        depth: t.depth.map(|(_, f, l, s, _)| match t.stencil {
+            Some(sl) => (f, l, s, sl, vk::AttachmentStoreOp::STORE),
+            None => (f, l, s, vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE),
+        }),
     };
     let render_pass = logical.render_pass_for(&key)?;
     let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).collect();
@@ -277,13 +299,27 @@ pub(crate) fn color_load(l: Load<[f32; 4]>, format: vk::Format) -> (vk::Attachme
     }
 }
 
-/// Load op and clear value of a depth target.
-pub(crate) fn depth_load(l: Load<f32>) -> (vk::AttachmentLoadOp, vk::ClearValue) {
+/// Whether a depth format has a stencil plane.
+pub(crate) fn has_stencil(format: vk::Format) -> bool {
+    super::resource::aspect(format).contains(vk::ImageAspectFlags::STENCIL)
+}
+
+fn load_op<T>(l: &Load<T>) -> vk::AttachmentLoadOp {
     match l {
-        Load::Load => (vk::AttachmentLoadOp::LOAD, vk::ClearValue::default()),
-        Load::Clear(depth) => (vk::AttachmentLoadOp::CLEAR, vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 } }),
-        Load::DontCare => (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default()),
+        Load::Load => vk::AttachmentLoadOp::LOAD,
+        Load::Clear(_) => vk::AttachmentLoadOp::CLEAR,
+        Load::DontCare => vk::AttachmentLoadOp::DONT_CARE,
     }
+}
+
+/// Load ops of a depth target of `format` and of its stencil plane (`None` for depth-only
+/// formats, whose stencil load the core has checked is `DontCare`), and the clear value both
+/// read: one `ClearDepthStencilValue`.
+pub(crate) fn depth_load(l: Load<f32>, stencil: Load<u8>, format: vk::Format) -> (vk::AttachmentLoadOp, Option<vk::AttachmentLoadOp>, vk::ClearValue) {
+    let depth = if let Load::Clear(d) = l { d } else { 0.0 };
+    let s = if let Load::Clear(s) = stencil { s as u32 } else { 0 };
+    let clear = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: s } };
+    (load_op(&l), has_stencil(format).then(|| load_op(&stencil)), clear)
 }
 
 pub(crate) fn store_op(store: bool) -> vk::AttachmentStoreOp {

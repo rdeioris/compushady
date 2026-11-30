@@ -273,15 +273,15 @@ fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
         let (load, clear) = render_pass::color_load(c.load, format);
         color.push((view, format, load, render_pass::store_op(c.store), clear));
     }
-    let depth = match &pass.depth {
+    let (depth, stencil) = match &pass.depth {
         Some(t) => {
             let (view, format) = resource(&**t.view)?.attachment_view()?;
-            let (load, clear) = render_pass::depth_load(t.load);
-            Some((view, format, load, render_pass::store_op(t.store), clear))
+            let (load, stencil, clear) = render_pass::depth_load(t.load, t.stencil, format);
+            (Some((view, format, load, render_pass::store_op(t.store), clear)), stencil)
         }
-        None => None,
+        None => (None, None),
     };
-    Ok(PassTargets { color, depth, width: pass.width, height: pass.height })
+    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height })
 }
 
 impl CommandListImpl for VulkanCommandList {
