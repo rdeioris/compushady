@@ -337,6 +337,48 @@ pub unsafe extern "C" fn compushady_device_create_buffer(
     })
 }
 
+/// A texture description for `compushady_device_create_texture2`. `dimension` is 1, 2 or 3.
+#[repr(C)]
+pub struct CompushadyTextureDesc {
+    pub dimension: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub slices: u32,
+    pub mips: u32,
+    pub format: u32,
+    pub sparse: u32,
+    pub mutable_format: u32,
+}
+
+/// Create a texture from a description; `heap` may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_texture2(
+    device: *const CompushadyDevice,
+    desc: *const CompushadyTextureDesc,
+    heap: *const CompushadyHeap,
+    heap_offset: u64,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let t = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL texture description".into()))?;
+        let mut desc = match t.dimension {
+            1 => cs::TextureDesc::d1(t.width, cs::Format(t.format)),
+            2 => cs::TextureDesc::d2(t.width, t.height, cs::Format(t.format)),
+            3 => cs::TextureDesc::d3(t.width, t.height, t.depth, cs::Format(t.format)),
+            v => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid texture dimension {v}"))),
+        };
+        desc.slices = t.slices;
+        desc.sparse = t.sparse != 0;
+        desc.mips = t.mips;
+        desc.mutable_format = t.mutable_format != 0;
+        let heap = unsafe { heap_arg(heap, heap_offset) };
+        let r = d.0.create_texture_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
 /// Create a texture. `dimension` is 1, 2 or 3; `heap` may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_texture(
@@ -353,21 +395,8 @@ pub unsafe extern "C" fn compushady_device_create_texture(
     mips: u32,
     resource: *mut *mut CompushadyResource,
 ) -> i32 {
-    guard(|| {
-        let d = unsafe { obj(device)? };
-        let mut desc = match dimension {
-            1 => cs::TextureDesc::d1(width, cs::Format(format)),
-            2 => cs::TextureDesc::d2(width, height, cs::Format(format)),
-            3 => cs::TextureDesc::d3(width, height, depth, cs::Format(format)),
-            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid texture dimension {dimension}"))),
-        };
-        desc.slices = slices;
-        desc.sparse = sparse != 0;
-        desc.mips = mips;
-        let heap = unsafe { heap_arg(heap, heap_offset) };
-        let r = d.0.create_texture_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
-        unsafe { out(resource, CompushadyResource(r)) }
-    })
+    let desc = CompushadyTextureDesc { dimension, width, height, depth, slices, mips, format, sparse, mutable_format: 0 };
+    unsafe { compushady_device_create_texture2(device, &desc, heap, heap_offset, resource) }
 }
 
 #[unsafe(no_mangle)]
@@ -502,6 +531,9 @@ pub struct CompushadyCopyRegion {
     pub dst_slice: u32,
     pub src_mip: u32,
     pub dst_mip: u32,
+    /// 0 All, 1 Depth, 2 Stencil, 3 Y, 4 Uv.
+    pub src_plane: u32,
+    pub dst_plane: u32,
 }
 
 /// GPU copy; `region` may be NULL (whole resource).
@@ -509,29 +541,7 @@ pub struct CompushadyCopyRegion {
 pub unsafe extern "C" fn compushady_resource_copy_to(src: *const CompushadyResource, dst: *const CompushadyResource, region: *const CompushadyCopyRegion) -> i32 {
     guard(|| {
         let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
-        let r = match unsafe { region.as_ref() } {
-            Some(r) => cs::CopyRegion {
-                size: r.size,
-                src_offset: r.src_offset,
-                dst_offset: r.dst_offset,
-                width: r.width,
-                height: r.height,
-                depth: r.depth,
-                src_x: r.src_x,
-                src_y: r.src_y,
-                src_z: r.src_z,
-                dst_x: r.dst_x,
-                dst_y: r.dst_y,
-                dst_z: r.dst_z,
-                src_slice: r.src_slice,
-                dst_slice: r.dst_slice,
-                src_mip: r.src_mip,
-                dst_mip: r.dst_mip,
-                src_plane: cs::Plane::All,
-                dst_plane: cs::Plane::All,
-            },
-            None => cs::CopyRegion::default(),
-        };
+        let r = copy_region(unsafe { region.as_ref() })?;
         s.0.copy_to(&d.0, &r).check()
     })
 }
@@ -545,6 +555,67 @@ pub unsafe extern "C" fn compushady_resource_bind_tile(resource: *const Compusha
     })
 }
 
+/// A sampler description for `compushady_device_create_sampler2`. Address modes: 0 Wrap,
+/// 1 Mirror, 2 Clamp, 3 Border. Filters: 0 Point, 1 Linear. `anisotropy` 0 or 1 is off.
+/// `compare` (a COMPARE_* value) applies when `compare_enable` is non-zero. `border`:
+/// 0 transparent black, 1 opaque black, 2 opaque white.
+#[repr(C)]
+pub struct CompushadySamplerDesc {
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub filter_min: u32,
+    pub filter_mag: u32,
+    pub filter_mip: u32,
+    pub anisotropy: u32,
+    pub compare_enable: u32,
+    pub compare: u32,
+    pub lod_min: f32,
+    pub lod_max: f32,
+    pub border: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_sampler2(device: *const CompushadyDevice, desc: *const CompushadySamplerDesc, sampler: *mut *mut CompushadySampler) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let s = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL sampler description".into()))?;
+        let address = |m: u32| match m {
+            0 => Ok(cs::AddressMode::Wrap),
+            1 => Ok(cs::AddressMode::Mirror),
+            2 => Ok(cs::AddressMode::Clamp),
+            3 => Ok(cs::AddressMode::Border),
+            _ => Err(fail(cs::Error::Sampler(format!("invalid address mode {m}")))),
+        };
+        let filter = |f: u32| match f {
+            0 => Ok(cs::Filter::Point),
+            1 => Ok(cs::Filter::Linear),
+            _ => Err(fail(cs::Error::Sampler(format!("invalid filter {f}")))),
+        };
+        let border = match s.border {
+            0 => cs::BorderColor::TransparentBlack,
+            1 => cs::BorderColor::OpaqueBlack,
+            2 => cs::BorderColor::OpaqueWhite,
+            v => return Err(fail(cs::Error::Sampler(format!("invalid border colour {v}")))),
+        };
+        let desc = cs::SamplerDesc {
+            address_mode_u: address(s.address_mode_u)?,
+            address_mode_v: address(s.address_mode_v)?,
+            address_mode_w: address(s.address_mode_w)?,
+            filter_min: filter(s.filter_min)?,
+            filter_mag: filter(s.filter_mag)?,
+            filter_mip: filter(s.filter_mip)?,
+            anisotropy: s.anisotropy,
+            compare: if s.compare_enable != 0 { Some(compare_op(s.compare)?) } else { None },
+            lod_min: s.lod_min,
+            lod_max: s.lod_max,
+            border,
+        };
+        let r = d.0.create_sampler(desc).check()?;
+        unsafe { out(sampler, CompushadySampler(r)) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_sampler(
     device: *const CompushadyDevice,
@@ -555,30 +626,21 @@ pub unsafe extern "C" fn compushady_device_create_sampler(
     filter_mag: u32,
     sampler: *mut *mut CompushadySampler,
 ) -> i32 {
-    guard(|| {
-        let d = unsafe { obj(device)? };
-        let address = |m: u32| match m {
-            0 => Ok(cs::AddressMode::Wrap),
-            1 => Ok(cs::AddressMode::Mirror),
-            2 => Ok(cs::AddressMode::Clamp),
-            _ => Err(fail(cs::Error::Sampler(format!("invalid address mode {m}")))),
-        };
-        let filter = |f: u32| match f {
-            0 => Ok(cs::Filter::Point),
-            1 => Ok(cs::Filter::Linear),
-            _ => Err(fail(cs::Error::Sampler(format!("invalid filter {f}")))),
-        };
-        let desc = cs::SamplerDesc {
-            address_mode_u: address(address_mode_u)?,
-            address_mode_v: address(address_mode_v)?,
-            address_mode_w: address(address_mode_w)?,
-            filter_min: filter(filter_min)?,
-            filter_mag: filter(filter_mag)?,
-            ..Default::default()
-        };
-        let s = d.0.create_sampler(desc).check()?;
-        unsafe { out(sampler, CompushadySampler(s)) }
-    })
+    let desc = CompushadySamplerDesc {
+        address_mode_u,
+        address_mode_v,
+        address_mode_w,
+        filter_min,
+        filter_mag,
+        filter_mip: 0,
+        anisotropy: 0,
+        compare_enable: 0,
+        compare: 0,
+        lod_min: 0.0,
+        lod_max: f32::MAX,
+        border: 0,
+    };
+    unsafe { compushady_device_create_sampler2(device, &desc, sampler) }
 }
 
 #[unsafe(no_mangle)]
@@ -918,29 +980,7 @@ pub unsafe extern "C" fn compushady_compute_dispatch_indirect_submit(
 pub unsafe extern "C" fn compushady_resource_copy_to_submit(src: *const CompushadyResource, dst: *const CompushadyResource, region: *const CompushadyCopyRegion, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
         let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
-        let r = match unsafe { region.as_ref() } {
-            Some(r) => cs::CopyRegion {
-                size: r.size,
-                src_offset: r.src_offset,
-                dst_offset: r.dst_offset,
-                width: r.width,
-                height: r.height,
-                depth: r.depth,
-                src_x: r.src_x,
-                src_y: r.src_y,
-                src_z: r.src_z,
-                dst_x: r.dst_x,
-                dst_y: r.dst_y,
-                dst_z: r.dst_z,
-                src_slice: r.src_slice,
-                dst_slice: r.dst_slice,
-                src_mip: r.src_mip,
-                dst_mip: r.dst_mip,
-                src_plane: cs::Plane::All,
-                dst_plane: cs::Plane::All,
-            },
-            None => cs::CopyRegion::default(),
-        };
+        let r = copy_region(unsafe { region.as_ref() })?;
         let f = s.0.copy_to_submit(&d.0, &r).check()?;
         unsafe { out(fence, CompushadyFence(f)) }
     })
@@ -1844,6 +1884,116 @@ pub unsafe extern "C" fn compushady_resource_mip_layout(resource: *const Compush
     })
 }
 
+/// A view: mips `mip_start..mip_start + mip_count` and slices `slice_start..slice_start +
+/// slice_count` (a count of 0 reaches the last one), in `format` (0: the texture's or the
+/// plane's), of `plane` (0 All, 1 Depth, 2 Stencil, 3 Y, 4 Uv). `array`: 0 = an array view iff
+/// more than one slice, 1 = always an array view, 2 = never.
+#[repr(C)]
+pub struct CompushadyViewDesc {
+    pub mip_start: u32,
+    pub mip_count: u32,
+    pub slice_start: u32,
+    pub slice_count: u32,
+    pub format: u32,
+    pub plane: u32,
+    pub array: u32,
+}
+
+fn plane(v: u32) -> Result<cs::Plane, i32> {
+    cs::Plane::from_u32(v).ok_or_else(|| value_error(format!("invalid plane {v} (0 All, 1 Depth, 2 Stencil, 3 Y, 4 Uv)")))
+}
+
+/// A view of a texture (`desc` NULL: all of it); free it with `compushady_resource_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_texture_view(resource: *const CompushadyResource, desc: *const CompushadyViewDesc, view: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let mut v = cs::ViewDesc::new();
+        if let Some(d) = unsafe { desc.as_ref() } {
+            let end = |start: u32, count: u32| if count == 0 { u32::MAX } else { start.saturating_add(count) };
+            v = v
+                .with_mips(d.mip_start..end(d.mip_start, d.mip_count))
+                .with_slices(d.slice_start..end(d.slice_start, d.slice_count))
+                .with_plane(plane(d.plane)?);
+            if d.format != 0 {
+                v = v.with_format(cs::Format(d.format));
+            }
+            match d.array {
+                0 => {}
+                1 => v = v.with_array(true),
+                2 => v = v.with_array(false),
+                a => return Err(value_error(format!("invalid array {a} (0 auto, 1 array, 2 not an array)"))),
+            }
+        }
+        let t = r.0.view(&v).check()?;
+        unsafe { out(view, CompushadyResource(t)) }
+    })
+}
+
+#[repr(C)]
+pub struct CompushadyFormatCaps {
+    pub sampled: u32,
+    pub filterable: u32,
+    pub storage: u32,
+    pub storage_read_write: u32,
+    pub render: u32,
+    pub blend: u32,
+    pub depth: u32,
+    pub copy: u32,
+}
+
+/// What `format` can do on `device` (all zero for unknown or unsupported formats).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_format_caps(device: *const CompushadyDevice, format: u32, caps: *mut CompushadyFormatCaps) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let dst = unsafe { caps.as_mut() }.ok_or_else(|| value_error("NULL caps".into()))?;
+        let c = d.0.format_caps(cs::Format(format));
+        *dst = CompushadyFormatCaps {
+            sampled: c.sampled as u32,
+            filterable: c.filterable as u32,
+            storage: c.storage as u32,
+            storage_read_write: c.storage_read_write as u32,
+            render: c.render as u32,
+            blend: c.blend as u32,
+            depth: c.depth as u32,
+            copy: c.copy as u32,
+        };
+        Ok(())
+    })
+}
+
+#[repr(C)]
+pub struct CompushadySubresourceLayout {
+    pub width: u32,
+    pub height: u32,
+    pub blocks_wide: u32,
+    pub blocks_high: u32,
+    pub block_size: u32,
+    pub row_pitch: u32,
+    pub size: u64,
+}
+
+/// The layout of one mip and plane of a texture in a buffer (`copy_to` with that mip and plane).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_texture_plane_layout(resource: *const CompushadyResource, mip: u32, plane_id: u32, layout: *mut CompushadySubresourceLayout) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let dst = unsafe { layout.as_mut() }.ok_or_else(|| value_error("NULL layout".into()))?;
+        let l = r.0.plane_layout(mip, plane(plane_id)?).check()?;
+        *dst = CompushadySubresourceLayout {
+            width: l.width,
+            height: l.height,
+            blocks_wide: l.blocks_wide,
+            blocks_high: l.blocks_high,
+            block_size: l.block_size,
+            row_pitch: l.row_pitch,
+            size: l.size,
+        };
+        Ok(())
+    })
+}
+
 /// A view of mip level `mip` of a texture (to bind as SRV, UAV or render target); free it with
 /// `compushady_resource_free`.
 #[unsafe(no_mangle)]
@@ -2011,30 +2161,28 @@ unsafe fn with_list<R>(list: *mut CompushadyCommandList, f: impl FnOnce(&mut cs:
     }
 }
 
-fn copy_region(r: Option<&CompushadyCopyRegion>) -> cs::CopyRegion {
-    match r {
-        Some(r) => cs::CopyRegion {
-            size: r.size,
-            src_offset: r.src_offset,
-            dst_offset: r.dst_offset,
-            width: r.width,
-            height: r.height,
-            depth: r.depth,
-            src_x: r.src_x,
-            src_y: r.src_y,
-            src_z: r.src_z,
-            dst_x: r.dst_x,
-            dst_y: r.dst_y,
-            dst_z: r.dst_z,
-            src_slice: r.src_slice,
-            dst_slice: r.dst_slice,
-            src_mip: r.src_mip,
-            dst_mip: r.dst_mip,
-            src_plane: cs::Plane::All,
-            dst_plane: cs::Plane::All,
-        },
-        None => cs::CopyRegion::default(),
-    }
+fn copy_region(r: Option<&CompushadyCopyRegion>) -> Result<cs::CopyRegion, i32> {
+    let Some(r) = r else { return Ok(cs::CopyRegion::default()) };
+    Ok(cs::CopyRegion {
+        size: r.size,
+        src_offset: r.src_offset,
+        dst_offset: r.dst_offset,
+        width: r.width,
+        height: r.height,
+        depth: r.depth,
+        src_x: r.src_x,
+        src_y: r.src_y,
+        src_z: r.src_z,
+        dst_x: r.dst_x,
+        dst_y: r.dst_y,
+        dst_z: r.dst_z,
+        src_slice: r.src_slice,
+        dst_slice: r.dst_slice,
+        src_mip: r.src_mip,
+        dst_mip: r.dst_mip,
+        src_plane: plane(r.src_plane)?,
+        dst_plane: plane(r.dst_plane)?,
+    })
 }
 
 /// A new, empty command list; free it with `compushady_command_list_free`.
@@ -2198,7 +2346,7 @@ pub unsafe extern "C" fn compushady_command_list_clear(list: *mut CompushadyComm
 pub unsafe extern "C" fn compushady_command_list_copy(list: *mut CompushadyCommandList, src: *const CompushadyResource, dst: *const CompushadyResource, region: *const CompushadyCopyRegion) -> i32 {
     guard(|| {
         let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
-        let r = copy_region(unsafe { region.as_ref() });
+        let r = copy_region(unsafe { region.as_ref() })?;
         unsafe { with_list(list, |l| l.copy(&s.0, &d.0, &r).check()) }
     })
 }
@@ -2265,12 +2413,17 @@ pub struct CompushadyColorTarget {
 }
 
 /// The depth target of a render pass (`load` and `store` as in `CompushadyColorTarget`).
+/// `stencil_load` (0 Load, 1 Clear with `stencil_clear` (0..255), 2 DontCare) is the stencil
+/// plane's: the stencil is always stored. A depth-only target has no stencil, and takes only
+/// 2 (DontCare); set it explicitly, because a zeroed struct asks for Load, which is an error.
 #[repr(C)]
 pub struct CompushadyDepthTarget {
     pub view: *const CompushadyResource,
     pub load: u32,
     pub clear: f32,
     pub store: u32,
+    pub stencil_load: u32,
+    pub stencil_clear: u32,
 }
 
 /// `color_count` colour targets (at most 8) and an optional depth target (`depth` NULL: none).
@@ -2302,7 +2455,12 @@ pub unsafe extern "C" fn compushady_command_list_begin_render(list: *mut Compush
             .collect::<Result<Vec<_>, i32>>()?;
         let depth = match unsafe { desc.depth.as_ref() } {
             None => None,
-            Some(d) => Some(cs::DepthTarget { view: &unsafe { obj(d.view)? }.0, load: load(d.load, d.clear)?, store: d.store != 0, stencil: cs::Load::DontCare }),
+            Some(d) => Some(cs::DepthTarget {
+                view: &unsafe { obj(d.view)? }.0,
+                load: load(d.load, d.clear)?,
+                store: d.store != 0,
+                stencil: load(d.stencil_load, u8::try_from(d.stencil_clear).map_err(|_| value_error(format!("invalid stencil clear {} (0..255)", d.stencil_clear)))?)?,
+            }),
         };
         unsafe { with_list(list, |l| l.begin_render(&cs::RenderPassDesc { color: &color, depth }).check()) }
     })

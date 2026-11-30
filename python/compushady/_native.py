@@ -123,6 +123,8 @@ class _CopyRegion(ctypes.Structure):
         ("dst_slice", ctypes.c_uint32),
         ("src_mip", ctypes.c_uint32),
         ("dst_mip", ctypes.c_uint32),
+        ("src_plane", ctypes.c_uint32),
+        ("dst_plane", ctypes.c_uint32),
     ]
 
 
@@ -172,7 +174,7 @@ class _ColorTarget(ctypes.Structure):
 
 
 class _DepthTarget(ctypes.Structure):
-    _fields_ = [("view", _vp), ("load", ctypes.c_uint32), ("clear", ctypes.c_float), ("store", ctypes.c_uint32)]
+    _fields_ = [("view", _vp), ("load", ctypes.c_uint32), ("clear", ctypes.c_float), ("store", ctypes.c_uint32), ("stencil_load", ctypes.c_uint32), ("stencil_clear", ctypes.c_uint32)]
 
 
 class _RenderPassDesc(ctypes.Structure):
@@ -1281,7 +1283,7 @@ class CommandList(_Handle):
         desc = _RenderPassDesc(targets, len(color), None)
         if depth is not None:
             view, load, clear, store = depth
-            desc.depth = ctypes.pointer(_DepthTarget(view._as_parameter_, load, clear, 1 if store else 0))
+            desc.depth = ctypes.pointer(_DepthTarget(view._as_parameter_, load, clear, 1 if store else 0, 2, 0))
         _check(_lib.compushady_command_list_begin_render(self, ctypes.byref(desc)))
 
     def end_render(self):
