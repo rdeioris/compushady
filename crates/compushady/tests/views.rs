@@ -377,3 +377,74 @@ fn mutable_srgb_texture() {
         clean(&device);
     }
 }
+
+/// A full-screen triangle; `ps` writes float targets, `ps_uint` integer ones. Only the baked
+/// targets matter: the tests clear, they never draw.
+const FLAT: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id], 0, 1);
+}
+float4 ps() : SV_Target { return float4(0, 0, 0, 1); }
+uint4 ps_uint() : SV_Target { return uint4(0, 0, 0, 1); }
+"#;
+
+fn baked(device: &Device, target: &Texture, ps: &str) -> Result<Rasterizer> {
+    device.create_rasterizer(&shaders::hlsl(FLAT, "vs", "vs_6_0"), &shaders::hlsl(FLAT, ps, "ps_6_0"), RasterizerDesc { rtv: &[target], ..Default::default() })
+}
+
+/// A baked clear through a view in another format of a mutable texture clears in the view's
+/// format: UINT values land as integers, sRGB is encoded.
+#[test]
+fn baked_clear_in_the_view_format() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_mutable_format(true)).unwrap();
+        let uint = supported!(device, t.view(&ViewDesc::new().with_format(Format::R8G8B8A8_UINT)));
+        let srgb = supported!(device, t.view(&ViewDesc::new().with_format(Format::R8G8B8A8_UNORM_SRGB)));
+        if !(device.format_caps(Format::R8G8B8A8_UINT).render && device.format_caps(Format::R8G8B8A8_UNORM_SRGB).render) {
+            println!("skipped: {b:?}: UINT or sRGB targets");
+            clean(&device);
+            continue;
+        }
+        // one-shot, through the UINT view
+        supported!(device, baked(&device, &uint, "ps_uint")).clear([5.0, 6.0, 7.0, 8.0]).unwrap();
+        assert_eq!(texel(&device, &t, 0, 0), [5, 6, 7, 8], "{b:?}: UINT view");
+        // recorded, through the sRGB view: linear 0.5 is sRGB 188 (0.7354 · 255)
+        let r = supported!(device, baked(&device, &srgb, "ps"));
+        let mut list = device.create_command_list().unwrap();
+        list.clear(&r, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let p = texel(&device, &t, 0, 0);
+        assert!(p[..3].iter().all(|c| (*c as i32 - 188).abs() <= 1) && p[3] == 255, "{b:?}: sRGB view {p:?}");
+        clean(&device);
+    }
+}
+
+/// `CommandList::clear` of a one-slice target view of an array texture clears that slice only.
+#[test]
+fn baked_clear_of_one_slice() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_slices(3)).unwrap();
+        for slice in 0..3 {
+            fill(&device, &t, 0, slice, [10 * slice as u8 + 1, 2, 3, 4]);
+        }
+        let v = supported!(device, t.view(&ViewDesc::new().with_slices(1..2)));
+        let r = supported!(device, baked(&device, &v, "ps"));
+        let mut list = device.create_command_list().unwrap();
+        list.clear(&r, [1.0, 0.0, 0.0, 1.0]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(texel(&device, &t, 0, 0), [1, 2, 3, 4], "{b:?}: slice 0");
+        assert_eq!(texel(&device, &t, 0, 1), [255, 0, 0, 255], "{b:?}: slice 1");
+        assert_eq!(texel(&device, &t, 0, 2), [21, 2, 3, 4], "{b:?}: slice 2");
+        clean(&device);
+    }
+}

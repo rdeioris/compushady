@@ -430,8 +430,9 @@ struct ShaderBindingTable {
 unsafe impl Send for ShaderBindingTable {}
 unsafe impl Sync for ShaderBindingTable {}
 
-/// A baked target: its image, attachment format, the subresources it covers and its view.
-type Target = (vk::Image, vk::Format, vk::ImageSubresourceRange, vk::ImageView);
+/// A baked target: its image, attachment format (the view's), the subresources it covers, its
+/// view and the image's own format.
+type Target = (vk::Image, vk::Format, vk::ImageSubresourceRange, vk::ImageView, vk::Format);
 
 struct Graphics {
     /// Size of the baked targets (0 without).
@@ -497,8 +498,8 @@ impl VulkanCompute {
         let target = |r: &Arc<dyn ResourceImpl>| -> Result<Target> {
             let r = as_vk(r)?;
             let (view, format) = r.attachment_view()?;
-            let (image, _) = r.image().ok_or_else(|| Error::Value("render and depth targets must be textures".into()))?;
-            Ok((image, format, r.target_range(), view))
+            let (image, image_format) = r.image().ok_or_else(|| Error::Value("render and depth targets must be textures".into()))?;
+            Ok((image, format, r.target_range(), view, image_format))
         };
         let rtv: Vec<_> = desc.rtv.iter().map(target).collect::<Result<_>>()?;
         let dsv = desc.dsv.map(target).transpose()?;
@@ -1265,12 +1266,17 @@ impl VulkanCompute {
         })
     }
 
-    /// Clear the render targets to `color` and the depth target to `depth`: the mip level and
-    /// slices each target view shows (`target_range`; mip 0 and every layer of a texture). The
-    /// tracker sees attachment writes, as for draws; the clear itself is a transfer, so it is
-    /// wrapped in barriers from and back to the attachment stages.
+    /// Clear the render targets to `color` and the depth target to `depth`. The tracker sees
+    /// attachment writes, as for draws.
+    /// - A target in its image's format (and the depth target) is cleared by a transfer over the
+    ///   mip and slices it shows (`target_range`; every layer of a whole array texture), wrapped in
+    ///   barriers from and back to the attachment stages.
+    /// - A view in another format (sRGB, UINT, ... of a mutable texture) is cleared by a load-op
+    ///   clear of its attachment view: vkCmdClearColorImage reads the clear value in the image's
+    ///   format, the attachment in the view's (sRGB encoding, integer values), as `Load::Clear` does.
     pub(crate) fn record_clear(&self, d: &ash::Device, cmd: vk::CommandBuffer, color: [f32; 4], depth: f32) -> Result<()> {
         let g = self.graphics()?;
+        let (transfer, in_pass): (Vec<&Target>, Vec<&Target>) = g.rtv.iter().partition(|t| t.1 == t.4);
         let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
@@ -1278,7 +1284,7 @@ impl VulkanCompute {
             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let images: Vec<(vk::Image, vk::ImageSubresourceRange)> = g.rtv.iter().copied().chain(g.dsv).map(|(image, _, range, _)| (image, range)).collect();
+        let images: Vec<(vk::Image, vk::ImageSubresourceRange)> = transfer.iter().copied().chain(g.dsv.as_ref()).map(|t| (t.0, t.2)).collect();
         let barriers = |src_access, dst_access| -> Vec<vk::ImageMemoryBarrier<'static>> {
             images
                 .iter()
@@ -1296,17 +1302,26 @@ impl VulkanCompute {
                 .collect()
         };
         let empty = vk::DependencyFlags::empty();
-        unsafe {
-            let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE);
-            d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
-            for (image, format, range, _) in &g.rtv {
-                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &super::render_pass::clear_color(*format, color), &[*range]);
+        if !images.is_empty() {
+            unsafe {
+                let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE);
+                d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
+                for (image, format, range, ..) in &transfer {
+                    d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &super::render_pass::clear_color(*format, color), &[*range]);
+                }
+                if let Some((image, _, range, ..)) = g.dsv {
+                    d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range]);
+                }
+                let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access);
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, attachment_stages, empty, &[], &[], &after);
             }
-            if let Some((image, _, range, _)) = g.dsv {
-                d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range]);
-            }
-            let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access);
-            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, attachment_stages, empty, &[], &[], &after);
+        }
+        if !in_pass.is_empty() {
+            // An attachment write, as the tracker records it: no barrier of its own.
+            let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) });
+            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, width: g.width, height: g.height };
+            super::render_pass::begin(&self.logical, cmd, &targets)?;
+            super::render_pass::end(&self.logical, cmd);
         }
         Ok(())
     }
