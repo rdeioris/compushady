@@ -448,3 +448,47 @@ fn baked_clear_of_one_slice() {
         clean(&device);
     }
 }
+
+/// Byte (0, 0) of the stencil plane of `t`, read with a plane copy.
+fn stencil_texel(device: &Device, t: &Texture) -> u8 {
+    let l = t.plane_layout(0, Plane::Stencil).unwrap();
+    let rb = device.create_buffer(BufferDesc { size: l.size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    t.copy_to(&rb, &CopyRegion { src_plane: Plane::Stencil, ..Default::default() }).unwrap();
+    rb.readback(1, 0).unwrap()[0]
+}
+
+/// Stencil through passes and baked targets (spec §10.1): a cleared stencil survives a second
+/// pass that loads it and a baked draw (which loads and stores it), and a baked clear sets it to 0.
+#[test]
+fn stencil_load_and_baked_clear() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in command_list_devices() {
+        let b = device.backend();
+        for format in [Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT] {
+            let caps = device.format_caps(format);
+            if !(caps.depth && caps.copy && device.format_caps(RGBA).render) {
+                println!("skipped: {b:?}: {format:?} ({caps:?})");
+                continue; // the device's clean() runs after the format loop
+            }
+            let t = device.create_texture(TextureDesc::d2(4, 4, format)).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::Clear(3) }) }).unwrap();
+            list.end_render().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.25), store: true, stencil: Load::Load }) }).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            assert_eq!(stencil_texel(&device, &t), 3, "{b:?} {format:?}: stencil Load after Clear(3)");
+            // a baked draw on the depth-stencil target keeps the stencil (the stencil test is off)
+            let c = device.create_texture(TextureDesc::d2(4, 4, RGBA)).unwrap();
+            let r = device.create_rasterizer(&shaders::hlsl(FLAT, "vs", "vs_6_0"), &shaders::hlsl(FLAT, "ps", "ps_6_0"), RasterizerDesc { rtv: &[&c], dsv: Some(&t), ..Default::default() }).unwrap();
+            r.draw(3, 1, 0, 0, &[]).unwrap();
+            assert_eq!(stencil_texel(&device, &t), 3, "{b:?} {format:?}: stencil after a baked draw");
+            // the baked clear clears the stencil plane too
+            r.clear([0.0; 4]).unwrap();
+            assert_eq!(stencil_texel(&device, &t), 0, "{b:?} {format:?}: stencil after a baked clear");
+        }
+        clean(&device);
+    }
+}
