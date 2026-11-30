@@ -1489,6 +1489,24 @@ mod tests {
     }
 
     #[test]
+    fn stencil_load_needs_a_stencil_plane() {
+        // Spec §10.1, ruling R3: Load or Clear of a stencil the target lacks is an error; DontCare is fine.
+        let (device, _) = fake(None);
+        let t = texture(&device);
+        let depth = device.create_texture(TextureDesc::d2(16, 16, crate::Format::D32_FLOAT)).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for bad in [Load::Load, Load::Clear(1)] {
+            let d = DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: bad };
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) })), "{bad:?}");
+        }
+        assert!(list.pass.is_none());
+        let d = DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare };
+        list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) }).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
+    }
+
+    #[test]
     fn baked_targets_must_support_attachments() {
         let (device, _) = fake(None);
         let sparse = device.create_texture(TextureDesc { sparse: true, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();

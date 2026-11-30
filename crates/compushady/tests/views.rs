@@ -331,3 +331,25 @@ fn depth_stencil() {
         clean(&device);
     }
 }
+
+#[test]
+fn srgb_view_of_a_unorm_texture() {
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_mutable_format(true)).unwrap();
+        let srgb = supported!(device, t.view(&ViewDesc::new().with_format(Format::R8G8B8A8_UNORM_SRGB)));
+        if !device.format_caps(Format::R8G8B8A8_UNORM_SRGB).render {
+            println!("skipped: {b:?}: sRGB targets");
+            clean(&device);
+            continue;
+        }
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &srgb, load: Load::Clear([0.5, 0.5, 0.5, 1.0]), store: true }], depth: None }).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        // linear 0.5 is sRGB 188 (0.7354 · 255)
+        let p = texel(&device, &t, 0, 0);
+        assert!(p[..3].iter().all(|c| (*c as i32 - 188).abs() <= 1) && p[3] == 255, "{b:?}: {p:?}");
+        clean(&device);
+    }
+}
