@@ -511,6 +511,21 @@ impl MetalCommandList {
                 Load::DontCare => a.setLoadAction(MTLLoadAction::DontCare),
             }
             a.setStoreAction(if d.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+            // A depth-stencil target (or a depth view of one, which keeps its format) always has a
+            // stencil attachment on the same texture, as its pipelines declare one; it is stored.
+            if super::has_stencil(t.pixelFormat()) {
+                let s = rpd.stencilAttachment();
+                s.setTexture(Some(t));
+                match d.stencil {
+                    Load::Load => s.setLoadAction(MTLLoadAction::Load),
+                    Load::Clear(v) => {
+                        s.setLoadAction(MTLLoadAction::Clear);
+                        s.setClearStencil(v as u32);
+                    }
+                    Load::DontCare => s.setLoadAction(MTLLoadAction::DontCare),
+                }
+                s.setStoreAction(MTLStoreAction::Store);
+            }
         }
         if self.open.is_some() && self.hazard {
             self.barriers_emitted += 1;

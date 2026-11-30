@@ -24,11 +24,14 @@ unsafe impl Send for MetalSampler {}
 unsafe impl Sync for MetalSampler {}
 
 impl MetalSampler {
+    /// Every field of `desc` (spec §6). Anisotropy is clamped to Metal's 1..=16, as Vulkan clamps
+    /// it to the device maximum.
     pub fn new(gpu: &Gpu, desc: &SamplerDesc) -> Result<Self> {
         let address = |m| match m {
             AddressMode::Wrap => MTLSamplerAddressMode::Repeat,
             AddressMode::Mirror => MTLSamplerAddressMode::MirrorRepeat,
-            AddressMode::Clamp | AddressMode::Border => MTLSamplerAddressMode::ClampToEdge,
+            AddressMode::Clamp => MTLSamplerAddressMode::ClampToEdge,
+            AddressMode::Border => MTLSamplerAddressMode::ClampToBorderColor,
         };
         let filter = |f| match f {
             Filter::Point => MTLSamplerMinMagFilter::Nearest,
@@ -41,8 +44,18 @@ impl MetalSampler {
         d.setRAddressMode(address(desc.address_mode_w));
         d.setMinFilter(filter(desc.filter_min));
         d.setMagFilter(filter(desc.filter_mag));
-        // Mipmapped textures: nearest level, as D3D12 (MIP_POINT) and Vulkan (NEAREST) samplers.
-        d.setMipFilter(MTLSamplerMipFilter::Nearest);
+        d.setMipFilter(if desc.filter_mip == Filter::Linear { MTLSamplerMipFilter::Linear } else { MTLSamplerMipFilter::Nearest });
+        d.setMaxAnisotropy(desc.anisotropy.clamp(1, 16) as usize);
+        if let Some(op) = desc.compare {
+            d.setCompareFunction(super::compare_function(op));
+        }
+        d.setLodMinClamp(desc.lod_min);
+        d.setLodMaxClamp(desc.lod_max);
+        d.setBorderColor(match desc.border {
+            BorderColor::TransparentBlack => MTLSamplerBorderColor::TransparentBlack,
+            BorderColor::OpaqueBlack => MTLSamplerBorderColor::OpaqueBlack,
+            BorderColor::OpaqueWhite => MTLSamplerBorderColor::OpaqueWhite,
+        });
         let sampler = gpu.device.newSamplerStateWithDescriptor(&d).ok_or_else(|| Error::Sampler("unable to create metal Sampler".into()))?;
         Ok(Self { sampler })
     }

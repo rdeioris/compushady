@@ -246,6 +246,9 @@ impl MetalRasterizer {
                 pd.setFragmentFunction(Some(&ff));
                 if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
                     pd.setDepthAttachmentPixelFormat(d);
+                    if super::has_stencil(d) {
+                        pd.setStencilAttachmentPixelFormat(d);
+                    }
                 }
                 unsafe { pd.setInputPrimitiveTopology(topology(state.topology).1) };
                 let pipeline = gpu
@@ -272,6 +275,9 @@ impl MetalRasterizer {
                 // Mesh pipelines are TriangleList (the core checks it): no topology class.
                 if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
                     pd.setDepthAttachmentPixelFormat(d);
+                    if super::has_stencil(d) {
+                        pd.setStencilAttachmentPixelFormat(d);
+                    }
                 }
                 let pipeline = gpu
                     .device
@@ -541,6 +547,20 @@ impl MetalRasterizer {
                     a.setClearDepth(depth as f64);
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
+            }
+            // The stencil plane is kept by draws (the stencil test is off) and cleared to 0 by the
+            // baked clear, as on D3D12 and Vulkan.
+            if super::has_stencil(d.pixelFormat()) {
+                let s = rpd.stencilAttachment();
+                s.setTexture(Some(d));
+                s.setStoreAction(MTLStoreAction::Store);
+                match clear {
+                    Some(_) => {
+                        s.setLoadAction(MTLLoadAction::Clear);
+                        s.setClearStencil(0);
+                    }
+                    None => s.setLoadAction(MTLLoadAction::Load),
+                }
             }
         }
         if clear.is_some() {

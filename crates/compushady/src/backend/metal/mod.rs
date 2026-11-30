@@ -151,13 +151,28 @@ pub(crate) fn mtl_plane_format(format: Format, plane: crate::Plane) -> Option<MT
     })
 }
 
+/// The compare function of depth states and comparison samplers.
+pub(crate) fn compare_function(op: CompareOp) -> MTLCompareFunction {
+    match op {
+        CompareOp::Never => MTLCompareFunction::Never,
+        CompareOp::Less => MTLCompareFunction::Less,
+        CompareOp::Equal => MTLCompareFunction::Equal,
+        CompareOp::LessEqual => MTLCompareFunction::LessEqual,
+        CompareOp::Greater => MTLCompareFunction::Greater,
+        CompareOp::NotEqual => MTLCompareFunction::NotEqual,
+        CompareOp::GreaterEqual => MTLCompareFunction::GreaterEqual,
+        CompareOp::Always => MTLCompareFunction::Always,
+    }
+}
+
+/// A depth texture (or view) with a stencil plane: its passes need a stencil attachment.
+pub(crate) fn has_stencil(format: MTLPixelFormat) -> bool {
+    matches!(format, MTLPixelFormat::Depth24Unorm_Stencil8 | MTLPixelFormat::Depth32Float_Stencil8)
+}
+
 /// Spec §5.2: Metal has no query; this follows Apple's pixel-format capability tables,
 /// conservatively (a capability Metal grants only on some families is reported only there).
 pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
-    // Staged (plan Tasks 7–18): depth-stencil waits for the stencil attachment.
-    if format.has_stencil() {
-        return FormatCaps::default();
-    }
     let apple7 = device.supportsFamily(MTLGPUFamily::Apple7);
     let mac2 = device.supportsFamily(MTLGPUFamily::Mac2);
     let sampled = |filterable| FormatCaps { sampled: true, filterable, copy: true, ..Default::default() };
@@ -229,16 +244,7 @@ impl Gpu {
             return Ok(s.clone());
         }
         let dd = MTLDepthStencilDescriptor::new();
-        dd.setDepthCompareFunction(match compare {
-            CompareOp::Never => MTLCompareFunction::Never,
-            CompareOp::Less => MTLCompareFunction::Less,
-            CompareOp::Equal => MTLCompareFunction::Equal,
-            CompareOp::LessEqual => MTLCompareFunction::LessEqual,
-            CompareOp::Greater => MTLCompareFunction::Greater,
-            CompareOp::NotEqual => MTLCompareFunction::NotEqual,
-            CompareOp::GreaterEqual => MTLCompareFunction::GreaterEqual,
-            CompareOp::Always => MTLCompareFunction::Always,
-        });
+        dd.setDepthCompareFunction(compare_function(compare));
         dd.setDepthWriteEnabled(write);
         let state = self.device.newDepthStencilStateWithDescriptor(&dd).ok_or_else(|| Error::Backend("unable to create the Metal depth state".into()))?;
         states.insert((compare, write), state.clone());
@@ -350,7 +356,6 @@ impl DeviceImpl for MetalDevice {
         self::format_caps(&self.gpu.device, format)
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
-        super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
