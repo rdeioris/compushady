@@ -127,8 +127,10 @@ pub struct D3d12Compute {
     /// The binding version later commands use (spec §4.2).
     bindings: Mutex<Arc<D3d12BindingVersion>>,
     /// The shader-visible heaps holding the resource tables of the binding versions, newest
-    /// last (see `TablePage`).
+    /// last (see `TablePage`). Bindless pipelines keep none: each version owns its page.
     pages: Mutex<Vec<Arc<TablePage>>>,
+    /// Shader-visible heaps created for resource tables (a counter for tests).
+    table_heaps: AtomicU64,
     push_slot: u32,
     push_size: u32,
     bindless: u32,
@@ -163,13 +165,9 @@ struct PageState {
     free: VecDeque<(u32, u64)>,
 }
 
-/// Shader-visible heaps created for resource tables (a counter for tests).
-static TABLE_HEAPS: AtomicU64 = AtomicU64::new(0);
-
 impl TablePage {
     fn new(logical: &Arc<Logical>, total: u32, slots: u32) -> Result<Self> {
         let heap = resource_heap(logical, total * slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
-        TABLE_HEAPS.fetch_add(1, Ordering::Relaxed);
         Ok(Self { logical: logical.clone(), heap: Some(heap), slots, total, state: Mutex::new(PageState { next: 0, free: VecDeque::new() }), last_use: AtomicU64::new(0) })
     }
 
@@ -180,12 +178,18 @@ impl TablePage {
             state.next += 1;
             return Some(state.next - 1);
         }
-        let &(slot, value) = state.free.front()?;
-        if value != 0 && !self.logical.value_done(value) {
-            return None;
-        }
-        state.free.pop_front();
-        Some(slot)
+        // A busy table at the front does not hide done ones right behind it.
+        let mut completed = None;
+        let i = state.free.iter().take(8).position(|&(_, value)| {
+            value == 0 || value <= *completed.get_or_insert_with(|| self.logical.completed_value())
+        })?;
+        state.free.remove(i).map(|(slot, _)| slot)
+    }
+
+    /// Every table is free and the GPU no longer reads any of them.
+    fn idle(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.next == self.slots && state.free.len() == self.slots as usize && self.logical.value_done(self.last_use.load(Ordering::Acquire))
     }
 
     /// Give `slot` back: the GPU reads it until fence value `value` (0: never submitted).
@@ -854,11 +858,10 @@ impl D3d12Compute {
         let root_signature: ID3D12RootSignature = unsafe { d.CreateRootSignature(0, bytes) }.map_err(hr("Unable to create Root Signature"))?;
 
         let total: u32 = counts.iter().sum();
-        let (first_page, staging) = if total > 0 {
-            (Some(Arc::new(TablePage::new(&logical, total, 1)?)), Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?))
-        } else {
-            (None, None)
-        };
+        let staging = if total > 0 { Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?) } else { None };
+        // On an application DescriptorHeap the first version uses that heap: a page only once
+        // a bind needs one.
+        let first_page = if total > 0 && global_heaps.is_none() { Some(Arc::new(TablePage::new(&logical, total, 1)?)) } else { None };
         let samplers_heap: Option<ID3D12DescriptorHeap> = if !desc.samplers.is_empty() {
             let heap: ID3D12DescriptorHeap = unsafe {
                 d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -905,7 +908,8 @@ impl D3d12Compute {
             pipeline,
             staging,
             bindings: Mutex::new(Arc::new(version)),
-            pages: Mutex::new(first_page.into_iter().collect()),
+            table_heaps: AtomicU64::new(first_page.is_some() as u64),
+            pages: Mutex::new(first_page.into_iter().filter(|_| desc.bindless == 0).collect()),
             push_slot,
             push_size: desc.push_size,
             bindless: desc.bindless,
@@ -929,7 +933,11 @@ impl D3d12Compute {
     /// submitted work still uses it, a copy of it becomes the current one (copy on write).
     fn writable(&self) -> Result<MutexGuard<'_, Arc<D3d12BindingVersion>>> {
         let mut current = self.bindings.lock().unwrap();
-        if Arc::strong_count(&current) > 1 || current.busy() {
+        let held = Arc::strong_count(&current) > 1;
+        // `strong_count` is a relaxed load: order it before reading `last_use`, which the last
+        // holder stamped before letting go of its `Arc`.
+        std::sync::atomic::fence(Ordering::Acquire);
+        if held || current.busy() {
             let Some(staging) = &self.staging else { return Err(Error::Value("this pipeline has no bindings to change".into())) };
             let total: u32 = self.counts.iter().sum();
             let (page, slot) = self.free_table(total)?;
@@ -957,18 +965,35 @@ impl D3d12Compute {
     }
 
     /// A resource table for a new binding version: a free one of a page, or the first of a new
-    /// page twice as large as the last (at least 64 tables, at most 65536 descriptors). Bindless
-    /// pipelines may index the heap directly from its start: one table per page.
+    /// page twice as large as the last (at most 4096 descriptors, or one table). Pages but the
+    /// newest are released once idle, so memory goes back down after a burst of rebinds.
+    ///
+    /// Bindless pipelines may index the heap directly from its start: each version gets a page
+    /// of one table of its own, released with it.
     fn free_table(&self, total: u32) -> Result<(Arc<TablePage>, u32)> {
+        if self.bindless > 0 {
+            let page = Arc::new(TablePage::new(&self.logical, total, 1)?);
+            self.table_heaps.fetch_add(1, Ordering::Relaxed);
+            let slot = page.take().unwrap();
+            return Ok((page, slot));
+        }
         let mut pages = self.pages.lock().unwrap();
+        if pages.len() > 1 {
+            let newest = pages.len() - 1;
+            let mut i = 0;
+            pages.retain(|page| {
+                i += 1;
+                i - 1 == newest || !page.idle()
+            });
+        }
         for page in pages.iter().rev() {
             if let Some(slot) = page.take() {
                 return Ok((page.clone(), slot));
             }
         }
-        let limit = if self.bindless > 0 { 1 } else { (65536 / total).max(1) };
-        let slots = pages.last().map_or(1, |p| p.slots * 2).clamp(64, 65536).min(limit);
+        let slots = pages.last().map_or(1, |p| p.slots * 2).max(2).min((4096 / total).max(1));
         let page = Arc::new(TablePage::new(&self.logical, total, slots)?);
+        self.table_heaps.fetch_add(1, Ordering::Relaxed);
         let slot = page.take().unwrap();
         pages.push(page.clone());
         Ok((page, slot))
@@ -1353,41 +1378,107 @@ mod tests {
 
     const INCREMENT: &str = "RWStructuredBuffer<uint> buf : register(u0);\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { buf[id.x] += 1; }";
 
+    fn d3d12(compute: &Compute) -> &D3d12Compute {
+        let inner: &dyn Any = &*compute.inner;
+        inner.downcast_ref::<D3d12Compute>().unwrap()
+    }
+
+    fn zeroed(device: &Device) -> Buffer {
+        let b = device.create_buffer(BufferDesc { size: 256, stride: 4, ..Default::default() }).unwrap();
+        let zero = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        zero.upload(&[0; 256], 0).unwrap();
+        zero.copy_to(&b, &CopyRegion::default()).unwrap();
+        b
+    }
+
+    fn values(device: &Device, b: &Buffer) -> Vec<u32> {
+        let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        b.copy_to(&rb, &CopyRegion::default()).unwrap();
+        rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    /// The current version's table.
+    fn current(p: &D3d12Compute) -> (usize, u32) {
+        let v = p.bindings.lock().unwrap();
+        let (page, slot) = v.table.as_ref().unwrap();
+        (Arc::as_ptr(page) as usize, *slot)
+    }
+
     /// Rebinding while a list holds the current version takes tables from a few shared pages,
-    /// not a shader-visible heap per bind, and reuses them once the GPU is done; every dispatch
-    /// still sees the bindings it was recorded with.
+    /// not a shader-visible heap per bind, and reuses them once the GPU is done; a burst's pages
+    /// are released once idle. Every dispatch still sees the bindings it was recorded with.
     #[test]
     fn rebinds_share_table_pages() {
         let Ok(device) = Device::best(BackendKind::D3D12) else { return };
-        let zeroed = || {
-            let b = device.create_buffer(BufferDesc { size: 256, stride: 4, ..Default::default() }).unwrap();
-            let zero = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
-            zero.upload(&[0; 256], 0).unwrap();
-            zero.copy_to(&b, &CopyRegion::default()).unwrap();
-            b
-        };
-        let bufs = [zeroed(), zeroed(), zeroed()];
+        let bufs = [zeroed(&device), zeroed(&device), zeroed(&device)];
         let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&bufs[0]], ..Default::default() }).unwrap();
-        let record = || {
+        let p = d3d12(&inc);
+        let heaps = || p.table_heaps.load(Ordering::Relaxed);
+        let record = |n: usize| {
             let mut list = device.create_command_list().unwrap();
-            for i in 0..300 {
+            for i in 0..n {
                 inc.bind_uav(0, &bufs[i % 3]).unwrap();
                 list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
             }
             list
         };
-        let before = TABLE_HEAPS.load(Ordering::Relaxed);
-        device.submit(record()).unwrap().wait().unwrap();
-        let first = TABLE_HEAPS.load(Ordering::Relaxed) - before;
-        assert!(first <= 3, "{first} heaps for 300 rebinds");
-        drop(record());
-        device.submit(record()).unwrap().wait().unwrap();
-        assert_eq!(TABLE_HEAPS.load(Ordering::Relaxed) - before, first, "tables are reused once free");
+        // A burst: pages of 1, 2, 4, .., 256 tables.
+        device.submit(record(300)).unwrap().wait().unwrap();
+        let burst = heaps();
+        assert!(burst <= 10, "{burst} heaps for 300 rebinds");
+        assert!(p.pages.lock().unwrap().len() > 1);
+        // Idle after the burst: the next rebinds release every page but the newest.
+        drop(record(2));
+        assert_eq!(p.pages.lock().unwrap().len(), 1, "idle pages are released");
+        drop(record(300));
+        device.submit(record(300)).unwrap().wait().unwrap();
+        let settled = heaps();
+        assert!(settled <= burst + 1, "{settled} heaps");
+        device.submit(record(300)).unwrap().wait().unwrap();
+        assert_eq!(heaps(), settled, "tables are reused once free");
         for b in &bufs {
-            let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
-            b.copy_to(&rb, &CopyRegion::default()).unwrap();
-            let values: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            assert_eq!(values, vec![200; 64]);
+            assert_eq!(values(&device, b), vec![300; 64]);
         }
+    }
+
+    /// A table submitted work still reads is not reused, even when no list holds it any more.
+    #[test]
+    fn busy_tables_are_not_reused() {
+        let Ok(device) = Device::best(BackendKind::D3D12) else { return };
+        let (a, b) = (zeroed(&device), zeroed(&device));
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&a], ..Default::default() }).unwrap();
+        let p = d3d12(&inc);
+        let mut first = device.create_command_list().unwrap();
+        // Long enough (serialized by UAV barriers) to still run during the rebinds.
+        for _ in 0..5000 {
+            first.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        }
+        let used = current(p);
+        let fence = device.submit(first).unwrap();
+        // Several rebinds, each held by the next list, while the first may still run.
+        let mut second = device.create_command_list().unwrap();
+        for i in 0..8 {
+            let done = fence.is_done();
+            inc.bind_uav(0, if i % 2 == 0 { &b } else { &a }).unwrap();
+            assert!(done || current(p) != used, "rebind {i} took the table of work in flight");
+            second.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        }
+        let fence2 = device.submit(second).unwrap();
+        fence.wait().unwrap();
+        fence2.wait().unwrap();
+        assert_eq!(values(&device, &a), vec![5004; 64]);
+        assert_eq!(values(&device, &b), vec![4; 64]);
+
+        // The core holds a list's versions until its fence completes, so the page's own fence
+        // check is a second line: a table stamped with a pending value stays out, even
+        // behind done ones it is not taken, and a done one behind it is.
+        let page = TablePage::new(&p.logical, 1, 2).unwrap();
+        let (x, y) = (page.take().unwrap(), page.take().unwrap());
+        let pending = p.logical.completed_value() + 1000;
+        page.state.lock().unwrap().free.extend([(x, pending), (y, pending)]);
+        assert_eq!(page.take(), None, "a table in flight was reused");
+        page.state.lock().unwrap().free[1].1 = 0;
+        assert_eq!(page.take(), Some(y), "a free table behind a busy one");
+        assert!(!page.idle());
     }
 }
