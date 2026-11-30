@@ -229,6 +229,9 @@ pub(crate) struct Logical {
     pub astc_hdr: bool,
     /// The sampler Y′CbCr conversion feature (Vulkan 1.1), which NV12 images need.
     pub ycbcr: bool,
+    /// Image views may change the component count or bit sizes of their image's format (false
+    /// on portability devices without imageViewFormatReinterpretation).
+    pub view_reinterpretation: bool,
     #[allow(dead_code)] // read by the sampler task
     pub max_anisotropy: f32,
     pub bindless: bool,
@@ -320,7 +323,8 @@ impl VulkanDevice {
             if indexing {
                 extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
             }
-            if has(ash::khr::portability_subset::NAME) {
+            let portability = has(ash::khr::portability_subset::NAME);
+            if portability {
                 extensions.push(ash::khr::portability_subset::NAME.as_ptr());
             }
             // DMA-BUF import of display buffers (KMS presentation) and what it depends on.
@@ -538,6 +542,16 @@ impl VulkanDevice {
                 y.sampler_ycbcr_conversion != 0
             };
             let mut ycbcr_features = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
+            // Portability devices (MoltenVK): views with other components or bit sizes than their
+            // image (NV12's R8 and R8G8 plane views) need imageViewFormatReinterpretation, enabled
+            // when the device has it. Without the extension there is no such restriction.
+            let view_reinterpretation = !portability || {
+                let mut p = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut p);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                p.image_view_format_reinterpretation != 0
+            };
+            let mut portability_features = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default().image_view_format_reinterpretation(true);
             let max_anisotropy = i.get_physical_device_properties(self.physical).limits.max_sampler_anisotropy;
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
@@ -564,8 +578,12 @@ impl VulkanDevice {
             if ycbcr {
                 features2 = features2.push_next(&mut ycbcr_features);
             }
+            let reinterpretation_on = portability && view_reinterpretation;
+            if reinterpretation_on {
+                features2 = features2.push_next(&mut portability_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr {
+            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -610,6 +628,7 @@ impl VulkanDevice {
                 features,
                 astc_hdr,
                 ycbcr,
+                view_reinterpretation,
                 max_anisotropy,
                 bindless,
                 swapchain,
@@ -683,13 +702,12 @@ impl Logical {
             f if (0x1000..=0x1009).contains(&f.0) => self.features.texture_compression_etc2 != 0,
             f if (0x1100..=0x1136).contains(&f.0) && f.0 % 4 == 2 => self.astc_hdr,
             f if (0x1100..=0x1136).contains(&f.0) => self.features.texture_compression_astc_ldr != 0,
-            Format::NV12 => self.ycbcr,
+            Format::NV12 => self.ycbcr && self.view_reinterpretation,
             _ => true,
         };
         let Some(vk) = format::vk_format(format).filter(|_| feature_on) else { return FormatCaps::default() };
-        // Staged (plan Tasks 7–18): NV12 waits for plane views and copies, depth-stencil for the
-        // stencil attachment.
-        if format.is_planar() || format.has_stencil() {
+        // Staged (plan Tasks 7–18): depth-stencil waits for the stencil attachment.
+        if format.has_stencil() {
             return FormatCaps::default();
         }
         let read_without_format = self.features.shader_storage_image_read_without_format != 0;
@@ -1091,13 +1109,6 @@ impl Drop for Logical {
 }
 
 impl DeviceImpl for VulkanDevice {
-    /// Plane copies (depth-stencil, NV12) come with this backend's format task: refuse them until then.
-    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool) -> Result<()> {
-        if plane != crate::Plane::All {
-            return Err(Error::Unsupported("plane copies on this backend".into()));
-        }
-        Ok(())
-    }
     fn backend(&self) -> BackendKind {
         BackendKind::Vulkan
     }

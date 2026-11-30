@@ -135,6 +135,9 @@ pub struct VulkanResource {
     /// Mip level 0 alone, for textures with mipmaps: storage images and framebuffer
     /// attachments need single-level views (null otherwise: `view` is single-level).
     level0: vk::ImageView,
+    /// The image's usage when it was created with EXTENDED_USAGE (mutable_format, NV12): each
+    /// view then declares what its own format allows (`view_usage`). `None` otherwise.
+    extended_usage: Option<vk::ImageUsageFlags>,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -214,6 +217,7 @@ impl VulkanResource {
             _heap: None,
             view_of: None,
             level0: vk::ImageView::null(),
+            extended_usage: None,
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -304,6 +308,9 @@ impl VulkanResource {
             usage
         };
         let mut flags = vk::ImageCreateFlags::empty();
+        if desc.format.is_planar() && !logical.view_reinterpretation {
+            return Err(Error::Unsupported(format!("{} textures on this device (no imageViewFormatReinterpretation for plane views)", desc.format.name().unwrap_or("?"))));
+        }
         let mut usage = if desc.format.is_planar() {
             // NV12 is sampled, written and copied through its R8 and R8G8 plane views.
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
@@ -369,6 +376,7 @@ impl VulkanResource {
             _heap: None,
             view_of: None,
             level0: vk::ImageView::null(),
+            extended_usage: None,
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -395,12 +403,13 @@ impl VulkanResource {
         // NV12: the default view is plane 0 as R8_UNORM (never bound: the core refuses binding
         // the whole texture). Depth-stencil: the image's own format with DEPTH | STENCIL.
         let (view_format, view_range) = if desc.format.is_planar() {
-            (vk::Format::R8_UNORM, range(format, 0, desc.slices).aspect_mask(vk::ImageAspectFlags::PLANE_0))
+            (vk::Format::R8_UNORM, range(format, 0, desc.slices).aspect_mask(plane_aspect(format, crate::Plane::Y)))
         } else {
             (format, range(format, 0, desc.slices).level_count(desc.mips.max(1)))
         };
         // An EXTENDED_USAGE image's usage is its family's: each view declares what its own format allows.
         let extended = flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE);
+        res.extended_usage = extended.then_some(usage);
         let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(&logical, view_format, usage));
         let mut view_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(view_range);
         if extended {
@@ -458,19 +467,13 @@ impl VulkanResource {
                     d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
                 }
                 (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane }, Kind::Buffer { buffer, .. }, Kind::Image { image, format, .. }) => {
-                    if dst_plane != crate::Plane::All {
-                        return Err(Error::Unsupported("plane copies on this backend".into()));
-                    }
-                    let region = buffer_image_copy(&dst.info.texture.unwrap(), dst_mip, src_offset, layers(*format, dst_slice, dst_mip))?;
+                    let region = buffer_image_copy(&dst.info.texture.unwrap(), dst_mip, dst_plane, src_offset, layers(*format, dst_slice, dst_mip, dst_plane))?;
                     transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                     d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
                     transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
                 (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane }, Kind::Image { image, format, .. }, Kind::Buffer { buffer, .. }) => {
-                    if src_plane != crate::Plane::All {
-                        return Err(Error::Unsupported("plane copies on this backend".into()));
-                    }
-                    let region = buffer_image_copy(&self.info.texture.unwrap(), src_mip, dst_offset, layers(*format, src_slice, src_mip))?;
+                    let region = buffer_image_copy(&self.info.texture.unwrap(), src_mip, src_plane, dst_offset, layers(*format, src_slice, src_mip, src_plane))?;
                     transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                     d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
                     transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
@@ -480,9 +483,6 @@ impl VulkanResource {
                     Kind::Image { image: s, format: sf, .. },
                     Kind::Image { image: t, format: tf, .. },
                 ) => {
-                    if src_plane != crate::Plane::All || dst_plane != crate::Plane::All {
-                        return Err(Error::Unsupported("plane copies on this backend".into()));
-                    }
                     let same = s == t && src_slice == dst_slice && src_mip == dst_mip;
                     transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                     if !same {
@@ -490,9 +490,9 @@ impl VulkanResource {
                     }
                     let dst_layout = if same { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::TRANSFER_DST_OPTIMAL };
                     let region = vk::ImageCopy::default()
-                        .src_subresource(layers(*sf, src_slice, src_mip))
+                        .src_subresource(layers(*sf, src_slice, src_mip, src_plane))
                         .src_offset(vk::Offset3D { x: src[0] as i32, y: src[1] as i32, z: src[2] as i32 })
-                        .dst_subresource(layers(*tf, dst_slice, dst_mip))
+                        .dst_subresource(layers(*tf, dst_slice, dst_mip, dst_plane))
                         .dst_offset(vk::Offset3D { x: to[0] as i32, y: to[1] as i32, z: to[2] as i32 })
                         .extent(vk::Extent3D { width: extent[0], height: extent[1], depth: extent[2] });
                     d.cmd_copy_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, dst_layout, &[region]);
@@ -507,9 +507,14 @@ impl VulkanResource {
         Ok(())
     }
 
-    /// The mip level a view shows (0 for a texture itself).
-    pub(crate) fn view_mip(&self) -> u32 {
-        self.view_of.as_ref().map_or(0, |(v, _)| v.mips.start)
+    /// What a baked target clears and fences, with the image's full aspect: the view's first mip
+    /// and its slices (mip 0 and every layer of a texture).
+    pub(crate) fn target_range(&self) -> vk::ImageSubresourceRange {
+        let format = self.image().map_or(vk::Format::UNDEFINED, |(_, f)| f);
+        match &self.view_of {
+            Some((v, _)) => range(format, v.slices.start, v.slices.len() as u32).base_mip_level(v.mips.start),
+            None => range(format, 0, vk::REMAINING_ARRAY_LAYERS),
+        }
     }
 
     /// The view for storage images and render targets: single-level (mip 0 of a texture
@@ -521,12 +526,14 @@ impl VulkanResource {
         }
     }
 
-    /// The view a render pass attaches: one mip level (the level of a mip view, mip 0 of a
-    /// texture), colour or depth aspect by format. A baked array target of a one-shot draw
-    /// attaches its array view: the pass renders one layer, slice 0.
+    /// The view a render pass attaches and its format: one mip level and slice (a view's, mip 0
+    /// of a texture), in the view's own format (an sRGB view of a UNORM texture attaches as
+    /// sRGB, as the pipeline's `rtv_formats` and the render-pass cache key expect). A baked
+    /// array target of a one-shot draw attaches its array view: the pass renders one layer,
+    /// slice 0.
     pub(crate) fn attachment_view(&self) -> Result<(vk::ImageView, vk::Format)> {
-        match self.kind {
-            Kind::Image { format, .. } => Ok((self.single_level_view(), format)),
+        match (&self.kind, self.info.texture) {
+            (Kind::Image { .. }, Some(t)) => Ok((self.single_level_view(), vk_format(t.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?)),
             _ => Err(Error::Value("render and depth targets must be textures".into())),
         }
     }
@@ -571,13 +578,14 @@ pub(crate) fn range(format: vk::Format, base_layer: u32, layers: u32) -> vk::Ima
     color_range(base_layer, layers).aspect_mask(aspect(format))
 }
 
-/// The region of a buffer↔image copy of mip `mip` of a single-plane texture, in whole blocks:
+/// The region of a buffer↔image copy of mip `mip` of one plane of a texture, in whole blocks:
 /// the buffer's rows are `row_pitch / block_size` blocks wide and `blocks_high` blocks high
-/// (in texels, as Vulkan counts them), the image extent is the mip's (a partial block at the
-/// edge). For 1×1 formats this is today's tightly packed `row_pitch / pixel_size`.
-fn buffer_image_copy(t: &TextureDesc, mip: u32, offset: u64, subresource: vk::ImageSubresourceLayers) -> Result<vk::BufferImageCopy> {
-    let l = crate::layout::plane_layout(t, mip, crate::Plane::All, 1)?;
-    let (bw, bh) = t.format.block_extent();
+/// (in texels, as Vulkan counts them), the image extent is the plane's mip (a partial block at
+/// the edge; NV12's UV plane is already halved). For 1×1 formats this is today's tightly packed
+/// `row_pitch / pixel_size`. D24S8's depth plane is 4 bytes per texel, as Vulkan defines it.
+fn buffer_image_copy(t: &TextureDesc, mip: u32, plane: crate::Plane, offset: u64, subresource: vk::ImageSubresourceLayers) -> Result<vk::BufferImageCopy> {
+    let l = crate::layout::plane_layout(t, mip, plane, 1)?;
+    let (bw, bh) = t.format.resolve_plane(plane)?.1.format.block_extent();
     let [_, _, depth] = t.mip_extent(mip);
     Ok(vk::BufferImageCopy::default()
         .buffer_offset(offset)
@@ -607,8 +615,21 @@ pub(crate) fn view_usage(logical: &Logical, view_format: vk::Format, image_usage
     usage & image_usage
 }
 
-fn layers(format: vk::Format, slice: u32, mip: u32) -> vk::ImageSubresourceLayers {
-    vk::ImageSubresourceLayers::default().aspect_mask(aspect(format)).mip_level(mip).base_array_layer(slice).layer_count(1)
+/// The aspect of one plane of an image of `format`: for copy regions and view creation only.
+/// Barriers always use `aspect(format)` (Global Constraints).
+pub(crate) fn plane_aspect(format: vk::Format, plane: crate::Plane) -> vk::ImageAspectFlags {
+    match plane {
+        crate::Plane::All => aspect(format),
+        crate::Plane::Depth => vk::ImageAspectFlags::DEPTH,
+        crate::Plane::Stencil => vk::ImageAspectFlags::STENCIL,
+        crate::Plane::Y => vk::ImageAspectFlags::PLANE_0,
+        crate::Plane::Uv => vk::ImageAspectFlags::PLANE_1,
+    }
+}
+
+/// One plane of one subresource, for a copy region (a region names one plane).
+fn layers(format: vk::Format, slice: u32, mip: u32, plane: crate::Plane) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers::default().aspect_mask(plane_aspect(format, plane)).mip_level(mip).base_array_layer(slice).layer_count(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -707,41 +728,54 @@ impl ResourceImpl for VulkanResource {
         self.view_of.as_ref().map(|(v, texture)| (texture, v))
     }
 
-    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
-        let t = self.info.texture.ok_or_else(|| Error::Value("mip views are views of textures".into()))?;
-        let Kind::Image { image, format, .. } = self.kind else { return Err(Error::Value("mip views are views of textures".into())) };
-        let view_type = match t.dimension {
-            TextureDimension::D1 => if t.slices > 1 { vk::ImageViewType::TYPE_1D_ARRAY } else { vk::ImageViewType::TYPE_1D },
-            TextureDimension::D2 => if t.slices > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D },
-            TextureDimension::D3 => vk::ImageViewType::TYPE_3D,
+    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        let (Kind::Image { image, format, .. }, Some(t)) = (&self.kind, self.info.texture) else { return Err(Error::Value("views are views of textures".into())) };
+        let (image, format) = (*image, *format);
+        // Depth and stencil plane views keep the image's format; the aspect picks the plane.
+        let view_format = if t.format.has_stencil() || t.format == crate::Format::D32_FLOAT {
+            format
+        } else {
+            vk_format(v.format).ok_or_else(|| Error::Value("invalid view format".into()))?
         };
-        let view = unsafe {
-            self.logical.device.create_image_view(
-                &vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, t.slices).base_mip_level(mip)),
-                None,
-            )
+        let view_type = match (t.dimension, v.array) {
+            (TextureDimension::D1, false) => vk::ImageViewType::TYPE_1D,
+            (TextureDimension::D1, true) => vk::ImageViewType::TYPE_1D_ARRAY,
+            (TextureDimension::D2, false) => vk::ImageViewType::TYPE_2D,
+            (TextureDimension::D2, true) => vk::ImageViewType::TYPE_2D_ARRAY,
+            (TextureDimension::D3, _) => vk::ImageViewType::TYPE_3D,
+        };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(plane_aspect(format, v.plane))
+            .base_mip_level(v.mips.start)
+            .level_count(v.mips.len() as u32)
+            .base_array_layer(v.slices.start)
+            .layer_count(v.slices.len() as u32);
+        // A view of an EXTENDED_USAGE image declares what its own format allows (an sRGB view
+        // never inherits STORAGE, VUID-VkImageViewCreateInfo-usage-02275).
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default();
+        let mut info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(range);
+        if let Some(usage) = self.extended_usage {
+            usage_info = usage_info.usage(view_usage(&self.logical, view_format, usage));
+            info = info.push_next(&mut usage_info);
         }
-        .map_err(|e| Error::Backend(format!("unable to create vulkan Image View: {e}")))?;
-        let [width, height, depth] = t.mip_extent(mip);
+        let view = unsafe { self.logical.device.create_image_view(&info, None) }.map_err(|e| Error::Backend(format!("unable to create vulkan Image View: {e}")))?;
+        // The view keeps the parent image's format in `Kind::Image` (barriers and copies); its
+        // own format is in its `vk::ImageView` and in `info`.
+        let info = crate::view::view_info(&self.info, v, 1);
+        let extent = vk::Extent3D { width: info.width(), height: info.height(), depth: info.depth() };
         Ok(Arc::new(VulkanResource {
             logical: self.logical.clone(),
-            kind: Kind::Image { image, view, extent: vk::Extent3D { width, height, depth }, format },
+            kind: Kind::Image { image, view, extent, format },
             owned_memory: vk::DeviceMemory::null(),
             memory: vk::DeviceMemory::null(),
             mapping: None,
             offset: 0,
-            info: ResourceInfo {
-                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
-                buffer: None,
-                size: self.info.mip_size(mip, 1),
-                heap_size: 0,
-                row_pitch: self.info.mip_row_pitch(mip, 1),
-                heap_type: HeapType::Default,
-            },
+            info,
             tiles: TileInfo::default(),
             _heap: None,
-            view_of: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
+            view_of: Some((v.clone(), this.clone())),
             level0: vk::ImageView::null(),
+            extended_usage: self.extended_usage,
         }))
     }
 

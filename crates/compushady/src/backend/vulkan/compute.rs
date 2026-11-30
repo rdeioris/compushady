@@ -430,8 +430,8 @@ struct ShaderBindingTable {
 unsafe impl Send for ShaderBindingTable {}
 unsafe impl Sync for ShaderBindingTable {}
 
-/// A baked target: image, format, the mip level the target view shows and its attachment view.
-type Target = (vk::Image, vk::Format, u32, vk::ImageView);
+/// A baked target: its image, attachment format, the subresources it covers and its view.
+type Target = (vk::Image, vk::Format, vk::ImageSubresourceRange, vk::ImageView);
 
 struct Graphics {
     /// Size of the baked targets (0 without).
@@ -494,11 +494,11 @@ impl VulkanCompute {
             }
         }
         // Baked targets (empty for a pipeline with formats only).
-        let target = |r: &Arc<dyn ResourceImpl>| -> Result<(vk::Image, vk::Format, u32, vk::ImageView)> {
+        let target = |r: &Arc<dyn ResourceImpl>| -> Result<Target> {
             let r = as_vk(r)?;
             let (view, format) = r.attachment_view()?;
             let (image, _) = r.image().ok_or_else(|| Error::Value("render and depth targets must be textures".into()))?;
-            Ok((image, format, r.view_mip(), view))
+            Ok((image, format, r.target_range(), view))
         };
         let rtv: Vec<_> = desc.rtv.iter().map(target).collect::<Result<_>>()?;
         let dsv = desc.dsv.map(target).transpose()?;
@@ -1265,8 +1265,8 @@ impl VulkanCompute {
         })
     }
 
-    /// Clear the render targets to `color` and the depth target to `depth`: the mip level each
-    /// target view shows (the subresource the tracker records), every array layer. The
+    /// Clear the render targets to `color` and the depth target to `depth`: the mip level and
+    /// slices each target view shows (`target_range`; mip 0 and every layer of a texture). The
     /// tracker sees attachment writes, as for draws; the clear itself is a transfer, so it is
     /// wrapped in barriers from and back to the attachment stages.
     pub(crate) fn record_clear(&self, d: &ash::Device, cmd: vk::CommandBuffer, color: [f32; 4], depth: f32) -> Result<()> {
@@ -1278,12 +1278,11 @@ impl VulkanCompute {
             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let images: Vec<(vk::Image, vk::Format, u32)> = g.rtv.iter().copied().chain(g.dsv).map(|(image, format, mip, _)| (image, format, mip)).collect();
-        let target = |format: vk::Format, mip: u32| super::resource::range(format, 0, vk::REMAINING_ARRAY_LAYERS).base_mip_level(mip);
+        let images: Vec<(vk::Image, vk::ImageSubresourceRange)> = g.rtv.iter().copied().chain(g.dsv).map(|(image, _, range, _)| (image, range)).collect();
         let barriers = |src_access, dst_access| -> Vec<vk::ImageMemoryBarrier<'static>> {
             images
                 .iter()
-                .map(|(image, format, mip)| {
+                .map(|(image, range)| {
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(src_access)
                         .dst_access_mask(dst_access)
@@ -1292,7 +1291,7 @@ impl VulkanCompute {
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(*image)
-                        .subresource_range(target(*format, *mip))
+                        .subresource_range(*range)
                 })
                 .collect()
         };
@@ -1300,12 +1299,10 @@ impl VulkanCompute {
         unsafe {
             let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE);
             d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
-            for (image, format, mip, _) in &g.rtv {
-                let range = target(*format, *mip);
-                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &super::render_pass::clear_color(*format, color), &[range]);
+            for (image, format, range, _) in &g.rtv {
+                d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &super::render_pass::clear_color(*format, color), &[*range]);
             }
-            if let Some((image, format, mip, _)) = g.dsv {
-                let range = target(format, mip);
+            if let Some((image, _, range, _)) = g.dsv {
                 d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range]);
             }
             let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access);
