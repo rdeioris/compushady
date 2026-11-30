@@ -53,7 +53,7 @@ pub struct MetalResource {
     info: ResourceInfo,
     _heap: Option<Arc<dyn HeapImpl>>,
     /// Set on mip views: the level they show and the texture they view (kept alive).
-    view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
+    view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
     /// Placed in a heap: Metal does not track its hazards (see `is_untracked`).
     untracked: bool,
 }
@@ -318,8 +318,8 @@ impl ResourceImpl for MetalResource {
         self.view_of.is_some()
     }
 
-    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
-        self.view_of.as_ref().map(|(mip, texture)| (texture, *mip))
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        self.view_of.as_ref().map(|(v, texture)| (texture, v))
     }
 
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
@@ -349,7 +349,7 @@ impl ResourceImpl for MetalResource {
                 heap_type: HeapType::Default,
             },
             _heap: None,
-            view_of: Some((mip, this.clone())),
+            view_of: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
             untracked: self.untracked,
         }))
     }

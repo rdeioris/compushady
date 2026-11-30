@@ -24,6 +24,17 @@ pub mod vulkan;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
 
+/// Caps for the formats of earlier releases, as every backend handled them before step 3:
+/// a backend that does not query the device yet returns this. New formats get nothing.
+pub fn legacy_caps(format: Format) -> FormatCaps {
+    if !crate::layout::is_legacy(format) || matches!(format, Format::R9G9B9E5_SHAREDEXP | Format::R11G11B10_FLOAT) {
+        return FormatCaps::default();
+    }
+    let int = format.name().is_some_and(|n| n.ends_with("_UINT") || n.ends_with("_SINT"));
+    let depth = format.is_depth();
+    FormatCaps { sampled: true, filterable: !int, storage: !depth, storage_read_write: !depth, render: !depth, blend: !depth && !int, depth, copy: true }
+}
+
 /// Backends that do not map the step 3 sampler fields yet call this first.
 pub fn require_legacy_sampler(desc: &SamplerDesc) -> Result<()> {
     if desc.is_legacy() {
@@ -105,6 +116,8 @@ pub trait DeviceImpl: Send + Sync {
     fn info(&self) -> &DeviceInfo;
     fn capabilities(&self) -> Capabilities;
     fn shader_binary_type(&self) -> ShaderBinaryType;
+    /// What the device can do with `format` (spec §5).
+    fn format_caps(&self, format: Format) -> FormatCaps;
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
     /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
     /// texture). `into_texture`: the plane is the copy's destination.
@@ -482,6 +495,16 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn mip_view(&self, _this: &Arc<dyn ResourceImpl>, _mip: u32) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported("mip views on this backend".into()))
     }
+    /// A view (`this` is this resource, to keep it alive) to bind as an SRV, UAV or render
+    /// target. The default serves the shapes `mip_view` always served (one mip, every slice,
+    /// the texture's format); a backend that builds every view overrides it.
+    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        let t = self.info().texture.ok_or_else(|| crate::Error::Value("views are views of textures".into()))?;
+        if v.mips.len() == 1 && v.slices == (0..t.slices.max(1)) && v.plane == Plane::All && v.format == t.format && v.array == (t.slices > 1) {
+            return self.mip_view(this, v.mips.start);
+        }
+        Err(crate::Error::Unsupported(format!("this view ({v:?}) on this backend")))
+    }
     /// Alignment of texture rows in buffers (copies): 256 on D3D12 and wgpu, 1 elsewhere.
     fn row_alignment(&self) -> u32 {
         1
@@ -490,8 +513,8 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn is_view(&self) -> bool {
         false
     }
-    /// `(parent, mip)` for a mip view; `None` for a whole resource.
-    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
+    /// `(parent, view)` for a view; `None` for a whole resource.
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
         None
     }
     fn tiles(&self) -> TileInfo {

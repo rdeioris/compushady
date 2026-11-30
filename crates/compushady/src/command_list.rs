@@ -232,12 +232,12 @@ impl CommandList {
     /// Add a use of `r` (`view_of` resolved to its texture and mip) to `uses`.
     fn touch(&mut self, uses: &mut Vec<Use>, r: &Arc<dyn ResourceImpl>, access: Access, stages: Stages) {
         let (target, sub) = match r.view_of() {
-            Some((parent, mip)) => {
+            Some((parent, v)) => {
                 // The view itself is what the backend binds: keep it too.
                 if self.kept.insert(Arc::as_ptr(r) as *const () as usize) {
                     self.keep.push(keep(r.clone()));
                 }
-                (parent.clone(), Sub::Mip(mip))
+                (parent.clone(), Sub::Mip(v.mips.start))
             }
             None => (r.clone(), Sub::Whole),
         };
@@ -618,7 +618,7 @@ impl CommandList {
     /// The tracker key and subresource of a texture or mip view.
     fn tracked(r: &Arc<dyn ResourceImpl>) -> (ResourceKey, Sub) {
         match r.view_of() {
-            Some((parent, mip)) => (resource_key(parent), Sub::Mip(mip)),
+            Some((parent, v)) => (resource_key(parent), Sub::Mip(v.mips.start)),
             None => (resource_key(r), Sub::Whole),
         }
     }
@@ -1011,7 +1011,7 @@ mod tests {
     //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
     use super::*;
     use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, ResourceInfo, SignaledFence};
-    use crate::{BackendKind, BufferDesc, Capabilities, ColorTarget, ComputeDesc, DepthTarget, DeviceInfo, HeapType, Load, RasterizerDesc, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+    use crate::{BackendKind, BufferDesc, Capabilities, ColorTarget, ComputeDesc, DepthTarget, DeviceInfo, Format, FormatCaps, HeapType, Load, RasterizerDesc, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
     use std::sync::Mutex;
 
     /// What the fake backend saw.
@@ -1144,6 +1144,9 @@ mod tests {
             let size = desc.width as u64 * desc.height as u64 * desc.depth as u64 * 4;
             let info = ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch: desc.width * 4, heap_type: HeapType::Default };
             Ok(Arc::new(FakeResource(info)))
+        }
+        fn format_caps(&self, format: Format) -> FormatCaps {
+            crate::backend::legacy_caps(format)
         }
         fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
             unimplemented!()

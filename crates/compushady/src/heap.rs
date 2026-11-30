@@ -110,6 +110,7 @@ impl DescriptorHeap {
     }
 
     fn add(&self, class: BindingClass, r: &Resource) -> Result<u32> {
+        crate::view::check_bindable(class, r)?;
         let mut state = self.state.lock().unwrap();
         let index = state.resources.allocate(self.desc.resources, "resource")?;
         if let Err(e) = self.inner.write(index, class, r.backend_impl()) {
@@ -155,6 +156,7 @@ impl DescriptorHeap {
     }
 
     fn set(&self, index: u32, class: BindingClass, r: &Resource) -> Result<()> {
+        crate::view::check_bindable(class, r)?;
         if !self.state.lock().unwrap().resources.held.contains_key(&index) {
             return Err(Error::Value(format!("resource index {index} is not in use in this DescriptorHeap")));
         }

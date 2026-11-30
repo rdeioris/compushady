@@ -72,7 +72,7 @@ pub struct D3d12Resource {
     /// Heaps this resource is (partially) placed in, kept alive.
     heaps: Mutex<Vec<Arc<dyn HeapImpl>>>,
     /// Set on mip views: the level they show (and the texture they view, kept alive).
-    pub(crate) mip: Option<(u32, Arc<dyn ResourceImpl>)>,
+    pub(crate) mip: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
 }
 
 unsafe impl Send for D3d12Resource {}
@@ -322,7 +322,7 @@ impl D3d12Resource {
     /// (most detailed mip, mip count) a shader view of this resource shows.
     fn view_mips(&self) -> (u32, u32) {
         match &self.mip {
-            Some((m, _)) => (*m, 1),
+            Some((v, _)) => (v.mips.start, 1),
             None => (0, self.info.mips()),
         }
     }
@@ -465,8 +465,8 @@ impl ResourceImpl for D3d12Resource {
         self.info.texture.is_some() && (flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)) != 0
     }
 
-    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
-        self.mip.as_ref().map(|(mip, texture)| (texture, *mip))
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        self.mip.as_ref().map(|(v, texture)| (texture, v))
     }
 
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
@@ -489,7 +489,7 @@ impl ResourceImpl for D3d12Resource {
             tiles: TileInfo::default(),
             explicit_states: self.explicit_states,
             heaps: Mutex::new(Vec::new()),
-            mip: Some((mip, this.clone())),
+            mip: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
         }))
     }
 

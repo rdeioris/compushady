@@ -34,6 +34,7 @@ mod render_pass;
 pub mod shaders;
 mod tracker;
 mod types;
+mod view;
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -55,6 +56,7 @@ pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Shader, ShaderSource};
 pub use types::*;
+pub use view::ViewDesc;
 
 /// A GPU.
 #[derive(Clone)]
@@ -65,6 +67,8 @@ pub struct Device {
     state: Arc<Mutex<DeviceState>>,
     /// How long waiting for its fences took recently.
     waits: Arc<fence::WaitStats>,
+    /// `format_caps` answers, asked of the backend once per format.
+    caps: Arc<Mutex<std::collections::HashMap<Format, FormatCaps>>>,
 }
 
 /// The tracker key of a resource: the address of its backend object.
@@ -122,7 +126,15 @@ impl Device {
     }
 
     fn wrap(inner: Arc<dyn DeviceImpl>) -> Device {
-        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default() }
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default() }
+    }
+
+    /// What this device can do with `format` (spec §5): all false for unknown formats.
+    pub fn format_caps(&self, format: Format) -> FormatCaps {
+        if format.name().is_none() {
+            return FormatCaps::default();
+        }
+        *self.caps.lock().unwrap().entry(format).or_insert_with(|| self.inner.format_caps(format))
     }
 
     /// Both handles are the same device.
@@ -273,6 +285,9 @@ impl Device {
             return Err(Error::Value("invalid pixel format".into()));
         }
         layout::check_texture(&desc)?;
+        if self.format_caps(desc.format) == FormatCaps::default() {
+            return Err(Error::Unsupported(format!("format {} is not supported by this device", desc.format.name().unwrap_or("?"))));
+        }
         if let Some((h, _)) = heap {
             if h.heap_type() != HeapType::Default {
                 let msg = "Unsupported heap type".to_string();
@@ -730,7 +745,7 @@ impl Resource {
             return Err(Error::Value("acceleration structures cannot be copied".into()));
         }
         if self.inner.is_view() || dst.inner.is_view() {
-            return Err(Error::Value("mip views cannot be copied: copy the texture with src_mip/dst_mip".into()));
+            return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane".into()));
         }
         let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
         match resolved {
@@ -790,18 +805,27 @@ impl Resource {
         Ok(l)
     }
 
-    /// A view of mip level `mip` of this texture, to bind as an SRV, UAV or render target
+    /// A view of this texture (spec §4): a range of mips and slices, a format of its view
+    /// family (with `mutable_format`), one plane. Views bind as SRV, UAV or render target;
+    /// they cannot be copied, and a view of a view is an error.
+    pub fn view(&self, desc: &ViewDesc) -> Result<Texture> {
+        let t = self.info().texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
+        if self.inner.is_view() {
+            return Err(Error::Value("a view of a view: take views from the texture".into()));
+        }
+        let v = view::resolve_view(&t, desc)?;
+        // A view is tracked through its texture (`view_of`): no guard of its own.
+        Ok(Resource { inner: self.inner.view(&self.inner, &v)?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None })
+    }
+
+    /// A view of mip level `mip` (every slice): `view(&ViewDesc::new().with_mips(mip..mip + 1))`
     /// (e.g. to generate a mip chain with a compute shader: read level `m - 1`, write level
     /// `m`). Views cannot be copied: copy the texture itself with `src_mip`/`dst_mip`.
     pub fn mip_view(&self, mip: u32) -> Result<Texture> {
-        if self.info().texture.is_none() {
-            return Err(Error::Value("mip views are views of textures".into()));
-        }
-        if mip >= self.mips() {
+        if self.info().texture.is_some() && mip >= self.mips() {
             return Err(Error::Value(format!("invalid mip level {mip} (the texture has {})", self.mips())));
         }
-        // A view is tracked through its texture (`view_of`): no guard of its own.
-        Ok(Resource { inner: self.inner.mip_view(&self.inner, mip)?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None })
+        self.view(&ViewDesc::new().with_mips(mip..mip + 1))
     }
 
     /// Map (or unmap) many tiles of a sparse resource in one queue operation and wait. GPU
@@ -894,9 +918,29 @@ pub(crate) fn binding_lists<'a>(
     named: &'a [(&'a str, &'a Resource)],
     named_samplers: &'a [(&'a str, &'a Sampler)],
 ) -> Result<BindingLists<'a>> {
-    if named.is_empty() && named_samplers.is_empty() {
-        return Ok(BindingLists { cbv: cbv.to_vec(), srv: srv.to_vec(), uav: uav.to_vec(), samplers: samplers.to_vec(), reflection: None });
+    let lists = if named.is_empty() && named_samplers.is_empty() {
+        BindingLists { cbv: cbv.to_vec(), srv: srv.to_vec(), uav: uav.to_vec(), samplers: samplers.to_vec(), reflection: None }
+    } else {
+        named_lists(reflection, cbv, srv, uav, samplers, named, named_samplers)?
+    };
+    for r in &lists.srv {
+        view::check_bindable(BindingClass::Srv, r)?;
     }
+    for r in &lists.uav {
+        view::check_bindable(BindingClass::Uav, r)?;
+    }
+    Ok(lists)
+}
+
+fn named_lists<'a>(
+    reflection: impl FnOnce() -> Result<Arc<shaders::Reflection>>,
+    cbv: &'a [&'a Resource],
+    srv: &'a [&'a Resource],
+    uav: &'a [&'a Resource],
+    samplers: &'a [&'a Sampler],
+    named: &'a [(&'a str, &'a Resource)],
+    named_samplers: &'a [(&'a str, &'a Sampler)],
+) -> Result<BindingLists<'a>> {
     if !(cbv.is_empty() && srv.is_empty() && uav.is_empty() && samplers.is_empty()) {
         return Err(Error::Value("give resources either by name (named, named_samplers) or by slot (cbv, srv, uav, samplers), not both".into()));
     }
@@ -1001,6 +1045,7 @@ impl Compute {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        crate::view::check_bindable(class, r)?;
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
         }

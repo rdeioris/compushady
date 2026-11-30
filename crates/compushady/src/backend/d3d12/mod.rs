@@ -492,6 +492,9 @@ impl DeviceImpl for D3d12Device {
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::D3d12Resource::new_texture(self.logical()?, desc, heap)?))
     }
+    fn format_caps(&self, format: Format) -> FormatCaps {
+        crate::backend::legacy_caps(format)
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::D3d12Sampler::new(desc)))

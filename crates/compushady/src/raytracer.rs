@@ -208,6 +208,7 @@ impl RayTracer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        crate::view::check_bindable(class, r)?;
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
         }

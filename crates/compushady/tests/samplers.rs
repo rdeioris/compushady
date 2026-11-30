@@ -135,6 +135,8 @@ fn comparison() {
     for device in devices() {
         let b = device.backend();
         if !device.capabilities().rasterizer || device.create_command_list().is_err() {
+            println!("skipped: {b:?}: no render passes");
+            clean(&device);
             continue;
         }
         let s = supported!(device, device.create_sampler(SamplerDesc { compare: Some(CompareOp::LessEqual), ..Default::default() }));

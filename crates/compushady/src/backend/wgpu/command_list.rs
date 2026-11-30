@@ -74,7 +74,7 @@ impl WgpuCommandList {
             match &w.kind {
                 Kind::Texture { texture, .. } if w.info.slices() > 1 => Ok(texture.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_mip_level: w.view_of.as_ref().map_or(0, |(m, _)| *m),
+                    base_mip_level: w.view_of.as_ref().map_or(0, |(v, _)| v.mips.start),
                     mip_level_count: Some(1),
                     base_array_layer: 0,
                     array_layer_count: Some(1),

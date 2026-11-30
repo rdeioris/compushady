@@ -105,6 +105,26 @@ pub struct Capabilities {
     pub dual_source_blending: bool,
 }
 
+/// What a device can do with a format (spec §5). An unknown format has every field false.
+/// For planar formats the fields describe the plane views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FormatCaps {
+    /// SRV binding and `Load`.
+    pub sampled: bool,
+    /// Linear filtering.
+    pub filterable: bool,
+    /// UAV writes.
+    pub storage: bool,
+    /// UAV typed loads.
+    pub storage_read_write: bool,
+    /// Colour target.
+    pub render: bool,
+    pub blend: bool,
+    /// Depth target.
+    pub depth: bool,
+    pub copy: bool,
+}
+
 /// Limits of mesh pipelines (D3D12: the fixed values of the spec; Vulkan:
 /// `VkPhysicalDeviceMeshShaderPropertiesEXT`; Metal: the feature set tables).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

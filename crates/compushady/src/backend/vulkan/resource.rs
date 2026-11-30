@@ -131,7 +131,7 @@ pub struct VulkanResource {
     _heap: Option<Arc<dyn HeapImpl>>,
     /// Set on mip views: the level they show and the texture they view (kept alive; its
     /// image and memory are not destroyed with the view).
-    view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
+    view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
     /// Mip level 0 alone, for textures with mipmaps: storage images and framebuffer
     /// attachments need single-level views (null otherwise: `view` is single-level).
     level0: vk::ImageView,
@@ -474,7 +474,7 @@ impl VulkanResource {
 
     /// The mip level a view shows (0 for a texture itself).
     pub(crate) fn view_mip(&self) -> u32 {
-        self.view_of.as_ref().map_or(0, |(mip, _)| *mip)
+        self.view_of.as_ref().map_or(0, |(v, _)| v.mips.start)
     }
 
     /// The view for storage images and render targets: single-level (mip 0 of a texture
@@ -629,8 +629,8 @@ impl ResourceImpl for VulkanResource {
         }
     }
 
-    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
-        self.view_of.as_ref().map(|(mip, texture)| (texture, *mip))
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        self.view_of.as_ref().map(|(v, texture)| (texture, v))
     }
 
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
@@ -666,7 +666,7 @@ impl ResourceImpl for VulkanResource {
             },
             tiles: TileInfo::default(),
             _heap: None,
-            view_of: Some((mip, this.clone())),
+            view_of: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
             level0: vk::ImageView::null(),
         }))
     }

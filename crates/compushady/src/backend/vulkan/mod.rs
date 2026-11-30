@@ -22,7 +22,7 @@ use ash::vk;
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
-use crate::{Error, Result};
+use crate::{Error, Format, Result};
 
 pub(crate) use resource::{VulkanHeap, VulkanResource};
 
@@ -1044,6 +1044,9 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::new_texture(self.logical()?, desc, heap)?))
+    }
+    fn format_caps(&self, format: Format) -> FormatCaps {
+        crate::backend::legacy_caps(format)
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;

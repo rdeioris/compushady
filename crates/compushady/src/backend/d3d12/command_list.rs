@@ -295,7 +295,7 @@ impl D3d12CommandList {
                 if let Class::Decaying(r) = class(c.view.as_ref()) {
                     // Pass targets are single 2D subresources: mip `mip` of slice 0 (a baked
                     // array target of a one-shot draw too).
-                    let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
+                    let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
                     out.push(transition(&r.resource, mip, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 }
             }
@@ -306,7 +306,7 @@ impl D3d12CommandList {
         let mut rtvs = Vec::with_capacity(pass.color.len());
         for c in pass.color {
             let r = resource(c.view.as_ref())?;
-            let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
+            let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
             let handle = self.rtvs.alloc(&self.logical, &mut self.keep)?;
             let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: r.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
             if c.view.info().slices() > 1 {
@@ -330,7 +330,7 @@ impl D3d12CommandList {
         let mut dsv = None;
         if let Some(d) = &pass.depth {
             let r = resource(d.view.as_ref())?;
-            let mip = r.mip.as_ref().map_or(0, |(m, _)| *m);
+            let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
             let handle = self.dsvs.alloc(&self.logical, &mut self.keep)?;
             let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
             if d.view.info().slices() > 1 {

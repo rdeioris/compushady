@@ -506,7 +506,7 @@ pub struct WgpuResource {
     kind: Kind,
     info: ResourceInfo,
     /// Set on mip views: the level they show and the texture they view (kept alive).
-    view_of: Option<(u32, Arc<dyn ResourceImpl>)>,
+    view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
 }
 
 impl WgpuResource {
@@ -758,8 +758,8 @@ impl ResourceImpl for WgpuResource {
         matches!(&self.kind, Kind::Texture { texture, .. } if texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
     }
 
-    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, u32)> {
-        self.view_of.as_ref().map(|(mip, texture)| (texture, *mip))
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        self.view_of.as_ref().map(|(v, texture)| (texture, v))
     }
 
     fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
@@ -785,7 +785,7 @@ impl ResourceImpl for WgpuResource {
                 row_pitch: self.info.mip_row_pitch(mip, ROW_ALIGN),
                 heap_type: HeapType::Default,
             },
-            view_of: Some((mip, this.clone())),
+            view_of: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
         }))
     }
 
@@ -1509,7 +1509,7 @@ impl WgpuRasterizer {
                 .map(|layer| {
                     texture.create_view(&wgpu::TextureViewDescriptor {
                         dimension: Some(wgpu::TextureViewDimension::D2),
-                        base_mip_level: r.view_of.as_ref().map_or(0, |(m, _)| *m),
+                        base_mip_level: r.view_of.as_ref().map_or(0, |(v, _)| v.mips.start),
                         mip_level_count: Some(1),
                         base_array_layer: layer,
                         array_layer_count: Some(1),
@@ -1780,6 +1780,9 @@ impl DeviceImpl for WgpuDevice {
             return Err(Error::Unsupported("heaps on wgpu".into()));
         }
         Ok(Arc::new(WgpuResource::new_texture(self.gpu()?, desc)?))
+    }
+    fn format_caps(&self, format: Format) -> FormatCaps {
+        crate::backend::legacy_caps(format)
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;

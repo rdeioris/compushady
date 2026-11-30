@@ -244,6 +244,9 @@ impl DeviceImpl for MetalDevice {
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::MetalResource::new_texture(self.gpu.clone(), desc, heap)?))
     }
+    fn format_caps(&self, format: Format) -> FormatCaps {
+        crate::backend::legacy_caps(format)
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
