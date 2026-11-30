@@ -15,7 +15,7 @@ use objc2_metal::*;
 use super::{Gpu, mtl_format};
 use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
-use super::compute::{MetalBindingVersion, MetalSampler, Slots};
+use super::compute::{BoundSlots, MetalBindingVersion, MetalSampler, Slots};
 use super::resource::{MetalResource, is_untracked};
 use crate::backend::msl_graphics as slots;
 use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
@@ -34,7 +34,7 @@ pub struct MetalRasterizer {
     bias: DepthBias,
     rtv: Vec<Texture>,
     dsv: Option<Texture>,
-    resources: Mutex<Slots>,
+    resources: Mutex<BoundSlots>,
     samplers: Vec<Arc<dyn SamplerImpl>>,
     push_size: u32,
     wireframe: bool,
@@ -301,7 +301,7 @@ impl MetalRasterizer {
             bias: state.depth.bias,
             rtv,
             dsv,
-            resources: Mutex::new(resources),
+            resources: Mutex::new(BoundSlots::new(resources)),
             samplers: b.samplers.to_vec(),
             push_size: b.push_size,
             wireframe: desc.wireframe,
@@ -682,7 +682,7 @@ pub(crate) enum RenderOp<'a> {
 
 impl RasterizerImpl for MetalRasterizer {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        Arc::new(MetalBindingVersion { slots: self.resources.lock().unwrap().clone() })
+        self.resources.lock().unwrap().snapshot()
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
@@ -694,7 +694,7 @@ impl RasterizerImpl for MetalRasterizer {
         };
         check_slot(class, index as usize, resource, self.bindless)?;
         let mut resources = self.resources.lock().unwrap();
-        let list = &mut resources[class];
+        let list = &mut resources.slots_mut()[class];
         if index as usize >= list.len() {
             list.resize(index as usize + 1, None);
         }

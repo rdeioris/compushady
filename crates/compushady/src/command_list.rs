@@ -10,7 +10,7 @@ use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
-use crate::tracker::{Access, Barrier, DeviceState, KeyMap, ListTracker, ResourceKey, Stages, State, Sub, Use};
+use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use};
 use crate::{
     BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
@@ -66,6 +66,9 @@ pub struct CommandList {
     heaps: Vec<DescriptorHeap>,
     /// Pipelines, binding versions, views and samplers, kept alive until the work completes.
     keep: Vec<Keep>,
+    /// The addresses of what `keep` holds: each object is kept once, however many operations use
+    /// it. Kept objects stay alive, so an address cannot come back as another object.
+    kept: KeySet<usize>,
     /// A backend call failed while recording: the backend list and the tracker may disagree,
     /// so nothing more can be recorded or submitted.
     poisoned: bool,
@@ -97,7 +100,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -221,7 +224,9 @@ impl CommandList {
         let (target, sub) = match r.view_of() {
             Some((parent, mip)) => {
                 // The view itself is what the backend binds: keep it too.
-                self.keep.push(keep(r.clone()));
+                if self.kept.insert(Arc::as_ptr(r) as *const () as usize) {
+                    self.keep.push(keep(r.clone()));
+                }
                 (parent.clone(), Sub::Mip(mip))
             }
             None => (r.clone(), Sub::Whole),
@@ -285,18 +290,22 @@ impl CommandList {
     /// Keep a recorded pipeline alive and remember its heap.
     fn hold<T: ?Sized + Send + Sync + 'static>(&mut self, pipeline: &Arc<T>, bindings: Option<RecordedBindings>, samplers: &[Arc<dyn SamplerImpl>], heap: Option<&DescriptorHeap>) {
         // An operation repeating the last pipeline (its samplers are the pipeline's) or the last
-        // binding version needs nothing more kept for it.
+        // binding version needs nothing more kept for it; others are kept once (`kept`).
         let p = Arc::as_ptr(pipeline) as *const () as usize;
         if p != self.last_pipeline {
             self.last_pipeline = p;
-            self.keep.push(keep(pipeline.clone()));
-            self.keep.extend(samplers.iter().map(|s| keep(s.clone())));
+            if self.kept.insert(p) {
+                self.keep.push(keep(pipeline.clone()));
+                self.keep.extend(samplers.iter().map(|s| keep(s.clone())));
+            }
         }
         if let Some(b) = bindings {
             let v = Arc::as_ptr(&b) as *const () as usize;
             if v != self.last_bindings {
                 self.last_bindings = v;
-                self.keep.push(b);
+                if self.kept.insert(v) {
+                    self.keep.push(b);
+                }
             }
         }
         if let Some(h) = heap

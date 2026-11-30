@@ -61,11 +61,36 @@ const MAX_TEXTURES: usize = 128;
 
 pub(crate) type Slots = [Vec<Option<Arc<dyn ResourceImpl>>>; 3];
 
+/// A pipeline's slots and the version last recorded from them: commands recorded between two
+/// binds share one version instead of a copy each.
+pub(crate) struct BoundSlots {
+    slots: Slots,
+    version: Option<Arc<MetalBindingVersion>>,
+}
+
+impl BoundSlots {
+    pub fn new(slots: Slots) -> Self {
+        Self { slots, version: None }
+    }
+
+    /// The version of the slots as they are now.
+    pub fn snapshot(&mut self) -> Arc<MetalBindingVersion> {
+        let slots = &self.slots;
+        self.version.get_or_insert_with(|| Arc::new(MetalBindingVersion { slots: slots.clone() })).clone()
+    }
+
+    /// The slots, to change: later snapshots take a new version.
+    pub fn slots_mut(&mut self) -> &mut Slots {
+        self.version = None;
+        &mut self.slots
+    }
+}
+
 pub struct MetalCompute {
     gpu: Arc<Gpu>,
     pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     threads: MTLSize,
-    resources: Mutex<Slots>,
+    resources: Mutex<BoundSlots>,
     samplers: Vec<Arc<dyn SamplerImpl>>,
     push_size: u32,
     bindless: u32,
@@ -128,7 +153,7 @@ impl MetalCompute {
             gpu,
             pipeline,
             threads: MTLSize { width: x as usize, height: y as usize, depth: z as usize },
-            resources: Mutex::new(resources),
+            resources: Mutex::new(BoundSlots::new(resources)),
             samplers: desc.samplers.to_vec(),
             push_size: desc.push_size,
             bindless,
@@ -276,7 +301,7 @@ impl MetalBindingVersion {
 
 impl ComputeImpl for MetalCompute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
-        Arc::new(MetalBindingVersion { slots: self.resources.lock().unwrap().clone() })
+        self.resources.lock().unwrap().snapshot()
     }
 
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
@@ -288,7 +313,7 @@ impl ComputeImpl for MetalCompute {
         };
         let r = as_metal(resource)?;
         let mut resources = self.resources.lock().unwrap();
-        let list = &mut resources[slot];
+        let list = &mut resources.slots_mut()[slot];
         if index as usize >= list.len() {
             return Err(Error::Value(format!("Invalid bind index {index} (max: {})", list.len() as i64 - 1)));
         }
