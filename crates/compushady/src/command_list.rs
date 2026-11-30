@@ -69,9 +69,11 @@ pub struct CommandList {
     /// A backend call failed while recording: the backend list and the tracker may disagree,
     /// so nothing more can be recorded or submitted.
     poisoned: bool,
-    /// The pipeline and binding version `hold` kept last (by address): repeating them keeps
-    /// nothing new.
-    last_held: (usize, usize),
+    /// The pipeline and the binding version `hold` kept last (by address, 0 for none): an
+    /// operation repeating either keeps nothing new for it. Both stay in `keep`, so an address
+    /// cannot be reused by another object while the list lives.
+    last_pipeline: usize,
+    last_bindings: usize,
     /// The render pass between `begin_render` and `end_render`.
     pass: Option<OpenPass>,
 }
@@ -88,7 +90,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_held: (0, 0), pass: None })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_pipeline: 0, last_bindings: 0, pass: None })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -246,16 +248,20 @@ impl CommandList {
 
     /// Keep a recorded pipeline alive and remember its heap.
     fn hold<T: ?Sized + Send + Sync + 'static>(&mut self, pipeline: &Arc<T>, bindings: Option<RecordedBindings>, samplers: &[Arc<dyn SamplerImpl>], heap: Option<&DescriptorHeap>) {
-        let held = (Arc::as_ptr(pipeline) as *const () as usize, bindings.as_ref().map_or(0, |b| Arc::as_ptr(b) as *const () as usize));
-        // Operations repeating the last pipeline and binding version (its samplers are the
-        // pipeline's) need nothing more kept.
-        if held != self.last_held || held.1 == 0 {
-            self.last_held = held;
+        // An operation repeating the last pipeline (its samplers are the pipeline's) or the last
+        // binding version needs nothing more kept for it.
+        let p = Arc::as_ptr(pipeline) as *const () as usize;
+        if p != self.last_pipeline {
+            self.last_pipeline = p;
             self.keep.push(keep(pipeline.clone()));
-            if let Some(b) = bindings {
-                self.keep.push(Arc::new(b));
-            }
             self.keep.extend(samplers.iter().map(|s| keep(s.clone())));
+        }
+        if let Some(b) = bindings {
+            let v = Arc::as_ptr(&b) as *const () as usize;
+            if v != self.last_bindings {
+                self.last_bindings = v;
+                self.keep.push(b);
+            }
         }
         if let Some(h) = heap
             && !self.heaps.iter().any(|known| Arc::ptr_eq(&known.inner, &h.inner))
