@@ -8,7 +8,7 @@ use windows::Win32::Foundation::RECT;
 use windows::core::{IUnknown, Interface};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_LINESTRIP, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::raytracing::D3d12AccelerationStructure;
 use super::resource::D3d12Resource;
@@ -532,10 +532,9 @@ impl D3d12Compute {
                 return Err(Error::Value(format!("{f} render targets cannot blend")));
             }
         }
-        // The only depth format is D32_FLOAT (depth textures are R32_TYPELESS).
+        // Depth textures are typeless; their targets use the DSV format of their depth format.
         let dsv_format = match state.dsv_format {
-            Some(f) if f.is_depth() => DXGI_FORMAT_D32_FLOAT,
-            Some(f) => return Err(Error::Value(format!("{} cannot be a depth target", name(f)))),
+            Some(f) => super::dsv_format(f).ok_or_else(|| Error::Value(format!("{} cannot be a depth target", name(f))))?,
             None => DXGI_FORMAT_UNKNOWN,
         };
         let has_depth = state.dsv_format.is_some();
@@ -568,30 +567,17 @@ impl D3d12Compute {
             height,
             topology: ia_topology,
         };
+        // Baked targets: the view's first mip over all of its slices (a whole array texture is
+        // cleared on every slice), in the view's format.
         for (r, handle) in rtv.iter().zip(graphics.rtv_handles(&logical)) {
-            if r.info().texture.is_some_and(|t| t.format.is_depth()) {
+            if r.texture_format().is_some_and(|f| f.is_depth()) {
                 return Err(Error::Value("depth textures cannot be render targets".into()));
             }
-            let view = r.texture_rtv_desc();
-            unsafe { d.CreateRenderTargetView(&r.resource, view.as_ref().map(|v| v as *const _), handle) };
+            let view = r.texture_rtv_desc(false).ok_or_else(|| Error::Value("render targets are textures".into()))?;
+            unsafe { d.CreateRenderTargetView(&r.resource, Some(&view), handle) };
         }
         if let (Some(r), Some(handle)) = (dsv, graphics.dsv_handle()) {
-            let t = r.info().texture.unwrap();
-            let view = if t.slices > 1 {
-                D3D12_DEPTH_STENCIL_VIEW_DESC {
-                    Format: DXGI_FORMAT_D32_FLOAT,
-                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
-                    Flags: D3D12_DSV_FLAG_NONE,
-                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: t.slices } },
-                }
-            } else {
-                D3D12_DEPTH_STENCIL_VIEW_DESC {
-                    Format: DXGI_FORMAT_D32_FLOAT,
-                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-                    Flags: D3D12_DSV_FLAG_NONE,
-                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
-                }
-            };
+            let view = r.texture_dsv_desc(false).ok_or_else(|| Error::Value("depth targets are depth textures".into()))?;
             unsafe { d.CreateDepthStencilView(&r.resource, Some(&view), handle) };
         }
         let wireframe = desc.wireframe;
@@ -1279,29 +1265,11 @@ pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resou
                         };
                         d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
                     }
-                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
-                        // Typeless (R32) depth texture: read as R32_FLOAT.
-                        let t = r.info().texture.unwrap();
-                        let desc = if t.slices > 1 {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT_R32_FLOAT,
-                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: t.slices, ..Default::default() } },
-                            }
-                        } else {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT_R32_FLOAT,
-                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-                            }
-                        };
-                        d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
-                    }
                     None => {
-                        let view = r.texture_srv_desc();
-                        d.CreateShaderResourceView(&r.resource, view.as_ref().map(|v| v as *const _), handle)
+                        // Mips, slices and plane of the view (or the whole texture); depth reads
+                        // through its depth-plane format.
+                        let view = r.texture_srv_desc().ok_or_else(|| Error::Value("this texture binds one plane at a time: bind a plane view".into()))?;
+                        d.CreateShaderResourceView(&r.resource, Some(&view), handle)
                     }
                 },
                 BindingClass::Uav => match buffer {
@@ -1322,12 +1290,12 @@ pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resou
                         };
                         d.CreateUnorderedAccessView(&r.resource, None, Some(&desc), handle);
                     }
-                    None if r.info().texture.is_some_and(|t| t.format.is_depth()) => {
+                    None if r.texture_format().is_some_and(|f| f.is_depth()) => {
                         return Err(Error::Value("depth textures cannot be UAVs".into()));
                     }
                     None => {
-                        let view = r.texture_uav_desc();
-                        d.CreateUnorderedAccessView(&r.resource, None, view.as_ref().map(|v| v as *const _), handle)
+                        let view = r.texture_uav_desc().ok_or_else(|| Error::Value("this texture binds one plane at a time: bind a plane view".into()))?;
+                        d.CreateUnorderedAccessView(&r.resource, None, Some(&view), handle)
                     }
                 },
                 BindingClass::Sampler => unreachable!(),

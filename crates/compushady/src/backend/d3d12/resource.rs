@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-use super::{Logical, dxgi_format, hr, plane_srv_format, typeless};
+use super::{Logical, dsv_format, dxgi_format, hr, plane_srv_format, typeless};
 use crate::backend::{FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, TileInfo, TileMappingImpl};
 use crate::copy::ResolvedCopy;
+use crate::view::{ResolvedView, ViewDesc};
 use crate::types::*;
 use crate::{Error, Format, Plane, Result};
 
@@ -59,6 +60,10 @@ impl HeapImpl for D3d12Heap {
     }
 }
 
+/// `D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 4, 4, 5)`: G into R, then 0, 0, 1 (stencil
+/// SRVs hold stencil in `.g`; every backend reads it in `.r`).
+const STENCIL_TO_R: u32 = 6945;
+
 pub struct D3d12Resource {
     pub(crate) logical: Arc<Logical>,
     pub(crate) resource: ID3D12Resource,
@@ -71,12 +76,10 @@ pub struct D3d12Resource {
     pub(crate) explicit_states: bool,
     /// Created with ALLOW_UNORDERED_ACCESS (UAV barriers apply to it).
     pub(crate) uav: bool,
-    /// The resource is typeless (`mutable_format`, depth): every view names `format`.
-    typeless: bool,
     /// Heaps this resource is (partially) placed in, kept alive.
     heaps: Mutex<Vec<Arc<dyn HeapImpl>>>,
-    /// Set on mip views: the level they show (and the texture they view, kept alive).
-    pub(crate) mip: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
+    /// Set on views: what they show (and the texture they view, kept alive).
+    pub(crate) view: Option<(ResolvedView, Arc<dyn ResourceImpl>)>,
 }
 
 unsafe impl Send for D3d12Resource {}
@@ -104,9 +107,8 @@ pub(crate) fn format_support(logical: &Logical, format: DXGI_FORMAT) -> (i32, i3
 /// SRV format; NV12 reports what both of its plane views can do (spec §5.1).
 pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
     let Some(dxgi) = dxgi_format(format) else { return FormatCaps::default() };
-    // Staged (plan Tasks 7–18): NV12 waits for plane views and copies, depth-stencil for the
-    // stencil clear.
-    if format.is_planar() || format.has_stencil() {
+    // Staged (plan Task 12): depth-stencil waits for the stencil clear.
+    if format.has_stencil() {
         return FormatCaps::default();
     }
     let (s1, s2) = format_support(logical, dxgi);
@@ -116,7 +118,8 @@ pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
     if format.is_planar() {
         let (y, uv) = (single_caps(logical, Format::R8_UNORM), single_caps(logical, Format::R8G8_UNORM));
         let sampled = y.sampled && uv.sampled;
-        let storage = y.storage && uv.storage;
+        // UAVs of the planes need the resource to allow them, which NV12's own support gates.
+        let storage = y.storage && uv.storage && s1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
         return FormatCaps {
             sampled,
             filterable: sampled && y.filterable && uv.filterable,
@@ -258,12 +261,11 @@ impl D3d12Resource {
             tiles,
             explicit_states: false,
             uav: desc.heap_type == HeapType::Default,
-            typeless: false,
             format,
             resource,
             logical,
             heaps: Mutex::new(heaps),
-            mip: None,
+            view: None,
         })
     }
 
@@ -359,7 +361,8 @@ impl D3d12Resource {
             (footprint.Footprint.RowPitch, total)
         } else {
             let (row_pitch, size) = crate::layout::mip0_layout(desc, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-            debug_assert_eq!(footprint.Footprint.RowPitch, row_pitch, "{:?}: mip 0 row pitch", desc.format);
+            // Planar (NV12) footprints come with 512-byte rows; copies use the core's 256.
+            debug_assert!(footprint.Footprint.RowPitch == row_pitch || desc.format.is_planar(), "{:?}: mip 0 row pitch {} (the core's {row_pitch})", desc.format, footprint.Footprint.RowPitch);
             (row_pitch, size)
         };
         Ok(Self {
@@ -368,12 +371,11 @@ impl D3d12Resource {
             tiles,
             explicit_states,
             uav: flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-            typeless: resource_format != format,
             format,
             resource,
             logical,
             heaps: Mutex::new(heaps),
-            mip: None,
+            view: None,
         })
     }
 
@@ -381,7 +383,7 @@ impl D3d12Resource {
         self.info.buffer.is_some()
     }
 
-    /// Copy layout of subresource `sub` (mip + slice * mips).
+    /// Copy layout of subresource `sub` (D3D12's index, see `subresource`).
     fn subresource_footprint(&self, sub: u32) -> D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
         let desc = unsafe { self.resource.GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -389,104 +391,172 @@ impl D3d12Resource {
         footprint
     }
 
-    /// The row pitch the core's layout gives `mip` (debug checks of the copy footprints).
-    fn copy_row_pitch(&self, mip: u32) -> Option<u32> {
-        crate::layout::plane_layout(&self.info.texture?, mip, Plane::All, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT).ok().map(|l| l.row_pitch)
+    /// The row pitch the core's layout gives `mip` of `plane` (debug checks of the copy footprints).
+    fn copy_row_pitch(&self, mip: u32, plane: Plane) -> Option<u32> {
+        crate::layout::plane_layout(&self.info.texture?, mip, plane, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT).ok().map(|l| l.row_pitch)
     }
 
-    pub(crate) fn subresource(&self, slice: u32, mip: u32) -> u32 {
-        mip + slice * self.info.mips()
+    /// D3D12's subresource index of `mip`, `slice` and plane slice `plane` of this texture.
+    pub(crate) fn subresource(&self, mip: u32, slice: u32, plane: u32) -> u32 {
+        crate::tracker::subresource(mip, slice, plane, self.info.mips(), self.info.slices())
     }
 
-    /// (most detailed mip, mip count) a shader view of this resource shows.
-    fn view_mips(&self) -> (u32, u32) {
-        match &self.mip {
-            Some((v, _)) => (v.mips.start, 1),
-            None => (0, self.info.mips()),
+    /// The plane slice of `plane` (0 for single-plane formats).
+    fn plane_index(&self, plane: Plane) -> u32 {
+        self.info.texture.and_then(|t| t.format.resolve_plane(plane).ok()).map_or(0, |(i, _)| i)
+    }
+
+    /// The texture this resource shows: the viewed texture's desc for a view.
+    fn texture_desc(&self) -> Option<TextureDesc> {
+        match &self.view {
+            Some((_, parent)) => parent.info().texture,
+            None => self.info.texture,
         }
     }
 
-    /// SRV of a texture: `None` lets D3D12 view the whole resource (all mips and slices).
+    /// The format of the texture (of the viewed texture for a view): what depth rules read.
+    pub(crate) fn texture_format(&self) -> Option<Format> {
+        self.texture_desc().map(|t| t.format)
+    }
+
+    /// What a descriptor of this resource shows: the view, or the whole texture
+    /// (`ViewDesc::new()`). `None` for buffers and for a whole NV12 texture.
+    fn resolved(&self) -> Option<(TextureDesc, ResolvedView)> {
+        let t = self.texture_desc()?;
+        match &self.view {
+            Some((v, _)) => Some((t, v.clone())),
+            None => crate::view::resolve_view(&t, &ViewDesc::new()).ok().map(|v| (t, v)),
+        }
+    }
+
+    /// SRV and UAV dimensions: an array view, or a view of one later slice (D3D12's non-array
+    /// descriptors show slice 0 only).
+    fn shader_array(t: &TextureDesc, v: &ResolvedView) -> bool {
+        t.dimension != TextureDimension::D3 && (v.array || v.slices.start > 0)
+    }
+
+    /// SRV of a texture (or view): its mips, slices and plane, in `format`. Stencil-plane views
+    /// read stencil in `.r` (G into R, then 0, 0, 1).
     pub(crate) fn texture_srv_desc(&self) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
-        let t = self.info.texture?;
-        if self.mip.is_none() && !self.typeless {
-            return None;
-        }
-        let (most_detailed, levels) = self.view_mips();
-        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: self.format, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
-        match (t.dimension, t.slices > 1) {
+        let (t, v) = self.resolved()?;
+        let (mip, levels, first, size, plane) = (v.mips.start, v.mips.len() as u32, v.slices.start, v.slices.len() as u32, v.plane_index);
+        let mapping = if v.plane == Plane::Stencil { STENCIL_TO_R } else { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: self.format, Shader4ComponentMapping: mapping, ..Default::default() };
+        match (t.dimension, Self::shader_array(&t, &v)) {
             (TextureDimension::D1, false) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-                desc.Anonymous.Texture1D = D3D12_TEX1D_SRV { MostDetailedMip: most_detailed, MipLevels: levels, ..Default::default() };
+                desc.Anonymous.Texture1D = D3D12_TEX1D_SRV { MostDetailedMip: mip, MipLevels: levels, ResourceMinLODClamp: 0.0 };
             }
             (TextureDimension::D1, true) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
-                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: most_detailed, MipLevels: levels, ArraySize: t.slices, ..Default::default() };
+                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: mip, MipLevels: levels, FirstArraySlice: first, ArraySize: size, ResourceMinLODClamp: 0.0 };
             }
             (TextureDimension::D2, false) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                desc.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: most_detailed, MipLevels: levels, ..Default::default() };
+                desc.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: mip, MipLevels: levels, PlaneSlice: plane, ResourceMinLODClamp: 0.0 };
             }
             (TextureDimension::D2, true) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: most_detailed, MipLevels: levels, ArraySize: t.slices, ..Default::default() };
+                desc.Anonymous.Texture2DArray =
+                    D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: mip, MipLevels: levels, FirstArraySlice: first, ArraySize: size, PlaneSlice: plane, ResourceMinLODClamp: 0.0 };
             }
             (TextureDimension::D3, _) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-                desc.Anonymous.Texture3D = D3D12_TEX3D_SRV { MostDetailedMip: most_detailed, MipLevels: levels, ..Default::default() };
+                desc.Anonymous.Texture3D = D3D12_TEX3D_SRV { MostDetailedMip: mip, MipLevels: levels, ResourceMinLODClamp: 0.0 };
             }
         }
         Some(desc)
     }
 
-    /// UAV of a texture: `None` lets D3D12 view mip 0 of the whole resource.
+    /// UAV of a texture (or view): its first mip, its slices and plane, in `format`.
     pub(crate) fn texture_uav_desc(&self) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-        let t = self.info.texture?;
-        let (mip, _) = self.view_mips();
-        if self.mip.is_none() && !self.typeless {
-            return None;
-        }
+        let (t, v) = self.resolved()?;
+        let (mip, first, size, plane) = (v.mips.start, v.slices.start, v.slices.len() as u32, v.plane_index);
         let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: self.format, ..Default::default() };
-        match (t.dimension, t.slices > 1) {
+        match (t.dimension, Self::shader_array(&t, &v)) {
             (TextureDimension::D1, false) => {
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
                 desc.Anonymous.Texture1D = D3D12_TEX1D_UAV { MipSlice: mip };
             }
             (TextureDimension::D1, true) => {
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
-                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: 0, ArraySize: t.slices };
+                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: first, ArraySize: size };
             }
             (TextureDimension::D2, false) => {
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 };
+                desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: plane };
             }
             (TextureDimension::D2, true) => {
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: 0, ArraySize: t.slices, PlaneSlice: 0 };
+                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: first, ArraySize: size, PlaneSlice: plane };
             }
             (TextureDimension::D3, _) => {
-                let depth = t.mip_extent(mip)[2];
                 desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-                desc.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: mip, FirstWSlice: 0, WSize: depth };
+                desc.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: mip, FirstWSlice: 0, WSize: t.mip_extent(mip)[2] };
             }
         }
         Some(desc)
     }
 
-    /// RTV of a 2D texture: `None` lets D3D12 view mip 0 of the whole resource.
-    pub(crate) fn texture_rtv_desc(&self) -> Option<D3D12_RENDER_TARGET_VIEW_DESC> {
-        let t = self.info.texture?;
-        let (mip, _) = self.view_mips();
-        if self.mip.is_none() && !self.typeless {
-            return None;
-        }
+    /// (mip, first slice, slice count) of a target view: the view's first mip and its slices,
+    /// or only its first slice (`one_slice`: a pass draws into one).
+    fn target_range(v: &ResolvedView, one_slice: bool) -> (u32, u32, u32) {
+        (v.mips.start, v.slices.start, if one_slice { 1 } else { v.slices.len() as u32 })
+    }
+
+    /// RTV of a texture (or view) in `format`: its first mip, and its slices or only the first.
+    pub(crate) fn texture_rtv_desc(&self, one_slice: bool) -> Option<D3D12_RENDER_TARGET_VIEW_DESC> {
+        let (t, v) = self.resolved()?;
+        let (mip, first, size) = Self::target_range(&v, one_slice);
         let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ..Default::default() };
-        if t.slices > 1 {
-            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: 0, ArraySize: t.slices, PlaneSlice: 0 };
-        } else {
-            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+        match (t.dimension, t.slices > 1) {
+            (TextureDimension::D1, false) => {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+                desc.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
+            }
+            (TextureDimension::D1, true) => {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: first, ArraySize: size };
+            }
+            (TextureDimension::D2, false) => {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+            }
+            (TextureDimension::D2, true) => {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: first, ArraySize: size, PlaneSlice: 0 };
+            }
+            (TextureDimension::D3, _) => {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                desc.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+            }
+        }
+        Some(desc)
+    }
+
+    /// DSV of a depth texture (or view) in `dsv_format`: its first mip, and its slices or only
+    /// the first.
+    pub(crate) fn texture_dsv_desc(&self, one_slice: bool) -> Option<D3D12_DEPTH_STENCIL_VIEW_DESC> {
+        let (t, v) = self.resolved()?;
+        let (mip, first, size) = Self::target_range(&v, one_slice);
+        let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: dsv_format(t.format)?, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
+        match (t.dimension, t.slices > 1) {
+            (TextureDimension::D1, false) => {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
+                desc.Anonymous.Texture1D = D3D12_TEX1D_DSV { MipSlice: mip };
+            }
+            (TextureDimension::D1, true) => {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: first, ArraySize: size };
+            }
+            (_, false) => {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: mip };
+            }
+            (_, true) => {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: first, ArraySize: size };
+            }
         }
         Some(desc)
     }
@@ -536,7 +606,7 @@ impl ResourceImpl for D3d12Resource {
     }
 
     fn is_view(&self) -> bool {
-        self.mip.is_some()
+        self.view.is_some()
     }
 
     fn can_be_target(&self) -> bool {
@@ -545,32 +615,31 @@ impl ResourceImpl for D3d12Resource {
     }
 
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
-        self.mip.as_ref().map(|(v, texture)| (texture, v))
+        self.view.as_ref().map(|(v, texture)| (texture, v))
     }
 
-    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
-        let t = self.info.texture.ok_or_else(|| Error::Value("mip views are views of textures".into()))?;
-        let [width, height, depth] = t.mip_extent(mip);
-        let footprint = self.subresource_footprint(self.subresource(0, mip));
+    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        let t = self.info.texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
+        let info = crate::view::view_info(&self.info, v, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let footprint = self.subresource_footprint(self.subresource(v.mips.start, v.slices.start, v.plane_index));
+        // The format its descriptors use: the plane's SRV format for plane (and depth) views.
+        let format = if v.plane != Plane::All || t.format.is_depth() {
+            plane_srv_format(t.format, if v.plane == Plane::All { Plane::Depth } else { v.plane })
+        } else {
+            dxgi_format(v.format)
+        };
+        let format = format.ok_or_else(|| Error::Value(format!("{:?} has no D3D12 view format", v.format)))?;
         Ok(Arc::new(D3d12Resource {
             logical: self.logical.clone(),
             resource: self.resource.clone(),
-            format: self.format,
+            format,
             footprint,
-            info: ResourceInfo {
-                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
-                buffer: None,
-                size: self.info.mip_size(mip, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT),
-                heap_size: 0,
-                row_pitch: footprint.Footprint.RowPitch,
-                heap_type: HeapType::Default,
-            },
+            info,
             tiles: TileInfo::default(),
             explicit_states: self.explicit_states,
             uav: self.uav,
-            typeless: self.typeless,
             heaps: Mutex::new(Vec::new()),
-            mip: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
+            view: Some((v.clone(), this.clone())),
         }))
     }
 
@@ -638,64 +707,53 @@ impl ResourceImpl for D3d12Resource {
 }
 
 impl D3d12Resource {
-    /// Record a validated copy to `dst` (both in the copy states already).
+    /// The copy location and placed footprint of `mip`, `slice` and `plane` of this texture.
+    /// GetCopyableFootprints is block- and plane-aware: rows of blocks, texels rounded to the
+    /// block, the plane's own size and format (D24S8: 4 bytes per depth texel, 1 per stencil).
+    fn copy_subresource(&self, mip: u32, slice: u32, plane: Plane) -> (u32, D3D12_SUBRESOURCE_FOOTPRINT) {
+        let sub = self.subresource(mip, slice, self.plane_index(plane));
+        let mut footprint = if sub == 0 { self.footprint.Footprint } else { self.subresource_footprint(sub).Footprint };
+        let pitch = self.copy_row_pitch(mip, plane).expect("copies of textures");
+        // Planar footprints come with 512-byte rows; the buffer holds the core's layout (rows of 256).
+        let planar = self.info.texture.is_some_and(|t| t.format.is_planar());
+        debug_assert!(footprint.RowPitch == pitch || planar, "the core's layout of mip {mip}, {plane:?}: row pitch {pitch} ({} given)", footprint.RowPitch);
+        footprint.RowPitch = pitch;
+        (sub, footprint)
+    }
+
+    /// Record a validated copy to `dst` (both in the copy states already). The core never
+    /// passes `Plane::All` for a multi-plane texture.
     pub(crate) unsafe fn record_copy(&self, list: &ID3D12GraphicsCommandList, dst: &D3d12Resource, copy: ResolvedCopy) {
+        let index = |resource: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: weak(resource),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        let placed = |resource: &ID3D12Resource, offset: u64, footprint: D3D12_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: weak(resource),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, Footprint: footprint } },
+        };
         unsafe {
             match copy {
                 ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } => {
                     list.CopyBufferRegion(&dst.resource, dst_offset, &self.resource, src_offset, size);
                 }
                 ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane } => {
-                    debug_assert_eq!(dst_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
-                    let sub = dst.subresource(dst_slice, dst_mip);
-                    // GetCopyableFootprints is block-aware: rows of blocks, texels rounded to the block.
-                    let footprint = if sub == dst_slice && dst_mip == 0 { dst.footprint.Footprint } else { dst.subresource_footprint(sub).Footprint };
-                    debug_assert_eq!(Some(footprint.RowPitch), dst.copy_row_pitch(dst_mip), "the core's layout of mip {dst_mip}");
-                    let src = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: weak(&self.resource),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: src_offset, Footprint: footprint } },
-                    };
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: weak(&dst.resource),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-                    };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &src, None);
+                    let (sub, footprint) = dst.copy_subresource(dst_mip, dst_slice, dst_plane);
+                    list.CopyTextureRegion(&index(&dst.resource, sub), 0, 0, 0, &placed(&self.resource, src_offset, footprint), None);
                 }
                 ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane } => {
-                    debug_assert_eq!(src_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
-                    let sub = self.subresource(src_slice, src_mip);
-                    let footprint = if src_mip == 0 { self.footprint.Footprint } else { self.subresource_footprint(sub).Footprint };
-                    debug_assert_eq!(Some(footprint.RowPitch), self.copy_row_pitch(src_mip), "the core's layout of mip {src_mip}");
-                    let src = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: weak(&self.resource),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-                    };
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: weak(&dst.resource),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: dst_offset, Footprint: footprint } },
-                    };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &src, None);
+                    let (sub, footprint) = self.copy_subresource(src_mip, src_slice, src_plane);
+                    list.CopyTextureRegion(&placed(&dst.resource, dst_offset, footprint), 0, 0, 0, &index(&self.resource, sub), None);
                 }
                 ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane } => {
-                    debug_assert!(src_plane == crate::Plane::All && dst_plane == crate::Plane::All, "check_plane_copy refuses plane copies");
-                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: weak(&self.resource),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: self.subresource(src_slice, src_mip) },
-                    };
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: weak(&dst.resource),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst.subresource(dst_slice, dst_mip) },
-                    };
-                    // The box is in texels. The core keeps it block-aligned or ending at the mip
-                    // edge; D3D12 wants the edge of a block-compressed mip at its physical size,
-                    // rounded up to the block.
-                    let (bw, bh) = self.info.texture.map_or((1, 1), |t| t.format.block_extent());
+                    let from = index(&self.resource, self.subresource(src_mip, src_slice, self.plane_index(src_plane)));
+                    let to = index(&dst.resource, dst.subresource(dst_mip, dst_slice, dst.plane_index(dst_plane)));
+                    // The box is in texels of the plane. The core keeps it block-aligned or
+                    // ending at the mip edge; D3D12 wants the edge of a block-compressed mip at
+                    // its physical size, rounded up to the block.
+                    let (bw, bh) = self.info.texture.map_or((1, 1), |t| t.format.resolve_plane(src_plane).map_or(t.format, |(_, p)| p.format).block_extent());
                     let b = D3D12_BOX {
                         left: src[0],
                         top: src[1],

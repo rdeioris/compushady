@@ -255,6 +255,31 @@ fn partial_and_misaligned_copies() {
     }
 }
 
+/// Texture-to-texture copies of the tail mips of a block-compressed texture (2x2 and 1x1
+/// texels, smaller than the block): each copies its whole block.
+#[test]
+fn tail_mip_texture_copies() {
+    for device in devices() {
+        let b = device.backend();
+        let Some(format) = [Format::BC7_UNORM, Format::BC1_UNORM].into_iter().find(|f| device.format_caps(*f).copy) else {
+            lacks(&device, Format::BC1_UNORM, |c| c.copy);
+            clean(&device);
+            continue;
+        };
+        let src = device.create_texture(TextureDesc::d2(16, 16, format).with_mips(5)).unwrap();
+        let dst = device.create_texture(TextureDesc::d2(16, 16, format).with_mips(5)).unwrap();
+        for mip in [3, 4] {
+            let l = src.plane_layout(mip, Plane::All).unwrap();
+            let data: Vec<u8> = (0..l.blocks_wide * l.blocks_high * l.block_size).map(|i| (i * 13 + mip * 7 + 1) as u8).collect();
+            upload(&device, &src, mip, Plane::All, &data);
+            upload(&device, &dst, mip, Plane::All, &vec![0; data.len()]);
+            src.copy_to(&dst, &CopyRegion { src_mip: mip, dst_mip: mip, ..Default::default() }).unwrap();
+            assert_eq!(download(&device, &dst, mip, Plane::All), data, "{b:?} {format:?} mip {mip}");
+        }
+        clean(&device);
+    }
+}
+
 #[test]
 fn packed_floats() {
     if no_dxc() {

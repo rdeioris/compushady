@@ -41,7 +41,6 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
 use windows::core::{IUnknown, Interface};
 
 use super::compute::{Bound, D3d12BindingVersion, D3d12Compute};
@@ -303,17 +302,11 @@ impl D3d12CommandList {
         let mut rtvs = Vec::with_capacity(pass.color.len());
         for c in pass.color {
             let r = resource(c.view.as_ref())?;
-            let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
             let sub = target_subresource(c.view);
             let handle = self.rtvs.alloc(&self.logical, &mut self.keep)?;
-            let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: r.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
-            if c.view.info().slices() > 1 {
-                // A baked array target of a one-shot draw: slice 0.
-                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: 0 };
-            } else {
-                desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
-            }
+            // The view's mip and first slice (slice 0 of a baked array target of a one-shot
+            // draw), in the view's format: the subresource the barriers name.
+            let desc = r.texture_rtv_desc(true).ok_or_else(|| Error::Value("render targets are textures".into()))?;
             unsafe { device.CreateRenderTargetView(&r.resource, Some(&desc), handle) };
             rtvs.push(handle);
             match c.load {
@@ -328,16 +321,9 @@ impl D3d12CommandList {
         let mut dsv = None;
         if let Some(d) = &pass.depth {
             let r = resource(d.view.as_ref())?;
-            let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
             let sub = target_subresource(d.view);
             let handle = self.dsvs.alloc(&self.logical, &mut self.keep)?;
-            let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
-            if d.view.info().slices() > 1 {
-                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-                desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: 0, ArraySize: 1 };
-            } else {
-                desc.Anonymous.Texture2D = D3D12_TEX2D_DSV { MipSlice: mip };
-            }
+            let desc = r.texture_dsv_desc(true).ok_or_else(|| Error::Value("depth targets are depth textures".into()))?;
             unsafe { device.CreateDepthStencilView(&r.resource, Some(&desc), handle) };
             dsv = Some(handle);
             match d.load {

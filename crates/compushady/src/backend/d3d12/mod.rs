@@ -74,7 +74,6 @@ pub(crate) fn plane_srv_format(f: Format, plane: Plane) -> Option<DXGI_FORMAT> {
 }
 
 /// The DSV format of a depth texture.
-#[allow(dead_code)] // used by the depth-stencil views (plan Tasks 11 and 12)
 pub(crate) fn dsv_format(f: Format) -> Option<DXGI_FORMAT> {
     Some(DXGI_FORMAT(match f {
         Format::D32_FLOAT => 40,
@@ -500,13 +499,6 @@ impl D3d12Device {
 }
 
 impl DeviceImpl for D3d12Device {
-    /// Plane copies (depth-stencil, NV12) come with this backend's format task: refuse them until then.
-    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool) -> Result<()> {
-        if plane != crate::Plane::All {
-            return Err(Error::Unsupported("plane copies on this backend".into()));
-        }
-        Ok(())
-    }
     fn backend(&self) -> BackendKind {
         BackendKind::D3D12
     }

@@ -78,7 +78,7 @@ impl DescriptorHeapImpl for D3d12DescriptorHeap {
         let r = resource.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))?;
         if r.explicit_states && class != BindingClass::Cbv {
             // They need state transitions around every use, which heap pipelines cannot know.
-            return Err(Error::Unsupported("sparse and depth textures in a DescriptorHeap".into()));
+            return Err(Error::Unsupported("sparse, depth and planar (NV12) textures in a DescriptorHeap".into()));
         }
         if !Arc::ptr_eq(&r.logical, &self.logical) {
             return Err(Error::Value("the resource belongs to another device".into()));
