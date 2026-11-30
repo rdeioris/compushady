@@ -9,7 +9,7 @@ use super::{Gpu, mtl_format, storage_options};
 use crate::backend::{HeapImpl, ResourceImpl, ResourceInfo};
 use crate::copy::ResolvedCopy;
 use crate::types::*;
-use crate::{Error, Result};
+use crate::{Error, Format, Plane, Result};
 
 pub struct MetalHeap {
     pub(crate) gpu: Arc<Gpu>,
@@ -50,9 +50,11 @@ pub struct MetalResource {
     pub(crate) buffer: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     /// A texture, or the texture-buffer view of a typed buffer.
     pub(crate) texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    /// The chroma plane of an NV12 texture (`texture` holds the Y plane).
+    uv: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     info: ResourceInfo,
     _heap: Option<Arc<dyn HeapImpl>>,
-    /// Set on mip views: the level they show and the texture they view (kept alive).
+    /// Set on views: what they show and the texture they view (kept alive).
     view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
     /// Placed in a heap: Metal does not track its hazards (see `is_untracked`).
     untracked: bool,
@@ -73,14 +75,23 @@ fn origin(o: [u32; 3]) -> MTLOrigin {
     MTLOrigin { x: o[0] as usize, y: o[1] as usize, z: o[2] as usize }
 }
 
-/// The buffer side of a copy of mip `mip` (one slice, single-plane formats) in blocks:
+/// The buffer side of a copy of mip `mip` of `plane` (one slice) in blocks:
 /// `(bytes per row of blocks, bytes per image, size in texels)`. Metal reads the bytes per
 /// image only for 3D textures (0 otherwise) and accepts the edge blocks of a tail mip.
-fn block_copy(t: &TextureDesc, mip: u32) -> Result<(usize, usize, MTLSize)> {
-    let l = crate::layout::plane_layout(t, mip, crate::Plane::All, 1)?;
+fn block_copy(t: &TextureDesc, mip: u32, plane: Plane) -> Result<(usize, usize, MTLSize)> {
+    let l = crate::layout::plane_layout(t, mip, plane, 1)?;
     let [_, _, depth] = t.mip_extent(mip);
     let image = if t.dimension == TextureDimension::D3 { l.row_pitch as usize * l.blocks_high as usize } else { 0 };
     Ok((l.row_pitch as usize, image, size3(l.width, l.height, depth)))
+}
+
+/// The blit option of a copy of `plane` (a resolved plane: `All` for single-plane formats).
+fn blit_option(plane: Plane) -> MTLBlitOption {
+    match plane {
+        Plane::Depth => MTLBlitOption::DepthFromDepthStencil,
+        Plane::Stencil => MTLBlitOption::StencilFromDepthStencil,
+        _ => MTLBlitOption::None,
+    }
 }
 
 impl MetalResource {
@@ -140,6 +151,7 @@ impl MetalResource {
             gpu,
             buffer: Some(buffer),
             texture,
+            uv: None,
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size, row_pitch: 0, heap_type: desc.heap_type },
             untracked: heap_keep.is_some(),
             _heap: heap_keep,
@@ -156,8 +168,10 @@ impl MetalResource {
         if desc.sparse {
             return Err(Error::Value("sparse resources are not supported".into()));
         }
-        let format = mtl_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
-        let tdesc = MTLTextureDescriptor::new();
+        // NV12 is two textures: Y (R8Unorm) at w×h and UV (RG8Unorm) at w/2×h/2.
+        let nv12 = desc.format == Format::NV12;
+        let format = if nv12 { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
+        let format = format.ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let texture_type = match (desc.dimension, desc.slices > 1) {
             (TextureDimension::D1, false) => MTLTextureType::Type1D,
             (TextureDimension::D1, true) => MTLTextureType::Type1DArray,
@@ -165,16 +179,21 @@ impl MetalResource {
             (TextureDimension::D2, true) => MTLTextureType::Type2DArray,
             (TextureDimension::D3, _) => MTLTextureType::Type3D,
         };
-        tdesc.setTextureType(texture_type);
-        tdesc.setPixelFormat(format);
-        unsafe {
-            tdesc.setWidth(desc.width as usize);
-            tdesc.setHeight(desc.height as usize);
-            tdesc.setDepth(desc.depth as usize);
-            tdesc.setArrayLength(desc.slices as usize);
-            tdesc.setMipmapLevelCount(desc.mips.max(1) as usize);
-        }
-        tdesc.setStorageMode(MTLStorageMode::Private);
+        let descriptor = |format: MTLPixelFormat, width: u32, height: u32| {
+            let tdesc = MTLTextureDescriptor::new();
+            tdesc.setTextureType(texture_type);
+            tdesc.setPixelFormat(format);
+            unsafe {
+                tdesc.setWidth(width as usize);
+                tdesc.setHeight(height as usize);
+                tdesc.setDepth(desc.depth as usize);
+                tdesc.setArrayLength(desc.slices as usize);
+                tdesc.setMipmapLevelCount(desc.mips.max(1) as usize);
+            }
+            tdesc.setStorageMode(MTLStorageMode::Private);
+            tdesc
+        };
+        let tdesc = descriptor(format, desc.width, desc.height);
         // Usage by the format's caps: every legacy colour texture can be written and be a
         // Rasterizer render target, as before.
         let caps = super::format_caps(&gpu.device, desc.format);
@@ -191,8 +210,19 @@ impl MetalResource {
             usage |= MTLTextureUsage::PixelFormatView;
         }
         tdesc.setUsage(usage);
-        let heap_size = gpu.device.heapTextureSizeAndAlignWithDescriptor(&tdesc).size as u64;
-        let (texture, heap_keep) = match heap {
+        let uv_desc = nv12.then(|| {
+            let d = descriptor(MTLPixelFormat::RG8Unorm, desc.width / 2, desc.height / 2);
+            d.setUsage(usage);
+            d
+        });
+        let y_size = gpu.device.heapTextureSizeAndAlignWithDescriptor(&tdesc).size as u64;
+        // In a heap, the UV texture follows the Y texture at its own alignment.
+        let uv_layout = uv_desc.as_ref().map(|d| gpu.device.heapTextureSizeAndAlignWithDescriptor(d));
+        let heap_size = match uv_layout {
+            Some(l) => y_size.next_multiple_of(l.align.max(1) as u64) + l.size as u64,
+            None => y_size,
+        };
+        let (texture, uv, heap_keep) = match heap {
             Some((h, offset)) => {
                 let mh = heap_of(h)?;
                 if !Arc::ptr_eq(&mh.gpu, &gpu) {
@@ -207,11 +237,26 @@ impl MetalResource {
                         mh.size
                     )));
                 }
-                (unsafe { mh.heap.newTextureWithDescriptor_offset(&tdesc, offset as usize) }, Some(h.clone()))
+                let texture = unsafe { mh.heap.newTextureWithDescriptor_offset(&tdesc, offset as usize) };
+                let uv = match (&uv_desc, uv_layout) {
+                    (Some(d), Some(l)) => {
+                        let at = (offset + y_size).next_multiple_of(l.align.max(1) as u64);
+                        if at + l.size as u64 > mh.size {
+                            return Err(err(format!("supplied heap is not big enough for the resource size: (offset {offset}) {} (required {heap_size})", mh.size)));
+                        }
+                        Some(unsafe { mh.heap.newTextureWithDescriptor_offset(d, at as usize) })
+                    }
+                    _ => None,
+                };
+                (texture, uv, Some(h.clone()))
             }
-            None => (gpu.device.newTextureWithDescriptor(&tdesc), None),
+            None => (gpu.device.newTextureWithDescriptor(&tdesc), uv_desc.as_ref().map(|d| gpu.device.newTextureWithDescriptor(d)), None),
         };
         let texture = texture.ok_or_else(|| err("unable to create metal Texture".into()))?;
+        let uv = match uv {
+            Some(uv) => Some(uv.ok_or_else(|| err("unable to create metal Texture".into()))?),
+            None => None,
+        };
         let (row_pitch, size) = match desc.format.pixel_size() {
             Some(pixel) if crate::layout::is_legacy(desc.format) => {
                 let row_pitch = desc.width * pixel;
@@ -229,6 +274,7 @@ impl MetalResource {
             gpu,
             buffer: None,
             texture: Some(texture),
+            uv,
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size, row_pitch, heap_type: HeapType::Default },
             untracked: heap_keep.is_some(),
             _heap: heap_keep,
@@ -258,30 +304,24 @@ impl MetalResource {
                     );
                 }
                 ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane } => {
-                    if dst_plane != crate::Plane::All {
-                        return Err(Error::Unsupported("plane copies on this backend".into()));
-                    }
-                    let (pitch, image, size) = block_copy(&dst.info.texture.ok_or_else(missing)?, dst_mip)?;
+                    let (pitch, image, size) = block_copy(&dst.info.texture.ok_or_else(missing)?, dst_mip, dst_plane)?;
                     blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                         self.buffer.as_ref().ok_or_else(missing)?,
                         src_offset as usize,
                         pitch,
                         image,
                         size,
-                        dst.texture.as_ref().ok_or_else(missing)?,
+                        dst.plane_texture(dst_plane).ok_or_else(missing)?,
                         dst_slice as usize,
                         dst_mip as usize,
                         origin([0, 0, 0]),
-                        MTLBlitOption::None,
+                        blit_option(dst_plane),
                     );
                 }
                 ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane } => {
-                    if src_plane != crate::Plane::All {
-                        return Err(Error::Unsupported("plane copies on this backend".into()));
-                    }
-                    let (pitch, image, size) = block_copy(&self.info.texture.ok_or_else(missing)?, src_mip)?;
+                    let (pitch, image, size) = block_copy(&self.info.texture.ok_or_else(missing)?, src_mip, src_plane)?;
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                        self.texture.as_ref().ok_or_else(missing)?,
+                        self.plane_texture(src_plane).ok_or_else(missing)?,
                         src_slice as usize,
                         src_mip as usize,
                         origin([0, 0, 0]),
@@ -290,20 +330,22 @@ impl MetalResource {
                         dst_offset as usize,
                         pitch,
                         image,
-                        MTLBlitOption::None,
+                        blit_option(src_plane),
                     );
                 }
                 ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane } => {
-                    if src_plane != crate::Plane::All || dst_plane != crate::Plane::All {
-                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    // A texture-to-texture blit has no plane options: it would copy both planes
+                    // of a depth-stencil texture.
+                    if blit_option(src_plane) != MTLBlitOption::None || blit_option(dst_plane) != MTLBlitOption::None {
+                        return Err(Error::Unsupported("texture-to-texture copies of a depth or stencil plane on Metal: copy through a buffer".into()));
                     }
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        self.texture.as_ref().ok_or_else(missing)?,
+                        self.plane_texture(src_plane).ok_or_else(missing)?,
                         src_slice as usize,
                         src_mip as usize,
                         origin(src),
                         size3(extent[0], extent[1], extent[2]),
-                        dst.texture.as_ref().ok_or_else(missing)?,
+                        dst.plane_texture(dst_plane).ok_or_else(missing)?,
                         dst_slice as usize,
                         dst_mip as usize,
                         origin(at),
@@ -312,6 +354,11 @@ impl MetalResource {
             }
         }
         Ok(())
+    }
+
+    /// The texture holding `plane`: the UV texture of NV12, the texture otherwise.
+    fn plane_texture(&self, plane: Plane) -> Option<&Retained<ProtocolObject<dyn MTLTexture>>> {
+        if plane == Plane::Uv { self.uv.as_ref() } else { self.texture.as_ref() }
     }
 
     fn contents(&self) -> Result<*mut u8> {
@@ -353,34 +400,30 @@ impl ResourceImpl for MetalResource {
         self.view_of.as_ref().map(|(v, texture)| (texture, v))
     }
 
-    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
-        let (Some(t), Some(texture)) = (self.info.texture, self.texture.as_ref()) else {
-            return Err(Error::Value("mip views are views of textures".into()));
+    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        let t = self.info.texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
+        // An NV12 plane is its own texture.
+        let source = self.plane_texture(v.plane).ok_or_else(|| Error::Value("views are views of textures".into()))?;
+        let format = super::mtl_plane_format(t.format, v.plane).or_else(|| mtl_format(v.format)).ok_or_else(|| Error::Value("invalid view format".into()))?;
+        let texture_type = match (t.dimension, v.array) {
+            (TextureDimension::D1, false) => MTLTextureType::Type1D,
+            (TextureDimension::D1, true) => MTLTextureType::Type1DArray,
+            (TextureDimension::D2, false) => MTLTextureType::Type2D,
+            (TextureDimension::D2, true) => MTLTextureType::Type2DArray,
+            (TextureDimension::D3, _) => MTLTextureType::Type3D,
         };
-        let view = unsafe {
-            texture.newTextureViewWithPixelFormat_textureType_levels_slices(
-                texture.pixelFormat(),
-                texture.textureType(),
-                objc2_foundation::NSRange::new(mip as usize, 1),
-                objc2_foundation::NSRange::new(0, texture.arrayLength()),
-            )
-        }
-        .ok_or_else(|| Error::Backend("unable to create a Metal texture view".into()))?;
-        let [width, height, depth] = t.mip_extent(mip);
+        let levels = objc2_foundation::NSRange::new(v.mips.start as usize, v.mips.len());
+        let slices = objc2_foundation::NSRange::new(v.slices.start as usize, v.slices.len());
+        let view = unsafe { source.newTextureViewWithPixelFormat_textureType_levels_slices(format, texture_type, levels, slices) }
+            .ok_or_else(|| Error::Backend("unable to create a Metal texture view".into()))?;
         Ok(Arc::new(MetalResource {
             gpu: self.gpu.clone(),
             buffer: None,
             texture: Some(view),
-            info: ResourceInfo {
-                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
-                buffer: None,
-                size: self.info.mip_size(mip, 1),
-                heap_size: 0,
-                row_pitch: self.info.mip_row_pitch(mip, 1),
-                heap_type: HeapType::Default,
-            },
+            uv: None,
+            info: crate::view::view_info(&self.info, v, 1),
             _heap: None,
-            view_of: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
+            view_of: Some((v.clone(), this.clone())),
             untracked: self.untracked,
         }))
     }

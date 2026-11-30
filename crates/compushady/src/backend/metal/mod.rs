@@ -135,10 +135,27 @@ const ASTC: [[MTLPixelFormat; 3]; 14] = {
 
 /// Spec §5.2: Metal has no query; this follows Apple's pixel-format capability tables,
 /// conservatively (a capability Metal grants only on some families is reported only there).
+/// The view format of a plane (`None` for single-plane formats and `Plane::All`). A depth
+/// view keeps the texture's own pixel format (Metal does not view `Depth32Float_Stencil8` as
+/// `Depth32Float`, and sampling a depth-stencil format reads its depth); a stencil view takes
+/// the `X*_Stencil8` format (allowed under `PixelFormatView`). An NV12 plane is its own texture.
+pub(crate) fn mtl_plane_format(format: Format, plane: crate::Plane) -> Option<MTLPixelFormat> {
+    use crate::Plane;
+    use MTLPixelFormat as P;
+    Some(match (format, plane) {
+        (Format::D24_UNORM_S8_UINT, Plane::Depth) => P::Depth24Unorm_Stencil8,
+        (Format::D24_UNORM_S8_UINT, Plane::Stencil) => P::X24_Stencil8,
+        (Format::D32_FLOAT_S8X24_UINT, Plane::Depth) => P::Depth32Float_Stencil8,
+        (Format::D32_FLOAT_S8X24_UINT, Plane::Stencil) => P::X32_Stencil8,
+        (Format::NV12, Plane::Y) => P::R8Unorm,
+        (Format::NV12, Plane::Uv) => P::RG8Unorm,
+        _ => return None,
+    })
+}
+
 pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
-    // Staged (plan Tasks 7–18): NV12 waits for plane views and copies, depth-stencil for the
-    // stencil attachment.
-    if format.is_planar() || format.has_stencil() {
+    // Staged (plan Tasks 7–18): depth-stencil waits for the stencil attachment.
+    if format.has_stencil() {
         return FormatCaps::default();
     }
     let apple7 = device.supportsFamily(MTLGPUFamily::Apple7);
@@ -297,13 +314,6 @@ impl MetalDevice {
 }
 
 impl DeviceImpl for MetalDevice {
-    /// Plane copies (depth-stencil, NV12) come with this backend's format task: refuse them until then.
-    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool) -> Result<()> {
-        if plane != crate::Plane::All {
-            return Err(Error::Unsupported("plane copies on this backend".into()));
-        }
-        Ok(())
-    }
     fn backend(&self) -> BackendKind {
         BackendKind::Metal
     }
