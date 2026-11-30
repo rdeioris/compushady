@@ -15,22 +15,73 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{IUnknown, Interface};
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
-use crate::{Error, Format, Result};
+use crate::{Error, Format, Plane, Result};
 
 pub(crate) fn hr(prefix: &str) -> impl FnOnce(windows::core::Error) -> Error + '_ {
     move |e| Error::Backend(format!("{prefix}: {e}"))
 }
 
-/// compushady formats use DXGI numbering, except R16_UNORM (historically 55).
-pub(crate) fn dxgi_format(f: Format) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
-    f.pixel_size()?;
-    let v = if f == Format::R16_UNORM { 56 } else { f.0 as i32 };
-    Some(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(v))
+/// compushady formats use DXGI numbering, except R16_UNORM (historically 55). ETC2/EAC and
+/// ASTC have no DXGI format.
+pub(crate) fn dxgi_format(f: Format) -> Option<DXGI_FORMAT> {
+    let v = match f {
+        Format::R16_UNORM => 56,
+        f if f.pixel_size().is_some() || f.is_bc() || f.is_planar() => f.0 as i32,
+        _ => return None, // ETC2/EAC, ASTC, unknown
+    };
+    Some(DXGI_FORMAT(v))
+}
+
+/// The typeless resource format of a mutable or depth texture (None: the format itself).
+pub(crate) fn typeless(f: Format, mutable: bool) -> Option<DXGI_FORMAT> {
+    let v = match f {
+        Format::D32_FLOAT => 39,
+        Format::D24_UNORM_S8_UINT => 44,
+        Format::D32_FLOAT_S8X24_UINT => 19,
+        _ if !mutable => return None,
+        f => match f.view_family() {
+            28 => 27,
+            87 => 90,
+            41 => 39,
+            71 => 70,
+            74 => 73,
+            77 => 76,
+            98 => 97,
+            _ => return None,
+        },
+    };
+    Some(DXGI_FORMAT(v))
+}
+
+/// The SRV format of a plane view.
+pub(crate) fn plane_srv_format(f: Format, plane: Plane) -> Option<DXGI_FORMAT> {
+    Some(DXGI_FORMAT(match (f, plane) {
+        (Format::D32_FLOAT, _) => 41,
+        (Format::D24_UNORM_S8_UINT, Plane::Depth) => 46,
+        (Format::D24_UNORM_S8_UINT, Plane::Stencil) => 47,
+        (Format::D32_FLOAT_S8X24_UINT, Plane::Depth) => 21,
+        (Format::D32_FLOAT_S8X24_UINT, Plane::Stencil) => 22,
+        (Format::NV12, Plane::Y) => 61,  // R8_UNORM
+        (Format::NV12, Plane::Uv) => 49, // R8G8_UNORM
+        _ => return None,
+    }))
+}
+
+/// The DSV format of a depth texture.
+#[allow(dead_code)] // used by the depth-stencil views (plan Tasks 11 and 12)
+pub(crate) fn dsv_format(f: Format) -> Option<DXGI_FORMAT> {
+    Some(DXGI_FORMAT(match f {
+        Format::D32_FLOAT => 40,
+        Format::D24_UNORM_S8_UINT => 45,
+        Format::D32_FLOAT_S8X24_UINT => 20,
+        _ => return None,
+    }))
 }
 
 static DEBUG: OnceLock<bool> = OnceLock::new();
@@ -493,7 +544,7 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(resource::D3d12Resource::new_texture(self.logical()?, desc, heap)?))
     }
     fn format_caps(&self, format: Format) -> FormatCaps {
-        crate::backend::legacy_caps(format)
+        self.logical().map_or_else(|_| FormatCaps::default(), |logical| resource::format_caps(&logical, format))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;

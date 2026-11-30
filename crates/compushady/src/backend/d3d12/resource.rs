@@ -3,13 +3,13 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-use super::{Logical, dxgi_format, hr};
+use super::{Logical, dxgi_format, hr, plane_srv_format, typeless};
 use crate::backend::{FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, TileInfo, TileMappingImpl};
 use crate::copy::ResolvedCopy;
 use crate::types::*;
-use crate::{Error, Result};
+use crate::{Error, Format, Plane, Result};
 
 fn heap_properties(heap_type: HeapType) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
@@ -66,9 +66,13 @@ pub struct D3d12Resource {
     pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     info: ResourceInfo,
     tiles: TileInfo,
-    /// Textures without simultaneous access (sparse, depth) do not decay to COMMON after a
-    /// submission: their state persists from one command list to the next.
+    /// Textures without simultaneous access (sparse, depth, planar) do not decay to COMMON
+    /// after a submission: their state persists from one command list to the next.
     pub(crate) explicit_states: bool,
+    /// Created with ALLOW_UNORDERED_ACCESS (UAV barriers apply to it).
+    pub(crate) uav: bool,
+    /// The resource is typeless (`mutable_format`, depth): every view names `format`.
+    typeless: bool,
     /// Heaps this resource is (partially) placed in, kept alive.
     heaps: Mutex<Vec<Arc<dyn HeapImpl>>>,
     /// Set on mip views: the level they show (and the texture they view, kept alive).
@@ -83,16 +87,64 @@ pub(crate) fn weak(r: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
     unsafe { std::mem::transmute_copy(r) }
 }
 
-/// Whether `format` can be a render target on this device.
-fn supports_render_target(logical: &Logical, format: DXGI_FORMAT) -> bool {
-    (format_support1(logical, format) & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) != 0
-}
-
 /// The `D3D12_FORMAT_SUPPORT1` bits of `format` (0 if the device does not know it).
 pub(crate) fn format_support1(logical: &Logical, format: DXGI_FORMAT) -> i32 {
+    format_support(logical, format).0
+}
+
+/// The `D3D12_FORMAT_SUPPORT1` and `D3D12_FORMAT_SUPPORT2` bits of `format` (0 if the device
+/// does not know it).
+pub(crate) fn format_support(logical: &Logical, format: DXGI_FORMAT) -> (i32, i32) {
     let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     let ok = unsafe { logical.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut data as *mut _ as *mut _, std::mem::size_of_val(&data) as u32) };
-    if ok.is_ok() { data.Support1.0 } else { 0 }
+    if ok.is_ok() { (data.Support1.0, data.Support2.0) } else { (0, 0) }
+}
+
+/// Spec §5.2 from Support1/Support2. Depth-stencil formats sample through their depth-plane
+/// SRV format; NV12 reports what both of its plane views can do (spec §5.1).
+pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
+    let Some(dxgi) = dxgi_format(format) else { return FormatCaps::default() };
+    // Staged (plan Tasks 7–18): NV12 waits for plane views and copies, depth-stencil for the
+    // stencil clear.
+    if format.is_planar() || format.has_stencil() {
+        return FormatCaps::default();
+    }
+    let (s1, s2) = format_support(logical, dxgi);
+    if s1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 == 0 {
+        return FormatCaps::default();
+    }
+    if format.is_planar() {
+        let (y, uv) = (single_caps(logical, Format::R8_UNORM), single_caps(logical, Format::R8G8_UNORM));
+        let sampled = y.sampled && uv.sampled;
+        let storage = y.storage && uv.storage;
+        return FormatCaps {
+            sampled,
+            filterable: sampled && y.filterable && uv.filterable,
+            storage,
+            storage_read_write: storage && y.storage_read_write && uv.storage_read_write,
+            copy: sampled,
+            ..Default::default()
+        };
+    }
+    let has1 = |s: i32, bit: D3D12_FORMAT_SUPPORT1| s & bit.0 != 0;
+    let has2 = |bit: D3D12_FORMAT_SUPPORT2| s2 & bit.0 != 0;
+    let read = plane_srv_format(format, Plane::Depth).filter(|_| format.is_depth()).map_or(s1, |f| format_support(logical, f).0);
+    let storage = has1(s1, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) && has2(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) && !format.is_depth();
+    FormatCaps {
+        sampled: has1(read, D3D12_FORMAT_SUPPORT1_SHADER_LOAD),
+        filterable: has1(read, D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE),
+        storage,
+        storage_read_write: storage && has2(D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD),
+        render: has1(s1, D3D12_FORMAT_SUPPORT1_RENDER_TARGET),
+        blend: has1(s1, D3D12_FORMAT_SUPPORT1_BLENDABLE),
+        depth: has1(s1, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL),
+        copy: true,
+    }
+}
+
+/// The caps of a single-plane format (the plane views of NV12).
+fn single_caps(logical: &Logical, format: Format) -> FormatCaps {
+    format_caps(logical, format)
 }
 
 /// Transition `resource` (all subresources) between two states.
@@ -205,6 +257,8 @@ impl D3d12Resource {
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: alloc.SizeInBytes, row_pitch: 0, heap_type: desc.heap_type },
             tiles,
             explicit_states: false,
+            uav: desc.heap_type == HeapType::Default,
+            typeless: false,
             format,
             resource,
             logical,
@@ -219,7 +273,7 @@ impl D3d12Resource {
             TextureDimension::D2 => Error::Texture2D,
             TextureDimension::D3 => Error::Texture3D,
         };
-        let format = dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let typed = dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         if desc.sparse && !logical.tiled_resources {
             return Err(Error::Value("sparse resources are not supported".into()));
         }
@@ -229,14 +283,30 @@ impl D3d12Resource {
             TextureDimension::D3 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, desc.depth),
         };
         let depth = desc.format.is_depth();
-        // Depth textures are typeless (R32), so they can be both depth targets and SRVs
-        // (viewed as R32_FLOAT); they cannot be UAVs nor simultaneous-access.
-        let (format, resource_format) = if depth { (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS) } else { (format, format) };
-        let mut flags = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
-        if !desc.sparse && !depth {
+        // Depth and mutable textures are typeless, so they can be depth targets and SRVs (depth
+        // read through its depth-plane format), or viewed in every format of their family. The
+        // views of the texture itself use `format`.
+        let resource_format = typeless(desc.format, desc.mutable_format).unwrap_or(typed);
+        let format = if depth { plane_srv_format(desc.format, Plane::Depth).unwrap_or(typed) } else { typed };
+        // UAV and render target flags from the caps of the format, or of any family member a
+        // view may use with `mutable_format`.
+        let caps: Vec<FormatCaps> = Format::ALL
+            .iter()
+            .filter(|f| **f == desc.format || (desc.mutable_format && f.view_family() == desc.format.view_family()))
+            .map(|f| format_caps(&logical, *f))
+            .collect();
+        // D3D12 forbids simultaneous access on depth-stencil and planar resources (and sparse
+        // textures keep explicit states): their state persists across lists. Block-compressed
+        // textures keep simultaneous access, so bindless heaps can hold them.
+        let explicit_states = desc.sparse || depth || desc.format.is_planar();
+        let mut flags = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_NONE };
+        if caps.iter().any(|c| c.storage) {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
+        if !explicit_states {
             // Lets COMMON textures be implicitly promoted to UNORDERED_ACCESS (and back).
             flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-            if desc.dimension != TextureDimension::D3 && supports_render_target(&logical, format) {
+            if desc.dimension != TextureDimension::D3 && caps.iter().any(|c| c.render) {
                 flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             }
         }
@@ -283,18 +353,22 @@ impl D3d12Resource {
         };
         let resource = unsafe { create(&logical, &rdesc, D3D12_RESOURCE_STATE_COMMON, placement) }.map_err(|e| err(format!("Unable to create ID3D12Resource: {e}")))?;
         let tiles = if desc.sparse { tiling(&logical, &resource) } else { TileInfo::default() };
+        // The size rule (Global Constraints): new formats take the layout of mip 0, plane 0,
+        // one slice, not the footprint total, which differs for one-row mips.
+        let (row_pitch, size) = if crate::layout::is_legacy(desc.format) {
+            (footprint.Footprint.RowPitch, total)
+        } else {
+            let (row_pitch, size) = crate::layout::mip0_layout(desc, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            debug_assert_eq!(footprint.Footprint.RowPitch, row_pitch, "{:?}: mip 0 row pitch", desc.format);
+            (row_pitch, size)
+        };
         Ok(Self {
-            info: ResourceInfo {
-                texture: Some(*desc),
-                buffer: None,
-                size: total,
-                heap_size: alloc.SizeInBytes,
-                row_pitch: footprint.Footprint.RowPitch,
-                heap_type: HeapType::Default,
-            },
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: alloc.SizeInBytes, row_pitch, heap_type: HeapType::Default },
             footprint,
             tiles,
-            explicit_states: desc.sparse || desc.format.is_depth(),
+            explicit_states,
+            uav: flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            typeless: resource_format != format,
             format,
             resource,
             logical,
@@ -315,6 +389,11 @@ impl D3d12Resource {
         footprint
     }
 
+    /// The row pitch the core's layout gives `mip` (debug checks of the copy footprints).
+    fn copy_row_pitch(&self, mip: u32) -> Option<u32> {
+        crate::layout::plane_layout(&self.info.texture?, mip, Plane::All, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT).ok().map(|l| l.row_pitch)
+    }
+
     pub(crate) fn subresource(&self, slice: u32, mip: u32) -> u32 {
         mip + slice * self.info.mips()
     }
@@ -330,7 +409,7 @@ impl D3d12Resource {
     /// SRV of a texture: `None` lets D3D12 view the whole resource (all mips and slices).
     pub(crate) fn texture_srv_desc(&self) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
         let t = self.info.texture?;
-        if self.mip.is_none() {
+        if self.mip.is_none() && !self.typeless {
             return None;
         }
         let (most_detailed, levels) = self.view_mips();
@@ -364,7 +443,7 @@ impl D3d12Resource {
     pub(crate) fn texture_uav_desc(&self) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
         let t = self.info.texture?;
         let (mip, _) = self.view_mips();
-        if self.mip.is_none() {
+        if self.mip.is_none() && !self.typeless {
             return None;
         }
         let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: self.format, ..Default::default() };
@@ -398,7 +477,7 @@ impl D3d12Resource {
     pub(crate) fn texture_rtv_desc(&self) -> Option<D3D12_RENDER_TARGET_VIEW_DESC> {
         let t = self.info.texture?;
         let (mip, _) = self.view_mips();
-        if self.mip.is_none() {
+        if self.mip.is_none() && !self.typeless {
             return None;
         }
         let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ..Default::default() };
@@ -488,6 +567,8 @@ impl ResourceImpl for D3d12Resource {
             },
             tiles: TileInfo::default(),
             explicit_states: self.explicit_states,
+            uav: self.uav,
+            typeless: self.typeless,
             heaps: Mutex::new(Vec::new()),
             mip: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
         }))
@@ -567,7 +648,9 @@ impl D3d12Resource {
                 ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane } => {
                     debug_assert_eq!(dst_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
                     let sub = dst.subresource(dst_slice, dst_mip);
+                    // GetCopyableFootprints is block-aware: rows of blocks, texels rounded to the block.
                     let footprint = if sub == dst_slice && dst_mip == 0 { dst.footprint.Footprint } else { dst.subresource_footprint(sub).Footprint };
+                    debug_assert_eq!(Some(footprint.RowPitch), dst.copy_row_pitch(dst_mip), "the core's layout of mip {dst_mip}");
                     let src = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: weak(&self.resource),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -584,6 +667,7 @@ impl D3d12Resource {
                     debug_assert_eq!(src_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
                     let sub = self.subresource(src_slice, src_mip);
                     let footprint = if src_mip == 0 { self.footprint.Footprint } else { self.subresource_footprint(sub).Footprint };
+                    debug_assert_eq!(Some(footprint.RowPitch), self.copy_row_pitch(src_mip), "the core's layout of mip {src_mip}");
                     let src = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: weak(&self.resource),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -608,12 +692,16 @@ impl D3d12Resource {
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst.subresource(dst_slice, dst_mip) },
                     };
+                    // The box is in texels. The core keeps it block-aligned or ending at the mip
+                    // edge; D3D12 wants the edge of a block-compressed mip at its physical size,
+                    // rounded up to the block.
+                    let (bw, bh) = self.info.texture.map_or((1, 1), |t| t.format.block_extent());
                     let b = D3D12_BOX {
                         left: src[0],
                         top: src[1],
                         front: src[2],
-                        right: src[0] + extent[0],
-                        bottom: src[1] + extent[1],
+                        right: (src[0] + extent[0]).next_multiple_of(bw),
+                        bottom: (src[1] + extent[1]).next_multiple_of(bh),
                         back: src[2] + extent[2],
                     };
                     list.CopyTextureRegion(&to, at[0], at[1], at[2], &from, Some(&b));

@@ -504,7 +504,7 @@ fn key(r: &dyn ResourceImpl) -> usize {
 
 /// Resources created with ALLOW_UNORDERED_ACCESS (UAV barriers apply to them).
 fn uav_capable(r: &D3d12Resource) -> bool {
-    r.info().heap_type == HeapType::Default && (r.is_buffer() || r.info().texture.is_some_and(|t| !t.format.is_depth()))
+    r.uav
 }
 
 /// The D3D12 state of a tracked access (stages do not matter, see the module comment).
