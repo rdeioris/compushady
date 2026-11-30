@@ -310,14 +310,14 @@ enum LEntry {
 /// A first use inside a list: (key, sub, mips, state) as `fixups` compares it with the device.
 type FirstUse = (ResourceKey, Sub, u32, State);
 
-fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: bool, out: &mut Recorded) {
+fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: bool, barriers: &mut Vec<Barrier>, full: &mut bool) {
     let mips = u.mips.max(1) as usize;
     if let LEntry::Whole(s) = *entry {
         match u.sub {
             Sub::Whole => {
                 let (n, b) = step(u.key, Sub::Whole, s, u.state);
                 *entry = LEntry::Whole(n);
-                out.barriers.extend(b);
+                barriers.extend(b);
                 return;
             }
             Sub::Mip(_) => *entry = LEntry::Mips(vec![Some(s); mips]),
@@ -335,13 +335,13 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
                 match *slot {
                     None => {
                         first.push((u.key, Sub::Mip(i as u32), u.mips, u.state));
-                        out.full |= unknown;
+                        *full |= unknown;
                         *slot = Some(u.state);
                     }
                     Some(s) => {
                         let (n, b) = step(u.key, Sub::Mip(i as u32), s, u.state);
                         *slot = Some(n);
-                        out.barriers.extend(b);
+                        barriers.extend(b);
                     }
                 }
             }
@@ -356,13 +356,13 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
             match v[i] {
                 None => {
                     first.push((u.key, u.sub, u.mips, u.state));
-                    out.full |= unknown;
+                    *full |= unknown;
                     v[i] = Some(u.state);
                 }
                 Some(s) => {
                     let (n, b) = step(u.key, u.sub, s, u.state);
                     v[i] = Some(n);
-                    out.barriers.extend(b);
+                    barriers.extend(b);
                 }
             }
         }
@@ -402,18 +402,28 @@ impl ListTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn record(&mut self, uses: &[Use]) -> Recorded {
+        let mut barriers = Vec::new();
+        let full = self.record_into(uses, &mut barriers);
+        Recorded { barriers, full }
+    }
+
+    /// Record `uses` as one operation: its barriers are appended to `barriers` (a vector the
+    /// caller reuses from operation to operation), and the result says whether it needs a full
+    /// memory barrier before it as well.
+    pub fn record_into(&mut self, uses: &[Use], barriers: &mut Vec<Barrier>) -> bool {
         self.ops += 1;
-        let mut out = Recorded { barriers: Vec::new(), full: false };
+        let mut full = false;
         for u in uses {
             if u.state.access.writes() || self.forced.contains(&u.key) {
                 self.written.insert((u.key, u.sub));
             }
             match self.last.get_mut(&u.key) {
-                Some(entry) => list_apply(u, entry, &mut self.first, self.unknown, &mut out),
+                Some(entry) => list_apply(u, entry, &mut self.first, self.unknown, barriers, &mut full),
                 None => {
                     self.first.push((u.key, u.sub, u.mips, u.state));
-                    out.full |= self.unknown;
+                    full |= self.unknown;
                     let entry = match u.sub {
                         Sub::Whole => LEntry::Whole(u.state),
                         Sub::Mip(m) => {
@@ -427,7 +437,7 @@ impl ListTracker {
                 }
             }
         }
-        out
+        full
     }
 
     /// Operations recorded so far.

@@ -76,6 +76,11 @@ pub struct CommandList {
     last_bindings: usize,
     /// The last pipeline bindings snapshot taken: reused while the pipeline's stamp holds.
     snap: Option<Snapshot>,
+    /// Scratch vectors, cleared and refilled by every operation: its uses, its barriers, and
+    /// the barriers resolved for the backend (kept empty between operations, see `recycle`).
+    uses: Vec<Use>,
+    barriers: Vec<Barrier>,
+    resolved: Vec<BarrierImpl<'static>>,
     /// The render pass between `begin_render` and `end_render`.
     pass: Option<OpenPass>,
 }
@@ -92,7 +97,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, pass: None })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -154,16 +159,35 @@ impl Device {
 
 /// The barriers resolved to the resources the list holds.
 fn resolve<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier]) -> Result<Vec<BarrierImpl<'a>>> {
-    barriers
-        .iter()
-        .map(|b| {
-            let r = resources.get(&b.key).ok_or_else(|| Error::Backend("command list: a barrier on a resource the list does not hold".into()))?;
-            Ok(BarrierImpl { resource: r.as_ref(), sub: b.sub, before: b.before, after: b.after })
-        })
-        .collect()
+    let mut out = Vec::new();
+    resolve_into(resources, barriers, &mut out)?;
+    Ok(out)
+}
+
+/// `resolve`, appending to `out`.
+fn resolve_into<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier], out: &mut Vec<BarrierImpl<'a>>) -> Result<()> {
+    for b in barriers {
+        let r = resources.get(&b.key).ok_or_else(|| Error::Backend("command list: a barrier on a resource the list does not hold".into()))?;
+        out.push(BarrierImpl { resource: r.as_ref(), sub: b.sub, before: b.before, after: b.after });
+    }
+    Ok(())
+}
+
+/// An empty vector with the allocation of `v`, for barriers resolved against other borrows: the
+/// in-place collect of the standard library keeps the buffer (same element layout).
+fn recycle<'a, 'b>(mut v: Vec<BarrierImpl<'a>>) -> Vec<BarrierImpl<'b>> {
+    v.clear();
+    v.into_iter().map(|_| unreachable!("the vector is empty")).collect()
 }
 
 impl CommandList {
+    /// The uses scratch vector, empty (give it back with `self.uses = uses`).
+    fn take_uses(&mut self) -> Vec<Use> {
+        let mut uses = std::mem::take(&mut self.uses);
+        uses.clear();
+        uses
+    }
+
     /// Fails once a backend error poisoned the list.
     fn usable(&self) -> Result<()> {
         if self.poisoned {
@@ -318,14 +342,18 @@ impl CommandList {
                 full = true;
             }
         }
-        let rec = self.tracker.record(uses);
-        if rec.full && !full {
+        let mut barriers = std::mem::take(&mut self.barriers);
+        barriers.clear();
+        if self.tracker.record_into(uses, &mut barriers) && !full {
             self.inner.full_barrier()?;
         }
-        let resolved = resolve(&self.resources, &rec.barriers)?;
+        let mut resolved = recycle(std::mem::take(&mut self.resolved));
+        resolve_into(&self.resources, &barriers, &mut resolved)?;
         if !resolved.is_empty() {
             self.inner.barriers(&resolved)?;
         }
+        self.resolved = recycle(resolved);
+        self.barriers = barriers;
         Ok(())
     }
 
@@ -336,11 +364,12 @@ impl CommandList {
         self.check_device(&c.device)?;
         c.check_push(push)?;
         let (bindings, table) = self.snapshot_of(c.bindings.stamp(), || c.snapshot());
-        let mut uses = Vec::new();
+        let mut uses = self.take_uses();
         self.binding_uses(&mut uses, &table, Stages::COMPUTE);
         let fenced = c.heap.is_some() || c.bindless > 0;
         self.run(&uses, fenced, Op::Dispatch { pipeline: &c.inner, bindings: &bindings, groups: [x, y, z], push })?;
         self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -351,12 +380,13 @@ impl CommandList {
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
         let (bindings, table) = self.snapshot_of(c.bindings.stamp(), || c.snapshot());
-        let mut uses = Vec::new();
+        let mut uses = self.take_uses();
         self.binding_uses(&mut uses, &table, Stages::COMPUTE);
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
         let fenced = c.heap.is_some() || c.bindless > 0;
         self.run(&uses, fenced, Op::DispatchIndirect { pipeline: &c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
         self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -371,17 +401,18 @@ impl CommandList {
         }
         rt.check_push(push)?;
         let (bindings, table) = self.snapshot_of(rt.bindings.stamp(), || rt.snapshot());
-        let mut uses = Vec::new();
+        let mut uses = self.take_uses();
         self.binding_uses(&mut uses, &table, Stages::RAY_TRACING);
         self.run(&uses, rt.heap.is_some(), Op::DispatchRays { pipeline: &rt.inner, bindings: &bindings, size: [x, y, z], push })?;
         self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
     /// The uses of a draw-like operation outside a pass: bindings and baked targets.
     fn draw_uses(&mut self, r: &Rasterizer) -> (RecordedBindings, Vec<Use>) {
         let (bindings, table) = self.snapshot_of(r.bindings.stamp(), || r.snapshot());
-        let mut uses = Vec::new();
+        let mut uses = self.take_uses();
         self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
         self.target_uses(&mut uses, r);
         (bindings, uses)
@@ -421,7 +452,7 @@ impl CommandList {
             )));
         }
         let (bindings, table) = self.snapshot_of(r.bindings.stamp(), || r.snapshot());
-        let mut uses = Vec::new();
+        let mut uses = self.take_uses();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.
         self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
@@ -433,6 +464,7 @@ impl CommandList {
         pass.untracked |= r.heap.is_some() || r.bindless > 0;
         pass.commands.push(command(r.inner.clone(), bindings.clone()));
         self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -453,6 +485,7 @@ impl CommandList {
         let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(&uses, fenced, Op::Draw { pipeline: &r.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
         self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -494,6 +527,7 @@ impl CommandList {
             },
         )?;
         self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -511,6 +545,7 @@ impl CommandList {
         let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(&uses, fenced, Op::DispatchMesh { pipeline: &r.inner, bindings: &bindings, groups: [x, y, z], push })?;
         self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -551,6 +586,7 @@ impl CommandList {
             },
         )?;
         self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.uses = uses;
         Ok(())
     }
 
@@ -1446,5 +1482,17 @@ mod tests {
         assert_eq!(keys, [resource_key(t.backend_impl())]);
         list.end_render().unwrap();
         device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn recycled_barriers_keep_their_allocation() {
+        let (device, _) = fake(None);
+        let b = buffer(&device);
+        let mut v = Vec::with_capacity(16);
+        v.push(BarrierImpl { resource: b.inner.as_ref(), sub: Sub::Whole, before: State::COMMON, after: State::COMMON });
+        let ptr = v.as_ptr() as usize;
+        let out: Vec<BarrierImpl<'static>> = recycle(v);
+        assert!(out.is_empty());
+        assert_eq!((out.as_ptr() as usize, out.capacity()), (ptr, 16));
     }
 }
