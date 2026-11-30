@@ -184,7 +184,7 @@ fn begin(list: &mut CommandList, t: &Texture, load: Load<[f32; 4]>) {
 
 /// Open a pass on one colour target (cleared to black) and a depth target.
 fn begin_depth(list: &mut CommandList, t: &Texture, d: &Texture, depth_load: Load<f32>) {
-    list.begin_render(&RenderPassDesc { color: &[color(t, Load::Clear(BLACK))], depth: Some(DepthTarget { view: d, load: depth_load, store: true }) }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[color(t, Load::Clear(BLACK))], depth: Some(DepthTarget { view: d, load: depth_load, store: true, stencil: Load::DontCare }) }).unwrap();
 }
 
 fn submit(device: &Device, list: CommandList) {
@@ -221,9 +221,9 @@ fn pass_rules() {
         assert!(value(list.begin_render(&RenderPassDesc::default())), "{backend:?}: no target");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load), color(&small, Load::Load)], depth: None })), "{backend:?}: two sizes");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&d, Load::Load)], depth: None })), "{backend:?}: depth as colour");
-        assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Load, store: true }) })), "{backend:?}: colour as depth");
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Load, store: true, stencil: Load::DontCare }) })), "{backend:?}: colour as depth");
         for bad in [1.5, -0.5, f32::NAN] {
-            assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d, load: Load::Clear(bad), store: true }) })), "{backend:?}: depth clear {bad}");
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d, load: Load::Clear(bad), store: true, stencil: Load::DontCare }) })), "{backend:?}: depth clear {bad}");
         }
         let mips = device.create_texture(TextureDesc { mips: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
         match mips.mip_view(1) {
@@ -256,7 +256,7 @@ fn pass_rules() {
             println!("{backend:?}: sparse targets skipped (no sparse resources)");
         }
 
-        list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Clear(BLACK))], depth: Some(DepthTarget { view: &d, load: Load::Clear(1.0), store: true }) }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Clear(BLACK))], depth: Some(DepthTarget { view: &d, load: Load::Clear(1.0), store: true, stencil: Load::DontCare }) }).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load)], depth: None })), "{backend:?}: nested pass");
         assert!(value(list.copy(&a, &b, &CopyRegion::default())), "{backend:?}: copy in a pass");
         assert!(value(list.barrier(&[&a])), "{backend:?}: barrier in a pass");
@@ -860,7 +860,7 @@ fn heap_draws_in_a_pass() {
         list.end_render().unwrap();
         // DontCare and store: false in a pass with a heap draw (both discard the target).
         let (u, d) = (target(&device), depth(&device));
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &u, load: Load::DontCare, store: false }], depth: Some(DepthTarget { view: &d, load: Load::DontCare, store: false }) }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &u, load: Load::DontCare, store: false }], depth: Some(DepthTarget { view: &d, load: Load::DontCare, store: false, stencil: Load::DontCare }) }).unwrap();
         let hd = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), heap: Some(&heap), push_size: 4, depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() }).unwrap();
         list.draw(&hd, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
@@ -1299,7 +1299,7 @@ fn validation_is_clean() {
         let ib = u32s(&device, &[0, 1, 2, 3, 4, 5]);
         let mut list = device.create_command_list().unwrap();
         for i in 0..3 {
-            list.begin_render(&RenderPassDesc { color: &[color(&t, if i == 0 { Load::Clear(BLACK) } else { Load::Load })], depth: Some(DepthTarget { view: &d, load: Load::Clear(1.0), store: true }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[color(&t, if i == 0 { Load::Clear(BLACK) } else { Load::Load })], depth: Some(DepthTarget { view: &d, load: Load::Clear(1.0), store: true, stencil: Load::DontCare }) }).unwrap();
             list.set_index_buffer(&ib, 0, IndexFormat::U32).unwrap();
             list.draw_indexed(&r, 6, 1, 0, 0, 0, &push(RED, BLACK, 0.0, 0.1 * i as f32, 0.0)).unwrap();
             list.end_render().unwrap();

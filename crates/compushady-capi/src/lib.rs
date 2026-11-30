@@ -2302,7 +2302,7 @@ pub unsafe extern "C" fn compushady_command_list_begin_render(list: *mut Compush
             .collect::<Result<Vec<_>, i32>>()?;
         let depth = match unsafe { desc.depth.as_ref() } {
             None => None,
-            Some(d) => Some(cs::DepthTarget { view: &unsafe { obj(d.view)? }.0, load: load(d.load, d.clear)?, store: d.store != 0 }),
+            Some(d) => Some(cs::DepthTarget { view: &unsafe { obj(d.view)? }.0, load: load(d.load, d.clear)?, store: d.store != 0, stencil: cs::Load::DontCare }),
         };
         unsafe { with_list(list, |l| l.begin_render(&cs::RenderPassDesc { color: &color, depth }).check()) }
     })

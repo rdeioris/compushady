@@ -13,7 +13,7 @@ use super::resource::{VulkanResource, aspect};
 use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
-use crate::tracker::{Access, Stages, State, Sub};
+use crate::tracker::{Access, Stages, State, Sub, split};
 use crate::{Error, Result};
 
 pub(crate) struct VulkanCommandList {
@@ -173,16 +173,23 @@ fn vk_barrier(logical: &Logical, b: &BarrierImpl<'_>) -> (vk::PipelineStageFlags
     };
     let barrier = match image {
         Some((image, format)) => {
-            let (base, count) = match b.sub {
-                Sub::Whole => (0, vk::REMAINING_MIP_LEVELS),
-                Sub::Mip(m) => (m, 1),
+            let info = b.resource.info();
+            let (base_mip, mip_count, base_layer, layer_count) = match b.sub {
+                Sub::Whole => (0, vk::REMAINING_MIP_LEVELS, 0, vk::REMAINING_ARRAY_LAYERS),
+                Sub::Sub(i) => {
+                    // The plane is dropped: images stay in GENERAL, and the barrier takes the
+                    // image's full aspect (depth and stencil, or every plane), so both planes of
+                    // a mip and layer share one barrier.
+                    let (mip, slice, _plane) = split(i, info.mips(), info.slices());
+                    (mip, 1, slice, 1)
+                }
             };
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect(format))
-                .base_mip_level(base)
-                .level_count(count)
-                .base_array_layer(0)
-                .layer_count(vk::REMAINING_ARRAY_LAYERS);
+                .base_mip_level(base_mip)
+                .level_count(mip_count)
+                .base_array_layer(base_layer)
+                .layer_count(layer_count);
             VkBarrier::Image(
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(src_access)
@@ -198,6 +205,10 @@ fn vk_barrier(logical: &Logical, b: &BarrierImpl<'_>) -> (vk::PipelineStageFlags
         None => VkBarrier::Memory(vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(dst_access)),
     };
     (src_stage, dst_stage, barrier)
+}
+
+fn range_eq(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> bool {
+    a.aspect_mask == b.aspect_mask && a.base_mip_level == b.base_mip_level && a.level_count == b.level_count && a.base_array_layer == b.base_array_layer && a.layer_count == b.layer_count
 }
 
 /// Record the hazards and widenings among `barriers`, one `vkCmdPipelineBarrier` per stage
@@ -231,7 +242,19 @@ fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[Barrie
             }
         };
         match barrier {
-            VkBarrier::Image(i) => groups[index].3.push(i),
+            VkBarrier::Image(i) => {
+                // Two planes of one mip and layer give the same image barrier (full aspect):
+                // one barrier with both access masks.
+                let same = |e: &vk::ImageMemoryBarrier<'_>| e.image == i.image && range_eq(&e.subresource_range, &i.subresource_range);
+                match groups[index].3.iter_mut().find(|e| same(e)) {
+                    Some(e) => {
+                        e.src_access_mask |= i.src_access_mask;
+                        e.dst_access_mask |= i.dst_access_mask;
+                        continue;
+                    }
+                    None => groups[index].3.push(i),
+                }
+            }
             VkBarrier::Memory(m) => groups[index].2.push(m),
         }
         emitted += 1;

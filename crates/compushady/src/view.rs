@@ -183,7 +183,7 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
             }
             let format = view.map_or(parent.format, |v| v.format);
             if !r.device.format_caps(format).storage {
-                return Err(Error::Value(format!("{format:?} cannot be bound as storage on this device (format_caps)")));
+                return Err(Error::Unsupported(format!("{format:?} cannot be bound as storage on this device (format_caps)")));
             }
             Ok(())
         }

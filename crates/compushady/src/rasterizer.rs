@@ -498,7 +498,11 @@ impl Rasterizer {
     /// Queue an indexed draw without waiting.
     pub fn draw_indexed_submit(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence> {
         let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true }).collect();
-        let depth = self.depth_target.as_ref().map(|t| DepthTarget { view: t, load: Load::Load, store: true });
+        // A baked depth-stencil target keeps its stencil as well.
+        let depth = self.depth_target.as_ref().map(|t| {
+            let stencil = if t.info().texture.is_some_and(|d| d.format.has_stencil()) { Load::Load } else { Load::DontCare };
+            DepthTarget { view: t, load: Load::Load, store: true, stencil }
+        });
         self.device.one_shot(|l| {
             l.begin_render_baked(&RenderPassDesc { color: &color, depth })?;
             l.set_index_buffer(index_buffer, index_offset, format)?;

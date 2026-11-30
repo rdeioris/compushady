@@ -183,3 +183,151 @@ fn storage_view_of_one_slice() {
         clean(&device);
     }
 }
+
+fn command_list_devices() -> Vec<Device> {
+    devices().into_iter().filter(|d| d.capabilities().rasterizer && d.create_command_list().is_ok()).collect()
+}
+
+fn clear_slice(list: &mut CommandList, view: &Texture, color: [f32; 4]) {
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view, load: Load::Clear(color), store: true }], depth: None }).unwrap();
+    list.end_render().unwrap();
+}
+
+#[test]
+fn render_into_one_slice() {
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_slices(4)).unwrap();
+        let slices: Vec<Texture> = match (0..4).map(|s| t.view(&ViewDesc::new().with_slices(s..s + 1))).collect::<Result<_>>() {
+            Ok(v) => v,
+            Err(Error::Unsupported(m)) => {
+                println!("skipped: {b:?}: {m}");
+                clean(&device);
+                continue;
+            }
+            Err(e) => panic!("{b:?}: {e}"),
+        };
+        let mut list = device.create_command_list().unwrap();
+        for s in &slices {
+            clear_slice(&mut list, s, [0.0, 0.0, 1.0, 1.0]);
+        }
+        clear_slice(&mut list, &slices[2], [1.0, 0.0, 0.0, 1.0]);
+        device.submit(list).unwrap().wait().unwrap();
+        for (s, expected) in [(0, [0, 0, 255, 255]), (1, [0, 0, 255, 255]), (2, [255, 0, 0, 255]), (3, [0, 0, 255, 255])] {
+            assert_eq!(texel(&device, &t, 0, s), expected, "{b:?}: slice {s}");
+        }
+        // targets: one mip and one slice
+        let m = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_mips(2)).unwrap();
+        let both = supported!(device, m.view(&ViewDesc::new()));
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &both, load: Load::DontCare, store: true }], depth: None })), "{b:?}");
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: true }], depth: None })), "{b:?}: a whole array");
+        clean(&device);
+    }
+}
+
+#[test]
+fn passes_on_different_slices_need_no_barrier() {
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_slices(4)).unwrap();
+        let (s1, s2) = (supported!(device, t.view(&ViewDesc::new().with_slices(1..2))), supported!(device, t.view(&ViewDesc::new().with_slices(2..3))));
+        let mut list = device.create_command_list().unwrap();
+        clear_slice(&mut list, &s1, [1.0; 4]);
+        clear_slice(&mut list, &s2, [1.0; 4]);
+        assert_eq!(list.barrier_count(), 0, "{b:?}: slices 1 and 2 are independent");
+        // the control: the same slice twice is a write after write. Vulkan emits a memory
+        // barrier for it; D3D12 needs none (RENDER_TARGET to RENDER_TARGET), so it is not checked.
+        clear_slice(&mut list, &s1, [0.5; 4]);
+        if b == BackendKind::Vulkan {
+            assert!(list.barrier_count() >= 1, "{b:?}: slice 1 written twice");
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        clean(&device);
+    }
+}
+
+/// Ruling R1 (spec §7): a copy into mip 1 records no barrier against a pass writing mip 0.
+#[test]
+fn a_copy_into_one_mip_needs_no_barrier_against_a_pass_on_another() {
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_mips(2)).unwrap();
+        let m0 = supported!(device, t.mip_view(0));
+        let up = device.create_buffer(BufferDesc { size: t.mip_size(1), heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload2d(&[200u8; 2 * 2 * 4], t.mip_row_pitch(1), 2, 2, 4).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        clear_slice(&mut list, &m0, [1.0, 0.0, 0.0, 1.0]);
+        let before = list.barrier_count();
+        list.copy(&up, &t, &CopyRegion { dst_mip: 1, ..Default::default() }).unwrap();
+        assert_eq!(list.barrier_count(), before, "{b:?}: mip 1 is not the pass's mip 0");
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(texel(&device, &t, 0, 0), [255, 0, 0, 255], "{b:?}: mip 0");
+        assert_eq!(texel(&device, &t, 1, 0), [200; 4], "{b:?}: mip 1");
+        clean(&device);
+    }
+}
+
+/// `out[0]` = depth, `out[1]` = stencil at texel (1, 1).
+const DEPTH_STENCIL: &str = r#"
+Texture2D<float> depth : register(t0);
+Texture2D<uint> stencil : register(t1);
+RWStructuredBuffer<float> out_ : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    out_[0] = depth.Load(int3(1, 1, 0));
+    out_[1] = (float)stencil.Load(int3(1, 1, 0));
+}
+"#;
+
+#[test]
+fn depth_stencil() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in command_list_devices() {
+        let b = device.backend();
+        for format in [Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT] {
+            let caps = device.format_caps(format);
+            if !(caps.depth && caps.sampled) {
+                println!("skipped: {b:?}: {format:?} ({caps:?})");
+                continue; // the device's clean() runs after the format loop
+            }
+            let t = device.create_texture(TextureDesc::d2(4, 4, format)).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7) }) }).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            let (d, s) = (t.view(&ViewDesc::new().with_plane(Plane::Depth)).unwrap(), t.view(&ViewDesc::new().with_plane(Plane::Stencil)).unwrap());
+            let out = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+            let shader = shaders::hlsl(DEPTH_STENCIL, "main", "cs_6_0");
+            device.create_compute(&shader, ComputeDesc { srv: &[&d, &s], uav: &[&out], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
+            let r = floats(&device, &out, 2);
+            assert!((r[0] - 0.5).abs() < 1e-6, "{b:?} {format:?}: depth {}", r[0]);
+            assert_eq!(r[1], 7.0, "{b:?} {format:?}: stencil");
+            // the whole texture cannot be sampled
+            assert!(value(device.create_compute(&shader, ComputeDesc { srv: &[&t, &s], uav: &[&out], ..Default::default() })), "{b:?}");
+            // per-plane copies: 4 and 1 bytes per texel
+            assert_eq!((t.plane_layout(0, Plane::Depth).unwrap().block_size, t.plane_layout(0, Plane::Stencil).unwrap().block_size), (4, 1));
+            let rb = device.create_buffer(BufferDesc { size: t.plane_layout(0, Plane::Stencil).unwrap().size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            t.copy_to(&rb, &CopyRegion { src_plane: Plane::Stencil, ..Default::default() }).unwrap();
+            assert!(rb.readback(0, 0).unwrap().chunks(t.plane_layout(0, Plane::Stencil).unwrap().row_pitch as usize).all(|row| row[..4] == [7; 4]), "{b:?} {format:?}");
+            let l = t.plane_layout(0, Plane::Depth).unwrap();
+            let rb = device.create_buffer(BufferDesc { size: l.size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            t.copy_to(&rb, &CopyRegion { src_plane: Plane::Depth, ..Default::default() }).unwrap();
+            let word = u32::from_le_bytes(rb.readback(4, 0).unwrap().try_into().unwrap());
+            if format == Format::D24_UNORM_S8_UINT {
+                // 0.5 · (2^24 − 1) rounds to 8388608; vendors may round either way
+                assert!(((word & 0xFF_FFFF) as i64 - 8388608).abs() <= 1, "{b:?}: D24 depth 0.5 gave {}", word & 0xFF_FFFF);
+            } else {
+                assert_eq!(f32::from_bits(word), 0.5, "{b:?}: D32 depth");
+            }
+            // a stencil load on a depth-only target is an error
+            let d32 = device.create_texture(TextureDesc::d2(4, 4, Format::D32_FLOAT)).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d32, load: Load::Clear(1.0), store: true, stencil: Load::Clear(1) }) })), "{b:?}");
+        }
+        clean(&device);
+    }
+}

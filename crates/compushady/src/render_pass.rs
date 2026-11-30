@@ -26,7 +26,7 @@ pub enum Load<T> {
 /// A colour target of a render pass (`SV_Target0..` in order).
 #[derive(Clone, Copy)]
 pub struct ColorTarget<'a> {
-    /// A 2D texture or a mip view of one.
+    /// A 2D texture, or a view of one mip and one slice of one.
     pub view: &'a Texture,
     pub load: Load<[f32; 4]>,
     /// Keep what the pass drew (otherwise the contents are undefined after it).
@@ -36,10 +36,21 @@ pub struct ColorTarget<'a> {
 /// The depth target of a render pass.
 #[derive(Clone, Copy)]
 pub struct DepthTarget<'a> {
-    /// A 2D texture with a depth format, or a mip view of one.
+    /// A 2D texture with a depth format, or a view of one mip and one slice of one.
     pub view: &'a Texture,
     pub load: Load<f32>,
     pub store: bool,
+    /// `Clear(v)` clears the stencil plane and `Load` keeps it; `DontCare` (default with `new`)
+    /// leaves it undefined. Any value other than `DontCare` needs a depth-stencil format (spec
+    /// §10.1). Stencil is always stored.
+    pub stencil: Load<u8>,
+}
+
+impl<'a> DepthTarget<'a> {
+    /// A depth target that leaves the stencil plane undefined (`stencil: Load::DontCare`).
+    pub fn new(view: &'a Texture, load: Load<f32>, store: bool) -> Self {
+        Self { view, load, store, stencil: Load::DontCare }
+    }
 }
 
 /// The targets of [`CommandList::begin_render`](crate::CommandList::begin_render): up to 8
@@ -145,7 +156,7 @@ fn count(c: &Option<(Arc<dyn ResourceImpl>, u64)>) -> Option<(&dyn ResourceImpl,
 pub(crate) struct OpenPass {
     /// (view, load, store) of each colour target.
     pub color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool)>,
-    pub depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool)>,
+    pub depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>)>,
     /// Colour formats in order, and the depth format.
     pub formats: (Vec<Format>, Option<Format>),
     pub size: (u32, u32),
@@ -160,7 +171,7 @@ pub(crate) struct OpenPass {
 impl OpenPass {
     pub fn new(
         color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool)>,
-        depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool)>,
+        depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>)>,
         formats: (Vec<Format>, Option<Format>),
         size: (u32, u32),
         target_uses: Vec<Use>,
@@ -200,12 +211,12 @@ impl OpenPass {
     }
 }
 
-/// Two subresources of one resource overlap (a whole resource overlaps each of its mips).
+/// Two subresources of one resource overlap (a whole resource overlaps each of its subresources).
 /// Every pair is spelled out, with no catch-all: a new `Sub` kind must decide here.
 pub(crate) fn overlaps(a: Sub, b: Sub) -> bool {
     match (a, b) {
-        (Sub::Mip(x), Sub::Mip(y)) => x == y,
-        (Sub::Whole, Sub::Whole) | (Sub::Whole, Sub::Mip(_)) | (Sub::Mip(_), Sub::Whole) => true,
+        (Sub::Sub(x), Sub::Sub(y)) => x == y,
+        (Sub::Whole, Sub::Whole) | (Sub::Whole, Sub::Sub(_)) | (Sub::Sub(_), Sub::Whole) => true,
     }
 }
 
@@ -215,7 +226,7 @@ mod tests {
     use crate::tracker::{Access, ResourceKey, Stages, State};
 
     fn u(key: ResourceKey, access: Access) -> Use {
-        Use { key, sub: Sub::Whole, mips: 1, state: State::new(access, Stages::GRAPHICS) }
+        Use { key, sub: Sub::Whole, subs: 1, state: State::new(access, Stages::GRAPHICS) }
     }
 
     fn pass() -> OpenPass {
@@ -283,9 +294,9 @@ mod tests {
     fn different_mips_do_not_conflict() {
         let mut p = pass();
         let mut a = u(1, Access::Storage);
-        a.sub = Sub::Mip(0);
+        a.sub = Sub::Sub(0);
         let mut b = u(1, Access::ShaderRead);
-        b.sub = Sub::Mip(1);
+        b.sub = Sub::Sub(1);
         p.add_uses(&[a]).unwrap();
         p.add_uses(&[b]).unwrap();
         // The whole texture overlaps the written mip.

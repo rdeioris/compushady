@@ -51,20 +51,20 @@ use super::{D3d12Fence, ListPair, Logical};
 use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
-use crate::tracker::{Access, State, Sub};
+use crate::tracker::{Access, State, Sub, subresource};
 use crate::types::HeapType;
 use crate::{Error, Result};
 
-/// Per mip of a buffer or simultaneous-access texture (which start every list in COMMON).
+/// Per subresource of a buffer or simultaneous-access texture (which start every list in
+/// COMMON), by D3D12 subresource index.
 struct Decaying {
     resource: ID3D12Resource,
     buffer: bool,
     uav: bool,
-    mips: u32,
-    slices: u32,
-    /// The state the list assumed at its start (from its first barrier on that mip).
+    subs: u32,
+    /// The state the list assumed at its start (from its first barrier on that subresource).
     first: Vec<Option<D3D12_RESOURCE_STATES>>,
-    /// The state the list's barriers left the mip in; `None` before any.
+    /// The state the list's barriers left the subresource in; `None` before any.
     current: Vec<Option<D3D12_RESOURCE_STATES>>,
     /// Something the tracker cannot see wrote it (fix-ups only): a UAV barrier too.
     dirty: bool,
@@ -75,15 +75,14 @@ struct Decaying {
 
 impl Decaying {
     fn new(r: &D3d12Resource) -> Self {
-        let mips = r.info().mips();
+        let subs = r.info().subresources();
         Self {
             resource: r.resource.clone(),
             buffer: r.is_buffer(),
             uav: uav_capable(r),
-            mips,
-            slices: r.info().slices(),
-            first: vec![None; mips as usize],
-            current: vec![None; mips as usize],
+            subs,
+            first: vec![None; subs as usize],
+            current: vec![None; subs as usize],
             dirty: false,
             pinned: false,
         }
@@ -95,10 +94,9 @@ impl Decaying {
             resource: self.resource.clone(),
             buffer: self.buffer,
             uav: self.uav,
-            mips: self.mips,
-            slices: self.slices,
-            first: vec![None; self.mips as usize],
-            current: vec![None; self.mips as usize],
+            subs: self.subs,
+            first: vec![None; self.subs as usize],
+            current: vec![None; self.subs as usize],
             dirty: false,
             pinned: false,
         }
@@ -228,10 +226,10 @@ impl D3d12CommandList {
         }
     }
 
-    /// A copy within `r` transitions it from COPY_DEST, the state of its `CopyWithin` use. A
-    /// buffer or simultaneous-access texture the current segment has not moved yet is COMMON
-    /// (after a heap or bindless operation the first segment's fix-ups have decayed): its
-    /// untouched mips start the segment in COPY_DEST, which the segment's prefix sets.
+    /// A copy within buffer `r` transitions it from COPY_DEST, the state of its `CopyWithin`
+    /// use. A buffer the current segment has not moved yet is COMMON (after a heap or bindless
+    /// operation the first segment's fix-ups have decayed): it starts the segment in COPY_DEST,
+    /// which the segment's prefix sets.
     fn assume_copy_dest(&mut self, r: &D3d12Resource) {
         if let Class::Decaying(_) = class(r) {
             let d = self.decaying.entry(key(r)).or_insert_with(|| Decaying::new(r));
@@ -293,10 +291,9 @@ impl D3d12CommandList {
             let mut out = Vec::new();
             for c in pass.color {
                 if let Class::Decaying(r) = class(c.view.as_ref()) {
-                    // Pass targets are single 2D subresources: mip `mip` of slice 0 (a baked
-                    // array target of a one-shot draw too).
-                    let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
-                    out.push(transition(&r.resource, mip, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    // Pass targets are single 2D subresources: one mip of one slice (slice 0 of
+                    // a baked array target of a one-shot draw).
+                    out.push(transition(&r.resource, target_subresource(c.view), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 }
             }
             self.emit(&list, &out);
@@ -307,6 +304,7 @@ impl D3d12CommandList {
         for c in pass.color {
             let r = resource(c.view.as_ref())?;
             let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
+            let sub = target_subresource(c.view);
             let handle = self.rtvs.alloc(&self.logical, &mut self.keep)?;
             let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: r.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
             if c.view.info().slices() > 1 {
@@ -321,16 +319,17 @@ impl D3d12CommandList {
             match c.load {
                 Load::Load => {}
                 Load::Clear(color) => unsafe { list.ClearRenderTargetView(handle, &color, None) },
-                Load::DontCare => discard(&list, &r.resource, mip),
+                Load::DontCare => discard(&list, &r.resource, sub),
             }
             if !c.store {
-                self.discards.push((r.resource.clone(), mip));
+                self.discards.push((r.resource.clone(), sub));
             }
         }
         let mut dsv = None;
         if let Some(d) = &pass.depth {
             let r = resource(d.view.as_ref())?;
             let mip = r.mip.as_ref().map_or(0, |(v, _)| v.mips.start);
+            let sub = target_subresource(d.view);
             let handle = self.dsvs.alloc(&self.logical, &mut self.keep)?;
             let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
             if d.view.info().slices() > 1 {
@@ -344,10 +343,10 @@ impl D3d12CommandList {
             match d.load {
                 Load::Load => {}
                 Load::Clear(depth) => unsafe { list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None) },
-                Load::DontCare => discard(&list, &r.resource, mip),
+                Load::DontCare => discard(&list, &r.resource, sub),
             }
             if !d.store {
-                self.discards.push((r.resource.clone(), mip));
+                self.discards.push((r.resource.clone(), sub));
             }
         }
         unsafe {
@@ -392,11 +391,11 @@ impl D3d12CommandList {
             let uniform = d.first.iter().all(|s| *s == d.first[0]);
             match d.first[0] {
                 _ if promote && d.buffer && !d.pinned => {}
-                Some(s) if uniform => transitions(prefix, &d.resource, Sub::Whole, d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, s),
+                Some(s) if uniform => transitions(prefix, &d.resource, Sub::Whole, D3D12_RESOURCE_STATE_COMMON, s),
                 _ => {
-                    for (m, s) in d.first.iter().enumerate() {
+                    for (i, s) in d.first.iter().enumerate() {
                         if let Some(s) = s {
-                            transitions(prefix, &d.resource, Sub::Mip(m as u32), d.mips, d.slices, D3D12_RESOURCE_STATE_COMMON, *s);
+                            transitions(prefix, &d.resource, Sub::Sub(i as u32), D3D12_RESOURCE_STATE_COMMON, *s);
                         }
                     }
                 }
@@ -420,7 +419,7 @@ impl D3d12CommandList {
             Class::Persistent(r) => {
                 let (before, after) = (state(b.before, r.is_buffer()), state(b.after, r.is_buffer()));
                 if before != after {
-                    transitions(out, &r.resource, b.sub, r.info().mips(), r.info().slices(), before, after);
+                    transitions(out, &r.resource, b.sub, before, after);
                 }
                 if uav && uav_capable(r) {
                     out.push(uav_barrier(Some(&r.resource)));
@@ -430,31 +429,31 @@ impl D3d12CommandList {
                 let d = self.decaying.entry(key(b.resource)).or_insert_with(|| Decaying::new(r));
                 let tracked = state(b.before, d.buffer);
                 let after = state(b.after, d.buffer);
-                // A mip the list has not moved yet starts the list in `tracked`.
-                let before_of = |d: &Decaying, m: u32| d.current[m as usize].unwrap_or(tracked);
+                // A subresource the list has not moved yet starts the list in `tracked`.
+                let before_of = |d: &Decaying, i: u32| d.current[i as usize].unwrap_or(tracked);
                 let (lo, hi) = match b.sub {
-                    Sub::Whole => (0, d.mips),
-                    Sub::Mip(m) => (m, m + 1),
+                    Sub::Whole => (0, d.subs),
+                    Sub::Sub(i) => (i, i + 1),
                 };
                 let first = before_of(d, lo);
-                if matches!(b.sub, Sub::Whole) && (lo..hi).all(|m| before_of(d, m) == first) {
+                if matches!(b.sub, Sub::Whole) && (lo..hi).all(|i| before_of(d, i) == first) {
                     if first != after {
-                        transitions(out, &d.resource, Sub::Whole, d.mips, d.slices, first, after);
+                        transitions(out, &d.resource, Sub::Whole, first, after);
                     }
                 } else {
-                    for m in lo..hi {
-                        let before = before_of(d, m);
+                    for i in lo..hi {
+                        let before = before_of(d, i);
                         if before != after {
-                            transitions(out, &d.resource, Sub::Mip(m), d.mips, d.slices, before, after);
+                            transitions(out, &d.resource, Sub::Sub(i), before, after);
                         }
                     }
                 }
-                for m in lo as usize..hi as usize {
-                    if d.current[m].is_none() {
-                        // The list's first barrier on this mip.
-                        d.first[m] = Some(tracked);
+                for i in lo as usize..hi as usize {
+                    if d.current[i].is_none() {
+                        // The list's first barrier on this subresource.
+                        d.first[i] = Some(tracked);
                     }
-                    d.current[m] = Some(after);
+                    d.current[i] = Some(after);
                 }
                 if uav && d.uav {
                     out.push(uav_barrier(Some(&d.resource)));
@@ -542,12 +541,21 @@ fn transition(resource: &ID3D12Resource, subresource: u32, before: D3D12_RESOURC
     }
 }
 
-/// Transitions of `sub`: every subresource, or mip `m` of every array slice.
-fn transitions(out: &mut Vec<D3D12_RESOURCE_BARRIER>, resource: &ID3D12Resource, sub: Sub, mips: u32, slices: u32, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+/// The transition of `sub`: every subresource, or one.
+fn transitions(out: &mut Vec<D3D12_RESOURCE_BARRIER>, resource: &ID3D12Resource, sub: Sub, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
     match sub {
         Sub::Whole => out.push(transition(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after)),
-        // D3D12CalcSubresource(m, slice, plane 0, mips, slices).
-        Sub::Mip(m) => out.extend((0..slices.max(1)).map(|slice| transition(resource, m + slice * mips, before, after))),
+        // The tracker's index is D3D12's subresource index.
+        Sub::Sub(i) => out.push(transition(resource, i, before, after)),
+    }
+}
+
+/// The subresource a pass target draws to: its view's mip and first slice, plane 0 (mip 0 of
+/// slice 0 for a whole texture).
+fn target_subresource(view: &Arc<dyn ResourceImpl>) -> u32 {
+    match view.view_of() {
+        Some((parent, v)) => subresource(v.mips.start, v.slices.start, 0, parent.info().mips(), parent.info().slices()),
+        None => 0,
     }
 }
 
@@ -572,12 +580,12 @@ fn push_unique_global_uav(out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     }
 }
 
-/// Discard mip `mip` (slice 0: the slice a pass draws into) of a pass target: its contents become
-/// undefined. Inside a pass the target is in RENDER_TARGET or DEPTH_WRITE: from the pass's
-/// barriers, or for the colour targets of an untracked pass from the transitions at the top of
-/// its segment (see `begin_render`).
-fn discard(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, mip: u32) {
-    let region = D3D12_DISCARD_REGION { NumRects: 0, pRects: std::ptr::null(), FirstSubresource: mip, NumSubresources: 1 };
+/// Discard subresource `sub` (the mip and slice a pass draws into, see `target_subresource`) of
+/// a pass target: its contents become undefined. Inside a pass the target is in RENDER_TARGET or
+/// DEPTH_WRITE: from the pass's barriers, or for the colour targets of an untracked pass from the
+/// transitions at the top of its segment (see `begin_render`).
+fn discard(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, sub: u32) {
+    let region = D3D12_DISCARD_REGION { NumRects: 0, pRects: std::ptr::null(), FirstSubresource: sub, NumSubresources: 1 };
     unsafe { list.DiscardResource(resource, Some(&region)) };
 }
 
@@ -692,18 +700,11 @@ impl CommandListImpl for D3d12CommandList {
             Op::Copy { src, dst, copy } => {
                 let (src, dst) = (resource(src)?, resource(dst)?);
                 let list = self.list()?;
-                // A copy within one texture: the tracker left it in COPY_DEST, its source
-                // subresource reads from COPY_SOURCE for the copy.
-                let within = match *copy {
-                    ResolvedCopy::TextureToTexture { src_slice, src_mip, .. } if src.resource == dst.resource => Some(src.subresource(src_slice, src_mip)),
-                    _ => None,
-                };
-                if src.resource == dst.resource {
+                // A copy within one texture names two subresources, which the tracker moved to
+                // COPY_SOURCE and COPY_DEST: nothing more. A copy within one buffer is one
+                // `CopyWithin` use, in COPY_DEST.
+                if src.resource == dst.resource && src.is_buffer() {
                     self.assume_copy_dest(src);
-                }
-                let around = |before, after| within.map(|sub| transition(&src.resource, sub, before, after));
-                if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE) {
-                    self.emit(&list, &[b]);
                 }
                 match *copy {
                     // D3D12 has no state in which one buffer is both the source and the
@@ -721,9 +722,6 @@ impl CommandListImpl for D3d12CommandList {
                         self.keep.push(unknown(&temp)?);
                     }
                     _ => unsafe { src.record_copy(&list, dst, *copy) },
-                }
-                if let Some(b) = around(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST) {
-                    self.emit(&list, &[b]);
                 }
             }
             Op::BuildTlas { tlas, instances } => {
@@ -743,8 +741,8 @@ impl CommandListImpl for D3d12CommandList {
             Op::BeginRender { pass } => self.begin_render(pass)?,
             Op::EndRender => {
                 let list = self.list()?;
-                for (r, mip) in self.discards.drain(..) {
-                    discard(&list, &r, mip);
+                for (r, sub) in self.discards.drain(..) {
+                    discard(&list, &r, sub);
                 }
                 self.in_pass = false;
                 // What the pass's heap or bindless draws promoted decays before the rest.
@@ -817,7 +815,7 @@ impl CommandListImpl for D3d12CommandList {
                     let after = state(b.after, d.buffer);
                     match b.sub {
                         Sub::Whole => d.first.iter_mut().for_each(|s| *s = Some(after)),
-                        Sub::Mip(m) => d.first[m as usize] = Some(after),
+                        Sub::Sub(i) => d.first[i as usize] = Some(after),
                     }
                     d.dirty |= b.before.dirty && d.uav;
                 }
@@ -865,7 +863,7 @@ impl CommandListImpl for D3d12CommandList {
         let before = state(from, r.is_buffer());
         if before != D3D12_RESOURCE_STATE_COMMON {
             let mut out = Vec::new();
-            transitions(&mut out, &r.resource, sub, r.info().mips(), r.info().slices(), before, D3D12_RESOURCE_STATE_COMMON);
+            transitions(&mut out, &r.resource, sub, before, D3D12_RESOURCE_STATE_COMMON);
             self.emit(&list, &out);
         }
         Ok(())

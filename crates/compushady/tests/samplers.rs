@@ -143,7 +143,7 @@ fn comparison() {
         // depth 0.5 everywhere, from a pass that only clears
         let d = device.create_texture(TextureDesc::d2(4, 4, Format::D32_FLOAT)).unwrap();
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d, load: Load::Clear(0.5), store: true }) }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d, load: Load::Clear(0.5), store: true, stencil: Load::DontCare }) }).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
         let out = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();

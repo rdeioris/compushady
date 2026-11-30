@@ -52,7 +52,33 @@ pub(crate) type KeySet<K> = HashSet<K, BuildHasherDefault<KeyHasher>>;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Sub {
     Whole,
-    Mip(u32),
+    /// One subresource: index = mip + slice·mips + plane·mips·slices (see `subresource`).
+    Sub(u32),
+}
+
+/// D3D12's subresource index (`D3D12CalcSubresource`): what `Sub::Sub` holds.
+pub(crate) fn subresource(mip: u32, slice: u32, plane: u32, mips: u32, slices: u32) -> u32 {
+    mip + slice * mips + plane * mips * slices
+}
+
+/// `(mip, slice, plane)` of a subresource index.
+#[cfg_attr(not(any(all(feature = "vulkan", not(target_arch = "wasm32")), test)), allow(dead_code))] // Vulkan barriers.
+pub(crate) fn split(index: u32, mips: u32, slices: u32) -> (u32, u32, u32) {
+    let (mips, slices) = (mips.max(1), slices.max(1));
+    (index % mips, (index / mips) % slices, index / (mips * slices))
+}
+
+/// The subresources a view shows, in its texture (`texture`: the texture's info): `[Whole]`
+/// when it shows them all. `Plane::All` of a depth-stencil texture shows both planes.
+pub(crate) fn view_subs(v: &crate::view::ResolvedView, texture: &crate::backend::ResourceInfo) -> Vec<Sub> {
+    if v.whole {
+        return vec![Sub::Whole];
+    }
+    let (mips, slices) = (texture.mips(), texture.slices());
+    let planes = if v.plane == crate::Plane::All { 0..texture.planes() } else { v.plane_index..v.plane_index + 1 };
+    planes
+        .flat_map(|p| v.slices.clone().flat_map(move |s| v.mips.clone().map(move |m| Sub::Sub(subresource(m, s, p, mips, slices)))))
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -207,8 +233,8 @@ impl Barrier {
 pub(crate) struct Use {
     pub key: ResourceKey,
     pub sub: Sub,
-    /// Mip count of the resource (1 for buffers).
-    pub mips: u32,
+    /// Subresource count of the resource (1 for buffers).
+    pub subs: u32,
     pub state: State,
 }
 
@@ -221,20 +247,20 @@ pub(crate) struct Recorded {
 #[derive(Clone)]
 enum Entry {
     Whole(State),
-    Mips(Vec<State>),
+    Subs(Vec<State>),
 }
 
 impl Entry {
     fn dirty(&mut self) {
         match self {
             Entry::Whole(s) => *s = s.dirtied(),
-            Entry::Mips(v) => v.iter_mut().for_each(|s| *s = s.dirtied()),
+            Entry::Subs(v) => v.iter_mut().for_each(|s| *s = s.dirtied()),
         }
     }
     fn clean(&mut self) {
         match self {
             Entry::Whole(s) => s.dirty = false,
-            Entry::Mips(v) => v.iter_mut().for_each(|s| s.dirty = false),
+            Entry::Subs(v) => v.iter_mut().for_each(|s| s.dirty = false),
         }
     }
 }
@@ -258,8 +284,8 @@ fn step(key: ResourceKey, sub: Sub, prev: State, next: State) -> (State, Option<
     (after, Some(Barrier { key, sub, before: prev, after }))
 }
 
-/// Per-mip states collapse to one whole state only when every mip agrees: a union would
-/// overstate what each mip has seen (visibility on Vulkan, the mapped state on D3D12).
+/// Per-subresource states collapse to one whole state only when every subresource agrees: a union would
+/// overstate what each subresource has seen (visibility on Vulkan, the mapped state on D3D12).
 fn collapse(v: &[State]) -> Option<State> {
     let first = *v.first()?;
     v.iter().all(|s| *s == first).then_some(first)
@@ -272,10 +298,10 @@ fn apply(entry: &mut Entry, u: &Use, out: &mut Vec<Barrier>) {
             *s = n;
             out.extend(b);
         }
-        (Sub::Whole, Entry::Mips(v)) => {
-            // Each mip steps from its own state.
+        (Sub::Whole, Entry::Subs(v)) => {
+            // Each subresource steps from its own state.
             for (m, s) in v.iter_mut().enumerate() {
-                let (n, b) = step(u.key, Sub::Mip(m as u32), *s, u.state);
+                let (n, b) = step(u.key, Sub::Sub(m as u32), *s, u.state);
                 *s = n;
                 out.extend(b);
             }
@@ -283,35 +309,35 @@ fn apply(entry: &mut Entry, u: &Use, out: &mut Vec<Barrier>) {
                 *entry = Entry::Whole(s);
             }
         }
-        (Sub::Mip(m), Entry::Whole(s)) => {
-            let mut v = vec![*s; u.mips.max(1) as usize];
+        (Sub::Sub(m), Entry::Whole(s)) => {
+            let mut v = vec![*s; u.subs.max(1) as usize];
             debug_assert!((m as usize) < v.len());
-            let (n, b) = step(u.key, Sub::Mip(m), v[m as usize], u.state);
+            let (n, b) = step(u.key, Sub::Sub(m), v[m as usize], u.state);
             v[m as usize] = n;
             out.extend(b);
-            *entry = Entry::Mips(v);
+            *entry = Entry::Subs(v);
         }
-        (Sub::Mip(m), Entry::Mips(v)) => {
+        (Sub::Sub(m), Entry::Subs(v)) => {
             debug_assert!((m as usize) < v.len());
-            let (n, b) = step(u.key, Sub::Mip(m), v[m as usize], u.state);
+            let (n, b) = step(u.key, Sub::Sub(m), v[m as usize], u.state);
             v[m as usize] = n;
             out.extend(b);
         }
     }
 }
 
-/// One key as this list has used it. A mip the list has not touched yet is `None`: its
+/// One key as this list has used it. A subresource the list has not touched yet is `None`: its
 /// state is the device's, and its first use is compared with the device at submit.
 enum LEntry {
     Whole(State),
-    Mips(Vec<Option<State>>),
+    Subs(Vec<Option<State>>),
 }
 
-/// A first use inside a list: (key, sub, mips, state) as `fixups` compares it with the device.
+/// A first use inside a list: (key, sub, subs, state) as `fixups` compares it with the device.
 type FirstUse = (ResourceKey, Sub, u32, State);
 
 fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: bool, barriers: &mut Vec<Barrier>, full: &mut bool) {
-    let mips = u.mips.max(1) as usize;
+    let subs = u.subs.max(1) as usize;
     if let LEntry::Whole(s) = *entry {
         match u.sub {
             Sub::Whole => {
@@ -320,26 +346,26 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
                 barriers.extend(b);
                 return;
             }
-            Sub::Mip(_) => *entry = LEntry::Mips(vec![Some(s); mips]),
+            Sub::Sub(_) => *entry = LEntry::Subs(vec![Some(s); subs]),
         }
     }
     let v = match &mut *entry {
-        LEntry::Mips(v) => v,
+        LEntry::Subs(v) => v,
         LEntry::Whole(_) => unreachable!("split above"),
     };
     match u.sub {
         Sub::Whole => {
-            // Each mip steps from its own state; untouched mips are compared with the device
+            // Each subresource steps from its own state; untouched subresources are compared with the device
             // at submit.
             for (i, slot) in v.iter_mut().enumerate() {
                 match *slot {
                     None => {
-                        first.push((u.key, Sub::Mip(i as u32), u.mips, u.state));
+                        first.push((u.key, Sub::Sub(i as u32), u.subs, u.state));
                         *full |= unknown;
                         *slot = Some(u.state);
                     }
                     Some(s) => {
-                        let (n, b) = step(u.key, Sub::Mip(i as u32), s, u.state);
+                        let (n, b) = step(u.key, Sub::Sub(i as u32), s, u.state);
                         *slot = Some(n);
                         barriers.extend(b);
                     }
@@ -350,12 +376,12 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
                 *entry = LEntry::Whole(s);
             }
         }
-        Sub::Mip(m) => {
+        Sub::Sub(m) => {
             let i = m as usize;
             debug_assert!(i < v.len());
             match v[i] {
                 None => {
-                    first.push((u.key, u.sub, u.mips, u.state));
+                    first.push((u.key, u.sub, u.subs, u.state));
                     *full |= unknown;
                     v[i] = Some(u.state);
                 }
@@ -371,7 +397,7 @@ fn list_apply(u: &Use, entry: &mut LEntry, first: &mut Vec<FirstUse>, unknown: b
 
 /// The accesses of one command list, in recording order.
 pub(crate) struct ListTracker {
-    /// First use of each key or mip (compared with the device state at submit).
+    /// First use of each key or subresource (compared with the device state at submit).
     first: Vec<FirstUse>,
     last: KeyMap<ResourceKey, LEntry>,
     /// Keys passed to `barrier_on` before the list used them: dirty at submit.
@@ -379,7 +405,7 @@ pub(crate) struct ListTracker {
     /// (key, sub) the list wrote, or made unknown: their final state does not continue the
     /// device's (see `DeviceState::commit`).
     written: KeySet<(ResourceKey, Sub)>,
-    /// Mips passed to `barrier_on` while the list had not used them yet: dirty at submit.
+    /// Subresources passed to `barrier_on` while the list had not used them yet: dirty at submit.
     pending: KeySet<(ResourceKey, u32)>,
     /// `mark_unknown_after` was called: first uses from now on need a full barrier.
     unknown: bool,
@@ -422,15 +448,15 @@ impl ListTracker {
             match self.last.get_mut(&u.key) {
                 Some(entry) => list_apply(u, entry, &mut self.first, self.unknown, barriers, &mut full),
                 None => {
-                    self.first.push((u.key, u.sub, u.mips, u.state));
+                    self.first.push((u.key, u.sub, u.subs, u.state));
                     full |= self.unknown;
                     let entry = match u.sub {
                         Sub::Whole => LEntry::Whole(u.state),
-                        Sub::Mip(m) => {
-                            let mut v = vec![None; u.mips.max(1) as usize];
+                        Sub::Sub(m) => {
+                            let mut v = vec![None; u.subs.max(1) as usize];
                             debug_assert!((m as usize) < v.len());
                             v[m as usize] = Some(u.state);
-                            LEntry::Mips(v)
+                            LEntry::Subs(v)
                         }
                     };
                     self.last.insert(u.key, entry);
@@ -457,7 +483,7 @@ impl ListTracker {
         for e in self.last.values_mut() {
             match e {
                 LEntry::Whole(s) => *s = s.dirtied(),
-                LEntry::Mips(v) => v.iter_mut().flatten().for_each(|s| *s = s.dirtied()),
+                LEntry::Subs(v) => v.iter_mut().flatten().for_each(|s| *s = s.dirtied()),
             }
         }
     }
@@ -470,7 +496,7 @@ impl ListTracker {
                     self.forced.insert(*k);
                 }
                 Some(LEntry::Whole(s)) => *s = s.dirtied(),
-                Some(LEntry::Mips(v)) => {
+                Some(LEntry::Subs(v)) => {
                     for (i, slot) in v.iter_mut().enumerate() {
                         match slot {
                             Some(s) => *s = s.dirtied(),
@@ -499,7 +525,7 @@ impl DeviceState {
 
     pub fn fixups(&self, list: &ListTracker) -> Recorded {
         let mut out = Recorded { barriers: Vec::new(), full: list.leading_full };
-        for (key, sub, mips, state) in &list.first {
+        for (key, sub, subs, state) in &list.first {
             let mut entry = match self.states.get(key) {
                 Some(e) => e.clone(),
                 None => {
@@ -507,23 +533,23 @@ impl DeviceState {
                     Entry::Whole(State::COMMON)
                 }
             };
-            let pending = matches!(sub, Sub::Mip(m) if list.pending.contains(&(*key, *m)));
+            let pending = matches!(sub, Sub::Sub(m) if list.pending.contains(&(*key, *m)));
             if list.forced.contains(key) || pending {
                 entry.dirty();
             }
-            apply(&mut entry, &Use { key: *key, sub: *sub, mips: *mips, state: *state }, &mut out.barriers);
+            apply(&mut entry, &Use { key: *key, sub: *sub, subs: *subs, state: *state }, &mut out.barriers);
         }
         out
     }
 
-    /// The device entry for `key`, split into `mips` per-mip states if it was whole.
-    fn mips_of(&mut self, key: ResourceKey, mips: usize) -> &mut Vec<State> {
+    /// The device entry for `key`, split into `subs` per-subresource states if it was whole.
+    fn subs_of(&mut self, key: ResourceKey, subs: usize) -> &mut Vec<State> {
         let entry = self.states.entry(key).or_insert(Entry::Whole(State::COMMON));
         if let Entry::Whole(s) = *entry {
-            *entry = Entry::Mips(vec![s; mips]);
+            *entry = Entry::Subs(vec![s; subs]);
         }
         match entry {
-            Entry::Mips(v) => v,
+            Entry::Subs(v) => v,
             Entry::Whole(_) => unreachable!("split above"),
         }
     }
@@ -533,7 +559,7 @@ impl DeviceState {
             self.states.values_mut().for_each(Entry::clean);
             self.fresh_dirty = false;
         }
-        // The list ended with a host barrier: its writes are visible everywhere. A mip the list
+        // The list ended with a host barrier: its writes are visible everywhere. A subresource the list
         // only read continues the device's state (its first read merged with it at submit);
         // after a write or an unknown access, the list's state is the whole story.
         let settle = |dev: Option<State>, s: State, wrote: bool| -> State {
@@ -546,54 +572,54 @@ impl DeviceState {
         let written_keys: HashSet<ResourceKey> = list.written.iter().map(|(k, _)| *k).collect();
         for (key, entry) in &list.last {
             let wrote_any = written_keys.contains(key);
-            let wrote_mip = |m: usize| list.written.contains(&(*key, Sub::Whole)) || list.written.contains(&(*key, Sub::Mip(m as u32)));
+            let wrote_sub = |m: usize| list.written.contains(&(*key, Sub::Whole)) || list.written.contains(&(*key, Sub::Sub(m as u32)));
             let new = match (entry, self.states.get(key)) {
                 (LEntry::Whole(s), None) => Entry::Whole(settle(None, *s, true)),
                 (LEntry::Whole(s), Some(Entry::Whole(d))) => Entry::Whole(settle(Some(*d), *s, wrote_any)),
-                (LEntry::Whole(s), Some(Entry::Mips(dv))) => {
-                    Entry::Mips(dv.iter().enumerate().map(|(m, d)| settle(Some(*d), *s, wrote_mip(m))).collect())
+                (LEntry::Whole(s), Some(Entry::Subs(dv))) => {
+                    Entry::Subs(dv.iter().enumerate().map(|(m, d)| settle(Some(*d), *s, wrote_sub(m))).collect())
                 }
-                (LEntry::Mips(v), dev) => {
-                    // Mips the list never touched keep the device's state.
-                    let dev_mip = |m: usize| match dev {
+                (LEntry::Subs(v), dev) => {
+                    // Subresources the list never touched keep the device's state.
+                    let dev_sub = |m: usize| match dev {
                         None => None,
                         Some(Entry::Whole(d)) => Some(*d),
-                        Some(Entry::Mips(dv)) => dv.get(m).copied(),
+                        Some(Entry::Subs(dv)) => dv.get(m).copied(),
                     };
-                    Entry::Mips(
+                    Entry::Subs(
                         v.iter()
                             .enumerate()
                             .map(|(m, slot)| match slot {
-                                Some(s) => settle(dev_mip(m), *s, wrote_mip(m)),
-                                None => dev_mip(m).unwrap_or(State::COMMON),
+                                Some(s) => settle(dev_sub(m), *s, wrote_sub(m)),
+                                None => dev_sub(m).unwrap_or(State::COMMON),
                             })
                             .collect(),
                     )
                 }
             };
             let new = match new {
-                Entry::Mips(v) => collapse(&v).map(Entry::Whole).unwrap_or(Entry::Mips(v)),
+                Entry::Subs(v) => collapse(&v).map(Entry::Whole).unwrap_or(Entry::Subs(v)),
                 whole => whole,
             };
             self.states.insert(*key, new);
         }
-        // barrier_on named a mip the list never used: the device's copy stays dirty.
+        // barrier_on named a subresource the list never used: the device's copy stays dirty.
         for (key, i) in &list.pending {
-            if let Some(LEntry::Mips(v)) = list.last.get(key)
+            if let Some(LEntry::Subs(v)) = list.last.get(key)
                 && v[*i as usize].is_none()
             {
-                let dev = self.mips_of(*key, v.len());
+                let dev = self.subs_of(*key, v.len());
                 dev[*i as usize] = dev[*i as usize].dirtied();
             }
         }
         // barrier_on named a key before the list used it: whatever of it the list never used
-        // (every mip, or the mips it did not reach) stays dirty too.
+        // (every subresource, or those it did not reach) stays dirty too.
         for key in &list.forced {
             match list.last.get(key) {
                 None => self.mark_dirty(*key),
-                Some(LEntry::Mips(v)) => {
+                Some(LEntry::Subs(v)) => {
                     let unused: Vec<usize> = v.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(m, _)| m).collect();
-                    let dev = self.mips_of(*key, v.len());
+                    let dev = self.subs_of(*key, v.len());
                     for m in unused {
                         dev[m] = dev[m].dirtied();
                     }
@@ -611,13 +637,13 @@ impl DeviceState {
         self.states.entry(key).or_insert(Entry::Whole(State::COMMON)).dirty();
     }
 
-    /// The state submitted lists left `key` in, whole or per mip (empty for a resource no list
+    /// The state submitted lists left `key` in, whole or per subresource (empty for a resource no list
     /// has used: a new one).
     pub fn states_of(&self, key: ResourceKey) -> Vec<(Sub, State)> {
         match self.states.get(&key) {
             None => Vec::new(),
             Some(Entry::Whole(s)) => vec![(Sub::Whole, *s)],
-            Some(Entry::Mips(v)) => v.iter().enumerate().map(|(m, s)| (Sub::Mip(m as u32), *s)).collect(),
+            Some(Entry::Subs(v)) => v.iter().enumerate().map(|(m, s)| (Sub::Sub(m as u32), *s)).collect(),
         }
     }
 
@@ -639,7 +665,7 @@ mod tests {
     }
 
     fn u(key: ResourceKey, access: Access, stages: Stages) -> Use {
-        Use { key, sub: Sub::Whole, mips: 1, state: st(access, stages) }
+        Use { key, sub: Sub::Whole, subs: 1, state: st(access, stages) }
     }
 
     #[test]
@@ -778,12 +804,12 @@ mod tests {
         // Whole compute read: only mip 1 needs its write made visible to compute.
         let c = t.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]).barriers;
         let widened: Vec<Sub> = c.iter().filter(|b| widens(b.before, b.after)).map(|b| b.sub).collect();
-        assert_eq!(widened, vec![Sub::Mip(1)]);
+        assert_eq!(widened, vec![Sub::Sub(1)]);
         // Whole graphics read: mip 0's compute write must reach graphics too.
         let g = t.record(&[whole3(Access::ShaderRead, Stages::GRAPHICS)]).barriers;
         let widened: Vec<Sub> = g.iter().filter(|b| widens(b.before, b.after)).map(|b| b.sub).collect();
-        assert_eq!(widened, vec![Sub::Mip(0)]);
-        assert_eq!(g.iter().find(|b| b.sub == Sub::Mip(0)).unwrap().before.stages, Stages::COMPUTE);
+        assert_eq!(widened, vec![Sub::Sub(0)]);
+        assert_eq!(g.iter().find(|b| b.sub == Sub::Sub(0)).unwrap().before.stages, Stages::COMPUTE);
         // Every mip has seen both stages now.
         assert!(t.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]).barriers.is_empty());
         assert!(t.record(&[whole3(Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
@@ -799,7 +825,7 @@ mod tests {
         let mut b = ListTracker::new();
         b.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
         let r = dev.fixups(&b);
-        let by_mip = |m: u32| r.barriers.iter().find(|x| x.sub == Sub::Mip(m)).copied();
+        let by_mip = |m: u32| r.barriers.iter().find(|x| x.sub == Sub::Sub(m)).copied();
         assert!(by_mip(0).is_none(), "mip 0 already read by compute");
         let m1 = by_mip(1).unwrap();
         assert!(!m1.hazard() && m1.before.stages == Stages::GRAPHICS && m1.after.stages == Stages::GRAPHICS.union(Stages::COMPUTE));
@@ -810,7 +836,7 @@ mod tests {
         let mut c = ListTracker::new();
         c.record(&[whole3(Access::ShaderRead, Stages::GRAPHICS)]);
         let r = dev.fixups(&c);
-        assert!(r.barriers.iter().any(|x| x.sub == Sub::Mip(0) && x.after.stages == Stages::COMPUTE.union(Stages::GRAPHICS)));
+        assert!(r.barriers.iter().any(|x| x.sub == Sub::Sub(0) && x.after.stages == Stages::COMPUTE.union(Stages::GRAPHICS)));
     }
 
     #[test]
@@ -837,22 +863,22 @@ mod tests {
 
     #[test]
     fn a_mip_use_splits_and_a_whole_use_merges() {
-        let whole = |a, s| Use { key: 1, sub: Sub::Whole, mips: 3, state: st(a, s) };
+        let whole = |a, s| Use { key: 1, sub: Sub::Whole, subs: 3, state: st(a, s) };
         let mut t = ListTracker::new();
         t.record(&[whole(Access::ShaderRead, Stages::COMPUTE)]);
-        let b = t.record(&[Use { key: 1, sub: Sub::Mip(1), mips: 3, state: st(Access::Storage, Stages::COMPUTE) }]).barriers;
+        let b = t.record(&[Use { key: 1, sub: Sub::Sub(1), subs: 3, state: st(Access::Storage, Stages::COMPUTE) }]).barriers;
         assert_eq!(b.len(), 1);
-        assert_eq!(b[0].sub, Sub::Mip(1));
+        assert_eq!(b[0].sub, Sub::Sub(1));
         let b = t.record(&[whole(Access::ShaderRead, Stages::COMPUTE)]).barriers;
         assert_eq!(b.len(), 1, "only mip 1 changed");
-        assert_eq!(b[0].sub, Sub::Mip(1));
+        assert_eq!(b[0].sub, Sub::Sub(1));
         // New stages for the whole texture, per mip: only mip 1 (written in this list) widens,
         // the others change state only.
         let w = t.record(&[whole(Access::ShaderRead, Stages::GRAPHICS)]).barriers;
         assert_eq!(w.len(), 3);
         for b in &w {
             assert!(!b.hazard());
-            assert_eq!(widens(b.before, b.after), b.sub == Sub::Mip(1), "{:?}", b.sub);
+            assert_eq!(widens(b.before, b.after), b.sub == Sub::Sub(1), "{:?}", b.sub);
         }
         assert!(t.record(&[whole(Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
     }
@@ -939,11 +965,11 @@ mod tests {
     }
 
     fn mip(m: u32, access: Access, stages: Stages) -> Use {
-        Use { key: 1, sub: Sub::Mip(m), mips: 3, state: st(access, stages) }
+        Use { key: 1, sub: Sub::Sub(m), subs: 3, state: st(access, stages) }
     }
 
     fn whole3(access: Access, stages: Stages) -> Use {
-        Use { key: 1, sub: Sub::Whole, mips: 3, state: st(access, stages) }
+        Use { key: 1, sub: Sub::Whole, subs: 3, state: st(access, stages) }
     }
 
     #[test]
@@ -961,7 +987,7 @@ mod tests {
         assert!(
             r.barriers
                 .iter()
-                .any(|b| b.sub == Sub::Mip(0) && b.hazard() && b.before.access == Access::Storage),
+                .any(|b| b.sub == Sub::Sub(0) && b.hazard() && b.before.access == Access::Storage),
             "mip 0 still holds list A's write"
         );
     }
@@ -973,9 +999,9 @@ mod tests {
         assert!(r.barriers.is_empty());
         let r = t.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
         assert_eq!(r.barriers.len(), 1);
-        assert_eq!(r.barriers[0].sub, Sub::Mip(1));
+        assert_eq!(r.barriers[0].sub, Sub::Sub(1));
         let subs: Vec<Sub> = DeviceState::new().fixups(&t).barriers.iter().map(|b| b.sub).collect();
-        assert!(subs.contains(&Sub::Mip(0)) && subs.contains(&Sub::Mip(2)));
+        assert!(subs.contains(&Sub::Sub(0)) && subs.contains(&Sub::Sub(2)));
     }
 
     #[test]
@@ -1007,13 +1033,13 @@ mod tests {
     }
 
     /// The submit-time barriers (sub, hazard) of a list recording `next` on `dev`, in mip order.
-    fn hazard_by_mip(dev: &DeviceState, next: &[Use]) -> Vec<(Sub, bool)> {
+    fn hazard_by_sub(dev: &DeviceState, next: &[Use]) -> Vec<(Sub, bool)> {
         let mut l = ListTracker::new();
         l.record(next);
         let mut v: Vec<(Sub, bool)> = dev.fixups(&l).barriers.iter().map(|b| (b.sub, b.hazard())).collect();
         v.sort_by_key(|(s, _)| match s {
             Sub::Whole => 0,
-            Sub::Mip(m) => m + 1,
+            Sub::Sub(i) => i + 1,
         });
         v
     }
@@ -1034,8 +1060,8 @@ mod tests {
         b.barrier_on(&[1]);
         assert!(b.pending.contains(&(1, 1)) && b.pending.contains(&(1, 2)));
         dev.commit(&b, false);
-        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
-        assert_eq!(h, vec![(Sub::Mip(0), true), (Sub::Mip(1), true), (Sub::Mip(2), true)]);
+        let h = hazard_by_sub(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(h, vec![(Sub::Sub(0), true), (Sub::Sub(1), true), (Sub::Sub(2), true)]);
     }
 
     #[test]
@@ -1046,11 +1072,11 @@ mod tests {
         b.barrier_on(&[1]);
         b.record(&[mip(0, Access::ShaderRead, Stages::COMPUTE)]);
         // The forced first use is a hazard at submit.
-        assert!(dev.fixups(&b).barriers.iter().all(|x| x.sub == Sub::Mip(0) && x.hazard()));
+        assert!(dev.fixups(&b).barriers.iter().all(|x| x.sub == Sub::Sub(0) && x.hazard()));
         dev.commit(&b, false);
         // Mip 0 was waited for in list b; mips 1 and 2 were not, and stay dirty.
-        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
-        assert_eq!(h, vec![(Sub::Mip(1), true), (Sub::Mip(2), true)]);
+        let h = hazard_by_sub(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(h, vec![(Sub::Sub(1), true), (Sub::Sub(2), true)]);
     }
 
     #[test]
@@ -1061,7 +1087,7 @@ mod tests {
         b.barrier_on(&[1]);
         b.record(&[u(2, Access::Storage, Stages::COMPUTE)]);
         dev.commit(&b, false);
-        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        let h = hazard_by_sub(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
         assert_eq!(h, vec![(Sub::Whole, true)]);
     }
 
@@ -1079,8 +1105,115 @@ mod tests {
         c.mark_unknown_after();
         assert!(c.written.contains(&(1, Sub::Whole)));
         dev.commit(&c, false);
-        let h = hazard_by_mip(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        let h = hazard_by_sub(&dev, &[whole3(Access::ShaderRead, Stages::COMPUTE)]);
         assert!(h.iter().all(|(_, hazard)| *hazard) && h.len() == 3, "{h:?}");
+    }
+
+    /// 2 mips × 3 slices × 2 planes.
+    const SUBS: u32 = 12;
+
+    fn at(mip: u32, slice: u32, plane: u32) -> u32 {
+        subresource(mip, slice, plane, 2, 3)
+    }
+
+    fn sub(i: u32, access: Access, stages: Stages) -> Use {
+        Use { key: 1, sub: Sub::Sub(i), subs: SUBS, state: st(access, stages) }
+    }
+
+    fn whole12(access: Access, stages: Stages) -> Use {
+        Use { key: 1, sub: Sub::Whole, subs: SUBS, state: st(access, stages) }
+    }
+
+    #[test]
+    fn subresource_index_is_d3d12s() {
+        assert_eq!(subresource(1, 2, 1, 2, 3), 11);
+        assert_eq!(split(11, 2, 3), (1, 2, 1));
+        for i in 0..SUBS {
+            let (m, s, p) = split(i, 2, 3);
+            assert_eq!(subresource(m, s, p, 2, 3), i);
+        }
+    }
+
+    #[test]
+    fn writes_to_different_slices_need_no_barrier() {
+        let mut t = ListTracker::new();
+        assert!(t.record(&[sub(at(0, 1, 0), Access::Storage, Stages::COMPUTE)]).barriers.is_empty());
+        assert!(t.record(&[sub(at(0, 2, 0), Access::Storage, Stages::COMPUTE)]).barriers.is_empty());
+        let again = t.record(&[sub(at(0, 1, 0), Access::Storage, Stages::COMPUTE)]).barriers;
+        assert_eq!(again.len(), 1);
+        assert!(again[0].hazard() && again[0].sub == Sub::Sub(at(0, 1, 0)));
+    }
+
+    #[test]
+    fn a_plane_first_use_keeps_the_device_state_of_the_other_plane() {
+        let mut dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.record(&[sub(at(0, 0, 1), Access::Storage, Stages::COMPUTE)]);
+        dev.commit(&a, false);
+        let mut b = ListTracker::new();
+        b.record(&[sub(at(0, 0, 0), Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&b, false);
+        let mut c = ListTracker::new();
+        c.record(&[whole12(Access::ShaderRead, Stages::COMPUTE)]);
+        let r = dev.fixups(&c);
+        assert!(
+            r.barriers.iter().any(|b| b.sub == Sub::Sub(at(0, 0, 1)) && b.hazard() && b.before.access == Access::Storage),
+            "plane 1 still holds list A's write"
+        );
+    }
+
+    #[test]
+    fn whole_after_a_slice_use_defers_the_untouched_subresources_to_fixups() {
+        let mut t = ListTracker::new();
+        assert!(t.record(&[sub(at(1, 2, 0), Access::Storage, Stages::COMPUTE)]).barriers.is_empty());
+        let r = t.record(&[whole12(Access::ShaderRead, Stages::COMPUTE)]);
+        assert_eq!(r.barriers.len(), 1);
+        assert_eq!(r.barriers[0].sub, Sub::Sub(at(1, 2, 0)));
+        let subs: Vec<Sub> = DeviceState::new().fixups(&t).barriers.iter().map(|b| b.sub).collect();
+        assert!(subs.contains(&Sub::Sub(at(0, 0, 0))) && subs.contains(&Sub::Sub(at(1, 2, 1))));
+    }
+
+    #[test]
+    fn a_slice_use_splits_and_a_whole_use_merges() {
+        let mut t = ListTracker::new();
+        t.record(&[whole12(Access::ShaderRead, Stages::COMPUTE)]);
+        let b = t.record(&[sub(at(0, 2, 1), Access::Storage, Stages::COMPUTE)]).barriers;
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].sub, Sub::Sub(at(0, 2, 1)));
+        let b = t.record(&[whole12(Access::ShaderRead, Stages::COMPUTE)]).barriers;
+        assert_eq!(b.len(), 1, "only that subresource changed");
+        assert_eq!(b[0].sub, Sub::Sub(at(0, 2, 1)));
+        let w = t.record(&[whole12(Access::ShaderRead, Stages::GRAPHICS)]).barriers;
+        assert_eq!(w.len(), SUBS as usize);
+        assert!(t.record(&[whole12(Access::ShaderRead, Stages::GRAPHICS)]).barriers.is_empty());
+    }
+
+    #[test]
+    fn barrier_on_a_split_key_dirties_its_unused_slices_on_the_device() {
+        let mut dev = DeviceState::new();
+        let mut a = ListTracker::new();
+        a.record(&[whole12(Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&a, false);
+        let mut b = ListTracker::new();
+        b.record(&[sub(at(0, 1, 0), Access::ShaderRead, Stages::COMPUTE)]);
+        b.barrier_on(&[1]);
+        assert!(b.pending.contains(&(1, at(0, 0, 0))) && b.pending.contains(&(1, at(1, 2, 1))));
+        assert!(!b.pending.contains(&(1, at(0, 1, 0))));
+        dev.commit(&b, false);
+        let mut c = ListTracker::new();
+        c.record(&[whole12(Access::ShaderRead, Stages::COMPUTE)]);
+        let r = dev.fixups(&c);
+        assert_eq!(r.barriers.len(), SUBS as usize);
+        assert!(r.barriers.iter().all(|x| x.hazard()));
+    }
+
+    #[test]
+    fn copies_touch_one_subresource() {
+        let mut t = ListTracker::new();
+        let copy_into = |m| Use { key: 7, sub: Sub::Sub(subresource(m, 0, 0, 2, 1)), subs: 2, state: st(Access::CopyDst, Stages::TRANSFER) };
+        assert!(t.record(&[Use { key: 7, sub: Sub::Sub(0), subs: 2, state: st(Access::Storage, Stages::COMPUTE) }]).barriers.is_empty());
+        assert!(t.record(&[copy_into(1)]).barriers.is_empty(), "mip 1 is untouched by the write of mip 0");
+        assert_eq!(t.record(&[copy_into(1)]).barriers.len(), 1, "a copy after a copy of mip 1");
     }
 
     #[test]

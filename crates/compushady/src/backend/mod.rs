@@ -276,6 +276,8 @@ pub struct DepthTargetImpl<'a> {
     pub view: &'a Arc<dyn ResourceImpl>,
     pub load: Load<f32>,
     pub store: bool,
+    /// The stencil plane's load (always stored); `DontCare` for depth-only formats.
+    pub stencil: Load<u8>,
 }
 
 /// A render pass as `Op::BeginRender` opens it (validated by the core: same-size 2D targets,

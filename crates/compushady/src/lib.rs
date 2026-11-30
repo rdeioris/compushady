@@ -134,7 +134,13 @@ impl Device {
         if format.name().is_none() {
             return FormatCaps::default();
         }
-        *self.caps.lock().unwrap().entry(format).or_insert_with(|| self.inner.format_caps(format))
+        // Not held across the backend query: a miss on one thread does not stall the others
+        // (two threads may both query a format once).
+        if let Some(caps) = self.caps.lock().unwrap_or_else(|e| e.into_inner()).get(&format) {
+            return *caps;
+        }
+        let caps = self.inner.format_caps(format);
+        *self.caps.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert(caps)
     }
 
     /// Both handles are the same device.

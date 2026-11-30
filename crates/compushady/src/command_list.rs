@@ -10,9 +10,9 @@ use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
-use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use};
+use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
-    BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Rasterizer,
+    BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
 };
 
@@ -38,7 +38,7 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 ///    `dispatch_rays`, `copy`, `build_tlas`, `clear`, `barrier`, a nested `begin_render`) is an
 ///    `Error::Value`, and so is submitting a list with an open pass.
 /// 2. A pass has up to 8 colour targets and an optional depth target (a depth format), all 2D
-///    textures or mip views of one size.
+///    textures or views of one mip and one slice, of one size.
 /// 3. Draws inside a pass go to its targets: the pipeline's target formats must equal the
 ///    pass's, in order.
 /// 4. Draws outside a pass run in a pass of their own on the pipeline's baked targets, loading
@@ -193,6 +193,34 @@ fn recycle<'a, 'b>(mut v: Vec<BarrierImpl<'a>>) -> Vec<BarrierImpl<'b>> {
     v.into_iter().map(|_| unreachable!("the vector is empty")).collect()
 }
 
+/// Add a use of subresource `sub` of `key` (`count`: its subresource count) to `uses`.
+fn add_use(uses: &mut Vec<Use>, key: ResourceKey, sub: Sub, count: u32, access: Access, stages: Stages) {
+    if let Some(u) = uses.iter_mut().find(|u| u.key == key && u.sub == sub) {
+        // One resource in two places of one operation: the writing access wins, and reads
+        // keep every kind (each must see the resource).
+        if access.writes() && !u.state.access.writes() {
+            u.state.access = access;
+        } else if !access.writes() && !u.state.access.writes() {
+            u.state.access = u.state.access.merge_reads(access);
+        }
+        u.state.stages = u.state.stages.union(stages);
+    } else {
+        uses.push(Use { key, sub, subs: count, state: State::new(access, stages) });
+    }
+}
+
+/// The subresource a copy touches on `r` (spec §7): `Sub::Whole` for buffers and for textures
+/// with a single subresource, else the one at `(mip, slice, plane)`.
+fn copy_sub(r: &Arc<dyn ResourceImpl>, mip: u32, slice: u32, plane: Plane) -> Result<Sub> {
+    let info = r.info();
+    let Some(t) = info.texture else { return Ok(Sub::Whole) };
+    if info.subresources() == 1 {
+        return Ok(Sub::Whole);
+    }
+    let (plane_index, _) = t.format.resolve_plane(plane)?;
+    Ok(Sub::Sub(subresource(mip, slice, plane_index, info.mips(), info.slices())))
+}
+
 impl CommandList {
     /// The uses scratch vector, empty (give it back with `self.uses = uses`).
     fn take_uses(&mut self) -> Vec<Use> {
@@ -229,33 +257,27 @@ impl CommandList {
         Ok(())
     }
 
-    /// Add a use of `r` (`view_of` resolved to its texture and mip) to `uses`.
+    /// Add the uses of `r` to `uses`: a view adds one per subresource it shows, under its
+    /// texture's key (`Sub::Whole` when it shows them all).
     fn touch(&mut self, uses: &mut Vec<Use>, r: &Arc<dyn ResourceImpl>, access: Access, stages: Stages) {
-        let (target, sub) = match r.view_of() {
+        let target = match r.view_of() {
             Some((parent, v)) => {
                 // The view itself is what the backend binds: keep it too.
                 if self.kept.insert(Arc::as_ptr(r) as *const () as usize) {
                     self.keep.push(keep(r.clone()));
                 }
-                (parent.clone(), Sub::Mip(v.mips.start))
+                let (key, count) = (resource_key(parent), parent.info().subresources());
+                for sub in view_subs(v, parent.info()) {
+                    add_use(uses, key, sub, count, access, stages);
+                }
+                parent.clone()
             }
-            None => (r.clone(), Sub::Whole),
+            None => {
+                add_use(uses, resource_key(r), Sub::Whole, r.info().subresources(), access, stages);
+                r.clone()
+            }
         };
-        let key = resource_key(&target);
-        let state = State::new(access, stages);
-        if let Some(u) = uses.iter_mut().find(|u| u.key == key && u.sub == sub) {
-            // One resource in two places of one operation: the writing access wins, and reads
-            // keep every kind (each must see the resource).
-            if access.writes() && !u.state.access.writes() {
-                u.state.access = access;
-            } else if !access.writes() && !u.state.access.writes() {
-                u.state.access = u.state.access.merge_reads(access);
-            }
-            u.state.stages = u.state.stages.union(stages);
-        } else {
-            uses.push(Use { key, sub, mips: target.info().mips(), state });
-        }
-        self.resources.entry(key).or_insert(target);
+        self.resources.entry(resource_key(&target)).or_insert(target);
     }
 
     /// The uses of a pipeline's bound resources (spec §5).
@@ -615,40 +637,53 @@ impl CommandList {
         Ok(())
     }
 
-    /// The tracker key and subresource of a texture or mip view.
-    fn tracked(r: &Arc<dyn ResourceImpl>) -> (ResourceKey, Sub) {
+    /// The tracker key and subresources of a texture or view.
+    fn tracked(r: &Arc<dyn ResourceImpl>) -> (ResourceKey, Vec<Sub>) {
         match r.view_of() {
-            Some((parent, v)) => (resource_key(parent), Sub::Mip(v.mips.start)),
-            None => (resource_key(r), Sub::Whole),
+            Some((parent, v)) => (resource_key(parent), view_subs(v, parent.info())),
+            None => (resource_key(r), vec![Sub::Whole]),
         }
     }
 
-    /// Rule 2: a target is a single 2D texture (or a mip view of one) of the pass's size, with a
-    /// depth format exactly when it is the depth target. `arrays` lets a 2D array through (the
+    /// Rule 2: a target is a 2D texture (no array), or a view of one mip and one slice of a 2D
+    /// texture, of the pass's size, with a depth format exactly when it is the depth target. A
+    /// depth target view is `Plane::All` (spec §4.1). `arrays` lets a whole 2D array through (the
     /// one-shot `Rasterizer::draw_indexed` on baked targets: slice 0, like `Rasterizer::draw`).
     fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>) -> Result<Format> {
         self.check_device(&t.device)?;
-        let tex = t.info().texture.ok_or_else(|| Error::Value("render pass targets must be textures".into()))?;
-        if tex.dimension != TextureDimension::D2 || (tex.slices > 1 && !arrays) {
-            return Err(Error::Value("render pass targets must be 2D textures (no arrays) or mip views of them".into()));
+        let (texture, view) = match t.backend_impl().view_of() {
+            Some((parent, v)) => (parent, Some(v)),
+            None => (t.backend_impl(), None),
+        };
+        let tex = texture.info().texture.ok_or_else(|| Error::Value("render pass targets must be textures".into()))?;
+        if tex.dimension != TextureDimension::D2 {
+            return Err(Error::Value("render pass targets must be 2D textures or views of them".into()));
         }
-        if tex.format.is_depth() != depth {
+        match view {
+            None if tex.slices > 1 && !arrays => return Err(Error::Value("an array texture is a render pass target through a view of one slice (ViewDesc::with_slices)".into())),
+            Some(v) if v.mips.len() != 1 || v.slices.len() != 1 => {
+                return Err(Error::Value(format!("a render pass target view shows one mip and one slice ({} mips, {} slices given)", v.mips.len(), v.slices.len())));
+            }
+            Some(v) if v.plane != Plane::All => return Err(Error::Value("a plane view cannot be a render pass target".into())),
+            _ => {}
+        }
+        let format = view.map_or(tex.format, |v| v.format);
+        if format.is_depth() != depth {
             return Err(Error::Value(if depth {
-                format!("the depth target needs a depth format ({:?} given)", tex.format)
+                format!("the depth target needs a depth format ({format:?} given)")
             } else {
-                format!("{:?} is a depth format: use it as the depth target", tex.format)
+                format!("{format:?} is a depth format: use it as the depth target")
             }));
         }
-        let texture = t.backend_impl().view_of().map_or(t.backend_impl(), |(parent, _)| parent);
         if !texture.can_be_target() {
-            return Err(Error::Value(format!("this {:?} texture cannot be a render pass target (sparse, or a format without attachment support)", tex.format)));
+            return Err(Error::Value(format!("this {format:?} texture cannot be a render pass target (sparse, or a format without attachment support)")));
         }
-        // A mip view's info describes its level.
+        // A view's info describes its first mip.
         let s = (t.info().width(), t.info().height());
         if *size.get_or_insert(s) != s {
             return Err(Error::Value("render pass targets must have the same size".into()));
         }
-        Ok(tex.format)
+        Ok(format)
     }
 
     /// Open a render pass on `desc`'s targets (spec §3.2). Until [`end_render`](Self::end_render)
@@ -692,13 +727,17 @@ impl CommandList {
                         return Err(Error::Value(format!("depth clear value {value} is outside [0, 1]")));
                     }
                 }
-                Some(self.check_target(d.view, true, arrays, &mut size)?)
+                let format = self.check_target(d.view, true, arrays, &mut size)?;
+                if d.stencil != Load::DontCare && !format.has_stencil() {
+                    return Err(Error::Value(format!("a stencil load needs a depth-stencil format ({format:?} has no stencil)")));
+                }
+                Some(format)
             }
             None => None,
         };
-        let views: Vec<(ResourceKey, Sub)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
+        let views: Vec<(ResourceKey, Vec<Sub>)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
         for (i, a) in views.iter().enumerate() {
-            if views[..i].iter().any(|b| a.0 == b.0 && overlaps(a.1, b.1)) {
+            if views[..i].iter().any(|b| a.0 == b.0 && a.1.iter().any(|x| b.1.iter().any(|y| overlaps(*x, *y)))) {
                 return Err(Error::Value("a texture is a target of this render pass twice".into()));
             }
         }
@@ -711,7 +750,7 @@ impl CommandList {
         }
         self.pass = Some(OpenPass::new(
             desc.color.iter().map(|c| (c.view.backend_impl().clone(), c.load, c.store)).collect(),
-            desc.depth.map(|d| (d.view.backend_impl().clone(), d.load, d.store)),
+            desc.depth.map(|d| (d.view.backend_impl().clone(), d.load, d.store, d.stencil)),
             (colors, depth),
             size.unwrap_or((0, 0)),
             target_uses,
@@ -736,7 +775,7 @@ impl CommandList {
     fn flush_pass(&mut self, pass: &OpenPass) -> Result<()> {
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
-        let depth = pass.depth.as_ref().map(|(view, load, store)| DepthTargetImpl { view, load: *load, store: *store });
+        let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
@@ -884,14 +923,27 @@ impl CommandList {
                 _ => {}
             }
         }
+        // Each side touches only the subresource it names (spec §7).
+        let (src_sub, dst_sub) = match resolved {
+            ResolvedCopy::BufferToBuffer { .. } => (Sub::Whole, Sub::Whole),
+            ResolvedCopy::BufferToTexture { dst_slice, dst_mip, dst_plane, .. } => (Sub::Whole, copy_sub(&dst.inner, dst_mip, dst_slice, dst_plane)?),
+            ResolvedCopy::TextureToBuffer { src_slice, src_mip, src_plane, .. } => (copy_sub(&src.inner, src_mip, src_slice, src_plane)?, Sub::Whole),
+            ResolvedCopy::TextureToTexture { src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane, .. } => {
+                (copy_sub(&src.inner, src_mip, src_slice, src_plane)?, copy_sub(&dst.inner, dst_mip, dst_slice, dst_plane)?)
+            }
+        };
+        let (src_key, dst_key) = (resource_key(&src.inner), resource_key(&dst.inner));
         let mut uses = Vec::new();
-        if resource_key(&src.inner) == resource_key(&dst.inner) {
+        if src_key == dst_key && overlaps(src_sub, dst_sub) {
             // One use that reads and writes: two would order the read before the write.
-            self.resource_use(&mut uses, src, Access::CopyWithin, Stages::TRANSFER)?;
+            let sub = if src_sub == dst_sub { src_sub } else { Sub::Whole };
+            add_use(&mut uses, src_key, sub, src.info().subresources(), Access::CopyWithin, Stages::TRANSFER);
         } else {
-            self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
-            self.resource_use(&mut uses, dst, Access::CopyDst, Stages::TRANSFER)?;
+            add_use(&mut uses, src_key, src_sub, src.info().subresources(), Access::CopySrc, Stages::TRANSFER);
+            add_use(&mut uses, dst_key, dst_sub, dst.info().subresources(), Access::CopyDst, Stages::TRANSFER);
         }
+        self.resources.entry(src_key).or_insert_with(|| src.inner.clone());
+        self.resources.entry(dst_key).or_insert_with(|| dst.inner.clone());
         self.run(&uses, false, Op::Copy { src: src.inner.as_ref(), dst: dst.inner.as_ref(), copy: &resolved })
     }
 
@@ -1399,8 +1451,8 @@ mod tests {
         assert!(refused(&[color(&buf)], None), "a buffer");
         assert!(refused(&[color(&volume)], None), "a 3D texture");
         assert!(refused(&[color(&t), color(&t)], None), "one texture twice");
-        assert!(refused(&[], Some(DepthTarget { view: &t, load: Load::Load, store: true })), "colour as depth");
-        list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false }) }).unwrap();
+        assert!(refused(&[], Some(DepthTarget { view: &t, load: Load::Load, store: true, stencil: Load::DontCare })), "colour as depth");
+        list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false, stencil: Load::DontCare }) }).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None })), "nested");
         list.end_render().unwrap();
     }
@@ -1423,13 +1475,13 @@ mod tests {
         let depth = device.create_texture(TextureDesc::d2(16, 16, crate::Format::D32_FLOAT)).unwrap();
         let mut list = device.create_command_list().unwrap();
         for bad in [1.5, -0.25, f32::NAN, f32::INFINITY] {
-            let d = DepthTarget { view: &depth, load: Load::Clear(bad), store: true };
+            let d = DepthTarget { view: &depth, load: Load::Clear(bad), store: true, stencil: Load::DontCare };
             assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) })), "{bad}");
         }
         // Refused before the pass opened, without poisoning the list.
         assert!(list.pass.is_none());
         for good in [0.0, 1.0] {
-            list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(good), store: true }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(good), store: true, stencil: Load::DontCare }) }).unwrap();
             list.end_render().unwrap();
         }
         device.submit(list).unwrap();
