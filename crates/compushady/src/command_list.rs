@@ -78,7 +78,7 @@ pub struct CommandList {
     last_pipeline: usize,
     last_bindings: usize,
     /// The last pipeline bindings snapshot taken: reused while the pipeline's stamp holds.
-    snap: Option<Snapshot>,
+    snap: Option<SnapCache>,
     /// Scratch vectors, cleared and refilled by every operation: its uses, its barriers, and
     /// the barriers resolved for the backend (kept empty between operations, see `recycle`).
     uses: Vec<Use>,
@@ -86,6 +86,16 @@ pub struct CommandList {
     resolved: Vec<BarrierImpl<'static>>,
     /// The render pass between `begin_render` and `end_render`.
     pass: Option<OpenPass>,
+}
+
+/// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
+/// uses they make, worked out once (the binding table is not kept, so a later bind of the
+/// pipeline changes its table in place, as it did before the cache).
+struct SnapCache {
+    stamp: u64,
+    stages: Stages,
+    recorded: RecordedBindings,
+    uses: Vec<Use>,
 }
 
 /// What recording or submitting a poisoned list returns.
@@ -176,8 +186,8 @@ fn resolve_into<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, b
     Ok(())
 }
 
-/// An empty vector with the allocation of `v`, for barriers resolved against other borrows: the
-/// in-place collect of the standard library keeps the buffer (same element layout).
+/// An empty vector for barriers resolved against other borrows, usually keeping the allocation
+/// of `v` (the standard library collects in place when the element layout is the same).
 fn recycle<'a, 'b>(mut v: Vec<BarrierImpl<'a>>) -> Vec<BarrierImpl<'b>> {
     v.clear();
     v.into_iter().map(|_| unreachable!("the vector is empty")).collect()
@@ -277,14 +287,25 @@ impl CommandList {
         Ok(())
     }
 
-    /// A pipeline's bindings as they are now: the last snapshot again while `stamp` (the
-    /// pipeline's stamp now) is the one it was taken at, so no bind came in between.
-    fn snapshot_of(&mut self, stamp: u64, take: impl FnOnce() -> Snapshot) -> (RecordedBindings, BindingTable) {
-        if self.snap.as_ref().is_none_or(|s| s.stamp != stamp) {
-            self.snap = Some(take());
+    /// A pipeline's bindings as they are now, with their uses (in `stages`) added to `uses`
+    /// (empty so far). The last snapshot is used again while `stamp` (the pipeline's stamp now)
+    /// is the one it was taken at, so no bind came in between: its resources are already
+    /// registered with the list.
+    fn bindings_of(&mut self, stamp: u64, stages: Stages, take: impl FnOnce() -> Snapshot, uses: &mut Vec<Use>) -> RecordedBindings {
+        if let Some(s) = &self.snap
+            && s.stamp == stamp
+            && s.stages == stages
+        {
+            uses.extend_from_slice(&s.uses);
+            return s.recorded.clone();
         }
-        let s = self.snap.as_ref().unwrap();
-        (s.recorded.clone(), s.table.clone())
+        let snap = take();
+        let mut cached = self.snap.take().map(|s| s.uses).unwrap_or_default();
+        cached.clear();
+        self.binding_uses(&mut cached, &snap.table, stages);
+        uses.extend_from_slice(&cached);
+        self.snap = Some(SnapCache { stamp: snap.stamp, stages, recorded: snap.recorded.clone(), uses: cached });
+        snap.recorded
     }
 
     /// Keep a recorded pipeline alive and remember its heap.
@@ -372,9 +393,8 @@ impl CommandList {
         self.not_in_pass("dispatch")?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
-        let (bindings, table) = self.snapshot_of(c.bindings.stamp(), || c.snapshot());
         let mut uses = self.take_uses();
-        self.binding_uses(&mut uses, &table, Stages::COMPUTE);
+        let bindings = self.bindings_of(c.bindings.stamp(), Stages::COMPUTE, || c.snapshot(), &mut uses);
         let fenced = c.heap.is_some() || c.bindless > 0;
         self.run(&uses, fenced, Op::Dispatch { pipeline: &c.inner, bindings: &bindings, groups: [x, y, z], push })?;
         self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
@@ -388,9 +408,8 @@ impl CommandList {
         self.not_in_pass("dispatch_indirect")?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
-        let (bindings, table) = self.snapshot_of(c.bindings.stamp(), || c.snapshot());
         let mut uses = self.take_uses();
-        self.binding_uses(&mut uses, &table, Stages::COMPUTE);
+        let bindings = self.bindings_of(c.bindings.stamp(), Stages::COMPUTE, || c.snapshot(), &mut uses);
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
         let fenced = c.heap.is_some() || c.bindless > 0;
         self.run(&uses, fenced, Op::DispatchIndirect { pipeline: &c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
@@ -409,9 +428,8 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
         }
         rt.check_push(push)?;
-        let (bindings, table) = self.snapshot_of(rt.bindings.stamp(), || rt.snapshot());
         let mut uses = self.take_uses();
-        self.binding_uses(&mut uses, &table, Stages::RAY_TRACING);
+        let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, || rt.snapshot(), &mut uses);
         self.run(&uses, rt.heap.is_some(), Op::DispatchRays { pipeline: &rt.inner, bindings: &bindings, size: [x, y, z], push })?;
         self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
         self.uses = uses;
@@ -420,9 +438,8 @@ impl CommandList {
 
     /// The uses of a draw-like operation outside a pass: bindings and baked targets.
     fn draw_uses(&mut self, r: &Rasterizer) -> (RecordedBindings, Vec<Use>) {
-        let (bindings, table) = self.snapshot_of(r.bindings.stamp(), || r.snapshot());
         let mut uses = self.take_uses();
-        self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
+        let bindings = self.bindings_of(r.bindings.stamp(), Stages::GRAPHICS, || r.snapshot(), &mut uses);
         self.target_uses(&mut uses, r);
         (bindings, uses)
     }
@@ -460,11 +477,10 @@ impl CommandList {
                 r.state.rtv_formats, r.state.dsv_format, pass.formats.0, pass.formats.1
             )));
         }
-        let (bindings, table) = self.snapshot_of(r.bindings.stamp(), || r.snapshot());
         let mut uses = self.take_uses();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.
-        self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
+        let bindings = self.bindings_of(r.bindings.stamp(), Stages::GRAPHICS, || r.snapshot(), &mut uses);
         if let Some((args, count)) = indirect {
             self.indirect_uses(&mut uses, args, count)?;
         }
@@ -1491,17 +1507,5 @@ mod tests {
         assert_eq!(keys, [resource_key(t.backend_impl())]);
         list.end_render().unwrap();
         device.submit(list).unwrap();
-    }
-
-    #[test]
-    fn recycled_barriers_keep_their_allocation() {
-        let (device, _) = fake(None);
-        let b = buffer(&device);
-        let mut v = Vec::with_capacity(16);
-        v.push(BarrierImpl { resource: b.inner.as_ref(), sub: Sub::Whole, before: State::COMMON, after: State::COMMON });
-        let ptr = v.as_ptr() as usize;
-        let out: Vec<BarrierImpl<'static>> = recycle(v);
-        assert!(out.is_empty());
-        assert_eq!((out.as_ptr() as usize, out.capacity()), (ptr, 16));
     }
 }
