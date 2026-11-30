@@ -10,6 +10,9 @@ from compushady.formats import D32_FLOAT, R8G8B8A8_UNORM
 compushady.config.set_debug(True)
 
 _lib = _native._lib
+# the new functions get this file's own struct types on a separate library object, so the argtypes
+# set below cannot replace the ones compushady._native declares for the same functions
+_new = ctypes.CDLL(_lib._name)
 _u32 = ctypes.c_uint32
 _vp = ctypes.c_void_p
 ERROR_SAMPLER, ERROR_VALUE, ERROR_UNSUPPORTED = 5, 7, 8
@@ -56,8 +59,8 @@ for name, args in (
     ("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(FormatCaps)]),
     ("compushady_texture_plane_layout", [_vp, _u32, _u32, ctypes.POINTER(SubresourceLayout)]),
 ):
-    getattr(_lib, name).argtypes = args
-    getattr(_lib, name).restype = ctypes.c_int32
+    getattr(_new, name).argtypes = args
+    getattr(_new, name).restype = ctypes.c_int32
 
 
 def validation_reports():
@@ -93,17 +96,17 @@ class CApiTests(unittest.TestCase):
         self.assertEqual(validation_reports(), [])
 
     def texture2(self, desc):
-        code, handle = call(_lib.compushady_device_create_texture2, self.device, ctypes.byref(desc), None, 0)
+        code, handle = call(_new.compushady_device_create_texture2, self.device, ctypes.byref(desc), None, 0)
         if code == 0:
             self.addCleanup(_lib.compushady_resource_free, handle)
         return code, handle
 
     def test_format_caps(self):
         caps = FormatCaps()
-        self.assertEqual(_lib.compushady_device_format_caps(self.device, R8G8B8A8_UNORM, ctypes.byref(caps)), 0)
+        self.assertEqual(_new.compushady_device_format_caps(self.device, R8G8B8A8_UNORM, ctypes.byref(caps)), 0)
         self.assertTrue(caps.sampled and caps.copy)
         unknown = FormatCaps(*([7] * 8))
-        self.assertEqual(_lib.compushady_device_format_caps(self.device, 0xFFFF, ctypes.byref(unknown)), 0)
+        self.assertEqual(_new.compushady_device_format_caps(self.device, 0xFFFF, ctypes.byref(unknown)), 0)
         self.assertEqual([getattr(unknown, n) for n, _ in FormatCaps._fields_], [0] * 8)
 
     def test_texture2_views_and_layouts(self):
@@ -111,25 +114,25 @@ class CApiTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.texture2(TextureDesc(4, 8, 8, 1, 1, 1, R8G8B8A8_UNORM, 0, 0))[0], ERROR_VALUE)
         layout = SubresourceLayout()
-        self.assertEqual(_lib.compushady_texture_plane_layout(t, 1, 0, ctypes.byref(layout)), 0)
+        self.assertEqual(_new.compushady_texture_plane_layout(t, 1, 0, ctypes.byref(layout)), 0)
         self.assertEqual((layout.width, layout.height, layout.blocks_wide, layout.blocks_high, layout.block_size), (4, 4, 4, 4, 4))
         self.assertGreaterEqual(layout.size, layout.row_pitch * 3 + 16)
-        self.assertEqual(_lib.compushady_texture_plane_layout(t, 0, 9, ctypes.byref(layout)), ERROR_VALUE)
+        self.assertEqual(_new.compushady_texture_plane_layout(t, 0, 9, ctypes.byref(layout)), ERROR_VALUE)
         for desc in (None, ctypes.byref(ViewDesc(1, 1, 0, 0, 0, 0, 0))):
-            code, view = call(_lib.compushady_texture_view, t, desc)
+            code, view = call(_new.compushady_texture_view, t, desc)
             if code == ERROR_UNSUPPORTED:
                 self.skipTest("views on {0}".format(self.device.backend))
             self.assertEqual(code, 0)
             _lib.compushady_resource_free(view)
-        self.assertEqual(call(_lib.compushady_texture_view, t, ctypes.byref(ViewDesc(0, 0, 0, 0, 0, 9, 0)))[0], ERROR_VALUE)
-        self.assertEqual(call(_lib.compushady_texture_view, t, ctypes.byref(ViewDesc(0, 0, 0, 0, 0, 0, 3)))[0], ERROR_VALUE)
+        self.assertEqual(call(_new.compushady_texture_view, t, ctypes.byref(ViewDesc(0, 0, 0, 0, 0, 9, 0)))[0], ERROR_VALUE)
+        self.assertEqual(call(_new.compushady_texture_view, t, ctypes.byref(ViewDesc(0, 0, 0, 0, 0, 0, 3)))[0], ERROR_VALUE)
 
     def test_sampler2(self):
         def sampler(**fields):
             desc = SamplerDesc(lod_max=FLT_MAX)
             for name, value in fields.items():
                 setattr(desc, name, value)
-            code, handle = call(_lib.compushady_device_create_sampler2, self.device, ctypes.byref(desc))
+            code, handle = call(_new.compushady_device_create_sampler2, self.device, ctypes.byref(desc))
             if code == 0:
                 _lib.compushady_sampler_free(handle)
             return code

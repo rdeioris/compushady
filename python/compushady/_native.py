@@ -128,6 +128,56 @@ class _CopyRegion(ctypes.Structure):
     ]
 
 
+class _TextureDesc(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_uint32)
+        for name in ("dimension", "width", "height", "depth", "slices", "mips", "format", "sparse", "mutable_format")
+    ]
+
+
+class _SamplerDesc(ctypes.Structure):
+    _fields_ = [
+        ("address_mode_u", ctypes.c_uint32),
+        ("address_mode_v", ctypes.c_uint32),
+        ("address_mode_w", ctypes.c_uint32),
+        ("filter_min", ctypes.c_uint32),
+        ("filter_mag", ctypes.c_uint32),
+        ("filter_mip", ctypes.c_uint32),
+        ("anisotropy", ctypes.c_uint32),
+        ("compare_enable", ctypes.c_uint32),
+        ("compare", ctypes.c_uint32),
+        ("lod_min", ctypes.c_float),
+        ("lod_max", ctypes.c_float),
+        ("border", ctypes.c_uint32),
+    ]
+
+
+class _ViewDesc(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_uint32)
+        for name in ("mip_start", "mip_count", "slice_start", "slice_count", "format", "plane", "array")
+    ]
+
+
+class _FormatCaps(ctypes.Structure):
+    _fields_ = [
+        (name, ctypes.c_uint32)
+        for name in ("sampled", "filterable", "storage", "storage_read_write", "render", "blend", "depth", "copy")
+    ]
+
+
+class _SubresourceLayout(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("blocks_wide", ctypes.c_uint32),
+        ("blocks_high", ctypes.c_uint32),
+        ("block_size", ctypes.c_uint32),
+        ("row_pitch", ctypes.c_uint32),
+        ("size", ctypes.c_uint64),
+    ]
+
+
 class _BlendComponent(ctypes.Structure):
     _fields_ = [("src", ctypes.c_uint32), ("dst", ctypes.c_uint32), ("op", ctypes.c_uint32)]
 
@@ -211,6 +261,11 @@ _sig("compushady_device_create_buffer", [_vp, _u32, _u64, _u32, _u32, _vp, _u64,
 _sig("compushady_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u32, _vp, _u64, _u32, _u32, _out])
 _sig("compushady_resource_mip_layout", [_vp, _u32, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
 _sig("compushady_resource_mip_view", [_vp, _u32, _out])
+_sig("compushady_device_create_texture2", [_vp, ctypes.POINTER(_TextureDesc), _vp, _u64, _out])
+_sig("compushady_device_create_sampler2", [_vp, ctypes.POINTER(_SamplerDesc), _out])
+_sig("compushady_texture_view", [_vp, ctypes.POINTER(_ViewDesc), _out])
+_sig("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(_FormatCaps)])
+_sig("compushady_texture_plane_layout", [_vp, _u32, _u32, ctypes.POINTER(_SubresourceLayout)])
 _sig(
     "compushady_resource_bind_tiles",
     [_vp, _u32] + [ctypes.POINTER(_u32)] * 4 + [ctypes.POINTER(_vp), ctypes.POINTER(_u64), _vp],
@@ -514,36 +569,46 @@ class Device(_Handle):
         )
         return Resource(handle, heap)
 
-    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1):
-        handle = _create(
-            _lib.compushady_device_create_texture,
-            self,
-            dimension,
-            width,
-            height,
-            depth,
-            slices,
-            format,
-            heap,
-            heap_offset,
-            1 if sparse else 0,
-            mips,
-        )
+    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1, mutable_format=False):
+        desc = _TextureDesc(dimension, width, height, depth, slices, mips, format, 1 if sparse else 0, 1 if mutable_format else 0)
+        handle = _create(_lib.compushady_device_create_texture2, self, ctypes.byref(desc), heap, heap_offset)
         return Resource(handle, heap)
 
-    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1):
-        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips)
+    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False):
+        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format)
 
-    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1):
-        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips)
+    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False):
+        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format)
 
-    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1):
-        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse, mips)
+    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1, mutable_format=False):
+        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse, mips, mutable_format)
 
     def create_sampler(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag):
         return Sampler(
             _create(_lib.compushady_device_create_sampler, self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag)
         )
+
+    def create_sampler2(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag, filter_mip, anisotropy, compare, lod_min, lod_max, border):
+        desc = _SamplerDesc(
+            address_mode_u,
+            address_mode_v,
+            address_mode_w,
+            filter_min,
+            filter_mag,
+            filter_mip,
+            anisotropy,
+            0 if compare is None else 1,
+            0 if compare is None else compare,
+            lod_min,
+            lod_max,
+            border,
+        )
+        return Sampler(_create(_lib.compushady_device_create_sampler2, self, ctypes.byref(desc)))
+
+    def format_caps(self, format):
+        caps = _FormatCaps()
+        _check(_lib.compushady_device_format_caps(self, format, ctypes.byref(caps)))
+        return {name: bool(getattr(caps, name)) for name, _ in _FormatCaps._fields_}
 
     def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0, heap=None):
         code, length, keep = _readable(shader)
@@ -906,9 +971,11 @@ class Resource(_Handle):
         dst_slice=0,
         src_mip=0,
         dst_mip=0,
+        src_plane=0,
+        dst_plane=0,
     ):
         region = _CopyRegion(
-            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
         )
         _check(_lib.compushady_resource_copy_to(self, destination, ctypes.byref(region)))
 
@@ -931,9 +998,11 @@ class Resource(_Handle):
         dst_slice=0,
         src_mip=0,
         dst_mip=0,
+        src_plane=0,
+        dst_plane=0,
     ):
         region = _CopyRegion(
-            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
         )
         return Fence(_create(_lib.compushady_resource_copy_to_submit, self, destination, ctypes.byref(region)))
 
@@ -964,6 +1033,17 @@ class Resource(_Handle):
         view = Resource(_create(_lib.compushady_resource_mip_view, self, mip))
         view._parent = self
         return view
+
+    def view(self, mip_start=0, mip_count=0, slice_start=0, slice_count=0, format=0, plane=0, array=0):
+        desc = _ViewDesc(mip_start, mip_count, slice_start, slice_count, format, plane, array)
+        view = Resource(_create(_lib.compushady_texture_view, self, ctypes.byref(desc)))
+        view._parent = self
+        return view
+
+    def plane_layout(self, mip, plane):
+        layout = _SubresourceLayout()
+        _check(_lib.compushady_texture_plane_layout(self, mip, plane, ctypes.byref(layout)))
+        return {name: getattr(layout, name) for name, _ in _SubresourceLayout._fields_}
 
 
 class Compute(_Handle):
@@ -1248,9 +1328,11 @@ class CommandList(_Handle):
         dst_slice=0,
         src_mip=0,
         dst_mip=0,
+        src_plane=0,
+        dst_plane=0,
     ):
         region = _CopyRegion(
-            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip
+            size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z, dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
         )
         _check(_lib.compushady_command_list_copy(self, source, destination, ctypes.byref(region)))
 
@@ -1274,16 +1356,16 @@ class CommandList(_Handle):
         _check(_lib.compushady_command_list_barrier(self, ctypes.cast(handles, ctypes.POINTER(_vp)), count))
 
     def begin_render(self, color=(), depth=None):
-        """``color``: (resource, load, clear (4 floats), store) per target; ``depth``: the same with
-        one float, or None. ``load``: 0 Load, 1 Clear, 2 DontCare."""
+        """``color``: (resource, load, clear (4 floats), store) per target; ``depth``: (resource, load, clear (a float), store,
+        stencil_load, stencil_clear), or None. ``load``: 0 Load, 1 Clear, 2 DontCare."""
         color = list(color)
         targets = (_ColorTarget * max(len(color), 1))(
             *[_ColorTarget(view._as_parameter_, load, (ctypes.c_float * 4)(*clear), 1 if store else 0) for view, load, clear, store in color]
         )
         desc = _RenderPassDesc(targets, len(color), None)
         if depth is not None:
-            view, load, clear, store = depth
-            desc.depth = ctypes.pointer(_DepthTarget(view._as_parameter_, load, clear, 1 if store else 0, 2, 0))
+            view, load, clear, store, stencil_load, stencil_clear = depth
+            desc.depth = ctypes.pointer(_DepthTarget(view._as_parameter_, load, clear, 1 if store else 0, stencil_load, stencil_clear))
         _check(_lib.compushady_command_list_begin_render(self, ctypes.byref(desc)))
 
     def end_render(self):

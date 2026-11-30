@@ -1,3 +1,4 @@
+import collections
 import functools
 import importlib
 from . import config
@@ -21,6 +22,18 @@ SAMPLER_FILTER_LINEAR = 1
 SAMPLER_ADDRESS_MODE_WRAP = 0
 SAMPLER_ADDRESS_MODE_MIRROR = 1
 SAMPLER_ADDRESS_MODE_CLAMP = 2
+SAMPLER_ADDRESS_MODE_BORDER = 3
+
+SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK = 0
+SAMPLER_BORDER_COLOR_OPAQUE_BLACK = 1
+SAMPLER_BORDER_COLOR_OPAQUE_WHITE = 2
+
+# Texture planes (views, copies and layouts)
+PLANE_ALL = 0
+PLANE_DEPTH = 1
+PLANE_STENCIL = 2
+PLANE_Y = 3
+PLANE_UV = 4
 
 # Raster state and render passes (numbered as in the C API)
 (
@@ -147,6 +160,40 @@ def get_current_device():
     return _current_device
 
 
+FormatCaps = collections.namedtuple(
+    "FormatCaps", ["sampled", "filterable", "storage", "storage_read_write", "render", "blend", "depth", "copy"]
+)
+SubresourceLayout = collections.namedtuple(
+    "SubresourceLayout", ["width", "height", "blocks_wide", "blocks_high", "block_size", "row_pitch", "size"]
+)
+
+
+def get_format_caps(format, device=None):
+    """What ``format`` can do on ``device`` (default: the current one); every field False for
+    unknown or unsupported formats."""
+    device = device if device else get_current_device()
+    return FormatCaps(**device.format_caps(format))
+
+
+def _span(value):
+    """(start, count) of a ``range`` or ``(start, stop)`` view range; None is everything."""
+    if value is None:
+        return 0, 0
+    start, stop = (value.start, value.stop) if isinstance(value, range) else value
+    if stop <= start:
+        raise ValueError("an empty view range: {0!r}".format(value))
+    return start, stop - start
+
+
+def _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane):
+    if texture is None:
+        if None in (pitch, width, height, bytes_per_pixel):
+            raise ValueError("upload2d/readback2d need pitch, width, height and bytes_per_pixel, or texture=")
+        return pitch, width, height, bytes_per_pixel
+    l = texture.plane_layout(mip, plane)
+    return l.row_pitch, l.blocks_wide, l.blocks_high, l.block_size
+
+
 def get_best_device():
     if "COMPUSHADY_DEVICE" in os.environ:
         return get_discovered_devices()[int(os.environ["COMPUSHADY_DEVICE"])]
@@ -176,6 +223,8 @@ class Resource:
         dst_slice=0,
         src_mip=0,
         dst_mip=0,
+        src_plane=PLANE_ALL,
+        dst_plane=PLANE_ALL,
     ):
         self.handle.copy_to(
             destination.handle,
@@ -195,6 +244,8 @@ class Resource:
             dst_slice,
             src_mip,
             dst_mip,
+            src_plane,
+            dst_plane,
         )
 
     def copy_to_submit(self, destination, **kwargs):
@@ -238,15 +289,30 @@ class Resource:
         """Bytes of mip level ``mip`` (of one slice) in a buffer."""
         return self.handle.mip_layout(mip)[1]
 
-    def mip_view(self, mip):
-        """A view of mip level ``mip`` to bind as SRV, UAV or render target (for example to
-        generate the chain with a compute shader). Views cannot be copied."""
+    def view(self, mips=None, slices=None, format=None, plane=PLANE_ALL, array=None):
+        """A view of some mips (``range`` or ``(start, stop)``), slices, a plane, or the texture in
+        another format of its family (the texture needs ``mutable_format``), to bind as SRV, UAV
+        or render target. Views cannot be copied, and a view of a view is an error. ``array``:
+        None for an array view iff more than one slice, True or False to force it."""
+        mip_start, mip_count = _span(mips)
+        slice_start, slice_count = _span(slices)
         view = self.__class__.__new__(self.__class__)
         view.device = getattr(self, "device", None)
         view.heap = None
-        view.handle = self.handle.mip_view(mip)
+        view.handle = self.handle.view(
+            mip_start, mip_count, slice_start, slice_count, format or 0, plane, 0 if array is None else (1 if array else 2)
+        )
         view._parent = self
         return view
+
+    def mip_view(self, mip):
+        """A view of mip level ``mip`` (``view(mips=(mip, mip + 1))``)."""
+        return self.view(mips=(mip, mip + 1))
+
+    def plane_layout(self, mip=0, plane=PLANE_ALL):
+        """Size, blocks and row pitch of one mip and plane of a texture in a buffer: the layout
+        ``copy_to`` uses with that ``src_mip``/``src_plane``."""
+        return SubresourceLayout(**self.handle.plane_layout(mip, plane))
 
     def bind_tiles(self, tiles):
         """Map (or unmap) many tiles in one queue operation and wait: ``tiles`` is a list of
@@ -322,7 +388,11 @@ class Buffer(Resource):
     def upload(self, data, offset=0):
         self.handle.upload(data, offset)
 
-    def upload2d(self, data, pitch, width, height, bytes_per_pixel):
+    def upload2d(self, data, pitch=None, width=None, height=None, bytes_per_pixel=None, texture=None, mip=0, plane=PLANE_ALL):
+        """Rows of ``data`` laid out with ``pitch``. With ``texture``, the pitch and the size in
+        blocks come from ``texture.plane_layout(mip, plane)``; for compressed formats ``width``
+        and ``height`` count blocks and ``bytes_per_pixel`` is the block size."""
+        pitch, width, height, bytes_per_pixel = _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane)
         return self.handle.upload2d(data, pitch, width, height, bytes_per_pixel)
 
     def upload_chunked(self, data, stride, filler):
@@ -333,7 +403,9 @@ class Buffer(Resource):
             return self.handle.readback(buffer_or_size, offset)
         self.handle.readback_to_buffer(buffer_or_size, offset)
 
-    def readback2d(self, pitch, width, height, bytes_per_pixel):
+    def readback2d(self, pitch=None, width=None, height=None, bytes_per_pixel=None, texture=None, mip=0, plane=PLANE_ALL):
+        """``upload2d`` in reverse: the rows, without their padding."""
+        pitch, width, height, bytes_per_pixel = _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane)
         return self.handle.readback2d(pitch, width, height, bytes_per_pixel)
 
 
@@ -348,13 +420,14 @@ class Texture1D(Resource):
         sparse=False,
         device=None,
         mips=1,
+        mutable_format=False,
     ):
         self.device = device if device else get_current_device()
         self.heap = heap
         if mips == 0:
             mips = width.bit_length()
         self.handle = self.device.create_texture1d(
-            width, format, heap.handle if heap else None, heap_offset, slices, sparse, mips
+            width, format, heap.handle if heap else None, heap_offset, slices, sparse, mips, mutable_format
         )
 
     @property
@@ -382,6 +455,7 @@ class Texture2D(Resource):
         sparse=False,
         device=None,
         mips=1,
+        mutable_format=False,
     ):
         """``mips``: mip levels (0 for the whole chain down to 1x1)."""
         self.device = device if device else get_current_device()
@@ -397,6 +471,7 @@ class Texture2D(Resource):
             slices,
             sparse,
             mips,
+            mutable_format,
         )
 
     @property
@@ -428,6 +503,7 @@ class Texture3D(Resource):
         sparse=False,
         device=None,
         mips=1,
+        mutable_format=False,
     ):
         self.device = device if device else get_current_device()
         self.heap = heap
@@ -442,6 +518,7 @@ class Texture3D(Resource):
             heap_offset,
             sparse,
             mips,
+            mutable_format,
         )
 
     @property
@@ -491,10 +568,29 @@ class Sampler:
         filter_min=SAMPLER_FILTER_POINT,
         filter_mag=SAMPLER_FILTER_POINT,
         device=None,
+        filter_mip=SAMPLER_FILTER_POINT,
+        anisotropy=0,
+        compare=None,
+        lod_min=0.0,
+        lod_max=None,
+        border=SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK,
     ):
+        """``anisotropy`` 2..16 needs every filter linear; ``compare`` (COMPARE_*) makes a
+        comparison sampler (``SamplerComparisonState``); ``lod_max`` None is no clamp;
+        ``border`` is the colour of ``SAMPLER_ADDRESS_MODE_BORDER``."""
         self.device = device if device else get_current_device()
-        self.handle = self.device.create_sampler(
-            address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag
+        self.handle = self.device.create_sampler2(
+            address_mode_u,
+            address_mode_v,
+            address_mode_w,
+            filter_min,
+            filter_mag,
+            filter_mip,
+            anisotropy,
+            compare,
+            lod_min,
+            3.4028234663852886e38 if lod_max is None else lod_max,
+            border,
         )
 
 
@@ -776,6 +872,27 @@ def _target(target, size):
     load, clear = _load(target[1], size)
     store = target[2] if len(target) == 3 else True
     return target[0].handle, load, clear if size else clear[0], store
+
+
+def _depth_target(target):
+    """(texture, load[, store[, stencil]]): ``stencil`` is LOAD, DONT_CARE (the default) or a
+    clear value, for depth-stencil formats. The default is DontCare because the C API's zero is
+    Load, which a depth-only target refuses (ruling R3)."""
+    target = tuple(target)
+    if len(target) not in (2, 3, 4):
+        raise ValueError("a depth target is (texture, load), (texture, load, store) or (texture, load, store, stencil)")
+    load, clear = _load(target[1], None)
+    store = target[2] if len(target) >= 3 else True
+    stencil = target[3] if len(target) == 4 else DONT_CARE
+    if isinstance(stencil, str) and stencil == LOAD:
+        stencil_load, stencil_clear = 0, 0
+    elif isinstance(stencil, str) and stencil == DONT_CARE:
+        stencil_load, stencil_clear = 2, 0
+    elif isinstance(stencil, int) and not isinstance(stencil, bool) and 0 <= stencil <= 255:
+        stencil_load, stencil_clear = 1, stencil
+    else:
+        raise ValueError("a stencil load is LOAD, DONT_CARE or a clear value in 0..255, not {0!r}".format(stencil))
+    return target[0].handle, load, clear[0], store, stencil_load, stencil_clear
 
 
 class Rasterizer(_NamedBind):
@@ -1233,6 +1350,8 @@ class CommandList:
         dst_slice=0,
         src_mip=0,
         dst_mip=0,
+        src_plane=PLANE_ALL,
+        dst_plane=PLANE_ALL,
     ):
         """GPU copy with the keyword arguments of ``Resource.copy_to``."""
         self.handle.copy(
@@ -1254,6 +1373,8 @@ class CommandList:
             dst_slice,
             src_mip,
             dst_mip,
+            src_plane,
+            dst_plane,
         )
 
     def build_tlas(self, tlas, instances):
@@ -1270,9 +1391,11 @@ class CommandList:
         """Open a render pass: the draws until ``end_render`` go to its targets. ``color`` is a
         list of ``(texture, load)`` or ``(texture, load, store)`` (at most 8), ``depth`` one or
         None. ``load`` is LOAD, DONT_CARE or a clear value (4 floats for a colour target, a
-        float for the depth target); ``store=False`` lets the pass discard what it drew.
+        float for the depth target); ``store=False`` lets the pass discard what it drew. A depth
+        target is ``(texture, load[, store[, stencil]])`` where ``stencil`` is LOAD, DONT_CARE
+        (the default) or a clear value 0..255.
         Viewport and scissor start as the whole target, the blend constant as zero."""
-        self.handle.begin_render([_target(c, 4) for c in color], _target(depth, None) if depth is not None else None)
+        self.handle.begin_render([_target(c, 4) for c in color], _depth_target(depth) if depth is not None else None)
 
     def end_render(self):
         """Close the open render pass."""
