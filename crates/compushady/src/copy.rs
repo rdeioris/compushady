@@ -76,6 +76,10 @@ pub fn resolve_copy(src: &ResourceInfo, src_align: u32, dst: &ResourceInfo, dst_
             if sf.block_extent() != df.block_extent() || sf.block_size() != df.block_size() {
                 return Err(Error::Value(format!("{sf:?} and {df:?} have different blocks: they cannot be copied into each other")));
             }
+            let ds = |f: Format| f.is_depth() || f.has_stencil();
+            if (ds(st.format) || ds(dt.format)) && st.format != dt.format {
+                return Err(Error::Value(format!("{:?} and {:?}: depth and stencil formats copy only into the same format", st.format, dt.format)));
+            }
             let [sw, sh, sd] = plane_extent(&st, r.src_mip, src_plane);
             let [dw, dh, dd] = plane_extent(&dt, r.dst_mip, dst_plane);
             let width = if r.width == 0 { sw } else { r.width };
@@ -147,7 +151,14 @@ fn plane_size(info: &ResourceInfo, align: u32, mip: u32, plane: Plane) -> Result
     Ok(crate::layout::plane_layout(&t, mip, plane, align)?.size)
 }
 
+/// Compressed formats: buffer offsets go by whole blocks. Depth and stencil formats (every plane,
+/// and D32_FLOAT, whose depth resolves to `Plane::All`): by 4 bytes, as Vulkan and WebGPU require
+/// (D3D12 is stricter still, Metal is satisfied).
 fn check_block_offset(texture: &ResourceInfo, plane: Plane, offset: u64) -> Result<()> {
+    let tf = texture.texture.unwrap().format;
+    if (tf.is_depth() || tf.has_stencil()) && offset % 4 != 0 {
+        return Err(Error::Value(format!("the buffer offset of a {tf:?} copy must be a multiple of 4 bytes ({offset} given)")));
+    }
     let f = plane_format(texture, plane);
     let block = f.block_size().unwrap_or(1) as u64;
     if f.is_compressed() && offset % block != 0 {
@@ -274,6 +285,24 @@ mod tests {
         let d32 = texture(TextureDesc::d2(4, 4, Format::D32_FLOAT), 1);
         let c = resolve_copy(&d32, 1, &buffer(64), 1, &CopyRegion { src_plane: Plane::Depth, ..Default::default() }).unwrap();
         assert_eq!(c, ResolvedCopy::TextureToBuffer { dst_offset: 0, src_slice: 0, src_mip: 0, src_plane: Plane::All });
+    }
+
+    #[test]
+    fn depth_stencil_copy_rules() {
+        let d32 = texture(TextureDesc::d2(4, 4, Format::D32_FLOAT), 256);
+        let ds = texture(TextureDesc::d2(4, 4, Format::D32_FLOAT_S8X24_UINT), 256);
+        let r32 = texture(TextureDesc::d2(4, 4, Format::R32_FLOAT), 256);
+        // buffer offsets of depth and stencil copies are multiples of 4, on every plane
+        assert!(matches!(resolve_copy(&d32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 2, ..Default::default() }), Err(Error::Value(_))));
+        assert!(resolve_copy(&d32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 4, ..Default::default() }).is_ok());
+        assert!(matches!(resolve_copy(&buffer(2048), 1, &ds, 256, &CopyRegion { size: 1024, src_offset: 1, dst_plane: Plane::Stencil, ..Default::default() }), Err(Error::Value(_))));
+        assert!(resolve_copy(&buffer(2048), 1, &ds, 256, &CopyRegion { size: 1024, src_offset: 4, dst_plane: Plane::Stencil, ..Default::default() }).is_ok());
+        // colour formats keep their own rules
+        assert!(resolve_copy(&r32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 2, ..Default::default() }).is_ok());
+        // depth and stencil formats copy between textures of the same format only
+        assert!(matches!(resolve_copy(&r32, 1, &d32, 1, &CopyRegion::default()), Err(Error::Value(_))));
+        assert!(matches!(resolve_copy(&d32, 1, &r32, 1, &CopyRegion::default()), Err(Error::Value(_))));
+        assert!(resolve_copy(&d32, 1, &d32, 1, &CopyRegion::default()).is_ok());
     }
 
     #[test]

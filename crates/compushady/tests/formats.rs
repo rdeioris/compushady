@@ -495,3 +495,78 @@ fn partial_block_compressed_texture() {
         clean(&device);
     }
 }
+
+/// Uploads into each plane of D32_FLOAT_S8X24_UINT, read back. wgpu refuses the depth plane
+/// (WebGPU only copies Depth32Float into buffers) before tracking.
+#[test]
+fn depth_stencil_plane_uploads() {
+    for device in devices() {
+        let b = device.backend();
+        let format = Format::D32_FLOAT_S8X24_UINT;
+        if lacks(&device, format, |c| c.copy) {
+            clean(&device);
+            continue;
+        }
+        let t = device.create_texture(TextureDesc::d2(4, 4, format)).unwrap();
+        let stencil: Vec<u8> = (0..16).map(|i| i * 13 + 1).collect();
+        upload(&device, &t, 0, Plane::Stencil, &stencil);
+        assert_eq!(download(&device, &t, 0, Plane::Stencil), stencil, "{b:?}: stencil plane");
+        let depth: Vec<u8> = (0..16).flat_map(|i| (i as f32 / 16.0).to_le_bytes()).collect();
+        let l = t.plane_layout(0, Plane::Depth).unwrap();
+        let up = device.create_buffer(BufferDesc { size: l.size, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload2d(&depth, l.row_pitch, l.blocks_wide, l.blocks_high, l.block_size).unwrap();
+        match up.copy_to(&t, &CopyRegion { dst_plane: Plane::Depth, ..Default::default() }) {
+            Ok(()) => {
+                assert_ne!(b, BackendKind::Wgpu, "wgpu must refuse the depth-plane upload");
+                assert_eq!(download(&device, &t, 0, Plane::Depth), depth, "{b:?}: depth plane");
+            }
+            Err(Error::Unsupported(m)) => println!("skipped: {b:?}: {m}"),
+            Err(e) => panic!("{b:?}: {e}"),
+        }
+        clean(&device);
+    }
+}
+
+/// Buffer offsets of depth and stencil copies are multiples of 4 (Vulkan and WebGPU), checked
+/// by the core on every backend.
+#[test]
+fn depth_buffer_offsets() {
+    for device in devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, Format::D32_FLOAT)).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: t.size() + 1024, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        assert!(value(t.copy_to(&rb, &CopyRegion { dst_offset: 2, ..Default::default() })), "{b:?}");
+        // D3D12 places footprints at multiples of 512, so it gets that offset instead.
+        let offset = if b == BackendKind::D3D12 { 512 } else { 4 };
+        if !lacks(&device, Format::D32_FLOAT, |c| c.copy) {
+            t.copy_to(&rb, &CopyRegion { dst_offset: offset, ..Default::default() }).unwrap();
+        }
+        clean(&device);
+    }
+}
+
+/// Depth and stencil formats copy between textures of the same format only: refused by the
+/// core before tracking, so the list stays usable.
+#[test]
+fn mixed_depth_copies_are_refused() {
+    for device in devices() {
+        let b = device.backend();
+        let r32 = device.create_texture(TextureDesc::d2(4, 4, Format::R32_FLOAT)).unwrap();
+        let d32 = device.create_texture(TextureDesc::d2(4, 4, Format::D32_FLOAT)).unwrap();
+        assert!(value(r32.copy_to(&d32, &CopyRegion::default())), "{b:?}");
+        assert!(value(d32.copy_to(&r32, &CopyRegion::default())), "{b:?}");
+        let Ok(mut list) = device.create_command_list() else {
+            clean(&device);
+            continue;
+        };
+        assert!(value(list.copy(&r32, &d32, &CopyRegion::default())), "{b:?}");
+        let data: Vec<u8> = (0..16).collect();
+        let up = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload(&data, 0).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        list.copy(&up, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(rb.readback(16, 0).unwrap(), data, "{b:?}: the copy after the refused one");
+        clean(&device);
+    }
+}
