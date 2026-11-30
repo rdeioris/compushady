@@ -37,7 +37,7 @@ mod types;
 use std::sync::{Arc, Mutex, Weak};
 
 pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
-use bindings::BindingTable;
+use bindings::{BindingTable, Bindings};
 pub use command_list::CommandList;
 use tracker::DeviceState;
 use backend::{ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
@@ -334,7 +334,7 @@ impl Device {
             inner,
             push_size: desc.push_size,
             bindless: desc.bindless,
-            bindings: Mutex::new(bindings),
+            bindings: Bindings::new(bindings),
             _samplers: samplers,
             reflection: lists.reflection,
             heap: desc.heap.cloned(),
@@ -888,7 +888,7 @@ pub struct Compute {
     push_size: u32,
     /// Bindless slots per class (0: classic binding).
     bindless: u32,
-    bindings: Mutex<BindingTable>,
+    bindings: Bindings,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<shaders::Reflection>>,
     /// The descriptor heap the pipeline reads from (kept alive, told about submitted work).
@@ -922,9 +922,8 @@ impl Compute {
     }
 
     /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
-    fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
-        let table = self.bindings.lock().unwrap();
-        (self.inner.snapshot(), table.clone())
+    fn snapshot(&self) -> bindings::Snapshot {
+        self.bindings.snapshot(|| self.inner.snapshot())
     }
 
     /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
@@ -972,10 +971,6 @@ impl Compute {
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
         }
-        // Under the table lock, so that a snapshot sees the backend and the table agree.
-        let mut table = self.bindings.lock().unwrap();
-        self.inner.bind(class, index, &r.inner)?;
-        table.set(class, index, r.inner.clone());
-        Ok(())
+        self.bindings.bind(class, index, &r.inner, || self.inner.bind(class, index, &r.inner))
     }
 }

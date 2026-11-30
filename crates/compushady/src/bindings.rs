@@ -1,9 +1,10 @@
 //! What each slot of a pipeline holds (core side), so recorded commands know their accesses.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::backend::ResourceImpl;
+use crate::backend::{RecordedBindings, ResourceImpl};
 use crate::types::BindingClass;
 
 /// Shared between the pipeline and the commands that recorded it: a snapshot is a reference
@@ -30,6 +31,58 @@ impl BindingTable {
 
     pub fn iter(&self) -> impl Iterator<Item = (BindingClass, u32, &Arc<dyn ResourceImpl>)> {
         self.slots.iter().map(|((c, s), r)| (*c, *s, r))
+    }
+}
+
+/// A pipeline's binding table and a stamp that changes with every bind: a command list reuses
+/// the last snapshot it took while the stamp is the one it was taken at, instead of taking the
+/// lock and copying again. Stamps are unique in the process, so equal stamps also mean the same
+/// pipeline.
+pub(crate) struct Bindings {
+    table: Mutex<BindingTable>,
+    stamp: AtomicU64,
+}
+
+/// What a command records of a pipeline's bindings: frozen in the backend, and as the tracker
+/// sees them, with the stamp they were taken at.
+pub(crate) struct Snapshot {
+    pub stamp: u64,
+    pub recorded: RecordedBindings,
+    pub table: BindingTable,
+}
+
+fn next_stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Bindings {
+    pub fn new(table: BindingTable) -> Self {
+        Self { table: Mutex::new(table), stamp: AtomicU64::new(next_stamp()) }
+    }
+
+    /// The stamp now: a bind that returned before this call has changed it.
+    pub fn stamp(&self) -> u64 {
+        self.stamp.load(Ordering::Acquire)
+    }
+
+    /// The bindings now, with `recorded` freezing the backend's under the table lock (so that
+    /// the backend and the table agree).
+    pub fn snapshot(&self, recorded: impl FnOnce() -> RecordedBindings) -> Snapshot {
+        let table = self.table.lock().unwrap();
+        Snapshot { stamp: self.stamp.load(Ordering::Relaxed), recorded: recorded(), table: table.clone() }
+    }
+
+    /// Bind `r` with `backend` (the backend's own bind) under the table lock, and change the stamp.
+    pub fn bind(&self, class: BindingClass, index: u32, r: &Arc<dyn ResourceImpl>, backend: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        let result = backend();
+        if result.is_ok() {
+            table.set(class, index, r.clone());
+        }
+        // Even after an error: the backend may have changed something.
+        self.stamp.store(next_stamp(), Ordering::Release);
+        result
     }
 }
 

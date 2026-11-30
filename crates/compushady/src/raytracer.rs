@@ -9,9 +9,9 @@
 //! geometry index, plus the instance's [`TlasInstance::hit_group`](crate::TlasInstance))
 //! picks among `hit_groups`, and `CallShader`'s index picks among `callable`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::bindings::BindingTable;
+use crate::bindings::{BindingTable, Bindings, Snapshot};
 use crate::backend::{self, RayTracerImpl, SamplerImpl};
 use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
@@ -89,7 +89,7 @@ impl Default for RayTracerDesc<'_> {
 pub struct RayTracer {
     pub(crate) inner: Arc<dyn RayTracerImpl>,
     push_size: u32,
-    bindings: Mutex<BindingTable>,
+    pub(crate) bindings: Bindings,
     pub(crate) _samplers: Vec<Arc<dyn SamplerImpl>>,
     reflection: Option<Arc<crate::shaders::Reflection>>,
     pub(crate) heap: Option<crate::DescriptorHeap>,
@@ -143,7 +143,7 @@ impl Device {
         };
         let inner = self.inner.create_raytracer(&library, &desc_impl)?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
-        Ok(RayTracer { inner, push_size: desc.push_size, bindings: Mutex::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
+        Ok(RayTracer { inner, push_size: desc.push_size, bindings: Bindings::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
     }
 }
 
@@ -172,9 +172,8 @@ impl RayTracer {
     }
 
     /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
-    pub(crate) fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
-        let table = self.bindings.lock().unwrap();
-        (self.inner.snapshot(), table.clone())
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.bindings.snapshot(|| self.inner.snapshot())
     }
 
     /// Launch `x * y * z` rays (one ray generation invocation each) and wait.
@@ -212,10 +211,6 @@ impl RayTracer {
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
         }
-        // Under the table lock, so that a snapshot sees the backend and the table agree.
-        let mut table = self.bindings.lock().unwrap();
-        self.inner.bind(class, index, r.backend_impl())?;
-        table.set(class, index, r.backend_impl().clone());
-        Ok(())
+        self.bindings.bind(class, index, r.backend_impl(), || self.inner.bind(class, index, r.backend_impl()))
     }
 }

@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
-use crate::bindings::BindingTable;
+use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
@@ -74,6 +74,8 @@ pub struct CommandList {
     /// cannot be reused by another object while the list lives.
     last_pipeline: usize,
     last_bindings: usize,
+    /// The last pipeline bindings snapshot taken: reused while the pipeline's stamp holds.
+    snap: Option<Snapshot>,
     /// The render pass between `begin_render` and `end_render`.
     pass: Option<OpenPass>,
 }
@@ -90,7 +92,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_pipeline: 0, last_bindings: 0, pass: None })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, pass: None })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -246,6 +248,16 @@ impl CommandList {
         Ok(())
     }
 
+    /// A pipeline's bindings as they are now: the last snapshot again while `stamp` (the
+    /// pipeline's stamp now) is the one it was taken at, so no bind came in between.
+    fn snapshot_of(&mut self, stamp: u64, take: impl FnOnce() -> Snapshot) -> (RecordedBindings, BindingTable) {
+        if self.snap.as_ref().is_none_or(|s| s.stamp != stamp) {
+            self.snap = Some(take());
+        }
+        let s = self.snap.as_ref().unwrap();
+        (s.recorded.clone(), s.table.clone())
+    }
+
     /// Keep a recorded pipeline alive and remember its heap.
     fn hold<T: ?Sized + Send + Sync + 'static>(&mut self, pipeline: &Arc<T>, bindings: Option<RecordedBindings>, samplers: &[Arc<dyn SamplerImpl>], heap: Option<&DescriptorHeap>) {
         // An operation repeating the last pipeline (its samplers are the pipeline's) or the last
@@ -323,7 +335,7 @@ impl CommandList {
         self.not_in_pass("dispatch")?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
-        let (bindings, table) = c.snapshot();
+        let (bindings, table) = self.snapshot_of(c.bindings.stamp(), || c.snapshot());
         let mut uses = Vec::new();
         self.binding_uses(&mut uses, &table, Stages::COMPUTE);
         let fenced = c.heap.is_some() || c.bindless > 0;
@@ -338,7 +350,7 @@ impl CommandList {
         self.not_in_pass("dispatch_indirect")?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
-        let (bindings, table) = c.snapshot();
+        let (bindings, table) = self.snapshot_of(c.bindings.stamp(), || c.snapshot());
         let mut uses = Vec::new();
         self.binding_uses(&mut uses, &table, Stages::COMPUTE);
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
@@ -358,7 +370,7 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
         }
         rt.check_push(push)?;
-        let (bindings, table) = rt.snapshot();
+        let (bindings, table) = self.snapshot_of(rt.bindings.stamp(), || rt.snapshot());
         let mut uses = Vec::new();
         self.binding_uses(&mut uses, &table, Stages::RAY_TRACING);
         self.run(&uses, rt.heap.is_some(), Op::DispatchRays { pipeline: &rt.inner, bindings: &bindings, size: [x, y, z], push })?;
@@ -368,7 +380,7 @@ impl CommandList {
 
     /// The uses of a draw-like operation outside a pass: bindings and baked targets.
     fn draw_uses(&mut self, r: &Rasterizer) -> (RecordedBindings, Vec<Use>) {
-        let (bindings, table) = r.snapshot();
+        let (bindings, table) = self.snapshot_of(r.bindings.stamp(), || r.snapshot());
         let mut uses = Vec::new();
         self.binding_uses(&mut uses, &table, Stages::GRAPHICS);
         self.target_uses(&mut uses, r);
@@ -408,7 +420,7 @@ impl CommandList {
                 r.state.rtv_formats, r.state.dsv_format, pass.formats.0, pass.formats.1
             )));
         }
-        let (bindings, table) = r.snapshot();
+        let (bindings, table) = self.snapshot_of(r.bindings.stamp(), || r.snapshot());
         let mut uses = Vec::new();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.

@@ -62,9 +62,9 @@
 //! - Mesh pipelines take raster state from Rust only: the C and Python `rasterizer2` creates
 //!   vertex pipelines, and their mesh pipelines keep the defaults.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::bindings::BindingTable;
+use crate::bindings::{BindingTable, Bindings, Snapshot};
 use crate::backend::{self, RasterizerImpl, SamplerImpl};
 use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
@@ -212,7 +212,7 @@ pub struct Rasterizer {
     push_size: u32,
     /// Bindless slots per class (0: classic binding).
     pub(crate) bindless: u32,
-    bindings: Mutex<BindingTable>,
+    pub(crate) bindings: Bindings,
     /// Resolved target formats and raster state.
     pub(crate) state: Arc<RasterState>,
     /// Render targets (kept alive, tracked by command lists); empty for a formats-only pipeline.
@@ -356,7 +356,7 @@ impl Device {
             inner,
             push_size: desc.push_size,
             bindless: desc.bindless,
-            bindings: Mutex::new(bindings),
+            bindings: Bindings::new(bindings),
             state,
             targets: color_targets,
             depth_target,
@@ -371,9 +371,8 @@ impl Device {
 
 impl Rasterizer {
     /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
-    pub(crate) fn snapshot(&self) -> (backend::RecordedBindings, BindingTable) {
-        let table = self.bindings.lock().unwrap();
-        (self.inner.snapshot(), table.clone())
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        self.bindings.snapshot(|| self.inner.snapshot())
     }
 
     pub(crate) fn check_push(&self, push: &[u8]) -> Result<()> {
@@ -558,10 +557,6 @@ impl Rasterizer {
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
         }
-        // Under the table lock, so that a snapshot sees the backend and the table agree.
-        let mut table = self.bindings.lock().unwrap();
-        self.inner.bind(class, index, r.backend_impl())?;
-        table.set(class, index, r.backend_impl().clone());
-        Ok(())
+        self.bindings.bind(class, index, r.backend_impl(), || self.inner.bind(class, index, r.backend_impl()))
     }
 }
