@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::mem::ManuallyDrop;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -125,6 +126,9 @@ pub struct D3d12Compute {
     staging: Option<ID3D12DescriptorHeap>,
     /// The binding version later commands use (spec §4.2).
     bindings: Mutex<Arc<D3d12BindingVersion>>,
+    /// The shader-visible heaps holding the resource tables of the binding versions, newest
+    /// last (see `TablePage`).
+    pages: Mutex<Vec<Arc<TablePage>>>,
     push_slot: u32,
     push_size: u32,
     bindless: u32,
@@ -136,12 +140,94 @@ pub struct D3d12Compute {
     graphics: Option<Graphics>,
 }
 
-/// One version of a pipeline's bindings (spec §4.2): its shader-visible descriptor heaps,
+/// A shader-visible CBV/SRV/UAV heap holding `slots` resource tables of one pipeline, one per
+/// binding version. Creating a shader-visible heap costs about 0.5 ms and releasing one about
+/// 0.2 ms, so a `bind` while a list holds the current version takes a free table here instead
+/// of a heap of its own.
+struct TablePage {
+    logical: Arc<Logical>,
+    heap: Option<ID3D12DescriptorHeap>,
+    slots: u32,
+    /// Descriptors per table.
+    total: u32,
+    state: Mutex<PageState>,
+    /// Fence value of the last submitted work using any of its tables.
+    last_use: AtomicU64,
+}
+
+struct PageState {
+    /// Tables never handed out: `next..slots`.
+    next: u32,
+    /// Tables given back, with the fence value after which the GPU no longer reads them
+    /// (roughly in fence order; 0, never submitted, at the front).
+    free: VecDeque<(u32, u64)>,
+}
+
+/// Shader-visible heaps created for resource tables (a counter for tests).
+static TABLE_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+impl TablePage {
+    fn new(logical: &Arc<Logical>, total: u32, slots: u32) -> Result<Self> {
+        let heap = resource_heap(logical, total * slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+        TABLE_HEAPS.fetch_add(1, Ordering::Relaxed);
+        Ok(Self { logical: logical.clone(), heap: Some(heap), slots, total, state: Mutex::new(PageState { next: 0, free: VecDeque::new() }), last_use: AtomicU64::new(0) })
+    }
+
+    /// A table no command list holds and the GPU no longer reads, if any.
+    fn take(&self) -> Option<u32> {
+        let mut state = self.state.lock().unwrap();
+        if state.next < self.slots {
+            state.next += 1;
+            return Some(state.next - 1);
+        }
+        let &(slot, value) = state.free.front()?;
+        if value != 0 && !self.logical.value_done(value) {
+            return None;
+        }
+        state.free.pop_front();
+        Some(slot)
+    }
+
+    /// Give `slot` back: the GPU reads it until fence value `value` (0: never submitted).
+    fn give_back(&self, slot: u32, value: u64) {
+        self.last_use.fetch_max(value, Ordering::AcqRel);
+        let mut state = self.state.lock().unwrap();
+        if value == 0 {
+            state.free.push_front((slot, 0));
+        } else {
+            state.free.push_back((slot, value));
+        }
+    }
+
+    fn heap(&self) -> &ID3D12DescriptorHeap {
+        self.heap.as_ref().unwrap()
+    }
+
+    /// Byte offset of table `slot` from the start of the heap.
+    fn offset(&self, slot: u32) -> usize {
+        slot as usize * self.total as usize * self.logical.cbv_srv_uav_increment as usize
+    }
+}
+
+impl Drop for TablePage {
+    fn drop(&mut self) {
+        // The GPU may still read the tables (a fence dropped unwaited): free the heap after it.
+        let heap = self.heap.take().into_iter().filter_map(|h| h.cast::<IUnknown>().ok());
+        self.logical.defer(*self.last_use.get_mut(), heap);
+    }
+}
+
+/// One version of a pipeline's bindings (spec §4.2): its resource table and sampler heap,
 /// frozen once a command list recorded them. A `bind` while a list holds the version, or while
 /// submitted work uses it, makes a new one.
 pub(crate) struct D3d12BindingVersion {
     logical: Arc<Logical>,
+    /// The heap of the resource table (a `TablePage`'s, or an application DescriptorHeap's).
     resources: Option<ID3D12DescriptorHeap>,
+    /// The page and slot of the resource table (none on an application DescriptorHeap).
+    table: Option<(Arc<TablePage>, u32)>,
+    /// Byte offset of the resource table in `resources`.
+    offset: usize,
     samplers: Option<ID3D12DescriptorHeap>,
     /// The heaps of an application DescriptorHeap (shaders index them directly: no tables).
     global: bool,
@@ -166,8 +252,12 @@ impl D3d12BindingVersion {
 impl Drop for D3d12BindingVersion {
     fn drop(&mut self) {
         // The GPU may still read the heaps (a fence dropped unwaited): free them after it.
+        let last_use = *self.last_use.get_mut();
+        if let Some((page, slot)) = self.table.take() {
+            page.give_back(slot, last_use);
+        }
         let heaps = [self.resources.take(), self.samplers.take()].into_iter().flatten().filter_map(|h| h.cast::<IUnknown>().ok());
-        self.logical.defer(*self.last_use.get_mut(), heaps);
+        self.logical.defer(last_use, heaps);
     }
 }
 
@@ -181,8 +271,8 @@ pub(crate) struct Bound {
     heaps: [usize; 2],
     /// The compute and graphics root signatures.
     root: [usize; 2],
-    /// The heaps the compute and graphics descriptor tables point into.
-    tables: [Option<[usize; 2]>; 2],
+    /// The GPU addresses of the compute and graphics descriptor tables.
+    tables: [Option<[u64; 2]>; 2],
 }
 
 enum Pipeline {
@@ -764,8 +854,8 @@ impl D3d12Compute {
         let root_signature: ID3D12RootSignature = unsafe { d.CreateRootSignature(0, bytes) }.map_err(hr("Unable to create Root Signature"))?;
 
         let total: u32 = counts.iter().sum();
-        let (resources_heap, staging) = if total > 0 {
-            (Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?), Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?))
+        let (first_page, staging) = if total > 0 {
+            (Some(Arc::new(TablePage::new(&logical, total, 1)?)), Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?))
         } else {
             (None, None)
         };
@@ -794,9 +884,20 @@ impl D3d12Compute {
 
         let version = match global_heaps {
             Some([resources, samplers]) => {
-                D3d12BindingVersion { logical: logical.clone(), resources: Some(resources), samplers: Some(samplers), global: true, last_use: AtomicU64::new(0) }
+                D3d12BindingVersion { logical: logical.clone(), resources: Some(resources), table: None, offset: 0, samplers: Some(samplers), global: true, last_use: AtomicU64::new(0) }
             }
-            None => D3d12BindingVersion { logical: logical.clone(), resources: resources_heap, samplers: samplers_heap, global: false, last_use: AtomicU64::new(0) },
+            None => {
+                let table = first_page.as_ref().map(|page| (page.clone(), page.take().unwrap()));
+                D3d12BindingVersion {
+                    logical: logical.clone(),
+                    resources: table.as_ref().map(|(page, _)| page.heap().clone()),
+                    offset: table.as_ref().map_or(0, |(page, slot)| page.offset(*slot)),
+                    table,
+                    samplers: samplers_heap,
+                    global: false,
+                    last_use: AtomicU64::new(0),
+                }
+            }
         };
         let compute = Self {
             logical: logical.clone(),
@@ -804,6 +905,7 @@ impl D3d12Compute {
             pipeline,
             staging,
             bindings: Mutex::new(Arc::new(version)),
+            pages: Mutex::new(first_page.into_iter().collect()),
             push_slot,
             push_size: desc.push_size,
             bindless: desc.bindless,
@@ -830,11 +932,13 @@ impl D3d12Compute {
         if Arc::strong_count(&current) > 1 || current.busy() {
             let Some(staging) = &self.staging else { return Err(Error::Value("this pipeline has no bindings to change".into())) };
             let total: u32 = self.counts.iter().sum();
-            let heap = resource_heap(&self.logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
+            let (page, slot) = self.free_table(total)?;
+            let offset = page.offset(slot);
+            let heap = page.heap().clone();
             unsafe {
                 self.logical.device.CopyDescriptorsSimple(
                     total,
-                    heap.GetCPUDescriptorHandleForHeapStart(),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + offset },
                     staging.GetCPUDescriptorHandleForHeapStart(),
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 )
@@ -842,12 +946,32 @@ impl D3d12Compute {
             *current = Arc::new(D3d12BindingVersion {
                 logical: self.logical.clone(),
                 resources: Some(heap),
+                table: Some((page, slot)),
+                offset,
                 samplers: current.samplers.clone(),
                 global: false,
                 last_use: AtomicU64::new(0),
             });
         }
         Ok(current)
+    }
+
+    /// A resource table for a new binding version: a free one of a page, or the first of a new
+    /// page twice as large as the last (at least 64 tables, at most 65536 descriptors). Bindless
+    /// pipelines may index the heap directly from its start: one table per page.
+    fn free_table(&self, total: u32) -> Result<(Arc<TablePage>, u32)> {
+        let mut pages = self.pages.lock().unwrap();
+        for page in pages.iter().rev() {
+            if let Some(slot) = page.take() {
+                return Ok((page.clone(), slot));
+            }
+        }
+        let limit = if self.bindless > 0 { 1 } else { (65536 / total).max(1) };
+        let slots = pages.last().map_or(1, |p| p.slots * 2).clamp(64, 65536).min(limit);
+        let page = Arc::new(TablePage::new(&self.logical, total, slots)?);
+        let slot = page.take().unwrap();
+        pages.push(page.clone());
+        Ok((page, slot))
     }
 
     /// Write the descriptor at `slot` of the resource heap with `create` (into the staging heap,
@@ -860,7 +984,7 @@ impl D3d12Compute {
         let offset = (slot * self.logical.cbv_srv_uav_increment) as usize;
         let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { staging.GetCPUDescriptorHandleForHeapStart() }.ptr + offset };
         create(src)?;
-        let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + offset };
+        let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr + current.offset + offset };
         unsafe { self.logical.device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         Ok(())
     }
@@ -969,12 +1093,17 @@ impl D3d12Compute {
                 bound.root[kind] = root;
                 bound.tables[kind] = None;
             }
-            let tables_key = (has_heaps && !version.global).then_some(heaps_key);
+            // Versions of one pipeline share heaps: the tables are told apart by their address.
+            let addresses = [
+                version.resources.as_ref().map(|h| h.GetGPUDescriptorHandleForHeapStart().ptr + version.offset as u64),
+                version.samplers.as_ref().map(|h| h.GetGPUDescriptorHandleForHeapStart().ptr),
+            ];
+            let tables_key = (has_heaps && !version.global).then(|| addresses.map(|a| a.unwrap_or(0)));
             let set_tables = tables_key.is_some() && bound.tables[kind] != tables_key;
             if set_tables {
                 bound.tables[kind] = tables_key;
             }
-            let tables = || heaps().map(|h| h.GetGPUDescriptorHandleForHeapStart()).enumerate();
+            let tables = || addresses.into_iter().flatten().map(|ptr| D3D12_GPU_DESCRIPTOR_HANDLE { ptr }).enumerate();
             if let Some(g) = &self.graphics {
                 if new_root {
                     list.SetGraphicsRootSignature(&self.root_signature);
@@ -1216,3 +1345,49 @@ impl Drop for D3d12Compute {
 
 #[allow(dead_code)]
 fn _assert_send(_: Mutex<()>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+
+    const INCREMENT: &str = "RWStructuredBuffer<uint> buf : register(u0);\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { buf[id.x] += 1; }";
+
+    /// Rebinding while a list holds the current version takes tables from a few shared pages,
+    /// not a shader-visible heap per bind, and reuses them once the GPU is done; every dispatch
+    /// still sees the bindings it was recorded with.
+    #[test]
+    fn rebinds_share_table_pages() {
+        let Ok(device) = Device::best(BackendKind::D3D12) else { return };
+        let zeroed = || {
+            let b = device.create_buffer(BufferDesc { size: 256, stride: 4, ..Default::default() }).unwrap();
+            let zero = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+            zero.upload(&[0; 256], 0).unwrap();
+            zero.copy_to(&b, &CopyRegion::default()).unwrap();
+            b
+        };
+        let bufs = [zeroed(), zeroed(), zeroed()];
+        let inc = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&bufs[0]], ..Default::default() }).unwrap();
+        let record = || {
+            let mut list = device.create_command_list().unwrap();
+            for i in 0..300 {
+                inc.bind_uav(0, &bufs[i % 3]).unwrap();
+                list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+            }
+            list
+        };
+        let before = TABLE_HEAPS.load(Ordering::Relaxed);
+        device.submit(record()).unwrap().wait().unwrap();
+        let first = TABLE_HEAPS.load(Ordering::Relaxed) - before;
+        assert!(first <= 3, "{first} heaps for 300 rebinds");
+        drop(record());
+        device.submit(record()).unwrap().wait().unwrap();
+        assert_eq!(TABLE_HEAPS.load(Ordering::Relaxed) - before, first, "tables are reused once free");
+        for b in &bufs {
+            let rb = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            b.copy_to(&rb, &CopyRegion::default()).unwrap();
+            let values: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert_eq!(values, vec![200; 64]);
+        }
+    }
+}
