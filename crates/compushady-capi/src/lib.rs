@@ -574,6 +574,7 @@ pub unsafe extern "C" fn compushady_device_create_sampler(
             address_mode_w: address(address_mode_w)?,
             filter_min: filter(filter_min)?,
             filter_mag: filter(filter_mag)?,
+            ..Default::default()
         };
         let s = d.0.create_sampler(desc).check()?;
         unsafe { out(sampler, CompushadySampler(s)) }

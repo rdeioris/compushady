@@ -118,6 +118,7 @@ impl Device {
             address_mode_w: address(address_w)?,
             filter_min: filter(filter_min)?,
             filter_mag: filter(filter_mag)?,
+            ..Default::default()
         };
         Ok(Sampler { inner: self.inner.create_sampler(desc).map_err(js_err)? })
     }

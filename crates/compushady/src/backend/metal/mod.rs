@@ -245,6 +245,7 @@ impl DeviceImpl for MetalDevice {
         Ok(Arc::new(resource::MetalResource::new_texture(self.gpu.clone(), desc, heap)?))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {

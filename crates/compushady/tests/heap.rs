@@ -205,6 +205,7 @@ fn sampler_heap() {
                 address_mode_w: AddressMode::Clamp,
                 filter_min: Filter::Linear,
                 filter_mag: Filter::Linear,
+                ..Default::default()
             })
             .unwrap();
         let (it, io) = (heap.add_srv(&texture).unwrap(), heap.add_uav(&out).unwrap());

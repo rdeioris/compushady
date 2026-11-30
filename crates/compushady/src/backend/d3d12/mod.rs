@@ -493,6 +493,7 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(resource::D3d12Resource::new_texture(self.logical()?, desc, heap)?))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::D3d12Sampler::new(desc)))
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {

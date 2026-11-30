@@ -28,7 +28,7 @@ impl MetalSampler {
         let address = |m| match m {
             AddressMode::Wrap => MTLSamplerAddressMode::Repeat,
             AddressMode::Mirror => MTLSamplerAddressMode::MirrorRepeat,
-            AddressMode::Clamp => MTLSamplerAddressMode::ClampToEdge,
+            AddressMode::Clamp | AddressMode::Border => MTLSamplerAddressMode::ClampToEdge,
         };
         let filter = |f| match f {
             Filter::Point => MTLSamplerMinMagFilter::Nearest,

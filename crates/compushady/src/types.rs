@@ -65,6 +65,7 @@ pub enum AddressMode {
     Wrap = 0,
     Mirror = 1,
     Clamp = 2,
+    Border = 3,
 }
 
 /// Information about a GPU (fields match the historical Python `Device` object).
@@ -200,13 +201,108 @@ impl TextureDesc {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The colour `AddressMode::Border` reads outside [0, 1].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum BorderColor {
+    #[default]
+    TransparentBlack = 0,
+    OpaqueBlack = 1,
+    OpaqueWhite = 2,
+}
+
+/// A sampler (spec §6). `SamplerDesc::default()` is the sampler of earlier releases: point
+/// filters, wrap, nearest mip, no LOD clamp, no anisotropy, no comparison.
+#[derive(Debug, Clone, Copy)]
 pub struct SamplerDesc {
     pub address_mode_u: AddressMode,
     pub address_mode_v: AddressMode,
     pub address_mode_w: AddressMode,
     pub filter_min: Filter,
     pub filter_mag: Filter,
+    /// Filter between mips.
+    pub filter_mip: Filter,
+    /// 0 or 1: off. 2..=16, clamped to the device maximum; needs all three filters `Linear`.
+    pub anisotropy: u32,
+    /// A comparison sampler (`SamplerComparisonState`, `SampleCmp*`).
+    pub compare: Option<crate::CompareOp>,
+    pub lod_min: f32,
+    pub lod_max: f32,
+    /// Read by `AddressMode::Border`.
+    pub border: BorderColor,
+}
+
+impl Default for SamplerDesc {
+    fn default() -> Self {
+        Self {
+            address_mode_u: AddressMode::Wrap,
+            address_mode_v: AddressMode::Wrap,
+            address_mode_w: AddressMode::Wrap,
+            filter_min: Filter::Point,
+            filter_mag: Filter::Point,
+            filter_mip: Filter::Point,
+            anisotropy: 0,
+            compare: None,
+            lod_min: 0.0,
+            lod_max: f32::MAX,
+            border: BorderColor::TransparentBlack,
+        }
+    }
+}
+
+impl SamplerDesc {
+    /// Everything but the floats, plus the floats' bits: the identity of `Eq` and `Hash`.
+    fn key(&self) -> (AddressMode, AddressMode, AddressMode, Filter, Filter, Filter, u32, Option<crate::CompareOp>, u32, u32, BorderColor) {
+        (
+            self.address_mode_u,
+            self.address_mode_v,
+            self.address_mode_w,
+            self.filter_min,
+            self.filter_mag,
+            self.filter_mip,
+            self.anisotropy,
+            self.compare,
+            self.lod_min.to_bits(),
+            self.lod_max.to_bits(),
+            self.border,
+        )
+    }
+
+    /// True when only the fields of earlier releases (address modes other than `Border`, min
+    /// and mag filters) differ from the defaults.
+    pub fn is_legacy(&self) -> bool {
+        let d = SamplerDesc::default();
+        [self.address_mode_u, self.address_mode_v, self.address_mode_w].iter().all(|m| *m != AddressMode::Border)
+            && SamplerDesc { address_mode_u: d.address_mode_u, address_mode_v: d.address_mode_v, address_mode_w: d.address_mode_w, filter_min: d.filter_min, filter_mag: d.filter_mag, ..*self } == d
+    }
+
+    /// The rules of spec §6.
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        if self.anisotropy > 16 {
+            return Err(crate::Error::Sampler(format!("anisotropy is 0 or 1 (off) or 2 to 16 ({} given)", self.anisotropy)));
+        }
+        if self.anisotropy > 1 && !(self.filter_min == Filter::Linear && self.filter_mag == Filter::Linear && self.filter_mip == Filter::Linear) {
+            return Err(crate::Error::Sampler("anisotropy needs filter_min, filter_mag and filter_mip all Linear".into()));
+        }
+        if !(self.lod_min >= 0.0 && self.lod_max >= 0.0 && self.lod_min <= self.lod_max) {
+            return Err(crate::Error::Sampler(format!("the LOD range must be non-negative with lod_min <= lod_max ({}..{} given)", self.lod_min, self.lod_max)));
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for SamplerDesc {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for SamplerDesc {}
+
+impl std::hash::Hash for SamplerDesc {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 /// Arguments of `copy_to`. All-zero means "the whole resource" (as in the Python API).
@@ -297,5 +393,55 @@ pub struct SwapchainDesc {
 impl Default for SwapchainDesc {
     fn default() -> Self {
         Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0 }
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+    use crate::{CompareOp, Error};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash(d: &SamplerDesc) -> u64 {
+        let mut h = DefaultHasher::new();
+        d.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn default_is_todays_sampler() {
+        let d = SamplerDesc::default();
+        assert_eq!((d.filter_min, d.filter_mag, d.filter_mip), (Filter::Point, Filter::Point, Filter::Point));
+        assert_eq!((d.anisotropy, d.compare, d.lod_min, d.lod_max, d.border), (0, None, 0.0, f32::MAX, BorderColor::TransparentBlack));
+        assert!(d.is_legacy());
+        assert!(d.validate().is_ok());
+        assert!(SamplerDesc { filter_min: Filter::Linear, address_mode_u: AddressMode::Clamp, ..Default::default() }.is_legacy());
+        assert!(!SamplerDesc { filter_mip: Filter::Linear, ..Default::default() }.is_legacy());
+        assert!(!SamplerDesc { address_mode_v: AddressMode::Border, ..Default::default() }.is_legacy());
+    }
+
+    #[test]
+    fn eq_and_hash_compare_floats_by_bits() {
+        let a = SamplerDesc { lod_max: 4.0, ..Default::default() };
+        let b = SamplerDesc { lod_max: 4.0, ..Default::default() };
+        assert_eq!(a, b);
+        assert_eq!(hash(&a), hash(&b));
+        assert_ne!(a, SamplerDesc::default());
+        assert_ne!(SamplerDesc { lod_min: 0.0, ..Default::default() }, SamplerDesc { lod_min: -0.0, ..Default::default() });
+        assert_ne!(SamplerDesc { compare: Some(CompareOp::LessEqual), ..Default::default() }, SamplerDesc::default());
+    }
+
+    #[test]
+    fn validation() {
+        let linear = SamplerDesc { filter_min: Filter::Linear, filter_mag: Filter::Linear, filter_mip: Filter::Linear, ..Default::default() };
+        assert!(SamplerDesc { anisotropy: 16, ..linear }.validate().is_ok());
+        assert!(SamplerDesc { anisotropy: 1, ..Default::default() }.validate().is_ok());
+        assert!(matches!(SamplerDesc { anisotropy: 8, filter_mip: Filter::Point, ..linear }.validate(), Err(Error::Sampler(_))));
+        assert!(matches!(SamplerDesc { anisotropy: 17, ..linear }.validate(), Err(Error::Sampler(_))));
+        assert!(matches!(SamplerDesc { lod_min: 2.0, lod_max: 1.0, ..Default::default() }.validate(), Err(Error::Sampler(_))));
+        assert!(matches!(SamplerDesc { lod_min: -1.0, ..Default::default() }.validate(), Err(Error::Sampler(_))));
+        assert!(matches!(SamplerDesc { lod_max: f32::NAN, ..Default::default() }.validate(), Err(Error::Sampler(_))));
+        assert!(SamplerDesc { lod_min: 0.0, lod_max: 0.0, ..Default::default() }.validate().is_ok());
     }
 }

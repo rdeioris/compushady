@@ -1046,6 +1046,7 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(VulkanResource::new_texture(self.logical()?, desc, heap)?))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {

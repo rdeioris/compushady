@@ -293,6 +293,7 @@ impl Device {
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
+        desc.validate()?;
         Ok(Sampler { inner: self.inner.create_sampler(&desc)? })
     }
 

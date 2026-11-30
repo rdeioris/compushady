@@ -85,7 +85,7 @@ impl D3d12Sampler {
         let address = |m| match m {
             AddressMode::Wrap => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
             AddressMode::Mirror => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
-            AddressMode::Clamp => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressMode::Clamp | AddressMode::Border => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         };
         let mut filter = 0;
         if desc.filter_min == Filter::Linear {

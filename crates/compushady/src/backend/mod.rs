@@ -24,6 +24,15 @@ pub mod vulkan;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
 
+/// Backends that do not map the step 3 sampler fields yet call this first.
+pub fn require_legacy_sampler(desc: &SamplerDesc) -> Result<()> {
+    if desc.is_legacy() {
+        Ok(())
+    } else {
+        Err(crate::Error::Unsupported("mip filters, anisotropy, comparison, LOD ranges and border colours on this backend".into()))
+    }
+}
+
 /// Identifies a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {

@@ -23,7 +23,7 @@ fn address(m: AddressMode) -> vk::SamplerAddressMode {
     match m {
         AddressMode::Wrap => vk::SamplerAddressMode::REPEAT,
         AddressMode::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,
-        AddressMode::Clamp => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        AddressMode::Clamp | AddressMode::Border => vk::SamplerAddressMode::CLAMP_TO_EDGE,
     }
 }
 

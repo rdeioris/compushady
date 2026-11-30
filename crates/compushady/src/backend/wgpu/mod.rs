@@ -1782,11 +1782,12 @@ impl DeviceImpl for WgpuDevice {
         Ok(Arc::new(WgpuResource::new_texture(self.gpu()?, desc)?))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        super::require_legacy_sampler(desc)?;
         let gpu = self.gpu()?;
         let address = |m| match m {
             AddressMode::Wrap => wgpu::AddressMode::Repeat,
             AddressMode::Mirror => wgpu::AddressMode::MirrorRepeat,
-            AddressMode::Clamp => wgpu::AddressMode::ClampToEdge,
+            AddressMode::Clamp | AddressMode::Border => wgpu::AddressMode::ClampToEdge,
         };
         let filter = |f| match f {
             Filter::Point => wgpu::FilterMode::Nearest,
