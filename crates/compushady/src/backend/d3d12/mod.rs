@@ -198,8 +198,9 @@ impl Logical {
     /// ExecuteCommandLists of its own after a list holding its `prefix` barriers when there are
     /// some (resource states carry over from a prefix into its segment; buffers and
     /// simultaneous-access textures decay to COMMON between segments). Returns the fence value
-    /// signaled when done.
-    pub fn submit_segments(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>) -> Result<u64> {
+    /// signaled when done. Once the lists are executed, `executed` is that value even when the
+    /// signal fails: what they use stays busy until a later signal passes it.
+    pub fn submit_segments(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, executed: &mut u64) -> Result<u64> {
         let mut s = self.state.lock().unwrap();
         let mut closed = Ok(());
         for (_, (_, list)) in &segments {
@@ -241,6 +242,7 @@ impl Logical {
         }
         s.fence_value += 1;
         let value = s.fence_value;
+        *executed = value;
         let signaled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(hr("unable to signal Fence"));
         s.pending.extend(used.into_iter().map(|(a, l)| (value, a, l)));
         signaled.map(|_| value)
@@ -291,6 +293,10 @@ impl Logical {
             s.fence_value
         };
         self.wait_for(value)
+    }
+
+    pub fn completed_value(&self) -> u64 {
+        unsafe { self.fence.GetCompletedValue() }
     }
 
     pub fn value_done(&self, value: u64) -> bool {

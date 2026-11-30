@@ -837,10 +837,15 @@ impl CommandListImpl for D3d12CommandList {
             }
             batches.push((prefix, segment.list));
         }
-        let value = self.logical.submit_segments(batches)?;
-        for v in self.versions.drain(..) {
-            v.used_until(value);
+        let mut executed = 0;
+        let submitted = self.logical.submit_segments(batches, &mut executed);
+        // Stamped even if the signal failed after executing: the GPU may read the tables.
+        if executed != 0 {
+            for v in self.versions.drain(..) {
+                v.used_until(executed);
+            }
         }
+        let value = submitted?;
         // `Device::submit` holds the core's device state lock across this call, so hand-offs
         // happen in submission order: the TLASes now reference these BLASes.
         for b in self.tlas_builds.drain(..) {
