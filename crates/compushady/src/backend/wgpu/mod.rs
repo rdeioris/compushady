@@ -140,7 +140,9 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR
         | wgpu::Features::RG11B10UFLOAT_RENDERABLE
-        | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8
+        | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -229,10 +231,7 @@ impl Gpu {
 
     /// Spec §5.2: wgpu's format features, if the device enabled the format's feature.
     fn format_caps(&self, format: Format) -> FormatCaps {
-        // Staged (plan Tasks 7–18): depth-stencil waits for stencil ops. NV12 has no wgpu format.
-        if format.has_stencil() {
-            return FormatCaps::default();
-        }
+        // NV12 and D24_UNORM_S8_UINT have no wgpu format.
         let Some(f) = wgpu_format(format) else { return FormatCaps::default() };
         if !self.device.features().contains(f.required_features()) {
             return FormatCaps::default();
@@ -1112,9 +1111,12 @@ fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClas
             wgpu::BindingType::StorageTexture { access, format, view_dimension: view_dim(*dim, *arrayed) }
         }
         (_, TypeInner::Image { dim, arrayed, class: ImageClass::Sampled { kind, multi } }) => {
+            // Depth views (Depth32Float, the depth plane of D32S8) bind as unfilterable floats.
             let filterable = resource
                 .and_then(|r| match &r.kind {
-                    Kind::Texture { format, .. } => Some(r.gpu.adapter.get_texture_format_features(*format).flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)),
+                    Kind::Texture { format, .. } => Some(
+                        !format.is_depth_stencil_format() && r.gpu.adapter.get_texture_format_features(*format).flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
+                    ),
                     _ => None,
                 })
                 .unwrap_or(true);
@@ -1720,7 +1722,7 @@ impl WgpuRasterizer {
         let depth = self.dsv.as_ref().map(|layers| wgpu::RenderPassDepthStencilAttachment {
             view: &layers[0],
             depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-            stencil_ops: None,
+            stencil_ops: has_stencil(&layers[0]).then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
         self.prepare(&mut pass, groups, push, None);
@@ -1760,11 +1762,17 @@ impl WgpuRasterizer {
             let depth = self.dsv.as_ref().and_then(|views| views.get(layer)).map(|view| wgpu::RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(depth), store: wgpu::StoreOp::Store }),
-                stencil_ops: None,
+                // A baked clear sets the stencil to 0, as on the other backends.
+                stencil_ops: has_stencil(view).then_some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Store }),
             });
             enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
         }
     }
+}
+
+/// True for an attachment view with a stencil aspect: its pass needs stencil ops.
+pub(crate) fn has_stencil(view: &wgpu::TextureView) -> bool {
+    view.texture().format().has_stencil_aspect()
 }
 
 /// The wgpu aspect of a plane (one `resolve_copy` or `resolve_view` resolved: `Plane::All` for
@@ -1918,13 +1926,17 @@ impl DeviceImpl for WgpuDevice {
         self.gpu().map_or_else(|_| FormatCaps::default(), |gpu| gpu.format_caps(format))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
-        super::require_legacy_sampler(desc)?;
         let gpu = self.gpu()?;
         let address = |m| match m {
             AddressMode::Wrap => wgpu::AddressMode::Repeat,
             AddressMode::Mirror => wgpu::AddressMode::MirrorRepeat,
-            AddressMode::Clamp | AddressMode::Border => wgpu::AddressMode::ClampToEdge,
+            AddressMode::Clamp => wgpu::AddressMode::ClampToEdge,
+            AddressMode::Border => wgpu::AddressMode::ClampToBorder,
         };
+        let border = [desc.address_mode_u, desc.address_mode_v, desc.address_mode_w].contains(&AddressMode::Border);
+        if border && !gpu.device.features().contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) {
+            return Err(Error::Unsupported("border colours on this wgpu adapter (no ADDRESS_MODE_CLAMP_TO_BORDER)".into()));
+        }
         let filter = |f| match f {
             Filter::Point => wgpu::FilterMode::Nearest,
             Filter::Linear => wgpu::FilterMode::Linear,
@@ -1935,9 +1947,24 @@ impl DeviceImpl for WgpuDevice {
             address_mode_w: address(desc.address_mode_w),
             mag_filter: filter(desc.filter_mag),
             min_filter: filter(desc.filter_min),
+            mipmap_filter: if desc.filter_mip == Filter::Linear { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
+            lod_min_clamp: desc.lod_min,
+            // wgpu's default, above any real mip count
+            lod_max_clamp: if desc.lod_max == f32::MAX { 32.0 } else { desc.lod_max },
+            compare: desc.compare.map(compare_function),
+            // the core checked that anisotropy comes with three Linear filters, as wgpu requires
+            anisotropy_clamp: desc.anisotropy.clamp(1, 16) as u16,
+            border_color: border.then_some(match desc.border {
+                BorderColor::TransparentBlack => wgpu::SamplerBorderColor::TransparentBlack,
+                BorderColor::OpaqueBlack => wgpu::SamplerBorderColor::OpaqueBlack,
+                BorderColor::OpaqueWhite => wgpu::SamplerBorderColor::OpaqueWhite,
+            }),
             ..Default::default()
         });
-        Ok(Arc::new(WgpuSampler { sampler, filtering: desc.filter_min == Filter::Linear || desc.filter_mag == Filter::Linear }))
+        // Comparison samplers bind as Comparison (by reflection) and never make the pipeline's
+        // other sampler slots Filtering; a Linear mip filter is filtering too.
+        let linear = [desc.filter_min, desc.filter_mag, desc.filter_mip].contains(&Filter::Linear);
+        Ok(Arc::new(WgpuSampler { sampler, filtering: desc.compare.is_none() && linear }))
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(WgpuCompute::new(self.gpu()?, shader, desc)?))

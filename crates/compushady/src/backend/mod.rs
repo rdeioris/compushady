@@ -35,15 +35,6 @@ pub fn legacy_caps(format: Format) -> FormatCaps {
     FormatCaps { sampled: true, filterable: !int, storage: !depth, storage_read_write: !depth, render: !depth, blend: !depth && !int, depth, copy: true }
 }
 
-/// Backends that do not map the step 3 sampler fields yet call this first.
-pub fn require_legacy_sampler(desc: &SamplerDesc) -> Result<()> {
-    if desc.is_legacy() {
-        Ok(())
-    } else {
-        Err(crate::Error::Unsupported("mip filters, anisotropy, comparison, LOD ranges and border colours on this backend".into()))
-    }
-}
-
 /// Identifies a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
@@ -493,26 +484,16 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn read_async(&self, offset: u64, len: usize) -> BoxFuture<Result<Vec<u8>>> {
         read_now(self, offset, len)
     }
-    /// A texture view of one mip level (`this` is this resource, to keep it alive), to bind
-    /// as an SRV, UAV or render target. Its info describes that level.
-    fn mip_view(&self, _this: &Arc<dyn ResourceImpl>, _mip: u32) -> Result<Arc<dyn ResourceImpl>> {
-        Err(crate::Error::Unsupported("mip views on this backend".into()))
-    }
     /// A view (`this` is this resource, to keep it alive) to bind as an SRV, UAV or render
-    /// target. The default serves the shapes `mip_view` always served (one mip, every slice,
-    /// the texture's format); a backend that builds every view overrides it.
-    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
-        let t = self.info().texture.ok_or_else(|| crate::Error::Value("views are views of textures".into()))?;
-        if v.mips.len() == 1 && v.slices == (0..t.slices.max(1)) && v.plane == Plane::All && v.format == t.format && v.array == (t.slices > 1) {
-            return self.mip_view(this, v.mips.start);
-        }
-        Err(crate::Error::Unsupported(format!("this view ({v:?}) on this backend")))
+    /// target. Every backend with textures overrides it.
+    fn view(&self, _this: &Arc<dyn ResourceImpl>, _v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported("views on this backend".into()))
     }
     /// Alignment of texture rows in buffers (copies): 256 on D3D12 and wgpu, 1 elsewhere.
     fn row_alignment(&self) -> u32 {
         1
     }
-    /// True for views ([`mip_view`](Self::mip_view)): they cannot be copied or tiled.
+    /// True for views ([`view`](Self::view)): they cannot be copied or tiled.
     fn is_view(&self) -> bool {
         false
     }

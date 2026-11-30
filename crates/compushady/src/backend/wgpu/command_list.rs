@@ -66,8 +66,8 @@ impl WgpuCommandList {
         if self.render.is_some() {
             return Err(Error::Value("a render pass is already open".into()));
         }
-        // A texture's first level, or a mip view's level, as a one-level view; slice 0 of a
-        // baked array target (one-shot draws only: the core refuses arrays in a user's pass).
+        // A texture's first level, or a mip view's level, as a one-level view; the view's first
+        // slice of an array target (one-shot draws only: the core refuses arrays in a user's pass).
         // The render pass keeps its views alive itself.
         let view = |r: &Arc<dyn ResourceImpl>| -> Result<wgpu::TextureView> {
             let w = as_wgpu(r.as_ref())?;
@@ -113,7 +113,15 @@ impl WgpuCommandList {
                 },
                 store: store(d.store),
             }),
-            stencil_ops: None,
+            // DontCare clears to zero: wgpu has no don't-care. Depth-only formats have no ops.
+            stencil_ops: super::has_stencil(view).then(|| wgpu::Operations {
+                load: match d.stencil {
+                    Load::Load => wgpu::LoadOp::Load,
+                    Load::Clear(v) => wgpu::LoadOp::Clear(v as u32),
+                    Load::DontCare => wgpu::LoadOp::Clear(0),
+                },
+                store: wgpu::StoreOp::Store,
+            }),
         });
         let enc = self.encoder()?;
         let mut render = enc
