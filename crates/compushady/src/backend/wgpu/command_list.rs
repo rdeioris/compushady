@@ -72,11 +72,13 @@ impl WgpuCommandList {
         let view = |r: &Arc<dyn ResourceImpl>| -> Result<wgpu::TextureView> {
             let w = as_wgpu(r.as_ref())?;
             match &w.kind {
-                Kind::Texture { texture, .. } if w.info.slices() > 1 => Ok(texture.create_view(&wgpu::TextureViewDescriptor {
+                Kind::Texture { texture, format, .. } if w.info.slices() > 1 => Ok(texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(*format),
                     dimension: Some(wgpu::TextureViewDimension::D2),
+                    usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
                     base_mip_level: w.view_of.as_ref().map_or(0, |(v, _)| v.mips.start),
                     mip_level_count: Some(1),
-                    base_array_layer: 0,
+                    base_array_layer: w.view_of.as_ref().map_or(0, |(v, _)| v.slices.start),
                     array_layer_count: Some(1),
                     ..Default::default()
                 })),
@@ -238,7 +240,7 @@ impl CommandListImpl for WgpuCommandList {
                 self.index_format = Some(format);
             }
             Op::Clear { pipeline, color, depth } => rasterizer(pipeline.as_ref() as &dyn Any)?.record_clear(self.encoder()?, color, depth),
-            Op::Copy { src, dst, copy } => as_wgpu(src)?.record_copy(self.encoder()?, as_wgpu(dst)?, copy),
+            Op::Copy { src, dst, copy } => as_wgpu(src)?.record_copy(self.encoder()?, as_wgpu(dst)?, copy)?,
             Op::DispatchMesh { .. } | Op::DispatchMeshIndirect { .. } => return Err(Error::Unsupported("mesh shaders on wgpu".into())),
             Op::DispatchRays { .. } | Op::BuildTlas { .. } | Op::BuildBlas { .. } => return Err(Error::Unsupported("ray tracing on wgpu".into())),
             // Never issued: wgpu zero-fills new textures itself (`needs_texture_init` is false).

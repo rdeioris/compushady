@@ -139,7 +139,8 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::TEXTURE_COMPRESSION_ETC2
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR
-        | wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+        | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -228,8 +229,8 @@ impl Gpu {
 
     /// Spec §5.2: wgpu's format features, if the device enabled the format's feature.
     fn format_caps(&self, format: Format) -> FormatCaps {
-        // Staged (plan Tasks 7–18): depth-stencil waits for stencil ops (NV12 has no wgpu format).
-        if format.is_planar() || format.has_stencil() {
+        // Staged (plan Tasks 7–18): depth-stencil waits for stencil ops. NV12 has no wgpu format.
+        if format.has_stencil() {
             return FormatCaps::default();
         }
         let Some(f) = wgpu_format(format) else { return FormatCaps::default() };
@@ -646,6 +647,11 @@ impl WgpuResource {
             return Err(Error::Unsupported("Texture1D arrays on wgpu/WebGPU".into()));
         }
         let format = wgpu_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        // wgpu wants whole blocks at mip 0 (browsers would make an invalid texture).
+        let (bw, bh) = desc.format.block_extent();
+        if desc.format.is_compressed() && (desc.width % bw != 0 || desc.height % bh != 0) {
+            return Err(Error::Unsupported(format!("{} textures of {}x{} on wgpu: the size must be a multiple of the {bw}x{bh} block", format_name(desc.format), desc.width, desc.height)));
+        }
         let allowed = gpu.adapter.get_texture_format_features(format).allowed_usages;
         let mut usage = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
         // Some adapters report storage support for depth formats, but a D3D12 resource cannot be
@@ -711,10 +717,10 @@ impl WgpuResource {
         })
     }
 
-    fn texel_copy(&self, slice: u32, mip: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+    fn texel_copy(&self, slice: u32, mip: u32, plane: crate::Plane) -> wgpu::TexelCopyTextureInfo<'_> {
         let Kind::Texture { texture, .. } = &self.kind else { unreachable!() };
         let z = if self.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2) { slice } else { 0 };
-        wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z }, aspect: wgpu::TextureAspect::All }
+        wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z }, aspect: aspect(plane) }
     }
 
     fn extent(&self, mip: u32) -> wgpu::Extent3d {
@@ -723,15 +729,15 @@ impl WgpuResource {
         wgpu::Extent3d { width, height, depth_or_array_layers: if t.dimension == TextureDimension::D3 { depth } else { 1 } }
     }
 
-    /// The buffer layout and copy size of a buffer copy of mip `mip` (one slice): rows of blocks,
-    /// and the size in texels rounded up to whole blocks (wgpu wants the physical size at the
-    /// edges of a block-compressed mip).
-    fn block_copy(&self, mip: u32, offset: u64) -> (wgpu::TexelCopyBufferLayout, wgpu::Extent3d) {
+    /// The buffer layout and copy size of a buffer copy of mip `mip` and `plane` (one slice, a
+    /// plane `resolve_copy` resolved): rows of blocks, and the size in texels rounded up to whole
+    /// blocks (wgpu wants the physical size at the edges of a block-compressed mip).
+    fn block_copy(&self, mip: u32, plane: crate::Plane, offset: u64) -> Result<(wgpu::TexelCopyBufferLayout, wgpu::Extent3d)> {
         let t = self.info.texture.unwrap();
-        let l = crate::layout::plane_layout(&t, mip, crate::Plane::All, ROW_ALIGN).expect("resolve_copy checked the mip");
-        let (bw, bh) = t.format.block_extent();
+        let l = crate::layout::plane_layout(&t, mip, plane, ROW_ALIGN)?;
+        let (bw, bh) = t.format.resolve_plane(plane)?.1.format.block_extent();
         let size = wgpu::Extent3d { width: l.width.next_multiple_of(bw), height: l.height.next_multiple_of(bh), depth_or_array_layers: self.extent(mip).depth_or_array_layers };
-        (wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(l.row_pitch), rows_per_image: Some(l.blocks_high) }, size)
+        Ok((wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(l.row_pitch), rows_per_image: Some(l.blocks_high) }, size))
     }
 
     /// The buffer of a buffer resource.
@@ -743,7 +749,7 @@ impl WgpuResource {
     }
 
     /// Record a validated copy to `dst` on `enc`.
-    fn record_copy(&self, enc: &mut wgpu::CommandEncoder, dst: &WgpuResource, copy: &ResolvedCopy) {
+    fn record_copy(&self, enc: &mut wgpu::CommandEncoder, dst: &WgpuResource, copy: &ResolvedCopy) -> Result<()> {
         match (*copy, &self.kind, &dst.kind) {
             (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, alloc: sa, .. }, Kind::Buffer { buffer: t, alloc: ta, .. }) => {
                 // WebGPU copies 4-byte multiples; round up when both allocations allow it.
@@ -754,33 +760,32 @@ impl WgpuResource {
                 enc.copy_buffer_to_buffer(s, src_offset, t, dst_offset, size);
             }
             (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
-                debug_assert_eq!(dst_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
-                let (layout, size) = dst.block_copy(dst_mip, src_offset);
-                enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, dst.texel_copy(dst_slice, dst_mip), size);
+                let (layout, size) = dst.block_copy(dst_mip, dst_plane, src_offset)?;
+                enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, dst.texel_copy(dst_slice, dst_mip, dst_plane), size);
             }
             (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
-                debug_assert_eq!(src_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
-                let (layout, size) = self.block_copy(src_mip, dst_offset);
-                enc.copy_texture_to_buffer(self.texel_copy(src_slice, src_mip), wgpu::TexelCopyBufferInfo { buffer, layout }, size);
+                let (layout, size) = self.block_copy(src_mip, src_plane, dst_offset)?;
+                enc.copy_texture_to_buffer(self.texel_copy(src_slice, src_mip, src_plane), wgpu::TexelCopyBufferInfo { buffer, layout }, size);
             }
             (
                 ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane },
                 Kind::Texture { texture: s, .. },
                 Kind::Texture { texture: t, .. },
             ) => {
-                debug_assert!(src_plane == crate::Plane::All && dst_plane == crate::Plane::All, "check_plane_copy refuses plane copies");
+                // WebGPU copies every aspect of a depth-stencil texture between textures.
+                debug_assert!(!matches!(src_plane, crate::Plane::Depth | crate::Plane::Stencil) && !matches!(dst_plane, crate::Plane::Depth | crate::Plane::Stencil), "check_plane_copy refuses these");
                 let is2d = |r: &WgpuResource| r.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2);
                 let from = wgpu::TexelCopyTextureInfo {
                     texture: s,
                     mip_level: src_mip,
                     origin: wgpu::Origin3d { x: src[0], y: src[1], z: if is2d(self) { src_slice } else { src[2] } },
-                    aspect: wgpu::TextureAspect::All,
+                    aspect: aspect(src_plane),
                 };
                 let into = wgpu::TexelCopyTextureInfo {
                     texture: t,
                     mip_level: dst_mip,
                     origin: wgpu::Origin3d { x: to[0], y: to[1], z: if is2d(dst) { dst_slice } else { to[2] } },
-                    aspect: wgpu::TextureAspect::All,
+                    aspect: aspect(dst_plane),
                 };
                 // The core keeps the region block-aligned or ending at the edge of both mips;
                 // wgpu wants that edge at the physical size (rounded up to the block), within
@@ -793,13 +798,16 @@ impl WgpuResource {
                 let ((sw, sh), (dw, dh)) = (physical(self, src_mip, src), physical(dst, dst_mip, to));
                 let (width, height) = (extent[0].next_multiple_of(bw).min(sw).min(dw), extent[1].next_multiple_of(bh).min(sh).min(dh));
                 let size = wgpu::Extent3d { width, height, depth_or_array_layers: extent[2] };
-                if s.format().remove_srgb_suffix() == t.format().remove_srgb_suffix() {
+                // The formats the planes copy as (Stencil8, R8Unorm...).
+                let plane_format = |t: &wgpu::Texture, plane| t.format().aspect_specific_format(aspect(plane)).unwrap_or(t.format());
+                let (sf, df) = (plane_format(s, src_plane), plane_format(t, dst_plane));
+                if sf.remove_srgb_suffix() == df.remove_srgb_suffix() {
                     enc.copy_texture_to_texture(from, into, size);
                 } else {
                     // D3D12/Vulkan copy between formats of the same texel size (R8G8B8A8_UINT to
                     // _UNORM, R32_FLOAT to R32_UINT...), WebGPU only between equal formats: go
                     // through a buffer (same bytes), in rows of blocks.
-                    let block = s.format().block_copy_size(None).unwrap_or(4);
+                    let block = sf.block_copy_size(None).unwrap_or(4);
                     let (row, rows) = ((width / bw * block).next_multiple_of(ROW_ALIGN), height / bh);
                     let staging = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("compushady texture copy"),
@@ -814,6 +822,7 @@ impl WgpuResource {
             }
             _ => unreachable!("resolve_copy guarantees matching kinds"),
         }
+        Ok(())
     }
 }
 
@@ -841,30 +850,50 @@ impl ResourceImpl for WgpuResource {
         self.view_of.as_ref().map(|(v, texture)| (texture, v))
     }
 
-    fn mip_view(&self, this: &Arc<dyn ResourceImpl>, mip: u32) -> Result<Arc<dyn ResourceImpl>> {
-        let (Some(t), Kind::Texture { texture, format, .. }) = (self.info.texture, &self.kind) else {
-            return Err(Error::Value("mip views are views of textures".into()));
+    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        let (Some(t), Kind::Texture { texture, format: base, .. }) = (self.info.texture, &self.kind) else {
+            return Err(Error::Value("views are views of textures".into()));
         };
-        let dimension = match t.dimension {
-            TextureDimension::D1 => wgpu::TextureViewDimension::D1,
-            TextureDimension::D2 if t.slices > 1 => wgpu::TextureViewDimension::D2Array,
-            TextureDimension::D2 => wgpu::TextureViewDimension::D2,
-            TextureDimension::D3 => wgpu::TextureViewDimension::D3,
+        let aspect = aspect(v.plane);
+        let format = if v.plane != crate::Plane::All {
+            base.aspect_specific_format(aspect).ok_or_else(|| Error::Unsupported(format!("{:?} views of {} on wgpu", v.plane, format_name(t.format))))?
+        } else if v.format == t.format {
+            *base
+        } else {
+            // A texture's view_formats hold its sRGB twin only (new_texture).
+            let twin = if base.is_srgb() { base.remove_srgb_suffix() } else { base.add_srgb_suffix() };
+            match wgpu_format(v.format) {
+                Some(f) if f == twin && twin != *base => f,
+                _ => return Err(Error::Unsupported(format!("wgpu views can only switch to the sRGB twin ({:?} asked)", v.format))),
+            }
         };
-        let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), base_mip_level: mip, mip_level_count: Some(1), ..Default::default() });
-        let [width, height, depth] = t.mip_extent(mip);
+        let dimension = match (t.dimension, v.array) {
+            (TextureDimension::D1, _) => wgpu::TextureViewDimension::D1,
+            (TextureDimension::D2, true) => wgpu::TextureViewDimension::D2Array,
+            (TextureDimension::D2, false) => wgpu::TextureViewDimension::D2,
+            (TextureDimension::D3, _) => wgpu::TextureViewDimension::D3,
+        };
+        // What the view's format allows of the texture's usage (an sRGB twin is never storage).
+        let usage = texture.usage() & self.gpu.format_features(format).allowed_usages;
+        let desc = |mips: u32| wgpu::TextureViewDescriptor {
+            label: None,
+            format: Some(format),
+            dimension: Some(dimension),
+            usage: Some(usage),
+            aspect,
+            base_mip_level: v.mips.start,
+            mip_level_count: Some(mips),
+            base_array_layer: v.slices.start,
+            array_layer_count: Some(v.slices.len() as u32),
+        };
+        let view = self.gpu.checked(|| texture.create_view(&desc(v.mips.len() as u32)))?;
+        // Storage bindings and render targets see the first level only.
+        let single = if v.mips.len() > 1 { self.gpu.checked(|| texture.create_view(&desc(1)))? } else { view.clone() };
         Ok(Arc::new(WgpuResource {
             gpu: self.gpu.clone(),
-            kind: Kind::Texture { texture: texture.clone(), single: view.clone(), view, format: *format },
-            info: ResourceInfo {
-                texture: Some(TextureDesc { width, height, depth, mips: 1, ..t }),
-                buffer: None,
-                size: self.info.mip_size(mip, ROW_ALIGN),
-                heap_size: 0,
-                row_pitch: self.info.mip_row_pitch(mip, ROW_ALIGN),
-                heap_type: HeapType::Default,
-            },
-            view_of: Some((crate::view::ResolvedView::mip(&t, mip), this.clone())),
+            kind: Kind::Texture { texture: texture.clone(), view, single, format },
+            info: crate::view::view_info(&self.info, v, ROW_ALIGN),
+            view_of: Some((v.clone(), this.clone())),
         }))
     }
 
@@ -1587,10 +1616,12 @@ impl WgpuRasterizer {
             let views = (0..layers)
                 .map(|layer| {
                     texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(*format),
                         dimension: Some(wgpu::TextureViewDimension::D2),
+                        usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
                         base_mip_level: r.view_of.as_ref().map_or(0, |(v, _)| v.mips.start),
                         mip_level_count: Some(1),
-                        base_array_layer: layer,
+                        base_array_layer: r.view_of.as_ref().map_or(0, |(v, _)| v.slices.start) + layer,
                         array_layer_count: Some(1),
                         ..Default::default()
                     })
@@ -1736,6 +1767,18 @@ impl WgpuRasterizer {
     }
 }
 
+/// The wgpu aspect of a plane (one `resolve_copy` or `resolve_view` resolved: `Plane::All` for
+/// single-plane formats and for the depth of D32_FLOAT).
+fn aspect(plane: crate::Plane) -> wgpu::TextureAspect {
+    match plane {
+        crate::Plane::All => wgpu::TextureAspect::All,
+        crate::Plane::Depth => wgpu::TextureAspect::DepthOnly,
+        crate::Plane::Stencil => wgpu::TextureAspect::StencilOnly,
+        crate::Plane::Y => wgpu::TextureAspect::Plane0,
+        crate::Plane::Uv => wgpu::TextureAspect::Plane1,
+    }
+}
+
 /// A format's compushady name, for messages.
 fn format_name(f: Format) -> String {
     f.name().map_or_else(|| format!("{f:?}"), str::to_string)
@@ -1819,12 +1862,22 @@ impl RasterizerImpl for WgpuRasterizer {
 }
 
 impl DeviceImpl for WgpuDevice {
-    /// Plane copies (depth-stencil, NV12) come with this backend's format task: refuse them until then.
-    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool, _texture_to_texture: bool) -> Result<()> {
-        if plane != crate::Plane::All {
-            return Err(Error::Unsupported("plane copies on this backend".into()));
+    /// WebGPU's copy rules for depth and stencil (its "depth-stencil formats" table, wgpu-core's
+    /// validate_texture_copy_src/dst_format): a texture-to-texture copy takes every aspect of a
+    /// depth-stencil texture; the stencil aspect copies to and from buffers; the depth of
+    /// Depth32Float (D32_FLOAT, and the depth plane of D32S8) only into a buffer; Depth24Plus
+    /// (the depth of D24S8) not at all.
+    fn check_plane_copy(&self, format: crate::Format, plane: crate::Plane, into_texture: bool, texture_to_texture: bool) -> Result<()> {
+        use crate::{Format as F, Plane as P};
+        let name = format_name(format);
+        match plane {
+            P::Depth | P::Stencil if texture_to_texture => Err(Error::Unsupported(format!("texture-to-texture copies of the {plane:?} plane of {name} on wgpu: copy through a buffer"))),
+            P::Depth if format == F::D24_UNORM_S8_UINT => Err(Error::Unsupported(format!("copies of the depth plane of {name} on wgpu (Depth24Plus is not copyable)"))),
+            P::Depth if into_texture && format == F::D32_FLOAT_S8X24_UINT => Err(Error::Unsupported(format!("buffer copies into the depth plane of {name} on wgpu (WebGPU only reads Depth32Float into buffers)"))),
+            // D32_FLOAT's depth resolves to Plane::All.
+            P::All if into_texture && !texture_to_texture && format == F::D32_FLOAT => Err(Error::Unsupported(format!("buffer copies into {name} on wgpu (WebGPU only reads Depth32Float into buffers)"))),
+            _ => Ok(()),
         }
-        Ok(())
     }
     fn backend(&self) -> BackendKind {
         BackendKind::Wgpu

@@ -473,3 +473,25 @@ fn refused_plane_copy_keeps_the_list() {
         clean(&device);
     }
 }
+
+/// A compressed texture of partial blocks at mip 0 (ETC2 and ASTC have no size rule in the core):
+/// wgpu refuses it (wgpu-core would, and browsers would make an invalid texture); the native
+/// backends may accept it.
+#[test]
+fn partial_block_compressed_texture() {
+    for device in devices() {
+        let b = device.backend();
+        let Some(format) = [Format::ETC2_R8G8B8_UNORM, Format::ASTC_4X4_UNORM].into_iter().find(|f| device.format_caps(*f) != FormatCaps::default()) else {
+            println!("skipped: {b:?}: no ETC2 or ASTC format");
+            clean(&device);
+            continue;
+        };
+        match device.create_texture(TextureDesc::d2(6, 6, format)) {
+            Err(Error::Unsupported(_)) => {}
+            Ok(_) if b != BackendKind::Wgpu => {}
+            Ok(_) => panic!("{b:?}: a 6x6 {format:?} texture was accepted"),
+            Err(e) => panic!("{b:?}: {format:?}: {e}"),
+        }
+        clean(&device);
+    }
+}
