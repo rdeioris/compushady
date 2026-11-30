@@ -215,6 +215,63 @@ fn binding_snapshot_at_record_time() {
     }
 }
 
+/// Two pipelines alternating in one list, one of them rebound in the middle: each dispatch uses
+/// the bindings its pipeline had when it was recorded.
+#[test]
+fn alternating_pipelines_with_a_rebind() {
+    for device in devices() {
+        let (x, y, z) = (gpu_u32(&device, &[0; 64]), gpu_u32(&device, &[0; 64]), gpu_u32(&device, &[0; 64]));
+        let shader = shaders::hlsl(INCREMENT, "main", "cs_6_0");
+        let a = device.create_compute(&shader, ComputeDesc { uav: &[&x], ..Default::default() }).unwrap();
+        let b = device.create_compute(&shader, ComputeDesc { uav: &[&z], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&a, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&b, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&a, 1, 1, 1, &[]).unwrap();
+        a.bind_uav(0, &y).unwrap();
+        list.dispatch(&b, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&a, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&b, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let backend = device.backend();
+        assert_eq!(read_u32(&device, &x), vec![2; 64], "{backend:?}: a before the rebind");
+        assert_eq!(read_u32(&device, &y), vec![1; 64], "{backend:?}: a after the rebind");
+        assert_eq!(read_u32(&device, &z), vec![3; 64], "{backend:?}: b throughout");
+        no_hazards(&device);
+    }
+}
+
+/// The same with the pipelines and the source buffers dropped before the list is submitted:
+/// the list keeps alive everything its commands use.
+#[test]
+fn alternating_pipelines_outlive_their_handles() {
+    for device in devices() {
+        let (d1, d2, d3) = (gpu_u32(&device, &[0; 64]), gpu_u32(&device, &[0; 64]), gpu_u32(&device, &[0; 64]));
+        let mut list = device.create_command_list().unwrap();
+        {
+            let s1 = gpu_u32(&device, &(0..64).collect::<Vec<_>>());
+            let s2 = gpu_u32(&device, &(100..164).collect::<Vec<_>>());
+            let scratch = gpu_u32(&device, &[0; 64]);
+            let a = device.create_compute(&shaders::hlsl(DOUBLE, "main", "cs_6_0"), ComputeDesc { srv: &[&s1], uav: &[&d1], ..Default::default() }).unwrap();
+            let b = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&scratch], ..Default::default() }).unwrap();
+            list.dispatch(&a, 1, 1, 1, &[]).unwrap();
+            list.dispatch(&b, 1, 1, 1, &[]).unwrap();
+            a.bind_srv(0, &s2).unwrap();
+            a.bind_uav(0, &d2).unwrap();
+            b.bind_uav(0, &d3).unwrap();
+            list.dispatch(&a, 1, 1, 1, &[]).unwrap();
+            list.dispatch(&b, 1, 1, 1, &[]).unwrap();
+            list.dispatch(&b, 1, 1, 1, &[]).unwrap();
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        let backend = device.backend();
+        assert_eq!(read_u32(&device, &d1), (0..64).map(|i| i * 2 + 1).collect::<Vec<_>>(), "{backend:?}: a before the rebind");
+        assert_eq!(read_u32(&device, &d2), (100..164).map(|i| i * 2 + 1).collect::<Vec<_>>(), "{backend:?}: a after the rebind");
+        assert_eq!(read_u32(&device, &d3), vec![2; 64], "{backend:?}: b after the rebind");
+        no_hazards(&device);
+    }
+}
+
 #[test]
 fn two_lists_from_two_threads() {
     for device in devices() {

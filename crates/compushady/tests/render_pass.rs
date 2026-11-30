@@ -363,6 +363,31 @@ fn several_draws_in_one_pass() {
     }
 }
 
+/// A rebind between two draws of one pass: each draw reads the vertex buffer bound when it
+/// was recorded.
+#[test]
+fn rebind_between_draws_in_a_pass() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let (left, right) = (verts(&device, &L), verts(&device, &R));
+        let Some(r) = raster(&device, &left, St::default()) else { continue };
+        let t = target(&device);
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t, Load::Clear(BLACK));
+        list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
+        r.bind_srv(0, &right).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &solid(GREEN)).unwrap();
+        list.end_render().unwrap();
+        submit(&device, list);
+        assert_eq!(pixel(&device, &t, 2, 8), [255, 0, 0, 255], "{backend:?}: first draw, left vertices");
+        assert_eq!(pixel(&device, &t, 13, 8), [0, 255, 0, 255], "{backend:?}: second draw, right vertices");
+        assert_eq!(pixel(&device, &t, 8, 1), [0, 0, 0, 0], "{backend:?}: background");
+    }
+}
+
 #[test]
 fn load_and_store() {
     if !shaders::dxc::available() {
