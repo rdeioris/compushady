@@ -326,13 +326,29 @@ impl D3d12CommandList {
             let desc = r.texture_dsv_desc(true).ok_or_else(|| Error::Value("depth targets are depth textures".into()))?;
             unsafe { device.CreateDepthStencilView(&r.resource, Some(&desc), handle) };
             dsv = Some(handle);
+            // The stencil plane (plane 1) of a depth-stencil target, discarded on its own.
+            let stencil_sub = r.texture_format().is_some_and(|f| f.has_stencil()).then(|| stencil_subresource(d.view));
+            let (mut flags, mut depth, mut stencil) = (D3D12_CLEAR_FLAGS(0), 0.0, 0);
             match d.load {
                 Load::Load => {}
-                Load::Clear(depth) => unsafe { list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None) },
+                Load::Clear(v) => (flags, depth) = (flags | D3D12_CLEAR_FLAG_DEPTH, v),
                 Load::DontCare => discard(&list, &r.resource, sub),
             }
+            match (d.stencil, stencil_sub) {
+                (Load::Clear(v), _) => (flags, stencil) = (flags | D3D12_CLEAR_FLAG_STENCIL, v),
+                (Load::DontCare, Some(s)) => discard(&list, &r.resource, s),
+                _ => {}
+            }
+            if flags.0 != 0 {
+                unsafe { list.ClearDepthStencilView(handle, flags, depth, stencil, None) };
+            }
+            // The stencil is always stored: a DontCare one was discarded at the start already
+            // and nothing writes it (StencilEnable is FALSE), so it goes with the depth.
             if !d.store {
                 self.discards.push((r.resource.clone(), sub));
+                if let (Load::DontCare, Some(s)) = (d.stencil, stencil_sub) {
+                    self.discards.push((r.resource.clone(), s));
+                }
             }
         }
         unsafe {
@@ -542,6 +558,15 @@ fn target_subresource(view: &Arc<dyn ResourceImpl>) -> u32 {
     match view.view_of() {
         Some((parent, v)) => subresource(v.mips.start, v.slices.start, 0, parent.info().mips(), parent.info().slices()),
         None => 0,
+    }
+}
+
+/// The stencil plane's subresource of a depth-stencil pass target: plane 1 of the subresource
+/// `target_subresource` names.
+fn stencil_subresource(view: &Arc<dyn ResourceImpl>) -> u32 {
+    match view.view_of() {
+        Some((parent, v)) => subresource(v.mips.start, v.slices.start, 1, parent.info().mips(), parent.info().slices()),
+        None => subresource(0, 0, 1, view.info().mips(), view.info().slices()),
     }
 }
 

@@ -539,7 +539,6 @@ impl DeviceImpl for D3d12Device {
         self.logical().map_or_else(|_| FormatCaps::default(), |logical| resource::format_caps(&logical, format))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
-        super::require_legacy_sampler(desc)?;
         Ok(Arc::new(compute::D3d12Sampler::new(desc)))
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {

@@ -107,10 +107,6 @@ pub(crate) fn format_support(logical: &Logical, format: DXGI_FORMAT) -> (i32, i3
 /// SRV format; NV12 reports what both of its plane views can do (spec §5.1).
 pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
     let Some(dxgi) = dxgi_format(format) else { return FormatCaps::default() };
-    // Staged (plan Task 12): depth-stencil waits for the stencil clear.
-    if format.has_stencil() {
-        return FormatCaps::default();
-    }
     let (s1, s2) = format_support(logical, dxgi);
     if s1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 == 0 {
         return FormatCaps::default();
@@ -148,6 +144,12 @@ pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
 /// The caps of a single-plane format (the plane views of NV12).
 fn single_caps(logical: &Logical, format: Format) -> FormatCaps {
     format_caps(logical, format)
+}
+
+/// D3D12 planar formats: NV12 and the depth-stencil formats (a plane per aspect), whose copyable
+/// footprints come with 512-byte rows on this driver (the core lays them out with 256).
+fn d3d12_planar(f: Format) -> bool {
+    f.is_planar() || f.has_stencil()
 }
 
 /// Transition `resource` (all subresources) between two states.
@@ -361,8 +363,8 @@ impl D3d12Resource {
             (footprint.Footprint.RowPitch, total)
         } else {
             let (row_pitch, size) = crate::layout::mip0_layout(desc, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-            // Planar (NV12) footprints come with 512-byte rows; copies use the core's 256.
-            debug_assert!(footprint.Footprint.RowPitch == row_pitch || desc.format.is_planar(), "{:?}: mip 0 row pitch {} (the core's {row_pitch})", desc.format, footprint.Footprint.RowPitch);
+            // Planar footprints (NV12, depth-stencil) come with 512-byte rows; copies use the core's 256.
+            debug_assert!(footprint.Footprint.RowPitch == row_pitch || d3d12_planar(desc.format), "{:?}: mip 0 row pitch {} (the core's {row_pitch})", desc.format, footprint.Footprint.RowPitch);
             (row_pitch, size)
         };
         Ok(Self {
@@ -391,9 +393,9 @@ impl D3d12Resource {
         footprint
     }
 
-    /// The row pitch the core's layout gives `mip` of `plane` (debug checks of the copy footprints).
-    fn copy_row_pitch(&self, mip: u32, plane: Plane) -> Option<u32> {
-        crate::layout::plane_layout(&self.info.texture?, mip, plane, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT).ok().map(|l| l.row_pitch)
+    /// The core's layout of `mip` of `plane` (the copy footprints follow it).
+    fn copy_layout(&self, mip: u32, plane: Plane) -> Option<crate::layout::SubresourceLayout> {
+        crate::layout::plane_layout(&self.info.texture?, mip, plane, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT).ok()
     }
 
     /// D3D12's subresource index of `mip`, `slice` and plane slice `plane` of this texture.
@@ -713,10 +715,23 @@ impl D3d12Resource {
     fn copy_subresource(&self, mip: u32, slice: u32, plane: Plane) -> (u32, D3D12_SUBRESOURCE_FOOTPRINT) {
         let sub = self.subresource(mip, slice, self.plane_index(plane));
         let mut footprint = if sub == 0 { self.footprint.Footprint } else { self.subresource_footprint(sub).Footprint };
-        let pitch = self.copy_row_pitch(mip, plane).expect("copies of textures");
-        // Planar footprints come with 512-byte rows; the buffer holds the core's layout (rows of 256).
-        let planar = self.info.texture.is_some_and(|t| t.format.is_planar());
-        debug_assert!(footprint.RowPitch == pitch || planar, "the core's layout of mip {mip}, {plane:?}: row pitch {pitch} ({} given)", footprint.RowPitch);
+        let layout = self.copy_layout(mip, plane).expect("copies of textures");
+        let pitch = layout.row_pitch;
+        // Planar footprints (NV12, depth-stencil) come with 512-byte rows; the buffer holds the
+        // core's layout (rows of 256), which fit in them.
+        if self.info.texture.is_some_and(|t| d3d12_planar(t.format)) {
+            debug_assert!(footprint.RowPitch >= pitch, "the core's layout of mip {mip}, {plane:?}: row pitch {pitch} (D3D12's {} is smaller)", footprint.RowPitch);
+            debug_assert!(
+                footprint.Width == layout.width && footprint.Height == layout.height,
+                "the core's layout of mip {mip}, {plane:?}: {}x{} ({}x{} given)",
+                layout.width,
+                layout.height,
+                footprint.Width,
+                footprint.Height
+            );
+        } else {
+            debug_assert!(footprint.RowPitch == pitch, "the core's layout of mip {mip}, {plane:?}: row pitch {pitch} ({} given)", footprint.RowPitch);
+        }
         footprint.RowPitch = pitch;
         (sub, footprint)
     }

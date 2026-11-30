@@ -85,27 +85,34 @@ impl D3d12Sampler {
         let address = |m| match m {
             AddressMode::Wrap => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
             AddressMode::Mirror => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
-            AddressMode::Clamp | AddressMode::Border => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressMode::Clamp => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressMode::Border => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
         };
-        let mut filter = 0;
-        if desc.filter_min == Filter::Linear {
-            filter |= D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT.0;
-        }
-        if desc.filter_mag == Filter::Linear {
-            filter |= D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT.0;
-        }
+        let reduction = if desc.compare.is_some() { D3D12_FILTER_REDUCTION_TYPE_COMPARISON } else { D3D12_FILTER_REDUCTION_TYPE_STANDARD };
+        let filter = if desc.anisotropy > 1 {
+            if desc.compare.is_some() { D3D12_FILTER_COMPARISON_ANISOTROPIC } else { D3D12_FILTER_ANISOTROPIC }
+        } else {
+            // D3D12_ENCODE_BASIC_FILTER(min, mag, mip, reduction); Point = 0 and Linear = 1 are
+            // D3D12's filter types.
+            D3D12_FILTER((desc.filter_min as i32) << 4 | (desc.filter_mag as i32) << 2 | (desc.filter_mip as i32) | reduction.0 << 7)
+        };
+        let border = match desc.border {
+            BorderColor::TransparentBlack => [0.0; 4],
+            BorderColor::OpaqueBlack => [0.0, 0.0, 0.0, 1.0],
+            BorderColor::OpaqueWhite => [1.0; 4],
+        };
         Self {
             desc: D3D12_SAMPLER_DESC {
-                Filter: D3D12_FILTER(filter),
+                Filter: filter,
                 AddressU: address(desc.address_mode_u),
                 AddressV: address(desc.address_mode_v),
                 AddressW: address(desc.address_mode_w),
                 MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: f32::MAX,
+                MaxAnisotropy: desc.anisotropy.clamp(1, 16),
+                ComparisonFunc: desc.compare.map_or(D3D12_COMPARISON_FUNC_NEVER, compare_op),
+                BorderColor: border,
+                MinLOD: desc.lod_min,
+                MaxLOD: desc.lod_max,
             },
         }
     }
@@ -329,6 +336,8 @@ struct Graphics {
     rtv: Vec<ID3D12Resource>,
     /// Kept alive with the views of it.
     _dsv: Option<ID3D12Resource>,
+    /// The depth target has a stencil plane: baked clears clear it to 0.
+    stencil: bool,
     width: u32,
     height: u32,
     /// What `IASetPrimitiveTopology` sets before each draw.
@@ -563,6 +572,7 @@ impl D3d12Compute {
             dsv_heap,
             rtv: rtv.iter().map(|r| r.resource.clone()).collect(),
             _dsv: dsv.map(|r| r.resource.clone()),
+            stencil: state.dsv_format.is_some_and(|f| f.has_stencil()),
             width,
             height,
             topology: ia_topology,
@@ -1190,8 +1200,8 @@ impl D3d12Compute {
         Ok(())
     }
 
-    /// Clear the render targets to `color` and the depth target to `depth`. Each view covers
-    /// its mip over every array layer (as the one-shot clear always did).
+    /// Clear the render targets to `color` and the depth target to `depth` (and its stencil to
+    /// 0). Each view covers its mip over every array layer (as the one-shot clear always did).
     pub(crate) fn record_clear(&self, list: &ID3D12GraphicsCommandList, color: [f32; 4], depth: f32) -> Result<()> {
         let g = self.graphics.as_ref().ok_or_else(|| Error::Value("clear needs a Rasterizer".into()))?;
         unsafe {
@@ -1199,7 +1209,8 @@ impl D3d12Compute {
                 list.ClearRenderTargetView(h, &color, None);
             }
             if let Some(h) = g.dsv_handle() {
-                list.ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH, depth, 0, None);
+                let flags = if g.stencil { D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL } else { D3D12_CLEAR_FLAG_DEPTH };
+                list.ClearDepthStencilView(h, flags, depth, 0, None);
             }
         }
         Ok(())
