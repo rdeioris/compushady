@@ -77,8 +77,91 @@ pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
         Format::R8_SINT => P::R8Sint,
         Format::B8G8R8A8_UNORM => P::BGRA8Unorm,
         Format::B8G8R8A8_UNORM_SRGB => P::BGRA8Unorm_sRGB,
+        Format::BC1_UNORM => P::BC1_RGBA,
+        Format::BC1_UNORM_SRGB => P::BC1_RGBA_sRGB,
+        Format::BC2_UNORM => P::BC2_RGBA,
+        Format::BC2_UNORM_SRGB => P::BC2_RGBA_sRGB,
+        Format::BC3_UNORM => P::BC3_RGBA,
+        Format::BC3_UNORM_SRGB => P::BC3_RGBA_sRGB,
+        Format::BC4_UNORM => P::BC4_RUnorm,
+        Format::BC4_SNORM => P::BC4_RSnorm,
+        Format::BC5_UNORM => P::BC5_RGUnorm,
+        Format::BC5_SNORM => P::BC5_RGSnorm,
+        Format::BC6H_UF16 => P::BC6H_RGBUfloat,
+        Format::BC6H_SF16 => P::BC6H_RGBFloat,
+        Format::BC7_UNORM => P::BC7_RGBAUnorm,
+        Format::BC7_UNORM_SRGB => P::BC7_RGBAUnorm_sRGB,
+        Format::ETC2_R8G8B8_UNORM => P::ETC2_RGB8,
+        Format::ETC2_R8G8B8_UNORM_SRGB => P::ETC2_RGB8_sRGB,
+        Format::ETC2_R8G8B8A1_UNORM => P::ETC2_RGB8A1,
+        Format::ETC2_R8G8B8A1_UNORM_SRGB => P::ETC2_RGB8A1_sRGB,
+        Format::ETC2_R8G8B8A8_UNORM => P::EAC_RGBA8,
+        Format::ETC2_R8G8B8A8_UNORM_SRGB => P::EAC_RGBA8_sRGB,
+        Format::EAC_R11_UNORM => P::EAC_R11Unorm,
+        Format::EAC_R11_SNORM => P::EAC_R11Snorm,
+        Format::EAC_R11G11_UNORM => P::EAC_RG11Unorm,
+        Format::EAC_R11G11_SNORM => P::EAC_RG11Snorm,
+        // ASTC_{W}X{H}_UNORM = 0x1100 + 4·i, _UNORM_SRGB at +1, _HDR at +2
+        f if (0x1100..=0x1136).contains(&f.0) && f.0 % 4 != 3 => ASTC[(f.0 as usize - 0x1100) / 4][f.0 as usize % 4],
+        Format::R9G9B9E5_SHAREDEXP => P::RGB9E5Float,
+        Format::R11G11B10_FLOAT => P::RG11B10Float,
+        Format::D24_UNORM_S8_UINT => P::Depth24Unorm_Stencil8,
+        Format::D32_FLOAT_S8X24_UINT => P::Depth32Float_Stencil8,
+        // NV12 has no Metal format: two textures, R8Unorm and RG8Unorm (plan Task 14)
         _ => return None,
     })
+}
+
+/// The 14 ASTC block sizes in compushady's order: LDR, sRGB, HDR.
+const ASTC: [[MTLPixelFormat; 3]; 14] = {
+    use MTLPixelFormat as P;
+    [
+        [P::ASTC_4x4_LDR, P::ASTC_4x4_sRGB, P::ASTC_4x4_HDR],
+        [P::ASTC_5x4_LDR, P::ASTC_5x4_sRGB, P::ASTC_5x4_HDR],
+        [P::ASTC_5x5_LDR, P::ASTC_5x5_sRGB, P::ASTC_5x5_HDR],
+        [P::ASTC_6x5_LDR, P::ASTC_6x5_sRGB, P::ASTC_6x5_HDR],
+        [P::ASTC_6x6_LDR, P::ASTC_6x6_sRGB, P::ASTC_6x6_HDR],
+        [P::ASTC_8x5_LDR, P::ASTC_8x5_sRGB, P::ASTC_8x5_HDR],
+        [P::ASTC_8x6_LDR, P::ASTC_8x6_sRGB, P::ASTC_8x6_HDR],
+        [P::ASTC_8x8_LDR, P::ASTC_8x8_sRGB, P::ASTC_8x8_HDR],
+        [P::ASTC_10x5_LDR, P::ASTC_10x5_sRGB, P::ASTC_10x5_HDR],
+        [P::ASTC_10x6_LDR, P::ASTC_10x6_sRGB, P::ASTC_10x6_HDR],
+        [P::ASTC_10x8_LDR, P::ASTC_10x8_sRGB, P::ASTC_10x8_HDR],
+        [P::ASTC_10x10_LDR, P::ASTC_10x10_sRGB, P::ASTC_10x10_HDR],
+        [P::ASTC_12x10_LDR, P::ASTC_12x10_sRGB, P::ASTC_12x10_HDR],
+        [P::ASTC_12x12_LDR, P::ASTC_12x12_sRGB, P::ASTC_12x12_HDR],
+    ]
+};
+
+/// Spec §5.2: Metal has no query; this follows Apple's pixel-format capability tables,
+/// conservatively (a capability Metal grants only on some families is reported only there).
+pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
+    // Staged (plan Tasks 7–18): NV12 waits for plane views and copies, depth-stencil for the
+    // stencil attachment.
+    if format.is_planar() || format.has_stencil() {
+        return FormatCaps::default();
+    }
+    let apple7 = device.supportsFamily(MTLGPUFamily::Apple7);
+    let mac2 = device.supportsFamily(MTLGPUFamily::Mac2);
+    let sampled = |filterable| FormatCaps { sampled: true, filterable, copy: true, ..Default::default() };
+    match format {
+        f if f.is_bc() => {
+            if device.supportsBCTextureCompression() { sampled(true) } else { FormatCaps::default() }
+        }
+        f if f.is_compressed() => {
+            // ETC2/EAC, ASTC LDR and HDR
+            if apple7 { sampled(true) } else { FormatCaps::default() }
+        }
+        Format::R9G9B9E5_SHAREDEXP => FormatCaps { render: apple7, blend: apple7, ..sampled(true) },
+        Format::R11G11B10_FLOAT => FormatCaps { render: true, blend: true, ..sampled(true) },
+        Format::D32_FLOAT_S8X24_UINT => FormatCaps { depth: true, ..sampled(false) },
+        Format::D24_UNORM_S8_UINT => {
+            if mac2 && device.isDepth24Stencil8PixelFormatSupported() { FormatCaps { depth: true, ..sampled(false) } } else { FormatCaps::default() }
+        }
+        // the plane textures, R8Unorm and RG8Unorm: sampled, filtered, written everywhere
+        Format::NV12 => FormatCaps { storage: true, ..sampled(true) },
+        f => crate::backend::legacy_caps(f),
+    }
 }
 
 pub(crate) fn storage_options(heap_type: HeapType) -> MTLResourceOptions {
@@ -245,7 +328,7 @@ impl DeviceImpl for MetalDevice {
         Ok(Arc::new(resource::MetalResource::new_texture(self.gpu.clone(), desc, heap)?))
     }
     fn format_caps(&self, format: Format) -> FormatCaps {
-        crate::backend::legacy_caps(format)
+        self::format_caps(&self.gpu.device, format)
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;
