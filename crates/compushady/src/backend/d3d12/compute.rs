@@ -129,8 +129,12 @@ pub struct D3d12Compute {
     /// The shader-visible heaps holding the resource tables of the binding versions, newest
     /// last (see `TablePage`). Bindless pipelines keep none: each version owns its page.
     pages: Mutex<Vec<Arc<TablePage>>>,
-    /// Shader-visible heaps created for resource tables (a counter for tests).
+    /// Shader-visible heaps created for resource tables, and pages released (counters for
+    /// tests).
     table_heaps: AtomicU64,
+    pages_released: AtomicU64,
+    /// The completed fence value at the last look for idle pages: one look per value.
+    swept: AtomicU64,
     push_slot: u32,
     push_size: u32,
     bindless: u32,
@@ -163,12 +167,18 @@ struct PageState {
     /// Tables given back, with the fence value after which the GPU no longer reads them
     /// (roughly in fence order; 0, never submitted, at the front).
     free: VecDeque<(u32, u64)>,
+    /// Looks for idle pages (one per completed fence value) that found it idle in a row.
+    idle_sweeps: u32,
 }
+
+/// Looks in a row a page other than the newest must be found idle in to be released: a page
+/// a list only sometimes needs is kept, not recreated on every list that does.
+const IDLE_SWEEPS: u32 = 8;
 
 impl TablePage {
     fn new(logical: &Arc<Logical>, total: u32, slots: u32) -> Result<Self> {
         let heap = resource_heap(logical, total * slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
-        Ok(Self { logical: logical.clone(), heap: Some(heap), slots, total, state: Mutex::new(PageState { next: 0, free: VecDeque::new() }), last_use: AtomicU64::new(0) })
+        Ok(Self { logical: logical.clone(), heap: Some(heap), slots, total, state: Mutex::new(PageState { next: 0, free: VecDeque::new(), idle_sweeps: 0 }), last_use: AtomicU64::new(0) })
     }
 
     /// A table no command list holds and the GPU no longer reads, if any.
@@ -176,6 +186,7 @@ impl TablePage {
         let mut state = self.state.lock().unwrap();
         if state.next < self.slots {
             state.next += 1;
+            state.idle_sweeps = 0;
             return Some(state.next - 1);
         }
         // A busy table at the front does not hide done ones right behind it.
@@ -183,13 +194,31 @@ impl TablePage {
         let i = state.free.iter().take(8).position(|&(_, value)| {
             value == 0 || value <= *completed.get_or_insert_with(|| self.logical.completed_value())
         })?;
+        state.idle_sweeps = 0;
         state.free.remove(i).map(|(slot, _)| slot)
     }
 
     /// Every table is free and the GPU no longer reads any of them.
+    #[cfg(test)]
     fn idle(&self) -> bool {
         let state = self.state.lock().unwrap();
+        self.idle_in(&state)
+    }
+
+    fn idle_in(&self, state: &PageState) -> bool {
         state.next == self.slots && state.free.len() == self.slots as usize && self.logical.value_done(self.last_use.load(Ordering::Acquire))
+    }
+
+    /// One look for idle pages: whether this page has now been idle, and untouched, for
+    /// `IDLE_SWEEPS` looks in a row.
+    fn sweep(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if self.idle_in(&state) {
+            state.idle_sweeps += 1;
+        } else {
+            state.idle_sweeps = 0;
+        }
+        state.idle_sweeps >= IDLE_SWEEPS
     }
 
     /// Give `slot` back: the GPU reads it until fence value `value` (0: never submitted).
@@ -909,6 +938,8 @@ impl D3d12Compute {
             staging,
             bindings: Mutex::new(Arc::new(version)),
             table_heaps: AtomicU64::new(first_page.is_some() as u64),
+            pages_released: AtomicU64::new(0),
+            swept: AtomicU64::new(0),
             pages: Mutex::new(first_page.into_iter().filter(|_| desc.bindless == 0).collect()),
             push_slot,
             push_size: desc.push_size,
@@ -966,7 +997,8 @@ impl D3d12Compute {
 
     /// A resource table for a new binding version: a free one of a page, or the first of a new
     /// page twice as large as the last (at most 4096 descriptors, or one table). Pages but the
-    /// newest are released once idle, so memory goes back down after a burst of rebinds.
+    /// newest are released once idle for `IDLE_SWEEPS` completed fence values in a row, so
+    /// memory goes back down after a burst of rebinds, while pages every list needs stay.
     ///
     /// Bindless pipelines may index the heap directly from its start: each version gets a page
     /// of one table of its own, released with it.
@@ -978,13 +1010,16 @@ impl D3d12Compute {
             return Ok((page, slot));
         }
         let mut pages = self.pages.lock().unwrap();
-        if pages.len() > 1 {
+        let completed = self.logical.completed_value();
+        if pages.len() > 1 && self.swept.swap(completed, Ordering::Relaxed) != completed {
             let newest = pages.len() - 1;
             let mut i = 0;
+            let before = pages.len();
             pages.retain(|page| {
                 i += 1;
-                i - 1 == newest || !page.idle()
+                i - 1 == newest || !page.sweep()
             });
+            self.pages_released.fetch_add((before - pages.len()) as u64, Ordering::Relaxed);
         }
         for page in pages.iter().rev() {
             if let Some(slot) = page.take() {
@@ -1427,8 +1462,11 @@ mod tests {
         let burst = heaps();
         assert!(burst <= 10, "{burst} heaps for 300 rebinds");
         assert!(p.pages.lock().unwrap().len() > 1);
-        // Idle after the burst: the next rebinds release every page but the newest.
-        drop(record(2));
+        // Idle after the burst: lists of two rebinds release every page but the newest, once
+        // they have been idle for `IDLE_SWEEPS` completed fence values.
+        for _ in 0..IDLE_SWEEPS + 1 {
+            device.submit(record(2)).unwrap().wait().unwrap();
+        }
         assert_eq!(p.pages.lock().unwrap().len(), 1, "idle pages are released");
         drop(record(300));
         device.submit(record(300)).unwrap().wait().unwrap();
@@ -1436,12 +1474,58 @@ mod tests {
         assert!(settled <= burst + 1, "{settled} heaps");
         device.submit(record(300)).unwrap().wait().unwrap();
         assert_eq!(heaps(), settled, "tables are reused once free");
-        for b in &bufs {
-            assert_eq!(values(&device, b), vec![300; 64]);
+        let small = (IDLE_SWEEPS + 1) as u32;
+        for (b, extra) in bufs.iter().zip([small, small, 0]) {
+            assert_eq!(values(&device, b), vec![300 + extra; 64]);
         }
     }
 
-    /// A table submitted work still reads is not reused, even when no list holds it any more.
+    /// A pipeline whose lists need more tables than one page holds (32 descriptors a table,
+    /// 128 tables a page) keeps its pages across lists: after the first list, no heap is
+    /// created, and only pages no list needs are released.
+    #[test]
+    fn several_pages_per_list_stay() {
+        let Ok(device) = Device::best(BackendKind::D3D12) else { return };
+        let bufs = [zeroed(&device), zeroed(&device), zeroed(&device)];
+        let shader = "RWStructuredBuffer<uint> bufs[32] : register(u0);\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { bufs[0][id.x] += 1; }";
+        let others: Vec<Buffer> = (1..32).map(|_| zeroed(&device)).collect();
+        let uav: Vec<&Buffer> = std::iter::once(&bufs[0]).chain(&others).collect();
+        let inc = device.create_compute(&shaders::hlsl(shader, "main", "cs_6_0"), ComputeDesc { uav: &uav, ..Default::default() }).unwrap();
+        let p = d3d12(&inc);
+        assert_eq!(p.counts.iter().sum::<u32>(), 32);
+        let record = || {
+            let mut list = device.create_command_list().unwrap();
+            for i in 0..300 {
+                inc.bind_uav(0, &bufs[i % 3]).unwrap();
+                list.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+            }
+            list
+        };
+        device.submit(record()).unwrap().wait().unwrap();
+        let created = p.table_heaps.load(Ordering::Relaxed);
+        let lists = 3 * IDLE_SWEEPS as usize;
+        let mut kept = Vec::new();
+        for i in 0..lists {
+            if i % 4 == 3 {
+                drop(record());
+            } else {
+                device.submit(record()).unwrap().wait().unwrap();
+            }
+            kept.push((p.pages.lock().unwrap().len(), p.pages_released.load(Ordering::Relaxed)));
+        }
+        assert_eq!(p.table_heaps.load(Ordering::Relaxed), created, "heaps created after the first list");
+        // The small pages of the first list's growth go once; the pages a list needs stay.
+        let settled = kept[2 * IDLE_SWEEPS as usize];
+        assert!(kept[2 * IDLE_SWEEPS as usize..].iter().all(|k| *k == settled), "{kept:?}");
+        assert!(settled.0 * 128 >= 300, "{kept:?}");
+        let submitted = 1 + (0..lists).filter(|i| i % 4 != 3).count() as u32;
+        for b in &bufs {
+            assert_eq!(values(&device, b), vec![100 * submitted; 64]);
+        }
+    }
+
+    /// A table submitted work still reads is not reused (the core holds the list's versions
+    /// until its fence completes; the page's own fence check is tested directly).
     #[test]
     fn busy_tables_are_not_reused() {
         let Ok(device) = Device::best(BackendKind::D3D12) else { return };
@@ -1458,9 +1542,10 @@ mod tests {
         // Several rebinds, each held by the next list, while the first may still run.
         let mut second = device.create_command_list().unwrap();
         for i in 0..8 {
-            let done = fence.is_done();
             inc.bind_uav(0, if i % 2 == 0 { &b } else { &a }).unwrap();
-            assert!(done || current(p) != used, "rebind {i} took the table of work in flight");
+            // Read after the bind: the fence may complete during it, and then T is free.
+            let took = current(p) == used;
+            assert!(!took || fence.is_done(), "rebind {i} took the table of work in flight");
             second.dispatch(&inc, 1, 1, 1, &[]).unwrap();
         }
         let fence2 = device.submit(second).unwrap();
