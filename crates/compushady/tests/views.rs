@@ -353,3 +353,27 @@ fn srgb_view_of_a_unorm_texture() {
         clean(&device);
     }
 }
+
+/// A `mutable_format` sRGB texture: its image takes the usage of the whole family (storage from
+/// the UNORM member), its own views only what sRGB allows (Vulkan
+/// VUID-VkImageViewCreateInfo-usage-02275 under validation).
+#[test]
+fn mutable_srgb_texture() {
+    for device in devices() {
+        let b = device.backend();
+        let format = Format::R8G8B8A8_UNORM_SRGB;
+        let caps = device.format_caps(format);
+        if !(caps.sampled && caps.copy) {
+            println!("skipped: {b:?}: {} ({caps:?})", format.name().unwrap());
+            clean(&device);
+            continue;
+        }
+        // two mips: the default view and the mip 0 view
+        let t = supported!(device, device.create_texture(TextureDesc::d2(4, 4, format).with_mips(2).with_mutable_format(true)));
+        fill(&device, &t, 1, 0, [10, 20, 30, 40]);
+        fill(&device, &t, 0, 0, [1, 2, 3, 4]);
+        assert_eq!(texel(&device, &t, 0, 0), [1, 2, 3, 4], "{b:?}");
+        assert_eq!(texel(&device, &t, 1, 0), [10, 20, 30, 40], "{b:?}");
+        clean(&device);
+    }
+}

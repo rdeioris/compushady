@@ -140,6 +140,11 @@ impl Device {
             return *caps;
         }
         let caps = self.inner.format_caps(format);
+        // Empty caps are not cached: a backend that could not query the device (Vulkan before
+        // its logical device opens) reports nothing, and a later query may succeed.
+        if caps == FormatCaps::default() {
+            return caps;
+        }
         *self.caps.lock().unwrap_or_else(|e| e.into_inner()).entry(format).or_insert(caps)
     }
 

@@ -399,17 +399,22 @@ impl VulkanResource {
         } else {
             (format, range(format, 0, desc.slices).level_count(desc.mips.max(1)))
         };
-        let view = unsafe { d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(view_range), None) }
-        .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
+        // An EXTENDED_USAGE image's usage is its family's: each view declares what its own format allows.
+        let extended = flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE);
+        let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(&logical, view_format, usage));
+        let mut view_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(view_range);
+        if extended {
+            view_info = view_info.push_next(&mut view_usage_info);
+        }
+        let view = unsafe { d.create_image_view(&view_info, None) }.map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
         res.kind = Kind::Image { image, view, extent, format };
         if desc.mips > 1 {
-            res.level0 = unsafe {
-                d.create_image_view(
-                    &vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, desc.slices)),
-                    None,
-                )
+            let mut level0_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(&logical, format, usage));
+            let mut level0_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, desc.slices));
+            if extended {
+                level0_info = level0_info.push_next(&mut level0_usage_info);
             }
-            .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
+            res.level0 = unsafe { d.create_image_view(&level0_info, None) }.map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
         }
         // The image is still UNDEFINED: the core records `record_init` before any use.
         Ok(res)
@@ -580,6 +585,26 @@ fn buffer_image_copy(t: &TextureDesc, mip: u32, offset: u64, subresource: vk::Im
         .buffer_image_height(l.blocks_high * bh)
         .image_subresource(subresource)
         .image_extent(vk::Extent3D { width: l.width, height: l.height, depth }))
+}
+
+/// The usage a view in `view_format` of an image with `image_usage` may declare (its
+/// `VkImageViewUsageCreateInfo` when the image has EXTENDED_USAGE): the shader and attachment
+/// usages the view format's features support, the transfer usages as the image has them
+/// (VUID-VkImageViewCreateInfo-usage-02274..02277).
+pub(crate) fn view_usage(logical: &Logical, view_format: vk::Format, image_usage: vk::ImageUsageFlags) -> vk::ImageUsageFlags {
+    let f = logical.format_features(view_format);
+    let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    for (feature, u) in [
+        (vk::FormatFeatureFlags::SAMPLED_IMAGE, vk::ImageUsageFlags::SAMPLED),
+        (vk::FormatFeatureFlags::STORAGE_IMAGE, vk::ImageUsageFlags::STORAGE),
+        (vk::FormatFeatureFlags::COLOR_ATTACHMENT, vk::ImageUsageFlags::COLOR_ATTACHMENT),
+        (vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+    ] {
+        if f.contains(feature) {
+            usage |= u;
+        }
+    }
+    usage & image_usage
 }
 
 fn layers(format: vk::Format, slice: u32, mip: u32) -> vk::ImageSubresourceLayers {

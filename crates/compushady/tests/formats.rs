@@ -212,7 +212,11 @@ fn compressed_round_trips() {
         let new = |f: &&Format| f.pixel_size().is_none() || !f.planes().is_empty() || matches!(**f, Format::R9G9B9E5_SHAREDEXP | Format::R11G11B10_FLOAT);
         for &format in Format::ALL.iter().filter(new) {
             let (bw, bh) = format.block_extent();
-            let Ok(t) = device.create_texture(TextureDesc::d2(4 * bw.max(2), 4 * bh.max(2), format)) else { continue };
+            let t = match device.create_texture(TextureDesc::d2(4 * bw.max(2), 4 * bh.max(2), format)) {
+                Ok(t) => t,
+                Err(Error::Unsupported(_)) => continue,
+                Err(e) => panic!("{b:?} {format:?}: {e}"),
+            };
             let planes: Vec<Plane> = if format.planes().is_empty() { vec![Plane::All] } else { format.planes().iter().map(|p| p.plane).collect() };
             assert_eq!(t.size(), t.plane_layout(0, planes[0]).unwrap().size, "{b:?} {format:?}");
             assert!(planes.iter().all(|p| t.plane_layout(0, *p).unwrap().size <= t.size()), "{b:?} {format:?}");
