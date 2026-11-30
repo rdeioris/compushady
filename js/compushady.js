@@ -185,9 +185,15 @@ export class Resource {
    * optional; `array` true or false forces an array view or not). Views cannot be copied.
    */
   view(options = {}) {
-    const span = (r) => (r ? [r[0], r[1] - r[0]] : [0, 0]);
-    const [mipStart, mipCount] = span(options.mips);
-    const [sliceStart, sliceCount] = span(options.slices);
+    const span = (r, what) => {
+      if (r === undefined) return [0, 0];
+      if (!Array.isArray(r) || r.length !== 2 || !Number.isInteger(r[0]) || !Number.isInteger(r[1]) || r[0] < 0 || r[0] >= r[1]) {
+        throw new TypeError(`invalid view ${what}: expected [start, stop] integers with 0 <= start < stop`);
+      }
+      return [r[0], r[1] - r[0]];
+    };
+    const [mipStart, mipCount] = span(options.mips, 'mips');
+    const [sliceStart, sliceCount] = span(options.slices, 'slices');
     const array = options.array === undefined ? 0 : options.array ? 1 : 2;
     const view = Object.create(Object.getPrototypeOf(this));
     view.device = this.device;
@@ -252,9 +258,11 @@ export class Buffer extends Resource {
 }
 
 function texture(self, dimension, width, height, depth, format, options) {
+  const mutable = opt(options, 'mutable_format', false);
+  if (typeof mutable !== 'boolean') throw new TypeError('mutable_format must be a boolean');
   self.device = options.device || getCurrentDevice();
   self.handle = self.device.handle.createTexture(dimension, width, height, depth, format, opt(options, 'slices', 1),
-    opt(options, 'mips', 1), Boolean(opt(options, 'mutable_format', false)));
+    opt(options, 'mips', 1), mutable);
 }
 
 export class Texture1D extends Resource {

@@ -107,23 +107,23 @@ impl Device {
     #[wasm_bindgen(js_name = createSampler)]
     pub fn create_sampler(&self, desc: &[f64]) -> Result<Sampler, JsError> {
         let v = |i: usize, default: f64| desc.get(i).copied().unwrap_or(default);
-        let address = |x: f64| match x as u32 {
+        let address = |x: f64| match uint(x, "sampler address mode")? {
             0 => Ok(cs::AddressMode::Wrap),
             1 => Ok(cs::AddressMode::Mirror),
             2 => Ok(cs::AddressMode::Clamp),
             3 => Ok(cs::AddressMode::Border),
             _ => Err(JsError::new("invalid sampler address mode")),
         };
-        let filter = |x: f64| match x as u32 {
+        let filter = |x: f64| match uint(x, "sampler filter")? {
             0 => Ok(cs::Filter::Point),
             1 => Ok(cs::Filter::Linear),
             _ => Err(JsError::new("invalid sampler filter")),
         };
         let compare = match v(7, -1.0) {
             c if c < 0.0 => None,
-            c => Some(pick(&COMPARE_OPS, c as u32, "compare op")?),
+            c => Some(pick(&COMPARE_OPS, uint(c, "compare op")?, "compare op")?),
         };
-        let border = match v(10, 0.0) as u32 {
+        let border = match uint(v(10, 0.0), "sampler border colour")? {
             0 => cs::BorderColor::TransparentBlack,
             1 => cs::BorderColor::OpaqueBlack,
             2 => cs::BorderColor::OpaqueWhite,
@@ -136,7 +136,7 @@ impl Device {
             filter_min: filter(v(3, 0.0))?,
             filter_mag: filter(v(4, 0.0))?,
             filter_mip: filter(v(5, 0.0))?,
-            anisotropy: v(6, 0.0) as u32,
+            anisotropy: uint(v(6, 0.0), "anisotropy")?,
             compare,
             lod_min: v(8, 0.0) as f32,
             lod_max: v(9, f32::MAX as f64) as f32,
@@ -495,13 +495,16 @@ impl Resource {
     /// format (0: the texture's), plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv), array (0 auto,
     /// 1 array, 2 not an array).
     pub fn view(&self, desc: &[f64]) -> Result<Resource, JsError> {
-        let v = |i: usize| desc.get(i).copied().unwrap_or(0.0) as u32;
+        let v = |i: usize, what: &str| uint(desc.get(i).copied().unwrap_or(0.0), what);
+        let (mip_start, mip_count) = (v(0, "view mip start")?, v(1, "view mip count")?);
+        let (slice_start, slice_count) = (v(2, "view slice start")?, v(3, "view slice count")?);
+        let (format, plane_id, array) = (v(4, "view format")?, v(5, "view plane")?, v(6, "view array")?);
         let end = |start: u32, count: u32| if count == 0 { u32::MAX } else { start.saturating_add(count) };
-        let mut d = cs::ViewDesc::new().with_mips(v(0)..end(v(0), v(1))).with_slices(v(2)..end(v(2), v(3))).with_plane(plane(v(5))?);
-        if v(4) != 0 {
-            d = d.with_format(cs::Format(v(4)));
+        let mut d = cs::ViewDesc::new().with_mips(mip_start..end(mip_start, mip_count)).with_slices(slice_start..end(slice_start, slice_count)).with_plane(plane(plane_id)?);
+        if format != 0 {
+            d = d.with_format(cs::Format(format));
         }
-        match v(6) {
+        match array {
             0 => {}
             1 => d = d.with_array(true),
             2 => d = d.with_array(false),
@@ -532,31 +535,50 @@ impl Resource {
     }
 }
 
+/// A whole number from a JS number: NaN, infinities, fractions and negatives are errors.
+fn uint(x: f64, what: &str) -> Result<u32, JsError> {
+    if x.is_finite() && x.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&x) {
+        Ok(x as u32)
+    } else {
+        Err(JsError::new(&format!("{what} must be a non-negative integer (got {x})")))
+    }
+}
+
+fn uint64(x: f64, what: &str) -> Result<u64, JsError> {
+    if x.is_finite() && x.fract() == 0.0 && (0.0..=9007199254740991.0).contains(&x) {
+        Ok(x as u64)
+    } else {
+        Err(JsError::new(&format!("{what} must be a non-negative integer (got {x})")))
+    }
+}
+
 fn plane(v: u32) -> Result<cs::Plane, JsError> {
     cs::Plane::from_u32(v).ok_or_else(|| JsError::new("invalid plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv)"))
 }
 
 fn copy_region(r: &[f64]) -> Result<cs::CopyRegion, JsError> {
-    let v = |i: usize| r.get(i).copied().unwrap_or(0.0);
+    const NAMES: [&str; 18] = ["size", "src_offset", "dst_offset", "width", "height", "depth", "src_x", "src_y", "src_z", "dst_x", "dst_y", "dst_z", "src_slice", "dst_slice", "src_mip", "dst_mip", "src_plane", "dst_plane"];
+    let v = |i: usize| uint(r.get(i).copied().unwrap_or(0.0), NAMES[i]);
+    let w = |i: usize| uint64(r.get(i).copied().unwrap_or(0.0), NAMES[i]);
     Ok(cs::CopyRegion {
-        size: v(0) as u64,
-        src_offset: v(1) as u64,
-        dst_offset: v(2) as u64,
-        width: v(3) as u32,
-        height: v(4) as u32,
-        depth: v(5) as u32,
-        src_x: v(6) as u32,
-        src_y: v(7) as u32,
-        src_z: v(8) as u32,
-        dst_x: v(9) as u32,
-        dst_y: v(10) as u32,
-        dst_z: v(11) as u32,
-        src_slice: v(12) as u32,
-        dst_slice: v(13) as u32,
-        src_mip: v(14) as u32,
-        dst_mip: v(15) as u32,
-        src_plane: plane(v(16) as u32)?,
-        dst_plane: plane(v(17) as u32)?,
+        size: w(0)?,
+        src_offset: w(1)?,
+        dst_offset: w(2)?,
+        width: v(3)?,
+        height: v(4)?,
+        depth: v(5)?,
+        src_x: v(6)?,
+        src_y: v(7)?,
+        src_z: v(8)?,
+        dst_x: v(9)?,
+        dst_y: v(10)?,
+        dst_z: v(11)?,
+        src_slice: v(12)?,
+        dst_slice: v(13)?,
+        src_mip: v(14)?,
+        dst_mip: v(15)?,
+        src_plane: plane(v(16)?)?,
+        dst_plane: plane(v(17)?)?,
     })
 }
 

@@ -683,11 +683,40 @@ fn main() {
   out.copyTo(rb);
   // less-equal passes when the reference is <= the stored depth
   assertEqual(f32(await rb.readback()), [1, 0]);
+  // a valid stencil on a depth-stencil target
+  if (cs.getFormatCaps(cs.D32_FLOAT_S8X24_UINT).depth) {
+    const ds = new cs.Texture2D(4, 4, cs.D32_FLOAT_S8X24_UINT);
+    for (const stencil of ['load', 0, 7, 255, 'dont-care']) {
+      const l = new cs.CommandList();
+      l.beginRender({ color: [], depth: { view: ds, load: 0.5, stencil } });
+      l.endRender();
+      await l.submit();
+    }
+  }
   // stencil clear values are integers from 0 to 255 (a bad one is refused before anything is recorded)
   for (const bad of [256, -1, 1.5, true, 'x']) {
     const l = new cs.CommandList();
     assert((() => { try { l.beginRender({ color: [], depth: { view: d, load: 0.5, stencil: bad } }); return false; } catch (e) { return /stencil/.test(String(e.message || e)); } })(), `stencil ${bad} is refused`);
   }
+});
+
+test('bad view ranges and option values are refused', async () => {
+  const t = new cs.Texture2D(4, 4, cs.R8G8B8A8_UNORM, { slices: 4, mips: 3 });
+  const fails = (fn, pattern) => {
+    try { fn(); } catch (e) { assert(pattern.test(String(e.message || e)), `unexpected error: ${e.message || e}`); return; }
+    throw new Error('expected an error');
+  };
+  fails(() => t.view({ mips: [1, 1] }), /mips/);
+  fails(() => t.view({ slices: [3, 1] }), /slices/);
+  fails(() => t.view({ slices: 2 }), /slices/);
+  fails(() => t.view({ mips: [0.5, 2] }), /mips/);
+  fails(() => new cs.Sampler({ address_mode_u: -1 }), /address/);
+  fails(() => new cs.Sampler({ filter_min: 1.5 }), /filter/);
+  fails(() => new cs.Texture2D(4, 4, cs.R8G8B8A8_UNORM, { mutable_format: 'false' }), /mutable_format/);
+  const b = new cs.Buffer(256, cs.HEAP_UPLOAD);
+  fails(() => b.copyTo(t, { src_plane: 1.5 }), /src_plane/);
+  fails(() => b.copyTo(t, { dst_slice: -1 }), /dst_slice/);
+  t.view({ mips: [1, 3], slices: [0, 4] });
 });
 
 export async function run(log) {

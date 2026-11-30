@@ -1,12 +1,12 @@
 // Write formats.js and formats.d.ts from python/compushady/formats.py: `node gen-formats.mjs`.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const source = path.resolve(here, '..', 'python', 'compushady', 'formats.py');
-const python = process.env.PYTHON || 'python';
+const python = process.env.PYTHON || (spawnSync('python', ['--version']).status === 0 ? 'python' : 'python3');
 const dump = `
 import json, runpy, sys
 g = runpy.run_path(sys.argv[1])
