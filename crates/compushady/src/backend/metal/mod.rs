@@ -133,8 +133,6 @@ const ASTC: [[MTLPixelFormat; 3]; 14] = {
     ]
 };
 
-/// Spec §5.2: Metal has no query; this follows Apple's pixel-format capability tables,
-/// conservatively (a capability Metal grants only on some families is reported only there).
 /// The view format of a plane (`None` for single-plane formats and `Plane::All`). A depth
 /// view keeps the texture's own pixel format (Metal does not view `Depth32Float_Stencil8` as
 /// `Depth32Float`, and sampling a depth-stencil format reads its depth); a stencil view takes
@@ -153,6 +151,8 @@ pub(crate) fn mtl_plane_format(format: Format, plane: crate::Plane) -> Option<MT
     })
 }
 
+/// Spec §5.2: Metal has no query; this follows Apple's pixel-format capability tables,
+/// conservatively (a capability Metal grants only on some families is reported only there).
 pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
     // Staged (plan Tasks 7–18): depth-stencil waits for the stencil attachment.
     if format.has_stencil() {
@@ -314,6 +314,15 @@ impl MetalDevice {
 }
 
 impl DeviceImpl for MetalDevice {
+    /// A texture-to-texture blit has no plane options: it would copy both planes of a
+    /// depth-stencil texture. Buffer copies take one plane (`DepthFromDepthStencil`,
+    /// `StencilFromDepthStencil`).
+    fn check_plane_copy(&self, _format: Format, plane: crate::Plane, _into_texture: bool, texture_to_texture: bool) -> Result<()> {
+        if texture_to_texture && matches!(plane, crate::Plane::Depth | crate::Plane::Stencil) {
+            return Err(Error::Unsupported("texture-to-texture copies of a depth or stencil plane on Metal: copy through a buffer".into()));
+        }
+        Ok(())
+    }
     fn backend(&self) -> BackendKind {
         BackendKind::Metal
     }

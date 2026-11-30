@@ -760,11 +760,11 @@ impl Resource {
         }
         let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
         match resolved {
-            ResolvedCopy::BufferToTexture { dst_plane, .. } => self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true)?,
-            ResolvedCopy::TextureToBuffer { src_plane, .. } => self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false)?,
+            ResolvedCopy::BufferToTexture { dst_plane, .. } => self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true, false)?,
+            ResolvedCopy::TextureToBuffer { src_plane, .. } => self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false, false)?,
             ResolvedCopy::TextureToTexture { src_plane, dst_plane, .. } => {
-                self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false)?;
-                self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true)?;
+                self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false, true)?;
+                self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true, true)?;
             }
             ResolvedCopy::BufferToBuffer { .. } => {}
         }

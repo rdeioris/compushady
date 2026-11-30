@@ -1741,7 +1741,7 @@ impl RasterizerImpl for WgpuRasterizer {
 
 impl DeviceImpl for WgpuDevice {
     /// Plane copies (depth-stencil, NV12) come with this backend's format task: refuse them until then.
-    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool) -> Result<()> {
+    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool, _texture_to_texture: bool) -> Result<()> {
         if plane != crate::Plane::All {
             return Err(Error::Unsupported("plane copies on this backend".into()));
         }

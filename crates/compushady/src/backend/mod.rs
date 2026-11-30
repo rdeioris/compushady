@@ -120,8 +120,9 @@ pub trait DeviceImpl: Send + Sync {
     fn format_caps(&self, format: Format) -> FormatCaps;
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
     /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
-    /// texture). `into_texture`: the plane is the copy's destination.
-    fn check_plane_copy(&self, _format: Format, _plane: Plane, _into_texture: bool) -> Result<()> {
+    /// texture; Metal: a depth or stencil plane between textures). `into_texture`: the plane is
+    /// the copy's destination. `texture_to_texture`: both sides of the copy are textures.
+    fn check_plane_copy(&self, _format: Format, _plane: Plane, _into_texture: bool, _texture_to_texture: bool) -> Result<()> {
         Ok(())
     }
     fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;

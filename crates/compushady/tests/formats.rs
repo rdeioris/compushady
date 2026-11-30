@@ -372,3 +372,104 @@ fn nv12() {
         clean(&device);
     }
 }
+
+/// NV12 planes copy to and from single-plane textures of their formats (Y↔R8_UNORM,
+/// UV↔R8G8_UNORM), read back through buffers.
+#[test]
+fn nv12_plane_texture_copies() {
+    for device in devices() {
+        let b = device.backend();
+        if lacks(&device, Format::NV12, |c| c.copy) || lacks(&device, Format::R8_UNORM, |c| c.copy) || lacks(&device, Format::R8G8_UNORM, |c| c.copy) {
+            clean(&device);
+            continue;
+        }
+        let t = device.create_texture(TextureDesc::d2(8, 8, Format::NV12)).unwrap();
+        let r8 = device.create_texture(TextureDesc::d2(8, 8, Format::R8_UNORM)).unwrap();
+        let rg8 = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8_UNORM)).unwrap();
+        let y: Vec<u8> = (0..64).collect();
+        let uv: Vec<u8> = (100..132).collect();
+        upload(&device, &t, 0, Plane::Y, &y);
+        upload(&device, &t, 0, Plane::Uv, &uv);
+        // planes out
+        t.copy_to(&r8, &CopyRegion { src_plane: Plane::Y, ..Default::default() }).unwrap();
+        t.copy_to(&rg8, &CopyRegion { src_plane: Plane::Uv, ..Default::default() }).unwrap();
+        assert_eq!(download(&device, &r8, 0, Plane::All), y, "{b:?}: Y into R8_UNORM");
+        assert_eq!(download(&device, &rg8, 0, Plane::All), uv, "{b:?}: UV into R8G8_UNORM");
+        // planes in
+        let y2: Vec<u8> = (0..64).map(|v| 255 - v).collect();
+        let uv2: Vec<u8> = (0..32).map(|v| 3 * v).collect();
+        upload(&device, &r8, 0, Plane::All, &y2);
+        upload(&device, &rg8, 0, Plane::All, &uv2);
+        r8.copy_to(&t, &CopyRegion { dst_plane: Plane::Y, ..Default::default() }).unwrap();
+        rg8.copy_to(&t, &CopyRegion { dst_plane: Plane::Uv, ..Default::default() }).unwrap();
+        assert_eq!(download(&device, &t, 0, Plane::Y), y2, "{b:?}: R8_UNORM into Y");
+        assert_eq!(download(&device, &t, 0, Plane::Uv), uv2, "{b:?}: R8G8_UNORM into UV");
+        clean(&device);
+    }
+}
+
+/// An NV12 texture placed in a heap (Metal: two textures in the heap) round-trips both planes.
+#[test]
+fn nv12_in_a_heap() {
+    for device in devices() {
+        let b = device.backend();
+        if !device.capabilities().heaps {
+            println!("skipped: {b:?}: no heaps");
+            clean(&device);
+            continue;
+        }
+        if lacks(&device, Format::NV12, |c| c.copy) {
+            clean(&device);
+            continue;
+        }
+        const ALIGN: u64 = 1 << 16;
+        let heap = device.create_heap(HeapType::Default, 8 * ALIGN).unwrap();
+        let t = match device.create_texture_placed(TextureDesc::d2(64, 32, Format::NV12), Some((&heap, ALIGN))) {
+            Ok(t) => t,
+            Err(Error::Unsupported(m)) => {
+                println!("skipped: {b:?}: {m}");
+                clean(&device);
+                continue;
+            }
+            Err(e) => panic!("{b:?}: {e}"),
+        };
+        assert!(ALIGN + t.heap_size() <= 8 * ALIGN, "{b:?}: heap size {}", t.heap_size());
+        let y: Vec<u8> = (0..64 * 32).map(|v| (v * 7) as u8).collect();
+        let uv: Vec<u8> = (0..32 * 16 * 2).map(|v| (v * 3 + 1) as u8).collect();
+        upload(&device, &t, 0, Plane::Y, &y);
+        upload(&device, &t, 0, Plane::Uv, &uv);
+        assert_eq!(download(&device, &t, 0, Plane::Y), y, "{b:?}: placed Y");
+        assert_eq!(download(&device, &t, 0, Plane::Uv), uv, "{b:?}: placed UV");
+        clean(&device);
+    }
+}
+
+/// A texture-to-texture copy of a depth plane is refused before tracking where the backend
+/// cannot do it (Metal: `Unsupported`), and the list stays usable: a valid copy on the same
+/// list then submits and lands.
+#[test]
+fn refused_plane_copy_keeps_the_list() {
+    for device in devices() {
+        let b = device.backend();
+        let Some(format) = [Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT].into_iter().find(|f| device.format_caps(*f).copy) else {
+            println!("skipped: {b:?}: no copyable depth-stencil format");
+            clean(&device);
+            continue;
+        };
+        let src = device.create_texture(TextureDesc::d2(8, 8, format)).unwrap();
+        let dst = device.create_texture(TextureDesc::d2(8, 8, format)).unwrap();
+        let data: Vec<u8> = (0..64).collect();
+        let up = device.create_buffer(BufferDesc { size: 64, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload(&data, 0).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        match list.copy(&src, &dst, &CopyRegion { src_plane: Plane::Depth, dst_plane: Plane::Depth, ..Default::default() }) {
+            Ok(()) | Err(Error::Unsupported(_)) => {}
+            Err(e) => panic!("{b:?}: {format:?}: {e}"),
+        }
+        list.copy(&up, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(rb.readback(64, 0).unwrap(), data, "{b:?}: the copy after the refused one");
+        clean(&device);
+    }
+}

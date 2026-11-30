@@ -242,7 +242,7 @@ impl MetalResource {
                     (Some(d), Some(l)) => {
                         let at = (offset + y_size).next_multiple_of(l.align.max(1) as u64);
                         if at + l.size as u64 > mh.size {
-                            return Err(err(format!("supplied heap is not big enough for the resource size: (offset {offset}) {} (required {heap_size})", mh.size)));
+                            return Err(err(format!("supplied heap is not big enough for the resource size: (offset {offset}) {} (required {})", mh.size, at + l.size as u64 - offset)));
                         }
                         Some(unsafe { mh.heap.newTextureWithDescriptor_offset(d, at as usize) })
                     }
@@ -334,11 +334,7 @@ impl MetalResource {
                     );
                 }
                 ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane } => {
-                    // A texture-to-texture blit has no plane options: it would copy both planes
-                    // of a depth-stencil texture.
-                    if blit_option(src_plane) != MTLBlitOption::None || blit_option(dst_plane) != MTLBlitOption::None {
-                        return Err(Error::Unsupported("texture-to-texture copies of a depth or stencil plane on Metal: copy through a buffer".into()));
-                    }
+                    debug_assert!(blit_option(src_plane) == MTLBlitOption::None && blit_option(dst_plane) == MTLBlitOption::None, "check_plane_copy refuses depth-stencil planes between textures");
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                         self.plane_texture(src_plane).ok_or_else(missing)?,
                         src_slice as usize,
