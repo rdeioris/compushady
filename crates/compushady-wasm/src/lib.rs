@@ -85,42 +85,72 @@ impl Device {
         Ok(Resource { inner: self.inner.create_buffer(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
-    /// `dimension`: 1, 2 or 3.
+    /// `dimension`: 1, 2 or 3; `mips` 0 or 1 is one level.
     #[wasm_bindgen(js_name = createTexture)]
-    pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32) -> Result<Resource, JsError> {
+    pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32, mips: u32, mutable_format: bool) -> Result<Resource, JsError> {
         let format = cs::Format(format);
-        let desc = match dimension {
+        let mut desc = match dimension {
             1 => cs::TextureDesc::d1(width, format),
             2 => cs::TextureDesc::d2(width, height, format),
             3 => cs::TextureDesc::d3(width, height, depth, format),
             _ => return Err(JsError::new("invalid texture dimension")),
         }
-        .with_slices(slices.max(1));
+        .with_slices(slices.max(1))
+        .with_mutable_format(mutable_format);
+        desc.mips = mips.max(1);
         Ok(Resource { inner: self.inner.create_texture(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
+    /// `desc`: address u, v, w (0 wrap, 1 mirror, 2 clamp, 3 border), filter min, mag, mip
+    /// (0 point, 1 linear), anisotropy, compare (a compare-op index, -1 none), lod min, lod max,
+    /// border (0 transparent black, 1 opaque black, 2 opaque white). Missing values are defaults.
     #[wasm_bindgen(js_name = createSampler)]
-    pub fn create_sampler(&self, address_u: u32, address_v: u32, address_w: u32, filter_min: u32, filter_mag: u32) -> Result<Sampler, JsError> {
-        let address = |v| match v {
+    pub fn create_sampler(&self, desc: &[f64]) -> Result<Sampler, JsError> {
+        let v = |i: usize, default: f64| desc.get(i).copied().unwrap_or(default);
+        let address = |x: f64| match x as u32 {
+            0 => Ok(cs::AddressMode::Wrap),
             1 => Ok(cs::AddressMode::Mirror),
             2 => Ok(cs::AddressMode::Clamp),
-            0 => Ok(cs::AddressMode::Wrap),
+            3 => Ok(cs::AddressMode::Border),
             _ => Err(JsError::new("invalid sampler address mode")),
         };
-        let filter = |v| match v {
+        let filter = |x: f64| match x as u32 {
             0 => Ok(cs::Filter::Point),
             1 => Ok(cs::Filter::Linear),
             _ => Err(JsError::new("invalid sampler filter")),
         };
+        let compare = match v(7, -1.0) {
+            c if c < 0.0 => None,
+            c => Some(pick(&COMPARE_OPS, c as u32, "compare op")?),
+        };
+        let border = match v(10, 0.0) as u32 {
+            0 => cs::BorderColor::TransparentBlack,
+            1 => cs::BorderColor::OpaqueBlack,
+            2 => cs::BorderColor::OpaqueWhite,
+            _ => return Err(JsError::new("invalid sampler border colour")),
+        };
         let desc = cs::SamplerDesc {
-            address_mode_u: address(address_u)?,
-            address_mode_v: address(address_v)?,
-            address_mode_w: address(address_w)?,
-            filter_min: filter(filter_min)?,
-            filter_mag: filter(filter_mag)?,
-            ..Default::default()
+            address_mode_u: address(v(0, 0.0))?,
+            address_mode_v: address(v(1, 0.0))?,
+            address_mode_w: address(v(2, 0.0))?,
+            filter_min: filter(v(3, 0.0))?,
+            filter_mag: filter(v(4, 0.0))?,
+            filter_mip: filter(v(5, 0.0))?,
+            anisotropy: v(6, 0.0) as u32,
+            compare,
+            lod_min: v(8, 0.0) as f32,
+            lod_max: v(9, f32::MAX as f64) as f32,
+            border,
         };
         Ok(Sampler { inner: self.inner.create_sampler(desc).map_err(js_err)? })
+    }
+
+    /// The format's capabilities as bits: 1 sampled, 2 filterable, 4 storage, 8 storage
+    /// read-write, 16 render, 32 blend, 64 depth, 128 copy.
+    #[wasm_bindgen(js_name = formatCaps)]
+    pub fn format_caps(&self, format: u32) -> u32 {
+        let c = self.inner.format_caps(cs::Format(format));
+        [c.sampled, c.filterable, c.storage, c.storage_read_write, c.render, c.blend, c.depth, c.copy].iter().enumerate().map(|(i, &b)| (b as u32) << i).sum()
     }
 
     #[wasm_bindgen(js_name = createCompute)]
@@ -371,7 +401,7 @@ impl Bindings {
 #[derive(Default)]
 pub struct RenderTargets {
     colors: Vec<(cs::Resource, cs::Load<[f32; 4]>, bool)>,
-    depth_target: Option<(cs::Resource, cs::Load<f32>, bool)>,
+    depth_target: Option<(cs::Resource, cs::Load<f32>, bool, cs::Load<u8>)>,
 }
 
 #[wasm_bindgen]
@@ -385,9 +415,13 @@ impl RenderTargets {
         self.colors.push((view.inner.clone(), load(load_op, rgba(color))?, store));
         Ok(())
     }
-    /// Set the depth target; `load_op`: 0 = load, 1 = clear to `value`, 2 = don't care.
-    pub fn depth(&mut self, view: &Resource, load_op: u32, value: f32, store: bool) -> Result<(), JsError> {
-        self.depth_target = Some((view.inner.clone(), load(load_op, value)?, store));
+    /// Set the depth target; `load_op`: 0 = load, 1 = clear to `value`, 2 = don't care; the
+    /// stencil the same with `stencil_value` (depth-stencil formats; others take 2).
+    pub fn depth(&mut self, view: &Resource, load_op: u32, value: f32, store: bool, stencil_op: u32, stencil_value: f64) -> Result<(), JsError> {
+        if stencil_op == 1 && !(stencil_value.fract() == 0.0 && (0.0..=255.0).contains(&stencil_value)) {
+            return Err(JsError::new("stencil clear value must be an integer from 0 to 255"));
+        }
+        self.depth_target = Some((view.inner.clone(), load(load_op, value)?, store, load(stencil_op, stencil_value as u8)?));
         Ok(())
     }
 }
@@ -457,23 +491,54 @@ impl Resource {
         promise(&self.device, async move { fut.await.map(|v| JsValue::from(Uint8Array::from(&v[..]))) })
     }
 
+    /// `desc`: mip start, mip count (0: to the end), slice start, slice count (0: to the end),
+    /// format (0: the texture's), plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv), array (0 auto,
+    /// 1 array, 2 not an array).
+    pub fn view(&self, desc: &[f64]) -> Result<Resource, JsError> {
+        let v = |i: usize| desc.get(i).copied().unwrap_or(0.0) as u32;
+        let end = |start: u32, count: u32| if count == 0 { u32::MAX } else { start.saturating_add(count) };
+        let mut d = cs::ViewDesc::new().with_mips(v(0)..end(v(0), v(1))).with_slices(v(2)..end(v(2), v(3))).with_plane(plane(v(5))?);
+        if v(4) != 0 {
+            d = d.with_format(cs::Format(v(4)));
+        }
+        match v(6) {
+            0 => {}
+            1 => d = d.with_array(true),
+            2 => d = d.with_array(false),
+            _ => return Err(JsError::new("invalid view array (0 auto, 1 array, 2 not an array)")),
+        }
+        Ok(Resource { inner: self.inner.view(&d).map_err(js_err)?, device: self.device.clone() })
+    }
+
+    /// width, height, blocks wide, blocks high, block size, row pitch, size.
+    #[wasm_bindgen(js_name = planeLayout)]
+    pub fn plane_layout(&self, mip: u32, plane_id: u32) -> Result<Vec<f64>, JsError> {
+        let l = self.inner.plane_layout(mip, plane(plane_id)?).map_err(js_err)?;
+        Ok(vec![l.width as f64, l.height as f64, l.blocks_wide as f64, l.blocks_high as f64, l.block_size as f64, l.row_pitch as f64, l.size as f64])
+    }
+
     /// `region`: size, src_offset, dst_offset, width, height, depth, src_x, src_y, src_z,
-    /// dst_x, dst_y, dst_z, src_slice, dst_slice (missing values are 0).
+    /// dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
+    /// (missing values are 0).
     #[wasm_bindgen(js_name = copyTo)]
     pub fn copy_to(&self, dst: &Resource, region: &[f64]) -> Result<(), JsError> {
-        self.inner.copy_to(&dst.inner, &copy_region(region)).map_err(js_err)
+        self.inner.copy_to(&dst.inner, &copy_region(region)?).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = copyToSubmit)]
     pub fn copy_to_submit(&self, dst: &Resource, region: &[f64]) -> Result<Fence, JsError> {
-        let inner = self.inner.copy_to_submit(&dst.inner, &copy_region(region)).map_err(js_err)?;
+        let inner = self.inner.copy_to_submit(&dst.inner, &copy_region(region)?).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 }
 
-fn copy_region(r: &[f64]) -> cs::CopyRegion {
+fn plane(v: u32) -> Result<cs::Plane, JsError> {
+    cs::Plane::from_u32(v).ok_or_else(|| JsError::new("invalid plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv)"))
+}
+
+fn copy_region(r: &[f64]) -> Result<cs::CopyRegion, JsError> {
     let v = |i: usize| r.get(i).copied().unwrap_or(0.0);
-    cs::CopyRegion {
+    Ok(cs::CopyRegion {
         size: v(0) as u64,
         src_offset: v(1) as u64,
         dst_offset: v(2) as u64,
@@ -490,9 +555,9 @@ fn copy_region(r: &[f64]) -> cs::CopyRegion {
         dst_slice: v(13) as u32,
         src_mip: v(14) as u32,
         dst_mip: v(15) as u32,
-        src_plane: cs::Plane::All,
-        dst_plane: cs::Plane::All,
-    }
+        src_plane: plane(v(16) as u32)?,
+        dst_plane: plane(v(17) as u32)?,
+    })
 }
 
 #[wasm_bindgen]
@@ -658,7 +723,7 @@ impl CommandList {
     #[wasm_bindgen(js_name = beginRender)]
     pub fn begin_render(&mut self, targets: &RenderTargets) -> Result<(), JsError> {
         let color: Vec<cs::ColorTarget<'_>> = targets.colors.iter().map(|(view, load, store)| cs::ColorTarget { view, load: *load, store: *store }).collect();
-        let depth = targets.depth_target.as_ref().map(|(view, load, store)| cs::DepthTarget { view, load: *load, store: *store, stencil: cs::Load::DontCare });
+        let depth = targets.depth_target.as_ref().map(|(view, load, store, stencil)| cs::DepthTarget { view, load: *load, store: *store, stencil: *stencil });
         self.list()?.begin_render(&cs::RenderPassDesc { color: &color, depth }).map_err(js_err)
     }
 
@@ -703,7 +768,7 @@ impl CommandList {
 
     /// `region` as in `Resource.copyTo`.
     pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &[f64]) -> Result<(), JsError> {
-        self.list()?.copy(&src.inner, &dst.inner, &copy_region(region)).map_err(js_err)
+        self.list()?.copy(&src.inner, &dst.inner, &copy_region(region)?).map_err(js_err)
     }
 
     /// Mark one resource (call once per resource): its next use waits for everything before it.

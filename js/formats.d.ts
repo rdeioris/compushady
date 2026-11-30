@@ -1,4 +1,5 @@
-// Pixel formats (DXGI values, as in compushady.formats).
+// Pixel formats (DXGI values, as in compushady.formats; compushady-only values for formats
+// DXGI lacks). Generated from python/compushady/formats.py by gen-formats.mjs: do not edit.
 
 export declare const R32G32B32A32_FLOAT: 2;
 export declare const R32G32B32A32_UINT: 3;
@@ -26,7 +27,6 @@ export declare const R16G16_UNORM: 35;
 export declare const R16G16_UINT: 36;
 export declare const R16G16_SNORM: 37;
 export declare const R16G16_SINT: 38;
-/** Depth target of a `Rasterizer`. */
 export declare const D32_FLOAT: 40;
 export declare const R32_FLOAT: 41;
 export declare const R32_UINT: 42;
@@ -46,6 +46,81 @@ export declare const R8_SNORM: 63;
 export declare const R8_SINT: 64;
 export declare const B8G8R8A8_UNORM: 87;
 export declare const B8G8R8A8_UNORM_SRGB: 91;
+export declare const D32_FLOAT_S8X24_UINT: 20;
+export declare const R11G11B10_FLOAT: 26;
+export declare const D24_UNORM_S8_UINT: 45;
+export declare const R9G9B9E5_SHAREDEXP: 67;
+export declare const BC1_UNORM: 71;
+export declare const BC1_UNORM_SRGB: 72;
+export declare const BC2_UNORM: 74;
+export declare const BC2_UNORM_SRGB: 75;
+export declare const BC3_UNORM: 77;
+export declare const BC3_UNORM_SRGB: 78;
+export declare const BC4_UNORM: 80;
+export declare const BC4_SNORM: 81;
+export declare const BC5_UNORM: 83;
+export declare const BC5_SNORM: 84;
+export declare const BC6H_UF16: 95;
+export declare const BC6H_SF16: 96;
+export declare const BC7_UNORM: 98;
+export declare const BC7_UNORM_SRGB: 99;
+export declare const NV12: 103;
+export declare const ETC2_R8G8B8_UNORM: 4096;
+export declare const ETC2_R8G8B8_UNORM_SRGB: 4097;
+export declare const ETC2_R8G8B8A1_UNORM: 4098;
+export declare const ETC2_R8G8B8A1_UNORM_SRGB: 4099;
+export declare const ETC2_R8G8B8A8_UNORM: 4100;
+export declare const ETC2_R8G8B8A8_UNORM_SRGB: 4101;
+export declare const EAC_R11_UNORM: 4102;
+export declare const EAC_R11_SNORM: 4103;
+export declare const EAC_R11G11_UNORM: 4104;
+export declare const EAC_R11G11_SNORM: 4105;
+export declare const ASTC_4X4_UNORM: 4352;
+export declare const ASTC_4X4_UNORM_SRGB: 4353;
+export declare const ASTC_4X4_HDR: 4354;
+export declare const ASTC_5X4_UNORM: 4356;
+export declare const ASTC_5X4_UNORM_SRGB: 4357;
+export declare const ASTC_5X4_HDR: 4358;
+export declare const ASTC_5X5_UNORM: 4360;
+export declare const ASTC_5X5_UNORM_SRGB: 4361;
+export declare const ASTC_5X5_HDR: 4362;
+export declare const ASTC_6X5_UNORM: 4364;
+export declare const ASTC_6X5_UNORM_SRGB: 4365;
+export declare const ASTC_6X5_HDR: 4366;
+export declare const ASTC_6X6_UNORM: 4368;
+export declare const ASTC_6X6_UNORM_SRGB: 4369;
+export declare const ASTC_6X6_HDR: 4370;
+export declare const ASTC_8X5_UNORM: 4372;
+export declare const ASTC_8X5_UNORM_SRGB: 4373;
+export declare const ASTC_8X5_HDR: 4374;
+export declare const ASTC_8X6_UNORM: 4376;
+export declare const ASTC_8X6_UNORM_SRGB: 4377;
+export declare const ASTC_8X6_HDR: 4378;
+export declare const ASTC_8X8_UNORM: 4380;
+export declare const ASTC_8X8_UNORM_SRGB: 4381;
+export declare const ASTC_8X8_HDR: 4382;
+export declare const ASTC_10X5_UNORM: 4384;
+export declare const ASTC_10X5_UNORM_SRGB: 4385;
+export declare const ASTC_10X5_HDR: 4386;
+export declare const ASTC_10X6_UNORM: 4388;
+export declare const ASTC_10X6_UNORM_SRGB: 4389;
+export declare const ASTC_10X6_HDR: 4390;
+export declare const ASTC_10X8_UNORM: 4392;
+export declare const ASTC_10X8_UNORM_SRGB: 4393;
+export declare const ASTC_10X8_HDR: 4394;
+export declare const ASTC_10X10_UNORM: 4396;
+export declare const ASTC_10X10_UNORM_SRGB: 4397;
+export declare const ASTC_10X10_HDR: 4398;
+export declare const ASTC_12X10_UNORM: 4400;
+export declare const ASTC_12X10_UNORM_SRGB: 4401;
+export declare const ASTC_12X10_HDR: 4402;
+export declare const ASTC_12X12_UNORM: 4404;
+export declare const ASTC_12X12_UNORM_SRGB: 4405;
+export declare const ASTC_12X12_HDR: 4406;
 
-/** Bytes per pixel of `format`. */
+/** Bytes per pixel of `format` (not for block-compressed or planar formats). */
 export declare function getPixelSize(format: number): number;
+/** Bytes per block of `format` (per pixel for uncompressed formats). */
+export declare function getBlockSize(format: number): number;
+/** [width, height] of a block of `format` in texels. */
+export declare function getBlockExtent(format: number): [number, number];

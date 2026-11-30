@@ -13,6 +13,47 @@ export declare const SAMPLER_FILTER_LINEAR: 1;
 export declare const SAMPLER_ADDRESS_MODE_WRAP: 0;
 export declare const SAMPLER_ADDRESS_MODE_MIRROR: 1;
 export declare const SAMPLER_ADDRESS_MODE_CLAMP: 2;
+export declare const SAMPLER_ADDRESS_MODE_BORDER: 3;
+export declare const SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK: 0;
+export declare const SAMPLER_BORDER_COLOR_OPAQUE_BLACK: 1;
+export declare const SAMPLER_BORDER_COLOR_OPAQUE_WHITE: 2;
+export declare const PLANE_ALL: 0;
+export declare const PLANE_DEPTH: 1;
+export declare const PLANE_STENCIL: 2;
+export declare const PLANE_Y: 3;
+export declare const PLANE_UV: 4;
+export type Plane = 0 | 1 | 2 | 3 | 4;
+
+export interface FormatCaps {
+  sampled: boolean;
+  filterable: boolean;
+  storage: boolean;
+  storageReadWrite: boolean;
+  render: boolean;
+  blend: boolean;
+  depth: boolean;
+  copy: boolean;
+}
+/** What `format` can do on `device` (default: the current one). */
+export declare function getFormatCaps(format: number, device?: Device): FormatCaps;
+
+export interface SubresourceLayout {
+  width: number;
+  height: number;
+  blocksWide: number;
+  blocksHigh: number;
+  blockSize: number;
+  rowPitch: number;
+  size: number;
+}
+
+export interface ViewOptions {
+  mips?: [number, number];
+  slices?: [number, number];
+  format?: number;
+  plane?: Plane;
+  array?: boolean;
+}
 
 /** Bytes for uploads and push constants. */
 export type BytesLike = ArrayBufferView | ArrayBuffer | ArrayLike<number> | string;
@@ -61,6 +102,10 @@ export interface CopyRegion {
   dst_z?: number;
   src_slice?: number;
   dst_slice?: number;
+  src_mip?: number;
+  dst_mip?: number;
+  src_plane?: Plane;
+  dst_plane?: Plane;
   [camelCase: string]: number | undefined;
 }
 
@@ -70,6 +115,10 @@ export declare abstract class Resource {
   readonly heapSize: number;
   readonly heapType: HeapType;
   readonly rowPitch: number;
+  /** A view to bind (mips and slices as `[start, stop]`); views cannot be copied. */
+  view(options?: ViewOptions): this;
+  /** Size, blocks and row pitch of one mip and plane in a buffer (what `copyTo` uses). */
+  planeLayout(mip?: number, plane?: Plane): SubresourceLayout;
   /** Queue a GPU copy (buffer↔buffer, buffer↔texture, texture↔texture). */
   copyTo(destination: Resource, region?: CopyRegion): void;
   copyToSubmit(destination: Resource, region?: CopyRegion): Fence;
@@ -97,6 +146,9 @@ export declare class Buffer extends Resource {
 
 export interface TextureOptions {
   slices?: number;
+  mips?: number;
+  mutable_format?: boolean;
+  mutableFormat?: boolean;
   device?: Device;
 }
 
@@ -114,7 +166,7 @@ export declare class Texture2D extends Resource {
 }
 
 export declare class Texture3D extends Resource {
-  constructor(width: number, height: number, depth: number, format: number, options?: { device?: Device });
+  constructor(width: number, height: number, depth: number, format: number, options?: { mips?: number; mutable_format?: boolean; mutableFormat?: boolean; device?: Device });
   readonly width: number;
   readonly height: number;
   readonly depth: number;
@@ -126,6 +178,20 @@ export interface SamplerOptions {
   address_mode_w?: number;
   filter_min?: number;
   filter_mag?: number;
+  filter_mip?: number;
+  anisotropy?: number;
+  compare?: CompareOp;
+  lod_min?: number;
+  lod_max?: number;
+  border?: number;
+  addressModeU?: number;
+  addressModeV?: number;
+  addressModeW?: number;
+  filterMin?: number;
+  filterMag?: number;
+  filterMip?: number;
+  lodMin?: number;
+  lodMax?: number;
   device?: Device;
 }
 
@@ -216,7 +282,7 @@ export interface RasterizerOptions extends ComputeOptions {
 
 export interface RenderPassDesc {
   color: { view: Texture2D; load: Load<number[]>; store?: boolean }[];
-  depth?: { view: Texture2D; load: Load<number>; store?: boolean };
+  depth?: { view: Texture2D; load: Load<number>; store?: boolean; stencil?: 'load' | 'dont-care' | number };
 }
 
 export interface DrawIndexedOptions {

@@ -23,6 +23,17 @@ export const SAMPLER_FILTER_LINEAR = 1;
 export const SAMPLER_ADDRESS_MODE_WRAP = 0;
 export const SAMPLER_ADDRESS_MODE_MIRROR = 1;
 export const SAMPLER_ADDRESS_MODE_CLAMP = 2;
+export const SAMPLER_ADDRESS_MODE_BORDER = 3;
+
+export const SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK = 0;
+export const SAMPLER_BORDER_COLOR_OPAQUE_BLACK = 1;
+export const SAMPLER_BORDER_COLOR_OPAQUE_WHITE = 2;
+
+export const PLANE_ALL = 0;
+export const PLANE_DEPTH = 1;
+export const PLANE_STENCIL = 2;
+export const PLANE_Y = 3;
+export const PLANE_UV = 4;
 
 let currentDevice = null;
 let loaded = null;
@@ -60,6 +71,14 @@ export function getDiscoveredDevices() {
 
 export function getBackend() {
   return { name: 'wgpu', getShaderBinaryType: () => 'spirv' };
+}
+
+const CAPS = ['sampled', 'filterable', 'storage', 'storageReadWrite', 'render', 'blend', 'depth', 'copy'];
+
+/** What `format` can do on `device` (default: the current one). */
+export function getFormatCaps(format, device = undefined) {
+  const bits = (device || getCurrentDevice()).handle.formatCaps(format);
+  return Object.fromEntries(CAPS.map((name, i) => [name, (bits & (1 << i)) !== 0]));
 }
 
 export class Device {
@@ -105,7 +124,7 @@ function opt(options, snake, fallback) {
 }
 
 const REGION = ['size', 'src_offset', 'dst_offset', 'width', 'height', 'depth', 'src_x', 'src_y', 'src_z',
-  'dst_x', 'dst_y', 'dst_z', 'src_slice', 'dst_slice'];
+  'dst_x', 'dst_y', 'dst_z', 'src_slice', 'dst_slice', 'src_mip', 'dst_mip', 'src_plane', 'dst_plane'];
 
 function region(options = {}) {
   return Float64Array.from(REGION, (k) => opt(options, k, 0));
@@ -161,6 +180,26 @@ export class Resource {
   get rowPitch() {
     return this.handle.rowPitch;
   }
+  /**
+   * A view to bind: `{mips: [start, stop], slices: [start, stop], format, plane, array}` (all
+   * optional; `array` true or false forces an array view or not). Views cannot be copied.
+   */
+  view(options = {}) {
+    const span = (r) => (r ? [r[0], r[1] - r[0]] : [0, 0]);
+    const [mipStart, mipCount] = span(options.mips);
+    const [sliceStart, sliceCount] = span(options.slices);
+    const array = options.array === undefined ? 0 : options.array ? 1 : 2;
+    const view = Object.create(Object.getPrototypeOf(this));
+    view.device = this.device;
+    view.handle = this.handle.view(Float64Array.of(mipStart, mipCount, sliceStart, sliceCount, options.format ?? 0, options.plane ?? PLANE_ALL, array));
+    view.parent = this;
+    return view;
+  }
+  /** Size, blocks and row pitch of one mip and plane in a buffer (what `copyTo` uses). */
+  planeLayout(mip = 0, plane = PLANE_ALL) {
+    const [width, height, blocksWide, blocksHigh, blockSize, rowPitch, size] = this.handle.planeLayout(mip, plane);
+    return { width, height, blocksWide, blocksHigh, blockSize, rowPitch, size };
+  }
   /** GPU copy (buffer↔buffer, buffer↔texture, texture↔texture); `region` as in Python's `copy_to`. */
   copyTo(destination, region_ = {}) {
     this.handle.copyTo(destination.handle, region(region_));
@@ -214,7 +253,8 @@ export class Buffer extends Resource {
 
 function texture(self, dimension, width, height, depth, format, options) {
   self.device = options.device || getCurrentDevice();
-  self.handle = self.device.handle.createTexture(dimension, width, height, depth, format, opt(options, 'slices', 1));
+  self.handle = self.device.handle.createTexture(dimension, width, height, depth, format, opt(options, 'slices', 1),
+    opt(options, 'mips', 1), Boolean(opt(options, 'mutable_format', false)));
 }
 
 export class Texture1D extends Resource {
@@ -266,6 +306,7 @@ export class Sampler {
   /** `new Sampler(addressU, addressV, addressW, filterMin, filterMag)` or `new Sampler({address_mode_u, ..., filter_min, filter_mag})`. */
   constructor(addressModeU = SAMPLER_ADDRESS_MODE_WRAP, addressModeV = SAMPLER_ADDRESS_MODE_WRAP,
     addressModeW = SAMPLER_ADDRESS_MODE_WRAP, filterMin = SAMPLER_FILTER_POINT, filterMag = SAMPLER_FILTER_POINT, device = undefined) {
+    let more = {};
     if (isOptions(addressModeU)) {
       const o = addressModeU;
       addressModeU = opt(o, 'address_mode_u', SAMPLER_ADDRESS_MODE_WRAP);
@@ -274,9 +315,15 @@ export class Sampler {
       filterMin = opt(o, 'filter_min', SAMPLER_FILTER_POINT);
       filterMag = opt(o, 'filter_mag', SAMPLER_FILTER_POINT);
       device = o.device;
+      more = o;
     }
+    const compare = opt(more, 'compare', undefined);
     this.device = device || getCurrentDevice();
-    this.handle = this.device.handle.createSampler(addressModeU, addressModeV, addressModeW, filterMin, filterMag);
+    this.handle = this.device.handle.createSampler(Float64Array.of(
+      addressModeU, addressModeV, addressModeW, filterMin, filterMag,
+      opt(more, 'filter_mip', SAMPLER_FILTER_POINT), opt(more, 'anisotropy', 0),
+      compare === undefined ? -1 : named(COMPARE_OPS, compare, 'compare op'),
+      opt(more, 'lod_min', 0), opt(more, 'lod_max', 3.4028234663852886e38), opt(more, 'border', SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK)));
   }
 }
 
@@ -440,6 +487,14 @@ function loadOp(load, what) {
   throw new TypeError(`invalid load of a ${what}: expected 'load', 'dont-care' or a clear value (${depth ? 'a finite number' : 'an array of 4 finite numbers'})`);
 }
 
+// The stencil of a depth target: [load op, clear value]. Depth targets default to DontCare.
+function stencilOp(stencil) {
+  if (stencil === undefined || stencil === 'dont-care') return [2, 0];
+  if (stencil === 'load') return [0, 0];
+  if (typeof stencil === 'number' && Number.isInteger(stencil) && stencil >= 0 && stencil <= 255) return [1, stencil];
+  throw new TypeError("invalid stencil of a depth target: expected 'load', 'dont-care' or an integer from 0 to 255");
+}
+
 /**
  * Many operations recorded, then submitted as one unit with `submit()`; compushady inserts the
  * barriers between them from what each one binds. Each command uses the resources its pipeline is
@@ -468,7 +523,8 @@ export class CommandList {
   }
   /**
    * Open a render pass: `{color: [{view, load, store = true}], depth: {view, load, store = true}}`,
-   * where `load` is `'load'`, `'dont-care'`, or a clear value (`[r, g, b, a]` / a depth number). Draw
+   * where `load` is `'load'`, `'dont-care'`, or a clear value (`[r, g, b, a]` / a depth number); the depth
+   * target also takes `stencil: 'load' | 'dont-care' | 0..255` (default `'dont-care'`). Draw
    * with `draw` / `drawIndexed` / `drawIndirect` / `drawIndexedIndirect` of rasterizers made for the
    * targets' formats, then `endRender()`.
    */
@@ -481,7 +537,8 @@ export class CommandList {
       }
       if (desc.depth) {
         const [op, value] = loadOp(desc.depth.load, 'depth target');
-        targets.depth(desc.depth.view.handle, op, op === 1 ? value : 0, desc.depth.store ?? true);
+        const [sop, svalue] = stencilOp(desc.depth.stencil);
+        targets.depth(desc.depth.view.handle, op, op === 1 ? value : 0, desc.depth.store ?? true, sop, svalue);
       }
       this.handle.beginRender(targets);
     } finally {

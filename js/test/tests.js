@@ -578,6 +578,118 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) { textureStore(dst, id.xy,
   });
 }
 
+test('format caps', async () => {
+  const caps = cs.getFormatCaps(cs.R8G8B8A8_UNORM);
+  assert(caps.sampled && caps.render && caps.copy, `RGBA8 ${JSON.stringify(caps)}`);
+  const none = cs.getFormatCaps(cs.NV12);
+  assert(!none.sampled && !none.copy, 'NV12 is unsupported on WebGPU');
+  assert(cs.getBlockSize(cs.BC7_UNORM) === 16 && cs.getBlockExtent(cs.ASTC_6X6_UNORM).join() === '6,6', 'block metadata');
+  if (cs.getFormatCaps(cs.BC7_UNORM).sampled) {
+    const t = new cs.Texture2D(8, 8, cs.BC7_UNORM);
+    const l = t.planeLayout();
+    assert(l.blocksWide === 2 && l.blocksHigh === 2 && l.blockSize === 16 && l.rowPitch === 256, `BC7 layout ${JSON.stringify(l)}`);
+  }
+});
+
+test('views: one slice and one mip', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() { output[0] = textureLoad(source, vec2<i32>(0, 0), 0); }`);
+  const t = new cs.Texture2D(4, 4, cs.R32G32B32A32_FLOAT, { slices: 3, mips: 2 });
+  const up = new cs.Buffer(t.size, cs.HEAP_UPLOAD);
+  for (let s = 0; s < 3; s++) {
+    for (let m = 0; m < 2; m++) {
+      const side = 4 >> m;
+      const l = t.planeLayout(m);
+      up.upload2d(new Float32Array(side * side * 4).fill(s * 10 + m), l.rowPitch, side, side, 16);
+      up.copyTo(t, { dst_slice: s, dst_mip: m });
+    }
+  }
+  const out = new cs.Buffer(16);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  new cs.Compute(shader, { srv: [t.view({ slices: [2, 3], mips: [1, 2] })], uav: [out] }).dispatch(1, 1, 1);
+  out.copyTo(rb);
+  assertEqual(f32(await rb.readback()), [21, 21, 21, 21]);
+  await assertRejects(() => t.view({ slices: [2, 5] }), /slice/);
+  await assertRejects(() => t.view({ format: cs.R32G32B32A32_UINT }), /family|format/i);
+});
+
+test('samplers: mip filter, border, errors', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
+@compute @workgroup_size(1)
+fn main() {
+  output[0] = textureSampleLevel(source, smp, vec2<f32>(0.5, 0.5), 0.5);
+  output[1] = textureSampleLevel(source, smp, vec2<f32>(1.5, -0.5), 0.0);
+}`);
+  // RGBA8 is filterable everywhere; WebGPU filters RGBA32F only with float32-filterable
+  const t = new cs.Texture2D(2, 2, cs.R8G8B8A8_UNORM, { mips: 2 });
+  const up = new cs.Buffer(t.size, cs.HEAP_UPLOAD);
+  up.upload2d(new Uint8Array(16).fill(0), t.planeLayout(0).rowPitch, 2, 2, 4);
+  up.copyTo(t, { dst_mip: 0 });
+  up.upload2d(new Uint8Array(4).fill(255), t.planeLayout(1).rowPitch, 1, 1, 4);
+  up.copyTo(t, { dst_mip: 1 });
+  const linear = { filter_min: cs.SAMPLER_FILTER_LINEAR, filter_mag: cs.SAMPLER_FILTER_LINEAR, filter_mip: cs.SAMPLER_FILTER_LINEAR };
+  let sampler;
+  try {
+    sampler = new cs.Sampler({ ...linear, address_mode_u: cs.SAMPLER_ADDRESS_MODE_BORDER, address_mode_v: cs.SAMPLER_ADDRESS_MODE_BORDER, border: cs.SAMPLER_BORDER_COLOR_OPAQUE_WHITE });
+  } catch (e) {
+    assert(/border/.test(String(e.message || e)), `unexpected error: ${e.message || e}`);
+    sampler = null; // WebGPU has no border colours without the native-only feature
+  }
+  if (sampler) {
+    const out = new cs.Buffer(32);
+    const rb = new cs.Buffer(32, cs.HEAP_READBACK);
+    new cs.Compute(shader, { srv: [t], uav: [out], samplers: [sampler] }).dispatch(1, 1, 1);
+    out.copyTo(rb);
+    const r = f32(await rb.readback());
+    assert(Math.abs(r[0] - 0.5) < 0.02, `trilinear at LOD 0.5: ${r[0]}`); // 8-bit filtering: 127 or 128 of 255
+    assertEqual(r.slice(4), [1, 1, 1, 1], 'border');
+  }
+  // with clamp instead of a border, the mip filter alone
+  const clamped = new cs.Sampler({ ...linear, address_mode_u: cs.SAMPLER_ADDRESS_MODE_CLAMP, address_mode_v: cs.SAMPLER_ADDRESS_MODE_CLAMP });
+  const out = new cs.Buffer(32);
+  const rb = new cs.Buffer(32, cs.HEAP_READBACK);
+  new cs.Compute(shader, { srv: [t], uav: [out], samplers: [clamped] }).dispatch(1, 1, 1);
+  out.copyTo(rb);
+  assert(Math.abs(f32(await rb.readback())[0] - 0.5) < 0.02, 'trilinear at LOD 0.5 (clamp)');
+  new cs.Sampler({ ...linear, anisotropy: 16 });
+  await assertRejects(() => new cs.Sampler({ anisotropy: 4 }), /anisotropy/);
+  await assertRejects(() => new cs.Sampler({ lod_min: 2, lod_max: 1 }), /lod/i);
+});
+
+test('comparison sampler over a cleared depth target', async () => {
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var smp: sampler_comparison;
+@group(0) @binding(2) var<storage, read_write> output: array<f32>;
+@compute @workgroup_size(1)
+fn main() {
+  output[0] = textureSampleCompareLevel(depth, smp, vec2<f32>(0.5, 0.5), 0.4);
+  output[1] = textureSampleCompareLevel(depth, smp, vec2<f32>(0.5, 0.5), 0.6);
+}`);
+  const d = new cs.Texture2D(4, 4, cs.D32_FLOAT);
+  const list = new cs.CommandList();
+  list.beginRender({ color: [], depth: { view: d, load: 0.5 } });
+  list.endRender();
+  await list.submit();
+  const out = new cs.Buffer(8, { stride: 4 });
+  const rb = new cs.Buffer(8, cs.HEAP_READBACK);
+  new cs.Compute(shader, { srv: [d], uav: [out], samplers: [new cs.Sampler({ compare: 'less-equal' })] }).dispatch(1, 1, 1);
+  out.copyTo(rb);
+  // less-equal passes when the reference is <= the stored depth
+  assertEqual(f32(await rb.readback()), [1, 0]);
+  // stencil clear values are integers from 0 to 255 (a bad one is refused before anything is recorded)
+  for (const bad of [256, -1, 1.5, true, 'x']) {
+    const l = new cs.CommandList();
+    assert((() => { try { l.beginRender({ color: [], depth: { view: d, load: 0.5, stencil: bad } }); return false; } catch (e) { return /stencil/.test(String(e.message || e)); } })(), `stencil ${bad} is refused`);
+  }
+});
+
 export async function run(log) {
   const started = performance.now();
   await cs.init();
