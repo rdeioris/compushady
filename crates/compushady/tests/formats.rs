@@ -37,6 +37,18 @@ fn lacks(device: &Device, format: Format, what: impl Fn(FormatCaps) -> bool) -> 
     true
 }
 
+/// Without DXC the shader tests cannot run: say so for every device and return true.
+fn no_dxc() -> bool {
+    if shaders::dxc::available() {
+        return false;
+    }
+    for device in devices() {
+        println!("skipped: {:?}: no dxc", device.backend());
+        clean(&device);
+    }
+    true
+}
+
 /// Upload `data` (rows of blocks, tightly packed) into mip `mip` (and `plane`) of `t`.
 fn upload(device: &Device, t: &Texture, mip: u32, plane: Plane, data: &[u8]) {
     let l = t.plane_layout(mip, plane).unwrap();
@@ -132,7 +144,7 @@ fn known_blocks() -> Vec<(Format, Vec<u8>, Want)> {
 
 #[test]
 fn decode_known_blocks() {
-    if !shaders::dxc::available() {
+    if no_dxc() {
         return;
     }
     for device in devices() {
@@ -195,13 +207,13 @@ fn compressed_round_trips() {
         if covered < total {
             println!("skipped: {b:?}: {} of {total} compressed formats lack copy support", total - covered);
         }
-        // the size rule for the multi-plane formats: every plane's mip 0 fits in size()
-        for format in [Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT, Format::NV12] {
-            if !device.format_caps(format).copy {
-                continue;
-            }
-            let t = device.create_texture(TextureDesc::d2(8, 8, format)).unwrap();
-            let planes: Vec<Plane> = format.planes().iter().map(|p| p.plane).collect();
+        // the size rule for every new format the device creates (copy caps or not): size() is
+        // the first plane's mip 0 layout, and every plane's mip 0 fits in it
+        let new = |f: &&Format| f.pixel_size().is_none() || !f.planes().is_empty() || matches!(**f, Format::R9G9B9E5_SHAREDEXP | Format::R11G11B10_FLOAT);
+        for &format in Format::ALL.iter().filter(new) {
+            let (bw, bh) = format.block_extent();
+            let Ok(t) = device.create_texture(TextureDesc::d2(4 * bw.max(2), 4 * bh.max(2), format)) else { continue };
+            let planes: Vec<Plane> = if format.planes().is_empty() { vec![Plane::All] } else { format.planes().iter().map(|p| p.plane).collect() };
             assert_eq!(t.size(), t.plane_layout(0, planes[0]).unwrap().size, "{b:?} {format:?}");
             assert!(planes.iter().all(|p| t.plane_layout(0, *p).unwrap().size <= t.size()), "{b:?} {format:?}");
         }
@@ -241,7 +253,7 @@ fn partial_and_misaligned_copies() {
 
 #[test]
 fn packed_floats() {
-    if !shaders::dxc::available() {
+    if no_dxc() {
         return;
     }
     for device in devices() {
@@ -300,7 +312,12 @@ fn nv12() {
         // creation rules hold everywhere
         assert!(value(device.create_texture(TextureDesc::d2(7, 8, Format::NV12))), "{b:?}: odd width");
         assert!(value(device.create_texture(TextureDesc::d2(8, 8, Format::NV12).with_mips(2))), "{b:?}: mips");
-        if lacks(&device, Format::NV12, |c| c.sampled && c.copy) || !shaders::dxc::available() {
+        if lacks(&device, Format::NV12, |c| c.sampled && c.copy) {
+            clean(&device);
+            continue;
+        }
+        if !shaders::dxc::available() {
+            println!("skipped: {b:?}: no dxc");
             clean(&device);
             continue;
         }

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
-use super::format::vk_format;
+use super::format::{vk_family, vk_format};
 use super::{Logical, vkerr};
 use crate::backend::{HeapImpl, ResourceImpl, ResourceInfo, TileInfo};
 use crate::copy::ResolvedCopy;
@@ -288,12 +288,48 @@ impl VulkanResource {
         };
         let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
         let features = logical.format_features(format);
-        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | attachment_usage(desc, features);
-        if !desc.format.is_depth() {
-            // Depth textures: depth targets and SRVs (no storage).
-            usage |= vk::ImageUsageFlags::STORAGE;
+        // The usage the format's optimal-tiling features allow (depth textures: depth targets
+        // and SRVs, no storage).
+        let usage_of = |f: vk::FormatFeatureFlags| {
+            let mut usage = vk::ImageUsageFlags::empty();
+            if f.contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST) {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            }
+            if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+                usage |= vk::ImageUsageFlags::SAMPLED;
+            }
+            if f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) && !desc.format.is_depth() {
+                usage |= vk::ImageUsageFlags::STORAGE;
+            }
+            usage
+        };
+        let mut flags = vk::ImageCreateFlags::empty();
+        let mut usage = if desc.format.is_planar() {
+            // NV12 is sampled, written and copied through its R8 and R8G8 plane views.
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+            let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+            if [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM].iter().all(|f| logical.format_features(*f).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
+                usage |= vk::ImageUsageFlags::STORAGE;
+            }
+            usage
+        } else if desc.mutable_format {
+            // Views may use any format of the family, with what that format allows.
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+            vk_family(desc.format).into_iter().fold(vk::ImageUsageFlags::empty(), |u, f| u | usage_of(logical.format_features(f)))
+        } else {
+            usage_of(features)
+        };
+        usage |= attachment_usage(desc, features);
+        if desc.sparse {
+            flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED;
         }
-        let mut info = vk::ImageCreateInfo::default()
+        // A format (or a usage of it) the device lacks is refused here, not by the validation layers.
+        let supported = !usage.is_empty()
+            && unsafe { logical.instance.instance.get_physical_device_image_format_properties(logical.physical, format, image_type, vk::ImageTiling::OPTIMAL, usage, flags) }.is_ok();
+        if !supported {
+            return Err(Error::Unsupported(format!("{} textures ({image_type:?}, {usage:?}) on this device", desc.format.name().unwrap_or("?"))));
+        }
+        let info = vk::ImageCreateInfo::default()
             .image_type(image_type)
             .format(format)
             .extent(extent)
@@ -303,19 +339,23 @@ impl VulkanResource {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        if desc.sparse {
-            info = info.flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED);
-        }
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .flags(flags);
         let err = |m: String| texture_error(desc.dimension, m);
         let image = unsafe { d.create_image(&info, None) }.map_err(|e| err(format!("unable to create vulkan Image: {e}")))?;
         let req = unsafe { d.get_image_memory_requirements(image) };
-        let pixel = desc.format.pixel_size().unwrap();
-        let row_pitch = desc.width * pixel;
-        let size = match desc.dimension {
-            TextureDimension::D1 => row_pitch as u64,
-            TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
-            TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
+        let (row_pitch, size) = match desc.format.pixel_size() {
+            Some(pixel) if crate::layout::is_legacy(desc.format) => {
+                let row_pitch = desc.width * pixel;
+                let size = match desc.dimension {
+                    TextureDimension::D1 => row_pitch as u64,
+                    TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
+                    TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
+                };
+                (row_pitch, size)
+            }
+            // Mip 0 of plane 0, one slice (Global Constraints, the size rule).
+            _ => crate::layout::mip0_layout(desc, 1),
         };
         let mut res = Self {
             logical: logical.clone(),
@@ -352,16 +392,14 @@ impl VulkanResource {
             res.attach_memory(req, HeapType::Default, heap, e)?;
             unsafe { d.bind_image_memory(image, res.memory, res.offset) }.map_err(|e| err(format!("unable to bind vulkan Image memory: {e}")))?;
         }
-        let view = unsafe {
-            d.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(view_type)
-                    .format(format)
-                    .subresource_range(range(format, 0, desc.slices).level_count(desc.mips.max(1))),
-                None,
-            )
-        }
+        // NV12: the default view is plane 0 as R8_UNORM (never bound: the core refuses binding
+        // the whole texture). Depth-stencil: the image's own format with DEPTH | STENCIL.
+        let (view_format, view_range) = if desc.format.is_planar() {
+            (vk::Format::R8_UNORM, range(format, 0, desc.slices).aspect_mask(vk::ImageAspectFlags::PLANE_0))
+        } else {
+            (format, range(format, 0, desc.slices).level_count(desc.mips.max(1)))
+        };
+        let view = unsafe { d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(view_range), None) }
         .map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
         res.kind = Kind::Image { image, view, extent, format };
         if desc.mips > 1 {
@@ -418,12 +456,8 @@ impl VulkanResource {
                     if dst_plane != crate::Plane::All {
                         return Err(Error::Unsupported("plane copies on this backend".into()));
                     }
-                    let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
+                    let region = buffer_image_copy(&dst.info.texture.unwrap(), dst_mip, src_offset, layers(*format, dst_slice, dst_mip))?;
                     transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(src_offset)
-                        .image_subresource(layers(*format, dst_slice, dst_mip))
-                        .image_extent(vk::Extent3D { width: w, height: h, depth });
                     d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
                     transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
@@ -431,12 +465,8 @@ impl VulkanResource {
                     if src_plane != crate::Plane::All {
                         return Err(Error::Unsupported("plane copies on this backend".into()));
                     }
-                    let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
+                    let region = buffer_image_copy(&self.info.texture.unwrap(), src_mip, dst_offset, layers(*format, src_slice, src_mip))?;
                     transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(dst_offset)
-                        .image_subresource(layers(*format, src_slice, src_mip))
-                        .image_extent(vk::Extent3D { width: w, height: h, depth });
                     d.cmd_copy_image_to_buffer(cmd, *image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *buffer, &[region]);
                     transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
@@ -521,16 +551,35 @@ pub(crate) fn color_range(base_layer: u32, layers: u32) -> vk::ImageSubresourceR
         .layer_count(layers)
 }
 
-/// Aspect of the images of `format` (depth formats: DEPTH).
+/// The full aspect of the images of `format`: DEPTH for depth formats, DEPTH | STENCIL for
+/// depth-stencil ones, COLOR for the rest (multi-planar NV12 included: barriers name the whole
+/// non-disjoint image, VUID-VkImageMemoryBarrier-image-01671).
 pub(crate) fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
     match format {
         vk::Format::D32_SFLOAT | vk::Format::D16_UNORM | vk::Format::X8_D24_UNORM_PACK32 => vk::ImageAspectFlags::DEPTH,
+        vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
         _ => vk::ImageAspectFlags::COLOR,
     }
 }
 
 pub(crate) fn range(format: vk::Format, base_layer: u32, layers: u32) -> vk::ImageSubresourceRange {
     color_range(base_layer, layers).aspect_mask(aspect(format))
+}
+
+/// The region of a buffer↔image copy of mip `mip` of a single-plane texture, in whole blocks:
+/// the buffer's rows are `row_pitch / block_size` blocks wide and `blocks_high` blocks high
+/// (in texels, as Vulkan counts them), the image extent is the mip's (a partial block at the
+/// edge). For 1×1 formats this is today's tightly packed `row_pitch / pixel_size`.
+fn buffer_image_copy(t: &TextureDesc, mip: u32, offset: u64, subresource: vk::ImageSubresourceLayers) -> Result<vk::BufferImageCopy> {
+    let l = crate::layout::plane_layout(t, mip, crate::Plane::All, 1)?;
+    let (bw, bh) = t.format.block_extent();
+    let [_, _, depth] = t.mip_extent(mip);
+    Ok(vk::BufferImageCopy::default()
+        .buffer_offset(offset)
+        .buffer_row_length(l.row_pitch / l.block_size * bw)
+        .buffer_image_height(l.blocks_high * bh)
+        .image_subresource(subresource)
+        .image_extent(vk::Extent3D { width: l.width, height: l.height, depth }))
 }
 
 fn layers(format: vk::Format, slice: u32, mip: u32) -> vk::ImageSubresourceLayers {

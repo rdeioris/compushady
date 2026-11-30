@@ -225,6 +225,12 @@ pub(crate) struct Logical {
     inflight: Mutex<Inflight>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub features: vk::PhysicalDeviceFeatures,
+    /// ASTC HDR textures (VK_EXT_texture_compression_astc_hdr, enabled when the device has it).
+    pub astc_hdr: bool,
+    /// The sampler Y′CbCr conversion feature (Vulkan 1.1), which NV12 images need.
+    pub ycbcr: bool,
+    #[allow(dead_code)] // read by the sampler task
+    pub max_anisotropy: f32,
     pub bindless: bool,
     pub swapchain: bool,
     /// Display buffers can be imported as DMA-BUFs (KMS presentation).
@@ -511,6 +517,28 @@ impl VulkanDevice {
             let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
             let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
             let mut rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
+            // ASTC HDR (spec §5.2). The instance asks for Vulkan 1.2, so the 1.3 core feature
+            // (VkPhysicalDeviceVulkan13Features) cannot be chained: only the extension enables it.
+            let astc_hdr = has(ash::ext::texture_compression_astc_hdr::NAME) && {
+                let mut a = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                a.texture_compression_astc_hdr != 0
+            };
+            if astc_hdr {
+                extensions.push(ash::ext::texture_compression_astc_hdr::NAME.as_ptr());
+            }
+            let mut astc_hdr_features = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default().texture_compression_astc_hdr(true);
+            // Sampler Y′CbCr conversion (Vulkan 1.1 core): NV12 images need it.
+            let vulkan11 = vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 1;
+            let ycbcr = vulkan11 && {
+                let mut y = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut y);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                y.sampler_ycbcr_conversion != 0
+            };
+            let mut ycbcr_features = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
+            let max_anisotropy = i.get_physical_device_properties(self.physical).limits.max_sampler_anisotropy;
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
@@ -530,8 +558,14 @@ impl VulkanDevice {
             if dynamic_rendering {
                 features2 = features2.push_next(&mut rendering_features);
             }
+            if astc_hdr {
+                features2 = features2.push_next(&mut astc_hdr_features);
+            }
+            if ycbcr {
+                features2 = features2.push_next(&mut ycbcr_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering {
+            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -574,6 +608,9 @@ impl VulkanDevice {
                 fence,
                 mem_props,
                 features,
+                astc_hdr,
+                ycbcr,
+                max_anisotropy,
                 bindless,
                 swapchain,
                 dmabuf_import,
@@ -636,6 +673,58 @@ impl Logical {
     /// Features of `format` with optimal tiling.
     pub fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
         unsafe { self.instance.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features
+    }
+
+    /// Spec §5.2: optimal-tiling features of the format (of its planes for NV12). A family
+    /// whose feature is not enabled reports nothing.
+    pub fn format_caps(&self, format: Format) -> FormatCaps {
+        let feature_on = match format {
+            f if f.is_bc() => self.features.texture_compression_bc != 0,
+            f if (0x1000..=0x1009).contains(&f.0) => self.features.texture_compression_etc2 != 0,
+            f if (0x1100..=0x1136).contains(&f.0) && f.0 % 4 == 2 => self.astc_hdr,
+            f if (0x1100..=0x1136).contains(&f.0) => self.features.texture_compression_astc_ldr != 0,
+            Format::NV12 => self.ycbcr,
+            _ => true,
+        };
+        let Some(vk) = format::vk_format(format).filter(|_| feature_on) else { return FormatCaps::default() };
+        // Staged (plan Tasks 7–18): NV12 waits for plane views and copies, depth-stencil for the
+        // stencil attachment.
+        if format.is_planar() || format.has_stencil() {
+            return FormatCaps::default();
+        }
+        let read_without_format = self.features.shader_storage_image_read_without_format != 0;
+        let caps_of = |f: vk::FormatFeatureFlags| FormatCaps {
+            sampled: f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            filterable: f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            storage: f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE),
+            storage_read_write: f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) && read_without_format,
+            render: f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT),
+            blend: f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND),
+            depth: f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT),
+            copy: f.contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST),
+        };
+        let own = self.format_features(vk);
+        if format.is_planar() {
+            // Sampled and written through R8 and R8G8 plane views: both must allow it, and the
+            // image must be creatable with MUTABLE_FORMAT | EXTENDED_USAGE for that usage.
+            let (y, uv) = (caps_of(self.format_features(vk::Format::R8_UNORM)), caps_of(self.format_features(vk::Format::R8G8_UNORM)));
+            let creatable = |usage| self.image_format_ok(vk, usage, vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE);
+            let copy = own.contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST);
+            let sampled = y.sampled && uv.sampled && creatable(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
+            let storage = y.storage && uv.storage && creatable(vk::ImageUsageFlags::STORAGE);
+            return FormatCaps { sampled, filterable: sampled && y.filterable && uv.filterable, storage, storage_read_write: storage && y.storage_read_write && uv.storage_read_write, copy: copy && sampled, ..Default::default() };
+        }
+        let mut caps = caps_of(own);
+        if format.is_depth() {
+            caps.storage = false;
+            caps.storage_read_write = false;
+        }
+        caps
+    }
+
+    /// `vkGetPhysicalDeviceImageFormatProperties` accepts a 2D optimal image of `format`.
+    pub fn image_format_ok(&self, format: vk::Format, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> bool {
+        unsafe { self.instance.instance.get_physical_device_image_format_properties(self.physical, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags) }.is_ok()
     }
 
     /// Record with `f` and submit without waiting; returns the timeline value signaled when the
@@ -1046,7 +1135,7 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(VulkanResource::new_texture(self.logical()?, desc, heap)?))
     }
     fn format_caps(&self, format: Format) -> FormatCaps {
-        crate::backend::legacy_caps(format)
+        self.logical().map_or(FormatCaps::default(), |l| l.format_caps(format))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         super::require_legacy_sampler(desc)?;
