@@ -527,6 +527,8 @@ pub unsafe extern "C" fn compushady_resource_copy_to(src: *const CompushadyResou
                 dst_slice: r.dst_slice,
                 src_mip: r.src_mip,
                 dst_mip: r.dst_mip,
+                src_plane: cs::Plane::All,
+                dst_plane: cs::Plane::All,
             },
             None => cs::CopyRegion::default(),
         };
@@ -933,6 +935,8 @@ pub unsafe extern "C" fn compushady_resource_copy_to_submit(src: *const Compusha
                 dst_slice: r.dst_slice,
                 src_mip: r.src_mip,
                 dst_mip: r.dst_mip,
+                src_plane: cs::Plane::All,
+                dst_plane: cs::Plane::All,
             },
             None => cs::CopyRegion::default(),
         };
@@ -2025,6 +2029,8 @@ fn copy_region(r: Option<&CompushadyCopyRegion>) -> cs::CopyRegion {
             dst_slice: r.dst_slice,
             src_mip: r.src_mip,
             dst_mip: r.dst_mip,
+            src_plane: cs::Plane::All,
+            dst_plane: cs::Plane::All,
         },
         None => cs::CopyRegion::default(),
     }

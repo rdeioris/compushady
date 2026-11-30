@@ -662,7 +662,8 @@ impl WgpuResource {
                 }
                 enc.copy_buffer_to_buffer(s, src_offset, t, dst_offset, size);
             }
-            (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
+            (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane }, Kind::Buffer { buffer, .. }, Kind::Texture { .. }) => {
+                debug_assert_eq!(dst_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
                 let extent = dst.extent(dst_mip);
                 enc.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
@@ -677,7 +678,8 @@ impl WgpuResource {
                     extent,
                 );
             }
-            (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
+            (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane }, Kind::Texture { .. }, Kind::Buffer { buffer, .. }) => {
+                debug_assert_eq!(src_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
                 let extent = self.extent(src_mip);
                 enc.copy_texture_to_buffer(
                     self.texel_copy(src_slice, src_mip),
@@ -693,10 +695,11 @@ impl WgpuResource {
                 );
             }
             (
-                ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
+                ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane },
                 Kind::Texture { texture: s, .. },
                 Kind::Texture { texture: t, .. },
             ) => {
+                debug_assert!(src_plane == crate::Plane::All && dst_plane == crate::Plane::All, "check_plane_copy refuses plane copies");
                 let is2d = |r: &WgpuResource| r.info.texture.is_some_and(|t| t.dimension == TextureDimension::D2);
                 let from = wgpu::TexelCopyTextureInfo {
                     texture: s,
@@ -1737,6 +1740,13 @@ impl RasterizerImpl for WgpuRasterizer {
 }
 
 impl DeviceImpl for WgpuDevice {
+    /// Plane copies (depth-stencil, NV12) come with this backend's format task: refuse them until then.
+    fn check_plane_copy(&self, _format: crate::Format, plane: crate::Plane, _into_texture: bool) -> Result<()> {
+        if plane != crate::Plane::All {
+            return Err(Error::Unsupported("plane copies on this backend".into()));
+        }
+        Ok(())
+    }
     fn backend(&self) -> BackendKind {
         BackendKind::Wgpu
     }

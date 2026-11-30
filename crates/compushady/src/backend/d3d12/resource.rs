@@ -564,7 +564,8 @@ impl D3d12Resource {
                 ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } => {
                     list.CopyBufferRegion(&dst.resource, dst_offset, &self.resource, src_offset, size);
                 }
-                ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip } => {
+                ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane } => {
+                    debug_assert_eq!(dst_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
                     let sub = dst.subresource(dst_slice, dst_mip);
                     let footprint = if sub == dst_slice && dst_mip == 0 { dst.footprint.Footprint } else { dst.subresource_footprint(sub).Footprint };
                     let src = D3D12_TEXTURE_COPY_LOCATION {
@@ -579,7 +580,8 @@ impl D3d12Resource {
                     };
                     list.CopyTextureRegion(&to, 0, 0, 0, &src, None);
                 }
-                ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip } => {
+                ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane } => {
+                    debug_assert_eq!(src_plane, crate::Plane::All, "check_plane_copy refuses plane copies");
                     let sub = self.subresource(src_slice, src_mip);
                     let footprint = if src_mip == 0 { self.footprint.Footprint } else { self.subresource_footprint(sub).Footprint };
                     let src = D3D12_TEXTURE_COPY_LOCATION {
@@ -594,7 +596,8 @@ impl D3d12Resource {
                     };
                     list.CopyTextureRegion(&to, 0, 0, 0, &src, None);
                 }
-                ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip } => {
+                ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane } => {
+                    debug_assert!(src_plane == crate::Plane::All && dst_plane == crate::Plane::All, "check_plane_copy refuses plane copies");
                     let from = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: weak(&self.resource),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,

@@ -226,7 +226,10 @@ impl MetalResource {
                         size as usize,
                     );
                 }
-                ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip } => {
+                ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane } => {
+                    if dst_plane != crate::Plane::All {
+                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    }
                     let [w, h, depth] = dst.info.texture.ok_or_else(missing)?.mip_extent(dst_mip);
                     let pitch = dst.info.mip_row_pitch(dst_mip, 1) as usize;
                     blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
@@ -241,7 +244,10 @@ impl MetalResource {
                         origin([0, 0, 0]),
                     );
                 }
-                ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip } => {
+                ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane } => {
+                    if src_plane != crate::Plane::All {
+                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    }
                     let [w, h, depth] = self.info.texture.ok_or_else(missing)?.mip_extent(src_mip);
                     let pitch = self.info.mip_row_pitch(src_mip, 1) as usize;
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
@@ -256,7 +262,10 @@ impl MetalResource {
                         pitch * h as usize,
                     );
                 }
-                ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip } => {
+                ResolvedCopy::TextureToTexture { src, dst: at, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane } => {
+                    if src_plane != crate::Plane::All || dst_plane != crate::Plane::All {
+                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    }
                     blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                         self.texture.as_ref().ok_or_else(missing)?,
                         src_slice as usize,

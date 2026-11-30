@@ -414,7 +414,10 @@ impl VulkanResource {
                 (ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset }, Kind::Buffer { buffer: s, .. }, Kind::Buffer { buffer: t, .. }) => {
                     d.cmd_copy_buffer(cmd, *s, *t, &[vk::BufferCopy { src_offset, dst_offset, size }]);
                 }
-                (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip }, Kind::Buffer { buffer, .. }, Kind::Image { image, format, .. }) => {
+                (ResolvedCopy::BufferToTexture { src_offset, dst_slice, dst_mip, dst_plane }, Kind::Buffer { buffer, .. }, Kind::Image { image, format, .. }) => {
+                    if dst_plane != crate::Plane::All {
+                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    }
                     let [w, h, depth] = dst.info.texture.unwrap().mip_extent(dst_mip);
                     transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                     let region = vk::BufferImageCopy::default()
@@ -424,7 +427,10 @@ impl VulkanResource {
                     d.cmd_copy_buffer_to_image(cmd, *buffer, *image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
                     transition(d, cmd, *image, *format, dst_slice, dst_mip, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
-                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip }, Kind::Image { image, format, .. }, Kind::Buffer { buffer, .. }) => {
+                (ResolvedCopy::TextureToBuffer { dst_offset, src_slice, src_mip, src_plane }, Kind::Image { image, format, .. }, Kind::Buffer { buffer, .. }) => {
+                    if src_plane != crate::Plane::All {
+                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    }
                     let [w, h, depth] = self.info.texture.unwrap().mip_extent(src_mip);
                     transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                     let region = vk::BufferImageCopy::default()
@@ -435,10 +441,13 @@ impl VulkanResource {
                     transition(d, cmd, *image, *format, src_slice, src_mip, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
                 }
                 (
-                    ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip },
+                    ResolvedCopy::TextureToTexture { src, dst: to, extent, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane },
                     Kind::Image { image: s, format: sf, .. },
                     Kind::Image { image: t, format: tf, .. },
                 ) => {
+                    if src_plane != crate::Plane::All || dst_plane != crate::Plane::All {
+                        return Err(Error::Unsupported("plane copies on this backend".into()));
+                    }
                     let same = s == t && src_slice == dst_slice && src_mip == dst_mip;
                     transition(d, cmd, *s, *sf, src_slice, src_mip, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                     if !same {

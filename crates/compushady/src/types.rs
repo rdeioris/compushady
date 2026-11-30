@@ -151,17 +151,25 @@ pub struct TextureDesc {
     pub sparse: bool,
     /// Mip levels (1: no mipmaps). Level `m` is `max(1, size >> m)` in each dimension.
     pub mips: u32,
+    /// Views may use another format of the texture's view family (spec §4.2): D3D12 creates
+    /// it typeless, Vulkan with MUTABLE_FORMAT, Metal with PixelFormatView. Not with depth or
+    /// planar formats.
+    pub mutable_format: bool,
 }
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1 }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1 }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1 }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false }
+    }
+    pub fn with_mutable_format(mut self, mutable_format: bool) -> Self {
+        self.mutable_format = mutable_format;
+        self
     }
     pub fn with_slices(mut self, slices: u32) -> Self {
         self.slices = slices;
@@ -222,6 +230,10 @@ pub struct CopyRegion {
     pub src_mip: u32,
     /// Mip level of a destination texture.
     pub dst_mip: u32,
+    /// The plane copied from a multi-plane texture (spec §3.4); `Plane::All` for single-plane
+    /// formats and buffers.
+    pub src_plane: crate::Plane,
+    pub dst_plane: crate::Plane,
 }
 
 /// A compiled shader ready for a backend.

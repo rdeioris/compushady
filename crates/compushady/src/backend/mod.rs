@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::Waker;
 
 use crate::types::*;
-use crate::{Result, copy::ResolvedCopy};
+use crate::{Format, Plane, Result, copy::ResolvedCopy};
 
 pub use crate::render_pass::{IndexFormat, Load, Rect, Viewport};
 
@@ -97,6 +97,11 @@ pub trait DeviceImpl: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn shader_binary_type(&self) -> ShaderBinaryType;
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
+    /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
+    /// texture). `into_texture`: the plane is the copy's destination.
+    fn check_plane_copy(&self, _format: Format, _plane: Plane, _into_texture: bool) -> Result<()> {
+        Ok(())
+    }
     fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>>;
@@ -383,23 +388,30 @@ impl ResourceInfo {
     pub fn mips(&self) -> u32 {
         self.texture.map_or(1, |t| t.mips.max(1))
     }
-    /// Row pitch of mip level `mip` in a buffer (for copies), rows aligned to `align` bytes
-    /// ([`ResourceImpl::row_alignment`]).
+    /// Row pitch of mip level `mip` (plane 0) in a buffer (for copies), rows of blocks aligned
+    /// to `align` bytes ([`ResourceImpl::row_alignment`]).
     pub fn mip_row_pitch(&self, mip: u32, align: u32) -> u32 {
         let Some(t) = self.texture else { return self.row_pitch };
-        if mip == 0 {
+        if mip == 0 && crate::layout::is_legacy(t.format) {
             return self.row_pitch;
         }
-        (t.mip_extent(mip)[0] * t.format.pixel_size().unwrap_or(4)).next_multiple_of(align.max(1))
+        crate::layout::plane_layout(&t, mip, crate::layout::plane0(t.format), align).map_or(0, |l| l.row_pitch)
     }
-    /// Bytes of mip level `mip` of one slice in a buffer (for copies).
+    /// Bytes of mip level `mip` (plane 0) of one slice in a buffer (for copies).
     pub fn mip_size(&self, mip: u32, align: u32) -> u64 {
         let Some(t) = self.texture else { return self.size };
-        if mip == 0 {
+        if mip == 0 && crate::layout::is_legacy(t.format) {
             return self.size;
         }
-        let [w, h, d] = t.mip_extent(mip);
-        crate::copy::size_by_pitch(self.mip_row_pitch(mip, align) as u64, w as u64, h as u64, d as u64, t.format.pixel_size().unwrap_or(4) as u64)
+        crate::layout::plane_layout(&t, mip, crate::layout::plane0(t.format), align).map_or(0, |l| l.size)
+    }
+    /// Planes of a texture (1 for buffers and single-plane formats).
+    pub fn planes(&self) -> u32 {
+        self.texture.map_or(1, |t| t.format.plane_count())
+    }
+    /// Subresources (mips · slices · planes): the tracker's per-subresource index range.
+    pub fn subresources(&self) -> u32 {
+        self.mips() * self.slices() * self.planes()
     }
 }
 

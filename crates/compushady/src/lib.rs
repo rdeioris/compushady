@@ -25,6 +25,7 @@ mod copy;
 mod error;
 mod fence;
 mod heap;
+mod layout;
 pub mod format;
 mod raster_state;
 mod rasterizer;
@@ -46,6 +47,7 @@ pub use copy::{ResolvedCopy, resolve_copy, size_by_pitch};
 pub use error::{Error, Result};
 pub use fence::{Fence, GpuFuture};
 pub use heap::{DescriptorHeap, DescriptorHeapDesc};
+pub use layout::SubresourceLayout;
 pub use format::{Format, Plane, PlaneInfo};
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
@@ -232,7 +234,7 @@ impl Device {
             return Err(Error::Buffer("zero size buffer".into()));
         }
         if let Some(format) = desc.format {
-            if format.pixel_size().is_none() {
+            if format.pixel_size().is_none() || format.has_stencil() {
                 return Err(Error::Buffer("invalid pixel format".into()));
             }
         }
@@ -267,9 +269,10 @@ impl Device {
         if desc.sparse && desc.mips > 1 {
             return Err(Error::Unsupported("sparse textures with mipmaps".into()));
         }
-        if desc.format.pixel_size().is_none() {
+        if desc.format.name().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
+        layout::check_texture(&desc)?;
         if let Some((h, _)) = heap {
             if h.heap_type() != HeapType::Default {
                 let msg = "Unsupported heap type".to_string();
@@ -613,7 +616,9 @@ impl Resource {
         self.inner.write(offset, data)
     }
 
-    /// Upload tightly packed rows into a buffer laid out with `pitch` bytes per row.
+    /// Upload tightly packed rows into a buffer laid out with `pitch` bytes per row. For a
+    /// block-compressed texture, `width`/`height` are in blocks and `bytes_per_pixel` is the
+    /// block size (see [`plane_layout`](Self::plane_layout)).
     pub fn upload2d(&self, data: &[u8], pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<()> {
         self.check_host_visible()?;
         for (dst, range) in copy::layout_2d(data, pitch, width, height, bytes_per_pixel, self.size()) {
@@ -689,7 +694,9 @@ impl Resource {
         self.inner.read(offset, &mut out[..n])
     }
 
-    /// Read rows laid out with `pitch` bytes into a tightly packed vector.
+    /// Read rows laid out with `pitch` bytes into a tightly packed vector. For a
+    /// block-compressed texture, `width`/`height` are in blocks and `bytes_per_pixel` is the
+    /// block size (see [`plane_layout`](Self::plane_layout)).
     pub fn readback2d(&self, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<Vec<u8>> {
         self.check_host_visible()?;
         if size_by_pitch(pitch as u64, width as u64, height as u64, 1, bytes_per_pixel as u64) > self.size() {
@@ -724,7 +731,17 @@ impl Resource {
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("mip views cannot be copied: copy the texture with src_mip/dst_mip".into()));
         }
-        resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)
+        let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
+        match resolved {
+            ResolvedCopy::BufferToTexture { dst_plane, .. } => self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true)?,
+            ResolvedCopy::TextureToBuffer { src_plane, .. } => self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false)?,
+            ResolvedCopy::TextureToTexture { src_plane, dst_plane, .. } => {
+                self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false)?;
+                self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true)?;
+            }
+            ResolvedCopy::BufferToBuffer { .. } => {}
+        }
+        Ok(resolved)
     }
 
     /// Queue a GPU copy without waiting: the returned [`Fence`] completes when it is done
@@ -755,6 +772,21 @@ impl Resource {
     /// Bytes of mip level `mip` (of one slice) when copied to a buffer.
     pub fn mip_size(&self, mip: u32) -> u64 {
         self.info().mip_size(mip, self.inner.row_alignment())
+    }
+
+    /// The layout of mip `mip` of `plane` in a buffer (spec §3.4): what `upload2d`,
+    /// `readback2d` and copies of a block-compressed or multi-plane texture work in. For
+    /// compressed formats `width`/`height` passed to `upload2d`/`readback2d` are
+    /// `blocks_wide`/`blocks_high` and `bytes_per_pixel` is `block_size`.
+    pub fn plane_layout(&self, mip: u32, plane: Plane) -> Result<SubresourceLayout> {
+        let t = self.info().texture.ok_or_else(|| Error::Value("plane layouts are of textures".into()))?;
+        let mut l = layout::plane_layout(&t, mip, plane, self.inner.row_alignment())?;
+        if mip == 0 && layout::is_legacy(t.format) {
+            // the backend's mip 0 layout (wgpu pads the size)
+            l.row_pitch = self.info().row_pitch;
+            l.size = self.info().size;
+        }
+        Ok(l)
     }
 
     /// A view of mip level `mip` of this texture, to bind as an SRV, UAV or render target
