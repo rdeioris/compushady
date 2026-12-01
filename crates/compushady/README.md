@@ -57,7 +57,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Bindless, `DescriptorHeap` | ✅ | ✅ | ✅ | ❌ |
-| 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`) | ✅ | ✅ (`SHADER_F16`) |
+| 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
@@ -263,6 +263,12 @@ let shader = shaders::hlsl_with(
 
 `IncludeDir` resolves includes from a directory instead. `name` is the main file's name in error
 messages (includes resolve relative to it), and it makes DXC's `#line` and `__FILE__` use it.
+
+`spirv_env` picks the SPIR-V target, for SPIR-V and for what is made from it (MSL, the Metal ray
+tracing emulation); DXIL ignores it. Without it, compushady picks Vulkan 1.2 for ray queries,
+also scanning the includes DXC loaded: a ray query only in an include (a shared header
+declaring the scene's TLAS, say) makes it compile the shader twice. Set
+`spirv_env(SpirvEnv::Vulkan1_2)` on such shaders to skip the scan and the second compile.
 
 A shader that fails to compile gives `Error::Shader { .. }`: match it to read `diagnostics`, a list of
 `Diagnostic` with file, line, column, severity and message. `Error::Compiler` now only means DXC

@@ -64,7 +64,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
-| 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`) | ✅ | ✅ (`SHADER_F16`) |
+| 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 When a device lacks a feature, compushady raises an error that names the missing feature. It
@@ -551,7 +551,10 @@ Every compiler returns a `ShaderBlob` (a `bytes` subclass) for the current backe
   * `hlsl_version`: DXC's `-HV` (0 is its default); `optimization`: 0 to 3 (default 3).
   * `enable_16bit_types`: `float16_t` and friends (needs a device with 16-bit shader support).
   * `debug_info`, `warnings_as_errors`, `row_major`: the matching DXC flags.
-  * `spirv_env`: `"vulkan1.1"`, `"vulkan1.2"` or `"vulkan1.3"` (SPIR-V backends only).
+  * `spirv_env`: `"vulkan1.1"`, `"vulkan1.2"` or `"vulkan1.3"`: the SPIR-V target, also used for
+    Metal (MSL and the ray tracing emulation go through SPIR-V); ignored for DXIL. Without it,
+    shaders using ray queries get Vulkan 1.2, found by also scanning the includes, which can
+    cost a second compile; an explicit `spirv_env` skips that.
 
   A compile error raises `compushady.ShaderError`, a `ValueError` with `.diagnostics`: a list of
   `Diagnostic(file, line, column, severity, message)`, where severity is `"error"`, `"warning"`

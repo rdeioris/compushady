@@ -21,6 +21,8 @@
 //! preprocessor defines, an `#include` resolver, the main file's name for diagnostics, and DXC
 //! flags (HLSL version, 16-bit types, optimisation, debug info, warnings as errors, row-major
 //! matrices, SPIR-V target). `CompileOptions::default()` is exactly the compile without options.
+//! Without a SPIR-V target, ray queries get Vulkan 1.2, found by also scanning the includes DXC
+//! loaded (possibly compiling twice); an explicit `spirv_env` skips the scan and the second compile.
 
 #[cfg(feature = "dxc")]
 pub mod dxc;

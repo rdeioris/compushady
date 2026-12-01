@@ -270,3 +270,9 @@ Nothing changes in the backends except §3.4's capability and device-creation fe
 - A failed Metal library compile is now `Error::Shader` (was `Error::Value`; C code 12, Python `ShaderError`, which is still a `ValueError`).
 - Metal ray-tracing library blobs refuse a source starting with the option marker line and a profile containing a newline (`Error::Value`).
 - C and Python don't expose `Capabilities`; a 16-bit shader on a device without support fails at pipeline creation with an unsupported error.
+- Metal ray tracing libraries need HLSL 2021 or later: the emulation compushady generates uses templates. A `lib_` compile for MSL with `hlsl_version` 1..2020 is refused with `Error::Unsupported` when it is compiled (and a hand-made blob carrying one when the RayTracer is created); the version is not raised silently. D3D12 and Vulkan compile such libraries as before.
+- SPIR-V `debug_info` uses SPV_KHR_non_semantic_info. The instance asks for Vulkan 1.2, so the extension is never core for compushady: the Vulkan backend enables VK_KHR_shader_non_semantic_info wherever the device advertises it. A device without it gets the validation error (VUID-VkShaderModuleCreateInfo-pCode-08742); such pipelines are not refused.
+- `CompushadyCompileOptions` has no size or version field: appending a field later breaks the ABI until the C API gets one.
+- A `-fspv-target-env=` in the raw `dxc::compile_with_options` `extra_args` wins over `options.spirv_env`, and the SPIR-V debug flags follow it.
+- An include that exists but isn't UTF-8 (an `IncludeDir` file, or C include-callback text) resolves to an `#error` line saying so, so the compile fails at the include with that message instead of "file not found".
+- wgpu (naga's SPIR-V front end) takes neither SPIR-V debug info (`OpLine`) nor 16-bit stage IO (StorageInputOutput16): such pipelines fail on wgpu with `Error::Value` ("unable to parse SPIR-V for wgpu").
