@@ -749,7 +749,8 @@ raytracer.dispatch_rays(output.width, output.height, 1)
 
 Create a structure from descriptions, then build, rebuild or refit it in a `CommandList`. Builds of
 different structures need no barrier between them. Scratch memory comes from a per-device pool, at
-most `COMPUSHADY_SCRATCH_CAP` bytes per list (256 MiB by default).
+about `COMPUSHADY_SCRATCH_CAP` bytes per list (256 MiB by default; past it the scratch is
+reused, and a single build larger than the cap gets its own).
 
 ```py
 blas = BLAS(descs=[GeometryDesc.triangles(1024, VERTEX_F16X4, INDEX_U16, 3072)], allow_update=True)
@@ -769,7 +770,13 @@ lst.build_blas(blas, [TriangleGeometry(vb, 1024, 8, index_buffer=ib, index_count
 * `INDEX_NONE` (2) in a `GeometryDesc` means no index buffer; `INDEX_U16` and `INDEX_U32` keep their
   values (0 and 1).
 * Geometry is opaque unless `GeometryDesc` is made with `opaque=False`; instance flags
-  (`INSTANCE_FORCE_OPAQUE`, `INSTANCE_FORCE_NON_OPAQUE`) override it.
+  (`INSTANCE_FORCE_OPAQUE`, `INSTANCE_FORCE_NON_OPAQUE`) override it. The `create_blas` shorthand
+  and `BLAS(aabbs=)` make boxes non-opaque instead.
+* On Metal, the BLASes a TLAS references are made resident from the TLAS's BLAS set as known when
+  the using draw or dispatch is recorded. If a build in another list changes which BLASes the TLAS
+  references, record the using list after that build has been submitted (updates and rebuilds
+  with the same BLASes are unaffected). Apple silicon tolerates the difference; other Metal GPUs
+  may not.
 * Metal refuses vertex and AABB offsets that are not multiples of their stride, and Vulkan refuses
   an `index_offset` above 2**32 - 1.
 * Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`) in

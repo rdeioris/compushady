@@ -223,8 +223,9 @@ and `compushady_device_submit`) and JavaScript (`CommandList`) APIs have the sam
 `create_blas` and `create_tlas` build a structure at once. To build, rebuild or refit one inside
 a command list, create it from a description and record the build. Builds of different
 structures need no barrier between them: compushady batches the independent BLAS builds, and
-takes scratch memory from a per-device pool, at most `COMPUSHADY_SCRATCH_CAP` bytes per list
-(256 MiB by default; past it the scratch is reused).
+takes scratch memory from a per-device pool, about `COMPUSHADY_SCRATCH_CAP` bytes per list
+(256 MiB by default; past it the scratch is reused, and a single build larger than the cap gets
+its own).
 
 ```rust,ignore
 let blas = device.create_blas_with(&BlasDesc {
@@ -255,7 +256,13 @@ device.submit(list)?.wait()?;
   masks and hit groups may change). For a BLAS it must also keep the geometry's topology and
   the index contents: only vertex positions and AABB bounds change. Breaking that gives
   undefined results on D3D12 and Vulkan, not an error.
-* Geometry is opaque unless `GeometryFlags::opaque` is false; instance flags override it.
+* Geometry is opaque unless `GeometryFlags::opaque` is false; instance flags override it. The
+  `create_blas` shorthand makes boxes non-opaque instead.
+* On Metal, the BLASes a TLAS references are made resident from the TLAS's BLAS set as known when
+  the using draw or dispatch is recorded. If a build in another list changes which BLASes the TLAS
+  references, record the using list after that build has been submitted (updates and rebuilds
+  with the same BLASes are unaffected). Apple silicon tolerates the difference; other Metal GPUs
+  may not.
 * Offsets: Metal refuses vertex and AABB offsets that are not multiples of their stride, and
   Vulkan refuses an `index_offset` above `u32::MAX`.
 * Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`)
