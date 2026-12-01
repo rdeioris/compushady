@@ -155,7 +155,33 @@ fn indirect(r: &dyn ResourceImpl) -> Result<&wgpu::Buffer> {
     as_wgpu(r)?.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))
 }
 
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::WgpuTimestamps> {
+    q.as_any().downcast_ref::<super::WgpuTimestamps>().ok_or_else(|| Error::Value("Expected wgpu timestamps".into()))
+}
+
 impl CommandListImpl for WgpuCommandList {
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        let t = timestamps(q)?;
+        self.encoder()?.write_timestamp(&t.set, index);
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let t = timestamps(q)?;
+        let dst = as_wgpu(dst)?.buffer().ok_or_else(|| Error::Value("resolve_timestamps writes into a Buffer".into()))?.clone();
+        let enc = self.encoder()?;
+        for run in runs {
+            let size = 8 * (run.slots.end - run.slots.start) as u64;
+            if run.written {
+                enc.resolve_query_set(&t.set, run.slots.clone(), &t.resolve, 0);
+                enc.copy_buffer_to_buffer(&t.resolve, 0, &dst, run.offset, size);
+            } else {
+                enc.clear_buffer(&dst, run.offset, Some(size));
+            }
+        }
+        Ok(())
+    }
+
     fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
         // In a render pass, on the pass; a marker on the open compute pass; else on the encoder
         // (ending the compute pass: a group cannot span a pass edge).

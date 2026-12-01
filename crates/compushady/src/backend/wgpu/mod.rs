@@ -142,7 +142,9 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::RG11B10UFLOAT_RENDERABLE
         | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
         | wgpu::Features::DEPTH32FLOAT_STENCIL8
-        | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER;
+        | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+        | wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -753,7 +755,7 @@ impl WgpuResource {
     }
 
     /// The buffer of a buffer resource.
-    fn buffer(&self) -> Option<&wgpu::Buffer> {
+    pub(crate) fn buffer(&self) -> Option<&wgpu::Buffer> {
         match &self.kind {
             Kind::Buffer { buffer, .. } => Some(buffer),
             Kind::Texture { .. } => None,
@@ -1053,6 +1055,20 @@ impl Future for MapRead {
                 Poll::Ready(Ok(out))
             }
         }
+    }
+}
+
+/// A timestamp query set with the buffer its runs resolve into.
+pub(crate) struct WgpuTimestamps {
+    pub(crate) set: wgpu::QuerySet,
+    /// `resolve_query_set` needs a QUERY_RESOLVE buffer at a 256-byte-aligned offset: runs resolve
+    /// here at offset 0, then copy to the destination (Q16).
+    pub(crate) resolve: wgpu::Buffer,
+}
+
+impl super::TimestampsImpl for WgpuTimestamps {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -1915,6 +1931,8 @@ impl DeviceImpl for WgpuDevice {
             dual_source_blending: self.adapter.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             // Requested at device creation whenever the adapter has it (`wanted`).
             shader_16bit: self.adapter.features().contains(wgpu::Features::SHADER_F16),
+            // Both are requested at device creation (`wanted`); browsers lack the second (Q16).
+            timestamps: self.adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             ..Default::default()
         }
     }
@@ -2008,6 +2026,17 @@ impl DeviceImpl for WgpuDevice {
     }
     fn debug_messages(&self) -> Vec<String> {
         self.gpu().map(|g| std::mem::take(&mut *g.errors.lock().unwrap())).unwrap_or_default()
+    }
+    fn timestamp_period_ns(&self) -> f64 {
+        self.gpu().map_or(0.0, |g| g.queue.get_timestamp_period() as f64)
+    }
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
+        let gpu = self.gpu()?;
+        let set = gpu.checked(|| gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count }))?;
+        let resolve = gpu.checked(|| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 8 * count as u64, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false })
+        })?;
+        Ok(Arc::new(WgpuTimestamps { set, resolve }))
     }
     fn lost_reason(&self) -> Option<String> {
         self.gpu.get()?.as_ref().ok()?.lost.lock().unwrap().clone()
