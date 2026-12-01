@@ -63,7 +63,8 @@ pub(crate) fn normalize_include_path(path: &str) -> String {
 /// Clang-style output (DXC, the Metal compiler): `file:line:col: severity: message` lines become
 /// diagnostics; source excerpts and caret lines are dropped (they stay in the full message).
 /// `In file included from file:line:` lines become notes placed after the diagnostic they
-/// introduce, so the first diagnostic is always the real error.
+/// introduce. The first error, with the notes that follow it, is moved to the front (the rest
+/// keep their order), so the first diagnostic is always the real error when there is one.
 #[cfg_attr(not(feature = "dxc"), allow(dead_code))]
 pub(crate) fn parse_clang(output: &str, map_file: &dyn Fn(&str) -> String) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -89,6 +90,10 @@ pub(crate) fn parse_clang(output: &str, map_file: &dyn Fn(&str) -> String) -> Ve
         }
     }
     out.append(&mut chain);
+    if let Some(first) = out.iter().position(|d| d.severity == Severity::Error) {
+        let end = out[first + 1..].iter().position(|d| d.severity != Severity::Note).map_or(out.len(), |n| first + 1 + n);
+        out[..end].rotate_right(end - first);
+    }
     out
 }
 
@@ -177,8 +182,40 @@ mod tests {
     #[test]
     fn lines_without_a_location() {
         let d = parse("error: validation errors\nsomething else\nfile.hlsl:4: warning: no column\n");
-        assert_eq!(d[0], Diagnostic { file: None, line: 0, column: 0, severity: Severity::Error, message: "validation errors".into() });
+        assert_eq!(d.len(), 2, "{d:#?}");
+        assert_eq!(d[0],Diagnostic { file: None, line: 0, column: 0, severity: Severity::Error, message: "validation errors".into() });
         assert_eq!((d[1].file.as_deref(), d[1].line, d[1].column), (Some("file.hlsl"), 4, 0));
+    }
+
+    #[test]
+    fn drive_letter_paths_without_a_column() {
+        let d = parse("C:\\x.hlsl:4: warning: no column\n");
+        assert_eq!(d, vec![Diagnostic { file: Some("C:/x.hlsl".into()), line: 4, column: 0, severity: Severity::Warning, message: "no column".into() }]);
+    }
+
+    #[test]
+    fn the_first_error_leads() {
+        let d = parse("a.hlsl:1:2: warning: first\nIn file included from a.hlsl:5:\nb.hlsl:3:4: error: real\nb.hlsl:6:1: note: see this\nb.hlsl:7:1: warning: later\nb.hlsl:8:1: error: second\n");
+        assert_eq!(d.iter().map(|d| (d.line, d.severity)).collect::<Vec<_>>(), vec![
+            (3, Severity::Error),
+            (5, Severity::Note),
+            (6, Severity::Note),
+            (1, Severity::Warning),
+            (7, Severity::Warning),
+            (8, Severity::Error),
+        ]);
+        assert_eq!(d[0].message, "real");
+        // Without an error the order is the output's.
+        let d = parse("a.hlsl:1:2: warning: one\na.hlsl:2:2: note: two\n");
+        assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn remarks_and_continuations_stay_in_the_message_only() {
+        let out = "a.hlsl:1:1: remark: loop unrolled\na.hlsl:2:3: error: first line of a message\n    that continues here\n";
+        let Error::Shader { message, diagnostics } = shader_error(out, parse(out)) else { panic!() };
+        assert_eq!(diagnostics, vec![Diagnostic { file: Some("a.hlsl".into()), line: 2, column: 3, severity: Severity::Error, message: "first line of a message".into() }]);
+        assert!(message.contains("remark: loop unrolled") && message.contains("that continues here"), "{message}");
     }
 
     #[test]
@@ -186,6 +223,10 @@ mod tests {
         let Error::Shader { message, diagnostics } = msl_error("Compilation failed: \n\nprogram_source:3:5: error: use of undeclared identifier 'x'\n    x = 1;\n    ^\n".into()) else { panic!() };
         assert!(message.starts_with("Compilation failed"));
         assert_eq!((diagnostics[0].file.as_deref(), diagnostics[0].line, diagnostics[0].column), (Some("<msl>"), 3, 5));
+        // As the Metal backend builds it (backend/metal/compute.rs).
+        let Error::Shader { message, diagnostics } = msl_error("unable to compile MSL: Compilation failed: \n\nprogram_source:3:5: error: use of undeclared identifier 'x'\n    x = 1;\n    ^\n".into()) else { panic!() };
+        assert!(message.starts_with("unable to compile MSL: Compilation failed"));
+        assert_eq!(diagnostics, vec![Diagnostic { file: Some("<msl>".into()), line: 3, column: 5, severity: Severity::Error, message: "use of undeclared identifier 'x'".into() }]);
     }
 
     #[test]
