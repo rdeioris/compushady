@@ -109,3 +109,27 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         assert_eq!(device.debug_breadcrumb_kind(), kind, "{:?}", device.backend());
     }
 }
+
+/// With VK_AMD_buffer_marker the marker buffer can be read on a live device (Q20): after a list
+/// completes, its last event is reached.
+#[test]
+fn amd_markers_reach_the_last_event() {
+    for device in breadcrumb_devices() {
+        if device.debug_breadcrumb_kind() != "amd-buffer-marker" {
+            println!("skipped: {:?} records {}", device.backend(), device.debug_breadcrumb_kind());
+            continue;
+        }
+        let mut list = device.create_command_list().unwrap();
+        list.set_label("markers");
+        list.push_group("frame");
+        list.push_group("shadows");
+        list.pop_group().unwrap();
+        list.marker("end of frame");
+        list.pop_group().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let r = device.debug_breadcrumb_report().unwrap();
+        assert_eq!(r.list, "markers");
+        assert!(r.open_groups.is_empty(), "{r:?}");
+        assert_eq!(r.last_completed.as_deref(), Some("frame"), "{r:?}");
+    }
+}
