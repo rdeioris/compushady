@@ -1528,7 +1528,10 @@ def _parse_reflection(text):
 
 
 def reflect(shader):
-    """``{name: (class, slot)}`` of a shader compiled by ``compushady.shaders`` or of SPIR-V."""
+    """``{name: (class, slot)}`` of a shader compiled by ``compushady.shaders`` or of SPIR-V.
+
+    An HLSL shader is compiled again for its reflection, with the options it was compiled
+    with: an ``includes`` callable is called again."""
     source = getattr(shader, "_source", None)
     if source is not None:
         kind = source[0]
@@ -1578,12 +1581,16 @@ def _options_struct(defines=None, include_dirs=None, includes=None, name=None, h
                     optimization=3, debug_info=False, warnings_as_errors=False, row_major=False, spirv_env=None):
     """``(struct, keepalive)`` for compushady_*_with, or ``(None, None)`` when every option is the
     default (then the plain functions run, exactly as before)."""
-    if optimization not in (0, 1, 2, 3):
+    if isinstance(optimization, bool) or not isinstance(optimization, int) or optimization not in (0, 1, 2, 3):
         raise ValueError("optimization must be 0, 1, 2 or 3, got {0!r}".format(optimization))
-    if spirv_env not in _SPIRV_ENVS:
+    if not (spirv_env is None or isinstance(spirv_env, str)) or spirv_env not in _SPIRV_ENVS:
         raise ValueError("spirv_env must be None, 'vulkan1.1', 'vulkan1.2' or 'vulkan1.3', got {0!r}".format(spirv_env))
+    if isinstance(hlsl_version, bool) or not isinstance(hlsl_version, int) or not 0 <= hlsl_version <= 0xFFFFFFFF:
+        raise ValueError("hlsl_version must be 0 (DXC's default) or a year such as 2021, got {0!r}".format(hlsl_version))
     if includes is not None and not (isinstance(includes, dict) or callable(includes)):
         raise ValueError("includes must be a dict {path: text} or a callable path -> text or None")
+    if isinstance(includes, dict) and not all(isinstance(p, str) and isinstance(t, str) for p, t in includes.items()):
+        raise ValueError("includes must map str paths to str texts")
     if (not defines and not include_dirs and includes is None and name is None and not hlsl_version and not enable_16bit_types
             and optimization == 3 and not debug_info and not warnings_as_errors and not row_major and spirv_env is None):
         return None, None
@@ -1600,7 +1607,7 @@ def _options_struct(defines=None, include_dirs=None, includes=None, name=None, h
     if isinstance(include_dirs, (str, bytes, os.PathLike)):
         include_dirs = [include_dirs]
     if include_dirs:
-        dirs = (_cstr * len(include_dirs))(*[os.fsencode(d) if isinstance(d, bytes) else os.fspath(d).encode("utf8") for d in include_dirs])
+        dirs = (_cstr * len(include_dirs))(*[d if isinstance(d, bytes) else os.fspath(d).encode("utf8") for d in include_dirs])
         keep.append(dirs)
         options.include_dirs, options.include_dirs_count = dirs, len(include_dirs)
     if isinstance(includes, dict):

@@ -13,7 +13,8 @@ def compile(source, entry_point="main", target=None, target_type=0, *, defines=N
     ``defines`` is a dict or a list of pairs (None or "" defines the name without a value);
     ``includes`` is a dict ``{path: text}`` or a callable ``path -> text or None``;
     ``include_dirs`` are tried in order after it; ``name`` is the main file's name in error
-    messages (includes resolve relative to it). ``optimization`` is 0..3, ``spirv_env`` one of
+    messages (includes resolve relative to it). An ``includes`` callable is called again when the
+    shader is reflected (it is compiled again then). ``optimization`` is 0..3, ``spirv_env`` one of
     "vulkan1.1", "vulkan1.2", "vulkan1.3". Errors raise ``compushady.ShaderError``."""
     if target is None:
         target = "lib_6_3" if target_type == 1 else "cs_6_0"

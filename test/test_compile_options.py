@@ -5,12 +5,16 @@ import sys
 import tempfile
 import unittest
 
-from compushady import HEAP_READBACK, Buffer, Compute, ShaderError
-from compushady._native import reflect
+from compushady import HEAP_READBACK, HEAP_UPLOAD, SHADER_BINARY_TYPE_SPIRV, Buffer, Compute, ShaderError
+from compushady._native import compile_hlsl, reflect
 from compushady.shaders import hlsl, wgsl
+import compushady
 import compushady.config
 
 compushady.config.set_debug(True)
+
+# OpCapability Float16, as SPIR-V words.
+OP_CAPABILITY_FLOAT16 = struct.pack("<II", (2 << 16) | 17, 9)
 
 VALUE_SHADER = """RWStructuredBuffer<uint> output : register(u0);
 [numthreads(1, 1, 1)]
@@ -94,7 +98,8 @@ class CompileOptionsTests(unittest.TestCase):
 
         with self.assertRaises(ShaderError) as ctx:
             hlsl.compile(INCLUDING, includes=resolve)
-        self.assertEqual(ctx.exception.diagnostics[0].severity, "error")
+        d = ctx.exception.diagnostics[0]
+        self.assertEqual((d.file, d.line, d.severity), ("<source>", 1, "error"))
 
     def test_include_dirs(self):
         with tempfile.TemporaryDirectory() as root:
@@ -171,10 +176,76 @@ void main()
         self.assertNotIn("extra", reflect(hlsl.compile(EXTRA_SHADER)))
 
     def test_bad_options(self):
-        with self.assertRaises(ValueError):
-            hlsl.compile(VALUE_SHADER, defines={"VALUE": 1}, optimization=7)
-        with self.assertRaises(ValueError):
-            hlsl.compile(VALUE_SHADER, defines={"VALUE": 1}, spirv_env="vulkan9")
+        bad = [
+            dict(optimization=7),
+            dict(optimization=True),
+            dict(optimization=2.0),
+            dict(spirv_env="vulkan9"),
+            dict(spirv_env=["vulkan1.2"]),
+            dict(spirv_env={}),
+            dict(hlsl_version=-1),
+            dict(hlsl_version="2021"),
+            dict(includes={"a.hlsl": b"uint A() { return 2; }"}),
+            dict(includes={"a.hlsl": None}),
+            dict(includes={1: "uint A() { return 2; }"}),
+        ]
+        for options in bad:
+            with self.assertRaises(ValueError, msg=repr(options)):
+                hlsl.compile(VALUE_SHADER, defines={"VALUE": 1}, **options)
+
+    # Each tail field of the C options struct with an effect of its own: a guard against the
+    # ctypes declaration drifting from the C one.
+    def test_hlsl_version(self):
+        source = "template<typename T> T twice(T x) { return x * 2; }\nRWStructuredBuffer<uint> output : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { output[0] = twice(21u); }\n"
+        self.assertEqual(run(hlsl.compile(source, hlsl_version=2021)), 42)
+        with self.assertRaises(ShaderError) as ctx:
+            hlsl.compile(source, hlsl_version=2018)
+        self.assertEqual(ctx.exception.diagnostics[0].line, 1)
+
+    def test_enable_16bit_types(self):
+        source = "struct Half2 { float16_t2 v; };\nRWStructuredBuffer<Half2> output : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { output[0].v = float16_t2(0.5, 1.5); }\n"
+        with self.assertRaises(ShaderError):
+            compile_hlsl(source, "main", SHADER_BINARY_TYPE_SPIRV, "cs_6_2")
+        spirv = compile_hlsl(source, "main", SHADER_BINARY_TYPE_SPIRV, "cs_6_2", dict(enable_16bit_types=True))
+        self.assertIn(OP_CAPABILITY_FLOAT16, bytes(spirv))
+        try:
+            value = run(hlsl.compile(source, target="cs_6_2", enable_16bit_types=True))
+        except NotImplementedError as e:
+            self.skipTest("no 16-bit shader types: {0}".format(e))
+        # f16 0.5 = 0x3800, 1.5 = 0x3E00
+        self.assertEqual(value, 0x3E003800)
+
+    def test_debug_info(self):
+        # SPIR-V for Vulkan 1.2 carries the extended debug info only with debug_info.
+        plain = compile_hlsl(VALUE_SHADER, "main", SHADER_BINARY_TYPE_SPIRV, "cs_6_0", dict(defines={"VALUE": 1}, spirv_env="vulkan1.2"))
+        debug = compile_hlsl(VALUE_SHADER, "main", SHADER_BINARY_TYPE_SPIRV, "cs_6_0", dict(defines={"VALUE": 1}, spirv_env="vulkan1.2", debug_info=True))
+        self.assertNotIn(b"NonSemantic.Shader.DebugInfo", bytes(plain))
+        self.assertIn(b"NonSemantic.Shader.DebugInfo", bytes(debug))
+        if compushady.get_backend().name == "wgpu":
+            self.skipTest("naga's SPIR-V front end does not take SPIR-V debug info")
+        self.assertEqual(run(hlsl.compile(VALUE_SHADER, defines={"VALUE": 7}, debug_info=True)), 7)
+
+    def test_row_major(self):
+        # The constant holds 0..15; mul(m, (1, 0, 0, 0)) is the matrix's first column.
+        source = "cbuffer Params : register(b0) { float4x4 m; };\nRWStructuredBuffer<float4> output : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { output[0] = mul(m, float4(1, 0, 0, 0)); }\n"
+        params = Buffer(256, HEAP_UPLOAD)
+        params.upload(struct.pack("16f", *range(16)))
+
+        def first_column(shader):
+            out = Buffer(16, stride=16)
+            readback = Buffer(16, HEAP_READBACK)
+            Compute(shader, cbv=[params], uav=[out]).dispatch(1, 1, 1)
+            out.copy_to(readback)
+            return struct.unpack("4f", readback.readback())
+
+        self.assertEqual(first_column(hlsl.compile(source)), (0, 1, 2, 3))
+        self.assertEqual(first_column(hlsl.compile(source, row_major=True)), (0, 4, 8, 12))
+
+    def test_spirv_env(self):
+        # The SPIR-V header's version word: 1.3 for Vulkan 1.1, 1.5 for 1.2, 1.6 for 1.3.
+        for env, version in (("vulkan1.1", 0x10300), ("vulkan1.2", 0x10500), ("vulkan1.3", 0x10600)):
+            spirv = compile_hlsl(VALUE_SHADER, "main", SHADER_BINARY_TYPE_SPIRV, "cs_6_0", dict(defines={"VALUE": 1}, spirv_env=env))
+            self.assertEqual(struct.unpack_from("<I", bytes(spirv), 4)[0], version, env)
 
     def test_missing_dxc(self):
         # DXC is loaded once per process: try the missing library in a fresh interpreter.
