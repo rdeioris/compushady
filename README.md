@@ -361,7 +361,7 @@ staging.copy_to(texture, dst_mip=1)
 
 `get_mip_row_pitch(mip)` and `get_mip_size(mip)` give each level's layout in a buffer. You can
 generate a mip chain with a compute shader that reads `texture.mip_view(i)` and writes
-`texture.mip_view(i + 1)`. Both return 0 for a mip the texture doesn't have.
+`texture.mip_view(i + 1)`. Both raise `ValueError` for a mip the texture doesn't have.
 
 `texture.view(...)` binds part of a texture: a mip range, a slice range, one plane of a
 depth-stencil or NV12 texture, or the texture in another format of its family (create it with

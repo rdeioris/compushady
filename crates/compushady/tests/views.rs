@@ -525,6 +525,9 @@ fn validation_is_clean() {
             c.depth && c.sampled
         });
         let ds = ds.map(|f| device.create_texture(TextureDesc::d2(4, 4, f)).unwrap());
+        if ds.is_none() {
+            println!("skipped: {b:?}: no depth-stencil format");
+        }
         if let Some(ds) = &ds {
             list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: ds, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7) }) }).unwrap();
             list.end_render().unwrap();
