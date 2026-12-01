@@ -32,7 +32,8 @@ pub struct CompileOptions {
     /// SPIR-V target is Vulkan 1.2 or later. MSL and GLSL output carry none. The extended SPIR-V
     /// debug info uses SPV_KHR_non_semantic_info: the Vulkan backend enables
     /// VK_KHR_shader_non_semantic_info wherever the device has it; on a device without it,
-    /// validation layers flag such pipelines.
+    /// validation layers flag such pipelines. The wgpu backend can't use SPIR-V with debug info
+    /// (naga's SPIR-V front end refuses its `OpLine`s): pipelines from such shaders fail there.
     pub debug_info: bool,
     /// `-WX`.
     pub warnings_as_errors: bool,
