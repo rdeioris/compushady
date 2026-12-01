@@ -822,7 +822,7 @@ void raygen()
             max_payload_size: 4,
             max_attribute_size: 4,
             max_recursion: 1,
-            bindings: crate::backend::ComputeDescImpl { cbv: &[], srv: &[], uav: &[], samplers: &[], push_size: 0, bindless: 0, heap: None },
+            bindings: crate::backend::ComputeDescImpl { cbv: &[], srv: &[], uav: &[], samplers: &[], registers: None, push_size: 0, bindless: 0, heap: None },
         }
     }
 

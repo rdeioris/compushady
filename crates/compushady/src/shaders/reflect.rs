@@ -20,6 +20,14 @@ pub struct Reflection {
     pub bindings: Vec<ShaderBinding>,
 }
 
+/// Resources (and samplers) by slot with the holes left by dropped resources as `None`.
+pub(crate) struct ResolvedSlots<'a> {
+    pub cbv: Vec<Option<&'a Resource>>,
+    pub srv: Vec<Option<&'a Resource>>,
+    pub uav: Vec<Option<&'a Resource>>,
+    pub samplers: Vec<Option<&'a Sampler>>,
+}
+
 /// Resources (and samplers) by slot, from named bindings ([`Reflection::resolve`]).
 #[derive(Default)]
 pub struct ResolvedBindings<'a> {
@@ -77,8 +85,33 @@ impl Reflection {
 
     /// Resources and samplers ordered by slot from `(name, resource)` and `(name, sampler)`
     /// pairs. Every name must be a resource of the shader (of the right kind), and every slot
-    /// up to the highest one bound in a class must be named.
+    /// up to the highest one bound in a class must be named. A slot no resource of the shader
+    /// has (the compiler dropped an unused one, leaving a hole) cannot be given here: pipelines
+    /// take such holes ([`ComputeDesc::named`](crate::ComputeDesc::named)), these lists cannot.
     pub fn resolve<'a>(&self, resources: &[(&str, &'a Resource)], samplers: &[(&str, &'a Sampler)]) -> Result<ResolvedBindings<'a>> {
+        let slots = self.resolve_slots(resources, samplers)?;
+        let holes = |letter: char, n: Vec<bool>| n.into_iter().enumerate().filter(|(_, bound)| !bound).map(move |(s, _)| format!("{letter}{s}"));
+        let bound = |l: &[Option<&Resource>]| l.iter().map(Option::is_some).collect::<Vec<_>>();
+        let holes: Vec<String> = holes('b', bound(&slots.cbv))
+            .chain(holes('t', bound(&slots.srv)))
+            .chain(holes('u', bound(&slots.uav)))
+            .chain(holes('s', slots.samplers.iter().map(Option::is_some).collect()))
+            .collect();
+        if !holes.is_empty() {
+            return Err(Error::Value(format!("no resource for {} (no resource of the shader is there: unused ones are removed by the compiler)", holes.join(", "))));
+        }
+        Ok(ResolvedBindings {
+            cbv: slots.cbv.into_iter().flatten().collect(),
+            srv: slots.srv.into_iter().flatten().collect(),
+            uav: slots.uav.into_iter().flatten().collect(),
+            samplers: slots.samplers.into_iter().flatten().collect(),
+        })
+    }
+
+    /// As [`resolve`](Self::resolve), but a slot below the highest bound one that no resource
+    /// of the shader has (a hole left by a resource the compiler dropped) is `None`. A slot a
+    /// resource of the shader has must still be named.
+    pub(crate) fn resolve_slots<'a>(&self, resources: &[(&str, &'a Resource)], samplers: &[(&str, &'a Sampler)]) -> Result<ResolvedSlots<'a>> {
         let lookup = |name: &str| {
             self.get(name).ok_or_else(|| {
                 let known: Vec<&str> = self.bindings.iter().map(|b| b.name.as_str()).collect();
@@ -110,33 +143,30 @@ impl Reflection {
                 return Err(Error::Value(format!("'{name}' is bound twice")));
             }
         }
-        // Every slot up to the highest bound one needs a resource (pipelines bind them in order).
+        // Every slot up to the highest bound one that a resource of the shader has needs that
+        // resource (pipelines bind them in order); the others are holes.
         for (class, map) in [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav, BindingClass::Sampler].into_iter().zip(&slots) {
             if let Some((&last, _)) = map.iter().next_back() {
                 let missing: Vec<String> = (0..=last)
                     .filter(|s| !map.contains_key(s))
-                    .map(|s| {
-                        let name = self.bindings.iter().find(|b| b.class == class && b.slot == s).map(|b| format!(" ('{}')", b.name)).unwrap_or_default();
-                        format!("{}{s}{name}", class_letter(class))
-                    })
+                    .filter_map(|s| self.bindings.iter().find(|b| b.class == class && b.slot == s).map(|b| format!("{}{s} ('{}')", class_letter(class), b.name)))
                     .collect();
                 if !missing.is_empty() {
                     return Err(Error::Value(format!("no resource for {}", missing.join(", "))));
                 }
             }
         }
-        let mut out = ResolvedBindings::default();
-        for (class, map) in slots.iter().enumerate() {
-            for &(_, i) in map.values() {
-                match class {
-                    0 => out.cbv.push(resources[i].1),
-                    1 => out.srv.push(resources[i].1),
-                    2 => out.uav.push(resources[i].1),
-                    _ => out.samplers.push(samplers[i].1),
-                }
-            }
-        }
-        Ok(out)
+        let list = |map: &BTreeMap<u32, (&str, usize)>| -> Vec<Option<usize>> {
+            let len = map.keys().next_back().map_or(0, |last| last + 1);
+            (0..len).map(|s| map.get(&s).map(|&(_, i)| i)).collect()
+        };
+        let pick = |m: &BTreeMap<u32, (&str, usize)>| list(m).into_iter().map(|i| i.map(|i| resources[i].1)).collect();
+        Ok(ResolvedSlots {
+            cbv: pick(&slots[0]),
+            srv: pick(&slots[1]),
+            uav: pick(&slots[2]),
+            samplers: list(&slots[3]).into_iter().map(|i| i.map(|i| samplers[i].1)).collect(),
+        })
     }
 
     /// Slot of `name` in `class` (for rebinding by name).
@@ -202,6 +232,37 @@ pub fn reflect_spirv(code: &[u8]) -> Result<Reflection> {
     }
     out.bindings.sort_by_key(|b| (b.class as u32, b.slot));
     Ok(out)
+}
+
+/// The name of the push constants of SPIR-V (its `PushConstant` variable), when it has them.
+pub(crate) fn spirv_push_constant(code: &[u8]) -> Option<String> {
+    let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut push = None;
+    let mut offset = 5;
+    while offset < words.len() {
+        let (opcode, size) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        if size == 0 || offset + size > words.len() {
+            break;
+        }
+        let op = &words[offset..offset + size];
+        match opcode {
+            // OpName %id "name"
+            5 if size > 2 => {
+                let bytes: Vec<u8> = op[2..].iter().flat_map(|w| w.to_le_bytes()).collect();
+                let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                names.insert(op[1], String::from_utf8_lossy(&bytes[..end]).into_owned());
+            }
+            // OpVariable %type %id PushConstant
+            59 if size > 3 && op[3] == 9 => push = Some(op[2]),
+            _ => {}
+        }
+        offset += size;
+    }
+    push.and_then(|id| names.remove(&id))
 }
 
 /// Reflect a naga module already remapped to compushady's model.

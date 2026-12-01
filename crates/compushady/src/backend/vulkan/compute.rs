@@ -746,12 +746,14 @@ impl VulkanCompute {
             return Err(Error::Value("Bindless Compute pipeline is not supported (the device lacks VK_EXT_mutable_descriptor_type or VK_EXT_descriptor_indexing; MoltenVK has no mutable descriptors)".into()));
         }
 
-        let cbv: Vec<&VulkanResource> = desc.cbv.iter().map(as_vk).collect::<Result<_>>()?;
+        // By slot, holes (slots the shader does not have) left out: no descriptor.
+        let cbv: Vec<(u32, &VulkanResource)> = desc.cbv.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| as_vk(r).map(|r| (i as u32, r)))).collect::<Result<_>>()?;
         // SRVs can also be TLASes (inline ray tracing): those take an acceleration structure
         // descriptor; `srv` keeps buffers/textures, `accels` the TLASes, both by SRV index.
         let mut srv: Vec<(u32, &VulkanResource)> = Vec::new();
         let mut accels: Vec<(u32, &VulkanAccelerationStructure)> = Vec::new();
         for (i, r) in desc.srv.iter().enumerate() {
+            let Some(r) = r else { continue };
             match r.as_any().downcast_ref::<VulkanAccelerationStructure>() {
                 Some(a) => accels.push((i as u32, a)),
                 None => srv.push((i as u32, as_vk(r)?)),
@@ -760,11 +762,13 @@ impl VulkanCompute {
         if desc.bindless > 0 && !accels.is_empty() {
             return Err(Error::Unsupported("acceleration structures in bindless pipelines".into()));
         }
-        let uav: Vec<&VulkanResource> = desc.uav.iter().map(as_vk).collect::<Result<_>>()?;
-        let samplers: Vec<&VulkanSampler> = desc
+        let uav: Vec<(u32, &VulkanResource)> = desc.uav.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| as_vk(r).map(|r| (i as u32, r)))).collect::<Result<_>>()?;
+        let samplers: Vec<(u32, &VulkanSampler)> = desc
             .samplers
             .iter()
-            .map(|s| s.as_any().downcast_ref::<VulkanSampler>().ok_or_else(|| Error::Value("Expected a vulkan Sampler object".into())))
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (i as u32, s)))
+            .map(|(i, s)| s.as_any().downcast_ref::<VulkanSampler>().map(|s| (i, s)).ok_or_else(|| Error::Value("Expected a vulkan Sampler object".into())))
             .collect::<Result<_>>()?;
 
         let ray_tracing = shaders.iter().any(|(_, s)| *s == vk::ShaderStageFlags::RAYGEN_KHR);
@@ -786,8 +790,8 @@ impl VulkanCompute {
 
         if desc.bindless == 0 {
             let mut slots: Vec<(u32, vk::DescriptorType)> = Vec::new();
-            for (i, r) in cbv.iter().enumerate() {
-                slots.push((BindingClass::Cbv.spirv_base() + i as u32, descriptor_type(r, BindingClass::Cbv)));
+            for (i, r) in &cbv {
+                slots.push((BindingClass::Cbv.spirv_base() + i, descriptor_type(r, BindingClass::Cbv)));
             }
             for (i, r) in &srv {
                 slots.push((BindingClass::Srv.spirv_base() + i, descriptor_type(r, BindingClass::Srv)));
@@ -795,8 +799,8 @@ impl VulkanCompute {
             for (i, _) in &accels {
                 slots.push((BindingClass::Srv.spirv_base() + i, vk::DescriptorType::ACCELERATION_STRUCTURE_KHR));
             }
-            for (i, r) in uav.iter().enumerate() {
-                slots.push((BindingClass::Uav.spirv_base() + i as u32, descriptor_type(r, BindingClass::Uav)));
+            for (i, r) in &uav {
+                slots.push((BindingClass::Uav.spirv_base() + i, descriptor_type(r, BindingClass::Uav)));
             }
             for (binding, t) in slots {
                 types.insert(binding, t);
@@ -821,8 +825,8 @@ impl VulkanCompute {
             );
             flags.push(partially);
         }
-        for (i, _) in samplers.iter().enumerate() {
-            let binding = BindingClass::Sampler.spirv_base() + i as u32;
+        for (i, _) in &samplers {
+            let binding = BindingClass::Sampler.spirv_base() + i;
             bindings.push(vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_count(1).descriptor_type(vk::DescriptorType::SAMPLER).stage_flags(stage));
             if desc.bindless > 0 {
                 flags.push(vk::DescriptorBindingFlags::empty());
@@ -854,9 +858,9 @@ impl VulkanCompute {
         // inferred (old DXC: Rgba32f for RWTexture2D<float4>); drivers do not convert.
         for (words, _, _) in sources.iter_mut() {
             if desc.bindless == 0 {
-                for (i, r) in uav.iter().enumerate() {
+                for (i, r) in &uav {
                     if let Kind::Image { format, .. } = r.kind {
-                        if let Some(patched) = patch_storage_format(words, BindingClass::Uav.spirv_base() + i as u32, format, logical.features.shader_storage_image_read_without_format != 0) {
+                        if let Some(patched) = patch_storage_format(words, BindingClass::Uav.spirv_base() + i, format, logical.features.shader_storage_image_read_without_format != 0) {
                             *words = patched;
                         }
                     }
@@ -865,10 +869,10 @@ impl VulkanCompute {
 
         // BGRA8 storage images need NonReadable when the device cannot read unknown formats.
             if logical.features.shader_storage_image_read_without_format == 0 {
-                for (i, r) in uav.iter().enumerate() {
+                for (i, r) in &uav {
                     if let Kind::Image { format, .. } = r.kind {
                         if format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB {
-                            if let Some(patched) = patch_non_readable(words, BindingClass::Uav.spirv_base() + i as u32) {
+                            if let Some(patched) = patch_non_readable(words, BindingClass::Uav.spirv_base() + i) {
                                 *words = patched;
                             }
                         }
@@ -965,8 +969,8 @@ impl VulkanCompute {
         };
         {
             let mut b = compute.bindings.lock().unwrap();
-            for (i, r) in cbv.iter().enumerate() {
-                compute.write_descriptor(&mut b, BindingClass::Cbv, i as u32, r)?;
+            for (i, r) in &cbv {
+                compute.write_descriptor(&mut b, BindingClass::Cbv, *i, r)?;
             }
             for (i, r) in &srv {
                 compute.write_descriptor(&mut b, BindingClass::Srv, *i, r)?;
@@ -974,11 +978,11 @@ impl VulkanCompute {
             for (i, a) in &accels {
                 compute.write_accel(&mut b, *i, a)?;
             }
-            for (i, r) in uav.iter().enumerate() {
-                compute.write_descriptor(&mut b, BindingClass::Uav, i as u32, r)?;
+            for (i, r) in &uav {
+                compute.write_descriptor(&mut b, BindingClass::Uav, *i, r)?;
             }
-            for (i, s) in samplers.iter().enumerate() {
-                let binding = BindingClass::Sampler.spirv_base() + i as u32;
+            for (i, s) in &samplers {
+                let binding = BindingClass::Sampler.spirv_base() + i;
                 let info = [vk::DescriptorImageInfo::default().sampler(s.sampler)];
                 let write = vk::WriteDescriptorSet::default().dst_set(b.current.set).dst_binding(binding).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&info);
                 unsafe { d.update_descriptor_sets(&[write], &[]) };

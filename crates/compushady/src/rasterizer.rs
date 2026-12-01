@@ -85,6 +85,8 @@ pub struct RasterizerDesc<'a> {
     pub uav: &'a [&'a Resource],
     pub samplers: &'a [&'a Sampler],
     /// Resources by name (`register` or variable names in the shader), instead of `cbv`/`srv`/`uav`.
+    /// Every resource the shader reads must be named; a slot left empty by one the compiler
+    /// dropped (declared but unused) needs nothing.
     pub named: &'a [(&'a str, &'a Resource)],
     /// Samplers by name, instead of `samplers`.
     pub named_samplers: &'a [(&'a str, &'a Sampler)],
@@ -332,22 +334,28 @@ impl Device {
             desc.named,
             desc.named_samplers,
         )?;
-        let desc = RasterizerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
         let blobs = stages.iter().map(|s| self.pipeline_blob(*s)).collect::<Result<Vec<_>>>()?;
         let color_targets: Vec<Texture> = desc.rtv.iter().map(|t| (*t).clone()).collect();
         let depth_target = desc.dsv.cloned();
         let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();
         let dsv = desc.dsv.map(|r| r.backend_impl().clone());
-        let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
-        let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
-        let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
-        let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
+        let (cbv, srv, uav, samplers) = lists.backend_lists();
+        let registers = self.stage_registers(stages, &blobs, &lists, desc.push_size, desc.bindless, desc.heap.is_some())?;
         let inner = self.observe(create(
             &blobs,
             &backend::RasterizerDescImpl {
                 rtv: &rtv,
                 dsv: dsv.as_ref(),
-                bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: desc.bindless, heap: desc.heap.map(|h| &h.inner) },
+                bindings: backend::ComputeDescImpl {
+                    cbv: &cbv,
+                    srv: &srv,
+                    uav: &uav,
+                    samplers: &samplers,
+                    registers: registers.as_deref(),
+                    push_size: desc.push_size,
+                    bindless: desc.bindless,
+                    heap: desc.heap.map(|h| &h.inner),
+                },
                 wireframe: desc.wireframe,
                 ccw: desc.ccw,
                 state: &state,
@@ -362,7 +370,7 @@ impl Device {
             state,
             targets: color_targets,
             depth_target,
-            _samplers: samplers,
+            _samplers: samplers.into_iter().flatten().collect(),
             reflection: lists.reflection,
             mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
             heap: desc.heap.cloned(),

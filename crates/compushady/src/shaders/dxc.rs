@@ -621,6 +621,81 @@ unsafe fn validate_in_place(dxc: &Dxc, blob: &Com) {
     }
 }
 
+/// A resource a DXIL shader reads, from DXC's reflection of it: `name` as written in the source
+/// (a cbuffer by its own name), bound at `register` (and the `count - 1` after it) of `class`
+/// in register space `space`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DxilResource {
+    pub name: String,
+    pub class: crate::BindingClass,
+    pub register: u32,
+    pub count: u32,
+    pub space: u32,
+}
+
+const IID_IDXC_UTILS: Guid = Guid(0x4605c4cb, 0x2019, 0x492a, [0xad, 0xa4, 0x65, 0xf2, 0x0b, 0xb7, 0xd6, 0x7f]);
+const IID_ID3D12_SHADER_REFLECTION: Guid = Guid(0x5a58797d, 0xa72c, 0x478d, [0x8b, 0xa2, 0xef, 0xc6, 0xb0, 0xef, 0xe8, 0x8e]);
+
+/// D3D12_SHADER_INPUT_BIND_DESC.
+#[repr(C)]
+struct InputBindDesc {
+    name: *const std::ffi::c_char,
+    kind: u32,
+    bind_point: u32,
+    bind_count: u32,
+    flags: u32,
+    return_type: u32,
+    dimension: u32,
+    samples: u32,
+    space: u32,
+    id: u32,
+}
+
+/// The resources a DXIL shader (not a library) reads, with their registers, from DXC's
+/// reflection of its container (IDxcUtils::CreateReflection).
+pub(crate) fn dxil_resources(code: &[u8]) -> Result<Vec<DxilResource>> {
+    let dxc = load()?;
+    unsafe {
+        let mut utils = std::ptr::null_mut();
+        let hr = (dxc.create)(&CLSID_DXC_LIBRARY, &IID_IDXC_UTILS, &mut utils);
+        if hr < 0 || utils.is_null() {
+            return Err(Error::Compiler(format!("unable to create IDxcUtils ({hr:#x})")));
+        }
+        let utils = Com(utils);
+        // IDxcUtils::CreateReflection
+        type CreateReflection = unsafe extern "system" fn(*mut c_void, *const DxcBuffer, *const Guid, *mut *mut c_void) -> i32;
+        let create_reflection: CreateReflection = utils.method(iunknown_slots() + 10);
+        let buffer = DxcBuffer { ptr: code.as_ptr() as *const c_void, size: code.len(), encoding: 0 };
+        let mut reflection = std::ptr::null_mut();
+        let hr = create_reflection(utils.0, &buffer, &IID_ID3D12_SHADER_REFLECTION, &mut reflection);
+        if hr < 0 || reflection.is_null() {
+            return Err(Error::Compiler(format!("unable to reflect the DXIL shader ({hr:#x})")));
+        }
+        let reflection = Com(reflection);
+        // ID3D12ShaderReflection::GetResourceBindingDesc fails past the last resource.
+        type GetResourceBindingDesc = unsafe extern "system" fn(*mut c_void, u32, *mut InputBindDesc) -> i32;
+        let get: GetResourceBindingDesc = reflection.method(iunknown_slots() + 3);
+        let mut out = Vec::new();
+        for i in 0.. {
+            let mut desc: InputBindDesc = std::mem::zeroed();
+            if get(reflection.0, i, &mut desc) < 0 {
+                break;
+            }
+            use crate::BindingClass::*;
+            let class = match desc.kind {
+                0 => Cbv,
+                1 | 2 | 5 | 7 | 12 => Srv,
+                3 => Sampler,
+                4 | 6 | 8..=11 | 13 => Uav,
+                _ => continue,
+            };
+            let name = if desc.name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(desc.name).to_string_lossy().into_owned() };
+            out.push(DxilResource { name, class, register: desc.bind_point, count: desc.bind_count, space: desc.space });
+        }
+        Ok(out)
+    }
+}
+
 /// True when a DXC library can be loaded.
 pub fn available() -> bool {
     load().is_ok()
@@ -796,5 +871,22 @@ mod tests {
             compile_recording("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", output, &[], &CompileOptions::default()).unwrap();
         }
         assert_eq!(LEAKED_HANDLERS.load(Ordering::SeqCst), 0);
+    }
+
+    // DXIL numbers the registers over what the shader reads, SPIR-V over what it declares.
+    #[test]
+    fn dxil_registers_count_what_the_shader_reads() {
+        if !available() {
+            return;
+        }
+        let source = "StructuredBuffer<uint> a; StructuredBuffer<uint> b; Texture2D<float> c : register(t1); RWStructuredBuffer<uint> o; [numthreads(1, 1, 1)] void main() { o[0] = b[0] + c.Load(0); }";
+        let dxil = compile(source, "main", "cs_6_0", DxcOutput::Dxil, &[]).unwrap();
+        let mut r: Vec<_> = dxil_resources(&dxil).unwrap().into_iter().map(|r| (r.name, r.class, r.register, r.count)).collect();
+        r.sort_by(|a, b| a.0.cmp(&b.0));
+        use crate::BindingClass::*;
+        assert_eq!(r, [("b".into(), Srv, 0, 1), ("c".into(), Srv, 1, 1), ("o".into(), Uav, 0, 1)]);
+        let spirv = crate::shaders::reflect_spirv(&compile(source, "main", "cs_6_0", DxcOutput::Spirv, &[]).unwrap()).unwrap();
+        assert_eq!(spirv.get("b").map(|b| b.slot), Some(2));
+        assert_eq!(spirv.get("c").map(|b| b.slot), Some(1));
     }
 }

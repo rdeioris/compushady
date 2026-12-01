@@ -15,11 +15,14 @@ pub(crate) struct BindingTable {
 }
 
 impl BindingTable {
-    pub fn new(cbv: &[Arc<dyn ResourceImpl>], srv: &[Arc<dyn ResourceImpl>], uav: &[Arc<dyn ResourceImpl>]) -> Self {
+    /// The slots of `cbv`, `srv` and `uav`, holes (`None`) left empty.
+    pub fn new(cbv: &[Option<Arc<dyn ResourceImpl>>], srv: &[Option<Arc<dyn ResourceImpl>>], uav: &[Option<Arc<dyn ResourceImpl>>]) -> Self {
         let mut slots = HashMap::new();
         for (class, list) in [(BindingClass::Cbv, cbv), (BindingClass::Srv, srv), (BindingClass::Uav, uav)] {
             for (i, r) in list.iter().enumerate() {
-                slots.insert((class, i as u32), r.clone());
+                if let Some(r) = r {
+                    slots.insert((class, i as u32), r.clone());
+                }
             }
         }
         Self { slots: Arc::new(slots) }
@@ -117,7 +120,7 @@ mod tests {
 
     #[test]
     fn set_replaces_a_slot() {
-        let mut t = BindingTable::new(&[dummy(1)], &[], &[dummy(2)]);
+        let mut t = BindingTable::new(&[Some(dummy(1))], &[None], &[Some(dummy(2))]);
         t.set(BindingClass::Uav, 0, dummy(3));
         let mut entries: Vec<_> = t.iter().map(|(c, s, r)| (c, s, r.info().size)).collect();
         entries.sort_by_key(|e| e.2);

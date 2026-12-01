@@ -57,6 +57,8 @@ pub struct RayTracerDesc<'a> {
     pub uav: &'a [&'a Resource],
     pub samplers: &'a [&'a Sampler],
     /// Resources by name (`register` or variable names in the shader), instead of `cbv`/`srv`/`uav`.
+    /// Every resource the shader reads must be named; a slot left empty by one the compiler
+    /// dropped (declared but unused) needs nothing.
     pub named: &'a [(&'a str, &'a Resource)],
     /// Samplers by name, instead of `samplers`.
     pub named_samplers: &'a [(&'a str, &'a Sampler)],
@@ -120,11 +122,7 @@ impl Device {
         }
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), 0)?;
         let lists = crate::binding_lists(|| library.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
-        let desc = RayTracerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
-        let cbv: Vec<_> = desc.cbv.iter().map(|r| r.backend_impl().clone()).collect();
-        let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
-        let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
-        let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
+        let (cbv, srv, uav, samplers) = lists.backend_lists();
         let desc_impl = backend::RayTracerDescImpl {
             raygen: desc.raygen,
             miss: desc.miss,
@@ -133,7 +131,7 @@ impl Device {
             max_payload_size: desc.max_payload_size,
             max_attribute_size: desc.max_attribute_size,
             max_recursion: desc.max_recursion,
-            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size: desc.push_size, bindless: 0, heap: desc.heap.map(|h| &h.inner) },
+            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, registers: None, push_size: desc.push_size, bindless: 0, heap: desc.heap.map(|h| &h.inner) },
         };
         let library = if self.shader_binary_type() == crate::ShaderBinaryType::Msl {
             // Metal: no ray tracing stages in MSL from SPIR-V; the library becomes a compute
@@ -144,7 +142,7 @@ impl Device {
         };
         let inner = self.observe(self.inner.create_raytracer(&library, &desc_impl))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
-        Ok(RayTracer { inner, push_size: desc.push_size, bindings: Bindings::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
+        Ok(RayTracer { inner, push_size: desc.push_size, bindings: Bindings::new(bindings), _samplers: samplers.into_iter().flatten().collect(), reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
     }
 }
 
