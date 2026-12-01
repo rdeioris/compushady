@@ -241,7 +241,7 @@ impl Gpu {
         let depth = format.is_depth();
         FormatCaps {
             sampled: u.contains(wgpu::TextureUsages::TEXTURE_BINDING),
-            filterable: ff.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
+            filterable: ff.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE) && !depth,
             storage: u.contains(wgpu::TextureUsages::STORAGE_BINDING) && !depth,
             storage_read_write: ff.flags.contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE) && !depth,
             render: u.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) && !depth,
@@ -651,7 +651,7 @@ impl WgpuResource {
         if desc.format.is_compressed() && (desc.width % bw != 0 || desc.height % bh != 0) {
             return Err(Error::Unsupported(format!("{} textures of {}x{} on wgpu: the size must be a multiple of the {bw}x{bh} block", format_name(desc.format), desc.width, desc.height)));
         }
-        let allowed = gpu.adapter.get_texture_format_features(format).allowed_usages;
+        let allowed = gpu.format_features(format).allowed_usages;
         let mut usage = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
         // Some adapters report storage support for depth formats, but a D3D12 resource cannot be
         // both a UAV and a depth target (the device is lost): depth textures are never storage.
@@ -1115,7 +1115,7 @@ fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClas
             let filterable = resource
                 .and_then(|r| match &r.kind {
                     Kind::Texture { format, .. } => Some(
-                        !format.is_depth_stencil_format() && r.gpu.adapter.get_texture_format_features(*format).flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
+                        !format.is_depth_stencil_format() && r.gpu.format_features(*format).flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
                     ),
                     _ => None,
                 })
@@ -1948,9 +1948,9 @@ impl DeviceImpl for WgpuDevice {
             mag_filter: filter(desc.filter_mag),
             min_filter: filter(desc.filter_min),
             mipmap_filter: if desc.filter_mip == Filter::Linear { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
-            lod_min_clamp: desc.lod_min,
-            // wgpu's default, above any real mip count
-            lod_max_clamp: if desc.lod_max == f32::MAX { 32.0 } else { desc.lod_max },
+            // WebGPU's WebIDL refuses non-finite clamps: 32 is above any real mip count
+            lod_min_clamp: desc.lod_min.min(32.0),
+            lod_max_clamp: desc.lod_max.min(32.0),
             compare: desc.compare.map(compare_function),
             // the core checked that anisotropy comes with three Linear filters, as wgpu requires
             anisotropy_clamp: desc.anisotropy.clamp(1, 16) as u16,
