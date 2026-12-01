@@ -24,6 +24,7 @@ use std::sync::Arc;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
@@ -31,7 +32,7 @@ use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::{Gpu, MetalFence, command_buffer_error};
-use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
 use crate::{Error, Result};
@@ -77,6 +78,16 @@ impl Open {
             Encoder::Blit(_) => Kind::Blit,
             Encoder::Accel(_) => Kind::Accel,
             Encoder::Render(_) => Kind::Render,
+        }
+    }
+
+    /// The command encoder protocol of the encoder.
+    fn encoder(&self) -> &ProtocolObject<dyn MTLCommandEncoder> {
+        match &self.encoder {
+            Encoder::Compute(e) => ProtocolObject::from_ref(&**e),
+            Encoder::Blit(e) => ProtocolObject::from_ref(&**e),
+            Encoder::Accel(e) => ProtocolObject::from_ref(&**e),
+            Encoder::Render(e) => ProtocolObject::from_ref(&**e),
         }
     }
 
@@ -135,6 +146,8 @@ pub(crate) struct MetalCommandList {
     in_pass: bool,
     /// The index buffer of the open pass.
     index: Option<IndexBinding>,
+    /// The open debug groups, outermost first: encoders are labelled with the innermost.
+    groups: Vec<String>,
 }
 
 // The command buffer and encoders are used by one thread at a time (CommandList is not Sync).
@@ -158,6 +171,7 @@ impl MetalCommandList {
             barriers_emitted: 0,
             in_pass: false,
             index: None,
+            groups: Vec::new(),
         })
     }
 
@@ -195,8 +209,20 @@ impl MetalCommandList {
             }
             Kind::Render => return Err(Error::Backend("render encoders open with a render pass".into())),
         };
-        self.open = Some(Open { encoder, waited: touches, touched: false });
+        let open = Open { encoder, waited: touches, touched: false };
+        open.encoder().setLabel(self.encoder_label().as_deref());
+        self.open = Some(open);
         Ok(())
+    }
+
+    /// The label of a new encoder: the innermost open debug group.
+    fn encoder_label(&self) -> Option<Retained<NSString>> {
+        self.groups.last().map(|g| NSString::from_str(g))
+    }
+
+    /// The encoder of the open pass, when one is open.
+    fn pass_encoder_open(&self) -> Option<&ProtocolObject<dyn MTLCommandEncoder>> {
+        self.open.as_ref().filter(|o| self.in_pass && o.kind() == Kind::Render).map(Open::encoder)
     }
 
     /// The encoder for an operation of `kind`: the open one when it can take it,
@@ -276,7 +302,46 @@ fn render_touches(r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, b
 
 impl CommandListImpl for MetalCommandList {
     fn set_label(&mut self, label: &str) {
-        self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
+        self.cb.setLabel(Some(&NSString::from_str(label)));
+    }
+
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // Q6: inside a pass, groups go to the pass's encoder; outside, to the command buffer,
+        // after the open encoder ends (an encoder cannot span a command buffer group's edge).
+        match cmd {
+            GroupCmd::Push { name, .. } => {
+                let s = NSString::from_str(name);
+                match self.pass_encoder_open() {
+                    Some(e) => e.pushDebugGroup(&s),
+                    None => {
+                        self.close();
+                        self.cb.pushDebugGroup(&s);
+                    }
+                }
+                self.groups.push(name.to_string());
+            }
+            GroupCmd::Pop { .. } => {
+                match self.pass_encoder_open() {
+                    Some(e) => e.popDebugGroup(),
+                    None => {
+                        self.close();
+                        self.cb.popDebugGroup();
+                    }
+                }
+                self.groups.pop();
+            }
+            GroupCmd::Marker { name, .. } => {
+                let s = NSString::from_str(name);
+                match &self.open {
+                    Some(open) => open.encoder().insertDebugSignpost(&s),
+                    None => {
+                        self.cb.pushDebugGroup(&s);
+                        self.cb.popDebugGroup();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
@@ -580,6 +645,7 @@ impl MetalCommandList {
             stages |= MTLRenderStages::Object | MTLRenderStages::Mesh;
         }
         enc.waitForFence_beforeStages(&self.gpu.fence, stages);
+        enc.setLabel(self.encoder_label().as_deref());
         let (w, h) = (pass.width, pass.height);
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: w as usize, height: h as usize });
@@ -643,6 +709,6 @@ impl MetalCommandList {
         self.close();
         let fence = if touches { Some(&*self.gpu.fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence)
+        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str))
     }
 }

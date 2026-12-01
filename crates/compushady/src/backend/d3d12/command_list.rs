@@ -48,7 +48,7 @@ use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
 use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, State, Sub, subresource};
@@ -182,6 +182,8 @@ pub(crate) struct D3d12CommandList {
     dsvs: TargetHeap,
     /// What `set_label` stored: each new segment's list is named with it.
     label: Option<String>,
+    /// The open debug groups, outermost first: each new segment's list begins them again.
+    groups: Vec<String>,
 }
 
 unsafe impl Send for D3d12CommandList {}
@@ -208,6 +210,7 @@ impl D3d12CommandList {
             rtvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16),
             label: None,
+            groups: Vec::new(),
         })
     }
 
@@ -269,6 +272,15 @@ impl D3d12CommandList {
         let next = self.logical.begin_list()?;
         if let Some(label) = &self.label {
             set_name(&next.1, label);
+        }
+        // Groups don't span lists (Q7): the closing segment ends the open ones, the next begins
+        // them again. A segment never ends inside a pass.
+        let closing = self.list()?;
+        for _ in &self.groups {
+            unsafe { closing.EndEvent() };
+        }
+        for name in &self.groups {
+            begin_event(&next.1, name);
         }
         let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
@@ -490,6 +502,16 @@ impl D3d12CommandList {
     }
 }
 
+/// PIX-readable event text: metadata 0 is a plain UTF-16 string (WINPIX_EVENT_UNICODE_VERSION).
+fn wide(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain([0]).collect()
+}
+
+fn begin_event(list: &ID3D12GraphicsCommandList, name: &str) {
+    let w = wide(name);
+    unsafe { list.BeginEvent(0, Some(w.as_ptr() as *const std::ffi::c_void), (w.len() * 2) as u32) };
+}
+
 impl Drop for D3d12CommandList {
     fn drop(&mut self) {
         // Dropped unsubmitted: nothing ran, the lists and the scratch go back to the pools (a
@@ -497,6 +519,10 @@ impl Drop for D3d12CommandList {
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.logical.give_back_scratch(chunks, 0);
         if let Some(list) = self.list.take() {
+            // Groups left open (the core refused the submit): closed before the list is reused.
+            for _ in &self.groups {
+                unsafe { list.1.EndEvent() };
+            }
             self.logical.release_list(list);
         }
         for segment in self.done.drain(..) {
@@ -924,6 +950,26 @@ impl CommandListImpl for D3d12CommandList {
         }
         self.label = Some(label.to_string());
         self.logical.names_used.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // Group commands leave `content` alone: a segment holding only them is still empty.
+        let list = self.list()?;
+        match cmd {
+            GroupCmd::Push { name, .. } => {
+                begin_event(&list, name);
+                self.groups.push(name.to_string());
+            }
+            GroupCmd::Pop { .. } => {
+                unsafe { list.EndEvent() };
+                self.groups.pop();
+            }
+            GroupCmd::Marker { name, .. } => {
+                let w = wide(name);
+                unsafe { list.SetMarker(0, Some(w.as_ptr() as *const std::ffi::c_void), (w.len() * 2) as u32) };
+            }
+        }
+        Ok(())
     }
 
     fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State) -> Result<()> {

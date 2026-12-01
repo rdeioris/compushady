@@ -12,7 +12,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use super::{Gpu, Kind, WgpuBindingVersion, WgpuCompute, WgpuRasterizer, as_wgpu};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::render_pass::{IndexFormat, Load};
 use crate::{Error, Result};
 
@@ -156,6 +156,30 @@ fn indirect(r: &dyn ResourceImpl) -> Result<&wgpu::Buffer> {
 }
 
 impl CommandListImpl for WgpuCommandList {
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // In a render pass, on the pass; a marker on the open compute pass; else on the encoder
+        // (ending the compute pass: a group cannot span a pass edge).
+        if let Some(r) = self.render.as_mut() {
+            match cmd {
+                GroupCmd::Push { name, .. } => r.push_debug_group(name),
+                GroupCmd::Pop { .. } => r.pop_debug_group(),
+                GroupCmd::Marker { name, .. } => r.insert_debug_marker(name),
+            }
+            return Ok(());
+        }
+        if let (GroupCmd::Marker { name, .. }, Some(p)) = (&cmd, self.pass.as_mut()) {
+            p.insert_debug_marker(name);
+            return Ok(());
+        }
+        let enc = self.encoder()?;
+        match cmd {
+            GroupCmd::Push { name, .. } => enc.push_debug_group(name),
+            GroupCmd::Pop { .. } => enc.pop_debug_group(),
+            GroupCmd::Marker { name, .. } => enc.insert_debug_marker(name),
+        }
+        Ok(())
+    }
+
     fn barriers(&mut self, _barriers: &[BarrierImpl<'_>]) -> Result<()> {
         Ok(())
     }

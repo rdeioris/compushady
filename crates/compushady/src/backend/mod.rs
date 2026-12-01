@@ -376,6 +376,18 @@ pub trait CommandListImpl: Send {
     fn debug_validation_error(&mut self, _r: &dyn ResourceImpl) -> Result<()> {
         Err(crate::Error::Unsupported("debug_validation_error on this backend".into()))
     }
+    /// Open or close a debug group, or insert a marker (no-op where the API has none). The
+    /// core checks the nesting; `seq` is the event's device-wide number.
+    fn debug_group(&mut self, _cmd: GroupCmd<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A debug group event for the backend (names already cut to 64 bytes).
+pub enum GroupCmd<'a> {
+    Push { name: &'a str, seq: u32 },
+    Pop { seq: u32 },
+    Marker { name: &'a str, seq: u32 },
 }
 
 /// Geometry of a bottom level acceleration structure build (buffers in GPU memory). Formats and

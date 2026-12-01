@@ -6,10 +6,11 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, GroupCmd, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
+use crate::groups::{GroupEvent, GroupLog, stored_name};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
@@ -91,6 +92,8 @@ pub struct CommandList {
     accel: AccelList,
     /// What `set_label` stored ("" without one).
     label: String,
+    /// The open debug groups and their nesting rules.
+    groups: GroupLog,
 }
 
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
@@ -116,7 +119,7 @@ impl Device {
     pub fn create_command_list(&self) -> Result<CommandList> {
         self.alive()?;
         let inner = self.observe(self.inner.create_command_list())?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new() })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -137,6 +140,7 @@ impl Device {
         if list.pass.is_some() {
             return Err(Error::Value("submit of a command list with an open render pass: call end_render first".into()));
         }
+        list.groups.check_closed()?;
         // Held across the backend submit: submissions and state updates happen in one order.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
@@ -181,6 +185,15 @@ impl Device {
     /// (the queue runs it in order before any later readback).
     pub(crate) fn finish(fence: Fence) -> Result<()> {
         if cfg!(target_arch = "wasm32") { Ok(()) } else { fence.wait() }
+    }
+}
+
+/// The backend command of a group event.
+fn group_cmd(seq: u32, e: &GroupEvent) -> GroupCmd<'_> {
+    match e {
+        GroupEvent::Push(name) => GroupCmd::Push { name, seq },
+        GroupEvent::Pop => GroupCmd::Pop { seq },
+        GroupEvent::Marker(name) => GroupCmd::Marker { name, seq },
     }
 }
 
@@ -263,6 +276,48 @@ impl CommandList {
         self.inner.debug_validation_error(r.inner.as_ref())?;
         self.poisoned = true;
         Ok(())
+    }
+
+    /// Open a debug group (capture tools, validation messages, device-lost reports). Groups
+    /// nest and a list must close every group it opens; inside a render pass, a group opened
+    /// there must close there. On a lost device or an unusable list, nothing is recorded (the
+    /// next fallible call reports it).
+    pub fn push_group(&mut self, name: &str) {
+        if self.usable().is_err() {
+            return;
+        }
+        let seq = self.device.lost.next_seq();
+        self.groups.push(name);
+        self.group_cmd(seq, GroupEvent::Push(stored_name(name)));
+    }
+
+    /// Close the innermost debug group.
+    pub fn pop_group(&mut self) -> Result<()> {
+        self.usable()?;
+        self.groups.pop()?;
+        let seq = self.device.lost.next_seq();
+        self.group_cmd(seq, GroupEvent::Pop);
+        Ok(())
+    }
+
+    /// A point marker (same rules as `push_group` on a lost device or an unusable list).
+    pub fn marker(&mut self, name: &str) {
+        if self.usable().is_err() {
+            return;
+        }
+        let seq = self.device.lost.next_seq();
+        self.group_cmd(seq, GroupEvent::Marker(stored_name(name)));
+    }
+
+    /// To the open pass's commands, or to the backend now (a failure poisons the list).
+    fn group_cmd(&mut self, seq: u32, event: GroupEvent) {
+        if let Some(pass) = self.pass.as_mut() {
+            pass.commands.push(PassCommand::Group { seq, event });
+            return;
+        }
+        if self.inner.debug_group(group_cmd(seq, &event)).is_err() {
+            self.poisoned = true;
+        }
     }
 
     /// The uses scratch vector, empty (give it back with `self.uses = uses`).
@@ -801,13 +856,19 @@ impl CommandList {
             size.unwrap_or((0, 0)),
             target_uses,
         ));
+        self.groups.enter_pass();
         Ok(())
     }
 
     /// End the open render pass: its barriers, then the pass and every command recorded in it.
     pub fn end_render(&mut self) -> Result<()> {
         self.usable()?;
-        let pass = self.pass.take().ok_or_else(|| Error::Value("end_render without begin_render".into()))?;
+        if self.pass.is_none() {
+            return Err(Error::Value("end_render without begin_render".into()));
+        }
+        // On an open group the pass stays open: the caller can still pop it.
+        self.groups.leave_pass()?;
+        let pass = self.pass.take().expect("checked above");
         // The tracker moves on before the backend calls: any error from here on poisons the list.
         let result = self.flush_pass(&pass);
         if result.is_err() {
@@ -825,7 +886,10 @@ impl CommandList {
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
-            self.inner.record(c.op())?;
+            match c {
+                PassCommand::Group { seq, event } => self.inner.debug_group(group_cmd(*seq, event))?,
+                c => self.inner.record(c.op())?,
+            }
         }
         self.inner.record(Op::EndRender)?;
         if pass.untracked {
@@ -1177,6 +1241,8 @@ mod tests {
         fail_record: Option<usize>,
         /// Submits fail with a device loss.
         lose_on_submit: bool,
+        /// Group commands, as "push <name> <seq>", "pop <seq>", "marker <name> <seq>".
+        groups: Vec<String>,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1213,6 +1279,17 @@ mod tests {
             if log.fail_record == Some(log.records - 1) {
                 return Err(Error::Backend("fake record failure".into()));
             }
+            Ok(())
+        }
+        fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+            let mut log = self.0.lock().unwrap();
+            let (op, text) = match cmd {
+                GroupCmd::Push { name, seq } => ("Push", format!("push {name} {seq}")),
+                GroupCmd::Pop { seq } => ("Pop", format!("pop {seq}")),
+                GroupCmd::Marker { name, seq } => ("Marker", format!("marker {name} {seq}")),
+            };
+            log.ops.push(op);
+            log.groups.push(text);
             Ok(())
         }
         fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
@@ -1727,5 +1804,47 @@ mod tests {
         assert!(device.is_lost());
         log.lock().unwrap().lose_on_submit = false;
         assert!(lost_with(device.create_command_list().map(|_| ()), "fake removal"));
+    }
+
+    #[test]
+    fn groups_in_a_pass_reach_the_backend_in_order_at_end_render() {
+        let (device, log) = fake(None);
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 0);
+        let mut list = device.create_command_list().unwrap();
+        list.push_group("frame");
+        begin(&mut list, &t);
+        list.push_group("draws");
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.marker("first draw");
+        list.pop_group().unwrap();
+        assert_eq!(log.lock().unwrap().groups, ["push frame 1"], "the pass's groups wait for end_render");
+        list.end_render().unwrap();
+        list.pop_group().unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        let ops: Vec<&str> = log.ops.iter().copied().filter(|o| *o != "barriers").collect();
+        assert_eq!(ops, ["Push", "BeginRender", "Push", "Draw", "Marker", "Pop", "EndRender", "Pop"]);
+        assert_eq!(log.groups, ["push frame 1", "push draws 2", "marker first draw 3", "pop 4", "pop 5"]);
+    }
+
+    #[test]
+    fn refused_group_calls_record_nothing() {
+        let (device, log) = fake(None);
+        let mut list = device.create_command_list().unwrap();
+        assert_eq!(list.pop_group(), Err(Error::Value("pop_group with no open debug group".into())));
+        list.push_group(&"x".repeat(100));
+        // R13: without a pass, end_render says so, whatever groups are open.
+        assert_eq!(list.end_render(), Err(Error::Value("end_render without begin_render".into())));
+        assert!(matches!(device.submit(list).err().unwrap(), Error::Value(m) if m.contains(&"x".repeat(64)) && !m.contains(&"x".repeat(65))));
+        assert!(log.lock().unwrap().submits.is_empty());
+        // A refused pop takes no number: the push above was 1.
+        let mut list = device.create_command_list().unwrap();
+        list.marker("m");
+        device.debug_lose("test hook");
+        list.push_group("after the loss");
+        list.marker("after the loss");
+        assert!(lost_with(list.pop_group(), "test hook"));
+        assert_eq!(log.lock().unwrap().groups, [format!("push {} 1", "x".repeat(64)), "marker m 2".into()]);
     }
 }

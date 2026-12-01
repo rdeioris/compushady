@@ -12,7 +12,7 @@ use super::raytracing::{PendingBlases, PreparedBuild, RawBuffer, ScratchChunk, V
 use super::resource::{VulkanResource, aspect};
 use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, Stages, State, Sub, split};
 use crate::{Error, Result};
@@ -514,6 +514,23 @@ impl CommandListImpl for VulkanCommandList {
         let cmd = self.cmd()?;
         // VUID-vkCmdFillBuffer-dstOffset-00025: the offset must be a multiple of 4. Never submitted.
         unsafe { self.logical.device.cmd_fill_buffer(cmd, buffer, 1, 4, 0) };
+        Ok(())
+    }
+
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // After the builds recorded before it.
+        self.flush_builds()?;
+        let logical = self.logical.clone();
+        let Some(du) = logical.debug_utils.as_ref() else { return Ok(()) };
+        let cmdbuf = self.cmd()?;
+        let label = |name: &str| std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
+        unsafe {
+            match cmd {
+                GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+                GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
+                GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+            }
+        }
         Ok(())
     }
 

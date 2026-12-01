@@ -1,6 +1,7 @@
 //! Device loss (spec 2026-11-28-timestamps-debugging-design §6): the sticky lost state a device
 //! shares with its fences and objects, and the report built when the loss is first detected.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::backend::DeviceImpl;
@@ -31,17 +32,19 @@ pub(crate) struct Lost {
     device: Option<Weak<dyn DeviceImpl>>,
     /// `BackendOptions::breadcrumbs` (or `COMPUSHADY_BREADCRUMBS=1`) when the device was discovered.
     pub(crate) breadcrumbs: bool,
+    /// Numbers of group events (push, pop, marker) across the device's lists, from 1.
+    seq: AtomicU32,
 }
 
 impl Lost {
     pub(crate) fn new(device: &Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Arc<Self> {
-        Arc::new(Self { state: OnceLock::new(), device: Some(Arc::downgrade(device)), breadcrumbs })
+        Arc::new(Self { state: OnceLock::new(), device: Some(Arc::downgrade(device)), breadcrumbs, seq: AtomicU32::new(0) })
     }
 
     /// Without a backend (unit tests).
     #[cfg(test)]
     pub(crate) fn detached(breadcrumbs: bool) -> Arc<Self> {
-        Arc::new(Self { state: OnceLock::new(), device: None, breadcrumbs })
+        Arc::new(Self { state: OnceLock::new(), device: None, breadcrumbs, seq: AtomicU32::new(0) })
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -91,6 +94,11 @@ impl Lost {
         }
         Ok(())
     }
+
+    /// The next group event number.
+    pub(crate) fn next_seq(&self) -> u32 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +114,12 @@ mod tests {
         // Once lost, other results are the loss too (waits that were blocked return it).
         assert_eq!(lost.observe(Ok(1)).unwrap_err(), e);
         assert_eq!(lost.observe::<()>(Err(Error::Value("x".into()))).unwrap_err(), e);
+    }
+
+    #[test]
+    fn sequence_numbers_start_at_one() {
+        let lost = Lost::detached(false);
+        assert_eq!(lost.next_seq(), 1);
+        assert_eq!(lost.next_seq(), 2);
     }
 }
