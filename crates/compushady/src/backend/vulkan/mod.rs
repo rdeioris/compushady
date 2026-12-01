@@ -1163,7 +1163,6 @@ impl Logical {
     }
 }
 
-/// Completion of an asynchronous Vulkan submission (a timeline semaphore value).
 /// A timestamp query pool.
 pub(crate) struct VulkanTimestamps {
     logical: Arc<Logical>,
@@ -1183,6 +1182,7 @@ impl super::TimestampsImpl for VulkanTimestamps {
     }
 }
 
+/// Completion of an asynchronous Vulkan submission (a timeline semaphore value).
 pub(crate) struct VulkanFence {
     pub logical: Arc<Logical>,
     pub value: u64,
@@ -1347,6 +1347,9 @@ impl DeviceImpl for VulkanDevice {
     }
     /// Read fresh on every call: MoltenVK updates `timestampPeriod` at run time.
     fn timestamp_period_ns(&self) -> f64 {
+        if !self.logical().is_ok_and(|l| l.timestamps) {
+            return 0.0;
+        }
         unsafe { self.instance.instance.get_physical_device_properties(self.physical) }.limits.timestamp_period as f64
     }
     /// Images start UNDEFINED and live in GENERAL.

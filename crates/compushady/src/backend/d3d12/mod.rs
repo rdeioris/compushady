@@ -454,7 +454,6 @@ impl Logical {
     }
 }
 
-/// Completion of an asynchronous D3D12 submission (a fence value).
 /// A timestamp query heap.
 pub(crate) struct D3d12Timestamps {
     pub(crate) heap: ID3D12QueryHeap,
@@ -469,6 +468,7 @@ impl super::TimestampsImpl for D3d12Timestamps {
     }
 }
 
+/// Completion of an asynchronous D3D12 submission (a fence value).
 pub(crate) struct D3d12Fence {
     pub logical: Arc<Logical>,
     pub value: u64,

@@ -994,13 +994,15 @@ impl CommandListImpl for D3d12CommandList {
         let heap = &timestamps(q)?.heap;
         let dst = resource(dst)?;
         let list = self.list()?;
+        // WriteBufferImmediate zeroes the slots nothing wrote (Q2); cast once, only when needed.
+        let list2 = if runs.iter().any(|r| !r.written) { Some(list.cast::<ID3D12GraphicsCommandList2>().map_err(|_| Error::Unsupported("WriteBufferImmediate (ID3D12GraphicsCommandList2)".into()))?) } else { None };
         for run in runs {
             let n = run.slots.end - run.slots.start;
             if run.written {
                 unsafe { list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, run.slots.start, n, &dst.resource, run.offset) };
             } else {
                 // The destination is in COPY_DEST, as the tracker left it (Q2).
-                let list2: ID3D12GraphicsCommandList2 = list.cast().map_err(|_| Error::Unsupported("WriteBufferImmediate (ID3D12GraphicsCommandList2)".into()))?;
+                let list2 = list2.as_ref().expect("cast above");
                 let base = unsafe { dst.resource.GetGPUVirtualAddress() } + run.offset;
                 let words: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..2 * n as u64).map(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: base + 4 * k, Value: 0 }).collect();
                 unsafe { list2.WriteBufferImmediate(words.len() as u32, words.as_ptr(), None) };
