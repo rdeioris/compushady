@@ -785,7 +785,7 @@ impl Resource {
         }
         let v = view::resolve_view(&t, desc)?;
         // A view is tracked through its texture (`view_of`): no guard of its own.
-        Ok(Resource { inner: self.inner.view(&self.inner, &v)?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None })
+        Ok(Resource { inner: self.device.observe(self.inner.view(&self.inner, &v))?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None })
     }
 
     /// A view of mip level `mip` (every slice): `view(&ViewDesc::new().with_mips(mip..mip + 1))`
@@ -830,7 +830,7 @@ impl Resource {
     /// Map (or unmap with `None`) a tile of a sparse resource to heap memory.
     pub fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Heap, u64)>, slice: u32) -> Result<()> {
         self.device.alive()?;
-        self.inner.bind_tile(x, y, z, heap.map(|(h, o)| (&h.inner, o)), slice)?;
+        self.device.observe(self.inner.bind_tile(x, y, z, heap.map(|(h, o)| (&h.inner, o)), slice))?;
         self.mark_dirty();
         Ok(())
     }

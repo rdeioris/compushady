@@ -155,7 +155,7 @@ impl DescriptorHeap {
     fn quiesce(&self) -> Result<()> {
         let last = self.state.lock().unwrap().last.clone();
         match last {
-            Some(f) if !f.is_done() => f.wait(),
+            Some(f) if !f.is_done() => self.lost.observe(f.wait()),
             _ => Ok(()),
         }
     }

@@ -23,8 +23,13 @@ use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImp
 use crate::types::*;
 use crate::{Error, Format, Plane, Result};
 
+/// A failed call: the loss when its HRESULT says the device is removed, a backend error
+/// otherwise (so creations and submits detect a removal, spec §6.1).
 pub(crate) fn hr(prefix: &str) -> impl FnOnce(windows::core::Error) -> Error + '_ {
-    move |e| Error::Backend(format!("{prefix}: {e}"))
+    move |e| match e.code().0 as u32 {
+        0x887A0005 | 0x887A0006 | 0x887A0007 | 0x887A0020 => Error::DeviceLost { reason: removed_reason(&e), report: None },
+        _ => Error::Backend(format!("{prefix}: {e}")),
+    }
 }
 
 /// The DXGI name of a removed reason.
@@ -352,7 +357,7 @@ impl Logical {
         let mut s = self.state.lock().unwrap();
         f(&self.queue);
         s.fence_value += 1;
-        unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(hr("unable to signal Fence"))?;
+        unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
         Ok(s.fence_value)
     }
 
@@ -361,7 +366,7 @@ impl Logical {
         let value = {
             let mut s = self.state.lock().unwrap();
             s.fence_value += 1;
-            unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(hr("unable to signal Fence"))?;
+            unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
             s.fence_value
         };
         self.wait_for(value)

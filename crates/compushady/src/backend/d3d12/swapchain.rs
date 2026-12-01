@@ -180,7 +180,7 @@ impl SwapchainImpl for D3d12Swapchain {
             list.ResourceBarrier(&after);
             Ok(())
         })?;
-        unsafe { self.swapchain.Present(1, DXGI_PRESENT(0)) }.ok().map_err(hr("unable to Present() Swapchain"))
+        unsafe { self.swapchain.Present(1, DXGI_PRESENT(0)) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))
     }
 }
 

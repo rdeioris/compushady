@@ -1051,7 +1051,7 @@ impl Logical {
         let semaphores = [t];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(|e| if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("waiting for the GPU: {e}")) })
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(lost_or("waiting for the GPU"))
     }
 
     /// vkQueueWaitIdle with the queue's external synchronization.
@@ -1161,9 +1161,14 @@ pub(crate) fn vkerr(e: vk::Result) -> Error {
     Error::Backend(format!("vulkan error: {e}"))
 }
 
+/// A failed call: the loss on `ERROR_DEVICE_LOST`, else a backend error naming what failed.
+pub(crate) fn lost_or(what: &str) -> impl FnOnce(vk::Result) -> Error + '_ {
+    move |e| if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("{what}: {e}")) }
+}
+
 /// A failed vkQueueSubmit: the loss, or a backend error.
 fn submit_err(e: vk::Result) -> Error {
-    if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("unable to submit to Queue: {e}")) }
+    lost_or("unable to submit to Queue")(e)
 }
 
 impl Drop for Logical {

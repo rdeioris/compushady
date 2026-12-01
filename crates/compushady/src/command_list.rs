@@ -143,7 +143,12 @@ impl Device {
         let fence = {
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
-            let fence = self.lost.observe(inner.submit(&resolved, fix.full))?;
+            // Only a failure goes through the lost state: a fence the backend returned keeps what its
+            // work uses, and a later wait reports a loss.
+            let fence = match inner.submit(&resolved, fix.full) {
+                Ok(fence) => fence,
+                Err(e) => return self.lost.observe(Err(e)),
+            };
             state.commit(&tracker, fix.full);
             accel.commit();
             finish(&mut state);

@@ -235,7 +235,9 @@ impl Future for GpuFuture {
                 }
                 if slot.is_none() {
                     if fence.is_done() {
-                        return Poll::Ready(fence.lost.observe(Ok(())));
+                        // The backend's own result, as `Fence::wait` asks it: after a real loss
+                        // D3D12, Metal and wgpu fences read as done (spec §6.1).
+                        return Poll::Ready(fence.lost.observe(fence.inner.wait()));
                     }
                     // Backends that signal completion themselves (WebGPU) need no waiter thread.
                     if fence.inner.register_waker(cx.waker()) {
