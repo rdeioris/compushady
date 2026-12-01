@@ -525,3 +525,44 @@ void main() { output[0].v = float16_t2(0.5, 1.5); }
         clean(&device);
     }
 }
+
+/// A 16-bit push constant (StoragePushConstant16) runs on Vulkan where storagePushConstant16 is
+/// enabled, and is refused with Error::Unsupported naming the feature where it is not.
+#[test]
+fn sixteen_bit_push_constants() {
+    if no_dxc() {
+        return;
+    }
+    let source = "struct Push { float16_t2 v; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+RWStructuredBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = uint(asuint16(push.v.x)) | (uint(asuint16(push.v.y)) << 16); }
+";
+    let shader = shaders::hlsl_with(source, "main", "cs_6_2", CompileOptions::default().enable_16bit_types());
+    for device in devices() {
+        if device.backend() != BackendKind::Vulkan {
+            println!("skipped: {:?} (the test is about Vulkan's storagePushConstant16)", device.backend());
+            continue;
+        }
+        if !device.capabilities().shader_16bit {
+            println!("skipped: {:?} has no 16-bit shader types", device.backend());
+            continue;
+        }
+        let out = device.create_buffer(BufferDesc { size: 16, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let compute = match device.create_compute(&shader, ComputeDesc { uav: &[&out], push_size: 4, ..Default::default() }) {
+            Err(Error::Unsupported(m)) if m.contains("storagePushConstant16") => {
+                println!("skipped: {:?} has no storagePushConstant16 ({m})", device.backend());
+                continue;
+            }
+            r => r.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())),
+        };
+        // f16 0.5 = 0x3800, 1.5 = 0x3E00.
+        compute.dispatch(1, 1, 1, &[0x00, 0x38, 0x00, 0x3E]).unwrap();
+        out.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let value = u32::from_le_bytes(rb.readback(0, 0).unwrap()[..4].try_into().unwrap());
+        assert_eq!(value, 0x3E00_3800, "{:?}", device.backend());
+        clean(&device);
+    }
+}
