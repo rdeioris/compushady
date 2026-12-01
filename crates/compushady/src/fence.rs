@@ -69,6 +69,9 @@ impl Fence {
     ///
     /// Futures (`.await`) never poll: their waiter thread blocks. Apple platforms never poll
     /// unless `COMPUSHADY_WAIT_SPIN_US` asks for it (polling there was slower on a busy machine).
+    ///
+    /// On a lost device it returns [`Error::DeviceLost`](crate::Error::DeviceLost) at once,
+    /// without waiting for the GPU to go idle.
     pub fn wait(&self) -> Result<()> {
         self.lost.check()?;
         // Browsers cannot block (nor read the time this way).

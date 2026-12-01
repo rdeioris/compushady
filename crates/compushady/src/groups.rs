@@ -23,20 +23,25 @@ pub(crate) enum GroupEvent {
     Marker(String),
 }
 
-/// The groups of one list: the open stack, and the depth at which the open render pass started.
+/// The groups of one list: its events with their device-wide numbers (for device-lost
+/// reports), the open stack, and the depth at which the open render pass started.
 #[derive(Default)]
 pub(crate) struct GroupLog {
+    events: Vec<(u32, GroupEvent)>,
     open: Vec<String>,
     pass_floor: Option<usize>,
 }
 
 impl GroupLog {
     /// `name` is already a `stored_name`.
-    pub(crate) fn push(&mut self, name: String) {
-        self.open.push(name);
+    pub(crate) fn push(&mut self, seq: u32, name: String) {
+        self.open.push(name.clone());
+        self.events.push((seq, GroupEvent::Push(name)));
     }
 
-    pub(crate) fn pop(&mut self) -> Result<()> {
+    /// Close the innermost group. `next_seq` gives the event its number, and is called only
+    /// when the pop is allowed: a refused pop takes no number and records nothing.
+    pub(crate) fn pop(&mut self, next_seq: impl FnOnce() -> u32) -> Result<u32> {
         if self.open.len() <= self.pass_floor.unwrap_or(0) {
             return Err(Error::Value(if self.pass_floor.is_some() && !self.open.is_empty() {
                 "pop_group inside a render pass of a group opened outside it".into()
@@ -45,7 +50,14 @@ impl GroupLog {
             }));
         }
         self.open.pop();
-        Ok(())
+        let seq = next_seq();
+        self.events.push((seq, GroupEvent::Pop));
+        Ok(seq)
+    }
+
+    /// `name` is already a `stored_name`.
+    pub(crate) fn marker(&mut self, seq: u32, name: String) {
+        self.events.push((seq, GroupEvent::Marker(name)));
     }
 
     pub(crate) fn enter_pass(&mut self) {
@@ -69,6 +81,40 @@ impl GroupLog {
         }
         Err(Error::Value(format!("submit of a command list with open debug groups: {}", self.open.join(" > "))))
     }
+
+    /// The events, in recording order (kept for reports once the list is submitted).
+    pub(crate) fn into_events(self) -> Vec<(u32, GroupEvent)> {
+        self.events
+    }
+}
+
+/// The open groups after every event numbered up to `seq` (outermost first).
+pub(crate) fn stack_at(events: &[(u32, GroupEvent)], seq: u32) -> Vec<String> {
+    let mut stack = Vec::new();
+    for (_, e) in events.iter().take_while(|(s, _)| *s <= seq) {
+        match e {
+            GroupEvent::Push(n) => stack.push(n.clone()),
+            GroupEvent::Pop => {
+                stack.pop();
+            }
+            GroupEvent::Marker(_) => {}
+        }
+    }
+    stack
+}
+
+/// The last group popped, or marker passed, up to `seq` (Q11).
+pub(crate) fn completed_at(events: &[(u32, GroupEvent)], seq: u32) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut last = None;
+    for (_, e) in events.iter().take_while(|(s, _)| *s <= seq) {
+        match e {
+            GroupEvent::Push(n) => stack.push(n),
+            GroupEvent::Pop => last = stack.pop().map(str::to_string),
+            GroupEvent::Marker(n) => last = Some(n.clone()),
+        }
+    }
+    last
 }
 
 #[cfg(test)]
@@ -77,10 +123,11 @@ mod tests {
 
     fn frame() -> GroupLog {
         let mut g = GroupLog::default();
-        g.push("frame".into());
-        g.push("shadows".into());
-        g.pop().unwrap();
-        g.push("lighting".into());
+        g.push(1, "frame".into());
+        g.push(2, "shadows".into());
+        g.marker(3, "cascade 0 done".into());
+        g.pop(|| 4).unwrap();
+        g.push(5, "lighting".into());
         g
     }
 
@@ -101,22 +148,35 @@ mod tests {
         let mut g = frame();
         let e = g.check_closed().unwrap_err();
         assert!(e.to_string().contains("frame > lighting"), "{e}");
-        g.pop().unwrap();
-        g.pop().unwrap();
+        g.pop(|| 6).unwrap();
+        g.pop(|| 7).unwrap();
         g.check_closed().unwrap();
-        assert!(g.pop().is_err());
+        assert!(g.pop(|| panic!("a refused pop takes no number")).is_err());
     }
 
     #[test]
     fn a_pass_closes_what_it_opens() {
         let mut g = GroupLog::default();
-        g.push("frame".into());
+        g.push(1, "frame".into());
         g.enter_pass();
-        assert!(g.pop().is_err(), "a group opened outside the pass");
-        g.push("draws".into());
+        assert!(g.pop(|| 2).is_err(), "a group opened outside the pass");
+        g.push(3, "draws".into());
         assert!(g.leave_pass().unwrap_err().to_string().contains("draws"));
-        g.pop().unwrap();
+        g.pop(|| 4).unwrap();
         g.leave_pass().unwrap();
-        g.pop().unwrap();
+        g.pop(|| 5).unwrap();
+        // The refused pop recorded nothing.
+        assert_eq!(g.into_events().iter().map(|(s, _)| *s).collect::<Vec<_>>(), [1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn replay_gives_the_stack_and_the_last_completed() {
+        let events = frame().into_events();
+        assert_eq!(stack_at(&events, 0), Vec::<String>::new());
+        assert_eq!(stack_at(&events, 2), ["frame", "shadows"]);
+        assert_eq!(stack_at(&events, 5), ["frame", "lighting"]);
+        assert_eq!(completed_at(&events, 2), None);
+        assert_eq!(completed_at(&events, 3).as_deref(), Some("cascade 0 done"));
+        assert_eq!(completed_at(&events, 4).as_deref(), Some("shadows"));
     }
 }

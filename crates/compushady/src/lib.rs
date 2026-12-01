@@ -163,6 +163,19 @@ impl Device {
         let _ = self.lost.mark(reason.to_string());
     }
 
+    /// Which breadcrumbs this device records (tests): "none" without breadcrumbs.
+    #[doc(hidden)]
+    pub fn debug_breadcrumb_kind(&self) -> &'static str {
+        if self.lost.breadcrumbs { self.inner.breadcrumb_kind() } else { "none" }
+    }
+
+    /// The report a loss would carry now, without losing the device (tests; `None` without
+    /// breadcrumbs).
+    #[doc(hidden)]
+    pub fn debug_breadcrumb_report(&self) -> Option<DeviceLostReport> {
+        self.lost.current_report()
+    }
+
     /// A backend call's result through the lost state: a loss it reports becomes sticky
     /// (creations, review M-5).
     pub(crate) fn observe<T>(&self, r: Result<T>) -> Result<T> {
@@ -591,7 +604,7 @@ impl Resource {
                 self.size()
             )));
         }
-        self.inner.write(offset, data)
+        self.device.observe(self.inner.write(offset, data))
     }
 
     /// Upload tightly packed rows into a buffer laid out with `pitch` bytes per row. For a
@@ -605,7 +618,7 @@ impl Resource {
             if dst >= end {
                 break;
             }
-            self.inner.write(dst, &data[range.start..range.start + (end - dst) as usize])?;
+            self.device.observe(self.inner.write(dst, &data[range.start..range.start + (end - dst) as usize]))?;
         }
         Ok(())
     }
@@ -630,7 +643,7 @@ impl Resource {
             out.extend_from_slice(chunk);
             out.extend_from_slice(filler);
         }
-        self.inner.write(0, &out)
+        self.device.observe(self.inner.write(0, &out))
     }
 
     /// Read `size` bytes at `offset` (`size == 0` reads up to the end).
@@ -644,7 +657,7 @@ impl Resource {
                 self.size()
             )));
         }
-        let data = crate::backend::read_vec(self.inner.as_ref(), offset, size as usize)?;
+        let data = self.device.observe(crate::backend::read_vec(self.inner.as_ref(), offset, size as usize))?;
         self.device.lost.poll()?;
         Ok(data)
     }
@@ -663,7 +676,7 @@ impl Resource {
             Ok(self.inner.read_async(offset, size as usize))
         });
         async move {
-            let data = pending?.await?;
+            let data = lost.observe(pending?.await)?;
             lost.poll()?;
             Ok(data)
         }
@@ -680,7 +693,7 @@ impl Resource {
             )));
         }
         let n = (out.len() as u64).min(self.size() - offset) as usize;
-        self.inner.read(offset, &mut out[..n])?;
+        self.device.observe(self.inner.read(offset, &mut out[..n]))?;
         self.device.lost.poll()
     }
 
@@ -702,7 +715,7 @@ impl Resource {
         let mut out = Vec::with_capacity(len);
         let spare = &mut out.spare_capacity_mut()[..len];
         for y in 0..height as usize {
-            self.inner.read_uninit(pitch as u64 * y as u64, &mut spare[y * row..(y + 1) * row])?;
+            self.device.observe(self.inner.read_uninit(pitch as u64 * y as u64, &mut spare[y * row..(y + 1) * row]))?;
         }
         // SAFETY: the rows cover all `len` bytes and read_uninit wrote each of them.
         unsafe { out.set_len(len) };

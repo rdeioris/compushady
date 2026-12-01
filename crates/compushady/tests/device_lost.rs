@@ -86,3 +86,22 @@ fn a_future_returns_the_loss() {
         assert!(is_hook(&r.unwrap_err()), "{:?}", device.backend());
     }
 }
+
+#[test]
+fn with_breadcrumbs_the_hook_carries_a_report() {
+    for device in breadcrumb_devices() {
+        let mut list = device.create_command_list().unwrap();
+        list.set_label("frame 1");
+        list.push_group("frame");
+        list.pop_group().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        device.debug_lose("test hook");
+        let e = device.create_command_list().err().unwrap();
+        let Error::DeviceLost { reason, report } = e else { panic!("{e:?}") };
+        assert_eq!(reason, "test hook");
+        let report = report.unwrap_or_else(|| panic!("{:?}: no report with breadcrumbs", device.backend()));
+        // Nothing hung: the list is the last one submitted, and no group is open.
+        assert!(report.open_groups.is_empty(), "{report:?}");
+        println!("{:?} ({}): {report:?}", device.backend(), device.debug_breadcrumb_kind());
+    }
+}

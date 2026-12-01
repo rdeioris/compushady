@@ -221,6 +221,37 @@ pub trait DeviceImpl: Send + Sync {
     fn lost_reason(&self) -> Option<String> {
         None
     }
+    /// Read the backend's breadcrumbs and fault information (called at the first detection of a
+    /// loss, with breadcrumbs on, and by `Device::debug_breadcrumb_report`). It runs while the
+    /// loss is being set: it must not call into the core.
+    fn lost_info(&self) -> LostInfo {
+        LostInfo::default()
+    }
+    /// Which breadcrumbs the device records: "dred", "amd-buffer-marker", "nv-checkpoints",
+    /// "metal-encoder-status" or "none" (tests).
+    fn breadcrumb_kind(&self) -> &'static str {
+        "none"
+    }
+}
+
+/// What a backend can tell about a loss, with breadcrumbs (spec §6.2).
+#[derive(Debug, Default, Clone)]
+pub struct LostInfo {
+    /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal).
+    pub list: Option<u64>,
+    /// The backend read the groups itself (D3D12 DRED): list label, open groups, last completed.
+    pub groups: Option<(String, Vec<String>, Option<String>)>,
+    /// Group event numbers the GPU reached: the stack is read at the one belonging to the
+    /// faulting list (Vulkan markers, Metal's faulted encoder).
+    pub open_at: Vec<u32>,
+    /// Group event numbers known completed (the same as `open_at` on Vulkan).
+    pub completed_at: Vec<u32>,
+    /// A faulting GPU virtual address.
+    pub fault_address: Option<u64>,
+    /// Names of resources at or near `fault_address`.
+    pub fault_resources: Vec<String>,
+    /// Backend-specific text for `DeviceLostReport::details`.
+    pub details: String,
 }
 
 /// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).
@@ -384,6 +415,8 @@ pub trait CommandListImpl: Send {
     }
     /// Name the object in the backend (no-op where the API has no setter).
     fn set_label(&mut self, _label: &str) {}
+    /// The core's id of this list, for `LostInfo::list` (Metal keeps it; others ignore it).
+    fn set_list_id(&mut self, _id: u64) {}
     /// The name the backend's current list has, where the API can read it back (tests; `None`
     /// elsewhere).
     fn debug_native_label(&self) -> Option<String> {

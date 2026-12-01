@@ -60,6 +60,8 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 /// unknown after it.
 pub struct CommandList {
     device: Device,
+    /// The device's number for this list (from 1), for device-lost reports.
+    id: u64,
     inner: Box<dyn CommandListImpl>,
     tracker: ListTracker,
     /// Every resource (the texture, for mip views) the list touched, by tracker key.
@@ -129,8 +131,10 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         self.alive()?;
-        let inner = self.observe(self.inner.create_command_list())?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default(), timestamps: Vec::new(), resolved_late: KeySet::default() })
+        let mut inner = self.observe(self.inner.create_command_list())?;
+        let id = self.lost.next_list_id();
+        inner.set_list_id(id);
+        Ok(CommandList { device: self.clone(), id, inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default(), timestamps: Vec::new(), resolved_late: KeySet::default() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -156,7 +160,7 @@ impl Device {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
         list.accel.check_submit()?;
-        let CommandList { inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, .. } = list;
+        let CommandList { id, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
         let fence = {
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
@@ -181,6 +185,7 @@ impl Device {
         for h in &heaps {
             h.track(&fence);
         }
+        self.lost.record(id, label, groups.into_events(), &fence);
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
         Ok(Fence::new(fence, kept, &self.waits, &self.lost))
@@ -305,15 +310,15 @@ impl CommandList {
         }
         let seq = self.device.lost.next_seq();
         let name = stored_name(name);
-        self.groups.push(name.clone());
+        self.groups.push(seq, name.clone());
         self.group_cmd(seq, GroupEvent::Push(name));
     }
 
     /// Close the innermost debug group.
     pub fn pop_group(&mut self) -> Result<()> {
         self.usable()?;
-        self.groups.pop()?;
-        let seq = self.device.lost.next_seq();
+        let lost = &self.device.lost;
+        let seq = self.groups.pop(|| lost.next_seq())?;
         self.group_cmd(seq, GroupEvent::Pop);
         Ok(())
     }
@@ -324,7 +329,9 @@ impl CommandList {
             return;
         }
         let seq = self.device.lost.next_seq();
-        self.group_cmd(seq, GroupEvent::Marker(stored_name(name)));
+        let name = stored_name(name);
+        self.groups.marker(seq, name.clone());
+        self.group_cmd(seq, GroupEvent::Marker(name));
     }
 
     /// To the open pass's commands, or to the backend now (a failure poisons the list).
@@ -506,7 +513,8 @@ impl CommandList {
             }
             Err(e) => {
                 self.poisoned = true;
-                Err(e)
+                // A loss the backend reports while recording becomes sticky.
+                self.device.observe(Err(e))
             }
         }
     }
@@ -984,11 +992,11 @@ impl CommandList {
         self.groups.leave_pass()?;
         let pass = self.pass.take().expect("checked above");
         // The tracker moves on before the backend calls: any error from here on poisons the list.
-        let result = self.flush_pass(&pass);
-        if result.is_err() {
+        if let Err(e) = self.flush_pass(&pass) {
             self.poisoned = true;
+            return self.device.observe(Err(e));
         }
-        result
+        Ok(())
     }
 
     /// `run` for a whole pass: one operation for the tracker (the merged uses of every command),

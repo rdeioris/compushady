@@ -142,6 +142,20 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         }
         false
     });
+    if options.breadcrumbs {
+        // Process-wide, for devices created from now on (Q19): logical devices are created on
+        // first use, after this.
+        let mut s: Option<ID3D12DeviceRemovedExtendedDataSettings1> = None;
+        if unsafe { D3D12GetDebugInterface(&mut s) }.is_ok()
+            && let Some(s) = s
+        {
+            unsafe {
+                s.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                s.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                s.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            }
+        }
+    }
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(hr("unable to create DXGI factory"))?;
     let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
     let mut i = 0;
@@ -164,7 +178,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
             is_hardware,
             is_discrete: is_hardware && desc.DedicatedVideoMemory > 0,
         };
-        devices.push(Arc::new(D3d12Device { adapter, info, debug, logical: OnceLock::new() }));
+        devices.push(Arc::new(D3d12Device { adapter, info, debug, breadcrumbs: options.breadcrumbs, logical: OnceLock::new() }));
     }
     Ok(devices)
 }
@@ -513,6 +527,8 @@ pub struct D3d12Device {
     adapter: IDXGIAdapter1,
     info: DeviceInfo,
     debug: bool,
+    /// `BackendOptions::breadcrumbs`: DRED is on.
+    breadcrumbs: bool,
     logical: OnceLock<std::result::Result<Arc<Logical>, String>>,
 }
 
@@ -774,6 +790,17 @@ impl DeviceImpl for D3d12Device {
         self.logical.get().and_then(|l| l.as_ref().ok()).and_then(|l| l.removed())
     }
 
+    fn lost_info(&self) -> super::LostInfo {
+        match self.logical.get().and_then(|l| l.as_ref().ok()) {
+            Some(l) if self.breadcrumbs => dred_info(&l.device),
+            _ => super::LostInfo::default(),
+        }
+    }
+
+    fn breadcrumb_kind(&self) -> &'static str {
+        if self.breadcrumbs { "dred" } else { "none" }
+    }
+
     fn debug_messages(&self) -> Vec<String> {
         let Ok(l) = self.logical() else { return Vec::new() };
         let Some(q) = l.info_queue.as_ref() else { return Vec::new() };
@@ -807,5 +834,144 @@ impl DeviceImpl for D3d12Device {
             q.ClearStoredMessages();
         }
         out
+    }
+}
+
+/// A wide string DRED hands out ("" for null).
+fn wide_str(p: windows::core::PCWSTR) -> String {
+    if p.is_null() { String::new() } else { unsafe { p.to_string() }.unwrap_or_default() }
+}
+
+/// DRED's view of a removed device: the operations of the list it was executing, replayed into
+/// groups, and the page fault with the resources around it. Before a removal (the test hook)
+/// DRED has no output, and this is empty.
+fn dred_info(device: &ID3D12Device) -> super::LostInfo {
+    let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData2>() else {
+        return super::LostInfo { details: "DRED is not available on this device".into(), ..Default::default() };
+    };
+    let mut info = super::LostInfo::default();
+    if let Ok(out) = unsafe { dred.GetAutoBreadcrumbsOutput1() } {
+        let mut nodes = Vec::new();
+        let mut node = out.pHeadAutoBreadcrumbNode;
+        while !node.is_null() {
+            // SAFETY: DRED's output lives as long as the device.
+            nodes.push(unsafe { &*node });
+            node = unsafe { (*node).pNext };
+        }
+        let last_of = |n: &D3D12_AUTO_BREADCRUMB_NODE1| if n.pLastBreadcrumbValue.is_null() { 0 } else { (unsafe { *n.pLastBreadcrumbValue }) as usize };
+        let shape: Vec<(usize, usize)> = nodes.iter().map(|n| (last_of(n), n.BreadcrumbCount as usize)).collect();
+        if let Some(i) = pick_dred_node(&shape) {
+            let n = nodes[i];
+            let (last, count) = shape[i];
+            let ops = if n.pCommandHistory.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(n.pCommandHistory, count) } };
+            let contexts: std::collections::HashMap<u32, String> = if n.pBreadcrumbContexts.is_null() {
+                Default::default()
+            } else {
+                unsafe { std::slice::from_raw_parts(n.pBreadcrumbContexts, n.BreadcrumbContextsCount as usize) }.iter().map(|c| (c.BreadcrumbIndex, wide_str(c.pContextString))).collect()
+            };
+            let (stack, completed) = dred_groups(ops, last, &contexts);
+            let list = wide_str(n.pCommandListDebugNameW);
+            let history: Vec<String> = ops
+                .iter()
+                .enumerate()
+                .map(|(i, op)| {
+                    let mark = if i < last { "  done" } else if i == last { "->    " } else { "      " };
+                    let context = contexts.get(&(i as u32)).map(|c| format!(" '{c}'")).unwrap_or_default();
+                    format!("{mark} {}{context}", dred_op_name(*op))
+                })
+                .collect();
+            info.details = format!("DRED: list '{list}' completed {last} of {count} operations ({} lists in the output):\n{}", nodes.len(), history.join("\n"));
+            info.groups = Some((list, stack, completed));
+        }
+    }
+    let mut fault = D3D12_DRED_PAGE_FAULT_OUTPUT2::default();
+    if unsafe { dred.GetPageFaultAllocationOutput2(&mut fault) }.is_ok() && fault.PageFaultVA != 0 {
+        info.fault_address = Some(fault.PageFaultVA);
+        for head in [fault.pHeadExistingAllocationNode, fault.pHeadRecentFreedAllocationNode] {
+            let mut a = head;
+            while !a.is_null() {
+                let node = unsafe { &*a };
+                let name = wide_str(node.ObjectNameW);
+                if !name.is_empty() {
+                    info.fault_resources.push(name);
+                }
+                a = node.pNext;
+            }
+        }
+    }
+    info
+}
+
+/// The name of a DRED operation, for the history in `details` (the number for the rarer ones).
+fn dred_op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op {
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "SetMarker",
+        D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT => "BeginEvent",
+        D3D12_AUTO_BREADCRUMB_OP_ENDEVENT => "EndEvent",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED => "DrawInstanced",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED => "DrawIndexedInstanced",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT => "ExecuteIndirect",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "Dispatch",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS => "DispatchRays",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH => "DispatchMesh",
+        D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION => "CopyBufferRegion",
+        D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION => "CopyTextureRegion",
+        D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE => "CopyResource",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE => "ResolveSubresource",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW => "ClearRenderTargetView",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW => "ClearUnorderedAccessView",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW => "ClearDepthStencilView",
+        D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER => "ResourceBarrier",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA => "ResolveQueryData",
+        D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE => "BuildRaytracingAccelerationStructure",
+        _ => return format!("op {}", op.0),
+    };
+    name.to_string()
+}
+
+/// The node DRED was executing (review M-14): the first one part way through
+/// (`0 < last < count`), else the first not finished. `nodes` holds `(last, count)` in list order.
+pub(crate) fn pick_dred_node(nodes: &[(usize, usize)]) -> Option<usize> {
+    nodes.iter().position(|&(last, count)| 0 < last && last < count).or_else(|| nodes.iter().position(|&(last, count)| last < count))
+}
+
+/// Replay the first `last` operations: the open event stack and the last completed event or
+/// marker (Q11).
+pub(crate) fn dred_groups(ops: &[D3D12_AUTO_BREADCRUMB_OP], last: usize, contexts: &std::collections::HashMap<u32, String>) -> (Vec<String>, Option<String>) {
+    let (mut stack, mut completed) = (Vec::<String>::new(), None);
+    for (i, op) in ops[..last.min(ops.len())].iter().enumerate() {
+        let text = contexts.get(&(i as u32)).cloned().unwrap_or_default();
+        if *op == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT {
+            stack.push(text);
+        } else if *op == D3D12_AUTO_BREADCRUMB_OP_ENDEVENT {
+            completed = stack.pop();
+        } else if *op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER {
+            completed = Some(text);
+        }
+    }
+    (stack, completed)
+}
+
+#[cfg(test)]
+mod dred_tests {
+    use super::*;
+
+    #[test]
+    fn the_partly_done_node_is_picked() {
+        // A finished list, the hung one (3 of 9 done), one queued behind it.
+        assert_eq!(pick_dred_node(&[(5, 5), (3, 9), (0, 4)]), Some(1));
+        assert_eq!(pick_dred_node(&[(5, 5), (0, 4), (0, 2)]), Some(1));
+        assert_eq!(pick_dred_node(&[(5, 5)]), None);
+    }
+
+    #[test]
+    fn the_replay_gives_open_groups_and_the_last_completed() {
+        let (b, e, m, d) = (D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT, D3D12_AUTO_BREADCRUMB_OP_ENDEVENT, D3D12_AUTO_BREADCRUMB_OP_SETMARKER, D3D12_AUTO_BREADCRUMB_OP_DISPATCH);
+        let ops = [b, b, m, d, e, b, d, e, e];
+        let contexts: std::collections::HashMap<u32, String> = [(0, "frame"), (1, "shadows"), (2, "cascade 0 done"), (5, "lighting")].into_iter().map(|(i, s)| (i, s.to_string())).collect();
+        assert_eq!(dred_groups(&ops, 3, &contexts), (vec!["frame".to_string(), "shadows".to_string()], Some("cascade 0 done".to_string())));
+        assert_eq!(dred_groups(&ops, 6, &contexts), (vec!["frame".to_string(), "lighting".to_string()], Some("shadows".to_string())));
+        // A `last` past the history replays all of it.
+        assert_eq!(dred_groups(&ops, 99, &contexts), (Vec::new(), Some("frame".to_string())));
     }
 }
