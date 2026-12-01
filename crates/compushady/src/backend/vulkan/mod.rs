@@ -313,18 +313,24 @@ pub(crate) struct Logical {
 /// Marker slots of VK_AMD_buffer_marker: one per command list, round robin.
 pub(crate) const MARKER_SLOTS: u32 = 256;
 
+/// Why a list whose fence signaled did not reach its end marker.
+const RESET_REASON: &str = "VK_ERROR_DEVICE_LOST (not reported by the driver: the GPU queue was reset before the list reached its end marker)";
+
 /// The breadcrumbs a logical device records (spec §6.2).
 pub(crate) enum Markers {
     /// VK_AMD_buffer_marker: each list writes 0 into its slot when it starts, then the number
     /// of each group event once the work before it is done. The buffer is host-coherent and
-    /// stays mapped, so it can be read on a live device as well as after a loss.
+    /// stays mapped, so it can be read on a live device as well as after a loss. A second word
+    /// per slot (from `MARKER_SLOTS` on) gets the list's end value when the list ends: a list
+    /// whose fence signaled without it was cut short by a reset that the driver does not report
+    /// (amdgpu's per-queue reset under RADV).
     Amd { loader: ash::amd::buffer_marker::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, map: MarkerMap, next: std::sync::atomic::AtomicU32 },
     /// VK_NV_device_diagnostic_checkpoints: each group event sets its number as a checkpoint,
     /// read back only after a loss.
     Nv { loader: ash::nv::device_diagnostic_checkpoints::Device },
 }
 
-/// The mapping of the AMD marker buffer (`MARKER_SLOTS` words). It lives as long as the
+/// The mapping of the AMD marker buffer (`2 * MARKER_SLOTS` words). It lives as long as the
 /// `Logical` and is only read (with volatile reads: the GPU writes it).
 pub(crate) struct MarkerMap(*mut u32);
 unsafe impl Send for MarkerMap {}
@@ -334,7 +340,7 @@ impl Markers {
     /// The AMD marker buffer, zeroed and mapped; `None` when it cannot be made.
     unsafe fn amd(i: &ash::Instance, device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Option<Self> {
         unsafe {
-            let size = 4 * MARKER_SLOTS as u64;
+            let size = 8 * MARKER_SLOTS as u64;
             let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None).ok()?;
             let req = device.get_buffer_memory_requirements(buffer);
             // Coherent explicitly: a cached, non-coherent type would need an invalidate before
@@ -369,6 +375,41 @@ impl Markers {
             Markers::Nv { .. } => Vec::new(),
         }
     }
+
+    /// AMD markers: a ticket for a new list, its slot's two words zeroed in `cmd` (just begun).
+    pub(crate) unsafe fn begin(&self, cmd: vk::CommandBuffer) -> Option<u32> {
+        let Markers::Amd { loader, buffer, next, .. } = self else { return None };
+        let ticket = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let slot = (ticket % MARKER_SLOTS) as u64;
+        unsafe {
+            loader.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, *buffer, 4 * slot, 0);
+            loader.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, *buffer, 4 * (MARKER_SLOTS as u64 + slot), 0);
+        }
+        Some(ticket)
+    }
+
+    /// AMD markers: list `ticket`'s end value, written once all of its work is done.
+    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32) {
+        if let Markers::Amd { loader, buffer, .. } = self {
+            let offset = 4 * (MARKER_SLOTS + ticket % MARKER_SLOTS) as u64;
+            unsafe { loader.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, offset, end_value(ticket)) };
+        }
+    }
+
+    /// AMD markers: whether list `ticket`, whose fence signaled, reached its end marker. `None`
+    /// when its slot went to a later list (`MARKER_SLOTS` lists created since): no telling.
+    fn ended(&self, ticket: u32) -> Option<bool> {
+        let Markers::Amd { map, next, .. } = self else { return None };
+        let value = unsafe { std::ptr::read_volatile(map.0.add((MARKER_SLOTS + ticket % MARKER_SLOTS) as usize)) };
+        // After the read: a list that reuses the slot is created before it zeroes the word.
+        let reused = next.load(std::sync::atomic::Ordering::SeqCst).wrapping_sub(ticket) > MARKER_SLOTS;
+        (!reused).then_some(value == end_value(ticket))
+    }
+}
+
+/// The end marker value of list `ticket` (never 0, the value the word starts with).
+fn end_value(ticket: u32) -> u32 {
+    ticket.wrapping_add(1).max(1)
 }
 
 pub struct VulkanDevice {
@@ -1295,6 +1336,8 @@ pub(crate) struct VulkanFence {
     pub value: u64,
     /// Buffers the work reads (TLAS instances, BLAS scratch), freed after it completes.
     pub keep: Vec<raytracing::RawBuffer>,
+    /// The list's AMD marker ticket: its end marker is checked when a wait succeeds.
+    pub marker: Option<u32>,
 }
 
 impl Drop for VulkanFence {
@@ -1311,7 +1354,13 @@ impl super::FenceImpl for VulkanFence {
         self.logical.value_done(self.value)
     }
     fn wait(&self) -> Result<()> {
-        self.logical.wait_value(self.value)
+        self.logical.wait_value(self.value)?;
+        // amdgpu's per-queue reset completes the hung list's fence, and RADV reports no loss
+        // (it fails the next submission): only the end marker tells (breadcrumbs on).
+        match (&self.logical.markers, self.marker) {
+            (Some(m), Some(ticket)) if m.ended(ticket) == Some(false) => Err(Error::DeviceLost { reason: RESET_REASON.into(), report: None }),
+            _ => Ok(()),
+        }
     }
 }
 

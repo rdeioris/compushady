@@ -10,10 +10,12 @@
 //! lspci -k | grep -A3 -iE "vga|3d"; journalctl -k | tail -50   # the GPU after: note a reset
 //! ```
 //!
-//! Where the loss shows depends on the driver. amdgpu (recent kernels) resets only the hung
-//! queue, and RADV's wait for the hung list then returns success. So the test accepts the loss
-//! from the wait or from one follow-up submission: in both cases the report names the hung
-//! list, which the table of the last 64 lists still holds.
+//! Where the loss shows depends on the driver. amdgpu (Linux 7.0 on the test box) resets only
+//! the hung queue: RADV's wait for the hung list returns success, and only the next submission
+//! fails, with VK_ERROR_DEVICE_LOST (the context is guilty). With VK_AMD_buffer_marker,
+//! compushady sees the hung list's end marker missing and fails that wait already. So the test
+//! accepts the loss from the wait or from one follow-up submission: in both cases the report
+//! names the hung list, which the table of the last 64 lists still holds.
 //!
 //! Expected on Vulkan: with AMD or NV markers, `open_groups == ["frame", "shadows", "cascade 2"]`
 //! and `list == "hang test"`; without them, empty groups and a `details` that says so. The D3D12

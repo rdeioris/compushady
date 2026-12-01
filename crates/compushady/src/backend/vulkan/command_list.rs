@@ -42,6 +42,8 @@ pub(crate) struct VulkanCommandList {
     in_pass: bool,
     /// The list's slot in the AMD marker buffer (with VK_AMD_buffer_marker).
     marker_slot: Option<u32>,
+    /// The ticket that slot was taken with (its end marker's value comes from it).
+    marker_ticket: Option<u32>,
 }
 
 impl VulkanCommandList {
@@ -49,14 +51,8 @@ impl VulkanCommandList {
         let list = logical.begin_list()?;
         let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
         // A fresh slot, zeroed when the list starts: what it holds later is this list's.
-        let marker_slot = match &logical.markers {
-            Some(super::Markers::Amd { loader, buffer, next, .. }) => {
-                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % super::MARKER_SLOTS;
-                unsafe { loader.cmd_write_buffer_marker(list.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, *buffer, 4 * slot as u64, 0) };
-                Some(slot)
-            }
-            _ => None,
-        };
+        let marker_ticket = logical.markers.as_ref().and_then(|m| unsafe { m.begin(list.cmd) });
+        let marker_slot = marker_ticket.map(|t| t % super::MARKER_SLOTS);
         Ok(Self {
             logical,
             list: Some(list),
@@ -70,6 +66,7 @@ impl VulkanCommandList {
             bound: Bound::default(),
             in_pass: false,
             marker_slot,
+            marker_ticket,
         })
     }
 
@@ -484,6 +481,9 @@ impl CommandListImpl for VulkanCommandList {
         // A failed `vkQueueSubmit` (device lost) may leave work running and gives no value to
         // wait on: the chunks stay in the pool, never reused, until the device drops.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
+            unsafe { m.end(list.cmd, ticket) };
+        }
         let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
             Ok(value) => value,
             Err(e) => {
@@ -502,7 +502,7 @@ impl CommandListImpl for VulkanCommandList {
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep) }))
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep), marker: self.marker_ticket }))
     }
 
     fn debug_barrier_count(&self) -> usize {

@@ -146,3 +146,35 @@ fn amd_markers_reach_the_last_event() {
         clean(&device);
     }
 }
+
+/// The AMD end markers (which catch a reset the driver does not report) never fail a list that
+/// ran: also when more lists than the marker slots are in flight, and waited for late.
+#[test]
+fn amd_end_markers_pass_lists_that_ran() {
+    for device in breadcrumb_devices() {
+        if device.debug_breadcrumb_kind() != "amd-buffer-marker" {
+            println!("skipped: {:?} records {}", device.backend(), device.debug_breadcrumb_kind());
+            continue;
+        }
+        // More than the 256 slots: the first lists' slots are reused before they are waited for.
+        let fences: Vec<Fence> = (0..600)
+            .map(|i| {
+                let mut list = device.create_command_list().unwrap();
+                if i % 2 == 0 {
+                    list.push_group("frame");
+                    list.pop_group().unwrap();
+                }
+                device.submit(list).unwrap()
+            })
+            .collect();
+        for f in fences.iter().rev() {
+            f.wait().unwrap();
+        }
+        // Waited for at once, while their slots are theirs.
+        for _ in 0..4 {
+            device.submit(device.create_command_list().unwrap()).unwrap().wait().unwrap();
+        }
+        assert!(!device.is_lost());
+        clean(&device);
+    }
+}
