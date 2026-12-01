@@ -166,6 +166,10 @@ pub(crate) struct MetalCommandList {
     encoders: usize,
     /// The end sample of the last encoder closed, while no encoder opened after it (review I-5).
     last_end: Option<(usize, u32)>,
+    /// The trailing command buffer and the event it waits for, made at the list's first
+    /// timestamp or resolve: `commandBuffer` can block on a full queue, which must not happen in
+    /// `submit` under the core's device lock.
+    trailing: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLSharedEvent>>)>,
 }
 
 // The command buffer and encoders are used by one thread at a time (CommandList is not Sync).
@@ -193,7 +197,18 @@ impl MetalCommandList {
             samples: ListSamples::default(),
             encoders: 0,
             last_end: None,
+            trailing: None,
         })
+    }
+
+    /// Make the trailing command buffer (see `trailing`), once.
+    fn ensure_trailing(&mut self) -> Result<()> {
+        if self.trailing.is_none() {
+            let event = self.gpu.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
+            let cb = self.gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+            self.trailing = Some((cb, event));
+        }
+        Ok(())
     }
 
     /// An encoder was just opened (compute, blit, accel, render, flush or carrier).
@@ -505,8 +520,8 @@ impl CommandListImpl for MetalCommandList {
         // Samples or resolves: a trailing command buffer resolves them once the list's own has
         // completed (its completed handler signals the event the trailing one waits for).
         let trailing = if self.samples.needs_trailing() {
-            let event = self.gpu.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
-            let cb = self.gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+            // Made before the device lock was taken (`ensure_trailing`).
+            let (cb, event) = self.trailing.take().ok_or_else(|| Error::Backend("a Metal list with timestamps has no trailing command buffer".into()))?;
             cb.setLabel(self.cb.label().as_deref());
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
             self.samples.encode_trailing(&cb, &self.gpu.fence)?;
@@ -567,7 +582,8 @@ impl CommandListImpl for MetalCommandList {
     fn prepare_timestamp(&mut self) -> Result<()> {
         // The samples this timestamp may need (a pending start and its encoder's end, or a
         // carrier), taken now so that an exhausted pool refuses it before anything is recorded.
-        self.samples.reserve(&self.gpu, 2)
+        self.samples.reserve(&self.gpu, 2)?;
+        self.ensure_trailing()
     }
 
     fn write_timestamp(&mut self, q: &dyn TimestampsImpl, index: u32) -> Result<()> {
@@ -603,6 +619,7 @@ impl CommandListImpl for MetalCommandList {
             self.carrier()?;
         }
         // Encoded in the trailing command buffer (see `timestamps`).
+        self.ensure_trailing()?;
         self.samples.defer(store, runs, dst_buf, is_untracked(dst));
         Ok(())
     }

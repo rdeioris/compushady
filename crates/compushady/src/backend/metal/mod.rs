@@ -33,6 +33,9 @@ use crate::{CompareOp, Error, Format, Result};
 
 pub(crate) type MtlDevice = ProtocolObject<dyn MTLDevice>;
 
+/// Command buffers a device's queue holds before `commandBuffer` blocks.
+const MAX_COMMAND_BUFFERS: usize = 512;
+
 pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
     use MTLPixelFormat as P;
     Some(match f {
@@ -374,7 +377,10 @@ impl MetalDevice {
             // Apple silicon is integrated but compushady always preferred it: report what Metal says.
             is_discrete: !unified && !low_power || removable,
         };
-        let queue = device.newCommandQueue().expect("Metal command queue");
+        // Room for many live lists: a list takes one command buffer when it is created, and a
+        // list with timestamps a second one at its first timestamp or resolve (Metal's default
+        // is 64, and `commandBuffer` blocks past it).
+        let queue = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
         let fence = device.newFence().expect("Metal fence");
         let timestamp_set = timestamps::timestamp_set(&device);
         let correlation = Mutex::new(timestamps::Correlation::new(&device));

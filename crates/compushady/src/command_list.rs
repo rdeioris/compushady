@@ -565,8 +565,8 @@ impl CommandList {
     /// the work after it may start). Not inside a render pass. compushady adds no barrier for
     /// it; use them in pairs around passes (spec §3.1 "Precision"). On Metal, a list's first
     /// timestamp follows only the encoder open when it is written, so write it before the work
-    /// you measure. On Metal it is an `Error::Value` (the list stays usable) when too many lists
-    /// with timestamps are in flight for the device's sample pool.
+    /// you measure. On Metal it is an `Error::Value` (the list stays usable) when the device's
+    /// timestamp sample pool is exhausted.
     pub fn write_timestamp(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
         self.usable()?;
         self.not_in_pass("write_timestamp")?;

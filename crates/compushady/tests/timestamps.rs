@@ -247,6 +247,44 @@ fn many_timestamped_lists_in_flight() {
     }
 }
 
+/// More timestamped lists recorded before any submit than Metal's default queue holds (64
+/// command buffers), then all submitted from one thread: no submit may block on the queue while
+/// it holds the device lock. On a thread with a deadline, so a hang fails the test.
+#[test]
+fn more_timestamped_lists_than_a_default_metal_queue_holds() {
+    const LISTS: u32 = 100;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for device in ts_devices() {
+            let q = device.create_timestamps(2 * LISTS).unwrap();
+            let rb = device.create_buffer(BufferDesc { size: 16 * LISTS as u64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            let lists: Vec<CommandList> = (0..LISTS)
+                .map(|i| {
+                    let mut list = device.create_command_list().unwrap();
+                    list.write_timestamp(&q, 2 * i).unwrap();
+                    list.write_timestamp(&q, 2 * i + 1).unwrap();
+                    list.resolve_timestamps(&q, 2 * i..2 * i + 2, &rb, 16 * i as u64).unwrap();
+                    list
+                })
+                .collect();
+            let fences: Vec<Fence> = lists.into_iter().map(|l| device.submit(l).unwrap()).collect();
+            for f in fences {
+                f.wait().unwrap();
+            }
+            let t = ticks(&rb);
+            assert!(t.chunks(2).all(|p| p[0] != 0 && p[0] <= p[1]), "{:?}: {t:?}", device.backend());
+            clean(&device);
+        }
+        done.send(()).unwrap();
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("recording and submitting {LISTS} timestamped lists did not finish in 120 s"),
+        // The thread panicked: its assertion is in the output above.
+        Err(e) => panic!("the test thread failed: {e}"),
+    }
+}
+
 /// Metal's sample pool is finite: once a list holds all of it, `write_timestamp` is an
 /// `Error::Value` that leaves the list usable, and the pool is whole again once it completed.
 /// (One list: a Metal queue blocks past 64 command buffers, so held lists cannot exhaust it.)

@@ -59,31 +59,45 @@ pub(crate) struct SamplePool {
     buffers: Vec<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>>,
     /// Free chunks: (buffer index, first sample).
     free: Vec<(usize, u32)>,
+    /// Metal refused a new buffer at every size: not asked again.
+    failed: Option<String>,
 }
 
 impl SamplePool {
     /// A free chunk, creating a buffer (lazily, up to `POOL_BUFFERS`) when none is left.
-    /// `None` when the pool is exhausted.
-    fn take(&mut self, gpu: &Gpu) -> Option<Chunk> {
+    /// `Ok(None)` when the pool is exhausted; an `Error::Backend` when Metal refuses a new
+    /// buffer at every size (remembered: later calls return it without asking again).
+    fn take(&mut self, gpu: &Gpu) -> Result<Option<Chunk>> {
         if self.free.is_empty() && self.buffers.len() < POOL_BUFFERS {
-            let set = gpu.timestamp_set.as_ref()?;
+            if let Some(reason) = &self.failed {
+                return Err(Error::Backend(reason.clone()));
+            }
+            let set = gpu.timestamp_set.as_ref().ok_or_else(|| Error::Unsupported("timestamps on this Metal device".into()))?;
             let mut samples = POOL_BUFFER_SAMPLES;
+            let mut refused = String::new();
             while samples >= CHUNK {
                 let desc = MTLCounterSampleBufferDescriptor::new();
                 desc.setCounterSet(Some(set));
                 desc.setStorageMode(MTLStorageMode::Private);
                 unsafe { desc.setSampleCount(samples as usize) };
-                if let Ok(buffer) = gpu.device.newCounterSampleBufferWithDescriptor_error(&desc) {
-                    let index = self.buffers.len();
-                    self.buffers.push(buffer);
-                    self.free.extend((0..samples / CHUNK).rev().map(|c| (index, c * CHUNK)));
-                    break;
+                match gpu.device.newCounterSampleBufferWithDescriptor_error(&desc) {
+                    Ok(buffer) => {
+                        let index = self.buffers.len();
+                        self.buffers.push(buffer);
+                        self.free.extend((0..samples / CHUNK).rev().map(|c| (index, c * CHUNK)));
+                        break;
+                    }
+                    Err(e) => refused = e.localizedDescription().to_string(),
                 }
                 samples /= 2;
             }
+            if self.free.is_empty() {
+                let reason = format!("unable to create a Metal counter sample buffer: {refused}");
+                self.failed = Some(reason.clone());
+                return Err(Error::Backend(reason));
+            }
         }
-        let (index, base) = self.free.pop()?;
-        Some(Chunk { buffer: self.buffers[index].clone(), index, base })
+        Ok(self.free.pop().map(|(index, base)| Chunk { buffer: self.buffers[index].clone(), index, base }))
     }
 
     pub(crate) fn give_back(&mut self, chunks: Vec<(usize, u32)>) {
@@ -157,7 +171,7 @@ impl ListSamples {
     /// exhausted pool is an `Error::Value` there, and later allocations for its samples succeed.
     pub(crate) fn reserve(&mut self, gpu: &Gpu, n: u32) -> Result<()> {
         if self.chunks.is_empty() || self.next + n > CHUNK {
-            let chunk = gpu.sample_pool.lock().unwrap().take(gpu).ok_or_else(|| Error::Value("too many lists with timestamps in flight on this Metal device".into()))?;
+            let chunk = gpu.sample_pool.lock().unwrap().take(gpu)?.ok_or_else(|| Error::Value("timestamp sample pool exhausted".into()))?;
             self.chunks.push(chunk);
             self.next = 0;
         }
