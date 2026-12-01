@@ -79,8 +79,13 @@ fn unescape(s: &str) -> String {
 /// recorded now by compiling it once to SPIR-V. So a library with includes runs DXC already at
 /// this point, and its errors surface here. The probe compiles the bare library, not the
 /// emulation program, so an `#include` behind an `#if` on a macro of the emulation prelude is
-/// recorded as the bare library sees it.
+/// recorded as the bare library sees it. It also compiles it with the `lib_` profile, while the
+/// emulation is compiled later as `cs_6_5` or newer: includes chosen by an `#if` on the stage or
+/// the shader model (`__SHADER_TARGET_STAGE`, `__SHADER_TARGET_MINOR`) can differ between the two.
+///
+/// The emulation is HLSL 2021 code (templates), so an `hlsl_version` before 2021 is refused here.
 pub fn library_blob(source: &str, profile: &str, options: &CompileOptions) -> Result<ShaderBlob> {
+    check_hlsl_version(options)?;
     // Either would read back as something else.
     if profile.contains('\n') {
         return Err(Error::Value(format!("a ray tracing library profile has no line break: {profile:?}")));
@@ -141,6 +146,19 @@ pub fn library_blob(source: &str, profile: &str, options: &CompileOptions) -> Re
     Ok(ShaderBlob { binary_type: ShaderBinaryType::Msl, code: text.into_bytes(), entry_point: None, workgroup_size: [0; 3] })
 }
 
+/// The emulation code compushady generates uses templates, which DXC refuses before HLSL 2021.
+/// Raising the version silently would change what the library's own code means, so a library
+/// asking for an older version is refused (the same library compiles on D3D12 and Vulkan).
+fn check_hlsl_version(options: &CompileOptions) -> Result<()> {
+    if (1..2021).contains(&options.hlsl_version) {
+        return Err(Error::Unsupported(format!(
+            "hlsl_version {} for a ray tracing library on Metal: its emulation with inline ray queries needs HLSL 2021 or later (hlsl_version 0, the DXC default, or 2021 and later)",
+            options.hlsl_version
+        )));
+    }
+    Ok(())
+}
+
 /// The library, profile and options of a `library_blob`; `None` for anything else, including a
 /// malformed option line.
 pub fn parse_library_blob(blob: &ShaderBlob) -> Option<LibrarySource> {
@@ -192,6 +210,19 @@ pub fn parse_library_blob(blob: &ShaderBlob) -> Option<LibrarySource> {
         options.includes = Some(Arc::new(IncludeMap::new(files)));
     }
     Some(LibrarySource { source: rest.to_string(), profile: profile.to_string(), options })
+}
+
+/// The library a RayTracer on Metal emulates. A blob with the library marker whose option lines
+/// can't be read is malformed (made by hand, or by another compushady version); anything else
+/// isn't an HLSL library at all.
+pub fn library_from_blob(blob: &ShaderBlob) -> Result<LibrarySource> {
+    parse_library_blob(blob).ok_or_else(|| {
+        if blob.code.starts_with(LIBRARY_MARKER.as_bytes()) {
+            Error::Value("malformed ray tracing library blob: an option line after the library marker can't be read".into())
+        } else {
+            Error::Unsupported("ray tracing pipelines on Metal need an HLSL library (lib_6_x): they are emulated with inline ray queries".into())
+        }
+    })
 }
 
 /// The emulation's entry point and threadgroup size.
@@ -615,6 +646,8 @@ void {ENTRY}(uint3 id : SV_DispatchThreadID)
 /// Compile the emulation of a ray tracing library (`profile`: its `lib_6_x`) to MSL.
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
 pub fn compile_msl(source: &str, profile: &str, options: &CompileOptions, desc: &RayTracerDescImpl<'_>) -> Result<ShaderBlob> {
+    // A blob built by hand (C, Python) may still carry an older version.
+    check_hlsl_version(options)?;
     let hlsl = emulation_hlsl(source, desc)?;
     // Inline ray queries need SM 6.5; keep a newer model the library asked for.
     let minor = profile.rsplit('_').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(5).max(5);
@@ -676,11 +709,113 @@ mod tests {
         assert_eq!(o.name.as_deref(), Some("rt/lib.hlsl"));
         assert_eq!((o.hlsl_version, o.optimization, o.spirv_env), (2021, Optimization::O1, Some(SpirvEnv::Vulkan1_3)));
         assert!(o.enable_16bit_types && o.debug_info && o.warnings_as_errors && o.row_major && o.includes.is_none());
+
+        // Every optimization level and SPIR-V target, not just the ones above.
+        for optimization in [Optimization::O0, Optimization::O1, Optimization::O2, Optimization::O3] {
+            let o = parse_library_blob(&library_blob("x", "lib_6_3", &CompileOptions::default().optimization(optimization)).unwrap()).unwrap().options;
+            assert_eq!(o.optimization, optimization);
+        }
+        for env in [SpirvEnv::Vulkan1_1, SpirvEnv::Vulkan1_2, SpirvEnv::Vulkan1_3] {
+            let o = parse_library_blob(&library_blob("x", "lib_6_3", &CompileOptions::default().spirv_env(env)).unwrap()).unwrap().options;
+            assert_eq!(o.spirv_env, Some(env));
+        }
+    }
+
+    // The emulation uses templates (HLSL 2021): an older version is refused when the library is
+    // compiled, not later at prelude line numbers.
+    #[test]
+    fn library_hlsl_version_before_2021_is_refused() {
+        for version in [2016, 2017, 2018] {
+            match library_blob("void f() {}", "lib_6_3", &CompileOptions::default().hlsl_version(version)) {
+                Err(Error::Unsupported(message)) => assert!(message.contains("HLSL 2021"), "{message}"),
+                other => panic!("hlsl_version {version}: {:?}", other.map(|_| ())),
+            }
+        }
+        for version in [0, 2021] {
+            assert!(library_blob("void f() {}", "lib_6_3", &CompileOptions::default().hlsl_version(version)).is_ok());
+        }
+        // A blob built by hand that carries an older version is refused by the emulation too.
+        let blob = ShaderBlob {
+            binary_type: ShaderBinaryType::Msl,
+            code: format!("{LIBRARY_MARKER}lib_6_3\n{OPTION_MARKER}V 2018\n{EMULATED_LIBRARY}").into_bytes(),
+            entry_point: None,
+            workgroup_size: [0; 3],
+        };
+        let library = parse_library_blob(&blob).unwrap();
+        let hit_groups = emulated_hit_groups();
+        assert!(matches!(compile_msl(&library.source, &library.profile, &library.options, &emulated_desc(&hit_groups)), Err(Error::Unsupported(_))));
+    }
+
+    // Every generated path: miss, triangle and procedural hit groups (intersection, any hit,
+    // ReportHit), a callable shader and TraceRay.
+    const EMULATED_LIBRARY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+struct Payload { float value; };
+struct Attributes { float x; };
+struct Params { float value; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    RayDesc ray;
+    ray.Origin = float3(0, 5, 0);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload payload;
+    payload.value = 0;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    Params p;
+    p.value = payload.value;
+    CallShader(0, p);
+    result[DispatchRaysIndex().x] = p.value;
+}
+
+[shader("miss")] void miss(inout Payload payload) { payload.value = -1; }
+[shader("closesthit")] void triangle_hit(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { payload.value = a.barycentrics.x; }
+[shader("intersection")] void box_intersection() { Attributes a; a.x = 1; ReportHit(RayTMin(), 0, a); }
+[shader("anyhit")] void box_any(inout Payload payload, Attributes a) { if (a.x > 2) IgnoreHit(); }
+[shader("closesthit")] void box_hit(inout Payload payload, Attributes a) { payload.value = a.x; }
+[shader("callable")] void scale(inout Params p) { p.value *= 2; }
+"#;
+
+    fn emulated_hit_groups() -> [crate::HitGroup<'static>; 2] {
+        [crate::HitGroup::closest_hit("triangle_hit"), crate::HitGroup { closest_hit: Some("box_hit"), any_hit: Some("box_any"), intersection: Some("box_intersection") }]
+    }
+
+    fn emulated_desc<'a>(hit_groups: &'a [crate::HitGroup<'a>]) -> RayTracerDescImpl<'a> {
+        RayTracerDescImpl {
+            raygen: "raygen",
+            miss: &["miss"],
+            hit_groups,
+            callable: &["scale"],
+            max_payload_size: 4,
+            max_attribute_size: 4,
+            max_recursion: 1,
+            bindings: crate::backend::ComputeDescImpl { cbv: &[], srv: &[], uav: &[], samplers: &[], push_size: 0, bindless: 0, heap: None },
+        }
+    }
+
+    // warnings_as_errors reaches compushady's own prelude and generated dispatch code, which must
+    // compile without a warning. This is the Metal compile (HLSL -> SPIR-V -> MSL), so it needs
+    // no Metal device.
+    #[test]
+    fn emulation_compiles_with_warnings_as_errors() {
+        if !crate::shaders::dxc::available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let hit_groups = emulated_hit_groups();
+        let blob = compile_msl(EMULATED_LIBRARY, "lib_6_3", &CompileOptions::default().warnings_as_errors(), &emulated_desc(&hit_groups))
+            .unwrap_or_else(|e| panic!("{e}: {e:?}"));
+        assert_eq!(blob.entry_point.as_deref(), Some(ENTRY));
     }
 
     #[test]
     fn library_includes_are_recorded() {
         if !crate::shaders::dxc::available() {
+            println!("skipped: no dxc");
             return;
         }
         let source = "#include \"params.hlsl\"\nRWStructuredBuffer<float> result : register(u0);\n[shader(\"raygeneration\")]\nvoid raygen() { Params p; p.value = 1; result[0] = p.value; }\n";
@@ -713,6 +848,10 @@ mod tests {
             }
         }
         assert!(parse_library_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3"))).is_none());
+        // What the RayTracer reports: a malformed library blob, or no library at all.
+        assert!(matches!(library_from_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3\n{OPTION_MARKER}Z\nx"))), Err(Error::Value(m)) if m.contains("malformed")));
+        assert!(matches!(library_from_blob(&blob("kernel void f() {}")), Err(Error::Unsupported(m)) if m.contains("lib_6_x")));
+        assert!(library_from_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3\nx"))).is_ok());
         assert!(parse_library_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3\n{OPTION_MARKER}G"))).unwrap().options.debug_info);
 
         // A source whose first line looks like an option line, or a profile with a line break,
