@@ -400,8 +400,8 @@ rows are rows of blocks: `texture.plane_layout(mip, plane)` gives `row_pitch`, `
 `blocks_high`, `block_size` and `size`, and `upload2d(data, texture=texture)` /
 `readback2d(texture=texture)` use them. A depth-stencil texture copies one plane at a time.
 Buffer offsets of buffer-texture copies are multiples of the plane's texel (or block) size, and
-of 4 for depth and stencil planes; on D3D12 they are also multiples of 512 (other offsets are
-refused as unsupported there). A texture-to-texture copy involving a depth or stencil format
+of 4 for depth and stencil planes; on D3D12 devices without unrestricted buffer-texture copies
+they are also multiples of 512 (other offsets are refused as unsupported there). A texture-to-texture copy involving a depth or stencil format
 needs the same format on both sides and copies a whole mip: origins 0 and the full extent, on
 mips of the same size. On D3D12, the planes of `NV12`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
 256-byte rows in buffers (always check `row_pitch`).
@@ -936,8 +936,9 @@ Compatibility with earlier releases, in short:
 * A legacy format with no mapping on the backend now gives `Error::Unsupported` instead of
   `Error::Value`. Typed buffers take only the formats of earlier releases (`Error::Buffer`
   otherwise).
-* Copies follow the rules above: buffer offsets go by the plane's texel size (512 bytes for
-  buffer-texture copies on D3D12, `Error::Unsupported` otherwise), and depth or stencil
+* Copies follow the rules above: buffer offsets go by the plane's texel size (and 512 bytes
+  for buffer-texture copies on D3D12 devices without unrestricted buffer-texture copies,
+  `Error::Unsupported` otherwise), and depth or stencil
   texture-to-texture copies cover whole mips (`Error::Value` otherwise).
 
 `RasterizerDesc` gained fields for raster state (`blend`, `depth`, `cull`, `topology`) and

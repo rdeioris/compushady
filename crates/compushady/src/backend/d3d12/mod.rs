@@ -150,6 +150,9 @@ pub(crate) struct Logical {
     pub bindless: bool,
     /// DXR tier 1.1 (inline ray queries).
     pub raytracing: bool,
+    /// OPTIONS13 UnrestrictedBufferTextureCopyPitchSupported: buffer-texture copies may start at
+    /// any offset (the core's texel and depth rules still apply), not only multiples of 512.
+    pub unrestricted_copy_offsets: bool,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -476,6 +479,11 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &mut options5 as *mut _ as *mut _, std::mem::size_of_val(&options5) as u32)
                 .is_ok()
                 && options5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+            let mut options13 = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+            let unrestricted_copy_offsets = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut options13 as *mut _ as *mut _, std::mem::size_of_val(&options13) as u32)
+                .is_ok()
+                && options13.UnrestrictedBufferTextureCopyPitchSupported.as_bool();
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -486,6 +494,7 @@ impl D3d12Device {
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
                 draw_signatures: Mutex::default(),
                 mesh_shader,
+                unrestricted_copy_offsets,
                 info_queue,
                 device,
                 queue,
@@ -539,8 +548,9 @@ impl DeviceImpl for D3d12Device {
         self.logical().map_or_else(|_| FormatCaps::default(), |logical| resource::format_caps(&logical, format))
     }
     fn buffer_copy_offset_alignment(&self) -> u64 {
-        // CopyTextureRegion's placed footprints start at multiples of 512.
-        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64
+        // CopyTextureRegion's placed footprints start at multiples of 512, unless the device has
+        // unrestricted buffer-texture copies (OPTIONS13). Row pitches stay 256-aligned either way.
+        if self.logical().is_ok_and(|l| l.unrestricted_copy_offsets) { 1 } else { D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64 }
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::D3d12Sampler::new(desc)))

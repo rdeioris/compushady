@@ -537,13 +537,15 @@ fn depth_buffer_offsets() {
         let rb = device.create_buffer(BufferDesc { size: t.size() + 1024, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
         assert!(value(t.copy_to(&rb, &CopyRegion { dst_offset: 2, ..Default::default() })), "{b:?}");
         if !lacks(&device, Format::D32_FLOAT, |c| c.copy) {
-            let r = t.copy_to(&rb, &CopyRegion { dst_offset: 4, ..Default::default() });
-            if b == BackendKind::D3D12 {
-                // D3D12 places footprints at multiples of 512: the core refuses the rest
-                assert!(matches!(r, Err(Error::Unsupported(_))), "{b:?}: {r:?}");
-                t.copy_to(&rb, &CopyRegion { dst_offset: 512, ..Default::default() }).unwrap();
-            } else {
-                r.unwrap();
+            match t.copy_to(&rb, &CopyRegion { dst_offset: 4, ..Default::default() }) {
+                Ok(()) => {}
+                // D3D12 devices without unrestricted buffer-texture copies place footprints at
+                // multiples of 512: the core refuses the rest
+                Err(Error::Unsupported(m)) if b == BackendKind::D3D12 => {
+                    println!("{b:?}: offset 4 refused ({m}), copying at 512");
+                    t.copy_to(&rb, &CopyRegion { dst_offset: 512, ..Default::default() }).unwrap();
+                }
+                Err(e) => panic!("{b:?}: {e}"),
             }
         }
         clean(&device);
