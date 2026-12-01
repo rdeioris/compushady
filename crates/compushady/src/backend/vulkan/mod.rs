@@ -284,8 +284,11 @@ pub(crate) struct Logical {
     /// without them (`shaders::check_spirv_16bit_features`).
     pub push_constant16: bool,
     pub input_output16: bool,
-    /// Timestamps on the queue (timestampComputeAndGraphics and timestampValidBits > 0).
+    /// Timestamps on the queue (timestampComputeAndGraphics and timestampValidBits > 0, not on
+    /// portability implementations).
     pub timestamps: bool,
+    /// A portability implementation (VK_KHR_portability_subset, as MoltenVK).
+    pub portability: bool,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
     /// Without dynamic rendering: render passes (they live as long as the device) and
@@ -515,7 +518,10 @@ impl VulkanDevice {
                 .or_else(|| families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
                 .ok_or("no compute queue")? as u32;
             let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
-            let timestamps = i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
+            // Not on portability implementations: MoltenVK's timestamps on Apple GPUs are not GPU
+            // times (a ~2 ms dispatch measured 0.0016 ms, and slots written earlier in a list
+            // resolved to 0). Mac users get real timestamps from the Metal backend.
+            let timestamps = !portability && i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
 
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -735,6 +741,7 @@ impl VulkanDevice {
                 dynamic_rendering,
                 shader_16bit,
                 timestamps,
+                portability,
                 push_constant16,
                 input_output16,
                 name: self.info.name.clone(),
@@ -1357,6 +1364,9 @@ impl DeviceImpl for VulkanDevice {
     }
     fn render_pass_fallback(&self) -> Option<Arc<dyn super::DeviceImpl>> {
         Some(Arc::new(VulkanDevice { instance: self.instance.clone(), physical: self.physical, info: self.info.clone(), logical: OnceLock::new(), no_dynamic_rendering: true }))
+    }
+    fn portability(&self) -> bool {
+        self.logical().is_ok_and(|l| l.portability)
     }
     fn framebuffer_count(&self) -> usize {
         match self.logical.get() {

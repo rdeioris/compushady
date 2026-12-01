@@ -9,6 +9,10 @@ fn ts_devices() -> Vec<Device> {
     devices()
         .into_iter()
         .filter(|d| {
+            // MoltenVK's timestamps are not GPU times: portability devices report none.
+            if d.debug_portability() {
+                assert!(!d.capabilities().timestamps, "{:?} is a portability device", d.backend());
+            }
             if !d.capabilities().timestamps {
                 assert!(matches!(d.create_timestamps(2), Err(Error::Unsupported(_))));
                 println!("skipped: {:?} has no timestamps", d.backend());

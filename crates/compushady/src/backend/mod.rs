@@ -206,6 +206,11 @@ pub trait DeviceImpl: Send + Sync {
     fn framebuffer_count(&self) -> usize {
         0
     }
+    /// A Vulkan portability implementation (VK_KHR_portability_subset, as MoltenVK) (tests;
+    /// false elsewhere).
+    fn portability(&self) -> bool {
+        false
+    }
     /// Why the device is lost, if a cheap query can tell (readbacks ask it): D3D12's removed
     /// reason, a failing Vulkan timeline query, wgpu's lost callback.
     fn lost_reason(&self) -> Option<String> {

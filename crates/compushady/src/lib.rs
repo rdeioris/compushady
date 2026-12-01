@@ -285,6 +285,11 @@ impl Device {
     pub fn debug_framebuffer_count(&self) -> usize {
         self.inner.framebuffer_count()
     }
+    /// A Vulkan portability implementation such as MoltenVK (tests: false elsewhere).
+    #[doc(hidden)]
+    pub fn debug_portability(&self) -> bool {
+        self.inner.portability()
+    }
 
     pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {
         self.alive()?;
