@@ -153,6 +153,8 @@ pub(crate) struct Logical {
     /// OPTIONS13 UnrestrictedBufferTextureCopyPitchSupported: buffer-texture copies may start at
     /// any offset (the core's texel and depth rules still apply), not only multiples of 512.
     pub unrestricted_copy_offsets: bool,
+    /// Shader model 6.2 and OPTIONS4 Native16BitShaderOpsSupported (`enable_16bit_types`).
+    pub shader_16bit: bool,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -484,6 +486,13 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut options13 as *mut _ as *mut _, std::mem::size_of_val(&options13) as u32)
                 .is_ok()
                 && options13.UnrestrictedBufferTextureCopyPitchSupported.as_bool();
+            let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            let shader_16bit = sm_ok
+                && shader_model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_2.0
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &mut options4 as *mut _ as *mut _, std::mem::size_of_val(&options4) as u32)
+                    .is_ok()
+                && options4.Native16BitShaderOpsSupported.as_bool();
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -495,6 +504,7 @@ impl D3d12Device {
                 draw_signatures: Mutex::default(),
                 mesh_shader,
                 unrestricted_copy_offsets,
+                shader_16bit,
                 info_queue,
                 device,
                 queue,
@@ -530,6 +540,7 @@ impl DeviceImpl for D3d12Device {
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
             // Every D3D12 device blends with a second pixel shader output (on target 0).
             dual_source_blending: true,
+            shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

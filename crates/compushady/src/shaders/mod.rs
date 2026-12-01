@@ -175,6 +175,57 @@ impl ShaderBlob {
             ))),
         }
     }
+
+    /// The code needs 16-bit shader types (`Capabilities::shader_16bit`): SPIR-V declaring a
+    /// 16-bit capability, or DXIL whose feature flags ask for native 16-bit ops. MSL is not
+    /// checked (Metal always has them).
+    pub(crate) fn uses_16bit_types(&self) -> bool {
+        match self.binary_type {
+            ShaderBinaryType::Spirv => spirv_uses_16bit(&self.code),
+            ShaderBinaryType::Dxil => dxil_uses_16bit(&self.code),
+            _ => false,
+        }
+    }
+}
+
+/// Spec §3.4: a blob needing 16-bit types on a device without them is `Error::Unsupported`.
+pub(crate) fn check_16bit(blob: &ShaderBlob, capabilities: &crate::Capabilities, device: &str) -> Result<()> {
+    if blob.uses_16bit_types() && !capabilities.shader_16bit {
+        return Err(Error::Unsupported(format!("16-bit shader types (enable_16bit_types) on {device}")));
+    }
+    Ok(())
+}
+
+/// OpCapability Float16, Int16, StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess,
+/// StoragePushConstant16 or StorageInputOutput16.
+fn spirv_uses_16bit(code: &[u8]) -> bool {
+    const CAPABILITIES: [u32; 6] = [9, 22, 4433, 4434, 4435, 4436];
+    let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut i = 5;
+    while i < words.len() {
+        let (count, opcode) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+        if count == 0 {
+            return false;
+        }
+        if opcode == 17 && words.get(i + 1).is_some_and(|c| CAPABILITIES.contains(c)) {
+            return true;
+        }
+        i += count;
+    }
+    false
+}
+
+/// The DXIL container's SFI0 part has D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS (0x40000).
+fn dxil_uses_16bit(code: &[u8]) -> bool {
+    const NATIVE_16BIT_OPS: u64 = 0x40000;
+    let u32_at = |o: usize| code.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    if code.get(0..4) != Some(b"DXBC") {
+        return false;
+    }
+    let Some(parts) = u32_at(28) else { return false };
+    (0..parts).filter_map(|p| u32_at(32 + p * 4)).any(|o| {
+        code.get(o..o + 4) == Some(b"SFI0") && code.get(o + 8..o + 16).is_some_and(|f| u64::from_le_bytes(f.try_into().unwrap()) & NATIVE_16BIT_OPS != 0)
+    })
 }
 
 /// The resources of HLSL source by name (compiled to SPIR-V to read them).
@@ -360,5 +411,51 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
             from_spirv(spirv, binary_type, lang)
         }
         other => Err(unsupported(lang, other)),
+    }
+}
+
+#[cfg(all(test, feature = "dxc"))]
+mod tests {
+    use super::*;
+
+    const HALF: &str = "struct Half2 { float16_t2 v; };
+RWStructuredBuffer<Half2> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0].v = float16_t2(0.5, 1.5); }
+";
+    const FLOAT: &str = "RWStructuredBuffer<float> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = 0.5; }
+";
+
+    #[test]
+    fn sixteen_bit_blobs_are_detected() {
+        if !dxc::available() {
+            return;
+        }
+        let half = CompileOptions::default().enable_16bit_types();
+        let mut types = vec![ShaderBinaryType::Spirv];
+        if cfg!(windows) {
+            types.push(ShaderBinaryType::Dxil);
+        }
+        for t in types {
+            assert!(compile_hlsl_with(HALF, "main", "cs_6_2", &half, t).unwrap().uses_16bit_types(), "{t:?}");
+            assert!(!compile_hlsl_with(FLOAT, "main", "cs_6_2", &half, t).unwrap().uses_16bit_types(), "{t:?}");
+            assert!(!compile_hlsl(FLOAT, "main", "cs_6_0", t).unwrap().uses_16bit_types(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_blobs_need_the_capability() {
+        if !dxc::available() {
+            return;
+        }
+        let blob = compile_hlsl_with(HALF, "main", "cs_6_2", &CompileOptions::default().enable_16bit_types(), ShaderBinaryType::Spirv).unwrap();
+        let without = crate::Capabilities::default();
+        let with = crate::Capabilities { shader_16bit: true, ..Default::default() };
+        assert!(matches!(check_16bit(&blob, &without, "test"), Err(Error::Unsupported(m)) if m.contains("16-bit")));
+        check_16bit(&blob, &with, "test").unwrap();
+        let plain = compile_hlsl(FLOAT, "main", "cs_6_0", ShaderBinaryType::Spirv).unwrap();
+        check_16bit(&plain, &without, "test").unwrap();
     }
 }

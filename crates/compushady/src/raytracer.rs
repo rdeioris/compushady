@@ -139,7 +139,7 @@ impl Device {
             // shader tracing with inline ray queries.
             Self::emulated_library(library, &desc_impl)?
         } else {
-            library.blob_for(self.shader_binary_type())?
+            self.pipeline_blob(library)?
         };
         let inner = self.inner.create_raytracer(&library, &desc_impl)?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);

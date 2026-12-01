@@ -103,6 +103,11 @@ pub struct Capabilities {
     pub mesh_shader: bool,
     /// Dual-source blending (`BlendFactor::Src1*`).
     pub dual_source_blending: bool,
+    /// Shaders compiled with `CompileOptions::enable_16bit_types` run (D3D12:
+    /// `Native16BitShaderOpsSupported`; Vulkan: `shaderFloat16`, `shaderInt16`,
+    /// `storageBuffer16BitAccess` and `uniformAndStorageBuffer16BitAccess`, enabled at device
+    /// creation; Metal: always; wgpu: `SHADER_F16`).
+    pub shader_16bit: bool,
 }
 
 /// What a device can do with a format (spec §5). An unknown format has every field false.

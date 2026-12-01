@@ -1900,6 +1900,8 @@ impl DeviceImpl for WgpuDevice {
             rasterizer: true,
             mesh_shader: false,
             dual_source_blending: self.adapter.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+            // Requested at device creation whenever the adapter has it (`wanted`).
+            shader_16bit: self.adapter.features().contains(wgpu::Features::SHADER_F16),
             ..Default::default()
         }
     }

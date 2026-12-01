@@ -256,6 +256,9 @@ pub(crate) struct Logical {
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
+    /// 16-bit shader types (`enable_16bit_types`): shaderInt16, shaderFloat16,
+    /// storageBuffer16BitAccess and uniformAndStorageBuffer16BitAccess, all enabled.
+    pub shader_16bit: bool,
     /// Without dynamic rendering: render passes (they live as long as the device) and
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
@@ -552,6 +555,37 @@ impl VulkanDevice {
                 p.image_view_format_reinterpretation != 0
             };
             let mut portability_features = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default().image_view_format_reinterpretation(true);
+            // 16-bit shader types: shaderInt16 (core), shaderFloat16 (VK_KHR_shader_float16_int8,
+            // core in 1.2), storageBuffer16BitAccess and uniformAndStorageBuffer16BitAccess
+            // (VK_KHR_16bit_storage, core in 1.1). DXC's default SPIR-V puts storage buffers in the
+            // Uniform storage class (BufferBlock), which needs the uniform one too. The float16
+            // struct may only be chained where 1.2 or the extension provides it.
+            let float16_available = vulkan12 || has(ash::khr::shader_float16_int8::NAME);
+            let storage16_available = vulkan11 || has(ash::khr::_16bit_storage::NAME);
+            let shader_16bit = features.shader_int16 != 0 && float16_available && storage16_available && {
+                let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+                let mut s16 = vk::PhysicalDevice16BitStorageFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f16).push_next(&mut s16);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                f16.shader_float16 != 0 && s16.storage_buffer16_bit_access != 0 && s16.uniform_and_storage_buffer16_bit_access != 0
+            };
+            if shader_16bit {
+                let mut needed = Vec::new();
+                if !vulkan12 {
+                    needed.push(ash::khr::shader_float16_int8::NAME);
+                }
+                if !vulkan11 {
+                    needed.extend([ash::khr::_16bit_storage::NAME, ash::khr::storage_buffer_storage_class::NAME]);
+                }
+                for name in needed {
+                    if has(name) && !extensions.contains(&name.as_ptr()) {
+                        extensions.push(name.as_ptr());
+                    }
+                }
+            }
+            let mut float16_features = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+            let mut storage16_features =
+                vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true).uniform_and_storage_buffer16_bit_access(true);
             let max_anisotropy = i.get_physical_device_properties(self.physical).limits.max_sampler_anisotropy;
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
@@ -582,8 +616,11 @@ impl VulkanDevice {
             if reinterpretation_on {
                 features2 = features2.push_next(&mut portability_features);
             }
+            if shader_16bit {
+                features2 = features2.push_next(&mut float16_features).push_next(&mut storage16_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on {
+            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on || shader_16bit {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -642,6 +679,7 @@ impl VulkanDevice {
                 scratch_alignment,
                 mesh,
                 dynamic_rendering,
+                shader_16bit,
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
             })
@@ -1127,6 +1165,7 @@ impl DeviceImpl for VulkanDevice {
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
             // Every supported feature is enabled at device creation, dualSrcBlend included.
             dual_source_blending: l.as_ref().is_some_and(|l| l.features.dual_src_blend != 0),
+            shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

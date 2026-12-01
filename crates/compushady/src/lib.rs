@@ -219,6 +219,13 @@ impl Device {
     pub fn shader_binary_type(&self) -> ShaderBinaryType {
         self.inner.shader_binary_type()
     }
+    /// The blob of `shader` for this device. A shader built with 16-bit types is refused on a
+    /// device without them (spec §3.4).
+    pub(crate) fn pipeline_blob(&self, shader: &(impl ShaderSource + ?Sized)) -> Result<Arc<ShaderBlob>> {
+        let blob = shader.blob_for(self.shader_binary_type())?;
+        crate::shaders::check_16bit(&blob, &self.capabilities(), &self.info().name)?;
+        Ok(blob)
+    }
     pub fn debug_messages(&self) -> Vec<String> {
         self.inner.debug_messages()
     }
@@ -330,7 +337,7 @@ impl Device {
         heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
         let lists = binding_lists(|| shader.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         let desc = ComputeDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
-        let shader = &*shader.blob_for(self.shader_binary_type())?;
+        let shader = &*self.pipeline_blob(shader)?;
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
         }

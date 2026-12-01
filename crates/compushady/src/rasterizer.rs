@@ -331,7 +331,7 @@ impl Device {
             desc.named_samplers,
         )?;
         let desc = RasterizerDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
-        let blobs = stages.iter().map(|s| s.blob_for(self.shader_binary_type())).collect::<Result<Vec<_>>>()?;
+        let blobs = stages.iter().map(|s| self.pipeline_blob(*s)).collect::<Result<Vec<_>>>()?;
         let color_targets: Vec<Texture> = desc.rtv.iter().map(|t| (*t).clone()).collect();
         let depth_target = desc.dsv.cloned();
         let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();

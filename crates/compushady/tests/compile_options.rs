@@ -499,3 +499,29 @@ fn ray_queries_in_an_include() {
         clean(&device);
     }
 }
+
+/// Spec §6.6: `enable_16bit_types` compiles a `float16_t` buffer shader for every binary type
+/// and runs where `shader_16bit` is true (f16 0.5 = 0x3800, 1.5 = 0x3E00).
+#[test]
+fn sixteen_bit_types() {
+    if no_dxc() {
+        return;
+    }
+    let source = "struct Half2 { float16_t2 v; };
+RWStructuredBuffer<Half2> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0].v = float16_t2(0.5, 1.5); }
+";
+    let options = CompileOptions::default().enable_16bit_types();
+    for t in binary_types() {
+        shaders::compile_hlsl_with(source, "main", "cs_6_2", &options, t).unwrap_or_else(|e| panic!("{t:?}: {e}"));
+    }
+    for device in devices() {
+        if !device.capabilities().shader_16bit {
+            println!("skipped: {:?} has no 16-bit shader types", device.backend());
+            continue;
+        }
+        assert_eq!(run(&device, &shaders::hlsl_with(source, "main", "cs_6_2", options.clone()), &[], 4)[0], 0x3E00_3800, "{:?}", device.backend());
+        clean(&device);
+    }
+}
