@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use super::{Gpu, mtl_format, storage_options};
@@ -42,6 +43,9 @@ impl HeapImpl for MetalHeap {
     }
     fn size(&self) -> u64 {
         self.size
+    }
+    fn set_label(&self, label: &str) {
+        self.heap.setLabel(Some(&NSString::from_str(label)));
     }
 }
 
@@ -366,6 +370,19 @@ impl MetalResource {
 impl ResourceImpl for MetalResource {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn set_label(&self, label: &str) {
+        // Views are textures of their own (newTextureView): naming one leaves its texture alone.
+        let label = NSString::from_str(label);
+        if let Some(b) = &self.buffer {
+            b.setLabel(Some(&label));
+        }
+        for t in [&self.texture, &self.uv].into_iter().flatten() {
+            t.setLabel(Some(&label));
+        }
+    }
+    fn debug_native_label(&self) -> Option<String> {
+        self.buffer.as_ref().and_then(|b| b.label()).or_else(|| self.texture.as_ref().and_then(|t| t.label())).map(|s| s.to_string())
     }
     fn info(&self) -> &ResourceInfo {
         &self.info

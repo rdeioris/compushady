@@ -32,6 +32,24 @@ pub(crate) fn hr(prefix: &str) -> impl FnOnce(windows::core::Error) -> Error + '
     }
 }
 
+/// `ID3D12Object::SetName`: what PIX, RenderDoc, the debug layer and DRED show.
+pub(crate) fn set_name(object: &impl Interface, label: &str) {
+    if let Ok(o) = object.cast::<ID3D12Object>() {
+        let _ = unsafe { o.SetName(&windows::core::HSTRING::from(label)) };
+    }
+}
+
+/// The name `SetName` stored (WKPDID_D3DDebugObjectNameW).
+pub(crate) fn get_name(object: &impl Interface) -> Option<String> {
+    let o = object.cast::<ID3D12Object>().ok()?;
+    let mut size = 0u32;
+    unsafe { o.GetPrivateData(&windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW, &mut size, None) }.ok()?;
+    let mut buf = vec![0u16; size as usize / 2];
+    unsafe { o.GetPrivateData(&windows::Win32::Graphics::Direct3D::WKPDID_D3DDebugObjectNameW, &mut size, Some(buf.as_mut_ptr() as *mut _)) }.ok()?;
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
 /// The DXGI name of a removed reason.
 pub(crate) fn removed_reason(e: &windows::core::Error) -> String {
     let name = match e.code().0 as u32 {

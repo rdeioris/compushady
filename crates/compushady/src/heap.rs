@@ -108,6 +108,11 @@ impl Device {
 }
 
 impl DescriptorHeap {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     pub fn desc(&self) -> DescriptorHeapDesc {
         self.desc
     }

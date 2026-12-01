@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSArray;
+use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 
 use super::Gpu;
@@ -392,6 +392,9 @@ impl MetalAccel {
 impl ResourceImpl for MetalAccel {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn set_label(&self, label: &str) {
+        self.accel.setLabel(Some(&NSString::from_str(label)));
     }
     fn info(&self) -> &ResourceInfo {
         &self.info

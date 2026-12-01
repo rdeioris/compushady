@@ -372,6 +372,11 @@ impl Device {
 }
 
 impl Rasterizer {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.bindings.snapshot(|| self.inner.snapshot())

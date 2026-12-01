@@ -275,6 +275,10 @@ fn render_touches(r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, b
 }
 
 impl CommandListImpl for MetalCommandList {
+    fn set_label(&mut self, label: &str) {
+        self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
+    }
+
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
         for b in barriers {
             // Widenings need nothing for tracked resources; for untracked ones they make a

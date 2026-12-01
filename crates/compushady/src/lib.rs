@@ -206,7 +206,7 @@ impl Device {
     /// The core handle of a backend object just created: tracked first (see [`track`](Self::track)).
     fn new_resource(&self, inner: Arc<dyn ResourceImpl>, heap: Option<&Heap>) -> Resource {
         let tracked = Some(self.track(&inner));
-        Resource { inner, _heap: heap.cloned(), device: self.clone(), _tracked: tracked }
+        Resource { inner, _heap: heap.cloned(), device: self.clone(), _tracked: tracked, label: Arc::default() }
     }
 
     /// Open the best device of a backend without blocking: the only way to get a device in a
@@ -523,6 +523,10 @@ impl Heap {
     pub fn size(&self) -> u64 {
         self.inner.size()
     }
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
 }
 
 /// A buffer or a texture.
@@ -533,6 +537,8 @@ pub struct Resource {
     device: Device,
     /// Declared after `inner`, so the guard sees whether this was the last handle on the object.
     _tracked: Option<Arc<TrackGuard>>,
+    /// What `set_label` stored, shared by clones (a view has its own).
+    label: Arc<Mutex<Option<String>>>,
 }
 
 /// Buffers and textures share one type; these aliases document intent.
@@ -785,7 +791,7 @@ impl Resource {
         }
         let v = view::resolve_view(&t, desc)?;
         // A view is tracked through its texture (`view_of`): no guard of its own.
-        Ok(Resource { inner: self.device.observe(self.inner.view(&self.inner, &v))?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None })
+        Ok(Resource { inner: self.device.observe(self.inner.view(&self.inner, &v))?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None, label: Arc::default() })
     }
 
     /// A view of mip level `mip` (every slice): `view(&ViewDesc::new().with_mips(mip..mip + 1))`
@@ -844,11 +850,39 @@ impl Resource {
     pub fn backend_impl(&self) -> &Arc<dyn ResourceImpl> {
         &self.inner
     }
+
+    /// Name the resource for capture tools, validation messages and device-lost reports (spec §4).
+    pub fn set_label(&self, label: &str) {
+        // The native call runs under the lock: clones naming the resource at once leave the
+        // stored and the native name the same (review M-8).
+        let mut stored = self.label.lock().unwrap_or_else(|e| e.into_inner());
+        *stored = Some(label.to_string());
+        self.inner.set_label(label);
+    }
+
+    /// What [`set_label`](Self::set_label) stored, on every backend.
+    pub fn label(&self) -> Option<String> {
+        self.label.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The backend's own record of the name: D3D12 private data, Metal `label` (tests; `None`
+    /// where the API has no query).
+    #[doc(hidden)]
+    pub fn debug_native_label(&self) -> Option<String> {
+        self.inner.debug_native_label()
+    }
 }
 
 #[derive(Clone)]
 pub struct Sampler {
     inner: Arc<dyn SamplerImpl>,
+}
+
+impl Sampler {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
 }
 
 /// Resources and options of a compute pipeline.
@@ -946,6 +980,11 @@ pub struct Compute {
 }
 
 impl Compute {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!(

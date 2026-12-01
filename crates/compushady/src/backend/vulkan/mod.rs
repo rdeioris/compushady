@@ -32,6 +32,8 @@ pub(crate) struct Instance {
     debug: bool,
     /// VK_KHR_surface and at least one platform surface extension are enabled.
     pub surfaces: bool,
+    /// VK_EXT_debug_utils is enabled (whenever the loader offers it): objects get names.
+    pub debug_utils: bool,
 }
 
 static DEBUG_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -53,6 +55,22 @@ unsafe extern "system" fn debug_callback(
                 if !msg.contains(&*id) {
                     msg = format!("[ {id} ] {msg}");
                 }
+            }
+            // The names of the objects and the command buffer labels the layer passes (Q13).
+            let names = |count: u32, objects: *const vk::DebugUtilsObjectNameInfoEXT<'_>| -> Vec<String> {
+                if objects.is_null() {
+                    return Vec::new();
+                }
+                std::slice::from_raw_parts(objects, count as usize).iter().filter(|o| !o.p_object_name.is_null()).map(|o| CStr::from_ptr(o.p_object_name).to_string_lossy().into_owned()).collect()
+            };
+            let objects: Vec<String> = names((*data).object_count, (*data).p_objects).into_iter().filter(|n| !msg.contains(n.as_str())).collect();
+            if !objects.is_empty() {
+                msg = format!("{msg} [objects: {}]", objects.join(", "));
+            }
+            if (*data).cmd_buf_label_count > 0 && !(*data).p_cmd_buf_labels.is_null() {
+                let labels: Vec<String> = std::slice::from_raw_parts((*data).p_cmd_buf_labels, (*data).cmd_buf_label_count as usize).iter().filter(|l| !l.p_label_name.is_null()).map(|l| CStr::from_ptr(l.p_label_name).to_string_lossy().into_owned()).collect();
+                // The layer lists the innermost label first.
+                msg = format!("{msg} [groups: {}]", labels.into_iter().rev().collect::<Vec<_>>().join(" > "));
             }
             DEBUG_MESSAGES.lock().unwrap().push(msg);
         }
@@ -109,10 +127,10 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
         let available_ext = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
         let has = |name: &CStr| available_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
         let mut extensions = Vec::new();
-        let mut debug_utils = false;
-        if debug && has(ash::ext::debug_utils::NAME) {
+        // Object names work without validation too (capture tools read them).
+        let debug_utils = has(ash::ext::debug_utils::NAME);
+        if debug_utils {
             extensions.push(ash::ext::debug_utils::NAME.as_ptr());
-            debug_utils = true;
         }
         let mut flags = vk::InstanceCreateFlags::empty();
         if has(ash::khr::portability_enumeration::NAME) {
@@ -155,7 +173,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             .enabled_extension_names(&extensions)
             .flags(flags);
         let instance = entry.create_instance(&info, None).map_err(|e| format!("unable to create vulkan instance: {e}"))?;
-        if debug_utils {
+        if debug && debug_utils {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
             let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
@@ -168,7 +186,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             // Failure only means no messages are collected.
             let _ = loader.create_debug_utils_messenger(&info, None);
         }
-        Ok(Instance { entry, instance, debug, surfaces })
+        Ok(Instance { entry, instance, debug, surfaces, debug_utils })
     }
 }
 
@@ -272,6 +290,11 @@ pub(crate) struct Logical {
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
     pub(crate) framebuffers: Mutex<HashMap<render_pass::FramebufferKey, vk::Framebuffer>>,
+    /// Object names (VK_EXT_debug_utils, when the instance has it).
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// Held by every `name` call: vkSetDebugUtilsObjectNameEXT needs the named handle
+    /// externally synchronized, and labels may be set from several threads (review M-8).
+    name_lock: Mutex<()>,
 }
 
 pub struct VulkanDevice {
@@ -673,6 +696,7 @@ impl VulkanDevice {
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             let dynamic_rendering = dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
+            let debug_utils = self.instance.debug_utils.then(|| ash::ext::debug_utils::Device::new(i, &device));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -709,6 +733,8 @@ impl VulkanDevice {
                 name: self.info.name.clone(),
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
+                debug_utils,
+                name_lock: Mutex::new(()),
             })
         }
     }
@@ -718,6 +744,17 @@ impl VulkanDevice {
 pub(crate) type Prefix<'a> = &'a mut dyn FnMut(&ash::Device, vk::CommandBuffer);
 
 impl Logical {
+    /// vkSetDebugUtilsObjectNameEXT (no-op without VK_EXT_debug_utils).
+    pub(crate) fn name<H: vk::Handle + Copy>(&self, handle: H, label: &str) {
+        let Some(du) = self.debug_utils.as_ref() else { return };
+        if handle.as_raw() == 0 {
+            return;
+        }
+        let name = std::ffi::CString::new(label.replace('\0', " ")).unwrap_or_default();
+        let _guard = self.name_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = unsafe { du.set_debug_utils_object_name(&vk::DebugUtilsObjectNameInfoEXT::default().object_handle(handle).object_name(&name)) };
+    }
+
     /// Record with `f`, submit and wait (the KMS present path; everything else goes through
     /// command lists).
     #[cfg_attr(not(all(feature = "kms", target_os = "linux")), allow(dead_code))]

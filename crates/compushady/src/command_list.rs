@@ -89,6 +89,8 @@ pub struct CommandList {
     pass: Option<OpenPass>,
     /// The acceleration structure builds recorded, and their submit-time checks.
     accel: AccelList,
+    /// What `set_label` stored ("" without one).
+    label: String,
 }
 
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
@@ -114,7 +116,7 @@ impl Device {
     pub fn create_command_list(&self) -> Result<CommandList> {
         self.alive()?;
         let inner = self.observe(self.inner.create_command_list())?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default() })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -234,6 +236,29 @@ fn copy_sub(r: &Arc<dyn ResourceImpl>, mip: u32, slice: u32, plane: Plane) -> Re
 }
 
 impl CommandList {
+    /// Name the list (capture tools, DRED, device-lost reports).
+    pub fn set_label(&mut self, label: &str) {
+        self.label = label.to_string();
+        self.inner.set_label(label);
+    }
+
+    /// The list's label ("" without one).
+    #[doc(hidden)]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Record a deliberate validation error on `r` (tests, Vulkan only): the list cannot be
+    /// submitted afterwards.
+    #[doc(hidden)]
+    pub fn debug_validation_error(&mut self, r: &Resource) -> Result<()> {
+        self.usable()?;
+        self.check_device(&r.device)?;
+        self.inner.debug_validation_error(r.inner.as_ref())?;
+        self.poisoned = true;
+        Ok(())
+    }
+
     /// The uses scratch vector, empty (give it back with `self.uses = uses`).
     fn take_uses(&mut self) -> Vec<Use> {
         let mut uses = std::mem::take(&mut self.uses);

@@ -74,6 +74,9 @@ impl SamplerImpl for VulkanSampler {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.sampler, label);
+    }
 }
 
 /// Name of the first GLCompute `OpEntryPoint` of a SPIR-V module.
@@ -1389,12 +1392,26 @@ impl VulkanCompute {
     }
 }
 
+impl VulkanCompute {
+    /// Name the pipeline, its layout and its shader binding table.
+    fn name_all(&self, label: &str) {
+        self.logical.name(self.pipeline, label);
+        self.logical.name(self.layout, label);
+        if let Some(sbt) = &self.sbt {
+            self.logical.name(sbt._buffer.buffer, label);
+        }
+    }
+}
+
 impl ComputeImpl for VulkanCompute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
         self.snapshot_bindings()
     }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.bind_resource(class, index, resource)
+    }
+    fn set_label(&self, label: &str) {
+        self.name_all(label)
     }
 }
 
@@ -1404,6 +1421,9 @@ impl RayTracerImpl for VulkanCompute {
     }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.bind_resource(class, index, resource)
+    }
+    fn set_label(&self, label: &str) {
+        self.name_all(label)
     }
 }
 
@@ -1421,6 +1441,9 @@ impl RasterizerImpl for VulkanCompute {
     }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.bind_resource(class, index, resource)
+    }
+    fn set_label(&self, label: &str) {
+        self.name_all(label)
     }
 }
 

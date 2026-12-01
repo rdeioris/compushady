@@ -501,6 +501,21 @@ impl CommandListImpl for VulkanCommandList {
         self.accel_scratch.held()
     }
 
+    fn set_label(&mut self, label: &str) {
+        if let Some(list) = &self.list {
+            self.logical.name(list.cmd, label);
+            self.logical.name(list.prefix, &format!("{label} (fix-ups)"));
+        }
+    }
+
+    fn debug_validation_error(&mut self, r: &dyn ResourceImpl) -> Result<()> {
+        let buffer = resource(r)?.buffer().ok_or_else(|| Error::Value("debug_validation_error needs a buffer".into()))?;
+        let cmd = self.cmd()?;
+        // VUID-vkCmdFillBuffer-dstOffset-00025: the offset must be a multiple of 4. Never submitted.
+        unsafe { self.logical.device.cmd_fill_buffer(cmd, buffer, 1, 4, 0) };
+        Ok(())
+    }
+
     #[allow(private_interfaces)]
     fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State) -> Result<()> {
         // Nothing to return to (Vulkan states do not persist), but the builds come first.

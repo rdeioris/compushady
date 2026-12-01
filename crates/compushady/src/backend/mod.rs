@@ -364,6 +364,13 @@ pub trait CommandListImpl: Send {
     fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: crate::tracker::Sub, _from: crate::tracker::State) -> Result<()> {
         Ok(())
     }
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&mut self, _label: &str) {}
+    /// Record a deliberate validation error on `r` (tests; Vulkan only): the list is never
+    /// submitted afterwards.
+    fn debug_validation_error(&mut self, _r: &dyn ResourceImpl) -> Result<()> {
+        Err(crate::Error::Unsupported("debug_validation_error on this backend".into()))
+    }
 }
 
 /// Geometry of a bottom level acceleration structure build (buffers in GPU memory). Formats and
@@ -553,16 +560,26 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn can_be_target(&self) -> bool {
         false
     }
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
+    /// The name the backend stored, where the API can read it back (tests; `None` elsewhere).
+    fn debug_native_label(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait HeapImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn heap_type(&self) -> HeapType;
     fn size(&self) -> u64;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub trait SamplerImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub struct ComputeDescImpl<'a> {
@@ -586,6 +603,8 @@ pub trait DescriptorHeapImpl: Any + Send + Sync {
     fn write(&self, index: u32, class: BindingClass, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
     /// Write `sampler` at sampler index `index`.
     fn write_sampler(&self, index: u32, sampler: &Arc<dyn SamplerImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub struct RayTracerDescImpl<'a> {
@@ -603,12 +622,16 @@ pub trait RayTracerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub trait ComputeImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 /// Targets and state of a graphics pipeline (validated by the core: same-size 2D textures,
@@ -649,6 +672,8 @@ pub trait RasterizerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 /// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::compute::{D3d12Sampler, create_accel_view, create_view};
 use super::raytracing::D3d12AccelerationStructure;
 use super::resource::D3d12Resource;
-use super::{Logical, hr};
+use super::{Logical, hr, set_name};
 use crate::backend::{DescriptorHeapImpl, ResourceImpl, SamplerImpl};
 use crate::types::BindingClass;
 use crate::{Error, Result};
@@ -59,6 +59,10 @@ impl D3d12DescriptorHeap {
 impl DescriptorHeapImpl for D3d12DescriptorHeap {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn set_label(&self, label: &str) {
+        set_name(&self.resources, label);
+        set_name(&self.samplers, label);
     }
 
     fn write(&self, index: u32, class: BindingClass, resource: &Arc<dyn ResourceImpl>) -> Result<()> {

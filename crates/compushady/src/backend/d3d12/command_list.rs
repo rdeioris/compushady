@@ -46,7 +46,7 @@ use windows::core::{IUnknown, Interface};
 use super::compute::{Bound, D3d12BindingVersion, D3d12Compute};
 use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
-use super::{D3d12Fence, ListPair, Logical};
+use super::{D3d12Fence, ListPair, Logical, set_name};
 use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
@@ -180,6 +180,8 @@ pub(crate) struct D3d12CommandList {
     discards: Vec<(ID3D12Resource, u32)>,
     rtvs: TargetHeap,
     dsvs: TargetHeap,
+    /// What `set_label` stored: each new segment's list is named with it.
+    label: Option<String>,
 }
 
 unsafe impl Send for D3d12CommandList {}
@@ -205,6 +207,7 @@ impl D3d12CommandList {
             discards: Vec::new(),
             rtvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16),
+            label: None,
         })
     }
 
@@ -264,6 +267,9 @@ impl D3d12CommandList {
     /// Close the current segment and start another.
     fn split(&mut self) -> Result<()> {
         let next = self.logical.begin_list()?;
+        if let Some(label) = &self.label {
+            set_name(&next.1, label);
+        }
         let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         self.content = false;
@@ -905,6 +911,14 @@ impl CommandListImpl for D3d12CommandList {
 
     fn debug_scratch_bytes(&self) -> u64 {
         self.accel_scratch.held()
+    }
+
+    fn set_label(&mut self, label: &str) {
+        // Every segment so far, and (in `split`) the ones to come.
+        for (_, list) in self.done.iter().map(|s| &s.list).chain(self.list.as_ref()) {
+            set_name(list, label);
+        }
+        self.label = Some(label.to_string());
     }
 
     fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State) -> Result<()> {

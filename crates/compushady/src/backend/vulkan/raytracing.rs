@@ -485,6 +485,10 @@ impl ResourceImpl for VulkanAccelerationStructure {
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
     }
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.handle, label);
+        self.logical.name(self._storage.buffer, label);
+    }
 }
 
 impl Drop for VulkanAccelerationStructure {
