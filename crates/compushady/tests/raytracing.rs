@@ -302,3 +302,66 @@ fn procedural_hit_groups() {
         assert_eq!(r, vec![174.25, -1.0, -1.0], "{}", backend.name());
     }
 }
+
+/// Fails on validation reports since the last call (VUIDs, hazards, D3D12 errors), with the
+/// filters of tests/render_pass.rs validation_is_clean. Silent without COMPUSHADY_TEST_DEBUG=1.
+fn clean(device: &Device) {
+    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
+    let hazard = |m: &str| !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
+    // Validation layer 1.3.280 reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
+    assert!(reports.is_empty(), "{:?} validation reports:
+{reports:#?}", device.backend());
+}
+
+// Spec §3.2: a library with a define and an include, on every device with ray tracing
+// pipelines (Metal goes through the emulation, which must see the same options).
+const OPTIONS_LIBRARY: &str = r#"#include "params.hlsl"
+RWStructuredBuffer<float> result : register(u0);
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint i = DispatchRaysIndex().x;
+    Params p;
+    p.value = i;
+    CallShader(0, p);
+    result[i] = p.value;
+}
+
+[shader("callable")] void scale(inout Params p) { p.value *= SCALE; }
+"#;
+
+#[test]
+fn library_compile_options() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    let options = shaders::CompileOptions::default().define("SCALE", "10").includes(shaders::IncludeMap::new([("params.hlsl", "struct Params { float value; };\n")]));
+    // Spec §6: tests that dispatch honour COMPUSHADY_TEST_BACKEND (the older tests here don't).
+    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
+    for backend in BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)) {
+        let device = if debug { Device::discover_with(backend, BackendOptions { debug: true }).and_then(Device::pick_best) } else { Device::best(backend) };
+        let Ok(device) = device else { continue };
+        if !device.capabilities().raytracing_pipeline {
+            println!("skipped: {} has no ray tracing pipelines", backend.name());
+            continue;
+        }
+        let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let rt = device
+            .create_raytracer(
+                &shaders::hlsl_with(OPTIONS_LIBRARY, "", "lib_6_3", options.clone()),
+                RayTracerDesc { raygen: "raygen", callable: &["scale"], uav: &[&out], ..Default::default() },
+            )
+            .unwrap_or_else(|e| panic!("{}: {e}", backend.name()));
+        rt.dispatch_rays(3, 1, 1, &[]).unwrap();
+        out.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(r, vec![0.0, 10.0, 20.0], "{}", backend.name());
+        clean(&device);
+    }
+}

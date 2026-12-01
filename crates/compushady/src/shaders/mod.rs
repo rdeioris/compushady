@@ -265,9 +265,8 @@ pub fn compile_hlsl_with(source: &str, entry_point: &str, profile: &str, options
             ShaderBinaryType::Spirv => dxc::DxcOutput::Spirv,
             // MSL and GLSL: through SPIR-V and SPIRV-Cross (as the legacy module did).
             // Ray tracing libraries on Metal: kept as HLSL, the RayTracer rewrites them.
-            // Task 4: library blobs don't carry the options yet.
             #[cfg(feature = "spirv-cross")]
-            ShaderBinaryType::Msl if profile.starts_with("lib_") => return Ok(rt_emulation::library_blob(source, profile)),
+            ShaderBinaryType::Msl if profile.starts_with("lib_") => return rt_emulation::library_blob(source, profile, options),
             // MSL output exists for compute, vertex, pixel, amplification and mesh shaders (Metal
             // Rasterizer), GLSL for compute shaders only: other stages would fail deep in
             // SPIRV-Cross with a confusing message.

@@ -18,24 +18,180 @@
 //!
 //! Triangles are opaque (as on D3D12/Vulkan), so any hit shaders run for procedural hits only.
 
+use std::sync::Arc;
+
 use crate::backend::RayTracerDescImpl;
+use crate::shaders::{CompileOptions, IncludeMap, Optimization, SpirvEnv};
 use crate::{Error, Result, ShaderBinaryType, ShaderBlob};
 
 /// First line of the "MSL" blob of an HLSL ray tracing library: the HLSL source follows.
 const LIBRARY_MARKER: &str = "// compushady: HLSL ray tracing library, emulated with inline ray queries: ";
 
-/// What `compile_hlsl` returns for a `lib_6_x` profile and MSL: the HLSL source itself (also
-/// what the Python `hlsl.compile(..., target_type=SHADER_TARGET_TYPE_LIB)` hands over), turned
-/// into a compute shader when the RayTracer is created.
-pub fn library_blob(source: &str, profile: &str) -> ShaderBlob {
-    ShaderBlob { binary_type: ShaderBinaryType::Msl, code: format!("{LIBRARY_MARKER}{profile}\n{source}").into_bytes(), entry_point: None, workgroup_size: [0; 3] }
+/// Lines after the marker line that carry the library's compile options. They are written only
+/// when the options differ from the defaults, so a default library blob is what it always was.
+const OPTION_MARKER: &str = "// compushady option: ";
+
+/// An HLSL ray tracing library as carried by its "MSL" blob.
+pub struct LibrarySource {
+    pub source: String,
+    pub profile: String,
+    pub options: CompileOptions,
 }
 
-/// `(source, profile)` of a `library_blob`.
-pub fn parse_library_blob(blob: &ShaderBlob) -> Option<(&str, &str)> {
+/// Option values on one line: `%`, line breaks, tabs (the include separator) and `=` (the
+/// define separator) are percent-escaped.
+fn escape(s: &str) -> String {
+    s.replace('%', "%25").replace('\n', "%0A").replace('\r', "%0D").replace('\t', "%09").replace('=', "%3D")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let decoded = match rest.get(i + 1..i + 3) {
+            Some("25") => Some('%'),
+            Some("0A") => Some('\n'),
+            Some("0D") => Some('\r'),
+            Some("09") => Some('\t'),
+            Some("3D") => Some('='),
+            _ => None,
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[i + 3..];
+            }
+            None => {
+                out.push('%');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What `compile_hlsl_with` returns for a `lib_6_x` profile and MSL: the HLSL source itself
+/// (also what the Python `hlsl.compile(..., target_type=SHADER_TARGET_TYPE_LIB)` hands over),
+/// turned into a compute shader when the RayTracer is created. Non-default options follow the
+/// marker line; an include resolver cannot travel, so the files the library includes are
+/// recorded now by compiling it once to SPIR-V. So a library with includes runs DXC already at
+/// this point, and its errors surface here. The probe compiles the bare library, not the
+/// emulation program, so an `#include` behind an `#if` on a macro of the emulation prelude is
+/// recorded as the bare library sees it.
+pub fn library_blob(source: &str, profile: &str, options: &CompileOptions) -> Result<ShaderBlob> {
+    // Either would read back as something else.
+    if profile.contains('\n') {
+        return Err(Error::Value(format!("a ray tracing library profile has no line break: {profile:?}")));
+    }
+    if source.starts_with(OPTION_MARKER) {
+        return Err(Error::Value(format!("a ray tracing library for Metal cannot start with \"{OPTION_MARKER}\"")));
+    }
+    let mut text = format!("{LIBRARY_MARKER}{profile}\n");
+    if !options.is_default() {
+        let mut lines = Vec::new();
+        for (name, value) in &options.defines {
+            lines.push(format!("D {}={}", escape(name), escape(value)));
+        }
+        if let Some(name) = &options.name {
+            lines.push(format!("N {}", escape(name)));
+        }
+        if options.hlsl_version != 0 {
+            lines.push(format!("V {}", options.hlsl_version));
+        }
+        if options.enable_16bit_types {
+            lines.push("H".into());
+        }
+        if options.optimization != Optimization::O3 {
+            lines.push(format!("O {}", options.optimization as u32));
+        }
+        if options.debug_info {
+            lines.push("G".into());
+        }
+        if options.warnings_as_errors {
+            lines.push("W".into());
+        }
+        if options.row_major {
+            lines.push("R".into());
+        }
+        if let Some(env) = options.spirv_env {
+            lines.push(format!(
+                "E {}",
+                match env {
+                    SpirvEnv::Vulkan1_1 => 1,
+                    SpirvEnv::Vulkan1_2 => 2,
+                    SpirvEnv::Vulkan1_3 => 3,
+                }
+            ));
+        }
+        if options.includes.is_some() {
+            let (_, files) = super::dxc::compile_recording(source, "", profile, super::dxc::DxcOutput::SpirvInferredFormats, &[], options)?;
+            for (path, file) in files {
+                lines.push(format!("I {}\t{}", escape(&path), escape(&file)));
+            }
+        }
+        for line in lines {
+            text.push_str(OPTION_MARKER);
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    text.push_str(source);
+    Ok(ShaderBlob { binary_type: ShaderBinaryType::Msl, code: text.into_bytes(), entry_point: None, workgroup_size: [0; 3] })
+}
+
+/// The library, profile and options of a `library_blob`; `None` for anything else, including a
+/// malformed option line.
+pub fn parse_library_blob(blob: &ShaderBlob) -> Option<LibrarySource> {
     let text = std::str::from_utf8(&blob.code).ok()?.strip_prefix(LIBRARY_MARKER)?;
-    let (profile, source) = text.split_once('\n')?;
-    Some((source, profile))
+    let (profile, mut rest) = text.split_once('\n')?;
+    let mut options = CompileOptions::default();
+    let mut files = Vec::new();
+    while let Some(line) = rest.strip_prefix(OPTION_MARKER) {
+        let (option, after) = line.split_once('\n').unwrap_or((line, ""));
+        rest = after;
+        let (kind, value) = option.split_once(' ').unwrap_or((option, ""));
+        let flag = |set: &mut bool| value.is_empty().then(|| *set = true);
+        match kind {
+            "D" => {
+                let (name, value) = value.split_once('=')?;
+                options.defines.push((unescape(name), unescape(value)));
+            }
+            "N" => options.name = Some(unescape(value)),
+            "V" => options.hlsl_version = value.parse().ok()?,
+            "H" => flag(&mut options.enable_16bit_types)?,
+            "O" => {
+                options.optimization = match value {
+                    "0" => Optimization::O0,
+                    "1" => Optimization::O1,
+                    "2" => Optimization::O2,
+                    "3" => Optimization::O3,
+                    _ => return None,
+                }
+            }
+            "G" => flag(&mut options.debug_info)?,
+            "W" => flag(&mut options.warnings_as_errors)?,
+            "R" => flag(&mut options.row_major)?,
+            "E" => {
+                options.spirv_env = Some(match value {
+                    "1" => SpirvEnv::Vulkan1_1,
+                    "2" => SpirvEnv::Vulkan1_2,
+                    "3" => SpirvEnv::Vulkan1_3,
+                    _ => return None,
+                })
+            }
+            "I" => {
+                let (path, file) = value.split_once('\t')?;
+                files.push((unescape(path), unescape(file)));
+            }
+            _ => return None,
+        }
+    }
+    if !files.is_empty() {
+        options.includes = Some(Arc::new(IncludeMap::new(files)));
+    }
+    Some(LibrarySource { source: rest.to_string(), profile: profile.to_string(), options })
 }
 
 /// The emulation's entry point and threadgroup size.
@@ -458,11 +614,11 @@ void {ENTRY}(uint3 id : SV_DispatchThreadID)
 
 /// Compile the emulation of a ray tracing library (`profile`: its `lib_6_x`) to MSL.
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
-pub fn compile_msl(source: &str, profile: &str, desc: &RayTracerDescImpl<'_>) -> Result<ShaderBlob> {
+pub fn compile_msl(source: &str, profile: &str, options: &CompileOptions, desc: &RayTracerDescImpl<'_>) -> Result<ShaderBlob> {
     let hlsl = emulation_hlsl(source, desc)?;
     // Inline ray queries need SM 6.5; keep a newer model the library asked for.
     let minor = profile.rsplit('_').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(5).max(5);
-    let spirv = super::dxc::compile(&hlsl, ENTRY, &format!("cs_6_{minor}"), super::dxc::DxcOutput::SpirvInferredFormats, &[]).map_err(|e| match e {
+    let spirv = super::dxc::compile_with_options(&hlsl, ENTRY, &format!("cs_6_{minor}"), super::dxc::DxcOutput::SpirvInferredFormats, &[], options).map_err(|e| match e {
         Error::Shader { message, .. } if message.contains("recursi") => Error::Unsupported(format!(
             "recursive TraceRay (a shader tracing rays with its own payload type) on Metal, where ray tracing pipelines are emulated: {message}"
         )),
@@ -485,5 +641,85 @@ mod tests {
         assert!(signature(src, "nope").is_err());
         assert!(!strip_shader_attributes(src).contains("shader("));
         assert!(strip_shader_attributes("float a[2]; [numthreads(1,1,1)]").contains("a[2]"));
+    }
+
+    use crate::shaders::{CompileOptions, IncludeMap, IncludeResolver, Optimization, SpirvEnv};
+
+    #[test]
+    fn default_library_blobs_are_unchanged() {
+        let blob = library_blob("void f() {}", "lib_6_3", &CompileOptions::default()).unwrap();
+        assert_eq!(blob.code, format!("{LIBRARY_MARKER}lib_6_3\nvoid f() {{}}").into_bytes());
+        let parsed = parse_library_blob(&blob).unwrap();
+        assert_eq!((parsed.source.as_str(), parsed.profile.as_str()), ("void f() {}", "lib_6_3"));
+        assert!(parsed.options.is_default());
+    }
+
+    #[test]
+    fn library_options_round_trip() {
+        let options = CompileOptions::default()
+            .define("A", "x=1")
+            .define("B", "")
+            .define("C", "50%\nnext\tline")
+            .name("rt/lib.hlsl")
+            .hlsl_version(2021)
+            .enable_16bit_types()
+            .optimization(Optimization::O1)
+            .debug_info()
+            .warnings_as_errors()
+            .row_major()
+            .spirv_env(SpirvEnv::Vulkan1_3);
+        let parsed = parse_library_blob(&library_blob("void f() {}\n", "lib_6_5", &options).unwrap()).unwrap();
+        assert_eq!(parsed.source, "void f() {}\n");
+        assert_eq!(parsed.profile, "lib_6_5");
+        let o = parsed.options;
+        assert_eq!(o.defines, options.defines);
+        assert_eq!(o.name.as_deref(), Some("rt/lib.hlsl"));
+        assert_eq!((o.hlsl_version, o.optimization, o.spirv_env), (2021, Optimization::O1, Some(SpirvEnv::Vulkan1_3)));
+        assert!(o.enable_16bit_types && o.debug_info && o.warnings_as_errors && o.row_major && o.includes.is_none());
+    }
+
+    #[test]
+    fn library_includes_are_recorded() {
+        if !crate::shaders::dxc::available() {
+            return;
+        }
+        let source = "#include \"params.hlsl\"\nRWStructuredBuffer<float> result : register(u0);\n[shader(\"raygeneration\")]\nvoid raygen() { Params p; p.value = 1; result[0] = p.value; }\n";
+        let options = CompileOptions::default().includes(IncludeMap::new([("params.hlsl", "struct Params { float value; };\n"), ("unused.hlsl", "x")]));
+        let parsed = parse_library_blob(&library_blob(source, "lib_6_3", &options).unwrap()).unwrap();
+        let includes = parsed.options.includes.expect("the include files travel with the blob");
+        assert_eq!(includes.resolve("params.hlsl").as_deref(), Some("struct Params { float value; };\n"));
+        // Only what the library actually includes is recorded.
+        assert_eq!(includes.resolve("unused.hlsl"), None);
+    }
+
+    // Blobs come back as bytes from C and Python callers: odd values survive, malformed option
+    // lines are refused without a panic, and what can't be written unambiguously is an error.
+    #[test]
+    fn library_blob_edge_cases() {
+        let options = CompileOptions::default().define("A B=C", "1 = 2\r\n%0A").name("dir with space/a=b\n.hlsl");
+        let parsed = parse_library_blob(&library_blob("x", "lib_6_3", &options).unwrap()).unwrap();
+        assert_eq!(parsed.options.defines, options.defines);
+        assert_eq!(parsed.options.name, options.name);
+        assert_eq!(parsed.source, "x");
+
+        let blob = |text: &str| ShaderBlob { binary_type: ShaderBinaryType::Msl, code: text.as_bytes().to_vec(), entry_point: None, workgroup_size: [0; 3] };
+        for line in ["Z", "D novalue", "V x", "O 7", "E 9", "H 1", "I notab", "D %ZZ=1"] {
+            let parsed = parse_library_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3\n{OPTION_MARKER}{line}\nvoid f() {{}}")));
+            if line == "D %ZZ=1" {
+                // Not an escape compushady writes: kept as typed.
+                assert_eq!(parsed.unwrap().options.defines, vec![("%ZZ".to_string(), "1".to_string())]);
+            } else {
+                assert!(parsed.is_none(), "{line:?} must be refused");
+            }
+        }
+        assert!(parse_library_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3"))).is_none());
+        assert!(parse_library_blob(&blob(&format!("{LIBRARY_MARKER}lib_6_3\n{OPTION_MARKER}G"))).unwrap().options.debug_info);
+
+        // A source whose first line looks like an option line, or a profile with a line break,
+        // would parse back differently.
+        let tricky = format!("{OPTION_MARKER}G\nvoid f() {{}}");
+        assert!(matches!(library_blob(&tricky, "lib_6_3", &CompileOptions::default()), Err(Error::Value(_))));
+        assert!(matches!(library_blob(&tricky, "lib_6_3", &CompileOptions::default().row_major()), Err(Error::Value(_))));
+        assert!(matches!(library_blob("x", "lib_6_3\nG", &CompileOptions::default()), Err(Error::Value(_))));
     }
 }

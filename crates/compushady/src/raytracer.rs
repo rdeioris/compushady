@@ -151,10 +151,10 @@ impl Device {
     #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
     fn emulated_library(library: &impl ShaderSource, desc: &backend::RayTracerDescImpl<'_>) -> Result<Arc<crate::ShaderBlob>> {
         let blob = library.blob_for(crate::ShaderBinaryType::Msl)?;
-        let (source, profile) = crate::shaders::rt_emulation::parse_library_blob(&blob).ok_or_else(|| {
+        let library = crate::shaders::rt_emulation::parse_library_blob(&blob).ok_or_else(|| {
             Error::Unsupported("ray tracing pipelines on Metal need an HLSL library (lib_6_x): they are emulated with inline ray queries".into())
         })?;
-        Ok(Arc::new(crate::shaders::rt_emulation::compile_msl(source, profile, desc)?))
+        Ok(Arc::new(crate::shaders::rt_emulation::compile_msl(&library.source, &library.profile, &library.options, desc)?))
     }
 
     #[cfg(not(all(feature = "dxc", feature = "spirv-cross")))]

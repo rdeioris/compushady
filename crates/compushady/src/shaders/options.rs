@@ -147,8 +147,8 @@ impl CompileOptions {
     }
 
     /// Every field at its default: the compile is exactly the one without options.
-    // Task 4: unused until ray tracing library blobs carry the options; Task 4 removes this allow.
-    #[allow(dead_code)]
+    // Only the ray tracing library blobs for Metal (dxc + spirv-cross) ask.
+    #[cfg_attr(not(feature = "spirv-cross"), allow(dead_code))]
     pub(crate) fn is_default(&self) -> bool {
         self.defines.is_empty()
             && self.includes.is_none()
