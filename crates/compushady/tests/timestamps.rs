@@ -247,8 +247,9 @@ fn many_timestamped_lists_in_flight() {
     }
 }
 
-/// Metal's sample pool is finite: once lists hold all of it, `write_timestamp` is an
-/// `Error::Value` that leaves the list usable, and the pool is whole again once they are gone.
+/// Metal's sample pool is finite: once a list holds all of it, `write_timestamp` is an
+/// `Error::Value` that leaves the list usable, and the pool is whole again once it completed.
+/// (One list: a Metal queue blocks past 64 command buffers, so held lists cannot exhaust it.)
 #[test]
 fn an_exhausted_metal_sample_pool_refuses_a_timestamp() {
     for device in ts_devices() {
@@ -256,21 +257,29 @@ fn an_exhausted_metal_sample_pool_refuses_a_timestamp() {
             println!("skipped: {:?} (Metal only)", device.backend());
             continue;
         }
+        let Some((c, _data)) = long_compute(&device, 4) else { return };
         let q = device.create_timestamps(1).unwrap();
-        let mut held = Vec::new();
-        let refused = loop {
-            assert!(held.len() < 4096, "the pool never ran out");
-            let mut list = device.create_command_list().unwrap();
+        let mut list = device.create_command_list().unwrap();
+        // Every timestamp after a dispatch takes that encoder's end sample.
+        let mut written = 0;
+        let e = loop {
+            assert!(written < 1 << 16, "the pool never ran out");
+            list.dispatch(&c, 1, 1, 1, &[]).unwrap();
             match list.write_timestamp(&q, 0) {
-                Ok(()) => held.push(list),
-                Err(e) => break (list, e),
+                Ok(()) => written += 1,
+                Err(e) => break e,
             }
         };
-        let (mut list, e) = refused;
         assert!(matches!(e, Error::Value(_)), "{e:?}");
-        println!("Metal: the sample pool holds {} lists", held.len());
-        drop(held);
-        list.write_timestamp(&q, 0).unwrap();
+        println!("Metal: the sample pool ran out after {written} timestamps in one list");
+        device.submit(list).unwrap().wait().unwrap();
+        // The pool comes back from a completed handler, which may run just after the wait.
+        let mut list = device.create_command_list().unwrap();
+        let start = std::time::Instant::now();
+        while list.write_timestamp(&q, 0).is_err() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "the pool did not come back");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         device.submit(list).unwrap().wait().unwrap();
         clean(&device);
     }
