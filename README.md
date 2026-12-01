@@ -347,7 +347,7 @@ All the texture types expose the following properties:
 * `slices`: array slices (Texture1D and Texture2D)
 * `mips`: mip levels
 
-### Texture arrays and mips
+### Texture arrays, mips and views
 
 Texture1D and Texture2D accept `slices=N` to make a texture array (`Texture2DArray<float4>` in
 HLSL). Every texture accepts `mips=N`; pass `mips=0` for the whole chain down to 1x1.
@@ -361,7 +361,27 @@ staging.copy_to(texture, dst_mip=1)
 
 `get_mip_row_pitch(mip)` and `get_mip_size(mip)` give each level's layout in a buffer. You can
 generate a mip chain with a compute shader that reads `texture.mip_view(i)` and writes
-`texture.mip_view(i + 1)`.
+`texture.mip_view(i + 1)`. Both return 0 for a mip the texture doesn't have.
+
+`texture.view(...)` binds part of a texture: a mip range, a slice range, one plane of a
+depth-stencil or NV12 texture, or the texture in another format of its family (create it with
+`mutable_format=True`). A view used as a render target or a UAV covers one mip; as a render
+target, one slice too.
+
+```py
+shadow = Texture2D(1024, 1024, D32_FLOAT, slices=4)
+cascade2 = shadow.view(slices=(2, 3))                    # render into one slice
+chain = texture.view(mips=(1, 4))                        # SampleLevel sees mips 1..3
+depth = depth_stencil.view(plane=PLANE_DEPTH)            # sample the depth plane
+stencil = depth_stencil.view(plane=PLANE_STENCIL)        # Texture2D<uint>, stencil in .r
+srgb = Texture2D(256, 256, R8G8B8A8_UNORM, mutable_format=True).view(format=R8G8B8A8_UNORM_SRGB)
+```
+
+A view of a view is an error, and views cannot be copied: copy the texture with `src_mip`,
+`src_slice` and `src_plane`. On D3D12, a non-array view of one slice other than 0 is bound as a
+one-slice array; pass `array=True` and declare `Texture2DArray` for code that runs everywhere.
+The depth plane of `D24_UNORM_S8_UINT` samples as a float, but in a buffer it is 24-bit unorm
+in the low bits of a 4-byte texel.
 
 ### Copies
 
@@ -372,6 +392,38 @@ a region:
 * `width`, `height`, `depth`: the extent of the texture region
 * `src_x/y/z`, `dst_x/y/z`: texel offsets
 * `src_slice`, `dst_slice`, `src_mip`, `dst_mip`: array slice and mip level
+* `src_plane`, `dst_plane`: the plane (`PLANE_*`) of a depth-stencil or NV12 texture
+
+Block-compressed textures (BC, ETC2/EAC, ASTC) copy in whole blocks: origins and sizes are
+multiples of the block size, except where a region reaches the edge of the mip. In buffers,
+rows are rows of blocks: `texture.plane_layout(mip, plane)` gives `row_pitch`, `blocks_wide`,
+`blocks_high`, `block_size` and `size`, and `upload2d(data, texture=texture)` /
+`readback2d(texture=texture)` use them. A depth-stencil texture copies one plane at a time.
+Depth and stencil copies to or from a buffer need a buffer offset that is a multiple of 4, and a
+texture-to-texture copy involving a depth or stencil format needs the same format on both
+sides. On D3D12, the planes of `NV12`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
+256-byte rows in buffers (always check `row_pitch`).
+
+### Formats and capabilities
+
+`compushady.formats` has the DXGI-numbered formats plus BC1–7, ETC2/EAC, ASTC (every block size,
+`_UNORM`, `_UNORM_SRGB` and `_HDR`), `R9G9B9E5_SHAREDEXP`, `R11G11B10_FLOAT`, the depth-stencil
+formats `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT`, and the planar `NV12`. Support varies
+with the device: ask before using a format.
+
+```py
+caps = get_format_caps(BC7_UNORM)   # sampled, filterable, storage, storage_read_write,
+if caps.sampled:                    # render, blend, depth, copy
+    texture = Texture2D(1024, 1024, BC7_UNORM)
+```
+
+Creating a texture in a format with no capabilities fails with `NotImplementedError`. Expect BC
+on desktop GPUs; ETC2/EAC and ASTC on Apple GPUs (Metal and MoltenVK); `D24_UNORM_S8_UINT`
+nowhere on Apple silicon and AMD Vulkan; `NV12` everywhere but wgpu.
+
+The older formats now take their capabilities from the device too: on Vulkan, D3D12 and wgpu the
+sRGB formats (and, on Vulkan, the 3-channel ones) cannot be storage textures. Metal keeps sRGB
+storage on Apple GPUs.
 
 ### compushady.Compute
 
@@ -573,6 +625,16 @@ void main(int3 tid : SV_DispatchThreadID)
 
 * Addressing modes: `SAMPLER_ADDRESS_MODE_WRAP`, `SAMPLER_ADDRESS_MODE_MIRROR`, `SAMPLER_ADDRESS_MODE_CLAMP`
 * Filters: `SAMPLER_FILTER_POINT`, `SAMPLER_FILTER_LINEAR`
+* `filter_mip`: `SAMPLER_FILTER_POINT` (default) or `SAMPLER_FILTER_LINEAR` between mips
+* `anisotropy`: 2..16 (0 or 1 is off); needs every filter linear
+* `compare`: a `COMPARE_*` value makes a comparison sampler (`SamplerComparisonState`,
+  `SampleCmpLevelZero`)
+* `lod_min`, `lod_max`: the mip range sampled (default: all of it)
+* `SAMPLER_ADDRESS_MODE_BORDER` with `border`: `SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK`
+  (default), `_OPAQUE_BLACK` or `_OPAQUE_WHITE`
+
+A device without anisotropic filtering, or with a lower maximum, filters with what it has
+instead of failing.
 
 ### compushady.Rasterizer
 
@@ -834,13 +896,34 @@ let pipeline = device.create_rasterizer(&vs, &ps, RasterizerDesc {
 let mut list = device.create_command_list()?;
 list.begin_render(&RenderPassDesc {
     color: &[ColorTarget { view: &target, load: Load::Clear([0.1, 0.1, 0.1, 1.0]), store: true }],
-    depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false }),
+    depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), false)),
 })?;
 list.set_index_buffer(&indices, 0, IndexFormat::U32)?;
 list.draw_indexed(&pipeline, 36, 10, 0, 0, 0, &[])?;
 list.end_render()?;
 device.submit(list)?.wait()?;
 ```
+
+Views, depth-stencil targets and the new sampler fields:
+
+```rust
+let shadow = device.create_texture(TextureDesc::d2(1024, 1024, Format::D32_FLOAT_S8X24_UINT).with_slices(4))?;
+let cascade = shadow.view(&ViewDesc::new().with_slices(2..3))?;
+list.begin_render(&RenderPassDesc {
+    color: &[],
+    depth: Some(DepthTarget { view: &cascade, load: Load::Clear(1.0), store: true, stencil: Load::Clear(0) }),
+})?;
+let depth = shadow.view(&ViewDesc::new().with_plane(Plane::Depth))?;
+let compare = device.create_sampler(SamplerDesc { compare: Some(CompareOp::LessEqual), filter_min: Filter::Linear, filter_mag: Filter::Linear, ..Default::default() })?;
+```
+
+`SamplerDesc`, `TextureDesc`, `CopyRegion` and `DepthTarget` gained fields: struct literals
+without `..Default::default()` no longer compile (`DepthTarget::new` gives a don't-care stencil).
+`Format::pixel_size()` is `None` for block-compressed and planar formats; use `plane_layout`.
+`mip_row_pitch` and `mip_size` return 0 for a mip the texture doesn't have. A pipeline's baked
+clear of a depth-stencil target clears the stencil to 0. In the C API,
+`compushady_device_create_sampler2` reports an invalid `compare` as `COMPUSHADY_ERROR_VALUE`, and
+a depth target's `stencil_clear` must be 0..255 even when `stencil_load` is DontCare.
 
 `RasterizerDesc` gained fields for raster state (`blend`, `depth`, `cull`, `topology`) and
 target formats: a struct literal without `..Default::default()` no longer compiles. The module
@@ -911,6 +994,9 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 * texture rows are 256-byte aligned (check `row_pitch`)
 * READBACK buffers can only be copied into
 * push constants only where the adapter supports them, never in browsers
+* no `D24_UNORM_S8_UINT` or `NV12`; views change format only to the sRGB twin; the depth plane of
+  `D32_FLOAT_S8X24_UINT` cannot be uploaded; border colours only where the adapter has them
+  (never in browsers), otherwise the sampler is refused as unsupported
 
 ## Environment variables
 

@@ -146,8 +146,9 @@ fn single_caps(logical: &Logical, format: Format) -> FormatCaps {
     format_caps(logical, format)
 }
 
-/// D3D12 planar formats: NV12 and the depth-stencil formats (a plane per aspect), whose copyable
-/// footprints come with 512-byte rows on this driver (the core lays them out with 256).
+/// D3D12 planar formats: NV12 and the depth-stencil formats (a plane per aspect). The D3D12
+/// runtime's GetCopyableFootprints gives their planes 512-byte rows, as it aligns plane offsets
+/// to 512; copies use the core's 256-byte rows, which the placed-footprint rules allow.
 fn d3d12_planar(f: Format) -> bool {
     f.is_planar() || f.has_stencil()
 }

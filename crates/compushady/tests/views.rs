@@ -492,3 +492,69 @@ fn stencil_load_and_baked_clear() {
         clean(&device);
     }
 }
+
+/// Validation over the paths of this step: slice-view targets, a depth-stencil pass with a
+/// stencil clear, plane views sampled by compute, a per-plane copy, and a mip-range view
+/// sampled after a copy into one of its mips. Runs with COMPUSHADY_TEST_DEBUG=1, like
+/// render_pass.rs's validation_is_clean, whose filters it shares.
+#[test]
+fn validation_is_clean() {
+    if !shaders::dxc::available() || std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() != Ok("1") {
+        println!("validation_is_clean skipped (needs COMPUSHADY_TEST_DEBUG=1)");
+        return;
+    }
+    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
+    let hazard = |m: &str| {
+        !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"))
+    };
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    let reported = |m: &str| (hazard(m) || m.contains("VUID-")) && !known_false(m);
+    for device in command_list_devices() {
+        let b = device.backend();
+        // slice views as targets
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_slices(4)).unwrap();
+        let slices = (0..4).map(|s| t.view(&ViewDesc::new().with_slices(s..s + 1))).collect::<Result<Vec<_>>>().unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for s in &slices {
+            clear_slice(&mut list, s, [0.0, 0.0, 1.0, 1.0]);
+        }
+        clear_slice(&mut list, &slices[2], [1.0, 0.0, 0.0, 1.0]);
+        // a depth-stencil pass with a stencil clear
+        let ds = [Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT].into_iter().find(|f| {
+            let c = device.format_caps(*f);
+            c.depth && c.sampled
+        });
+        let ds = ds.map(|f| device.create_texture(TextureDesc::d2(4, 4, f)).unwrap());
+        if let Some(ds) = &ds {
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: ds, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7) }) }).unwrap();
+            list.end_render().unwrap();
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(texel(&device, &t, 0, 2), [255, 0, 0, 255], "{b:?}: slice 2");
+        // both planes sampled, then a per-plane copy
+        if let Some(ds) = &ds {
+            let (d, s) = (ds.view(&ViewDesc::new().with_plane(Plane::Depth)).unwrap(), ds.view(&ViewDesc::new().with_plane(Plane::Stencil)).unwrap());
+            let out = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+            device.create_compute(&shaders::hlsl(DEPTH_STENCIL, "main", "cs_6_0"), ComputeDesc { srv: &[&d, &s], uav: &[&out], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
+            assert_eq!(floats(&device, &out, 2)[1], 7.0, "{b:?}: stencil");
+            let l = ds.plane_layout(0, Plane::Stencil).unwrap();
+            let rb = device.create_buffer(BufferDesc { size: l.size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            ds.copy_to(&rb, &CopyRegion { src_plane: Plane::Stencil, ..Default::default() }).unwrap();
+        }
+        // a mip-range view sampled after a copy into its second mip (SAMPLE_LEVEL takes the LOD as a push constant, as in mip_range_view)
+        let m = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_mips(3)).unwrap();
+        fill(&device, &m, 1, 0, [255, 255, 0, 255]);
+        let v = m.view(&ViewDesc::new().with_mips(1..3)).unwrap();
+        let out = device.create_buffer(BufferDesc { size: 16, stride: 16, ..Default::default() }).unwrap();
+        let s = device.create_sampler(SamplerDesc::default()).unwrap();
+        device.create_compute(&shaders::hlsl(SAMPLE_LEVEL, "main", "cs_6_0"), ComputeDesc { srv: &[&v], uav: &[&out], samplers: &[&s], push_size: 16, ..Default::default() }).unwrap().dispatch(1, 1, 1, &[0u8; 16]).unwrap();
+        let _ = floats(&device, &out, 4);
+        let messages = device.debug_messages();
+        let reports: Vec<&String> = messages.iter().filter(|m| reported(m)).collect();
+        println!("{b:?}: {} validation messages, {} reported", messages.len(), reports.len());
+        for m in messages.iter().filter(|m| !reported(m)) {
+            println!("  not reported: {}", m.chars().take(160).collect::<String>());
+        }
+        assert!(reports.is_empty(), "{b:?} validation reports:\n{reports:#?}");
+    }
+}

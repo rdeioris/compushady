@@ -53,6 +53,28 @@ Browsers cannot block, so:
 Pixel formats are the same DXGI numbers as `compushady.formats` and are exported both at the top
 level and as `compushady.formats` (`getPixelSize(format)` included).
 
+## Formats, views and samplers
+
+- `getFormatCaps(format)` returns `{sampled, filterable, storage, storageReadWrite, render, blend,
+  depth, copy}` for the current device. BC, ETC2/EAC and ASTC formats are there when the adapter
+  has them; `D24_UNORM_S8_UINT` and `NV12` are not available on WebGPU.
+- Textures take `{ mips: N, mutable_format: true }`; `mutable_format` allows a view in the sRGB
+  twin.
+- `resource.view({ mips: [start, stop], slices: [start, stop], format, plane, array })` binds part
+  of a texture (`plane`: `PLANE_DEPTH`, `PLANE_STENCIL`). Views cannot be copied.
+- `resource.planeLayout(mip, plane)` returns `{width, height, blocksWide, blocksHigh, blockSize,
+  rowPitch, size}`, the layout of one mip and plane in a buffer.
+- `new Sampler({ ..., filter_mip, anisotropy, compare, lod_min, lod_max, border })`: `compare` is
+  a compare op name (`'less-equal'`, ...); border colours (`SAMPLER_ADDRESS_MODE_BORDER`) are
+  refused in browsers.
+- Copy regions take `src_plane` / `dst_plane`; the depth plane of `D32_FLOAT_S8X24_UINT` cannot be
+  uploaded.
+- A render pass depth target takes `stencil: 'load' | 'dont-care' | 0..255` (default
+  `'dont-care'`).
+
+`formats.js` (and `formats.d.ts`) are generated from the Python `formats.py` by
+`node gen-formats.mjs`.
+
 ## Building
 
 ```sh
