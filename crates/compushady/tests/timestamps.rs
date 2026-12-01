@@ -56,6 +56,8 @@ fn timestamps_measure_a_long_dispatch_and_an_empty_pass() {
         device.submit(list).unwrap().wait().unwrap();
         let t = ticks(&rb);
         let b = device.backend();
+        // In list order, also across the pass, which shares no resource with the dispatches
+        // (Metal would overlap them without its fence chain).
         assert!(t[0] < t[1] && t[1] <= t[2] && t[2] <= t[3], "{b:?} not increasing: {t:?}");
         // Generous bounds: about 2 ms on a desktop GPU; a loaded or slow GPU stays far below 1 s.
         let long_ms = (t[1] - t[0]) as f64 * period / 1e6;
@@ -110,8 +112,9 @@ fn resolve_rules() {
 }
 
 /// The resolve writes its buffer as a copy does: a copy out of it later in the same list gets a
-/// barrier and sees the resolved ticks (and the validation layers see no hazard). Timestamps go
-/// between debug groups too.
+/// barrier and sees the resolved ticks (and the validation layers see no hazard). On Metal,
+/// which writes it when the list completes, the copy goes in a later list. Timestamps go between
+/// debug groups too.
 #[test]
 fn a_resolve_is_ordered_before_later_reads_of_its_buffer() {
     for device in ts_devices() {
@@ -127,11 +130,45 @@ fn a_resolve_is_ordered_before_later_reads_of_its_buffer() {
         list.write_timestamp(&q, 1).unwrap();
         // Slot 2 is never written: its zeros are written as the resolve's other bytes are.
         list.resolve_timestamps(&q, 0..3, &gpu, 8).unwrap();
-        list.copy(&gpu, &rb, &CopyRegion::default()).unwrap();
-        device.submit(list).unwrap().wait().unwrap();
+        if device.backend() == BackendKind::Metal {
+            device.submit(list).unwrap().wait().unwrap();
+            gpu.copy_to(&rb, &CopyRegion::default()).unwrap();
+        } else {
+            list.copy(&gpu, &rb, &CopyRegion::default()).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+        }
         let t = ticks(&rb);
         assert!(t[1] != 0 && t[1] < t[2], "{:?}: {t:?}", device.backend());
         assert_eq!(t[3], 0, "{:?}: {t:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Metal writes a resolve's destination when the list completes: any later use of it in the same
+/// list is a validation error that leaves the list usable. Other backends allow it.
+#[test]
+fn a_resolve_destination_is_refused_later_in_its_list_on_metal() {
+    for device in ts_devices() {
+        let q = device.create_timestamps(2).unwrap();
+        let gpu = device.create_buffer(BufferDesc { size: 16, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        list.resolve_timestamps(&q, 0..2, &gpu, 0).unwrap();
+        let copied = list.copy(&gpu, &rb, &CopyRegion::default());
+        let again = list.resolve_timestamps(&q, 0..2, &gpu, 0);
+        if device.backend() == BackendKind::Metal {
+            assert!(matches!(copied, Err(Error::Value(_))), "a copy out of the destination");
+            assert!(matches!(again, Err(Error::Value(_))), "a second resolve into it");
+        } else {
+            copied.unwrap();
+            again.unwrap();
+        }
+        device.submit(list).unwrap().wait().unwrap();
+        gpu.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let t = ticks(&rb);
+        assert!(t[0] != 0 && t[0] <= t[1], "{:?}: {t:?}", device.backend());
         clean(&device);
     }
 }

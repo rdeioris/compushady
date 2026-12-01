@@ -244,8 +244,6 @@ pub(crate) struct Gpu {
     /// 16 private bytes the encoders that only carry timestamps fill: Apple GPUs take no
     /// samples on an empty blit encoder.
     pub scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
-    /// The compute pipeline that makes samples land before a resolve (`timestamps::flush_pipeline`).
-    pub sample_flush: Mutex<Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -382,7 +380,6 @@ impl MetalDevice {
             timestamp_set,
             correlation,
             scratch,
-            sample_flush: Mutex::new(None),
         };
         Self { gpu: Arc::new(gpu), info }
     }
@@ -417,6 +414,9 @@ impl DeviceImpl for MetalDevice {
             return 0.0;
         }
         self.gpu.correlation.lock().unwrap().period(&self.gpu.device)
+    }
+    fn resolves_at_submit(&self) -> bool {
+        true
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;

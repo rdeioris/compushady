@@ -96,6 +96,9 @@ pub struct CommandList {
     groups: GroupLog,
     /// The timestamp slots each `TimestampQueries` was written in this list.
     timestamps: Vec<ListTimestamps>,
+    /// Resolve destinations the backend writes only after the list's work (Metal,
+    /// `DeviceImpl::resolves_at_submit`): refused later in the list.
+    resolved_late: KeySet<ResourceKey>,
 }
 
 /// The slots one `TimestampQueries` was written in this list (committed at submit, Q2).
@@ -127,7 +130,7 @@ impl Device {
     pub fn create_command_list(&self) -> Result<CommandList> {
         self.alive()?;
         let inner = self.observe(self.inner.create_command_list())?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default(), timestamps: Vec::new() })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default(), timestamps: Vec::new(), resolved_late: KeySet::default() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -481,8 +484,18 @@ impl CommandList {
         self.run_with(uses, fenced, |inner| inner.record(op))
     }
 
+    /// A validation error when `uses` reach a resolve destination that is written only after
+    /// the list's work (`resolved_late`).
+    fn not_resolved_late(&self, uses: &[Use]) -> Result<()> {
+        if uses.iter().any(|u| self.resolved_late.contains(&u.key)) {
+            return Err(Error::Value("this backend writes a resolve_timestamps destination when the list completes: it cannot be used later in the same list".into()));
+        }
+        Ok(())
+    }
+
     /// `run` with a backend call in place of an operation.
     fn run_with(&mut self, uses: &[Use], fenced: bool, call: impl FnOnce(&mut dyn CommandListImpl) -> Result<()>) -> Result<()> {
+        self.not_resolved_late(uses)?;
         let result = self.barriers_before(uses, fenced).and_then(|_| call(self.inner.as_mut()));
         match result {
             Ok(()) => {
@@ -572,7 +585,9 @@ impl CommandList {
     /// it, or a list that wrote it was submitted before this call was recorded; any other slot
     /// resolves to 0, including one written by a list submitted after this call. `buffer` is a
     /// Default or Readback buffer: the GPU cannot write Upload buffers on every backend (Q21).
-    /// Later operations reading `buffer` get a barrier, as after a copy into it.
+    /// Later operations reading `buffer` get a barrier, as after a copy into it. On Metal the
+    /// ticks are written when the list completes (its fence): there, any later use of `buffer`
+    /// in the same list is an `Error::Value`.
     pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
         self.usable()?;
         self.not_in_pass("resolve_timestamps")?;
@@ -593,6 +608,9 @@ impl CommandList {
         let q = queries.inner.clone();
         self.run_with(&uses, false, |inner| inner.resolve_timestamps(q.as_ref(), &runs, buffer.inner.as_ref()))?;
         self.uses = uses;
+        if self.device.inner.resolves_at_submit() {
+            self.resolved_late.insert(resource_key(&buffer.inner));
+        }
         Ok(())
     }
 
@@ -693,6 +711,7 @@ impl CommandList {
         if let Some((args, count)) = indirect {
             self.indirect_uses(&mut uses, args, count)?;
         }
+        self.not_resolved_late(&uses)?;
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
         pass.untracked |= r.heap.is_some() || r.bindless > 0;
@@ -1037,6 +1056,7 @@ impl CommandList {
         }
         let mut uses = Vec::new();
         self.touch(&mut uses, &buffer.inner, Access::Index, Stages::INDEX);
+        self.not_resolved_late(&uses)?;
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
         pass.index = Some((format, offset, buffer.size()));

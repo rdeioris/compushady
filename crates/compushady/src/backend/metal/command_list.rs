@@ -17,10 +17,14 @@
 //!   yet) and updates it when the pass ends if a target, an index buffer or a draw of the pass
 //!   touched an untracked resource. Hazards inside a pass are refused by the core.
 //!
-//! Timestamps (spec Â§3.3, Q5) are samples at encoder boundaries: a timestamp takes the end of the
+//! Timestamps (spec §3.3, Q5) are samples at encoder boundaries: a timestamp takes the end of the
 //! encoder before it (every encoder after the list's first timestamp carries a speculative end
 //! sample), or the start of the next one when no encoder came before it since the last
 //! timestamp. Two timestamps with nothing between share one blit encoder that only carries them.
+//! Metal overlaps encoders that share no resource, so from the list's first timestamp on its
+//! encoders are chained on the device fence (each updates it and waits for it): a timestamp
+//! follows the work recorded before it. Resolves run in a trailing command buffer (see
+//! `timestamps`); a list without timestamps has one command buffer and no chain.
 
 use std::any::Any;
 use std::ptr::NonNull;
@@ -215,6 +219,9 @@ impl MetalCommandList {
         }
         let fence = &*self.gpu.fence;
         let samples = self.samples.start_end(&self.gpu)?;
+        // After a timestamp, encoders are chained on the fence (module docs).
+        let chained = self.samples.seen;
+        let touches = touches || chained;
         // A pass descriptor sampling at the encoder's start and end, or the plain encoder.
         macro_rules! open {
             ($descriptor:ty, $with:ident, $plain:expr) => {
@@ -262,7 +269,7 @@ impl MetalCommandList {
             Kind::Render => unreachable!(),
         };
         self.note_encoder();
-        let open = Open { encoder, waited: touches, touched: false, end_sample: samples.and_then(|(_, end)| end) };
+        let open = Open { encoder, waited: touches, touched: chained, end_sample: samples.and_then(|(_, end)| end) };
         open.encoder().setLabel(self.encoder_label().as_deref());
         self.open = Some(open);
         Ok(())
@@ -278,35 +285,6 @@ impl MetalCommandList {
         let end = open.end_sample.take();
         open.end(&self.gpu.fence);
         Ok(end)
-    }
-
-    /// Resolve this list's mapped samples into their stores.
-    fn flush_samples(&mut self) -> Result<()> {
-        if !self.samples.has_mapped() {
-            return Ok(());
-        }
-        debug_assert!(self.samples.pending_start.is_none(), "a pending start needs its carrier first");
-        self.close();
-        // Apple GPUs write the samples of the last encoders late: a resolve right after them (or
-        // in the next command buffer) can read their old contents. A dispatch between them and
-        // the resolve makes them land first (task 6 spike). The dispatch itself samples nothing.
-        let pipeline = timestamps::flush_pipeline(&self.gpu)?;
-        let seen = std::mem::replace(&mut self.samples.seen, false);
-        let opened = self.begin(Kind::Compute, false);
-        self.samples.seen = seen;
-        opened?;
-        let Some(Open { encoder: Encoder::Compute(e), .. }) = &self.open else { unreachable!() };
-        e.setComputePipelineState(&pipeline);
-        let one = MTLSize { width: 1, height: 1, depth: 1 };
-        e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
-        self.close();
-        // Through `begin`, so it is counted and its group numbers recorded (review I-4).
-        self.begin(Kind::Blit, false)?;
-        let Some(Open { encoder: Encoder::Blit(e), .. }) = &self.open else { unreachable!() };
-        let e = e.clone();
-        self.samples.resolve_mapped(&e);
-        self.close();
-        Ok(())
     }
 
     /// The label of a new encoder: the innermost open debug group.
@@ -378,6 +356,22 @@ fn rasterizer(p: &dyn Any) -> Result<&MetalRasterizer> {
 
 fn resource(r: &dyn ResourceImpl) -> Result<&MetalResource> {
     r.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))
+}
+
+/// Register a completed handler on `cb`: a failure marks the device lost (also when nobody
+/// waits, review M-6), then `then` runs. A `Weak`, so the handler keeps no device alive.
+fn on_completed(cb: &ProtocolObject<dyn MTLCommandBuffer>, gpu: &Arc<Gpu>, then: impl Fn() + 'static) {
+    let gpu = Arc::downgrade(gpu);
+    let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+        let cb = unsafe { cb.as_ref() };
+        if cb.status() == MTLCommandBufferStatus::Error
+            && let (Some(g), Some(e)) = (gpu.upgrade(), cb.error())
+        {
+            g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
+        }
+        then();
+    });
+    unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
 }
 
 fn timestamps_of(q: &dyn TimestampsImpl) -> Result<&MetalTimestamps> {
@@ -495,28 +489,41 @@ impl CommandListImpl for MetalCommandList {
         // Tracked resources need no fix-ups, and every encoder touching an untracked one waits
         // for the fence the previous lists updated.
         self.close();
-        // A timestamp at the end of the list: its encoder, then every sample into its store.
+        // A timestamp at the end of the list: its encoder.
         if self.samples.pending_start.is_some() {
             self.carrier()?;
         }
-        self.flush_samples()?;
+        // Samples or resolves: a trailing command buffer resolves them once the list's own has
+        // completed (its completed handler signals the event the trailing one waits for).
+        let trailing = if self.samples.needs_trailing() {
+            let event = self.gpu.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
+            let cb = self.gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+            cb.setLabel(self.cb.label().as_deref());
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+            self.samples.encode_trailing(&cb, &self.gpu.fence)?;
+            Some((cb, event))
+        } else {
+            None
+        };
         let keep = (std::mem::take(&mut self.keep), self.samples.take_buffers());
-        // Always registered: a failure nobody waits on still marks the device lost (review M-6).
-        // A `Weak`, so the handler keeps no device alive.
-        let gpu = Arc::downgrade(&self.gpu);
-        let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            let _ = &keep;
-            let cb = unsafe { cb.as_ref() };
-            if cb.status() == MTLCommandBufferStatus::Error
-                && let (Some(g), Some(e)) = (gpu.upgrade(), cb.error())
-            {
-                g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
+        match &trailing {
+            Some((cb, event)) => {
+                let event = event.clone();
+                on_completed(&self.cb, &self.gpu, move || event.setSignaledValue(1));
+                on_completed(cb, &self.gpu, move || {
+                    let _ = &keep;
+                });
             }
-        });
-        unsafe { self.cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
+            None => on_completed(&self.cb, &self.gpu, move || {
+                let _ = &keep;
+            }),
+        }
         {
             let _guard = self.gpu.lock.lock().unwrap();
             self.cb.commit();
+            if let Some((cb, _)) = &trailing {
+                cb.commit();
+            }
         }
         // A commit does not fail part-way: the scratch is free once this command buffer completes.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
@@ -527,7 +534,9 @@ impl CommandListImpl for MetalCommandList {
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        Ok(Arc::new(MetalFence { cb: self.cb.clone() }))
+        // The list is done when its trailing command buffer is.
+        let last = trailing.map_or_else(|| self.cb.clone(), |(cb, _)| cb);
+        Ok(Arc::new(MetalFence { cb: last }))
     }
 
     fn debug_barrier_count(&self) -> usize {
@@ -541,8 +550,12 @@ impl CommandListImpl for MetalCommandList {
     fn write_timestamp(&mut self, q: &dyn TimestampsImpl, index: u32) -> Result<()> {
         let store = timestamps_of(q)?.store.clone();
         self.samples.seen = true;
-        // A timestamp ends the current encoder (spec Â§3.3): the open encoder's speculative end
-        // sample, or the last closed encoder's, whatever closed it (review I-5).
+        // A timestamp ends the current encoder (spec §3.3): the open encoder's speculative end
+        // sample, or the last closed encoder's, whatever closed it (review I-5). The open one
+        // joins the fence chain, so the next encoder runs after it.
+        if let Some(open) = self.open.as_mut() {
+            open.touched = true;
+        }
         self.close();
         if let Some(end) = self.last_end.take() {
             self.samples.map(store, index, end);
@@ -561,26 +574,13 @@ impl CommandListImpl for MetalCommandList {
     fn resolve_timestamps(&mut self, q: &dyn TimestampsImpl, runs: &[TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
         let store = timestamps_of(q)?.store.clone();
         let dst_buf = resource(dst)?.buffer.clone().ok_or_else(|| Error::Value("resolve_timestamps writes into a Buffer".into()))?;
-        self.close();
-        // A pending start sample needs its encoder first; then every sample of this list so far.
+        // A pending start sample needs its encoder before the resolve can name it.
         if self.samples.pending_start.is_some() {
+            self.close();
             self.carrier()?;
         }
-        self.flush_samples()?;
-        let touches = is_untracked(dst);
-        self.begin(Kind::Blit, touches)?;
-        let Some(open) = self.open.as_mut() else { unreachable!() };
-        open.touched |= touches;
-        let Encoder::Blit(e) = &open.encoder else { unreachable!() };
-        for run in runs {
-            let (at, size) = (run.offset as usize, 8 * (run.slots.end - run.slots.start) as usize);
-            if run.written {
-                unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&store, 8 * run.slots.start as usize, &dst_buf, at, size) };
-            } else {
-                e.fillBuffer_range_value(&dst_buf, NSRange::new(at, size), 0);
-            }
-        }
-        self.close();
+        // Encoded in the trailing command buffer (see `timestamps`).
+        self.samples.defer(store, runs, dst_buf, is_untracked(dst));
         Ok(())
     }
 
@@ -807,6 +807,8 @@ impl MetalCommandList {
         if let Some((a, _)) = &samples {
             sample_render(&rpd, a);
         }
+        // After a timestamp, the pass is chained on the fence (module docs).
+        let touches = touches || self.samples.seen;
         let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
         self.note_encoder();
         // The pass's draws are not known yet: wait for the fence in case one touches an untracked
@@ -880,7 +882,8 @@ impl MetalCommandList {
         self.close();
         let samples = self.samples.start_end(&self.gpu)?;
         self.note_encoder();
-        let fence = if touches { Some(&*self.gpu.fence) } else { None };
+        // After a timestamp, the pass is chained on the fence (module docs).
+        let fence = if touches || self.samples.seen { Some(&*self.gpu.fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
         r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), samples.as_ref().map(|(a, _)| a))?;
         // `encode_pass` ended its encoder: a timestamp that follows takes its end.

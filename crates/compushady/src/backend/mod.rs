@@ -180,6 +180,11 @@ pub trait DeviceImpl: Send + Sync {
     fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
         Err(crate::Error::Unsupported(format!("timestamps on the {} backend", self.backend().name())))
     }
+    /// `resolve_timestamps` writes its destination only after the list's work (Metal): the core
+    /// refuses the destination later in the same list.
+    fn resolves_at_submit(&self) -> bool {
+        false
+    }
     /// Nanoseconds per timestamp tick (0 without timestamps).
     fn timestamp_period_ns(&self) -> f64 {
         0.0

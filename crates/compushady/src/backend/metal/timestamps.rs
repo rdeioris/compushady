@@ -1,13 +1,16 @@
 //! Timestamps on Metal (spec §3.3, Q5): samples at encoder boundaries into per-list private
 //! counter sample buffers, resolved into each TimestampQueries' store buffer.
 //!
-//! Apple GPUs write the samples of the last encoders before a resolve late: a resolve in the
-//! same command buffer, or in the next one, can read the old contents of those samples. A tiny
-//! compute dispatch between them and the resolve makes them land first (see `flush_pipeline`).
+//! Apple GPUs write the samples of the last encoders late, around the completion of their command
+//! buffer: a resolve in the same command buffer, or in a later one ordered only on the GPU, can
+//! read their old contents (task 6 spike: 46/50 and 34/50 runs). So every resolve of a list is
+//! deferred to a trailing command buffer that waits for an event the list's own command buffer
+//! signals from its completed handler (0/200 runs). A resolve's destination is written only then:
+//! the core refuses it later in the same list (`DeviceImpl::resolves_at_submit`).
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSRange, NSString};
+use objc2_foundation::NSRange;
 use objc2_metal::*;
 
 use super::Gpu;
@@ -40,23 +43,6 @@ pub(crate) fn timestamp_set(device: &ProtocolObject<dyn MTLDevice>) -> Option<Re
     sets.iter().find(|s| &*s.name() == wanted)
 }
 
-/// The compute pipeline of the dispatch that makes earlier samples land before a resolve (one
-/// thread, no bindings), made on first use.
-pub(crate) fn flush_pipeline(gpu: &Gpu) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
-    let mut cached = gpu.sample_flush.lock().unwrap();
-    if let Some(p) = cached.as_ref() {
-        return Ok(p.clone());
-    }
-    let library = gpu
-        .device
-        .newLibraryWithSource_options_error(&NSString::from_str("kernel void compushady_sample_flush() {}"), None)
-        .map_err(|e| Error::Backend(format!("timestamp flush shader: {}", e.localizedDescription())))?;
-    let function = library.newFunctionWithName(&NSString::from_str("compushady_sample_flush")).ok_or_else(|| Error::Backend("timestamp flush shader: no function".into()))?;
-    let pipeline = gpu.device.newComputePipelineStateWithFunction_error(&function).map_err(|e| Error::Backend(format!("timestamp flush pipeline: {}", e.localizedDescription())))?;
-    *cached = Some(pipeline.clone());
-    Ok(pipeline)
-}
-
 /// Where an encoder samples: one buffer, its start and end indices (`DONT_SAMPLE` for none).
 pub(crate) struct Attachment {
     pub buffer: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
@@ -76,6 +62,26 @@ pub(crate) struct ListSamples {
     pub pending_start: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u32)>,
     /// Samples taken for slots and not yet resolved into their store: (store, slot, buffer index, sample).
     mapped: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, u32, usize, u32)>,
+    /// The list's resolves, for the trailing command buffer.
+    deferred: Vec<DeferredResolve>,
+}
+
+/// One `resolve_timestamps`, as it stood when it was recorded.
+struct DeferredResolve {
+    store: Retained<ProtocolObject<dyn MTLBuffer>>,
+    dst: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// `dst` is placed in a heap: the blit waits for and updates the device fence.
+    untracked: bool,
+    copies: Vec<ResolveCopy>,
+}
+
+enum ResolveCopy {
+    /// A sample of this list (buffer index, sample) into the destination offset.
+    Sample(usize, u32, usize),
+    /// A slot written by an earlier list: 8 bytes from the store offset to the destination offset.
+    Store(usize, usize),
+    /// Slots never written: zeros at the destination offset, for a size.
+    Zero(usize, usize),
 }
 
 impl ListSamples {
@@ -119,19 +125,70 @@ impl ListSamples {
         self.mapped.push((store, slot, sample.0, sample.1));
     }
 
-    pub(crate) fn has_mapped(&self) -> bool {
-        !self.mapped.is_empty()
+    /// The latest sample this list took for `slot` of `store`.
+    fn lookup(&self, store: &ProtocolObject<dyn MTLBuffer>, slot: u32) -> Option<(usize, u32)> {
+        self.mapped.iter().rev().find(|(s, i, _, _)| std::ptr::eq(&**s, store) && *i == slot).map(|(_, _, b, sample)| (*b, *sample))
     }
 
-    /// Resolve every mapped sample into its store, on `enc`: a blit encoder the list opened
-    /// through `begin`, so it is counted and its group numbers recorded (review I-4).
-    pub(crate) fn resolve_mapped(&mut self, enc: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
-        for (store, slot, b, sample) in self.mapped.drain(..) {
-            unsafe { enc.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.buffers[b], NSRange::new(sample as usize, 1), &store, 8 * slot as usize) };
+    /// Record a resolve of `runs` of `store` into `dst` for the trailing command buffer: the
+    /// slots this list wrote so far from their samples, the others from the store (an earlier
+    /// list's value) or as zeros.
+    pub(crate) fn defer(&mut self, store: Retained<ProtocolObject<dyn MTLBuffer>>, runs: &[crate::backend::TimestampRun], dst: Retained<ProtocolObject<dyn MTLBuffer>>, untracked: bool) {
+        let mut copies = Vec::new();
+        for run in runs {
+            let at = run.offset as usize;
+            if !run.written {
+                copies.push(ResolveCopy::Zero(at, 8 * (run.slots.end - run.slots.start) as usize));
+                continue;
+            }
+            for (i, slot) in run.slots.clone().enumerate() {
+                copies.push(match self.lookup(&store, slot) {
+                    Some((b, sample)) => ResolveCopy::Sample(b, sample, at + 8 * i),
+                    None => ResolveCopy::Store(8 * slot as usize, at + 8 * i),
+                });
+            }
         }
+        self.deferred.push(DeferredResolve { store, dst, untracked, copies });
     }
 
-    /// The sample buffers, kept alive until the command buffer completes.
+    /// The list needs a trailing command buffer: it took samples or recorded resolves.
+    pub(crate) fn needs_trailing(&self) -> bool {
+        !self.mapped.is_empty() || !self.deferred.is_empty()
+    }
+
+    /// Encode the trailing command buffer's work on `cb`: every deferred resolve in recording
+    /// order, then every sample into its store (for later lists).
+    pub(crate) fn encode_trailing(&mut self, cb: &ProtocolObject<dyn MTLCommandBuffer>, fence: &ProtocolObject<dyn MTLFence>) -> Result<()> {
+        let blit = || cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()));
+        // One encoder each: blit commands of one encoder are not ordered.
+        for d in self.deferred.drain(..) {
+            let e = blit()?;
+            if d.untracked {
+                e.waitForFence(fence);
+            }
+            for c in &d.copies {
+                match *c {
+                    ResolveCopy::Sample(b, sample, at) => unsafe { e.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.buffers[b], NSRange::new(sample as usize, 1), &d.dst, at) },
+                    ResolveCopy::Store(from, at) => unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&d.store, from, &d.dst, at, 8) },
+                    ResolveCopy::Zero(at, size) => e.fillBuffer_range_value(&d.dst, NSRange::new(at, size), 0),
+                }
+            }
+            if d.untracked {
+                e.updateFence(fence);
+            }
+            e.endEncoding();
+        }
+        if !self.mapped.is_empty() {
+            let e = blit()?;
+            for (store, slot, b, sample) in self.mapped.drain(..) {
+                unsafe { e.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.buffers[b], NSRange::new(sample as usize, 1), &store, 8 * slot as usize) };
+            }
+            e.endEncoding();
+        }
+        Ok(())
+    }
+
+    /// The sample buffers, kept alive until the trailing command buffer completes.
     pub(crate) fn take_buffers(&mut self) -> Vec<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>> {
         std::mem::take(&mut self.buffers)
     }
