@@ -7,6 +7,7 @@ use compushady::*;
 /// One ray per thread, straight down from (x, 10, z) of `origins[i]`. Writes t (or -1), the
 /// primitive index, the instance id and the committed front face (1 or 0), then the committed
 /// barycentrics. `CULL` is the ray flag; with `ODD` only odd non-opaque candidates are committed.
+/// `MASK` is the ray's instance mask.
 const QUERY: &str = r#"
 RaytracingAccelerationStructure scene : register(t0);
 StructuredBuffer<float2> origins : register(t1);
@@ -21,7 +22,7 @@ void main(uint3 id : SV_DispatchThreadID)
     ray.TMin = 0;
     ray.TMax = 100;
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(scene, CULL, 0xff, ray);
+    q.TraceRayInline(scene, CULL, MASK, ray);
     while (q.Proceed())
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && (ODD == 0 || (q.CandidatePrimitiveIndex() & 1) == 1))
@@ -38,16 +39,21 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 "#;
 
-fn query_shader(cull: &str, odd: bool) -> Shader {
-    let defines = vec![("CULL".to_string(), cull.to_string()), ("ODD".to_string(), if odd { "1" } else { "0" }.to_string())];
+fn query_shader(cull: &str, odd: bool, mask: u8) -> Shader {
+    let defines = vec![("CULL".to_string(), cull.to_string()), ("ODD".to_string(), if odd { "1" } else { "0" }.to_string()), ("MASK".to_string(), mask.to_string())];
     shaders::hlsl_with(QUERY, "main", "cs_6_5", shaders::CompileOptions { defines, ..Default::default() })
 }
 
 /// One ray per origin against `tlas`: [t, primitive, instance id, front face, barycentrics].
 fn trace(device: &Device, tlas: &Tlas, origins: &[[f32; 2]], cull: &str, odd: bool) -> Vec<[f32; 6]> {
+    trace_masked(device, tlas, origins, cull, odd, 0xff)
+}
+
+/// `trace` with the ray instance mask `mask`.
+fn trace_masked(device: &Device, tlas: &Tlas, origins: &[[f32; 2]], cull: &str, odd: bool, mask: u8) -> Vec<[f32; 6]> {
     let o = gpu_buffer(device, &bytes(origins), 8);
     let out = device.create_buffer(BufferDesc { size: 32 * origins.len() as u64, stride: 16, ..Default::default() }).unwrap();
-    let c = device.create_compute(&query_shader(cull, odd), ComputeDesc { srv: &[tlas.resource(), &o], uav: &[&out], ..Default::default() }).unwrap();
+    let c = device.create_compute(&query_shader(cull, odd, mask), ComputeDesc { srv: &[tlas.resource(), &o], uav: &[&out], ..Default::default() }).unwrap();
     c.dispatch(origins.len() as u32, 1, 1, &[]).unwrap();
     floats_of(device, &out).chunks(8).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]]).collect()
 }
@@ -467,45 +473,55 @@ fn batched_builds() {
     }
 }
 
-/// A triangle at height `y` covering x = z = 0.25.
-fn at_height(y: f32) -> Vec<u8> {
-    bytes(&[0.0f32, y, 0.0, 1.0, y, 0.0, 0.0, y, 1.0])
+/// A triangle at height `y` from (x, z) = (`x`, 0), one unit wide and deep.
+fn tri_at(x: f32, y: f32) -> Vec<u8> {
+    bytes(&[x, y, 0.0, x + 1.0, y, 0.0, x, y, 1.0])
 }
 
-/// Spec §7 test 5: a BLAS whose vertices moved up by 1 is updated, then a TLAS whose instance
-/// moved up by 2; rays down from y = 10 see each move.
+/// Spec §7 test 5: a BLAS whose vertices moved is updated, then a TLAS whose instance moved up
+/// by 2; rays down from y = 10 see each move.
 #[test]
 fn updates() {
     for device in rt_devices() {
         let updatable = AccelFlags { allow_update: true, ..Default::default() };
         let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 6, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
-        let v = gpu_buffer(&device, &at_height(0.0), 0);
+        let v = gpu_buffer(&device, &tri_at(0.0, 0.0), 0);
         let geometry = |count| BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: count, indices: None, index_offset: 0, index_count: 0 };
         let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: updatable }).unwrap();
         let tlas = device.create_tlas_with(&TlasDesc { max_instances: 2, flags: updatable }).unwrap();
-        let at = [[0.25f32, 0.25]];
+        let staging = |data: &[u8]| {
+            let b = device.create_buffer(BufferDesc { size: 36, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+            b.upload(data, 0).unwrap();
+            b
+        };
+        let (at, moved) = ([[0.25f32, 0.25]], [[5.25f32, 0.25]]);
         // an update before any build
         let mut list = device.create_command_list().unwrap();
         assert!(matches!(list.build_blas(&blas, &[geometry(3)], BuildMode::Update), Err(Error::Value(_))), "{:?}: update before a build", device.backend());
-        // build, then update in the same list (both allowed)
+        // a build at y = 0, then the vertices move up by 1 and an update in the same list (both
+        // allowed): the TLAS built after it sees y = 1 (t = 9), the build alone y = 0 (t = 10)
+        let up_one = staging(&tri_at(0.0, 1.0));
         list.build_blas(&blas, &[geometry(3)], BuildMode::Build).unwrap();
+        list.copy(&up_one, &v, &CopyRegion::default()).unwrap();
         list.build_blas(&blas, &[geometry(3)], BuildMode::Update).unwrap();
         list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)], BuildMode::Build).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[10.0], &format!("{:?}: built", device.backend()));
-        // the vertices move up by 1: BLAS update, then the TLAS (its bounds changed)
-        let staging = device.create_buffer(BufferDesc { size: 36, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
-        staging.upload(&at_height(1.0), 0).unwrap();
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[9.0], &format!("{:?}: built, then updated", device.backend()));
+        // the vertices move 5 along x: BLAS update, then TLAS update; a ray at the new place
+        // hits only through the TLAS's refitted bounds
+        let aside = staging(&tri_at(5.0, 1.0));
         let mut list = device.create_command_list().unwrap();
-        list.copy(&staging, &v, &CopyRegion::default()).unwrap();
+        list.copy(&aside, &v, &CopyRegion::default()).unwrap();
         list.build_blas(&blas, &[geometry(3)], BuildMode::Update).unwrap();
         list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)], BuildMode::Update).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[9.0], &format!("{:?}: BLAS update", device.backend()));
+        assert_close(&trace(&device, &tlas, &moved, "RAY_FLAG_NONE", false)[0][..1], &[9.0], &format!("{:?}: BLAS and TLAS update, new place", device.backend()));
+        assert_eq!(trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][0], -1.0, "{:?}: BLAS and TLAS update, old place", device.backend());
         // the instance moves up by 2
         let up = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 2.0], [0.0, 0.0, 1.0, 0.0]];
         tlas.update(&[TlasInstance::new(&blas, up, 1)]).unwrap();
-        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[7.0], &format!("{:?}: TLAS update", device.backend()));
+        assert_close(&trace(&device, &tlas, &moved, "RAY_FLAG_NONE", false)[0][..1], &[7.0], &format!("{:?}: TLAS update", device.backend()));
+        assert_close(&trace_masked(&device, &tlas, &moved, "RAY_FLAG_NONE", false, 0xf0)[0][..1], &[7.0], &format!("{:?}: instance mask 0xff, ray mask 0xf0", device.backend()));
         // errors: other counts, other BLAS, other instance count, other flags
         let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
         let mut list = device.create_command_list().unwrap();
@@ -515,10 +531,12 @@ fn updates() {
         assert!(value(list.build_tlas(&tlas, &[TlasInstance::new(&blas, up, 1), TlasInstance::new(&blas, up, 2)], BuildMode::Update)), "{:?}: instance count", device.backend());
         let flags = InstanceFlags { no_cull: true, ..Default::default() };
         assert!(value(list.build_tlas(&tlas, &[TlasInstance { flags, ..TlasInstance::new(&blas, up, 1) }], BuildMode::Update)), "{:?}: instance flags", device.backend());
-        // ids, masks and hit groups may change
+        // ids, masks and hit groups may change (inline ray queries ignore the hit group)
         list.build_tlas(&tlas, &[TlasInstance { mask: 0x0f, hit_group: 3, ..TlasInstance::new(&blas, up, 9) }], BuildMode::Update).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        assert_eq!(trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][2], 9.0, "{:?}: new id", device.backend());
+        assert_eq!(trace(&device, &tlas, &moved, "RAY_FLAG_NONE", false)[0][2], 9.0, "{:?}: new id", device.backend());
+        assert_eq!(trace_masked(&device, &tlas, &moved, "RAY_FLAG_NONE", false, 0xf0)[0][0], -1.0, "{:?}: the new mask excludes the ray", device.backend());
+        assert_close(&trace_masked(&device, &tlas, &moved, "RAY_FLAG_NONE", false, 0x01)[0][..1], &[7.0], &format!("{:?}: the new mask includes the ray", device.backend()));
         // a TLAS created without allow_update
         let fixed = device.create_tlas(1).unwrap();
         fixed.build(&[TlasInstance::new(&blas, up, 1)]).unwrap();
@@ -531,6 +549,32 @@ fn updates() {
         rebuild.build_tlas(&tlas, &[TlasInstance::new(&blas, up, 1), TlasInstance::new(&blas, TlasInstance::IDENTITY, 2)], BuildMode::Build).unwrap();
         device.submit(rebuild).unwrap().wait().unwrap();
         assert!(matches!(device.submit(stale), Err(Error::Value(_))), "{:?}: stale update", device.backend());
+        clean(&device);
+    }
+}
+
+/// An update refused outside the backend (geometry of another device) leaves no submit-time
+/// check behind: a rebuild of the BLAS by another list doesn't fail the refusing list.
+#[test]
+fn refused_updates_leave_no_check() {
+    for device in rt_devices() {
+        let Ok(second) = Device::best(device.backend()) else {
+            println!("skipped: no second {:?} device", device.backend());
+            continue;
+        };
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 6, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let mut six = tri_at(0.0, 0.0);
+        six.extend(tri_at(2.0, 0.0));
+        let v = gpu_buffer(&device, &six, 0);
+        let elsewhere = gpu_buffer(&second, &six, 0);
+        let geometry = |vertices, count| BlasGeometry::Triangles { vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: count, indices: None, index_offset: 0, index_count: 0 };
+        let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        blas.build(&[geometry(&v, 3)], BuildMode::Build).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        assert!(matches!(list.build_blas(&blas, &[geometry(&elsewhere, 3)], BuildMode::Update), Err(Error::Value(_))), "{:?}: geometry of another device", device.backend());
+        // another list rebuilds the BLAS with other counts: no concern of this list's
+        blas.build(&[geometry(&v, 6)], BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
         clean(&device);
     }
 }

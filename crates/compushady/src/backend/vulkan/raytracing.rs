@@ -360,12 +360,13 @@ impl VulkanAccelerationStructure {
         }
         self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
         let (geometries, ranges, _) = blas_inputs(&self.logical, &self.descs, Some(geometry))?;
+        let update = mode == BuildMode::Update;
         Ok(PreparedBuild {
             ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
             flags: build_flags(self.flags),
-            mode: if mode == BuildMode::Update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
+            mode: if update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
             // In place: the source is the destination.
-            src: if mode == BuildMode::Update { self.handle } else { vk::AccelerationStructureKHR::null() },
+            src: if update { self.handle } else { vk::AccelerationStructureKHR::null() },
             dst: self.handle,
             scratch,
             geometries,
@@ -437,12 +438,13 @@ impl VulkanAccelerationStructure {
             unsafe { std::ptr::write_unaligned((upload.mapped as *mut vk::AccelerationStructureInstanceKHR).add(i), desc) };
         }
         // Host writes to the instance buffer (coherent memory) are visible at submission.
+        let update = mode == BuildMode::Update;
         let build = PreparedBuild {
             ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
             flags: build_flags(self.flags),
-            mode: if mode == BuildMode::Update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
+            mode: if update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
             // In place: the source is the destination.
-            src: if mode == BuildMode::Update { self.handle } else { vk::AccelerationStructureKHR::null() },
+            src: if update { self.handle } else { vk::AccelerationStructureKHR::null() },
             dst: self.handle,
             scratch,
             geometries: vec![instances_geometry(upload.address)],

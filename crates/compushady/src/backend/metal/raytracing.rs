@@ -265,7 +265,11 @@ impl MetalAccel {
             BuildMode::Update => sizes.refitScratchBufferSize,
         };
         if sizes.accelerationStructureSize > self.accel.size() || scratch as u64 > self.scratch_size(mode) {
-            return Err(Error::Backend(format!("the Metal {what} is smaller than this build needs")));
+            let work = match mode {
+                BuildMode::Build => "build",
+                BuildMode::Update => "refit",
+            };
+            return Err(Error::Backend(format!("the Metal {what} is smaller than this {work} needs")));
         }
         Ok(())
     }

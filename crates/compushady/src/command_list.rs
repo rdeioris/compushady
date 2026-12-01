@@ -968,6 +968,17 @@ impl CommandList {
         if self.device.backend() == BackendKind::Metal {
             crate::accel::check_metal_offsets(&inputs)?;
         }
+        // Everything that can refuse the build outside `run` comes before the update check,
+        // which may leave a submit-time check behind.
+        for g in geometry {
+            let buffers = match *g {
+                BlasGeometry::Triangles { vertices, indices, .. } => [Some(vertices), indices],
+                BlasGeometry::Aabbs { aabbs, .. } => [Some(aabbs), None],
+            };
+            for b in buffers.into_iter().flatten() {
+                self.check_device(&b.device)?;
+            }
+        }
         if mode == BuildMode::Update {
             self.accel.check_update(&blas.state, &built)?;
         }
