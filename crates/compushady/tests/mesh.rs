@@ -298,3 +298,58 @@ fn vertex_rasterizer_refuses_dispatch_mesh() {
         assert!(matches!(r.dispatch_mesh(1, 1, 1, &[]), Err(Error::Value(_))), "{:?}", device.backend());
     }
 }
+
+/// Metal has no acceleration structure bindings in mesh stages: a mesh pipeline with a TLAS is
+/// refused as Unsupported (vertex and pixel pipelines get ray queries).
+#[test]
+fn metal_mesh_pipeline_refuses_a_tlas() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    const RT: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+struct V { float4 pos : SV_Position; };
+[outputtopology("triangle")]
+[numthreads(4, 1, 1)]
+void ms(uint gi : SV_GroupIndex, out vertices V v[4], out indices uint3 tri[2])
+{
+    SetMeshOutputCounts(4, 2);
+    v[gi].pos = float4(0, 0, 0, 1);
+    if (gi < 2) tri[gi] = uint3(0, 1, 2);
+}
+float4 ps() : SV_Target
+{
+    RayDesc ray;
+    ray.Origin = float3(0, 0, 1);
+    ray.Direction = float3(0, 0, -1);
+    ray.TMin = 0;
+    ray.TMax = 10;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed()) {}
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? float4(1, 1, 1, 1) : float4(0, 0, 0, 1);
+}
+"#;
+    for device in mesh_devices() {
+        if device.backend() != BackendKind::Metal {
+            println!("skipped: {:?} is not Metal", device.backend());
+            continue;
+        }
+        if !device.capabilities().raytracing {
+            println!("skipped: Metal device without ray tracing");
+            continue;
+        }
+        let tri: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let v = gpu_bytes(&device, &tri, 0);
+        let blas = device
+            .create_blas(&[BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }])
+            .unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
+        let ms = shaders::hlsl(RT, "ms", "ms_6_5");
+        let ps = shaders::hlsl(RT, "ps", "ps_6_5");
+        let r = device.create_mesh_rasterizer(None, &ms, &ps, RasterizerDesc { rtv: &[&target], srv: &[tlas.resource()], ..Default::default() });
+        assert!(matches!(r, Err(Error::Unsupported(_))), "Metal: a mesh pipeline with a TLAS must be Unsupported");
+    }
+}

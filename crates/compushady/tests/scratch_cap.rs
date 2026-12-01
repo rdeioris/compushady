@@ -21,6 +21,9 @@ fn builds_past_the_scratch_cap() {
             list.build_blas(b, &[batch_geometry(&v, &i, k as u32)], BuildMode::Build).unwrap();
         }
         let held_blases = list.scratch_bytes();
+        let wrap_barriers = list.barrier_count();
+        // 10 builds with room for 2 regions: the scratch was reused, so reuse barriers were recorded.
+        assert!(wrap_barriers >= 1, "{:?}: no reuse barrier recorded ({wrap_barriers})", device.backend());
         let instances: Vec<TlasInstance> = blases.iter().enumerate().map(|(k, b)| TlasInstance::new(b, TlasInstance::IDENTITY, 1000 + k as u32)).collect();
         list.build_tlas(&tlas, &instances, BuildMode::Build).unwrap();
         let held = list.scratch_bytes();

@@ -1055,6 +1055,12 @@ impl CommandList {
         self.inner.debug_barrier_count()
     }
 
+    /// Acceleration structure build calls recorded so far: on Vulkan, merged builds count once; 0 elsewhere (tests).
+    #[doc(hidden)]
+    pub fn build_call_count(&self) -> usize {
+        self.inner.debug_build_calls()
+    }
+
     /// Scratch bytes this list holds for its builds (tests).
     #[doc(hidden)]
     pub fn scratch_bytes(&self) -> u64 {

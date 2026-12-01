@@ -22,6 +22,8 @@ pub(crate) struct VulkanCommandList {
     /// `None` once submitted.
     list: Option<ListPool>,
     barriers_emitted: usize,
+    /// `vkCmdBuildAccelerationStructuresKHR` calls recorded (tests).
+    build_calls: usize,
     /// Buffers the recorded work reads (TLAS instances): they go to the fence.
     keep: Vec<RawBuffer>,
     /// Binding versions the list recorded, stamped with the submission's timeline value so their
@@ -48,6 +50,7 @@ impl VulkanCommandList {
             logical,
             list: Some(list),
             barriers_emitted: 0,
+            build_calls: 0,
             keep: Vec::new(),
             versions: Vec::new(),
             tlas_builds: Vec::new(),
@@ -68,6 +71,7 @@ impl VulkanCommandList {
             return Ok(());
         }
         let cmd = self.cmd()?;
+        self.build_calls += 1;
         record_builds(&self.logical, cmd, &mut self.pending)
     }
 
@@ -487,6 +491,10 @@ impl CommandListImpl for VulkanCommandList {
 
     fn debug_barrier_count(&self) -> usize {
         self.barriers_emitted
+    }
+
+    fn debug_build_calls(&self) -> usize {
+        self.build_calls
     }
 
     fn debug_scratch_bytes(&self) -> u64 {

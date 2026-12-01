@@ -464,8 +464,13 @@ fn batched_builds() {
         let instances: Vec<TlasInstance> = blases.iter().enumerate().map(|(k, b)| TlasInstance::new(b, TlasInstance::IDENTITY, 1000 + k as u32)).collect();
         list.build_tlas(&tlas, &instances, BuildMode::Build).unwrap();
         let after_tlas = list.barrier_count();
+        let build_calls = list.build_call_count();
         device.submit(list).unwrap().wait().unwrap();
         check_batch(&device, &tlas, COUNT);
+        if device.backend() == BackendKind::Vulkan {
+            // the 100 BLAS builds flushed as one call when the TLAS build needed them
+            assert_eq!(build_calls, 1, "vulkan: {COUNT} independent BLAS builds in one call");
+        }
         assert_eq!(after_blases, 0, "{:?}: barriers between independent BLAS builds", device.backend());
         // D3D12 and Vulkan: one barrier; Metal: one encoder boundary.
         assert_eq!(after_tlas, 1, "{:?}: barriers before the TLAS build", device.backend());

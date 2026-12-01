@@ -337,6 +337,10 @@ pub trait CommandListImpl: Send {
     fn debug_barrier_count(&self) -> usize {
         0
     }
+    /// Acceleration structure build calls recorded so far (tests only; Vulkan merges builds into one call, others return 0).
+    fn debug_build_calls(&self) -> usize {
+        0
+    }
     /// Scratch bytes the list holds (tests only; 0 without acceleration structure builds).
     fn debug_scratch_bytes(&self) -> u64 {
         0
