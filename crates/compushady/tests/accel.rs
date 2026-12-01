@@ -5,9 +5,8 @@ use accel_common::*;
 use compushady::*;
 
 /// One ray per thread, straight down from (x, 10, z) of `origins[i]`. Writes t (or -1), the
-/// primitive index, the instance id and the committed front face (1 or 0, 2 for a box), then the
-/// committed barycentrics. `CULL` is the ray flag; with `ODD` only odd non-opaque candidates are
-/// committed. Boxes are committed at t = 9 (the tests' boxes have their top at y = 1).
+/// primitive index, the instance id and the committed front face (1 or 0), then the committed
+/// barycentrics. `CULL` is the ray flag; with `ODD` only odd non-opaque candidates are committed.
 const QUERY: &str = r#"
 RaytracingAccelerationStructure scene : register(t0);
 StructuredBuffer<float2> origins : register(t1);
@@ -27,8 +26,6 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && (ODD == 0 || (q.CandidatePrimitiveIndex() & 1) == 1))
             q.CommitNonOpaqueTriangleHit();
-        else if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE)
-            q.CommitProceduralPrimitiveHit(9);
     }
     result[id.x * 2 + 1] = float4(-1, -1, 0, 0);
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -36,8 +33,6 @@ void main(uint3 id : SV_DispatchThreadID)
         result[id.x * 2] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), q.CommittedTriangleFrontFace() ? 1 : 0);
         result[id.x * 2 + 1] = float4(q.CommittedTriangleBarycentrics(), 0, 0);
     }
-    else if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT)
-        result[id.x * 2] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), 2);
     else
         result[id.x * 2] = float4(-1, -1, -1, -1);
 }
@@ -125,12 +120,78 @@ fn vertex_and_index_formats() {
     }
 }
 
+/// Rays straight down from (x, 10, z) of `origins[i]` against boxes. Each procedural candidate is
+/// tested in the shader against the box the build should have read for it: the floats of `boxes`
+/// from `FIRST` (the AABB offset under test, in floats), 6 per primitive. A hit commits at the
+/// slab-entry t of the candidate's object-space ray. Writes [t, primitive, instance id] (-1 when
+/// nothing is committed).
+const BOX_QUERY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+StructuredBuffer<float2> origins : register(t1);
+StructuredBuffer<float> boxes : register(t2);
+RWStructuredBuffer<float4> result : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RayDesc ray;
+    ray.Origin = float3(origins[id.x].x, 10, origins[id.x].y);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE)
+        {
+            uint b = FIRST + q.CandidatePrimitiveIndex() * 6;
+            float3 lo = float3(boxes[b], boxes[b + 1], boxes[b + 2]);
+            float3 hi = float3(boxes[b + 3], boxes[b + 4], boxes[b + 5]);
+            float3 origin = q.CandidateObjectRayOrigin();
+            float3 inv = 1.0 / q.CandidateObjectRayDirection();
+            float3 t0 = (lo - origin) * inv;
+            float3 t1 = (hi - origin) * inv;
+            float3 near = min(t0, t1);
+            float3 far = max(t0, t1);
+            float enter = max(max(near.x, near.y), near.z);
+            float leave = min(min(far.x, far.y), far.z);
+            if (enter <= leave && enter >= 0 && (q.CommittedStatus() == COMMITTED_NOTHING || enter < q.CommittedRayT()))
+                q.CommitProceduralPrimitiveHit(enter);
+        }
+    }
+    if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT)
+        result[id.x] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), 0);
+    else
+        result[id.x] = float4(-1, -1, -1, -1);
+}
+"#;
+
+/// `BOX_QUERY` on `tlas`, the boxes read from `boxes` at `offset` bytes: [t, primitive, id].
+fn trace_boxes(device: &Device, tlas: &Tlas, boxes: &Buffer, offset: u64, origins: &[[f32; 2]]) -> Vec<[f32; 3]> {
+    let o = gpu_buffer(device, &bytes(origins), 8);
+    let out = device.create_buffer(BufferDesc { size: 16 * origins.len() as u64, stride: 16, ..Default::default() }).unwrap();
+    let defines = vec![("FIRST".to_string(), (offset / 4).to_string())];
+    let shader = shaders::hlsl_with(BOX_QUERY, "main", "cs_6_5", shaders::CompileOptions { defines, ..Default::default() });
+    let c = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource(), &o, boxes], uav: &[&out], ..Default::default() }).unwrap();
+    c.dispatch(origins.len() as u32, 1, 1, &[]).unwrap();
+    floats_of(device, &out).chunks(4).map(|c| [c[0], c[1], c[2]]).collect()
+}
+
 /// Non-zero vertex and AABB offsets (a whole stride, valid everywhere) select the geometry after
-/// a decoy. Triangles: the ray over the real triangle hits, the ray over the decoy misses. Boxes:
-/// the ray over the real box commits; a miss over the decoy is not asserted, because box
-/// candidates are conservative (Metal reports a lone box to rays far from it). Metal also refuses
-/// vertex and AABB offsets that are not multiples of their strides, and the refused records leave
-/// the list usable.
+/// a decoy.
+/// - Triangles: the ray over the real triangle hits at t = 9.5, the ray over the decoy misses.
+/// - Boxes: the buffer holds a decoy D and then the real boxes A and B, of different heights, so
+///   each gives its own entry t (D 7, A 9, B 8). The build reads 2 boxes from offset 24. The
+///   shader tests each candidate against the box at the offset under test for its primitive, so
+///   a box only commits at the t of the box the offset selects: rays over A and B must commit
+///   (9, primitive 0) and (8, primitive 1). With a wrong offset of 0 the structure would hold D
+///   and A: the ray over A would meet A as primitive 1, tested against B's bounds (no hit), and
+///   the ray over B would find no box there. This rests on the structure culling a box the ray
+///   does not reach in a 2-box BLAS, which every backend does (Metal reports every ray as a
+///   candidate only for a lone box), not on asserting a miss.
+/// Metal also refuses vertex and AABB offsets that are not multiples of their strides, and the
+/// refused records leave the list usable.
 #[test]
 fn geometry_offsets() {
     for device in rt_devices() {
@@ -143,12 +204,12 @@ fn geometry_offsets() {
         let r = trace(&device, &tlas, &at, "RAY_FLAG_NONE", false);
         assert_close(&r[0][..2], &[9.5, 0.0], &format!("{:?}: vertex offset", device.backend()));
         assert_eq!(r[1][0], -1.0, "{:?}: vertex offset, decoy", device.backend());
-        // the decoy box [5, 6]^3, then the real box [0, 1]^3
-        let boxes = gpu_buffer(&device, &bytes(&[5.0f32, 0.0, 5.0, 6.0, 1.0, 6.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), 0);
-        let box_desc = GeometryDesc::Aabbs { max_count: 1, flags: GeometryFlags::default() };
-        let (_b, tlas) = scene(&device, box_desc, BlasGeometry::Aabbs { aabbs: &boxes, offset: 24, stride: 24, count: 1 }, InstanceFlags::default());
-        let r = trace(&device, &tlas, &at[..1], "RAY_FLAG_NONE", false);
-        assert_eq!(&r[0][..4], &[9.0, 0.0, 5.0, 2.0], "{:?}: AABB offset", device.backend());
+        // D: x, z in [5, 6], y in [0, 3]; A: [0, 1]^3; B: x, z in [10, 11], y in [0, 2]
+        let boxes = gpu_buffer(&device, &bytes(&[5.0f32, 0.0, 5.0, 6.0, 3.0, 6.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 10.0, 0.0, 10.0, 11.0, 2.0, 11.0]), 4);
+        let box_desc = GeometryDesc::Aabbs { max_count: 2, flags: GeometryFlags::default() };
+        let (_b, tlas) = scene(&device, box_desc, BlasGeometry::Aabbs { aabbs: &boxes, offset: 24, stride: 24, count: 2 }, InstanceFlags::default());
+        let r = trace_boxes(&device, &tlas, &boxes, 24, &[[0.25, 0.25], [10.5, 10.5]]);
+        assert_eq!(r, vec![[9.0, 0.0, 5.0], [8.0, 1.0, 5.0]], "{:?}: AABB offset", device.backend());
         if device.backend() == BackendKind::Metal {
             let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
             let mut list = device.create_command_list().unwrap();
