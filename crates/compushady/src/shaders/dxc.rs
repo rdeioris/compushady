@@ -248,13 +248,21 @@ impl OwnedHandler {
     }
 }
 
+/// Handlers leaked because DXC still held a reference when the compile ended (tests check it
+/// stays 0).
+#[cfg(test)]
+static LEAKED_HANDLERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for OwnedHandler {
     fn drop(&mut self) {
-        unsafe {
-            if (*self.0).refs.load(Ordering::SeqCst) == 1 {
-                drop(Box::from_raw(self.0));
-            }
+        let refs = unsafe { (*self.0).refs.load(Ordering::SeqCst) };
+        if refs == 1 {
+            drop(unsafe { Box::from_raw(self.0) });
+            return;
         }
+        #[cfg(test)]
+        LEAKED_HANDLERS.fetch_add(1, Ordering::SeqCst);
+        debug_assert_eq!(refs, 1, "DXC kept a reference to the include handler after the compile; leaking it");
     }
 }
 
@@ -443,37 +451,64 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
     // Inline ray tracing in SPIR-V needs SPIR-V 1.4+ (VK_KHR_ray_query): target Vulkan 1.2, but
     // only for shaders that use it, so the rest keeps running on Vulkan 1.1 devices.
     // Ray tracing libraries (lib_*) need it too.
-    let ray_query = output != DxcOutput::Dxil
-        && (target.starts_with("lib_") || source.contains("RayQuery") || source.contains("RaytracingAccelerationStructure"));
+    let ray_query = output != DxcOutput::Dxil && (target.starts_with("lib_") || uses_ray_queries(source));
     // Mesh and amplification shaders: below Vulkan 1.2 DXC emits SPV_NV_mesh_shader, which
     // VK_EXT_mesh_shader drivers (and SPIRV-Cross's Metal output) do not take.
     let mesh = output != DxcOutput::Dxil && (target.starts_with("ms_") || target.starts_with("as_"));
     let mut extra: Vec<&str> = extra_args.to_vec();
     // The automatic Vulkan 1.2 applies only when the caller chose no target (spec §3.2).
-    let auto = (ray_query || mesh) && options.spirv_env.is_none() && !extra.iter().any(|a| a.starts_with("-fspv-target-env"));
+    let may_pick = output != DxcOutput::Dxil && options.spirv_env.is_none() && !extra.iter().any(|a| a.starts_with("-fspv-target-env"));
+    let auto = (ray_query || mesh) && may_pick;
     if auto {
         extra.push("-fspv-target-env=vulkan1.2");
     }
     let tail = option_args(options, output, auto.then_some(SpirvEnv::Vulkan1_2));
-    let extra_args = &extra[..];
+    let (result, loaded) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
+    // Ray queries only an include uses show up once DXC has loaded it: compile again for Vulkan
+    // 1.2, whether the first compile failed or not (only these shaders pay a second compile).
+    if may_pick && !auto && loaded.iter().any(|(_, text)| uses_ray_queries(text)) {
+        extra.push("-fspv-target-env=vulkan1.2");
+        let tail = option_args(options, output, Some(SpirvEnv::Vulkan1_2));
+        let (result, loaded) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
+        return result.map(|code| (code, loaded));
+    }
+    result.map(|code| (code, loaded))
+}
+
+/// HLSL text using inline ray tracing, which needs SPIR-V 1.4+ (Vulkan 1.2).
+fn uses_ray_queries(text: &str) -> bool {
+    text.contains("RayQuery") || text.contains("RaytracingAccelerationStructure")
+}
+
+/// One compile, each attempt with its own include handler, retried without the `optional`
+/// flags an older DXC reports as unknown. Also returns the includes the last attempt loaded,
+/// whether it succeeded or not.
+#[allow(clippy::too_many_arguments)]
+fn compile_retrying(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &mut Vec<&[&str]>, options: &CompileOptions, tail: &[String]) -> (Result<Vec<u8>>, Vec<(String, String)>) {
+    let dxc = match load() {
+        Ok(dxc) => dxc,
+        Err(e) => return (Err(e), Vec::new()),
+    };
     loop {
         let flags: Vec<&str> = optional.iter().flat_map(|f| f.iter().copied()).collect();
-        match compile_with(source, entry_point, target, output, extra_args, &flags, options, &tail) {
+        let handler = OwnedHandler::new(dxc.create, options.includes.clone());
+        let result = compile_with(dxc, &handler, source, entry_point, target, output, extra_args, &flags, tail, options.name.is_some());
+        let loaded = handler.take_loaded();
+        match result {
             Err(Error::Shader { message, diagnostics }) if message.starts_with("Unknown argument") => {
                 let before = optional.len();
                 optional.retain(|f| !message.contains(f[0]));
                 if optional.len() == before {
-                    return Err(Error::Shader { message, diagnostics });
+                    return (Err(Error::Shader { message, diagnostics }), loaded);
                 }
             }
-            other => return other,
+            other => return (other, loaded),
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str], options: &CompileOptions, tail: &[String]) -> Result<(Vec<u8>, Vec<(String, String)>)> {
-    let dxc = load()?;
+fn compile_with(dxc: &Dxc, handler: &OwnedHandler, source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str], tail: &[String], named: bool) -> Result<Vec<u8>> {
     unsafe {
         let mut compiler = std::ptr::null_mut();
         let hr = (dxc.create)(&CLSID_DXC_COMPILER, &IID_IDXC_COMPILER3, &mut compiler);
@@ -481,7 +516,6 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
             return Err(Error::Compiler(format!("unable to create DXC compiler instance ({hr:#x})")));
         }
         let compiler = Com(compiler);
-        let handler = OwnedHandler::new(dxc.create, options.includes.clone());
 
         let mut args: Vec<String> = if target.starts_with("lib_") {
             // Libraries export every [shader("...")] entry point.
@@ -531,7 +565,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
             } else {
                 String::from_utf8_lossy(&blob_bytes(&Com(errors))).trim_end_matches('\0').to_string()
             };
-            let diagnostics = parse_clang(&message, &|f| dxc_file(f, options.name.is_some()));
+            let diagnostics = parse_clang(&message, &|f| dxc_file(f, named));
             return Err(shader_error(message, diagnostics));
         }
         let mut blob = std::ptr::null_mut();
@@ -553,7 +587,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
                 if dxc.path.parent().is_some_and(|p| !p.as_os_str().is_empty()) { dxc.path.display().to_string() } else { format!("{} (found on the library search path)", dxc.path.display()) }
             )));
         }
-        Ok((code, handler.take_loaded()))
+        Ok(code)
     }
 }
 
@@ -684,8 +718,29 @@ mod tests {
         match compile_with_options(INCLUDING_TWICE, "main", "cs_6_0", DxcOutput::Spirv, &[], &options) {
             Err(Error::Shader { message, diagnostics }) => {
                 assert_eq!((diagnostics[0].file.as_deref(), diagnostics[0].line), (Some(SOURCE_NAME), 1), "{message}");
+                // The missing file is the include the resolver failed on.
+                assert!(diagnostics[0].message.contains("lib/a.hlsl"), "{message}");
             }
             other => panic!("expected Error::Shader, got {:?}", other.map(|c| c.len())),
         }
+    }
+
+    /// DXC releases every reference it takes on the include handler before `Compile` returns,
+    /// on success and on failure, so no handler is ever leaked.
+    #[test]
+    fn include_handler_is_released() {
+        if !available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let lib = "#ifndef A_HLSL\n#define A_HLSL\nuint A() { return 2; }\n#endif\n";
+        let options = CompileOptions::default().includes(crate::shaders::IncludeMap::new([("lib/a.hlsl", lib)]));
+        let outputs: &[DxcOutput] = if cfg!(windows) { &[DxcOutput::Spirv, DxcOutput::Dxil] } else { &[DxcOutput::Spirv] };
+        for &output in outputs {
+            compile_recording(INCLUDING_TWICE, "main", "cs_6_0", output, &[], &options).unwrap();
+            assert!(compile_recording("#include \"missing.hlsl\"\n", "main", "cs_6_0", output, &[], &options).is_err());
+            compile_recording("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", output, &[], &CompileOptions::default()).unwrap();
+        }
+        assert_eq!(LEAKED_HANDLERS.load(Ordering::SeqCst), 0);
     }
 }

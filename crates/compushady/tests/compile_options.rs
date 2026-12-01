@@ -429,7 +429,73 @@ fn include_dir() {
     let escaping = INCLUDING.replace("lib/a.hlsl", "../outside.hlsl");
     for t in binary_types() {
         let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(&escaping, "main", "cs_6_0", &options, t));
-        assert!(diagnostics[0].severity == Severity::Error && message.contains("outside.hlsl"), "{t:?}: {message}");
+        let d = &diagnostics[0];
+        assert_eq!((d.file.as_deref(), d.line, d.severity), (Some("<source>"), 1, Severity::Error), "{t:?}: {message}");
+        assert!(message.contains("outside.hlsl"), "{t:?}: {message}");
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A device-local buffer holding `data` (copied from tests/raytracing.rs).
+fn gpu_buffer(device: &Device, data: &[u8]) -> Buffer {
+    let staging = device.create_buffer(BufferDesc { size: data.len() as u64, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+    staging.upload(data, 0).unwrap();
+    let buffer = device.create_buffer(BufferDesc { size: data.len() as u64, ..Default::default() }).unwrap();
+    staging.copy_to(&buffer, &CopyRegion::default()).unwrap();
+    buffer
+}
+
+/// Ray queries used only by an include: the main source says nothing about them.
+const TRACE_LIB: &str = "RaytracingAccelerationStructure scene : register(t0);
+uint Hit(float3 origin)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    q.Proceed();
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1 : 0;
+}
+";
+const TRACING: &str = "#include \"lib/trace.hlsl\"
+RWStructuredBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = Hit(float3(0.25, 5, 0.25)) * 10 + Hit(float3(50, 5, 0)); }
+";
+
+/// Ray queries that only an include uses still get compushady's automatic Vulkan 1.2 target.
+#[test]
+fn ray_queries_in_an_include() {
+    if no_dxc() {
+        return;
+    }
+    let options = CompileOptions::default().includes(IncludeMap::new([("lib/trace.hlsl", TRACE_LIB)]));
+    let spirv = shaders::compile_hlsl_with(TRACING, "main", "cs_6_5", &options, ShaderBinaryType::Spirv).unwrap();
+    // The SPIR-V header's version word: 1.5 is what Vulkan 1.2 gives.
+    assert_eq!(u32::from_le_bytes(spirv.code[4..8].try_into().unwrap()), 0x0001_0500);
+    for device in devices().into_iter().filter(|d| d.backend() == BackendKind::Vulkan) {
+        if !device.capabilities().raytracing {
+            println!("skipped: {:?} has no ray queries", device.backend());
+            continue;
+        }
+        let triangle: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let vertices = gpu_buffer(&device, &triangle);
+        let blas = device
+            .create_blas(&[BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_count: 0 }])
+            .unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        let out = device.create_buffer(BufferDesc { size: 16, stride: 4, ..Default::default() }).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let shader = shaders::hlsl_with(TRACING, "main", "cs_6_5", options.clone());
+        let compute = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
+        compute.dispatch(1, 1, 1, &[]).unwrap();
+        out.copy_to(&rb, &CopyRegion::default()).unwrap();
+        // The first ray hits the triangle, the second misses it.
+        assert_eq!(u32::from_le_bytes(rb.readback(0, 0).unwrap()[0..4].try_into().unwrap()), 10);
+        clean(&device);
+    }
 }

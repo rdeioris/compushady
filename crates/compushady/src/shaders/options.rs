@@ -165,6 +165,9 @@ impl CompileOptions {
 
 /// Files under a directory on disk. A path that would leave the directory (`..` past the root,
 /// an absolute path or a drive) resolves to `None`.
+///
+/// The check works on the path's text only: a symlink inside the directory is followed wherever
+/// it points, and Windows device names (`CON`, `NUL`, `COM1`, ...) are not refused.
 #[derive(Debug, Clone)]
 pub struct IncludeDir {
     root: PathBuf,
