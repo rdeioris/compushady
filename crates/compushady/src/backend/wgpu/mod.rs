@@ -1905,6 +1905,25 @@ impl DeviceImpl for WgpuDevice {
             ..Default::default()
         }
     }
+    fn limits(&self) -> crate::Limits {
+        // The limits the device is created with: those of the adapter (`required_limits`). The
+        // per-stage slots are WebGPU's: an SRV is a sampled texture or a read-only storage
+        // buffer, a UAV a storage texture or buffer.
+        let l = self.adapter.limits();
+        crate::Limits {
+            max_texture_2d: l.max_texture_dimension_2d,
+            max_texture_array_layers: l.max_texture_array_layers,
+            max_buffer_size: l.max_buffer_size,
+            max_structured_buffer_range: l.max_storage_buffer_binding_size,
+            max_color_targets: l.max_color_attachments,
+            max_color_target_bytes_per_sample: l.max_color_attachment_bytes_per_sample,
+            max_compute_workgroup_size_x: l.max_compute_workgroup_size_x,
+            max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
+            max_srv_per_stage: l.max_sampled_textures_per_shader_stage.min(l.max_storage_buffers_per_shader_stage),
+            max_uav_per_stage: l.max_storage_textures_per_shader_stage.min(l.max_storage_buffers_per_shader_stage),
+            max_samplers_per_stage: l.max_samplers_per_shader_stage,
+        }
+    }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Spirv
     }

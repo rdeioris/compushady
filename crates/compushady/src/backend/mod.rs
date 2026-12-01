@@ -106,6 +106,7 @@ pub trait DeviceImpl: Send + Sync {
     fn backend(&self) -> BackendKind;
     fn info(&self) -> &DeviceInfo;
     fn capabilities(&self) -> Capabilities;
+    fn limits(&self) -> crate::Limits;
     fn shader_binary_type(&self) -> ShaderBinaryType;
     /// What the device can do with `format` (spec §5).
     fn format_caps(&self, format: Format) -> FormatCaps;

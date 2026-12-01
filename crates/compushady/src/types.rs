@@ -110,6 +110,36 @@ pub struct Capabilities {
     pub shader_16bit: bool,
 }
 
+/// Sizes and counts a renderer needs to plan around ([`Device::limits`](crate::Device::limits)).
+/// Never zero. The per-stage slot counts are what compushady's own pipeline layouts give (D3D12
+/// root signature ranges, Vulkan descriptor set layouts, Metal argument tables), not the
+/// device's maximums; see the limits addendum of the formats, views and samplers spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest width or height of a 2D texture.
+    pub max_texture_2d: u32,
+    /// Largest array layer count of a texture.
+    pub max_texture_array_layers: u32,
+    /// Largest buffer, in bytes.
+    pub max_buffer_size: u64,
+    /// Largest `StructuredBuffer` or `ByteAddressBuffer` view, in bytes.
+    pub max_structured_buffer_range: u64,
+    /// Colour targets of a render pass or graphics pipeline.
+    pub max_color_targets: u32,
+    /// Bytes per pixel the colour targets of a pass add up to.
+    pub max_color_target_bytes_per_sample: u32,
+    /// Largest `numthreads` x.
+    pub max_compute_workgroup_size_x: u32,
+    /// Largest dispatch, in thread groups, along one dimension.
+    pub max_compute_workgroups_per_dimension: u32,
+    /// SRV slots (`t#`) a pipeline binds, per shader stage.
+    pub max_srv_per_stage: u32,
+    /// UAV slots (`u#`) a pipeline binds, per shader stage.
+    pub max_uav_per_stage: u32,
+    /// Sampler slots (`s#`) a pipeline binds, per shader stage.
+    pub max_samplers_per_stage: u32,
+}
+
 /// What a device can do with a format (spec §5). An unknown format has every field false.
 /// For planar formats the fields describe the plane views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -148,6 +148,8 @@ pub(crate) struct Logical {
     pub mesh_shader: bool,
     pub tiled_resources: bool,
     pub bindless: bool,
+    /// `D3D12_FEATURE_DATA_D3D12_OPTIONS::ResourceBindingTier` (1, 2 or 3).
+    pub binding_tier: i32,
     /// DXR tier 1.1 (inline ray queries).
     pub raytracing: bool,
     /// OPTIONS13 UnrestrictedBufferTextureCopyPitchSupported: buffer-texture copies may start at
@@ -500,6 +502,7 @@ impl D3d12Device {
                 tiled_resources: options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
                 raytracing,
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
+                binding_tier: options.ResourceBindingTier.0,
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
                 draw_signatures: Mutex::default(),
                 mesh_shader,
@@ -541,6 +544,27 @@ impl DeviceImpl for D3d12Device {
             // Every D3D12 device blends with a second pixel shader output (on target 0).
             dual_source_blending: true,
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
+        }
+    }
+    fn limits(&self) -> crate::Limits {
+        // The D3D12 hardware constants of the device's resource binding tier. Tier 1 devices cap
+        // the SRVs of a stage at 128, the UAVs at 64 and the samplers at 16; tier 2 lifts the SRVs
+        // and the samplers (2048, the heap's size); tier 3 lifts the UAVs. The "unlimited" counts
+        // are bounded by the 1,000,000 descriptors of a shader visible heap.
+        let tier = self.logical().map_or(1, |l| l.binding_tier);
+        crate::Limits {
+            max_texture_2d: D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+            max_texture_array_layers: D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION,
+            // A view holds at most 2^31 elements: 2 GiB of bytes.
+            max_buffer_size: 1 << 31,
+            max_structured_buffer_range: 1 << 31,
+            max_color_targets: D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
+            max_color_target_bytes_per_sample: 64,
+            max_compute_workgroup_size_x: D3D12_CS_THREAD_GROUP_MAX_X,
+            max_compute_workgroups_per_dimension: D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION,
+            max_srv_per_stage: if tier >= 2 { 1_000_000 } else { 128 },
+            max_uav_per_stage: if tier >= 3 { 1_000_000 } else { 64 },
+            max_samplers_per_stage: if tier >= 2 { 2048 } else { 16 },
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

@@ -340,6 +340,29 @@ impl DeviceImpl for MetalDevice {
             // Emulated with inline ray queries (the HLSL library is rewritten).
             raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true }
     }
+    fn limits(&self) -> crate::Limits {
+        // Apple7+ and Mac2 feature set tables, and the device's buffer and thread group sizes.
+        // The slot counts are the argument tables of compushady's graphics pipelines
+        // (`msl_graphics`), the smaller of the two layouts: any resource of a class binds below
+        // the buffer count (textures go up to 64; compute pipelines take 29 buffers and 128
+        // textures).
+        use crate::backend::msl_graphics as slots;
+        let d = &self.gpu.device;
+        crate::Limits {
+            max_texture_2d: 16384,
+            max_texture_array_layers: 2048,
+            max_buffer_size: d.maxBufferLength() as u64,
+            max_structured_buffer_range: d.maxBufferLength() as u64,
+            max_color_targets: 8,
+            max_color_target_bytes_per_sample: 64,
+            max_compute_workgroup_size_x: d.maxThreadsPerThreadgroup().width as u32,
+            // The Metal feature set tables state no limit: dispatches use 16 bits per dimension.
+            max_compute_workgroups_per_dimension: 65535,
+            max_srv_per_stage: slots::BUFFER_COUNT[1],
+            max_uav_per_stage: slots::BUFFER_COUNT[2],
+            max_samplers_per_stage: slots::SAMPLER_COUNT,
+        }
+    }
     fn shader_binary_type(&self) -> ShaderBinaryType {
         ShaderBinaryType::Msl
     }

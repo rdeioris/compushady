@@ -1241,6 +1241,40 @@ impl DeviceImpl for VulkanDevice {
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
     }
+    fn limits(&self) -> crate::Limits {
+        let i = &self.instance.instance;
+        let props = unsafe { i.get_physical_device_properties(self.physical) };
+        let l = props.limits;
+        // maxBufferSize is a Vulkan 1.3 property (maintenance4); before it a buffer holds what a
+        // storage buffer range does.
+        let range = l.max_storage_buffer_range as u64;
+        let api = props.api_version;
+        let max_buffer_size = if vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 3 {
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+            unsafe { i.get_physical_device_properties2(self.physical, &mut p2) };
+            p13.max_buffer_size.max(range)
+        } else {
+            range
+        };
+        crate::Limits {
+            max_texture_2d: l.max_image_dimension2_d,
+            max_texture_array_layers: l.max_image_array_layers,
+            max_buffer_size,
+            max_structured_buffer_range: range,
+            max_color_targets: l.max_color_attachments.min(8),
+            // Vulkan has no such limit: the value WebGPU guarantees.
+            max_color_target_bytes_per_sample: 128,
+            max_compute_workgroup_size_x: l.max_compute_work_group_size[0],
+            max_compute_workgroups_per_dimension: l.max_compute_work_group_count[0],
+            // The descriptor set layouts take one binding per slot: an SRV is a sampled image, a
+            // texel buffer or a storage buffer, a UAV a storage image, texel buffer or storage
+            // buffer (storage buffers are shared by both).
+            max_srv_per_stage: l.max_per_stage_descriptor_sampled_images.min(l.max_per_stage_descriptor_storage_buffers),
+            max_uav_per_stage: l.max_per_stage_descriptor_storage_images.min(l.max_per_stage_descriptor_storage_buffers),
+            max_samplers_per_stage: l.max_per_stage_descriptor_samplers,
+        }
+    }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         self.logical().ok().and_then(|l| l.mesh.as_ref().map(|(_, limits)| *limits))
     }

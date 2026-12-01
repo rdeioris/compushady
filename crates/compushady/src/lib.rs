@@ -216,6 +216,10 @@ impl Device {
     pub fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
+    /// Sizes and counts of the device ([`Limits`]).
+    pub fn limits(&self) -> Limits {
+        self.inner.limits()
+    }
     pub fn shader_binary_type(&self) -> ShaderBinaryType {
         self.inner.shader_binary_type()
     }

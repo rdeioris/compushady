@@ -371,3 +371,25 @@ All tests use `devices()` and `COMPUSHADY_TEST_BACKEND`, as in steps 1 and 2. A 
 ### 10.1 Render pass addition
 
 `DepthTarget` from step 2 gains `stencil: Load<u8>`, defaulting to `DontCare`. Stencil is always stored. `Clear(v)` clears the stencil plane, and `Load` keeps it. With a depth-only format, any value other than `DontCare` is an error. The pipeline's `dsv_format` can be `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`. The stencil test stays disabled.
+
+## Addendum: limits (2026-12-01)
+
+A renderer needs sizes and counts that `Capabilities` (booleans) and `FormatCaps` do not give. `Device::limits() -> Limits` returns them in one `Copy` struct. Every field is non-zero, and the values never change for a device.
+
+| Field | Meaning | D3D12 | Vulkan | Metal | wgpu |
+|---|---|---|---|---|---|
+| `max_texture_2d` | Largest width or height of a 2D texture. | 16384 (`D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION`) | `maxImageDimension2D` | 16384 (Apple7+, Mac2) | `max_texture_dimension_2d` |
+| `max_texture_array_layers` | Array layers of a texture. | 2048 | `maxImageArrayLayers` | 2048 | `max_texture_array_layers` |
+| `max_buffer_size` | Largest buffer, in bytes. | 2 GiB (a view holds at most 2^31 elements) | `maxBufferSize` (Vulkan 1.3 properties, at least `maxStorageBufferRange`); `maxStorageBufferRange` before 1.3 | `maxBufferLength` | `max_buffer_size` |
+| `max_structured_buffer_range` | Largest `StructuredBuffer` or `ByteAddressBuffer` view, in bytes. | 2 GiB | `maxStorageBufferRange` | `maxBufferLength` | `max_storage_buffer_binding_size` |
+| `max_color_targets` | Colour targets of a pass or pipeline. | 8 | `maxColorAttachments`, at most 8 (compushady's own cap) | 8 | `max_color_attachments` |
+| `max_color_target_bytes_per_sample` | Bytes per pixel the colour targets add up to. | 64 | 128: Vulkan has no such limit, this is WebGPU's | 64 (Apple7+) | `max_color_attachment_bytes_per_sample` |
+| `max_compute_workgroup_size_x` | Largest `numthreads` x. | 1024 | `maxComputeWorkGroupSize[0]` | `maxThreadsPerThreadgroup.width` | `max_compute_workgroup_size_x` |
+| `max_compute_workgroups_per_dimension` | Largest dispatch along one dimension. | 65535 | `maxComputeWorkGroupCount[0]` | 65535 (the feature set tables state none) | `max_compute_workgroups_per_dimension` |
+| `max_srv_per_stage` | SRV slots (`t#`) of a pipeline, per stage. | By the resource binding tier: 128 on tier 1, 1,000,000 (the shader visible heap) from tier 2 | The smaller of `maxPerStageDescriptorSampledImages` and `maxPerStageDescriptorStorageBuffers` | 10: the graphics argument table (`msl_graphics::BUFFER_COUNT`); textures alone go to 64, and compute pipelines take 29 buffers and 128 textures | The smaller of `max_sampled_textures_per_shader_stage` and `max_storage_buffers_per_shader_stage` |
+| `max_uav_per_stage` | UAV slots (`u#`), per stage. | 64 on tiers 1 and 2, 1,000,000 on tier 3 | The smaller of `maxPerStageDescriptorStorageImages` and `maxPerStageDescriptorStorageBuffers` | 10 (as the SRVs) | The smaller of `max_storage_textures_per_shader_stage` and `max_storage_buffers_per_shader_stage` |
+| `max_samplers_per_stage` | Sampler slots (`s#`), per stage. | 16 on tier 1, 2048 from tier 2 | `maxPerStageDescriptorSamplers` | 16 (`msl_graphics::SAMPLER_COUNT`) | `max_samplers_per_shader_stage` |
+
+The three per-stage counts are what compushady's own pipeline layouts give, not the device's maximums. A pipeline sizes its layout from the resources it is created with: the D3D12 root signature gets one descriptor table range per class, the Vulkan descriptor set layout one binding per slot, and the Metal argument tables fixed indices. Only the limits of those layouts apply: the D3D12 tier constants (the root signature's ranges are checked against them), the Vulkan per-stage descriptor limits (the layout's bindings count against them), and on Metal the argument table sizes of compushady's graphics layout, the smaller one. On D3D12, a device whose logical device cannot be created reports tier 1.
+
+C and Python don't expose `Capabilities`, and they don't expose `Limits` either: the function is Rust only.
