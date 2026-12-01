@@ -299,6 +299,13 @@ fn a_timestamped_list_reports_a_loss() {
         list.write_timestamp(&q, 1).unwrap();
         list.resolve_timestamps(&q, 0..2, &rb, 0).unwrap();
         let fence = device.submit(list).unwrap();
+        // The work finishes first: a lost device's objects are dropped with nothing in flight
+        // (the D3D12 debug layer aborts on a query heap released while in use).
+        let start = std::time::Instant::now();
+        while !fence.is_done() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the list never finished");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         device.debug_lose("test hook");
         let b = device.backend();
         assert!(matches!(fence.wait(), Err(Error::DeviceLost { reason, .. }) if reason == "test hook"), "{b:?}");
