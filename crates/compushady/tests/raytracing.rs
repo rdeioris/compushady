@@ -350,18 +350,21 @@ fn library_compile_options() {
             println!("skipped: {} has no ray tracing pipelines", backend.name());
             continue;
         }
-        let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
-        let rb = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
-        let rt = device
-            .create_raytracer(
-                &shaders::hlsl_with(OPTIONS_LIBRARY, "", "lib_6_3", options.clone()),
-                RayTracerDesc { raygen: "raygen", callable: &["scale"], uav: &[&out], ..Default::default() },
-            )
-            .unwrap_or_else(|e| panic!("{}: {e}", backend.name()));
-        rt.dispatch_rays(3, 1, 1, &[]).unwrap();
-        out.copy_to(&rb, &CopyRegion::default()).unwrap();
-        let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(r, vec![0.0, 10.0, 20.0], "{}", backend.name());
+        // warnings_as_errors reaches Metal's emulation code too, which must not warn.
+        for options in [options.clone(), options.clone().warnings_as_errors()] {
+            let out = device.create_buffer(BufferDesc { size: 12, stride: 4, ..Default::default() }).unwrap();
+            let rb = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            let rt = device
+                .create_raytracer(
+                    &shaders::hlsl_with(OPTIONS_LIBRARY, "", "lib_6_3", options),
+                    RayTracerDesc { raygen: "raygen", callable: &["scale"], uav: &[&out], ..Default::default() },
+                )
+                .unwrap_or_else(|e| panic!("{}: {e}", backend.name()));
+            rt.dispatch_rays(3, 1, 1, &[]).unwrap();
+            out.copy_to(&rb, &CopyRegion::default()).unwrap();
+            let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert_eq!(r, vec![0.0, 10.0, 20.0], "{}", backend.name());
+        }
         clean(&device);
     }
 }
