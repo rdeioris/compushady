@@ -7,7 +7,8 @@
 //!
 //! Builds are recorded in command lists. A BLAS is allocated at creation, sized for its
 //! description, and built by `build_blas`; a TLAS is allocated for its maximum instance count
-//! and every build writes its instances to a buffer of its own. The BLASes a TLAS references (kept alive
+//! and every build writes its instances to a buffer of its own. Scratch memory is a region the
+//! list gives each build (`crate::scratch`). The BLASes a TLAS references (kept alive
 //! and made resident when it is bound) change when the list holding the build is submitted, in
 //! submission order; work recorded later in the same list already sees them.
 
@@ -25,16 +26,18 @@ use super::command_list::Residency;
 use super::resource::MetalResource;
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
 use crate::types::*;
-use crate::{AccelFlags, BlasDesc, BuildPreference, Error, GeometryDesc, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
+use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
 pub(crate) type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
-type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+pub(super) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 pub struct MetalAccel {
     gpu: Arc<Gpu>,
     accel: Accel,
     info: ResourceInfo,
     tlas: Option<Arc<Mutex<TlasState>>>,
+    /// Scratch bytes of a build and of a refit.
+    scratch: [u64; 2],
     /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
     descs: Vec<GeometryDesc>,
     flags: AccelFlags,
@@ -42,8 +45,6 @@ pub struct MetalAccel {
 
 struct TlasState {
     max_instances: u32,
-    /// Build scratch, shared by the builds of this TLAS (they are ordered by the tracker).
-    scratch: Buffer,
     /// BLASes of the last submitted build: kept alive, and made resident when the TLAS is bound.
     blases: Vec<Arc<dyn ResourceImpl>>,
     resident: Vec<Accel>,
@@ -85,7 +86,7 @@ fn new_accel(gpu: &Gpu, size: usize) -> Result<Accel> {
     gpu.device.newAccelerationStructureWithSize(size.max(1)).ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure".into()))
 }
 
-fn new_scratch(gpu: &Gpu, size: usize) -> Result<Buffer> {
+pub(super) fn new_scratch(gpu: &Gpu, size: usize) -> Result<Buffer> {
     gpu.device
         .newBufferWithLength_options(size.max(16), MTLResourceOptions::StorageModePrivate)
         .ok_or_else(|| Error::Backend("unable to create the acceleration structure scratch buffer".into()))
@@ -210,7 +211,8 @@ impl MetalAccel {
         let sizes = gpu.device.accelerationStructureSizesWithDescriptor(&sizing);
         let accel = new_accel(&gpu, sizes.accelerationStructureSize)?;
         let size = accel.size() as u64;
-        Ok(Self { gpu, accel, info: info(size), tlas: None, descs: desc.geometry.to_vec(), flags: desc.flags })
+        let scratch = [sizes.buildScratchBufferSize as u64, sizes.refitScratchBufferSize as u64];
+        Ok(Self { gpu, accel, info: info(size), tlas: None, scratch, descs: desc.geometry.to_vec(), flags: desc.flags })
     }
 
     /// A TLAS with room for `desc.max_instances`, built empty (valid to bind before its first build).
@@ -229,45 +231,51 @@ impl MetalAccel {
         let size = accel.size() as u64;
         let empty = tlas_descriptor(&instances, 0, &[], desc.flags);
         // Creation-time work outside command lists: the TLAS is new, nothing else uses it yet.
+        // The scratch of this build is its own, released once the build is done.
         gpu.submit(|cb| {
             let enc = cb.accelerationStructureCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure encoder".into()))?;
             enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&accel, &empty, &scratch, 0);
             enc.endEncoding();
             Ok(())
         })?;
-        let state = TlasState { max_instances, scratch, blases: Vec::new(), resident: Vec::new() };
-        Ok(Self { gpu, accel, info: info(size), tlas: Some(Arc::new(Mutex::new(state))), descs: Vec::new(), flags: desc.flags })
+        drop(scratch);
+        let state = TlasState { max_instances, blases: Vec::new(), resident: Vec::new() };
+        let scratch = [sizes.buildScratchBufferSize as u64, sizes.refitScratchBufferSize as u64];
+        Ok(Self { gpu, accel, info: info(size), tlas: Some(Arc::new(Mutex::new(state))), scratch, descs: Vec::new(), flags: desc.flags })
     }
 
-    /// Record the build of this BLAS from `geometry` (its scratch buffer goes to `residency`).
+    /// Record the build of this BLAS from `geometry`, with its scratch memory at `offset` of
+    /// `scratch` (`scratch_size(BuildMode::Build)` bytes).
     pub(crate) fn record_build_blas(
         &self,
         enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
         geometry: &[BlasGeometryImpl<'_>],
-        residency: &mut Residency<'_>,
+        _residency: &mut Residency<'_>,
+        scratch: &Buffer,
+        offset: usize,
     ) -> Result<()> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
         let desc = blas_descriptor(&self.descs, self.flags, Some(geometry))?;
         let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(&desc);
-        if sizes.accelerationStructureSize > self.accel.size() {
+        if sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize as u64 > self.scratch[0] {
             return Err(Error::Backend("the Metal BLAS is smaller than this build needs".into()));
         }
-        let scratch = new_scratch(&self.gpu, sizes.buildScratchBufferSize)?;
-        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, &scratch, 0);
-        let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*scratch);
-        residency.keep.push(r.retain());
+        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, scratch, offset);
         Ok(())
     }
 
-    /// Record a rebuild of this TLAS from `instances`: the instances go to a buffer of this
+    /// Record a rebuild of this TLAS from `instances`, with its scratch memory at `offset` of
+    /// `scratch` (`scratch_size(BuildMode::Build)` bytes): the instances go to a buffer of this
     /// build (kept in `residency`), and the BLASes to hand to the TLAS at submit are returned.
     pub(crate) fn record_build_tlas(
         &self,
         enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
         instances: &[TlasInstanceImpl<'_>],
         residency: &mut Residency<'_>,
+        scratch: &Buffer,
+        offset: usize,
     ) -> Result<PendingTlas> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         let state = shared.lock().unwrap();
@@ -316,10 +324,10 @@ impl MetalAccel {
         unsafe { std::ptr::copy_nonoverlapping(descs.as_ptr(), ptr, descs.len()) };
         let desc = tlas_descriptor(&upload, descs.len(), &list, self.flags);
         let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(&desc);
-        if sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize > state.scratch.length() {
+        if sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize as u64 > self.scratch[0] {
             return Err(Error::Backend("the Metal TLAS is smaller than this build needs".into()));
         }
-        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, &state.scratch, 0);
+        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, scratch, offset);
         let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*upload);
         residency.keep.push(r.retain());
         Ok(PendingTlas { state: shared.clone(), blases, resident: list })
@@ -358,5 +366,8 @@ impl ResourceImpl for MetalAccel {
     }
     fn is_acceleration_structure(&self) -> bool {
         true
+    }
+    fn scratch_size(&self, mode: BuildMode) -> u64 {
+        self.scratch[(mode == BuildMode::Update) as usize]
     }
 }

@@ -50,9 +50,10 @@ use super::{D3d12Fence, ListPair, Logical};
 use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
+use crate::scratch::ListScratch;
 use crate::tracker::{Access, State, Sub, subresource};
 use crate::types::HeapType;
-use crate::{Error, Result};
+use crate::{BuildMode, Error, Result};
 
 /// Per subresource of a buffer or simultaneous-access texture (which start every list in
 /// COMMON), by D3D12 subresource index.
@@ -157,10 +158,12 @@ pub(crate) struct D3d12CommandList {
     barriers_emitted: usize,
     /// Binding versions the list recorded, stamped with the submission's fence value.
     versions: Vec<Arc<D3d12BindingVersion>>,
-    /// Buffers the recorded work reads (TLAS instances, BLAS scratch): they go to the fence.
+    /// Buffers the recorded work reads (TLAS instances, copy temporaries): they go to the fence.
     keep: Vec<IUnknown>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingBlases>,
+    /// Scratch memory of the list's acceleration structure builds.
+    accel_scratch: ListScratch<ID3D12Resource>,
     /// Buffers and simultaneous-access textures the current segment's barriers touched, by
     /// resource.
     decaying: HashMap<usize, Decaying>,
@@ -193,6 +196,7 @@ impl D3d12CommandList {
             versions: Vec::new(),
             keep: Vec::new(),
             tlas_builds: Vec::new(),
+            accel_scratch: ListScratch::new(crate::scratch::cap(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64),
             decaying: HashMap::new(),
             bound: Bound::default(),
             scratch: Vec::new(),
@@ -215,6 +219,21 @@ impl D3d12CommandList {
             self.versions.push(v.clone());
         }
         Ok(v)
+    }
+
+    /// The GPU address of a scratch region for a build of `size` bytes; a UAV barrier first when
+    /// the region was used earlier in the list (past the scratch cap).
+    fn scratch_region(&mut self, size: u64) -> Result<u64> {
+        let logical = self.logical.clone();
+        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| logical.take_scratch(n))?;
+        let address = unsafe { chunk.GetGPUVirtualAddress() } + offset;
+        if barrier {
+            let list = self.list()?;
+            let mut out = Vec::new();
+            push_unique_global_uav(&mut out);
+            self.emit(&list, &out);
+        }
+        Ok(address)
     }
 
     fn emit(&mut self, list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
@@ -467,7 +486,10 @@ impl D3d12CommandList {
 
 impl Drop for D3d12CommandList {
     fn drop(&mut self) {
-        // Dropped unsubmitted: nothing ran, the lists go back to the pool.
+        // Dropped unsubmitted: nothing ran, the lists and the scratch go back to the pools (a
+        // submitted list gave its scratch back in `submit`).
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        self.logical.give_back_scratch(chunks, 0);
         if let Some(list) = self.list.take() {
             self.logical.release_list(list);
         }
@@ -738,14 +760,17 @@ impl CommandListImpl for D3d12CommandList {
             Op::BuildTlas { tlas, instances } => {
                 // Set everything again after a build (it may leave the list's state undefined).
                 self.bound = Bound::default();
-                let (upload, blases) = acceleration_structure(tlas)?.record_build_tlas(&self.list()?, instances)?;
+                let a = acceleration_structure(tlas)?;
+                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
+                let (upload, blases) = a.record_build_tlas(&self.list()?, instances, scratch)?;
                 self.keep.push(unknown(&upload)?);
                 self.tlas_builds.push(blases);
             }
             Op::BuildBlas { blas, geometry } => {
                 self.bound = Bound::default();
-                let scratch = acceleration_structure(blas)?.record_build_blas(&self.list()?, geometry)?;
-                self.keep.push(unknown(&scratch)?);
+                let a = acceleration_structure(blas)?;
+                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
+                a.record_build_blas(&self.list()?, geometry, scratch)?;
             }
             // D3D12 textures need no initialisation (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Ok(()),
@@ -854,7 +879,18 @@ impl CommandListImpl for D3d12CommandList {
                 v.used_until(executed);
             }
         }
-        let value = submitted?;
+        // The scratch leaves the list here: free once the fence reaches the submission's value;
+        // on a failure once it reaches `executed`, the value of segments that did execute
+        // (their builds may still use the chunks; 0 when nothing executed).
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        let value = match submitted {
+            Ok(value) => value,
+            Err(e) => {
+                self.logical.give_back_scratch(chunks, executed);
+                return Err(e);
+            }
+        };
+        self.logical.give_back_scratch(chunks, value);
         // `Device::submit` holds the core's device state lock across this call, so hand-offs
         // happen in submission order: the TLASes now reference these BLASes.
         for b in self.tlas_builds.drain(..) {
@@ -865,6 +901,10 @@ impl CommandListImpl for D3d12CommandList {
 
     fn debug_barrier_count(&self) -> usize {
         self.barriers_emitted
+    }
+
+    fn debug_scratch_bytes(&self) -> u64 {
+        self.accel_scratch.held()
     }
 
     fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State) -> Result<()> {

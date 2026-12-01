@@ -442,3 +442,27 @@ fn build_validation() {
         clean(&device);
     }
 }
+
+#[test]
+fn batched_builds() {
+    const COUNT: u32 = 100;
+    for device in rt_devices() {
+        let (v, i) = batch_buffers(&device, COUNT);
+        let blases: Vec<Blas> = (0..COUNT).map(|_| device.create_blas_with(&BlasDesc { geometry: &[BATCH_DESC], flags: AccelFlags::default() }).unwrap()).collect();
+        let tlas = device.create_tlas(COUNT).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for (k, b) in blases.iter().enumerate() {
+            list.build_blas(b, &[batch_geometry(&v, &i, k as u32)], BuildMode::Build).unwrap();
+        }
+        let after_blases = list.barrier_count();
+        let instances: Vec<TlasInstance> = blases.iter().enumerate().map(|(k, b)| TlasInstance::new(b, TlasInstance::IDENTITY, 1000 + k as u32)).collect();
+        list.build_tlas(&tlas, &instances, BuildMode::Build).unwrap();
+        let after_tlas = list.barrier_count();
+        device.submit(list).unwrap().wait().unwrap();
+        check_batch(&device, &tlas, COUNT);
+        assert_eq!(after_blases, 0, "{:?}: barriers between independent BLAS builds", device.backend());
+        // D3D12 and Vulkan: one barrier; Metal: one encoder boundary.
+        assert_eq!(after_tlas, 1, "{:?}: barriers before the TLAS build", device.backend());
+        clean(&device);
+    }
+}

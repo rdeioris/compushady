@@ -1040,6 +1040,12 @@ impl CommandList {
     pub fn barrier_count(&self) -> usize {
         self.inner.debug_barrier_count()
     }
+
+    /// Scratch bytes this list holds for its builds (tests).
+    #[doc(hidden)]
+    pub fn scratch_bytes(&self) -> u64 {
+        self.inner.debug_scratch_bytes()
+    }
 }
 
 // Creation-time and present-time work, recorded by the core.

@@ -69,3 +69,75 @@ pub fn floats_of(device: &Device, out: &Buffer) -> Vec<f32> {
 pub fn assert_close(got: &[f32], want: &[f32], what: &str) {
     assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{what}: {got:?}, expected {want:?}");
 }
+
+/// Spec §7 test 1: ray `i` goes down onto block i at x = SPACING * i; writes t, the primitive
+/// index, the instance id and the barycentrics.
+pub const BATCH: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RayDesc ray;
+    ray.Origin = float3(SPACING * id.x + 0.25, 5, 0.25);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    uint o = id.x * 5;
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        float2 b = q.CommittedTriangleBarycentrics();
+        result[o] = q.CommittedRayT();
+        result[o + 1] = q.CommittedPrimitiveIndex();
+        result[o + 2] = q.CommittedInstanceID();
+        result[o + 3] = b.x;
+        result[o + 4] = b.y;
+    }
+    else
+    {
+        result[o] = -1;
+    }
+}
+"#;
+
+/// Block k of the shared buffers: vertices (2k, 0, 0) (2k+1, 0, 0) (2k, 0, 1); indices a
+/// degenerate triangle (primitive 0), then the block's triangle starting at vertex k % 3
+/// (primitive 1), so each rotation gives other barycentrics.
+pub fn batch_buffers(device: &Device, count: u32) -> (Buffer, Buffer) {
+    let mut v = Vec::new();
+    let mut i = Vec::new();
+    for k in 0..count {
+        let x = 2.0 * k as f32;
+        v.extend_from_slice(&[x, 0.0, 0.0, x + 1.0, 0.0, 0.0, x, 0.0, 1.0]);
+        let r = k % 3;
+        i.extend_from_slice(&[0u32, 0, 0, r, (r + 1) % 3, (r + 2) % 3]);
+    }
+    (gpu_buffer(device, &bytes(&v), 0), gpu_buffer(device, &bytes(&i), 0))
+}
+
+pub const BATCH_DESC: GeometryDesc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: Some(IndexFormat::U32), max_indices: 6, flags: GeometryFlags { opaque: true, no_duplicate_any_hit: false } };
+
+pub fn batch_geometry<'a>(vertices: &'a Buffer, indices: &'a Buffer, k: u32) -> BlasGeometry<'a> {
+    BlasGeometry::Triangles { vertices, vertex_offset: 36 * k as u64, vertex_stride: 12, vertex_count: 3, indices: Some(indices), index_offset: 24 * k as u64, index_count: 6 }
+}
+
+/// Trace one ray per block and check every hit (t 5, primitive 1, id 1000 + k, barycentrics of
+/// the rotation).
+pub fn check_batch(device: &Device, tlas: &Tlas, count: u32) {
+    let out = device.create_buffer(BufferDesc { size: 20 * count as u64, stride: 4, ..Default::default() }).unwrap();
+    let shader = shaders::hlsl_with(BATCH, "main", "cs_6_5", shaders::CompileOptions { defines: vec![("SPACING".into(), "2".into())], ..Default::default() });
+    let c = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
+    c.dispatch(count, 1, 1, &[]).unwrap();
+    let r = floats_of(device, &out);
+    for k in 0..count as usize {
+        let bary = [[0.25, 0.25], [0.25, 0.5], [0.5, 0.25]][k % 3];
+        let got = &r[k * 5..k * 5 + 5];
+        assert_close(got, &[5.0, 1.0, 1000.0 + k as f32, bary[0], bary[1]], &format!("{:?}: block {k}", device.backend()));
+    }
+}

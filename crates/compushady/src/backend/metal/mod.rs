@@ -231,12 +231,34 @@ pub(crate) struct Gpu {
     /// Depth-stencil states shared by the pipelines, by depth compare and write (`Always`,
     /// no write without a depth target).
     depth_states: Mutex<HashMap<(CompareOp, bool), Retained<ProtocolObject<dyn MTLDepthStencilState>>>>,
+    /// Free acceleration structure scratch chunks, with the command buffer of their last list
+    /// (`None`: never committed).
+    pub scratch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
 }
 
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
+/// The command buffer of a list is done with its scratch (or never ran).
+fn cb_done(t: &Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) -> bool {
+    t.as_ref().is_none_or(|cb| matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error))
+}
+
 impl Gpu {
+    /// A scratch chunk of `size` bytes: a free one whose list is done, else a new buffer.
+    pub(crate) fn take_scratch(&self, size: u64) -> Result<raytracing::Buffer> {
+        let pooled = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, cb_done);
+        match pooled {
+            Some(c) => Ok(c),
+            None => raytracing::new_scratch(self, size as usize),
+        }
+    }
+
+    /// The chunks of a list, free once its command buffer `cb` completes (`None`: never committed).
+    pub(crate) fn give_back_scratch(&self, chunks: Vec<(u64, raytracing::Buffer)>, cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) {
+        drop(self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, cb, cb_done));
+    }
+
     /// The depth-stencil state of a depth compare and write (created once per device).
     pub fn depth_state(&self, compare: CompareOp, write: bool) -> Result<Retained<ProtocolObject<dyn MTLDepthStencilState>>> {
         let mut states = self.depth_states.lock().unwrap();
@@ -315,7 +337,7 @@ impl MetalDevice {
         };
         let queue = device.newCommandQueue().expect("Metal command queue");
         let fence = device.newFence().expect("Metal fence");
-        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()) }), info }
+        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) }), info }
     }
 }
 

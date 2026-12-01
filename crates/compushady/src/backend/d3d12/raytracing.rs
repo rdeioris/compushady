@@ -1,9 +1,10 @@
 //! DXR acceleration structures for inline ray tracing (`RayQuery`, DXR 1.1).
 //!
-//! Both are built by command lists: a BLAS from GPU buffers by every `build_blas` (with scratch
-//! memory of that build), a TLAS from scratch by every `build_tlas` (its instance descriptors in
-//! an upload buffer of that build, its scratch memory its own). Both live in buffers in the
-//! RAYTRACING_ACCELERATION_STRUCTURE state; a TLAS is bound as an SRV through its GPU address.
+//! Both are built by command lists: a BLAS from GPU buffers by every `build_blas`, a TLAS from
+//! scratch by every `build_tlas` (its instance descriptors in an upload buffer of that build).
+//! Scratch memory is a region the list gives each build (`crate::scratch`). Both live in buffers
+//! in the RAYTRACING_ACCELERATION_STRUCTURE state; a TLAS is bound as an SRV through its GPU
+//! address.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ use super::resource::D3d12Resource;
 use super::{Logical, hr};
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
 use crate::types::{BufferDesc, HeapType};
-use crate::{AccelFlags, BlasDesc, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
+use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
 pub(crate) fn buffer(logical: &Logical, size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
@@ -186,15 +187,14 @@ pub struct D3d12AccelerationStructure {
     pub(crate) result: ID3D12Resource,
     info: ResourceInfo,
     tlas: Option<Arc<Mutex<TlasState>>>,
-    /// Scratch bytes a build of this BLAS needs.
-    scratch_size: u64,
+    /// Scratch bytes of a build and of an update.
+    scratch: [u64; 2],
     /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
     descs: Vec<GeometryDesc>,
     flags: AccelFlags,
 }
 
 struct TlasState {
-    scratch: ID3D12Resource,
     max: u32,
     /// BLASes of the last build submitted, kept alive while the TLAS references them.
     blases: Vec<Arc<dyn ResourceImpl>>,
@@ -242,25 +242,24 @@ impl D3d12AccelerationStructure {
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
         let size = prebuild.ResultDataMaxSizeInBytes;
-        Ok(Self { logical, result, info: info(size), tlas: None, scratch_size: prebuild.ScratchDataSizeInBytes, descs: desc.geometry.to_vec(), flags: desc.flags })
+        Ok(Self { logical, result, info: info(size), tlas: None, scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes], descs: desc.geometry.to_vec(), flags: desc.flags })
     }
 
-    /// Record the build of this BLAS from `geometry`; returns the scratch buffer, which must
-    /// live until the work completes.
-    pub(crate) fn record_build_blas(&self, list: &ID3D12GraphicsCommandList, geometry: &[BlasGeometryImpl<'_>]) -> Result<ID3D12Resource> {
+    /// Record the build of this BLAS from `geometry`, with its scratch memory at GPU address
+    /// `scratch`.
+    pub(crate) fn record_build_blas(&self, list: &ID3D12GraphicsCommandList, geometry: &[BlasGeometryImpl<'_>], scratch: u64) -> Result<()> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
         let descs = geometry_descs(&self.descs, Some(geometry))?;
-        let scratch = buffer(&self.logical, self.scratch_size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: self.gpu_address(),
             Inputs: blas_inputs(&descs, self.flags),
             SourceAccelerationStructureData: 0,
-            ScratchAccelerationStructureData: unsafe { scratch.GetGPUVirtualAddress() },
+            ScratchAccelerationStructureData: scratch,
         };
         unsafe { list4(list)?.BuildRaytracingAccelerationStructure(&build, None) };
-        Ok(scratch)
+        Ok(())
     }
 
     pub fn new_tlas(logical: Arc<Logical>, desc: &TlasDesc) -> Result<Self> {
@@ -282,14 +281,13 @@ impl D3d12AccelerationStructure {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
-        let scratch = buffer(&logical, prebuild.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
         let size = prebuild.ResultDataMaxSizeInBytes;
         Ok(Self {
             logical,
             result,
             info: info(size),
-            tlas: Some(Arc::new(Mutex::new(TlasState { scratch, max, blases: Vec::new() }))),
-            scratch_size: 0,
+            tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Vec::new() }))),
+            scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes],
             descs: Vec::new(),
             flags: desc.flags,
         })
@@ -297,8 +295,8 @@ impl D3d12AccelerationStructure {
 
     /// Record a rebuild of this TLAS from `instances`, whose descriptors go to a new upload
     /// buffer (returned: it must live until the work completes), with the BLASes to hand over
-    /// at submit.
-    pub(crate) fn record_build_tlas(&self, list: &ID3D12GraphicsCommandList, instances: &[TlasInstanceImpl<'_>]) -> Result<(ID3D12Resource, PendingBlases)> {
+    /// at submit. Its scratch memory is at GPU address `scratch`.
+    pub(crate) fn record_build_tlas(&self, list: &ID3D12GraphicsCommandList, instances: &[TlasInstanceImpl<'_>], scratch: u64) -> Result<(ID3D12Resource, PendingBlases)> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         let state = shared.lock().unwrap();
         if instances.len() as u32 > state.max {
@@ -338,7 +336,7 @@ impl D3d12AccelerationStructure {
                 Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: unsafe { upload.GetGPUVirtualAddress() } },
             },
             SourceAccelerationStructureData: 0,
-            ScratchAccelerationStructureData: unsafe { state.scratch.GetGPUVirtualAddress() },
+            ScratchAccelerationStructureData: scratch,
         };
         unsafe { list4(list)?.BuildRaytracingAccelerationStructure(&build, None) };
         Ok((upload, PendingBlases { state: shared.clone(), blases }))
@@ -364,6 +362,9 @@ impl ResourceImpl for D3d12AccelerationStructure {
     }
     fn is_acceleration_structure(&self) -> bool {
         true
+    }
+    fn scratch_size(&self, mode: BuildMode) -> u64 {
+        self.scratch[(mode == BuildMode::Update) as usize]
     }
 }
 

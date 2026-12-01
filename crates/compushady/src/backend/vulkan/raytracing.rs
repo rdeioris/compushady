@@ -1,7 +1,8 @@
 //! Vulkan acceleration structures for inline ray tracing (`VK_KHR_ray_query`), mirroring the
-//! D3D12 backend: a BLAS is built from GPU buffers by every `build_blas`, a TLAS owns scratch
-//! memory and is rebuilt from scratch by every `build_tlas` (in a command list, from an instance
-//! buffer the list owns).
+//! D3D12 backend: a BLAS is built from GPU buffers by every `build_blas`, a TLAS is rebuilt from
+//! scratch by every `build_tlas` (in a command list, from an instance buffer the list owns).
+//! Scratch memory is a region the list gives each build (`crate::scratch`); the list records
+//! consecutive builds in one `vkCmdBuildAccelerationStructuresKHR` (`record_builds`).
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use super::resource::VulkanResource;
 use super::{Logical, vkerr};
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
 use crate::types::{BufferDesc, HeapType};
-use crate::{AccelFlags, BlasDesc, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
+use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
 /// A raw buffer with device-local or host-visible memory and a device address.
 pub(crate) struct RawBuffer {
@@ -105,12 +106,57 @@ fn address_of(logical: &Logical, r: &VulkanResource) -> Result<u64> {
     Ok(address)
 }
 
-/// Scratch memory aligned as the device requires.
-fn scratch(logical: &Arc<Logical>, size: u64) -> Result<(RawBuffer, u64)> {
-    let align = logical.scratch_alignment.max(1);
-    let raw = RawBuffer::new(logical, size + align, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
-    let aligned = raw.address.next_multiple_of(align);
-    Ok((raw, aligned))
+/// A pooled scratch chunk: handles only (the pool lives in `Logical`; a `RawBuffer` would hold
+/// an `Arc<Logical>` and keep it alive), destroyed by `Logical`.
+pub(crate) struct ScratchChunk {
+    pub handles: RawHandles,
+    pub address: u64,
+}
+
+impl ScratchChunk {
+    pub fn new(logical: &Arc<Logical>, size: u64) -> Result<Self> {
+        let align = logical.scratch_alignment.max(1);
+        let raw = RawBuffer::new(logical, size + align, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let address = raw.address.next_multiple_of(align);
+        Ok(Self { handles: raw.into_raw(), address })
+    }
+}
+
+/// A build waiting for the list to record it, with the inputs its info points to.
+pub(crate) struct PreparedBuild {
+    pub ty: vk::AccelerationStructureTypeKHR,
+    pub flags: vk::BuildAccelerationStructureFlagsKHR,
+    pub mode: vk::BuildAccelerationStructureModeKHR,
+    pub src: vk::AccelerationStructureKHR,
+    pub dst: vk::AccelerationStructureKHR,
+    pub scratch: u64,
+    pub geometries: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+    pub ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+}
+
+/// Record `builds` in one call (no barrier between them: distinct structures and scratch).
+pub(crate) fn record_builds(logical: &Logical, cmd: vk::CommandBuffer, builds: &mut Vec<PreparedBuild>) -> Result<()> {
+    if builds.is_empty() {
+        return Ok(());
+    }
+    let accel = logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+    let infos: Vec<_> = builds
+        .iter()
+        .map(|b| {
+            vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                .ty(b.ty)
+                .flags(b.flags)
+                .mode(b.mode)
+                .src_acceleration_structure(b.src)
+                .dst_acceleration_structure(b.dst)
+                .geometries(&b.geometries)
+                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch })
+        })
+        .collect();
+    let ranges: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = builds.iter().map(|b| b.ranges.as_slice()).collect();
+    unsafe { accel.cmd_build_acceleration_structures(cmd, &infos, &ranges) };
+    builds.clear();
+    Ok(())
 }
 
 /// The geometry of a BLAS build, its build ranges and its primitive counts.
@@ -237,16 +283,14 @@ pub struct VulkanAccelerationStructure {
     _storage: RawBuffer,
     info: ResourceInfo,
     tlas: Option<Arc<Mutex<TlasState>>>,
-    /// Scratch bytes of the BLAS build (`record_build_blas`).
-    blas_scratch: u64,
+    /// Scratch bytes of a build and of an update.
+    scratch: [u64; 2],
     /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
     descs: Vec<GeometryDesc>,
     flags: AccelFlags,
 }
 
 struct TlasState {
-    scratch: RawBuffer,
-    scratch_address: u64,
     max: u32,
     /// BLASes of the last submitted build, kept alive while the TLAS references them.
     blases: Vec<Arc<dyn ResourceImpl>>,
@@ -279,7 +323,7 @@ impl VulkanAccelerationStructure {
         Ok((handle, address, storage))
     }
 
-    /// A BLAS sized for `desc`, not built yet: a command list builds it (`record_build_blas`).
+    /// A BLAS sized for `desc`, not built yet: a command list builds it (`prepare_build_blas`).
     pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
         let accel = logical.accel.clone().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
         let (geometries, _, counts) = blas_inputs(&logical, desc.geometry, None)?;
@@ -301,30 +345,30 @@ impl VulkanAccelerationStructure {
             _storage: storage,
             info: info(sizes.acceleration_structure_size),
             tlas: None,
-            blas_scratch: sizes.build_scratch_size,
+            scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
             descs: desc.geometry.to_vec(),
             flags: desc.flags,
         })
     }
 
-    /// Record the build of this BLAS from `geometry` (checked against its descriptions). Returns
-    /// the scratch buffer, to keep until the work completes.
-    pub fn record_build_blas(&self, cmd: vk::CommandBuffer, geometry: &[BlasGeometryImpl<'_>]) -> Result<RawBuffer> {
+    /// The build of this BLAS from `geometry` (checked against its descriptions), with its
+    /// scratch memory at device address `scratch`, for the list to record.
+    pub fn prepare_build_blas(&self, geometry: &[BlasGeometryImpl<'_>], scratch: u64) -> Result<PreparedBuild> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
-        let accel = self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+        self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
         let (geometries, ranges, _) = blas_inputs(&self.logical, &self.descs, Some(geometry))?;
-        let (scratch, scratch_address) = scratch(&self.logical, self.blas_scratch)?;
-        let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(build_flags(self.flags))
-            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&geometries)
-            .dst_acceleration_structure(self.handle)
-            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_address });
-        unsafe { accel.cmd_build_acceleration_structures(cmd, &[build], &[&ranges]) };
-        Ok(scratch)
+        Ok(PreparedBuild {
+            ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            flags: build_flags(self.flags),
+            mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+            src: vk::AccelerationStructureKHR::null(),
+            dst: self.handle,
+            scratch,
+            geometries,
+            ranges,
+        })
     }
 
     pub fn new_tlas(logical: Arc<Logical>, desc: &TlasDesc) -> Result<Self> {
@@ -340,25 +384,25 @@ impl VulkanAccelerationStructure {
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe { accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &build, &[max], &mut sizes) };
         let (handle, address, storage) = Self::create(&logical, vk::AccelerationStructureTypeKHR::TOP_LEVEL, sizes.acceleration_structure_size)?;
-        let (scratch, scratch_address) = scratch(&logical, sizes.build_scratch_size)?;
         Ok(Self {
             logical,
             handle,
             address,
             _storage: storage,
             info: info(sizes.acceleration_structure_size),
-            tlas: Some(Arc::new(Mutex::new(TlasState { scratch, scratch_address, max, blases: Vec::new() }))),
-            blas_scratch: 0,
+            tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Vec::new() }))),
+            scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
             descs: Vec::new(),
             flags: desc.flags,
         })
     }
 
-    /// Record a rebuild of this TLAS from `instances`. Returns the instance buffer, to keep
-    /// until the work completes, and the BLASes to hand to the TLAS at submit.
-    pub fn record_build_tlas(&self, cmd: vk::CommandBuffer, instances: &[TlasInstanceImpl<'_>]) -> Result<(RawBuffer, PendingBlases)> {
+    /// A rebuild of this TLAS from `instances`, with its scratch memory at device address
+    /// `scratch`, for the list to record. Also returns the instance buffer, to keep until the
+    /// work completes, and the BLASes to hand to the TLAS at submit.
+    pub fn prepare_build_tlas(&self, instances: &[TlasInstanceImpl<'_>], scratch: u64) -> Result<(PreparedBuild, RawBuffer, PendingBlases)> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
-        let accel = self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+        self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
         let state = shared.lock().unwrap();
         if instances.len() as u32 > state.max {
             return Err(Error::Value(format!("{} instances, the TLAS holds at most {}", instances.len(), state.max)));
@@ -390,19 +434,18 @@ impl VulkanAccelerationStructure {
         for (i, desc) in descs.into_iter().enumerate() {
             unsafe { std::ptr::write_unaligned((upload.mapped as *mut vk::AccelerationStructureInstanceKHR).add(i), desc) };
         }
-        let geometry = [instances_geometry(upload.address)];
-        let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(build_flags(self.flags))
-            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&geometry)
-            .dst_acceleration_structure(self.handle)
-            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: state.scratch_address });
-        let ranges = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instances.len() as u32)];
         // Host writes to the instance buffer (coherent memory) are visible at submission.
-        unsafe { accel.cmd_build_acceleration_structures(cmd, &[build], &[&ranges]) };
-        let _ = &state.scratch;
-        Ok((upload, PendingBlases { state: shared.clone(), blases }))
+        let build = PreparedBuild {
+            ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+            flags: build_flags(self.flags),
+            mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+            src: vk::AccelerationStructureKHR::null(),
+            dst: self.handle,
+            scratch,
+            geometries: vec![instances_geometry(upload.address)],
+            ranges: vec![vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instances.len() as u32)],
+        };
+        Ok((build, upload, PendingBlases { state: shared.clone(), blases }))
     }
 }
 
@@ -433,6 +476,9 @@ impl ResourceImpl for VulkanAccelerationStructure {
     }
     fn is_acceleration_structure(&self) -> bool {
         true
+    }
+    fn scratch_size(&self, mode: BuildMode) -> u64 {
+        self.scratch[(mode == BuildMode::Update) as usize]
     }
 }
 

@@ -378,6 +378,12 @@ impl Blas {
         Device::finish(self.device.one_shot(|l| l.build_blas(self, geometry, mode))?)
     }
 
+    /// Scratch bytes of one build or update (tests).
+    #[doc(hidden)]
+    pub fn scratch_size(&self, mode: BuildMode) -> u64 {
+        self.inner.scratch_size(mode)
+    }
+
     pub(crate) fn descs(&self) -> &[GeometryDesc] {
         match &self.state.kind {
             AccelKind::Blas(d) => d,
@@ -429,6 +435,12 @@ impl Tlas {
     /// The TLAS as a resource, to put in a pipeline's SRVs.
     pub fn resource(&self) -> &Resource {
         &self.resource
+    }
+
+    /// Scratch bytes of one build or update (tests).
+    #[doc(hidden)]
+    pub fn scratch_size(&self, mode: BuildMode) -> u64 {
+        self.resource.inner.scratch_size(mode)
     }
 
     /// Build in a one-operation list, and wait.

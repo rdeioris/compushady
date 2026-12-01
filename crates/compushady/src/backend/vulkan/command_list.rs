@@ -8,26 +8,31 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::compute::{Bound, VulkanBindingVersion, VulkanCompute};
-use super::raytracing::{PendingBlases, RawBuffer, VulkanAccelerationStructure};
+use super::raytracing::{PendingBlases, PreparedBuild, RawBuffer, ScratchChunk, VulkanAccelerationStructure, record_builds};
 use super::resource::{VulkanResource, aspect};
 use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::scratch::ListScratch;
 use crate::tracker::{Access, Stages, State, Sub, split};
-use crate::{Error, Result};
+use crate::{BuildMode, Error, Result};
 
 pub(crate) struct VulkanCommandList {
     logical: Arc<Logical>,
     /// `None` once submitted.
     list: Option<ListPool>,
     barriers_emitted: usize,
-    /// Buffers the recorded work reads (TLAS instances, BLAS scratch): they go to the fence.
+    /// Buffers the recorded work reads (TLAS instances): they go to the fence.
     keep: Vec<RawBuffer>,
     /// Binding versions the list recorded, stamped with the submission's timeline value so their
     /// sets are not reused before the work is done.
     versions: Vec<Arc<VulkanBindingVersion>>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingBlases>,
+    /// Scratch memory of the list's acceleration structure builds.
+    accel_scratch: ListScratch<ScratchChunk>,
+    /// Builds not recorded yet: consecutive builds go in one call (`flush_builds`).
+    pending: Vec<PreparedBuild>,
     /// What the command buffer has bound: operations reusing a pipeline and its binding
     /// version skip binding them again.
     bound: Bound,
@@ -38,11 +43,51 @@ pub(crate) struct VulkanCommandList {
 impl VulkanCommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
-        Ok(Self { logical, list: Some(list), barriers_emitted: 0, keep: Vec::new(), versions: Vec::new(), tlas_builds: Vec::new(), bound: Bound::default(), in_pass: false })
+        let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
+        Ok(Self {
+            logical,
+            list: Some(list),
+            barriers_emitted: 0,
+            keep: Vec::new(),
+            versions: Vec::new(),
+            tlas_builds: Vec::new(),
+            accel_scratch,
+            pending: Vec::new(),
+            bound: Bound::default(),
+            in_pass: false,
+        })
     }
 
     fn cmd(&self) -> Result<vk::CommandBuffer> {
         self.list.as_ref().map(|l| l.cmd).ok_or_else(|| Error::Backend("command list already submitted".into()))
+    }
+
+    /// Record the builds waiting to be merged into one call.
+    fn flush_builds(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let cmd = self.cmd()?;
+        record_builds(&self.logical, cmd, &mut self.pending)
+    }
+
+    /// The address of a scratch region for a build of `size` bytes; past the scratch cap, an
+    /// acceleration-build barrier first.
+    fn scratch_region(&mut self, size: u64) -> Result<u64> {
+        let logical = self.logical.clone();
+        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| logical.take_scratch(n))?;
+        let address = chunk.address + offset;
+        if barrier {
+            self.flush_builds()?;
+            let cmd = self.cmd()?;
+            let m = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR);
+            let stage = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+            unsafe { self.logical.device.cmd_pipeline_barrier(cmd, stage, stage, vk::DependencyFlags::empty(), &[m], &[], &[]) };
+            self.barriers_emitted += 1;
+        }
+        Ok(address)
     }
 
     /// Bind `c` with its binding version `bindings` (unless the command buffer already has
@@ -60,7 +105,10 @@ impl VulkanCommandList {
 
 impl Drop for VulkanCommandList {
     fn drop(&mut self) {
-        // Dropped unsubmitted: nothing ran, the pool is reset when reused.
+        // Dropped unsubmitted: nothing ran, the pool is reset when reused and the scratch goes
+        // back to the device (a submitted list gave it back in `submit`).
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        self.logical.give_back_scratch(chunks, 0);
         if let Some(list) = self.list.take() {
             self.logical.release_list(list);
         }
@@ -255,7 +303,13 @@ fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[Barrie
                     None => groups[index].3.push(i),
                 }
             }
-            VkBarrier::Memory(m) => groups[index].2.push(m),
+            VkBarrier::Memory(m) => {
+                // A hundred BLASes read by one TLAS build: one barrier, not a hundred.
+                if groups[index].2.iter().any(|e| e.src_access_mask == m.src_access_mask && e.dst_access_mask == m.dst_access_mask) {
+                    continue;
+                }
+                groups[index].2.push(m)
+            }
         }
         emitted += 1;
     }
@@ -286,12 +340,16 @@ fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
 
 impl CommandListImpl for VulkanCommandList {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
+        if barriers.iter().any(|b| b.hazard() || b.widens()) {
+            self.flush_builds()?;
+        }
         let cmd = self.cmd()?;
         self.barriers_emitted += record_barriers(&self.logical, cmd, barriers)?;
         Ok(())
     }
 
     fn full_barrier(&mut self) -> Result<()> {
+        self.flush_builds()?;
         let cmd = self.cmd()?;
         unsafe { super::full_barrier(&self.logical.device, cmd) };
         self.barriers_emitted += 1;
@@ -299,6 +357,10 @@ impl CommandListImpl for VulkanCommandList {
     }
 
     fn record(&mut self, op: Op<'_>) -> Result<()> {
+        // Builds wait to be merged with the next ones; anything else records them first.
+        if !matches!(op, Op::BuildBlas { .. } | Op::BuildTlas { .. }) {
+            self.flush_builds()?;
+        }
         let cmd = self.cmd()?;
         let logical = self.logical.clone();
         let d = &logical.device;
@@ -341,13 +403,17 @@ impl CommandListImpl for VulkanCommandList {
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
             Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
             Op::BuildTlas { tlas, instances } => {
-                let (upload, blases) = acceleration_structure(tlas)?.record_build_tlas(cmd, instances)?;
+                let a = acceleration_structure(tlas)?;
+                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
+                let (build, upload, blases) = a.prepare_build_tlas(instances, scratch)?;
+                self.pending.push(build);
                 self.keep.push(upload);
                 self.tlas_builds.push(blases);
             }
             Op::BuildBlas { blas, geometry } => {
-                let scratch = acceleration_structure(blas)?.record_build_blas(cmd, geometry)?;
-                self.keep.push(scratch);
+                let a = acceleration_structure(blas)?;
+                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
+                self.pending.push(a.prepare_build_blas(geometry, scratch)?);
             }
             Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
             Op::BeginRender { pass } => {
@@ -383,6 +449,7 @@ impl CommandListImpl for VulkanCommandList {
     }
 
     fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+        self.flush_builds()?;
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let logical = self.logical.clone();
         let needs_prefix = full || fixups.iter().any(|b| b.hazard() || b.widens());
@@ -393,7 +460,18 @@ impl CommandListImpl for VulkanCommandList {
             }
             prefix_result = record_barriers(&logical, cmd, fixups);
         };
-        let value = logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None })?;
+        // The scratch leaves the list here: free once the timeline reaches the submission's value.
+        // A failed `vkQueueSubmit` (device lost) may leave work running and gives no value to
+        // wait on: the chunks stay in the pool, never reused, until the device drops.
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
+            Ok(value) => value,
+            Err(e) => {
+                self.logical.give_back_scratch(chunks, crate::scratch::NEVER);
+                return Err(e);
+            }
+        };
+        self.logical.give_back_scratch(chunks, value);
         prefix_result?;
         for v in self.versions.drain(..) {
             v.used_until(value);
@@ -409,5 +487,15 @@ impl CommandListImpl for VulkanCommandList {
 
     fn debug_barrier_count(&self) -> usize {
         self.barriers_emitted
+    }
+
+    fn debug_scratch_bytes(&self) -> u64 {
+        self.accel_scratch.held()
+    }
+
+    #[allow(private_interfaces)]
+    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State) -> Result<()> {
+        // Nothing to return to (Vulkan states do not persist), but the builds come first.
+        self.flush_builds()
     }
 }

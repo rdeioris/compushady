@@ -32,6 +32,7 @@ mod raster_state;
 mod rasterizer;
 mod raytracer;
 mod render_pass;
+mod scratch;
 pub mod shaders;
 mod tracker;
 mod types;

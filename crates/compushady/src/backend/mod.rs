@@ -336,6 +336,10 @@ pub trait CommandListImpl: Send {
     fn debug_barrier_count(&self) -> usize {
         0
     }
+    /// Scratch bytes the list holds (tests only; 0 without acceleration structure builds).
+    fn debug_scratch_bytes(&self) -> u64 {
+        0
+    }
     /// Return `sub` of `resource`, which the submitted lists left in `from`, to the state of a
     /// new resource before a submission the tracker does not see (the present path). Only state
     /// based backends whose states persist across submissions need it (D3D12: COMMON).
@@ -497,6 +501,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     /// Alignment of texture rows in buffers (copies): 256 on D3D12 and wgpu, 1 elsewhere.
     fn row_alignment(&self) -> u32 {
         1
+    }
+    /// Scratch bytes a build (or update) of this acceleration structure needs (0: not one).
+    fn scratch_size(&self, _mode: crate::BuildMode) -> u64 {
+        0
     }
     /// True for views ([`view`](Self::view)): they cannot be copied or tiled.
     fn is_view(&self) -> bool {
