@@ -68,13 +68,15 @@ pub fn long_compute(device: &Device, iterations: u32) -> Option<(Compute, Buffer
     Some((c, data))
 }
 
-/// Devices with breadcrumbs on (fresh: a loss is sticky).
+/// Devices with breadcrumbs on (fresh: a loss is sticky), debug ones with
+/// `COMPUSHADY_TEST_DEBUG=1`.
 pub fn breadcrumb_devices() -> Vec<Device> {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
     BackendKind::available()
         .into_iter()
         .filter(|b| only.is_none_or(|o| o == *b))
-        .filter_map(|b| Device::pick_best(Device::discover_with(b, BackendOptions { breadcrumbs: true, ..Default::default() }).ok()?).ok())
+        .filter_map(|b| Device::pick_best(Device::discover_with(b, BackendOptions { breadcrumbs: true, debug, ..Default::default() }).ok()?).ok())
         .filter(|d| d.create_command_list().is_ok())
         .collect()
 }

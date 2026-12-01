@@ -118,7 +118,7 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
 }
 
 /// Append a line to a report's `details`.
-fn note(details: &mut String, line: String) {
+pub(crate) fn note(details: &mut String, line: String) {
     if !details.is_empty() {
         details.push('\n');
     }

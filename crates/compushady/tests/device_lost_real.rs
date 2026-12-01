@@ -5,10 +5,15 @@
 //! 2026-12-01; there is no GPU slot lock any more), one test at a time:
 //!
 //! ```text
-//! lspci -k | grep -A3 -iE "vga|3d"; dmesg | tail -50        # the GPU before
+//! lspci -k | grep -A3 -iE "vga|3d"; journalctl -k | tail -50   # the GPU before
 //! COMPUSHADY_TEST_BACKEND=vulkan timeout 600 cargo test -j 8 -p compushady --test device_lost_real -- --ignored a_hung_dispatch_reports_its_groups --test-threads=1 --nocapture
-//! lspci -k | grep -A3 -iE "vga|3d"; dmesg | tail -50        # the GPU after: note a reset
+//! lspci -k | grep -A3 -iE "vga|3d"; journalctl -k | tail -50   # the GPU after: note a reset
 //! ```
+//!
+//! Where the loss shows depends on the driver. amdgpu (recent kernels) resets only the hung
+//! queue, and RADV's wait for the hung list then returns success. So the test accepts the loss
+//! from the wait or from one follow-up submission: in both cases the report names the hung
+//! list, which the table of the last 64 lists still holds.
 //!
 //! Expected on Vulkan: with AMD or NV markers, `open_groups == ["frame", "shadows", "cascade 2"]`
 //! and `list == "hang test"`; without them, empty groups and a `details` that says so. The D3D12
@@ -42,6 +47,7 @@ fn a_hung_dispatch_reports_its_groups() {
         return;
     }
     for device in breadcrumb_devices() {
+        let b = device.backend();
         let flag = gpu_buffer(&device, &[0u8; 8], 4);
         let hang = device.create_compute(&shaders::hlsl(HANG, "main", "cs_6_0"), ComputeDesc { uav: &[&flag], ..Default::default() }).unwrap();
         let mut list = device.create_command_list().unwrap();
@@ -53,20 +59,43 @@ fn a_hung_dispatch_reports_its_groups() {
         list.pop_group().unwrap();
         list.pop_group().unwrap();
         list.pop_group().unwrap();
-        let e = device.submit(list).and_then(|f| f.wait()).unwrap_err();
-        let Error::DeviceLost { reason, report } = e else { panic!("{:?}: {e:?}", device.backend()) };
+        let fence = device.submit(list).unwrap();
+        let start = std::time::Instant::now();
+        let waited = fence.wait();
+        println!("{b:?}: the hung list's wait returned after {:?}: {waited:?}", start.elapsed());
+        let e = match waited {
+            Err(e) => e,
+            Ok(()) => {
+                // The loss went unseen: one more submission (a list without groups, so that it
+                // adds no reached number) may surface it.
+                println!("{b:?}: not lost after the wait; breadcrumbs now: {:#?}", device.debug_breadcrumb_report());
+                let next = device.create_command_list().and_then(|mut l| {
+                    l.set_label("follow-up");
+                    device.submit(l)
+                });
+                let r = next.and_then(|f| f.wait());
+                println!("{b:?}: the follow-up returned {r:?}");
+                r.err().unwrap_or_else(|| panic!("{b:?}: the hang was not reported (the wait and a follow-up submission succeeded)"))
+            }
+        };
+        let Error::DeviceLost { reason, report } = e else { panic!("{b:?}: {e:?}") };
         let report = report.expect("breadcrumbs are on");
-        println!("{:?} ({}): {reason}\n{report:#?}", device.backend(), device.debug_breadcrumb_kind());
+        println!("{b:?} ({}): {reason}\n{report:#?}", device.debug_breadcrumb_kind());
         assert!(device.is_lost());
         let groups = ["frame", "shadows", "cascade 2"];
-        match (device.backend(), device.debug_breadcrumb_kind()) {
+        match (b, device.debug_breadcrumb_kind()) {
             (BackendKind::D3D12, _) => {
                 assert_eq!(report.open_groups, groups);
                 assert_eq!(report.list, "hang test");
                 assert!(report.details.starts_with("DRED"), "{}", report.details);
             }
             (BackendKind::Vulkan, "none") => assert!(report.open_groups.is_empty() && !report.details.is_empty()),
-            (BackendKind::Vulkan, _) | (BackendKind::Metal, _) => {
+            (BackendKind::Vulkan, _) => {
+                assert_eq!(report.open_groups, groups);
+                assert_eq!(report.list, "hang test");
+                assert!(!report.details.is_empty());
+            }
+            (BackendKind::Metal, _) => {
                 assert_eq!(report.open_groups, groups);
                 assert_eq!(report.list, "hang test");
             }

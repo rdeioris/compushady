@@ -40,12 +40,23 @@ pub(crate) struct VulkanCommandList {
     bound: Bound,
     /// Between `BeginRender` and `EndRender`: draws record into the open pass.
     in_pass: bool,
+    /// The list's slot in the AMD marker buffer (with VK_AMD_buffer_marker).
+    marker_slot: Option<u32>,
 }
 
 impl VulkanCommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
         let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
+        // A fresh slot, zeroed when the list starts: what it holds later is this list's.
+        let marker_slot = match &logical.markers {
+            Some(super::Markers::Amd { loader, buffer, next, .. }) => {
+                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % super::MARKER_SLOTS;
+                unsafe { loader.cmd_write_buffer_marker(list.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, *buffer, 4 * slot as u64, 0) };
+                Some(slot)
+            }
+            _ => None,
+        };
         Ok(Self {
             logical,
             list: Some(list),
@@ -58,6 +69,7 @@ impl VulkanCommandList {
             pending: Vec::new(),
             bound: Bound::default(),
             in_pass: false,
+            marker_slot,
         })
     }
 
@@ -522,18 +534,35 @@ impl CommandListImpl for VulkanCommandList {
     }
 
     fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
-        // After the builds recorded before it.
-        self.flush_builds()?;
         let logical = self.logical.clone();
-        let Some(du) = logical.debug_utils.as_ref() else { return Ok(()) };
+        // Nothing to record: no labels and no breadcrumbs (review M-8 of Task 3).
+        if logical.debug_utils.is_none() && logical.markers.is_none() {
+            return Ok(());
+        }
+        // After the builds recorded before it: a label must cover them, and a marker must not
+        // be reached before them.
+        self.flush_builds()?;
         let cmdbuf = self.cmd()?;
-        let label = |name: &str| std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
-        unsafe {
-            match cmd {
-                GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
-                GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
-                GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+        if let Some(du) = logical.debug_utils.as_ref() {
+            let label = |name: &str| std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
+            unsafe {
+                match cmd {
+                    GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+                    GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
+                    GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+                }
             }
+        }
+        let seq = match cmd {
+            GroupCmd::Push { seq, .. } | GroupCmd::Pop { seq } | GroupCmd::Marker { seq, .. } => seq,
+        };
+        // The number, once the work recorded before it is done.
+        match (&logical.markers, self.marker_slot) {
+            (Some(super::Markers::Amd { loader, buffer, .. }), Some(slot)) => unsafe {
+                loader.cmd_write_buffer_marker(cmdbuf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, 4 * slot as u64, seq)
+            },
+            (Some(super::Markers::Nv { loader }), _) => unsafe { loader.cmd_set_checkpoint(cmdbuf, seq as usize as *const std::ffi::c_void) },
+            _ => {}
         }
         Ok(())
     }

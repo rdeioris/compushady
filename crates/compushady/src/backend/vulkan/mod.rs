@@ -22,6 +22,7 @@ use ash::vk;
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
+use crate::lost::note;
 use crate::{Error, Format, Result};
 
 pub(crate) use resource::{VulkanHeap, VulkanResource};
@@ -196,7 +197,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         .map_err(|e| Error::Backend(format!("unable to enumerate vulkan devices: {e}")))?;
     Ok(physical
         .into_iter()
-        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd)) as Arc<dyn DeviceImpl>)
+        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd, options.breadcrumbs)) as Arc<dyn DeviceImpl>)
         .collect())
 }
 
@@ -297,12 +298,77 @@ pub(crate) struct Logical {
     pub(crate) framebuffers: Mutex<HashMap<render_pass::FramebufferKey, vk::Framebuffer>>,
     /// Object names (VK_EXT_debug_utils, when the instance has it).
     pub debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// Breadcrumbs (`BackendOptions::breadcrumbs`, where the driver has an extension for them).
+    pub markers: Option<Markers>,
+    /// VK_EXT_device_fault (with breadcrumbs, where the driver has it).
+    pub fault: Option<ash::ext::device_fault::Device>,
     /// Held by every `name` call: vkSetDebugUtilsObjectNameEXT needs the named handle
     /// externally synchronized, and labels may be set from several threads (review M-8).
     name_lock: Mutex<()>,
     /// A command list was labelled: recycled lists get their names cleared (programs that
     /// never label pay nothing).
     pub(crate) names_used: std::sync::atomic::AtomicBool,
+}
+
+/// Marker slots of VK_AMD_buffer_marker: one per command list, round robin.
+pub(crate) const MARKER_SLOTS: u32 = 256;
+
+/// The breadcrumbs a logical device records (spec §6.2).
+pub(crate) enum Markers {
+    /// VK_AMD_buffer_marker: each list writes 0 into its slot when it starts, then the number
+    /// of each group event once the work before it is done. The buffer is host-coherent and
+    /// stays mapped, so it can be read on a live device as well as after a loss.
+    Amd { loader: ash::amd::buffer_marker::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, map: MarkerMap, next: std::sync::atomic::AtomicU32 },
+    /// VK_NV_device_diagnostic_checkpoints: each group event sets its number as a checkpoint,
+    /// read back only after a loss.
+    Nv { loader: ash::nv::device_diagnostic_checkpoints::Device },
+}
+
+/// The mapping of the AMD marker buffer (`MARKER_SLOTS` words). It lives as long as the
+/// `Logical` and is only read (with volatile reads: the GPU writes it).
+pub(crate) struct MarkerMap(*mut u32);
+unsafe impl Send for MarkerMap {}
+unsafe impl Sync for MarkerMap {}
+
+impl Markers {
+    /// The AMD marker buffer, zeroed and mapped; `None` when it cannot be made.
+    unsafe fn amd(i: &ash::Instance, device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Option<Self> {
+        unsafe {
+            let size = 4 * MARKER_SLOTS as u64;
+            let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None).ok()?;
+            let req = device.get_buffer_memory_requirements(buffer);
+            // Coherent explicitly: a cached, non-coherent type would need an invalidate before
+            // each read (review M-9).
+            let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let types = &mem_props.memory_types[..mem_props.memory_type_count as usize];
+            let memory = types
+                .iter()
+                .enumerate()
+                .position(|(i, t)| req.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(wanted))
+                .and_then(|t| device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t as u32), None).ok());
+            let Some(memory) = memory else {
+                device.destroy_buffer(buffer, None);
+                return None;
+            };
+            let map = device.bind_buffer_memory(buffer, memory, 0).and_then(|_| device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()));
+            let Ok(map) = map else {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+                return None;
+            };
+            std::ptr::write_bytes(map as *mut u8, 0, size as usize);
+            let loader = ash::amd::buffer_marker::Device::new(i, device);
+            Some(Markers::Amd { loader, buffer, memory, map: MarkerMap(map as *mut u32), next: std::sync::atomic::AtomicU32::new(0) })
+        }
+    }
+
+    /// The numbers the AMD markers reached (non-zero slots); empty for checkpoints.
+    fn reached(&self) -> Vec<u32> {
+        match self {
+            Markers::Amd { map, .. } => (0..MARKER_SLOTS as usize).map(|i| unsafe { std::ptr::read_volatile(map.0.add(i)) }).filter(|v| *v != 0).collect(),
+            Markers::Nv { .. } => Vec::new(),
+        }
+    }
 }
 
 pub struct VulkanDevice {
@@ -312,10 +378,13 @@ pub struct VulkanDevice {
     logical: OnceLock<std::result::Result<Arc<Logical>, String>>,
     /// Never use dynamic rendering (tests, as `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     no_dynamic_rendering: bool,
+    /// `BackendOptions::breadcrumbs`: the logical device records buffer markers or checkpoints
+    /// and enables VK_EXT_device_fault where the driver has them.
+    pub breadcrumbs: bool,
 }
 
 impl VulkanDevice {
-    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice) -> Self {
+    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool) -> Self {
         let i = &instance.instance;
         let props = unsafe { i.get_physical_device_properties(physical) };
         let mem = unsafe { i.get_physical_device_memory_properties(physical) };
@@ -339,7 +408,7 @@ impl VulkanDevice {
             is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
             is_discrete,
         };
-        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false }
+        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs }
     }
 
     pub(crate) fn logical(&self) -> Result<Arc<Logical>> {
@@ -412,6 +481,31 @@ impl VulkanDevice {
                 extensions.push(ash::khr::shader_non_semantic_info::NAME.as_ptr());
             }
             let bindless = mutable && indexing;
+            // Breadcrumbs (spec §6.2): VK_AMD_buffer_marker, else VK_NV_device_diagnostic_checkpoints
+            // (first with `COMPUSHADY_VULKAN_NV_CHECKPOINTS=1`, tests: NVIDIA drivers offer
+            // both), and independently VK_EXT_device_fault.
+            let nv_first = std::env::var("COMPUSHADY_VULKAN_NV_CHECKPOINTS").is_ok_and(|v| v == "1");
+            let amd = self.breadcrumbs && has(ash::amd::buffer_marker::NAME);
+            let nv = self.breadcrumbs && has(ash::nv::device_diagnostic_checkpoints::NAME);
+            let markers_ext = if amd && !(nv_first && nv) {
+                extensions.push(ash::amd::buffer_marker::NAME.as_ptr());
+                Some(true)
+            } else if nv {
+                extensions.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+                Some(false)
+            } else {
+                None
+            };
+            let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
+            let fault = self.breadcrumbs && has(ash::ext::device_fault::NAME) && {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fault_features);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                fault_features.device_fault != 0
+            };
+            if fault {
+                extensions.push(ash::ext::device_fault::NAME.as_ptr());
+                fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+            }
 
             // Inline ray tracing: the extensions, then the features they gate.
             let api = i.get_physical_device_properties(self.physical).api_version;
@@ -677,8 +771,11 @@ impl VulkanDevice {
             if shader_16bit {
                 features2 = features2.push_next(&mut float16_features).push_next(&mut storage16_features);
             }
+            if fault {
+                features2 = features2.push_next(&mut fault_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on || shader_16bit {
+            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on || shader_16bit || fault {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -709,6 +806,14 @@ impl VulkanDevice {
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             let dynamic_rendering = dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
             let debug_utils = self.instance.debug_utils.then(|| ash::ext::debug_utils::Device::new(i, &device));
+            let fault = fault.then(|| ash::ext::device_fault::Device::new(i, &device));
+            let markers = match markers_ext {
+                // Buffers always have a HOST_VISIBLE | HOST_COHERENT memory type (the spec's
+                // memoryTypeBits guarantee): only a failed allocation or mapping leaves no markers.
+                Some(true) => Markers::amd(i, &device, &mem_props),
+                Some(false) => Some(Markers::Nv { loader: ash::nv::device_diagnostic_checkpoints::Device::new(i, &device) }),
+                None => None,
+            };
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -748,6 +853,8 @@ impl VulkanDevice {
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
                 debug_utils,
+                markers,
+                fault,
                 name_lock: Mutex::new(()),
                 names_used: std::sync::atomic::AtomicBool::new(false),
             })
@@ -1255,6 +1362,37 @@ pub(crate) fn lost_or(what: &str) -> impl FnOnce(vk::Result) -> Error + '_ {
     move |e| if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("{what}: {e}")) }
 }
 
+/// VK_EXT_device_fault's report: the first faulting address and the text for `details`
+/// (`None` when the query fails). Only on a device the driver reports lost.
+unsafe fn fault_info(device: &ash::Device, fault: &ash::ext::device_fault::Device) -> Option<(Option<u64>, String)> {
+    let f = fault.fp().get_device_fault_info_ext;
+    let mut counts = vk::DeviceFaultCountsEXT::default();
+    if unsafe { f(device.handle(), &mut counts, std::ptr::null_mut()) } != vk::Result::SUCCESS {
+        return None;
+    }
+    let mut addresses = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+    let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+    // No vendor binary: it is a crash dump for vendor tools, not text.
+    counts.vendor_binary_size = 0;
+    let mut fi = vk::DeviceFaultInfoEXT { p_address_infos: addresses.as_mut_ptr(), p_vendor_infos: vendors.as_mut_ptr(), ..Default::default() };
+    let r = unsafe { f(device.handle(), &mut counts, &mut fi) };
+    if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+        return None;
+    }
+    addresses.truncate(counts.address_info_count as usize);
+    vendors.truncate(counts.vendor_info_count as usize);
+    let text = |c: &[std::ffi::c_char]| unsafe { CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
+    Some((
+        addresses.first().map(|a| a.reported_address),
+        format!(
+            "VK_EXT_device_fault: {}\naddresses: {:?}\nvendor: {:?}",
+            text(&fi.description),
+            addresses.iter().map(|a| (a.address_type, a.reported_address, a.address_precision)).collect::<Vec<_>>(),
+            vendors.iter().map(|v| (text(&v.description), v.vendor_fault_code, v.vendor_fault_data)).collect::<Vec<_>>()
+        ),
+    ))
+}
+
 /// A failed vkQueueSubmit: the loss, or a backend error.
 fn submit_err(e: vk::Result) -> Error {
     lost_or("unable to submit to Queue")(e)
@@ -1286,6 +1424,10 @@ impl Drop for Logical {
                 self.device.destroy_semaphore(t, None);
             }
             self.device.destroy_command_pool(self.pool, None);
+            if let Some(Markers::Amd { buffer, memory, .. }) = &self.markers {
+                self.device.destroy_buffer(*buffer, None);
+                self.device.free_memory(*memory, None);
+            }
             self.device.destroy_device(None);
         }
     }
@@ -1366,7 +1508,7 @@ impl DeviceImpl for VulkanDevice {
         }
     }
     fn render_pass_fallback(&self) -> Option<Arc<dyn super::DeviceImpl>> {
-        Some(Arc::new(VulkanDevice { instance: self.instance.clone(), physical: self.physical, info: self.info.clone(), logical: OnceLock::new(), no_dynamic_rendering: true }))
+        Some(Arc::new(VulkanDevice { instance: self.instance.clone(), physical: self.physical, info: self.info.clone(), logical: OnceLock::new(), no_dynamic_rendering: true, breadcrumbs: self.breadcrumbs }))
     }
     fn portability(&self) -> bool {
         self.logical().is_ok_and(|l| l.portability)
@@ -1383,6 +1525,51 @@ impl DeviceImpl for VulkanDevice {
         match unsafe { l.device.get_semaphore_counter_value(t) } {
             Err(vk::Result::ERROR_DEVICE_LOST) => Some("VK_ERROR_DEVICE_LOST".into()),
             _ => None,
+        }
+    }
+    fn lost_info(&self) -> super::LostInfo {
+        let Some(Ok(l)) = self.logical.get() else { return super::LostInfo::default() };
+        let mut info = super::LostInfo::default();
+        // Checkpoints and fault information may be read only once the driver reports the loss
+        // (VUID-vkGetQueueCheckpointDataNV-queue-02025, VUID-vkGetDeviceFaultInfoEXT-device-07336):
+        // not after the test hook, nor on a live device.
+        let driver_lost = || self.lost_reason().is_some();
+        match &l.markers {
+            Some(m @ Markers::Amd { .. }) => {
+                let reached = m.reached();
+                note(&mut info.details, format!("VK_AMD_buffer_marker: reached {reached:?}"));
+                info.open_at = reached.clone();
+                info.completed_at = reached;
+            }
+            Some(Markers::Nv { loader }) if driver_lost() => {
+                let _queue = l.cmd.lock().unwrap_or_else(|e| e.into_inner());
+                let n = unsafe { loader.get_queue_checkpoint_data_len(l.queue) };
+                let mut data = vec![vk::CheckpointDataNV::default(); n];
+                unsafe { loader.get_queue_checkpoint_data(l.queue, &mut data) };
+                let reached: Vec<u32> = data.iter().filter(|c| c.stage.contains(vk::PipelineStageFlags::BOTTOM_OF_PIPE)).map(|c| c.p_checkpoint_marker as usize as u32).collect();
+                note(&mut info.details, format!("NV checkpoints: {:?}", data.iter().map(|c| (c.stage, c.p_checkpoint_marker as usize)).collect::<Vec<_>>()));
+                info.open_at = reached.clone();
+                info.completed_at = reached;
+            }
+            Some(Markers::Nv { .. }) => note(&mut info.details, "NV checkpoints are read only after the driver reports the loss".into()),
+            None => note(&mut info.details, "no breadcrumb extension (VK_AMD_buffer_marker or VK_NV_device_diagnostic_checkpoints): no groups".into()),
+        }
+        if let Some(fault) = l.fault.as_ref().filter(|_| driver_lost()) {
+            if let Some((address, text)) = unsafe { fault_info(&l.device, fault) } {
+                info.fault_address = address;
+                note(&mut info.details, text);
+            }
+        }
+        info
+    }
+    fn breadcrumb_kind(&self) -> &'static str {
+        match self.logical.get() {
+            Some(Ok(l)) => match l.markers {
+                Some(Markers::Amd { .. }) => "amd-buffer-marker",
+                Some(Markers::Nv { .. }) => "nv-checkpoints",
+                None => "none",
+            },
+            _ => "none",
         }
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {

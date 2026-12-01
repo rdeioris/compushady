@@ -104,9 +104,21 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         // The hook reaches no breadcrumb: the list comes from compushady's own table (the only
         // list, done, so the last one).
         assert_eq!(report.list, "frame 1", "{:?}", device.backend());
-        // Tasks 8 and 9 give Vulkan and Metal their own kinds.
-        let kind = if device.backend() == BackendKind::D3D12 { "dred" } else { "none" };
-        assert_eq!(device.debug_breadcrumb_kind(), kind, "{:?}", device.backend());
+        // Task 9 gives Metal its own kind. Vulkan's depends on the driver: AMD markers first
+        // (RADV, and NVIDIA too), checkpoints with COMPUSHADY_VULKAN_NV_CHECKPOINTS=1.
+        let kind = device.debug_breadcrumb_kind();
+        match device.backend() {
+            BackendKind::D3D12 => assert_eq!(kind, "dred"),
+            BackendKind::Vulkan => {
+                assert!(["amd-buffer-marker", "nv-checkpoints", "none"].contains(&kind), "{kind}");
+                // Checkpoints are read only after the driver reports a loss, and the hook is not one.
+                assert!(!report.details.is_empty(), "{report:?}");
+                if kind == "amd-buffer-marker" {
+                    assert_eq!(report.last_completed.as_deref(), Some("frame"), "{report:?}");
+                }
+            }
+            b => assert_eq!(kind, "none", "{b:?}"),
+        }
     }
 }
 
@@ -131,5 +143,6 @@ fn amd_markers_reach_the_last_event() {
         assert_eq!(r.list, "markers");
         assert!(r.open_groups.is_empty(), "{r:?}");
         assert_eq!(r.last_completed.as_deref(), Some("frame"), "{r:?}");
+        clean(&device);
     }
 }
