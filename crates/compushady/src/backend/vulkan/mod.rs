@@ -1603,11 +1603,9 @@ impl DeviceImpl for VulkanDevice {
             Some(Markers::Nv { .. }) => note(&mut info.details, "NV checkpoints are read only after the driver reports the loss".into()),
             None => note(&mut info.details, "no breadcrumb extension (VK_AMD_buffer_marker or VK_NV_device_diagnostic_checkpoints): no groups".into()),
         }
-        if let Some(fault) = l.fault.as_ref().filter(|_| driver_lost()) {
-            if let Some((address, text)) = unsafe { fault_info(&l.device, fault) } {
-                info.fault_address = address;
-                note(&mut info.details, text);
-            }
+        if let Some((address, text)) = l.fault.as_ref().filter(|_| driver_lost()).and_then(|fault| unsafe { fault_info(&l.device, fault) }) {
+            info.fault_address = address;
+            note(&mut info.details, text);
         }
         info
     }
