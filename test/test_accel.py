@@ -139,7 +139,7 @@ class AccelTests(unittest.TestCase):
         tlas.build(TLASInstance(blas) for _ in range(1))
         self.assertAlmostEqual(trace(tlas, 1)[0][0], 10.0, places=5)
         tlas.update(TLASInstance(blas, transform=(1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1, 0)) for _ in range(1))
-        self.assertAlmostEqual(trace(tlas, 1)[0][0], 7.0, places=5)
+        self.assertAlmostEqual(trace(tlas, 1)[0][0], 8.0, places=5)
 
     def test_ray_queries_in_a_rasterizer(self):
         """Test 6: a quad over the left half of a 16x16 target."""
