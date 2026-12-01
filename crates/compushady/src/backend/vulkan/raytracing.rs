@@ -188,7 +188,8 @@ fn blas_inputs(logical: &Logical, descs: &[GeometryDesc], geometry: Option<&[Bla
                                 let i = as_buffer(i, "BLAS indices")?;
                                 triangles = triangles.index_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, i)? });
                                 // primitiveOffset carries the index offset (spec §4.2); firstVertex stays 0.
-                                (vertex_count, index_count / 3, index_offset as u32)
+                                let offset = u32::try_from(index_offset).map_err(|_| Error::Value(format!("BLAS index offset {index_offset}: Vulkan takes at most {} bytes", u32::MAX)))?;
+                                (vertex_count, index_count / 3, offset)
                             }
                             None => (vertex_count, vertex_count / 3, 0),
                         }

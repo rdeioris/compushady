@@ -13,7 +13,7 @@ use crate::fence::{Fence, GpuFuture};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
-    BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
+    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
 };
 
@@ -965,6 +965,9 @@ impl CommandList {
         }
         let inputs: Vec<_> = geometry.iter().map(|g| g.input_shape()).collect();
         let built = Built::Blas(crate::accel::check_inputs(blas.descs(), &inputs)?);
+        if self.device.backend() == BackendKind::Metal {
+            crate::accel::check_metal_offsets(&inputs)?;
+        }
         if mode == BuildMode::Update {
             return Err(Error::Unsupported("acceleration structure updates".into()));
         }

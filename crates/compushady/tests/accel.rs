@@ -5,8 +5,9 @@ use accel_common::*;
 use compushady::*;
 
 /// One ray per thread, straight down from (x, 10, z) of `origins[i]`. Writes t (or -1), the
-/// primitive index, the instance id and the committed front face (1 or 0). `CULL` is the ray
-/// flag; with `ODD` only odd non-opaque candidates are committed.
+/// primitive index, the instance id and the committed front face (1 or 0, 2 for a box), then the
+/// committed barycentrics. `CULL` is the ray flag; with `ODD` only odd non-opaque candidates are
+/// committed. Boxes are committed at t = 9 (the tests' boxes have their top at y = 1).
 const QUERY: &str = r#"
 RaytracingAccelerationStructure scene : register(t0);
 StructuredBuffer<float2> origins : register(t1);
@@ -26,11 +27,19 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && (ODD == 0 || (q.CandidatePrimitiveIndex() & 1) == 1))
             q.CommitNonOpaqueTriangleHit();
+        else if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE)
+            q.CommitProceduralPrimitiveHit(9);
     }
+    result[id.x * 2 + 1] = float4(-1, -1, 0, 0);
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        result[id.x] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), q.CommittedTriangleFrontFace() ? 1 : 0);
+    {
+        result[id.x * 2] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), q.CommittedTriangleFrontFace() ? 1 : 0);
+        result[id.x * 2 + 1] = float4(q.CommittedTriangleBarycentrics(), 0, 0);
+    }
+    else if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT)
+        result[id.x * 2] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), 2);
     else
-        result[id.x] = float4(-1, -1, -1, -1);
+        result[id.x * 2] = float4(-1, -1, -1, -1);
 }
 "#;
 
@@ -39,19 +48,24 @@ fn query_shader(cull: &str, odd: bool) -> Shader {
     shaders::hlsl_with(QUERY, "main", "cs_6_5", shaders::CompileOptions { defines, ..Default::default() })
 }
 
-/// One ray per origin against `tlas`: [t, primitive, instance id, front face].
-fn trace(device: &Device, tlas: &Tlas, origins: &[[f32; 2]], cull: &str, odd: bool) -> Vec<[f32; 4]> {
+/// One ray per origin against `tlas`: [t, primitive, instance id, front face, barycentrics].
+fn trace(device: &Device, tlas: &Tlas, origins: &[[f32; 2]], cull: &str, odd: bool) -> Vec<[f32; 6]> {
     let o = gpu_buffer(device, &bytes(origins), 8);
-    let out = device.create_buffer(BufferDesc { size: 16 * origins.len() as u64, stride: 16, ..Default::default() }).unwrap();
+    let out = device.create_buffer(BufferDesc { size: 32 * origins.len() as u64, stride: 16, ..Default::default() }).unwrap();
     let c = device.create_compute(&query_shader(cull, odd), ComputeDesc { srv: &[tlas.resource(), &o], uav: &[&out], ..Default::default() }).unwrap();
     c.dispatch(origins.len() as u32, 1, 1, &[]).unwrap();
-    floats_of(device, &out).chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+    floats_of(device, &out).chunks(8).map(|c| [c[0], c[1], c[2], c[3], c[4], c[5]]).collect()
 }
 
 /// A BLAS of one geometry and a TLAS of one identity instance (id 5), built in one list.
 fn scene(device: &Device, desc: GeometryDesc, geometry: BlasGeometry<'_>, flags: InstanceFlags) -> (Blas, Tlas) {
-    let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
-    let tlas = device.create_tlas(1).unwrap();
+    scene_with(device, desc, geometry, flags, AccelFlags::default())
+}
+
+/// `scene`, both structures created with `accel` flags.
+fn scene_with(device: &Device, desc: GeometryDesc, geometry: BlasGeometry<'_>, flags: InstanceFlags, accel: AccelFlags) -> (Blas, Tlas) {
+    let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: accel }).unwrap();
+    let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: accel }).unwrap();
     let mut list = device.create_command_list().unwrap();
     list.build_blas(&blas, &[geometry], BuildMode::Build).unwrap();
     list.build_tlas(&tlas, &[TlasInstance { flags, ..TlasInstance::new(&blas, TlasInstance::IDENTITY, 5) }], BuildMode::Build).unwrap();
@@ -103,8 +117,65 @@ fn vertex_and_index_formats() {
                 let tolerance = if vf == VertexFormat::Snorm16x4 { 1e-3 } else { 1e-5 };
                 assert!((r[0] - 9.5).abs() < tolerance, "{:?} {vf:?} {index:?}: {r:?}", device.backend());
                 assert_eq!(r[2], 5.0, "{:?} {vf:?} {index:?}: instance id", device.backend());
+                // x and z decoded, and the vertex order kept: (0.25, 0.25) weights v1 and v2
+                assert_close(&r[4..6], &[0.25, 0.25], &format!("{:?} {vf:?} {index:?}: barycentrics", device.backend()));
             }
         }
+        clean(&device);
+    }
+}
+
+/// Non-zero vertex and AABB offsets (a whole stride, valid everywhere) select the geometry after
+/// a decoy. Triangles: the ray over the real triangle hits, the ray over the decoy misses. Boxes:
+/// the ray over the real box commits; a miss over the decoy is not asserted, because box
+/// candidates are conservative (Metal reports a lone box to rays far from it). Metal also refuses
+/// vertex and AABB offsets that are not multiples of their strides, and the refused records leave
+/// the list usable.
+#[test]
+fn geometry_offsets() {
+    for device in rt_devices() {
+        let at = [[0.25f32, 0.25], [5.25, 5.25]];
+        // the decoy triangle at x, z in [5, 6], then the real one at the origin
+        let v = gpu_buffer(&device, &bytes(&[5.0f32, 0.5, 5.0, 6.0, 0.5, 5.0, 5.0, 0.5, 6.0, 0.0, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0]), 0);
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let tri = |vertex_offset| BlasGeometry::Triangles { vertices: &v, vertex_offset, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+        let (_b, tlas) = scene(&device, desc, tri(36), InstanceFlags::default());
+        let r = trace(&device, &tlas, &at, "RAY_FLAG_NONE", false);
+        assert_close(&r[0][..2], &[9.5, 0.0], &format!("{:?}: vertex offset", device.backend()));
+        assert_eq!(r[1][0], -1.0, "{:?}: vertex offset, decoy", device.backend());
+        // the decoy box [5, 6]^3, then the real box [0, 1]^3
+        let boxes = gpu_buffer(&device, &bytes(&[5.0f32, 0.0, 5.0, 6.0, 1.0, 6.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]), 0);
+        let box_desc = GeometryDesc::Aabbs { max_count: 1, flags: GeometryFlags::default() };
+        let (_b, tlas) = scene(&device, box_desc, BlasGeometry::Aabbs { aabbs: &boxes, offset: 24, stride: 24, count: 1 }, InstanceFlags::default());
+        let r = trace(&device, &tlas, &at[..1], "RAY_FLAG_NONE", false);
+        assert_eq!(&r[0][..4], &[9.0, 0.0, 5.0, 2.0], "{:?}: AABB offset", device.backend());
+        if device.backend() == BackendKind::Metal {
+            let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            let r = list.build_blas(&blas, &[tri(4)], BuildMode::Build);
+            assert!(matches!(r, Err(Error::Value(_))), "Metal: a vertex offset that is not a multiple of the stride: {:?}", r.err());
+            let boxed = device.create_blas_with(&BlasDesc { geometry: &[box_desc], flags: AccelFlags::default() }).unwrap();
+            let r = list.build_blas(&boxed, &[BlasGeometry::Aabbs { aabbs: &boxes, offset: 8, stride: 24, count: 1 }], BuildMode::Build);
+            assert!(matches!(r, Err(Error::Value(_))), "Metal: an AABB offset that is not a multiple of the stride: {:?}", r.err());
+            list.build_blas(&blas, &[tri(36)], BuildMode::Build).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+        }
+        clean(&device);
+    }
+}
+
+/// The non-default description flags reach the device: fast build, updatable, and non-opaque
+/// geometry without duplicate any-hit calls. A ray query still commits the triangle.
+#[test]
+fn description_flags() {
+    for device in rt_devices() {
+        let v = gpu_buffer(&device, &bytes(&[0.0f32, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0]), 0);
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags { opaque: false, no_duplicate_any_hit: true } };
+        let geometry = BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+        let accel = AccelFlags { prefer: BuildPreference::FastBuild, allow_update: true };
+        let (_b, tlas) = scene_with(&device, desc, geometry, InstanceFlags::default(), accel);
+        let r = trace(&device, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
+        assert_close(&[r[0], r[1], r[2], r[4], r[5]], &[9.5, 0.0, 5.0, 0.25, 0.25], &format!("{:?}: fast build, updatable, no duplicate any-hit", device.backend()));
         clean(&device);
     }
 }

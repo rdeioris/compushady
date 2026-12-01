@@ -244,13 +244,17 @@ pub(crate) fn check_blas_desc(geometry: &[GeometryDesc]) -> Result<()> {
     if geometry.is_empty() {
         return Err(Error::Value("a BLAS needs at least one geometry".into()));
     }
-    for g in geometry {
-        let empty = match *g {
-            GeometryDesc::Triangles { max_vertices, .. } => max_vertices == 0,
-            GeometryDesc::Aabbs { max_count, .. } => max_count == 0,
+    for (i, g) in geometry.iter().enumerate() {
+        let room = match *g {
+            // A triangle needs three indices (whole triangles only), or three vertices without.
+            GeometryDesc::Triangles { max_vertices, index_format: Some(_), max_indices, .. } => max_vertices > 0 && max_indices >= 3 && max_indices % 3 == 0,
+            GeometryDesc::Triangles { max_vertices, index_format: None, .. } => max_vertices >= 3,
+            GeometryDesc::Aabbs { max_count, .. } => max_count > 0,
         };
-        if empty {
-            return Err(Error::Value("a BLAS geometry needs room for at least one primitive".into()));
+        if !room {
+            return Err(Error::Value(format!(
+                "geometry {i}: a BLAS geometry needs room for at least one primitive (triangles: at least 3 vertices, or a non-zero multiple of 3 indices)"
+            )));
         }
     }
     Ok(())
@@ -320,6 +324,23 @@ pub(crate) fn check_inputs(descs: &[GeometryDesc], inputs: &[InputShape]) -> Res
         }
     }
     Ok(shapes)
+}
+
+/// Metal's own offset rules, on top of the core ones (MTLAccelerationStructure.h): the vertex
+/// buffer offset "must be a multiple of the vertex stride", the bounding box buffer offset "must
+/// be a multiple of the bounding box stride". Checked before recording, so a refused build leaves
+/// the list usable.
+pub(crate) fn check_metal_offsets(inputs: &[InputShape]) -> Result<()> {
+    for (i, g) in inputs.iter().enumerate() {
+        let (what, offset, stride) = match *g {
+            InputShape::Triangles { vertex_offset, vertex_stride, .. } => ("vertex", vertex_offset, vertex_stride),
+            InputShape::Aabbs { offset, stride, .. } => ("AABB", offset, stride),
+        };
+        if stride != 0 && offset % stride as u64 != 0 {
+            return Err(Error::Value(format!("geometry {i}: Metal needs the {what} offset ({offset}) to be a multiple of the {what} stride ({stride})")));
+        }
+    }
+    Ok(())
 }
 
 /// The backend view of a build's geometry.
@@ -518,6 +539,17 @@ mod tests {
         assert!(check_blas_desc(&[tri(VertexFormat::F32x3, None)]).is_ok());
         assert!(check_blas_desc(&[GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 0, index_format: None, max_indices: 0, flags: GeometryFlags::default() }]).is_err());
         assert!(check_blas_desc(&[GeometryDesc::Aabbs { max_count: 0, flags: GeometryFlags::default() }]).is_err());
+        // room for one triangle at least, in whole triangles
+        let indexed = |max_vertices, max_indices| GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices, index_format: Some(IndexFormat::U16), max_indices, flags: GeometryFlags::default() };
+        let plain = |max_vertices| GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        assert!(check_blas_desc(&[indexed(3, 3)]).is_ok());
+        assert!(check_blas_desc(&[indexed(1, 6)]).is_ok(), "indices may repeat a vertex");
+        assert!(check_blas_desc(&[indexed(3, 0)]).is_err(), "no indices");
+        assert!(check_blas_desc(&[indexed(3, 4)]).is_err(), "indices not whole triangles");
+        assert!(check_blas_desc(&[indexed(0, 3)]).is_err(), "no vertices");
+        assert!(check_blas_desc(&[plain(3)]).is_ok());
+        assert!(check_blas_desc(&[plain(2)]).is_err(), "fewer than 3 vertices");
+        assert!(check_blas_desc(&[plain(1)]).is_err(), "fewer than 3 vertices");
     }
 
     #[test]
@@ -540,20 +572,39 @@ mod tests {
 
     #[test]
     fn offsets_and_strides_are_aligned() {
+        // The core rules, which D3D12 and Vulkan follow. Metal also wants vertex and AABB offsets
+        // that are multiples of their strides (its backend refuses others): the accepted inputs
+        // here satisfy both.
         let f32s = [tri(VertexFormat::F32x3, Some(IndexFormat::U16))];
-        assert!(check_inputs(&f32s, &[tri_input(4, 12, 3, Some((2, 3)))]).is_ok());
+        assert!(check_inputs(&f32s, &[tri_input(12, 12, 3, Some((2, 3)))]).is_ok());
         assert!(check_inputs(&f32s, &[tri_input(2, 12, 3, Some((2, 3)))]).is_err(), "vertex offset to 4");
         assert!(check_inputs(&f32s, &[tri_input(0, 12, 3, Some((1, 3)))]).is_err(), "index offset to 2");
         assert!(check_inputs(&f32s, &[tri_input(0, 14, 3, Some((0, 3)))]).is_err(), "stride a multiple of 4");
         let halfs = [tri(VertexFormat::F16x4, Some(IndexFormat::U32))];
-        assert!(check_inputs(&halfs, &[tri_input(2, 8, 3, Some((4, 3)))]).is_ok());
+        assert!(check_inputs(&halfs, &[tri_input(8, 8, 3, Some((4, 3)))]).is_ok());
+        assert!(check_inputs(&halfs, &[tri_input(1, 8, 3, Some((4, 3)))]).is_err(), "vertex offset to 2");
         assert!(check_inputs(&halfs, &[tri_input(0, 8, 3, Some((2, 3)))]).is_err(), "index offset to 4");
         let boxes = [GeometryDesc::Aabbs { max_count: 2, flags: GeometryFlags::default() }];
-        assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 8, stride: 24, count: 2 }]).is_ok());
+        assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 24, stride: 24, count: 2 }]).is_ok());
         assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 4, stride: 24, count: 2 }]).is_err(), "AABB offset to 8");
         assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 0, stride: 28, count: 2 }]).is_err(), "AABB stride a multiple of 8");
         assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 0, stride: 16, count: 2 }]).is_err(), "AABB stride at least 24");
         assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 0, stride: 24, count: 3 }]).is_err());
+    }
+
+    #[test]
+    fn metal_offsets_are_multiples_of_the_stride() {
+        assert!(check_metal_offsets(&[tri_input(12, 12, 3, None), InputShape::Aabbs { offset: 48, stride: 24, count: 1 }]).is_ok());
+        // valid on D3D12 and Vulkan (core rules), refused on Metal
+        let f32s = [tri(VertexFormat::F32x3, None)];
+        assert!(check_inputs(&f32s, &[tri_input(4, 12, 3, None)]).is_ok());
+        assert!(check_metal_offsets(&[tri_input(4, 12, 3, None)]).is_err());
+        let halfs = [tri(VertexFormat::F16x4, None)];
+        assert!(check_inputs(&halfs, &[tri_input(2, 8, 3, None)]).is_ok());
+        assert!(check_metal_offsets(&[tri_input(2, 8, 3, None)]).is_err());
+        let boxes = [GeometryDesc::Aabbs { max_count: 1, flags: GeometryFlags::default() }];
+        assert!(check_inputs(&boxes, &[InputShape::Aabbs { offset: 8, stride: 24, count: 1 }]).is_ok());
+        assert!(check_metal_offsets(&[InputShape::Aabbs { offset: 8, stride: 24, count: 1 }]).is_err());
     }
 
     #[test]
