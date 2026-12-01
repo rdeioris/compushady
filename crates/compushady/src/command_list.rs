@@ -564,9 +564,9 @@ impl CommandList {
     /// Write slots `range` as consecutive little-endian u64 ticks into `buffer` at `offset` (a
     /// multiple of 8). A slot counts as written only when an earlier operation of this list wrote
     /// it, or a list that wrote it was submitted before this call was recorded; any other slot
-    /// resolves to 0, including one written by a list submitted after this call. `buffer` is a Default or Readback
-    /// buffer: the GPU cannot write Upload buffers on every backend (Q21). Later operations
-    /// reading `buffer` get a barrier, as after a copy into it.
+    /// resolves to 0, including one written by a list submitted after this call. `buffer` is a
+    /// Default or Readback buffer: the GPU cannot write Upload buffers on every backend (Q21).
+    /// Later operations reading `buffer` get a barrier, as after a copy into it.
     pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
         self.usable()?;
         self.not_in_pass("resolve_timestamps")?;

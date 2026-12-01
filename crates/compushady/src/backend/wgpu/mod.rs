@@ -2028,6 +2028,9 @@ impl DeviceImpl for WgpuDevice {
         self.gpu().map(|g| std::mem::take(&mut *g.errors.lock().unwrap())).unwrap_or_default()
     }
     fn timestamp_period_ns(&self) -> f64 {
+        if !self.capabilities().timestamps {
+            return 0.0;
+        }
         self.gpu().map_or(0.0, |g| g.queue.get_timestamp_period() as f64)
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
