@@ -85,19 +85,19 @@ impl Device {
         Ok(Resource { inner: self.inner.create_buffer(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
-    /// `dimension`: 1, 2 or 3; `mips` 0 or 1 is one level.
+    /// `dimension`: 1, 2 or 3; `mips` 0 is the full chain, as in Rust and Python.
     #[wasm_bindgen(js_name = createTexture)]
     pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32, mips: u32, mutable_format: bool) -> Result<Resource, JsError> {
         let format = cs::Format(format);
-        let mut desc = match dimension {
+        let desc = match dimension {
             1 => cs::TextureDesc::d1(width, format),
             2 => cs::TextureDesc::d2(width, height, format),
             3 => cs::TextureDesc::d3(width, height, depth, format),
             _ => return Err(JsError::new("invalid texture dimension")),
         }
         .with_slices(slices.max(1))
-        .with_mutable_format(mutable_format);
-        desc.mips = mips.max(1);
+        .with_mutable_format(mutable_format)
+        .with_mips(mips);
         Ok(Resource { inner: self.inner.create_texture(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
@@ -499,8 +499,8 @@ impl Resource {
         let (mip_start, mip_count) = (v(0, "view mip start")?, v(1, "view mip count")?);
         let (slice_start, slice_count) = (v(2, "view slice start")?, v(3, "view slice count")?);
         let (format, plane_id, array) = (v(4, "view format")?, v(5, "view plane")?, v(6, "view array")?);
-        let end = |start: u32, count: u32| if count == 0 { u32::MAX } else { start.saturating_add(count) };
-        let mut d = cs::ViewDesc::new().with_mips(mip_start..end(mip_start, mip_count)).with_slices(slice_start..end(slice_start, slice_count)).with_plane(plane(plane_id)?);
+        let end = |start: u32, count: u32, what: &str| if count == 0 { Ok(u32::MAX) } else { start.checked_add(count).ok_or_else(|| JsError::new(&format!("view {what} range overflows ({start} + {count})"))) };
+        let mut d = cs::ViewDesc::new().with_mips(mip_start..end(mip_start, mip_count, "mip")?).with_slices(slice_start..end(slice_start, slice_count, "slice")?).with_plane(plane(plane_id)?);
         if format != 0 {
             d = d.with_format(cs::Format(format));
         }
@@ -515,8 +515,8 @@ impl Resource {
 
     /// width, height, blocks wide, blocks high, block size, row pitch, size.
     #[wasm_bindgen(js_name = planeLayout)]
-    pub fn plane_layout(&self, mip: u32, plane_id: u32) -> Result<Vec<f64>, JsError> {
-        let l = self.inner.plane_layout(mip, plane(plane_id)?).map_err(js_err)?;
+    pub fn plane_layout(&self, mip: f64, plane_id: f64) -> Result<Vec<f64>, JsError> {
+        let l = self.inner.plane_layout(uint(mip, "plane layout mip")?, plane(uint(plane_id, "plane layout plane")?)?).map_err(js_err)?;
         Ok(vec![l.width as f64, l.height as f64, l.blocks_wide as f64, l.blocks_high as f64, l.block_size as f64, l.row_pitch as f64, l.size as f64])
     }
 

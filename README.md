@@ -399,9 +399,11 @@ multiples of the block size, except where a region reaches the edge of the mip. 
 rows are rows of blocks: `texture.plane_layout(mip, plane)` gives `row_pitch`, `blocks_wide`,
 `blocks_high`, `block_size` and `size`, and `upload2d(data, texture=texture)` /
 `readback2d(texture=texture)` use them. A depth-stencil texture copies one plane at a time.
-Depth and stencil copies to or from a buffer need a buffer offset that is a multiple of 4, and a
-texture-to-texture copy involving a depth or stencil format needs the same format on both
-sides. On D3D12, the planes of `NV12`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
+Buffer offsets of buffer-texture copies are multiples of the plane's texel (or block) size, and
+of 4 for depth and stencil planes; on D3D12 they are also multiples of 512 (other offsets are
+refused as unsupported there). A texture-to-texture copy involving a depth or stencil format
+needs the same format on both sides and copies a whole mip: origins 0 and the full extent, on
+mips of the same size. On D3D12, the planes of `NV12`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
 256-byte rows in buffers (always check `row_pitch`).
 
 ### Formats and capabilities
@@ -925,6 +927,19 @@ clear of a depth-stencil target clears the stencil to 0. In the C API,
 `compushady_device_create_sampler2` reports an invalid `compare` as `COMPUSHADY_ERROR_VALUE`, and
 a depth target's `stencil_clear` must be 0..255 even when `stencil_load` is DontCare.
 
+Compatibility with earlier releases, in short:
+
+* `TextureDesc`, `SamplerDesc`, `DepthTarget` and `CopyRegion` have new public fields: struct
+  literals need `..Default::default()` (or the constructors).
+* `ResolvedCopy` variants have new fields (planes, slices, mips): exhaustive pattern matches need
+  `..`.
+* A legacy format with no mapping on the backend now gives `Error::Unsupported` instead of
+  `Error::Value`. Typed buffers take only the formats of earlier releases (`Error::Buffer`
+  otherwise).
+* Copies follow the rules above: buffer offsets go by the plane's texel size (512 bytes for
+  buffer-texture copies on D3D12, `Error::Unsupported` otherwise), and depth or stencil
+  texture-to-texture copies cover whole mips (`Error::Value` otherwise).
+
 `RasterizerDesc` gained fields for raster state (`blend`, `depth`, `cull`, `topology`) and
 target formats: a struct literal without `..Default::default()` no longer compiles. The module
 documentation of `rasterizer` lists how the backends differ (vertex IDs and base vertex, strip
@@ -997,6 +1012,9 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 * no `D24_UNORM_S8_UINT` or `NV12`; views change format only to the sRGB twin; the depth plane of
   `D32_FLOAT_S8X24_UINT` cannot be uploaded; border colours only where the adapter has them
   (never in browsers), otherwise the sampler is refused as unsupported
+* a pipeline that samples a depth view (`D32_FLOAT`, or the depth plane of a depth-stencil
+  texture) cannot also use a linear (filtering) sampler: wgpu decides sampler filtering per
+  pipeline, and depth views are unfilterable (`get_format_caps(...).filterable` is False)
 
 ## Environment variables
 

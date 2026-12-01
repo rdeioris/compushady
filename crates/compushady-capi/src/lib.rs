@@ -1910,10 +1910,10 @@ pub unsafe extern "C" fn compushady_texture_view(resource: *const CompushadyReso
         let r = unsafe { obj(resource)? };
         let mut v = cs::ViewDesc::new();
         if let Some(d) = unsafe { desc.as_ref() } {
-            let end = |start: u32, count: u32| if count == 0 { u32::MAX } else { start.saturating_add(count) };
+            let end = |start: u32, count: u32, what: &str| if count == 0 { Ok(u32::MAX) } else { start.checked_add(count).ok_or_else(|| value_error(format!("the view {what} range overflows ({start} + {count})"))) };
             v = v
-                .with_mips(d.mip_start..end(d.mip_start, d.mip_count))
-                .with_slices(d.slice_start..end(d.slice_start, d.slice_count))
+                .with_mips(d.mip_start..end(d.mip_start, d.mip_count, "mip")?)
+                .with_slices(d.slice_start..end(d.slice_start, d.slice_count, "slice")?)
                 .with_plane(plane(d.plane)?);
             if d.format != 0 {
                 v = v.with_format(cs::Format(d.format));

@@ -717,6 +717,18 @@ test('bad view ranges and option values are refused', async () => {
   fails(() => b.copyTo(t, { src_plane: 1.5 }), /src_plane/);
   fails(() => b.copyTo(t, { dst_slice: -1 }), /dst_slice/);
   t.view({ mips: [1, 3], slices: [0, 4] });
+  // a range end past 2^32 is refused, not taken as "to the end"
+  fails(() => t.view({ slices: [1, 1 + 0xFFFFFFFF] }), /overflows/);
+  fails(() => t.planeLayout(0.5), /plane layout mip/);
+  fails(() => t.planeLayout(0, -1), /plane layout plane/);
+});
+
+test('mips: 0 is the full chain', async () => {
+  const t = new cs.Texture2D(8, 8, cs.R8G8B8A8_UNORM, { mips: 0 });
+  assertEqual(t.planeLayout(3).width, 1);
+  let refused = false;
+  try { t.planeLayout(4); } catch (e) { refused = true; }
+  assert(refused, 'an 8x8 texture has 4 mips');
 });
 
 export async function run(log) {

@@ -196,6 +196,12 @@ class FormatsViewsTests(unittest.TestCase):
             t.view(slices=(2, 5))
         with self.assertRaises(ValueError):
             view.view()
+        # a range with a step is not a view range
+        with self.assertRaises(ValueError):
+            t.view(slices=range(0, 3, 2))
+        # a range end past 2**32 is refused by the C API, not taken as "to the end"
+        with self.assertRaises(ValueError):
+            t.view(slices=(1, 1 + 0xFFFFFFFF))
 
     def test_depth_stencil(self):
         self.needs_passes()

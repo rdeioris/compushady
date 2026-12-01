@@ -58,8 +58,8 @@ level and as `compushady.formats` (`getPixelSize(format)` included).
 - `getFormatCaps(format)` returns `{sampled, filterable, storage, storageReadWrite, render, blend,
   depth, copy}` for the current device. BC, ETC2/EAC and ASTC formats are there when the adapter
   has them; `D24_UNORM_S8_UINT` and `NV12` are not available on WebGPU.
-- Textures take `{ mips: N, mutable_format: true }`; `mutable_format` allows a view in the sRGB
-  twin.
+- Textures take `{ mips: N, mutable_format: true }` (`mips: 0` is the full chain, as in Rust and
+  Python); `mutable_format` allows a view in the sRGB twin.
 - `resource.view({ mips: [start, stop], slices: [start, stop], format, plane, array })` binds part
   of a texture (`plane`: `PLANE_DEPTH`, `PLANE_STENCIL`). Views cannot be copied.
 - `resource.planeLayout(mip, plane)` returns `{width, height, blocksWide, blocksHigh, blockSize,

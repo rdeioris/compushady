@@ -179,6 +179,8 @@ def _span(value):
     """(start, count) of a ``range`` or ``(start, stop)`` view range; None is everything."""
     if value is None:
         return 0, 0
+    if isinstance(value, range) and value.step != 1:
+        raise ValueError("a view range has a step of 1: {0!r}".format(value))
     start, stop = (value.start, value.stop) if isinstance(value, range) else value
     if stop <= start:
         raise ValueError("an empty view range: {0!r}".format(value))
