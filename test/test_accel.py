@@ -131,6 +131,16 @@ class AccelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tlas.update([TLASInstance(fixed)])
 
+    def test_tlas_build_and_update_take_a_generator(self):
+        vb = gpu_buffer(struct.pack("9f", 0, 0, 0, 1, 0, 0, 0, 0, 1))
+        blas = BLAS(descs=[GeometryDesc.triangles(3)], allow_update=True)
+        blas.build([TriangleGeometry(vb, 3)])
+        tlas = TLAS(max_instances=1, allow_update=True)
+        tlas.build(TLASInstance(blas) for _ in range(1))
+        self.assertAlmostEqual(trace(tlas, 1)[0][0], 10.0, places=5)
+        tlas.update(TLASInstance(blas, transform=(1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1, 0)) for _ in range(1))
+        self.assertAlmostEqual(trace(tlas, 1)[0][0], 7.0, places=5)
+
     def test_ray_queries_in_a_rasterizer(self):
         """Test 6: a quad over the left half of a 16x16 target."""
         quad = [0, 0, 0, 0.5, 0, 0, 0, 1, 0, 0.5, 0, 0, 0.5, 1, 0, 0, 1, 0]

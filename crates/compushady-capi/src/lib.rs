@@ -1373,6 +1373,9 @@ fn accel_flags(prefer: u32, allow_update: u32) -> Result<cs::AccelFlags, i32> {
         COMPUSHADY_PREFER_FAST_BUILD => cs::BuildPreference::FastBuild,
         _ => return Err(bad("unknown build preference")),
     };
+    if allow_update > 1 {
+        return Err(bad("allow_update must be 0 or 1"));
+    }
     Ok(cs::AccelFlags { prefer, allow_update: allow_update != 0 })
 }
 
@@ -1384,17 +1387,24 @@ fn build_mode(mode: u32) -> Result<cs::BuildMode, i32> {
     }
 }
 
-fn geometry_flags(flags: u32) -> cs::GeometryFlags {
-    cs::GeometryFlags { opaque: flags & COMPUSHADY_GEOMETRY_NON_OPAQUE == 0, no_duplicate_any_hit: flags & COMPUSHADY_GEOMETRY_NO_DUPLICATE_ANY_HIT != 0 }
+fn geometry_flags(flags: u32) -> Result<cs::GeometryFlags, i32> {
+    if flags & !(COMPUSHADY_GEOMETRY_NON_OPAQUE | COMPUSHADY_GEOMETRY_NO_DUPLICATE_ANY_HIT) != 0 {
+        return Err(bad("unknown geometry flag bits"));
+    }
+    Ok(cs::GeometryFlags { opaque: flags & COMPUSHADY_GEOMETRY_NON_OPAQUE == 0, no_duplicate_any_hit: flags & COMPUSHADY_GEOMETRY_NO_DUPLICATE_ANY_HIT != 0 })
 }
 
-fn instance_flags(bits: u32) -> cs::InstanceFlags {
-    cs::InstanceFlags {
+fn instance_flags(bits: u32) -> Result<cs::InstanceFlags, i32> {
+    let known = COMPUSHADY_INSTANCE_NO_CULL | COMPUSHADY_INSTANCE_FRONT_CCW | COMPUSHADY_INSTANCE_FORCE_OPAQUE | COMPUSHADY_INSTANCE_FORCE_NON_OPAQUE;
+    if bits & !known != 0 {
+        return Err(bad("unknown instance flag bits"));
+    }
+    Ok(cs::InstanceFlags {
         no_cull: bits & COMPUSHADY_INSTANCE_NO_CULL != 0,
         front_ccw: bits & COMPUSHADY_INSTANCE_FRONT_CCW != 0,
         force_opaque: bits & COMPUSHADY_INSTANCE_FORCE_OPAQUE != 0,
         force_non_opaque: bits & COMPUSHADY_INSTANCE_FORCE_NON_OPAQUE != 0,
-    }
+    })
 }
 
 fn geometry_desc(d: &CompushadyGeometryDesc) -> Result<cs::GeometryDesc, i32> {
@@ -1414,9 +1424,9 @@ fn geometry_desc(d: &CompushadyGeometryDesc) -> Result<cs::GeometryDesc, i32> {
                 _ => return Err(bad("unknown index format")),
             },
             max_indices: d.max_indices,
-            flags: geometry_flags(d.flags),
+            flags: geometry_flags(d.flags)?,
         },
-        COMPUSHADY_GEOMETRY_AABBS => cs::GeometryDesc::Aabbs { max_count: d.max_aabbs, flags: geometry_flags(d.flags) },
+        COMPUSHADY_GEOMETRY_AABBS => cs::GeometryDesc::Aabbs { max_count: d.max_aabbs, flags: geometry_flags(d.flags)? },
         _ => return Err(bad("unknown geometry kind")),
     })
 }
@@ -1486,12 +1496,13 @@ unsafe fn tlas_instances<'a>(blases: &[&'a CompushadyBlas], transforms: *const f
     if n > 0 && (transforms.is_null() || ids.is_null()) {
         return Err(bad("unexpected NULL transforms or ids"));
     }
-    let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
+    let floats = n.checked_mul(12).ok_or_else(|| bad("too many instances"))?;
+    let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, floats) } } else { &[] };
     let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
     let masks = if masks.is_null() { None } else { Some(unsafe { slice::from_raw_parts(masks, n) }) };
     let hit_groups = if hit_groups.is_null() { None } else { Some(unsafe { slice::from_raw_parts(hit_groups, n) }) };
     let flags = if flags.is_null() { None } else { Some(unsafe { slice::from_raw_parts(flags, n) }) };
-    Ok((0..n)
+    (0..n)
         .map(|i| {
             let m = &transforms[i * 12..i * 12 + 12];
             let mut instance = cs::TlasInstance::new(&blases[i].0, [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]], ids[i]);
@@ -1502,11 +1513,11 @@ unsafe fn tlas_instances<'a>(blases: &[&'a CompushadyBlas], transforms: *const f
                 instance.hit_group = hit_groups[i];
             }
             if let Some(flags) = flags {
-                instance.flags = instance_flags(flags[i]);
+                instance.flags = instance_flags(flags[i])?;
             }
-            instance
+            Ok(instance)
         })
-        .collect())
+        .collect()
 }
 
 /// Rebuild a TLAS from `count` instances: `transforms` holds 12 floats (row-major 3x4) per

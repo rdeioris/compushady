@@ -236,3 +236,7 @@ class CApiTests(unittest.TestCase):
         self.assertEqual(run(fixed, 3, 0), 0)
         self.assertEqual(run(fixed, 3, 1), ERROR_VALUE, "no allow_update")
         self.assertEqual(run(updatable, 9, 0), ERROR_VALUE, "more vertices than the description")
+        # Unknown flag bits and a non 0/1 allow_update are refused at creation.
+        bad_flags = (GeometryDesc * 1)(GeometryDesc(0, 0, 6, 2, 0, 0, 4))
+        self.assertEqual(call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(bad_flags, 1, 0, 0)))[0], ERROR_VALUE, "unknown geometry flag bit")
+        self.assertEqual(call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(descs, 1, 0, 2)))[0], ERROR_VALUE, "allow_update must be 0 or 1")

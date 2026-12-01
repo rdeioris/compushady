@@ -72,6 +72,8 @@ TOPOLOGY_TRIANGLE_LIST, TOPOLOGY_TRIANGLE_STRIP, TOPOLOGY_LINE_LIST, TOPOLOGY_LI
 # Render pass loads: LOAD keeps the contents, DONT_CARE leaves them undefined, and a clear value
 # (4 floats for a colour target, a float for the depth target) clears.
 LOAD, DONT_CARE = "load", "dont_care"
+# Index format codes for draws and GeometryDesc; INDEX_NONE (2) is only for GeometryDesc.
+# _native._INDEX_CODE maps them to the C API's own codes (0 U32, 1 U16, 2 none).
 INDEX_U16, INDEX_U32 = 0, 1
 DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
 
@@ -1260,17 +1262,19 @@ class TLAS(Resource):
 
     def build(self, instances):
         """Rebuild with new instances (no more than ``max_instances``)."""
+        instances = self._instances(instances)
         lst = CommandList(self.device)
         lst.build_tlas(self, instances)
         lst.submit().wait()
-        self._blases = [i.blas for i in self._instances(instances)]
+        self._blases = [i.blas for i in instances]
 
     def update(self, instances):
         """Refit (``allow_update``): only transforms, ids, masks and hit groups may change."""
+        instances = self._instances(instances)
         lst = CommandList(self.device)
         lst.build_tlas(self, instances, UPDATE)
         lst.submit().wait()
-        self._blases = [i.blas for i in self._instances(instances)]
+        self._blases = [i.blas for i in instances]
 
 
 class HitGroup:
