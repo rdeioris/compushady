@@ -295,6 +295,9 @@ pub(crate) struct Logical {
     /// Held by every `name` call: vkSetDebugUtilsObjectNameEXT needs the named handle
     /// externally synchronized, and labels may be set from several threads (review M-8).
     name_lock: Mutex<()>,
+    /// A command list was labelled: recycled lists get their names cleared (programs that
+    /// never label pay nothing).
+    pub(crate) names_used: std::sync::atomic::AtomicBool,
 }
 
 pub struct VulkanDevice {
@@ -735,6 +738,7 @@ impl VulkanDevice {
                 framebuffers: Mutex::new(HashMap::new()),
                 debug_utils,
                 name_lock: Mutex::new(()),
+                names_used: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -751,8 +755,21 @@ impl Logical {
             return;
         }
         let name = std::ffi::CString::new(label.replace('\0', " ")).unwrap_or_default();
+        self.set_name(du, handle, vk::DebugUtilsObjectNameInfoEXT::default().object_name(&name));
+    }
+
+    /// Remove the name of `handle` (a null name; no-op without VK_EXT_debug_utils).
+    pub(crate) fn clear_name<H: vk::Handle + Copy>(&self, handle: H) {
+        let Some(du) = self.debug_utils.as_ref() else { return };
+        if handle.as_raw() == 0 {
+            return;
+        }
+        self.set_name(du, handle, vk::DebugUtilsObjectNameInfoEXT::default());
+    }
+
+    fn set_name<H: vk::Handle>(&self, du: &ash::ext::debug_utils::Device, handle: H, info: vk::DebugUtilsObjectNameInfoEXT<'_>) {
         let _guard = self.name_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = unsafe { du.set_debug_utils_object_name(&vk::DebugUtilsObjectNameInfoEXT::default().object_handle(handle).object_name(&name)) };
+        let _ = unsafe { du.set_debug_utils_object_name(&info.object_handle(handle)) };
     }
 
     /// Record with `f`, submit and wait (the KMS present path; everything else goes through
@@ -924,6 +941,11 @@ impl Logical {
                 if let Err(e) = unsafe { d.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) } {
                     self.release_list(p);
                     return Err(vkerr(e));
+                }
+                // A labelled list may have used the pool: its names would mislabel this one.
+                if self.names_used.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.clear_name(p.cmd);
+                    self.clear_name(p.prefix);
                 }
                 p
             }
@@ -1418,5 +1440,31 @@ impl DeviceImpl for VulkanDevice {
             return Vec::new();
         }
         std::mem::take(&mut *DEBUG_MESSAGES.lock().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The callback appends the object names the layer passed but did not print, and the
+    /// command buffer labels outermost first (Q13, review M-2).
+    #[test]
+    fn the_callback_appends_names_and_groups() {
+        let objects = [
+            vk::DebugUtilsObjectNameInfoEXT::default().object_name(c"shadow cascades"),
+            vk::DebugUtilsObjectNameInfoEXT::default().object_name(c"printed"),
+            vk::DebugUtilsObjectNameInfoEXT::default(),
+        ];
+        let labels = [vk::DebugUtilsLabelEXT::default().label_name(c"shadows"), vk::DebugUtilsLabelEXT::default().label_name(c"frame")];
+        let data = vk::DebugUtilsMessengerCallbackDataEXT::default().message(c"callback unit test: printed").objects(&objects).cmd_buf_labels(&labels);
+        let severity = vk::DebugUtilsMessageSeverityFlagsEXT::ERROR;
+        unsafe { debug_callback(severity, vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION, &data, std::ptr::null_mut()) };
+        let message = {
+            let mut messages = DEBUG_MESSAGES.lock().unwrap();
+            let i = messages.iter().position(|m| m.starts_with("callback unit test")).expect("the callback stored the message");
+            messages.remove(i)
+        };
+        assert_eq!(message, "callback unit test: printed [objects: shadow cascades] [groups: frame > shadows]");
     }
 }

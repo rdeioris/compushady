@@ -366,6 +366,11 @@ pub trait CommandListImpl: Send {
     }
     /// Name the object in the backend (no-op where the API has no setter).
     fn set_label(&mut self, _label: &str) {}
+    /// The name the backend's current list has, where the API can read it back (tests; `None`
+    /// elsewhere).
+    fn debug_native_label(&self) -> Option<String> {
+        None
+    }
     /// Record a deliberate validation error on `r` (tests; Vulkan only): the list is never
     /// submitted afterwards.
     fn debug_validation_error(&mut self, _r: &dyn ResourceImpl) -> Result<()> {

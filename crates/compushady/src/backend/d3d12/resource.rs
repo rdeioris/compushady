@@ -632,6 +632,10 @@ impl ResourceImpl for D3d12Resource {
     }
 
     fn debug_native_label(&self) -> Option<String> {
+        // A view has no object of its own (see `set_label`).
+        if self.view.is_some() {
+            return None;
+        }
         get_name(&self.resource)
     }
 

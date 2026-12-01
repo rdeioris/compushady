@@ -506,6 +506,7 @@ impl CommandListImpl for VulkanCommandList {
             self.logical.name(list.cmd, label);
             self.logical.name(list.prefix, &format!("{label} (fix-ups)"));
         }
+        self.logical.names_used.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn debug_validation_error(&mut self, r: &dyn ResourceImpl) -> Result<()> {

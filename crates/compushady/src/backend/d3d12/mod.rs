@@ -9,6 +9,7 @@ mod raytracing;
 mod resource;
 mod swapchain;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -195,6 +196,9 @@ pub(crate) struct Logical {
     pub shader_16bit: bool,
     /// Free acceleration structure scratch chunks, with the fence value of their last list.
     pub(crate) scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
+    /// A command list was labelled: recycled lists get their name cleared (programs that never
+    /// label pay nothing).
+    pub(crate) names_used: AtomicBool,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -259,7 +263,13 @@ impl Logical {
         s.free.extend(done.into_iter().map(|(_, a, l)| (a, l)));
         s.garbage.retain(|(v, _)| *v > completed);
         let (allocator, list) = match s.free.pop() {
-            Some(pair) => pair,
+            Some(pair) => {
+                // A labelled list may have used the pair: its name would mislabel this one.
+                if self.names_used.load(Ordering::Relaxed) {
+                    set_name(&pair.1, "");
+                }
+                pair
+            }
             None => unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(hr("Unable to create Command Allocator"))?;
@@ -294,8 +304,9 @@ impl Logical {
     /// some (resource states carry over from a prefix into its segment; buffers and
     /// simultaneous-access textures decay to COMMON between segments). Returns the fence value
     /// signaled when done. Once the lists are executed, `executed` is that value even when the
-    /// signal fails: what they use stays busy until a later signal passes it.
-    pub fn submit_segments(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, executed: &mut u64) -> Result<u64> {
+    /// signal fails: what they use stays busy until a later signal passes it. The prefix lists
+    /// are named after the list's `label`.
+    pub fn submit_segments(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
         let mut s = self.state.lock().unwrap();
         let mut closed = Ok(());
         for (_, (_, list)) in &segments {
@@ -314,6 +325,9 @@ impl Logical {
             if failed.is_none() && !prefix.is_empty() {
                 match self.acquire(&mut s) {
                     Ok((pa, pl)) => {
+                        if let Some(label) = label {
+                            set_name(&pl, &format!("{label} (barriers)"));
+                        }
                         unsafe { pl.ResourceBarrier(&prefix) };
                         match unsafe { pl.Close() } {
                             Ok(()) => batch.push(pl.cast::<ID3D12CommandList>().ok()),
@@ -581,6 +595,7 @@ impl D3d12Device {
                 event,
                 state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), garbage: Vec::new(), fence_value: 0 }),
                 scratch_pool: Mutex::new(crate::scratch::Pool::new()),
+                names_used: AtomicBool::new(false),
                 _driver_release: super::DriverRelease,
             })
         }

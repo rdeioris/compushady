@@ -248,6 +248,12 @@ impl CommandList {
         &self.label
     }
 
+    /// The name the backend's list has (tests: D3D12 private data; `None` elsewhere).
+    #[doc(hidden)]
+    pub fn debug_native_label(&self) -> Option<String> {
+        self.inner.debug_native_label()
+    }
+
     /// Record a deliberate validation error on `r` (tests, Vulkan only): the list cannot be
     /// submitted afterwards.
     #[doc(hidden)]

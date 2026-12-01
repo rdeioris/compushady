@@ -397,6 +397,11 @@ pub struct Blas {
 }
 
 impl Blas {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     /// Build (or update) in a one-operation list, and wait.
     pub fn build(&self, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
         Device::finish(self.device.one_shot(|l| l.build_blas(self, geometry, mode))?)

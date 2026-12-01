@@ -46,7 +46,7 @@ use windows::core::{IUnknown, Interface};
 use super::compute::{Bound, D3d12BindingVersion, D3d12Compute};
 use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
-use super::{D3d12Fence, ListPair, Logical, set_name};
+use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
@@ -878,7 +878,7 @@ impl CommandListImpl for D3d12CommandList {
             batches.push((prefix, segment.list));
         }
         let mut executed = 0;
-        let submitted = self.logical.submit_segments(batches, &mut executed);
+        let submitted = self.logical.submit_segments(batches, self.label.as_deref(), &mut executed);
         // Stamped even if the signal failed after executing: the GPU may read the tables.
         if executed != 0 {
             for v in self.versions.drain(..) {
@@ -913,12 +913,17 @@ impl CommandListImpl for D3d12CommandList {
         self.accel_scratch.held()
     }
 
+    fn debug_native_label(&self) -> Option<String> {
+        self.list.as_ref().and_then(|(_, list)| get_name(list))
+    }
+
     fn set_label(&mut self, label: &str) {
         // Every segment so far, and (in `split`) the ones to come.
         for (_, list) in self.done.iter().map(|s| &s.list).chain(self.list.as_ref()) {
             set_name(list, label);
         }
         self.label = Some(label.to_string());
+        self.logical.names_used.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State) -> Result<()> {
