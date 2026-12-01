@@ -112,7 +112,8 @@ const _: () = {
 impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
-        let inner = self.inner.create_command_list()?;
+        self.alive()?;
+        let inner = self.observe(self.inner.create_command_list())?;
         Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default() })
     }
 
@@ -129,6 +130,7 @@ impl Device {
         if !list.device.same(self) {
             return Err(Error::Value("the command list was created by another device".into()));
         }
+        self.alive()?;
         list.usable()?;
         if list.pass.is_some() {
             return Err(Error::Value("submit of a command list with an open render pass: call end_render first".into()));
@@ -141,7 +143,7 @@ impl Device {
         let fence = {
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
-            let fence = inner.submit(&resolved, fix.full)?;
+            let fence = self.lost.observe(inner.submit(&resolved, fix.full))?;
             state.commit(&tracker, fix.full);
             accel.commit();
             finish(&mut state);
@@ -153,7 +155,7 @@ impl Device {
         }
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
-        Ok(Fence::new(fence, kept, &self.waits))
+        Ok(Fence::new(fence, kept, &self.waits, &self.lost))
     }
 
     /// `submit` as a future.
@@ -236,6 +238,7 @@ impl CommandList {
 
     /// Fails once a backend error poisoned the list.
     fn usable(&self) -> Result<()> {
+        self.device.lost.check()?;
         if self.poisoned {
             return Err(Error::Backend(POISONED.into()));
         }
@@ -1136,6 +1139,8 @@ mod tests {
         submits: Vec<bool>,
         /// Fail the record call with this index.
         fail_record: Option<usize>,
+        /// Submits fail with a device loss.
+        lose_on_submit: bool,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1175,6 +1180,9 @@ mod tests {
             Ok(())
         }
         fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+            if self.0.lock().unwrap().lose_on_submit {
+                return Err(Error::DeviceLost { reason: "fake removal".into(), report: None });
+            }
             self.0.lock().unwrap().submits.push(full);
             Ok(Arc::new(SignaledFence))
         }
@@ -1286,7 +1294,7 @@ mod tests {
 
     fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
         let log = Arc::new(Mutex::new(Log { fail_record, ..Default::default() }));
-        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() })), log)
+        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() }), false), log)
     }
 
     fn buffer(device: &Device) -> Resource {
@@ -1650,5 +1658,38 @@ mod tests {
         assert_eq!(keys, [resource_key(t.backend_impl())]);
         list.end_render().unwrap();
         device.submit(list).unwrap();
+    }
+
+    fn lost_with(r: Result<()>, why: &str) -> bool {
+        matches!(r, Err(Error::DeviceLost { reason, report: None }) if reason == why)
+    }
+
+    #[test]
+    fn a_lost_device_refuses_every_later_call() {
+        let (device, _) = fake(None);
+        let b = buffer(&device);
+        let mut list = device.create_command_list().unwrap();
+        let fence = device.submit(device.create_command_list().unwrap()).unwrap();
+        assert!(!device.is_lost());
+        device.debug_lose("test hook");
+        assert!(device.is_lost());
+        assert!(lost_with(fence.wait(), "test hook"));
+        assert!(lost_with(list.barrier(&[&b]), "test hook"));
+        assert!(lost_with(device.create_command_list().map(|_| ()), "test hook"));
+        assert!(lost_with(device.create_buffer(BufferDesc { size: 16, ..Default::default() }).map(|_| ()), "test hook"));
+        assert!(lost_with(device.submit(list).map(|_| ()), "test hook"));
+        // The first reason stays.
+        device.debug_lose("another");
+        assert!(lost_with(device.create_command_list().map(|_| ()), "test hook"));
+    }
+
+    #[test]
+    fn a_loss_the_backend_reports_is_sticky() {
+        let (device, log) = fake(None);
+        log.lock().unwrap().lose_on_submit = true;
+        assert!(lost_with(device.submit(device.create_command_list().unwrap()).map(|_| ()), "fake removal"));
+        assert!(device.is_lost());
+        log.lock().unwrap().lose_on_submit = false;
+        assert!(lost_with(device.create_command_list().map(|_| ()), "fake removal"));
     }
 }

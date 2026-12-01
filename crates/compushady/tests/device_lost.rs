@@ -1,0 +1,72 @@
+//! Device loss through the test hook (spec 2026-11-28-timestamps-debugging-design §8 test 6).
+mod debug_common;
+
+use compushady::*;
+use debug_common::*;
+
+/// The hook's loss. The report is not checked here: `COMPUSHADY_BREADCRUMBS=1` in the
+/// environment gives every device one (review M-18).
+fn is_hook(e: &Error) -> bool {
+    matches!(e, Error::DeviceLost { reason, report: _ } if reason == "test hook")
+}
+
+#[test]
+fn the_hook_fails_every_later_call() {
+    for device in devices() {
+        let readback = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let src = device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&src, &readback, &CopyRegion::default()).unwrap();
+        let unsubmitted = device.create_command_list().unwrap();
+        let fence = device.submit(device.create_command_list().unwrap()).unwrap();
+        device.debug_lose("test hook");
+        let b = device.backend();
+        assert!(device.is_lost(), "{b:?}");
+        assert!(is_hook(&fence.wait().unwrap_err()), "{b:?} wait");
+        assert!(is_hook(&device.submit(list).unwrap_err()), "{b:?} submit");
+        assert!(is_hook(&device.create_buffer(BufferDesc { size: 16, ..Default::default() }).err().unwrap()), "{b:?} creation");
+        assert!(is_hook(&device.create_command_list().err().unwrap()), "{b:?} list");
+        assert!(is_hook(&readback.readback(0, 0).unwrap_err()), "{b:?} readback");
+        assert!(is_hook(&src.copy_to(&readback, &CopyRegion::default()).unwrap_err()), "{b:?} one-shot copy");
+        // Dropping objects of a lost device is safe.
+        drop((unsubmitted, readback, src, fence));
+        println!("{b:?}: lost as expected");
+    }
+}
+
+/// A wait in progress when the device is lost returns the loss (review M-4): about 50 ms of
+/// work, and the hook fires only once the waiter has started waiting.
+#[test]
+fn a_blocked_wait_returns_the_loss() {
+    for device in devices() {
+        let Some((c, _data)) = long_compute(&device, 1 << 20) else { return };
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..20 {
+            list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+        }
+        let fence = device.submit(list).unwrap();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let go = started.clone();
+        let waiter = std::thread::spawn(move || {
+            go.wait();
+            fence.wait()
+        });
+        started.wait();
+        device.debug_lose("test hook");
+        let r = waiter.join().unwrap();
+        assert!(is_hook(&r.unwrap_err()), "{:?}", device.backend());
+    }
+}
+
+/// Spec §6.1 "GpuFuture completion" (review I-2): awaiting a fence that is already done
+/// returns the loss.
+#[test]
+fn a_future_returns_the_loss() {
+    for device in devices() {
+        let fence = device.submit(device.create_command_list().unwrap()).unwrap();
+        fence.wait().unwrap();
+        device.debug_lose("test hook");
+        let r = block_on(fence.into_future());
+        assert!(is_hook(&r.unwrap_err()), "{:?}", device.backend());
+    }
+}

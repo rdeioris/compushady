@@ -733,7 +733,7 @@ impl Logical {
             Self::record(d, *cmd, f)?;
             let cmds = [*cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            d.queue_submit(self.queue, &submit, self.fence).map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))?;
+            d.queue_submit(self.queue, &submit, self.fence).map_err(submit_err)?;
             d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
             d.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
@@ -850,7 +850,7 @@ impl Logical {
             .push_next(&mut timeline_info)];
         if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
             inflight.free.push(cmd);
-            return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
+            return Err(submit_err(e));
         }
         inflight.value = value;
         inflight.sparse_wait = None;
@@ -946,7 +946,7 @@ impl Logical {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let r = unsafe {
                 d.queue_submit(self.queue, &submit, self.fence)
-                    .map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))
+                    .map_err(submit_err)
                     .and_then(|_| d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr))
                     .and_then(|_| d.reset_fences(&[self.fence]).map_err(vkerr))
             };
@@ -968,7 +968,7 @@ impl Logical {
             .push_next(&mut timeline_info)];
         if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
             inflight.lists_free.push(list);
-            return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
+            return Err(submit_err(e));
         }
         inflight.value = value;
         inflight.sparse_wait = None;
@@ -1051,7 +1051,7 @@ impl Logical {
         let semaphores = [t];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(|e| Error::Backend(format!("waiting for the GPU: {e}")))
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(|e| if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("waiting for the GPU: {e}")) })
     }
 
     /// vkQueueWaitIdle with the queue's external synchronization.
@@ -1155,7 +1155,15 @@ unsafe fn host_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
 }
 
 pub(crate) fn vkerr(e: vk::Result) -> Error {
+    if e == vk::Result::ERROR_DEVICE_LOST {
+        return Error::DeviceLost { reason: "VK_ERROR_DEVICE_LOST".into(), report: None };
+    }
     Error::Backend(format!("vulkan error: {e}"))
+}
+
+/// A failed vkQueueSubmit: the loss, or a backend error.
+fn submit_err(e: vk::Result) -> Error {
+    if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("unable to submit to Queue: {e}")) }
 }
 
 impl Drop for Logical {
@@ -1256,6 +1264,14 @@ impl DeviceImpl for VulkanDevice {
         match self.logical.get() {
             Some(Ok(l)) => l.framebuffers.lock().unwrap().len(),
             _ => 0,
+        }
+    }
+    fn lost_reason(&self) -> Option<String> {
+        let Some(Ok(l)) = self.logical.get() else { return None };
+        let t = l.timeline?;
+        match unsafe { l.device.get_semaphore_counter_value(t) } {
+            Err(vk::Result::ERROR_DEVICE_LOST) => Some("VK_ERROR_DEVICE_LOST".into()),
+            _ => None,
         }
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {

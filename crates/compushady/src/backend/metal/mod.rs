@@ -234,6 +234,8 @@ pub(crate) struct Gpu {
     /// Free acceleration structure scratch chunks, with the command buffer of their last list
     /// (`None`: never committed).
     pub scratch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
+    /// The first command buffer failure, also of command buffers nobody waits on (review M-6).
+    pub lost: Mutex<Option<String>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -302,10 +304,29 @@ impl super::FenceImpl for MetalFence {
     fn wait(&self) -> Result<()> {
         self.cb.waitUntilCompleted();
         if let Some(e) = self.cb.error() {
-            return Err(Error::Backend(format!("Metal command buffer failed: {}", e.localizedDescription())));
+            return Err(Error::DeviceLost { reason: command_buffer_error(&e), report: None });
         }
         Ok(())
     }
+}
+
+/// "MTLCommandBufferError <name> (<code>): <description>" (Q8).
+pub(crate) fn command_buffer_error(e: &objc2_foundation::NSError) -> String {
+    let code = e.code();
+    let name = match code {
+        1 => "Internal",
+        2 => "Timeout",
+        3 => "PageFault",
+        4 => "AccessRevoked",
+        7 => "NotPermitted",
+        8 => "OutOfMemory",
+        9 => "InvalidResource",
+        10 => "Memoryless",
+        11 => "DeviceRemoved",
+        12 => "StackOverflow",
+        _ => "Unknown",
+    };
+    format!("MTLCommandBufferError {name} ({code}): {}", e.localizedDescription())
 }
 
 pub struct MetalDevice {
@@ -337,11 +358,14 @@ impl MetalDevice {
         };
         let queue = device.newCommandQueue().expect("Metal command queue");
         let fence = device.newFence().expect("Metal fence");
-        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) }), info }
+        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()), scratch_pool: Mutex::new(crate::scratch::Pool::new()), lost: Mutex::new(None) }), info }
     }
 }
 
 impl DeviceImpl for MetalDevice {
+    fn lost_reason(&self) -> Option<String> {
+        self.gpu.lost.lock().unwrap().clone()
+    }
     /// A texture-to-texture blit has no plane options: it would copy both planes of a
     /// depth-stencil texture. Buffer copies take one plane (`DepthFromDepthStencil`,
     /// `StencilFromDepthStencil`).

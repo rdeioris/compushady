@@ -21,7 +21,7 @@ float4 ps() : SV_Target
 fn main() -> Result<()> {
     let backend = std::env::args().nth(1).and_then(|b| BackendKind::from_name(&b)).unwrap_or_else(BackendKind::platform_default);
     let debug = std::env::var("COMPUSHADY_DEBUG").is_ok_and(|v| v == "1");
-    let device = Device::pick_best(Device::discover_with(backend, BackendOptions { debug })?)?;
+    let device = Device::pick_best(Device::discover_with(backend, BackendOptions { debug, ..Default::default() })?)?;
     println!("{:?} on {}", device.backend(), device.info().name);
 
     let (width, height) = (256, 256);

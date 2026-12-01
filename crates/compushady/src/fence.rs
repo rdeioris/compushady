@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::backend::FenceImpl;
+use crate::lost::Lost;
 
 /// Completion of queued GPU work. Keeps the resources and pipelines it uses alive until it is
 /// dropped (dropping a pending fence does not cancel the work).
@@ -33,6 +34,8 @@ pub struct Fence {
     /// The device's recent waits.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     waits: Arc<WaitStats>,
+    /// The device's lost state: waits return the loss.
+    lost: Arc<Lost>,
 }
 
 impl std::fmt::Debug for Fence {
@@ -42,8 +45,8 @@ impl std::fmt::Debug for Fence {
 }
 
 impl Fence {
-    pub(crate) fn new(inner: Arc<dyn FenceImpl>, keep: Vec<Arc<dyn Any + Send + Sync>>, waits: &Arc<WaitStats>) -> Self {
-        Self { inner, _keep: Arc::new(keep), waits: waits.clone() }
+    pub(crate) fn new(inner: Arc<dyn FenceImpl>, keep: Vec<Arc<dyn Any + Send + Sync>>, waits: &Arc<WaitStats>, lost: &Arc<Lost>) -> Self {
+        Self { inner, _keep: Arc::new(keep), waits: waits.clone(), lost: lost.clone() }
     }
 
     /// Has the work completed? Never blocks.
@@ -67,6 +70,7 @@ impl Fence {
     /// Futures (`.await`) never poll: their waiter thread blocks. Apple platforms never poll
     /// unless `COMPUSHADY_WAIT_SPIN_US` asks for it (polling there was slower on a busy machine).
     pub fn wait(&self) -> Result<()> {
+        self.lost.check()?;
         // Browsers cannot block (nor read the time this way).
         #[cfg(not(target_arch = "wasm32"))]
         if !self.inner.is_done() {
@@ -79,16 +83,17 @@ impl Fence {
             }
             let result = self.inner.wait();
             self.waits.record(start.elapsed(), !done);
-            return result;
+            return self.lost.observe(result);
         }
         // Also when done: the backend reports a lost device.
-        self.inner.wait()
+        self.lost.observe(self.inner.wait())
     }
 
     /// `wait` without polling and without feeding the device's wait times (the futures'
     /// waiter thread: one thread for every pending future, which must not spin for them).
     fn wait_blocking(&self) -> Result<()> {
-        self.inner.wait()
+        self.lost.check()?;
+        self.lost.observe(self.inner.wait())
     }
 }
 
@@ -225,9 +230,12 @@ impl Future for GpuFuture {
             State::Done => Poll::Ready(Ok(())),
             State::Failed(e) => Poll::Ready(Err(e)),
             State::Pending(fence, slot) => {
+                if let Err(e) = fence.lost.check() {
+                    return Poll::Ready(Err(e));
+                }
                 if slot.is_none() {
                     if fence.is_done() {
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(fence.lost.observe(Ok(())));
                     }
                     // Backends that signal completion themselves (WebGPU) need no waiter thread.
                     if fence.inner.register_waker(cx.waker()) {
@@ -239,7 +247,7 @@ impl Future for GpuFuture {
                     Some(slot) => {
                         let mut s = slot.lock().unwrap();
                         if let Some(result) = s.result.take() {
-                            return Poll::Ready(result);
+                            return Poll::Ready(fence.lost.observe(result));
                         }
                         s.waker = Some(cx.waker().clone());
                         drop(s);

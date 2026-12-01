@@ -27,6 +27,19 @@ pub(crate) fn hr(prefix: &str) -> impl FnOnce(windows::core::Error) -> Error + '
     move |e| Error::Backend(format!("{prefix}: {e}"))
 }
 
+/// The DXGI name of a removed reason.
+pub(crate) fn removed_reason(e: &windows::core::Error) -> String {
+    let name = match e.code().0 as u32 {
+        0x887A0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887A0001 => "DXGI_ERROR_INVALID_CALL",
+        _ => return format!("{e}"),
+    };
+    name.to_string()
+}
+
 /// compushady formats use DXGI numbering, except R16_UNORM (historically 55). ETC2/EAC and
 /// ASTC have no DXGI format.
 pub(crate) fn dxgi_format(f: Format) -> Option<DXGI_FORMAT> {
@@ -302,7 +315,7 @@ impl Logical {
         s.fence_value += 1;
         let value = s.fence_value;
         *executed = value;
-        let signaled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(hr("unable to signal Fence"));
+        let signaled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)));
         s.pending.extend(used.into_iter().map(|(a, l)| (value, a, l)));
         signaled.map(|_| value)
     }
@@ -328,7 +341,7 @@ impl Logical {
         unsafe { self.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]) };
         s.fence_value += 1;
         let value = s.fence_value;
-        unsafe { self.queue.Signal(&self.fence, value) }.map_err(hr("unable to signal Fence"))?;
+        unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
         s.pending.push((value, allocator, list));
         Ok(value)
     }
@@ -381,13 +394,26 @@ impl Logical {
     pub fn wait_for(&self, value: u64) -> Result<()> {
         unsafe {
             if self.fence.GetCompletedValue() < value {
-                self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(hr("unable to wait for Fence"))?;
+                self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(|e| self.or_lost(hr("unable to wait for Fence")(e)))?;
             }
         }
-        if let Some(reason) = unsafe { self.device.GetDeviceRemovedReason() }.err() {
-            return Err(Error::Backend(format!("D3D12 device removed: {reason}")));
+        if let Some(e) = unsafe { self.device.GetDeviceRemovedReason() }.err() {
+            return Err(Error::DeviceLost { reason: removed_reason(&e), report: None });
         }
         Ok(())
+    }
+
+    /// `Some(reason)` once the device is removed.
+    pub(crate) fn removed(&self) -> Option<String> {
+        unsafe { self.device.GetDeviceRemovedReason() }.err().map(|e| removed_reason(&e))
+    }
+
+    /// `e`, or the loss when the device is removed.
+    pub(crate) fn or_lost(&self, e: Error) -> Error {
+        match self.removed() {
+            Some(reason) => Error::DeviceLost { reason, report: None },
+            None => e,
+        }
     }
 }
 
@@ -678,6 +704,10 @@ impl DeviceImpl for D3d12Device {
 
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?)?))
+    }
+
+    fn lost_reason(&self) -> Option<String> {
+        self.logical.get().and_then(|l| l.as_ref().ok()).and_then(|l| l.removed())
     }
 
     fn debug_messages(&self) -> Vec<String> {

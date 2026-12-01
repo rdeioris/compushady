@@ -230,6 +230,7 @@ impl Device {
     /// A graphics pipeline from a vertex and a pixel shader ([`Shader`](crate::Shader)s, compiled
     /// for this device, or precompiled blobs).
     pub fn create_rasterizer(&self, vs: &impl ShaderSource, ps: &impl ShaderSource, desc: RasterizerDesc<'_>) -> Result<Rasterizer> {
+        self.alive()?;
         if !self.capabilities().rasterizer {
             return Err(Error::Unsupported(format!("graphics pipelines (Rasterizer) on the {} backend", self.backend().name())));
         }
@@ -248,6 +249,7 @@ impl Device {
         ps: &dyn ShaderSource,
         desc: RasterizerDesc<'_>,
     ) -> Result<Rasterizer> {
+        self.alive()?;
         if !self.capabilities().mesh_shader {
             return Err(Error::Unsupported(format!("mesh shaders on the {} backend (or this device)", self.backend().name())));
         }
@@ -340,7 +342,7 @@ impl Device {
         let srv: Vec<_> = desc.srv.iter().map(|r| r.backend_impl().clone()).collect();
         let uav: Vec<_> = desc.uav.iter().map(|r| r.backend_impl().clone()).collect();
         let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
-        let inner = create(
+        let inner = self.observe(create(
             &blobs,
             &backend::RasterizerDescImpl {
                 rtv: &rtv,
@@ -350,7 +352,7 @@ impl Device {
                 ccw: desc.ccw,
                 state: &state,
             },
-        )?;
+        ))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
         Ok(Rasterizer {
             inner,
@@ -558,6 +560,7 @@ impl Rasterizer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.device.alive()?;
         crate::view::check_bindable(class, r)?;
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));

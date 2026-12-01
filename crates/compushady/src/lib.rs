@@ -27,6 +27,7 @@ mod accel;
 mod fence;
 mod heap;
 mod layout;
+mod lost;
 pub mod format;
 mod raster_state;
 mod rasterizer;
@@ -52,6 +53,7 @@ pub use error::{Error, Result};
 pub use fence::{Fence, GpuFuture};
 pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
+pub use lost::DeviceLostReport;
 pub use format::{Format, Plane, PlaneInfo};
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
@@ -72,6 +74,13 @@ pub struct Device {
     waits: Arc<fence::WaitStats>,
     /// `format_caps` answers, asked of the backend once per format.
     caps: Arc<Mutex<std::collections::HashMap<Format, FormatCaps>>>,
+    /// The sticky lost state, shared with its fences and objects.
+    pub(crate) lost: Arc<lost::Lost>,
+}
+
+/// `COMPUSHADY_BREADCRUMBS=1` turns breadcrumbs on whatever the options say.
+pub(crate) fn breadcrumbs_from_env() -> bool {
+    std::env::var("COMPUSHADY_BREADCRUMBS").is_ok_and(|v| v == "1")
 }
 
 /// The tracker key of a resource: the address of its backend object.
@@ -124,12 +133,37 @@ impl Device {
         Self::discover_with(kind, BackendOptions::default())
     }
 
-    pub fn discover_with(kind: BackendKind, options: BackendOptions) -> Result<Vec<Device>> {
-        Ok(backend::discover(kind, options)?.into_iter().map(Device::wrap).collect())
+    pub fn discover_with(kind: BackendKind, mut options: BackendOptions) -> Result<Vec<Device>> {
+        options.breadcrumbs |= breadcrumbs_from_env();
+        Ok(backend::discover(kind, options)?.into_iter().map(|d| Device::wrap(d, options.breadcrumbs)).collect())
     }
 
-    fn wrap(inner: Arc<dyn DeviceImpl>) -> Device {
-        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default() }
+    fn wrap(inner: Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Device {
+        let lost = lost::Lost::new(&inner, breadcrumbs);
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), lost }
+    }
+
+    /// The device was lost (spec §6.1): every later fallible call on it or its objects returns
+    /// [`Error::DeviceLost`]. Recovery means a new `Device`.
+    pub fn is_lost(&self) -> bool {
+        self.lost.is_lost()
+    }
+
+    /// `Err(DeviceLost)` once the device is lost.
+    pub(crate) fn alive(&self) -> Result<()> {
+        self.lost.check()
+    }
+
+    /// Mark the device lost with `reason`, as a backend would (tests).
+    #[doc(hidden)]
+    pub fn debug_lose(&self, reason: &str) {
+        let _ = self.lost.mark(reason.to_string());
+    }
+
+    /// A backend call's result through the lost state: a loss it reports becomes sticky
+    /// (creations, review M-5).
+    pub(crate) fn observe<T>(&self, r: Result<T>) -> Result<T> {
+        self.lost.observe(r)
     }
 
     /// What this device can do with `format` (spec §5): all false for unknown formats.
@@ -181,10 +215,11 @@ impl Device {
         Self::request_async_with(kind, BackendOptions::default()).await
     }
 
-    pub async fn request_async_with(kind: BackendKind, options: BackendOptions) -> Result<Device> {
+    pub async fn request_async_with(kind: BackendKind, mut options: BackendOptions) -> Result<Device> {
+        options.breadcrumbs |= breadcrumbs_from_env();
         #[cfg(feature = "wgpu")]
         if kind == BackendKind::Wgpu {
-            return Ok(Device::wrap(backend::wgpu::request(options).await?));
+            return Ok(Device::wrap(backend::wgpu::request(options).await?, options.breadcrumbs));
         }
         Self::pick_best(Self::discover_with(kind, options)?)
     }
@@ -240,7 +275,7 @@ impl Device {
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1` makes it (tests: Vulkan only).
     #[doc(hidden)]
     pub fn debug_render_pass_fallback(&self) -> Option<Device> {
-        self.inner.render_pass_fallback().map(Device::wrap)
+        self.inner.render_pass_fallback().map(|d| Device::wrap(d, self.lost.breadcrumbs))
     }
     /// Framebuffers in the render pass cache (tests: Vulkan only, 0 elsewhere).
     #[doc(hidden)]
@@ -249,10 +284,11 @@ impl Device {
     }
 
     pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {
+        self.alive()?;
         if size == 0 {
             return Err(Error::Heap("zero size heap".into()));
         }
-        Ok(Heap { inner: self.inner.create_heap(heap_type, size)? })
+        Ok(Heap { inner: self.observe(self.inner.create_heap(heap_type, size))? })
     }
 
     pub fn create_buffer(&self, desc: BufferDesc) -> Result<Buffer> {
@@ -261,6 +297,7 @@ impl Device {
 
     /// Create a buffer placed in `heap` at `offset` (or self-allocated with `None`).
     pub fn create_buffer_placed(&self, desc: BufferDesc, heap: Option<(&Heap, u64)>) -> Result<Buffer> {
+        self.alive()?;
         if desc.size == 0 {
             return Err(Error::Buffer("zero size buffer".into()));
         }
@@ -275,7 +312,7 @@ impl Device {
                 return Err(Error::Buffer("Unsupported heap type".into()));
             }
         }
-        Ok(self.new_resource(self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o)))?, heap.map(|(h, _)| h)))
+        Ok(self.new_resource(self.observe(self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h)))
     }
 
     pub fn create_texture(&self, desc: TextureDesc) -> Result<Texture> {
@@ -283,6 +320,7 @@ impl Device {
     }
 
     pub fn create_texture_placed(&self, desc: TextureDesc, heap: Option<(&Heap, u64)>) -> Result<Texture> {
+        self.alive()?;
         if desc.width == 0 {
             return Err(Error::Value("invalid width".into()));
         }
@@ -318,7 +356,7 @@ impl Device {
                 });
             }
         }
-        let texture = self.new_resource(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o)))?, heap.map(|(h, _)| h));
+        let texture = self.new_resource(self.observe(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h));
         if self.inner.needs_texture_init() {
             let mut list = self.create_command_list()?;
             list.init_texture(&texture)?;
@@ -328,13 +366,15 @@ impl Device {
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
+        self.alive()?;
         desc.validate()?;
-        Ok(Sampler { inner: self.inner.create_sampler(&desc)? })
+        Ok(Sampler { inner: self.observe(self.inner.create_sampler(&desc))? })
     }
 
     /// A compute pipeline. `shader` is a [`Shader`] (compiled for this device, cached) or a
     /// precompiled [`ShaderBlob`].
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
+        self.alive()?;
         heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
         let lists = binding_lists(|| shader.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         let desc = ComputeDesc { cbv: &lists.cbv, srv: &lists.srv, uav: &lists.uav, samplers: &lists.samplers, ..desc };
@@ -356,7 +396,7 @@ impl Device {
         let srv: Vec<_> = desc.srv.iter().map(|r| r.inner.clone()).collect();
         let uav: Vec<_> = desc.uav.iter().map(|r| r.inner.clone()).collect();
         let samplers: Vec<_> = desc.samplers.iter().map(|s| s.inner.clone()).collect();
-        let inner = self.inner.create_compute(
+        let inner = self.observe(self.inner.create_compute(
             shader,
             &backend::ComputeDescImpl {
                 cbv: &cbv,
@@ -367,7 +407,7 @@ impl Device {
                 bindless: desc.bindless,
                 heap: desc.heap.map(|h| &h.inner),
             },
-        )?;
+        ))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
         Ok(Compute {
             inner,
@@ -393,10 +433,11 @@ impl Device {
         window: raw_window_handle::RawWindowHandle,
         desc: SwapchainDesc,
     ) -> Result<Swapchain> {
+        self.alive()?;
         if desc.format.pixel_size().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
-        Ok(Swapchain { inner: unsafe { self.inner.create_swapchain(display, window, &desc)? }, device: self.clone() })
+        Ok(Swapchain { inner: self.observe(unsafe { self.inner.create_swapchain(display, window, &desc) })?, device: self.clone() })
     }
 }
 
@@ -436,7 +477,7 @@ impl Swapchain {
             },
             |state| state.set_common(key),
         )?;
-        self.inner.present(texture.inner.as_ref(), x, y)
+        self.device.lost.observe(self.inner.present(texture.inner.as_ref(), x, y))
     }
 }
 
@@ -527,6 +568,7 @@ impl Resource {
     /// back the up to 3 bytes around it in the same 4-byte words, as the CPU last wrote them: if
     /// the GPU wrote those bytes since, they are overwritten.
     pub fn upload(&self, data: &[u8], offset: u64) -> Result<()> {
+        self.device.alive()?;
         self.check_host_visible()?;
         if offset + data.len() as u64 > self.size() {
             return Err(Error::Value(format!(
@@ -542,6 +584,7 @@ impl Resource {
     /// block-compressed texture, `width`/`height` are in blocks and `bytes_per_pixel` is the
     /// block size (see [`plane_layout`](Self::plane_layout)).
     pub fn upload2d(&self, data: &[u8], pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<()> {
+        self.device.alive()?;
         self.check_host_visible()?;
         for (dst, range) in copy::layout_2d(data, pitch, width, height, bytes_per_pixel, self.size()) {
             let end = (dst + range.len() as u64).min(self.size());
@@ -555,6 +598,7 @@ impl Resource {
 
     /// Upload `data` split in `stride` sized elements, appending `filler` after each one.
     pub fn upload_chunked(&self, data: &[u8], stride: u32, filler: &[u8]) -> Result<()> {
+        self.device.alive()?;
         self.check_host_visible()?;
         if stride == 0 {
             return Err(Error::Value("invalid stride".into()));
@@ -577,6 +621,7 @@ impl Resource {
 
     /// Read `size` bytes at `offset` (`size == 0` reads up to the end).
     pub fn readback(&self, size: u64, offset: u64) -> Result<Vec<u8>> {
+        self.device.alive()?;
         self.check_host_visible()?;
         let size = if size == 0 { self.size().saturating_sub(offset) } else { size };
         if offset + size > self.size() {
@@ -585,12 +630,15 @@ impl Resource {
                 self.size()
             )));
         }
-        crate::backend::read_vec(self.inner.as_ref(), offset, size as usize)
+        let data = crate::backend::read_vec(self.inner.as_ref(), offset, size as usize)?;
+        self.device.lost.poll()?;
+        Ok(data)
     }
 
     /// `readback` as a future: it never blocks the calling thread, so it also works in browsers.
     pub fn readback_async(&self, size: u64, offset: u64) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send + 'static {
-        let pending = self.check_host_visible().and_then(|_| {
+        let lost = self.device.lost.clone();
+        let pending = self.device.alive().and_then(|_| self.check_host_visible()).and_then(|_| {
             let size = if size == 0 { self.size().saturating_sub(offset) } else { size };
             if offset + size > self.size() {
                 return Err(Error::Value(format!(
@@ -600,11 +648,16 @@ impl Resource {
             }
             Ok(self.inner.read_async(offset, size as usize))
         });
-        async move { pending?.await }
+        async move {
+            let data = pending?.await?;
+            lost.poll()?;
+            Ok(data)
+        }
     }
 
     /// Read into `out` (up to its length or the end of the resource).
     pub fn readback_into(&self, out: &mut [u8], offset: u64) -> Result<()> {
+        self.device.alive()?;
         self.check_host_visible()?;
         if offset > self.size() {
             return Err(Error::Value(format!(
@@ -613,13 +666,15 @@ impl Resource {
             )));
         }
         let n = (out.len() as u64).min(self.size() - offset) as usize;
-        self.inner.read(offset, &mut out[..n])
+        self.inner.read(offset, &mut out[..n])?;
+        self.device.lost.poll()
     }
 
     /// Read rows laid out with `pitch` bytes into a tightly packed vector. For a
     /// block-compressed texture, `width`/`height` are in blocks and `bytes_per_pixel` is the
     /// block size (see [`plane_layout`](Self::plane_layout)).
     pub fn readback2d(&self, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<Vec<u8>> {
+        self.device.alive()?;
         self.check_host_visible()?;
         if size_by_pitch(pitch as u64, width as u64, height as u64, 1, bytes_per_pixel as u64) > self.size() {
             return Err(Error::Value(format!(
@@ -637,6 +692,7 @@ impl Resource {
         }
         // SAFETY: the rows cover all `len` bytes and read_uninit wrote each of them.
         unsafe { out.set_len(len) };
+        self.device.lost.poll()?;
         Ok(out)
     }
 
@@ -707,6 +763,7 @@ impl Resource {
     /// compressed formats `width`/`height` passed to `upload2d`/`readback2d` are
     /// `blocks_wide`/`blocks_high` and `bytes_per_pixel` is `block_size`.
     pub fn plane_layout(&self, mip: u32, plane: Plane) -> Result<SubresourceLayout> {
+        self.device.alive()?;
         let t = self.info().texture.ok_or_else(|| Error::Value("plane layouts are of textures".into()))?;
         let mut l = layout::plane_layout(&t, mip, plane, self.inner.row_alignment())?;
         if mip == 0 && layout::is_legacy(t.format) {
@@ -721,6 +778,7 @@ impl Resource {
     /// family (with `mutable_format`), one plane. Views bind as SRV, UAV or render target;
     /// they cannot be copied, and a view of a view is an error.
     pub fn view(&self, desc: &ViewDesc) -> Result<Texture> {
+        self.device.alive()?;
         let t = self.info().texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
         if self.inner.is_view() {
             return Err(Error::Value("a view of a view: take views from the texture".into()));
@@ -749,6 +807,7 @@ impl Resource {
     /// Queue a [`bind_tiles`](Self::bind_tiles) without waiting: work submitted afterwards is
     /// ordered after it, the CPU is not blocked (stream tiles while rendering).
     pub fn bind_tiles_submit(&self, tiles: &[TileMapping<'_>]) -> Result<Fence> {
+        self.device.alive()?;
         if self.inner.is_view() {
             return Err(Error::Value("bind tiles of the texture, not of a view".into()));
         }
@@ -756,11 +815,11 @@ impl Resource {
             .iter()
             .map(|t| backend::TileMappingImpl { x: t.x, y: t.y, z: t.z, slice: t.slice, heap: t.heap.map(|(h, o)| (&h.inner, o)) })
             .collect();
-        let fence = self.inner.bind_tiles_submit(&mappings)?;
+        let fence = self.device.observe(self.inner.bind_tiles_submit(&mappings))?;
         self.mark_dirty();
         let mut keep: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
         keep.extend(tiles.iter().filter_map(|t| t.heap).map(|(h, _)| Arc::new(h.inner.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        Ok(Fence::new(fence, keep, &self.device.waits))
+        Ok(Fence::new(fence, keep, &self.device.waits, &self.device.lost))
     }
 
     /// `bind_tiles` as a future.
@@ -770,6 +829,7 @@ impl Resource {
 
     /// Map (or unmap with `None`) a tile of a sparse resource to heap memory.
     pub fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Heap, u64)>, slice: u32) -> Result<()> {
+        self.device.alive()?;
         self.inner.bind_tile(x, y, z, heap.map(|(h, o)| (&h.inner, o)), slice)?;
         self.mark_dirty();
         Ok(())
@@ -957,6 +1017,7 @@ impl Compute {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.device.alive()?;
         crate::view::check_bindable(class, r)?;
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));

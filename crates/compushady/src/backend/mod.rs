@@ -100,6 +100,12 @@ impl BackendKind {
 pub struct BackendOptions {
     /// Enable validation layers / debug messages.
     pub debug: bool,
+    /// Record breadcrumbs for device-lost reports (spec §6). Off by default;
+    /// `COMPUSHADY_BREADCRUMBS=1` also enables it. On D3D12 it turns DRED on for the process,
+    /// for devices whose logical device opens afterwards. D3D12 devices are singletons per
+    /// adapter: while another device on the same adapter is alive in the process, a new one is
+    /// that device, without DRED.
+    pub breadcrumbs: bool,
 }
 
 pub trait DeviceImpl: Send + Sync {
@@ -191,6 +197,11 @@ pub trait DeviceImpl: Send + Sync {
     /// Framebuffers in the render pass cache (tests: Vulkan only).
     fn framebuffer_count(&self) -> usize {
         0
+    }
+    /// Why the device is lost, if a cheap query can tell (readbacks ask it): D3D12's removed
+    /// reason, a failing Vulkan timeline query, wgpu's lost callback.
+    fn lost_reason(&self) -> Option<String> {
+        None
     }
 }
 

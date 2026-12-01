@@ -30,7 +30,7 @@ use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
 use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
-use super::{Gpu, MetalFence};
+use super::{Gpu, MetalFence, command_buffer_error};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
@@ -312,12 +312,19 @@ impl CommandListImpl for MetalCommandList {
         // for the fence the previous lists updated.
         self.close();
         let keep = std::mem::take(&mut self.keep);
-        if !keep.is_empty() {
-            let block = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                let _ = &keep;
-            });
-            unsafe { self.cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
-        }
+        // Always registered: a failure nobody waits on still marks the device lost (review M-6).
+        // A `Weak`, so the handler keeps no device alive.
+        let gpu = Arc::downgrade(&self.gpu);
+        let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let _ = &keep;
+            let cb = unsafe { cb.as_ref() };
+            if cb.status() == MTLCommandBufferStatus::Error
+                && let (Some(g), Some(e)) = (gpu.upgrade(), cb.error())
+            {
+                g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
+            }
+        });
+        unsafe { self.cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
         {
             let _guard = self.gpu.lock.lock().unwrap();
             self.cb.commit();

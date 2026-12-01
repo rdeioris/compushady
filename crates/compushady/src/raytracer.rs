@@ -100,6 +100,7 @@ impl Device {
     /// A ray tracing pipeline from a shader library (HLSL `lib_6_3` or later; a
     /// [`Shader`](crate::Shader) compiled for this device, or a precompiled blob).
     pub fn create_raytracer(&self, library: &impl ShaderSource, desc: RayTracerDesc<'_>) -> Result<RayTracer> {
+        self.alive()?;
         if !self.capabilities().raytracing_pipeline {
             return Err(Error::Unsupported(format!("ray tracing pipelines on {}", self.info().name)));
         }
@@ -141,7 +142,7 @@ impl Device {
         } else {
             self.pipeline_blob(library)?
         };
-        let inner = self.inner.create_raytracer(&library, &desc_impl)?;
+        let inner = self.observe(self.inner.create_raytracer(&library, &desc_impl))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
         Ok(RayTracer { inner, push_size: desc.push_size, bindings: Bindings::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
     }
@@ -206,6 +207,7 @@ impl RayTracer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.device.alive()?;
         crate::view::check_bindable(class, r)?;
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));

@@ -344,7 +344,7 @@ fn library_compile_options() {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
     let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
     for backend in BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)) {
-        let device = if debug { Device::discover_with(backend, BackendOptions { debug: true }).and_then(Device::pick_best) } else { Device::best(backend) };
+        let device = if debug { Device::discover_with(backend, BackendOptions { debug: true, ..Default::default() }).and_then(Device::pick_best) } else { Device::best(backend) };
         let Ok(device) = device else { continue };
         if !device.capabilities().raytracing_pipeline {
             println!("skipped: {} has no ray tracing pipelines", backend.name());

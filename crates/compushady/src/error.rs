@@ -35,6 +35,11 @@ pub enum Error {
     /// A backend/driver failure.
     #[error("{0}")]
     Backend(String),
+    /// The GPU device was lost (removed, hung, reset). Sticky: every later fallible call on the
+    /// device or its objects returns the same error. `report` is set when breadcrumbs were
+    /// enabled ([`BackendOptions::breadcrumbs`](crate::BackendOptions::breadcrumbs)).
+    #[error("device lost: {reason}")]
+    DeviceLost { reason: String, report: Option<Box<crate::DeviceLostReport>> },
     #[error("unknown backend: {0}")]
     UnknownBackend(String),
 }

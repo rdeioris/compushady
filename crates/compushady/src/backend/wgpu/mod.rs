@@ -150,7 +150,7 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         ..Default::default()
     };
     let (device, queue) = adapter.request_device(&desc).await.map_err(|e| format!("unable to create wgpu device: {e}"))?;
-    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()), last_poll: AtomicU64::new(0) });
+    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()), last_poll: AtomicU64::new(0), lost: Mutex::new(None) });
     let weak = Arc::downgrade(&gpu);
     gpu.device.on_uncaptured_error(Arc::new(move |e| {
         if let Some(g) = weak.upgrade() {
@@ -162,6 +162,10 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
     gpu.device.set_device_lost_callback(move |reason, message| {
         if let Some(g) = weak.upgrade() {
             g.errors.lock().unwrap().push(format!("device lost ({reason:?}): {message}"));
+            // `Destroyed` is the device being dropped or destroyed, not a loss (review M-21).
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                g.lost.lock().unwrap().get_or_insert_with(|| format!("{reason:?}: {message}"));
+            }
         }
     });
     Ok(gpu)
@@ -174,6 +178,8 @@ pub(crate) struct Gpu {
     pub errors: Mutex<Vec<String>>,
     /// When `poll_due` last allowed a non-blocking poll, in nanoseconds since `POLL_EPOCH`.
     last_poll: AtomicU64,
+    /// Set by the device-lost callback.
+    pub lost: Mutex<Option<String>>,
 }
 
 /// The origin of `Gpu::last_poll`.
@@ -195,10 +201,17 @@ impl Gpu {
         if WEB {
             return Ok(());
         }
-        self.device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
-            .map(|_| ())
-            .map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))
+        let r = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        self.check_lost()?;
+        r.map(|_| ()).map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))
+    }
+
+    /// `Err(DeviceLost)` once the device-lost callback ran.
+    fn check_lost(&self) -> Result<()> {
+        match self.lost.lock().unwrap().clone() {
+            Some(reason) => Err(Error::DeviceLost { reason, report: None }),
+            None => Ok(()),
+        }
     }
 
     /// Wait until the map whose callback sends to `rx` completes: it needs `after` (the last
@@ -292,7 +305,9 @@ impl Gpu {
 
     /// Submit the work recorded in `encoder` without waiting (recording errors surface here).
     fn submit(gpu: &Arc<Gpu>, encoder: wgpu::CommandEncoder) -> Result<Arc<dyn FenceImpl>> {
-        let index = gpu.checked(|| gpu.queue.submit([encoder.finish()]))?;
+        let index = gpu.checked(|| gpu.queue.submit([encoder.finish()]));
+        gpu.check_lost()?;
+        let index = index?;
         let state = Arc::new(Mutex::new(Signal::default()));
         let signal = state.clone();
         gpu.queue.on_submitted_work_done(move || signal.lock().unwrap().complete(Ok(())));
@@ -358,11 +373,9 @@ impl FenceImpl for WgpuFence {
                 Err(Error::Unsupported("blocking on GPU work in a browser: await the fence instead".into()))
             };
         }
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait { submission_index: Some(self.index.clone()), timeout: None })
-            .map(|_| ())
-            .map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))
+        let r = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(self.index.clone()), timeout: None });
+        self.gpu.check_lost()?;
+        r.map(|_| ()).map_err(|e| Error::Backend(format!("wgpu poll failed: {e}")))
     }
 }
 
@@ -1995,6 +2008,9 @@ impl DeviceImpl for WgpuDevice {
     }
     fn debug_messages(&self) -> Vec<String> {
         self.gpu().map(|g| std::mem::take(&mut *g.errors.lock().unwrap())).unwrap_or_default()
+    }
+    fn lost_reason(&self) -> Option<String> {
+        self.gpu.get()?.as_ref().ok()?.lost.lock().unwrap().clone()
     }
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::WgpuCommandList::new(self.gpu()?)))
