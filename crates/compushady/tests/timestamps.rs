@@ -247,6 +247,35 @@ fn many_timestamped_lists_in_flight() {
     }
 }
 
+/// Metal's sample pool is finite: once lists hold all of it, `write_timestamp` is an
+/// `Error::Value` that leaves the list usable, and the pool is whole again once they are gone.
+#[test]
+fn an_exhausted_metal_sample_pool_refuses_a_timestamp() {
+    for device in ts_devices() {
+        if device.backend() != BackendKind::Metal {
+            println!("skipped: {:?} (Metal only)", device.backend());
+            continue;
+        }
+        let q = device.create_timestamps(1).unwrap();
+        let mut held = Vec::new();
+        let refused = loop {
+            assert!(held.len() < 4096, "the pool never ran out");
+            let mut list = device.create_command_list().unwrap();
+            match list.write_timestamp(&q, 0) {
+                Ok(()) => held.push(list),
+                Err(e) => break (list, e),
+            }
+        };
+        let (mut list, e) = refused;
+        assert!(matches!(e, Error::Value(_)), "{e:?}");
+        println!("Metal: the sample pool holds {} lists", held.len());
+        drop(held);
+        list.write_timestamp(&q, 0).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        clean(&device);
+    }
+}
+
 /// A list with timestamps reports a loss from its own wait (review I-1: on Metal its fence is
 /// the trailing command buffer, which must not hide the list's own).
 #[test]
