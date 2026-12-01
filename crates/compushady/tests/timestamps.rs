@@ -22,8 +22,7 @@ fn ts_devices() -> Vec<Device> {
         .collect()
 }
 
-fn ticks(device: &Device, rb: &Buffer) -> Vec<u64> {
-    let _ = device;
+fn ticks(rb: &Buffer) -> Vec<u64> {
     rb.readback(0, 0).unwrap().chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
@@ -55,7 +54,7 @@ fn timestamps_measure_a_long_dispatch_and_an_empty_pass() {
         list.dispatch(&c, 64, 1, 1, &[]).unwrap();
         list.resolve_timestamps(&q, 0..6, &rb, 0).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        let t = ticks(&device, &rb);
+        let t = ticks(&rb);
         let b = device.backend();
         assert!(t[0] < t[1] && t[1] <= t[2] && t[2] <= t[3], "{b:?} not increasing: {t:?}");
         // Generous bounds: about 2 ms on a desktop GPU; a loaded or slow GPU stays far below 1 s.
@@ -90,7 +89,7 @@ fn resolve_rules() {
         list.write_timestamp(&q, 1).unwrap();
         list.resolve_timestamps(&q, 0..4, &rb, 0).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        let first = ticks(&device, &rb);
+        let first = ticks(&rb);
         assert_eq!((first[0], first[2], first[3]), (0, 0, 0), "never written: {first:?}");
         assert_ne!(first[1], 0);
         let mut list = device.create_command_list().unwrap();
@@ -101,7 +100,7 @@ fn resolve_rules() {
         let mut list = device.create_command_list().unwrap();
         list.resolve_timestamps(&q, 0..2, &rb, 16).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        let second = ticks(&device, &rb);
+        let second = ticks(&rb);
         assert!(second[3] > first[1], "{:?}: the rewrite resolves to the newer value: {first:?} then {second:?}", device.backend());
         assert_eq!(second[2], 0);
         let copied: Vec<u64> = words_of(&device, &gpu).chunks(2).map(|w| u64::from_le_bytes([w[0], w[1]].concat().try_into().unwrap())).collect();
@@ -130,9 +129,67 @@ fn a_resolve_is_ordered_before_later_reads_of_its_buffer() {
         list.resolve_timestamps(&q, 0..3, &gpu, 8).unwrap();
         list.copy(&gpu, &rb, &CopyRegion::default()).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        let t = ticks(&device, &rb);
+        let t = ticks(&rb);
         assert!(t[1] != 0 && t[1] < t[2], "{:?}: {t:?}", device.backend());
         assert_eq!(t[3], 0, "{:?}: {t:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §8 test 2: where timestamps fall on Apple silicon's encoder boundaries.
+#[test]
+fn metal_encoder_boundaries() {
+    for device in devices() {
+        if device.backend() != BackendKind::Metal {
+            println!("skipped: {:?} (Metal only)", device.backend());
+            continue;
+        }
+        // The M2 Pro samples at stage boundaries: a Metal device without timestamps is a failure here.
+        assert!(device.capabilities().timestamps, "Metal reports no timestamps");
+        let Some((c, _data)) = long_compute(&device, 4) else { return };
+        let q = device.create_timestamps(6).unwrap();
+        // Two dispatches with a timestamp between them: two encoders.
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        assert_eq!(list.debug_encoder_count(), 2);
+        device.submit(list).unwrap().wait().unwrap();
+        // A list of timestamps only: one blit encoder.
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        assert_eq!(list.debug_encoder_count(), 1);
+        device.submit(list).unwrap().wait().unwrap();
+        // A timestamp at the start of a list rides on the first encoder's start: no extra encoder.
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 2).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.write_timestamp(&q, 3).unwrap();
+        assert_eq!(list.debug_encoder_count(), 1);
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        list.resolve_timestamps(&q, 2..4, &rb, 0).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let t = ticks(&rb);
+        assert!(t.iter().all(|v| *v != 0 && *v != u64::MAX) && t[0] < t[1], "{t:?}");
+        // A timestamp after an encoder that something else closed (here a group boundary, Q6)
+        // takes that encoder's end (review I-5): two encoders, and the slot lies between the
+        // first dispatch's start and the second one's end.
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.push_group("closes the encoder");
+        list.write_timestamp(&q, 1).unwrap();
+        list.pop_group().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.write_timestamp(&q, 2).unwrap();
+        assert_eq!(list.debug_encoder_count(), 2);
+        let rb = device.create_buffer(BufferDesc { size: 24, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        list.resolve_timestamps(&q, 0..3, &rb, 0).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let t = ticks(&rb);
+        assert!(t.iter().all(|v| *v != 0 && *v != u64::MAX), "{t:?}");
+        assert!(t[0] < t[1] && t[1] <= t[2], "{t:?}");
         clean(&device);
     }
 }

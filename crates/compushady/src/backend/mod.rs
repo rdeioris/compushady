@@ -405,6 +405,10 @@ pub trait CommandListImpl: Send {
     fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
         Err(crate::Error::Unsupported("timestamps on this backend".into()))
     }
+    /// Metal encoders opened so far (tests); 0 elsewhere.
+    fn debug_encoder_count(&self) -> usize {
+        0
+    }
 }
 
 /// A backend's timestamp slots.

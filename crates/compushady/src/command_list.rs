@@ -542,6 +542,12 @@ impl CommandList {
         &mut self.timestamps[i]
     }
 
+    /// Metal encoders opened so far (tests); 0 elsewhere.
+    #[doc(hidden)]
+    pub fn debug_encoder_count(&self) -> usize {
+        self.inner.debug_encoder_count()
+    }
+
     /// Record a timestamp in slot `index`: when the work recorded before it has finished (and
     /// the work after it may start). Not inside a render pass. compushady adds no barrier for
     /// it; use them in pairs around passes (spec §3.1 "Precision").
