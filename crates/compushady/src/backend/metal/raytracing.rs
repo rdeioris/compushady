@@ -348,19 +348,42 @@ impl MetalAccel {
         Ok(PendingTlas { state: shared.clone(), blases, resident: list })
     }
 
-    /// Bind at `index` of a compute encoder, with the BLASes it references made resident: those
-    /// of the last build recorded earlier in this list, or else of the last submitted one.
-    pub(crate) fn bind(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
-        unsafe { enc.setAccelerationStructure_atBufferIndex(Some(&self.accel), index) };
-        let Some(shared) = &self.tlas else { return };
-        let resident = match residency.pending.iter().rev().find(|p| Arc::ptr_eq(&p.state, shared)) {
+    pub(super) fn is_tlas(&self) -> bool {
+        self.tlas.is_some()
+    }
+
+    /// The BLASes this TLAS references for work recorded now: those of the last build recorded
+    /// earlier in this list, or else of the last submitted one (none for a BLAS).
+    pub(super) fn resident(&self, residency: &Residency<'_>) -> Vec<Accel> {
+        let Some(shared) = &self.tlas else { return Vec::new() };
+        match residency.pending.iter().rev().find(|p| Arc::ptr_eq(&p.state, shared)) {
             Some(p) => p.resident.clone(),
             None => shared.lock().unwrap().resident.clone(),
-        };
-        for blas in &resident {
+        }
+    }
+
+    /// Bind at `index` of a compute encoder, with the BLASes it references made resident.
+    pub(crate) fn bind(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
+        unsafe { enc.setAccelerationStructure_atBufferIndex(Some(&self.accel), index) };
+        for blas in &self.resident(residency) {
             let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**blas);
             enc.useResource_usage(r, MTLResourceUsage::Read);
             // useResource does not retain: kept until the work completes.
+            residency.keep.push(r.retain());
+        }
+    }
+
+    /// Bind this TLAS at `index` of the vertex and fragment stages of a render encoder, with the
+    /// BLASes it references made resident for those stages (their references are only in the
+    /// TLAS). The rasterizer only takes TLASes (`check_slot`).
+    pub(super) fn bind_render(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
+        unsafe {
+            enc.setVertexAccelerationStructure_atBufferIndex(Some(&self.accel), index);
+            enc.setFragmentAccelerationStructure_atBufferIndex(Some(&self.accel), index);
+        }
+        for blas in &self.resident(residency) {
+            let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**blas);
+            enc.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
             residency.keep.push(r.retain());
         }
     }
