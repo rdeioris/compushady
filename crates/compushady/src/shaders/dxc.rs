@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use super::diagnostics::{SOURCE_NAME, normalize_include_path, parse_clang, shader_error};
+use super::options::{CompileOptions, Optimization, SpirvEnv};
 use crate::{Error, Result};
 
 #[repr(C)]
@@ -198,8 +199,68 @@ pub enum DxcOutput {
     SpirvInferredFormats,
 }
 
+/// The DXC arguments of `options`, appended after compushady's own in this fixed order (spec
+/// §4): defines, `-HV`, 16-bit types, optimisation, SPIR-V target, debug info, `-WX`, `-Zpr`,
+/// then the main file name (a positional argument). Empty for the defaults. `auto_env` is the
+/// SPIR-V target `compile_with_options` picked by itself, used when `options.spirv_env` is `None`.
+pub(crate) fn option_args(options: &CompileOptions, output: DxcOutput, auto_env: Option<SpirvEnv>) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    for (name, value) in &options.defines {
+        args.push("-D".into());
+        args.push(if value.is_empty() { name.clone() } else { format!("{name}={value}") });
+    }
+    if options.hlsl_version != 0 {
+        args.push("-HV".into());
+        args.push(options.hlsl_version.to_string());
+    }
+    if options.enable_16bit_types {
+        args.push("-enable-16bit-types".into());
+    }
+    match options.optimization {
+        Optimization::O0 => args.push("-O0".into()),
+        Optimization::O1 => args.push("-O1".into()),
+        Optimization::O2 => args.push("-O2".into()),
+        Optimization::O3 => {}
+    }
+    if output != DxcOutput::Dxil {
+        if let Some(env) = options.spirv_env {
+            args.push(format!("-fspv-target-env={}", env.dxc_name()));
+        }
+    }
+    if options.debug_info {
+        match output {
+            DxcOutput::Dxil => args.extend(["-Zi".to_string(), "-Qembed_debug".to_string()]),
+            DxcOutput::Spirv => {
+                args.push("-Zi".into());
+                if options.spirv_env.or(auto_env).is_some_and(SpirvEnv::has_extended_debug_info) {
+                    args.push("-fspv-debug=vulkan-with-source".into());
+                }
+            }
+            DxcOutput::SpirvInferredFormats => {}
+        }
+    }
+    if options.warnings_as_errors {
+        args.push("-WX".into());
+    }
+    if options.row_major {
+        args.push("-Zpr".into());
+    }
+    // With no name, no argument (spec §7), so `__FILE__` is DXC's "hlsl.hlsl" (user ruling 2026-11-29).
+    if let Some(name) = &options.name {
+        // A name starting with '-' would be read as an option; "./" keeps it a file, and
+        // diagnostics strip it again (`normalize_include_path`).
+        args.push(if name.starts_with('-') { format!("./{name}") } else { name.clone() });
+    }
+    args
+}
+
 /// Compile HLSL with DXC. `target` is a profile such as `cs_6_0`.
 pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str]) -> Result<Vec<u8>> {
+    compile_with_options(source, entry_point, target, output, extra_args, &CompileOptions::default())
+}
+
+/// [`compile`] with [`CompileOptions`].
+pub fn compile_with_options(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> Result<Vec<u8>> {
     // Newer-DXC flags: an older DXC that reports one as unknown gets it dropped and the
     // compile retried (the features they enable are then not available).
     let mut optional: Vec<&[&str]> = Vec::new();
@@ -226,13 +287,16 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     // VK_EXT_mesh_shader drivers (and SPIRV-Cross's Metal output) do not take.
     let mesh = output != DxcOutput::Dxil && (target.starts_with("ms_") || target.starts_with("as_"));
     let mut extra: Vec<&str> = extra_args.to_vec();
-    if (ray_query || mesh) && !extra.iter().any(|a| a.starts_with("-fspv-target-env")) {
+    // The automatic Vulkan 1.2 applies only when the caller chose no target (spec §3.2).
+    let auto = (ray_query || mesh) && options.spirv_env.is_none() && !extra.iter().any(|a| a.starts_with("-fspv-target-env"));
+    if auto {
         extra.push("-fspv-target-env=vulkan1.2");
     }
+    let tail = option_args(options, output, auto.then_some(SpirvEnv::Vulkan1_2));
     let extra_args = &extra[..];
     loop {
         let flags: Vec<&str> = optional.iter().flat_map(|f| f.iter().copied()).collect();
-        match compile_with(source, entry_point, target, output, extra_args, &flags) {
+        match compile_with(source, entry_point, target, output, extra_args, &flags, options, &tail) {
             Err(Error::Shader { message, diagnostics }) if message.starts_with("Unknown argument") => {
                 let before = optional.len();
                 optional.retain(|f| !message.contains(f[0]));
@@ -245,7 +309,8 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     }
 }
 
-fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str]) -> Result<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str], options: &CompileOptions, tail: &[String]) -> Result<Vec<u8>> {
     let dxc = load()?;
     unsafe {
         let mut compiler = std::ptr::null_mut();
@@ -276,6 +341,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         }
         args.extend(optional.iter().map(|s| s.to_string()));
         args.extend(extra_args.iter().map(|s| s.to_string()));
+        args.extend(tail.iter().cloned());
         let wide_args: Vec<Vec<WChar>> = args.iter().map(|a| wide(a)).collect();
         let arg_ptrs: Vec<*const WChar> = wide_args.iter().map(|a| a.as_ptr()).collect();
 
@@ -302,7 +368,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
             } else {
                 String::from_utf8_lossy(&blob_bytes(&Com(errors))).trim_end_matches('\0').to_string()
             };
-            let diagnostics = parse_clang(&message, &|f| dxc_file(f, false));
+            let diagnostics = parse_clang(&message, &|f| dxc_file(f, options.name.is_some()));
             return Err(shader_error(message, diagnostics));
         }
         let mut blob = std::ptr::null_mut();
@@ -348,4 +414,68 @@ unsafe fn validate_in_place(dxc: &Dxc, blob: &Com) {
 /// True when a DXC library can be loaded.
 pub fn available() -> bool {
     load().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shaders::{CompileOptions, Optimization, SpirvEnv};
+
+    #[test]
+    fn default_options_add_no_arguments() {
+        for output in [DxcOutput::Dxil, DxcOutput::Spirv, DxcOutput::SpirvInferredFormats] {
+            assert!(option_args(&CompileOptions::default(), output, None).is_empty());
+            assert!(option_args(&CompileOptions::default(), output, Some(SpirvEnv::Vulkan1_2)).is_empty());
+        }
+    }
+
+    #[test]
+    fn arguments_in_their_fixed_order() {
+        let o = CompileOptions::default()
+            .define("A", "1")
+            .define("B", "")
+            .name("passes/x.hlsl")
+            .hlsl_version(2018)
+            .enable_16bit_types()
+            .optimization(Optimization::O0)
+            .debug_info()
+            .warnings_as_errors()
+            .row_major()
+            .spirv_env(SpirvEnv::Vulkan1_3);
+        assert_eq!(
+            option_args(&o, DxcOutput::Spirv, None),
+            ["-D", "A=1", "-D", "B", "-HV", "2018", "-enable-16bit-types", "-O0", "-fspv-target-env=vulkan1.3", "-Zi", "-fspv-debug=vulkan-with-source", "-WX", "-Zpr", "passes/x.hlsl"]
+        );
+        assert_eq!(
+            option_args(&o, DxcOutput::Dxil, None),
+            ["-D", "A=1", "-D", "B", "-HV", "2018", "-enable-16bit-types", "-O0", "-Zi", "-Qembed_debug", "-WX", "-Zpr", "passes/x.hlsl"]
+        );
+        // MSL and GLSL come from this SPIR-V through SPIRV-Cross: no debug info.
+        assert_eq!(
+            option_args(&o, DxcOutput::SpirvInferredFormats, None),
+            ["-D", "A=1", "-D", "B", "-HV", "2018", "-enable-16bit-types", "-O0", "-fspv-target-env=vulkan1.3", "-WX", "-Zpr", "passes/x.hlsl"]
+        );
+    }
+
+    #[test]
+    fn names_that_look_like_options_stay_files() {
+        assert_eq!(option_args(&CompileOptions::default().name("-WX.hlsl"), DxcOutput::Dxil, None), ["./-WX.hlsl"]);
+    }
+
+    #[test]
+    fn spirv_debug_info_follows_the_target() {
+        let o = CompileOptions::default().debug_info();
+        assert_eq!(option_args(&o, DxcOutput::Spirv, None), ["-Zi"]);
+        assert_eq!(option_args(&o, DxcOutput::Spirv, Some(SpirvEnv::Vulkan1_2)), ["-Zi", "-fspv-debug=vulkan-with-source"]);
+        let explicit = o.clone().spirv_env(SpirvEnv::Vulkan1_1);
+        assert_eq!(option_args(&explicit, DxcOutput::Spirv, Some(SpirvEnv::Vulkan1_2)), ["-fspv-target-env=vulkan1.1", "-Zi"]);
+    }
+
+    #[test]
+    fn optimization_levels() {
+        for (level, flag) in [(Optimization::O0, Some("-O0")), (Optimization::O1, Some("-O1")), (Optimization::O2, Some("-O2")), (Optimization::O3, None)] {
+            let args = option_args(&CompileOptions::default().optimization(level), DxcOutput::Dxil, None);
+            assert_eq!(args.first().map(String::as_str), flag);
+        }
+    }
 }

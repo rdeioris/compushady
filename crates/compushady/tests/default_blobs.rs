@@ -39,5 +39,9 @@ fn default_blobs_are_unchanged() {
         }
         let expected = std::fs::read(fixture_path(file)).unwrap_or_else(|e| panic!("{t:?}: fixture {file}: {e}"));
         assert!(code == expected, "{t:?}: the blob differs from the pre-change fixture {file}");
+        let with = shaders::compile_hlsl_with(SHADER, "main", "cs_6_0", &shaders::CompileOptions::default(), t).unwrap().code;
+        assert!(with == expected, "{t:?}: compile_hlsl_with(default) differs from the pre-change fixture {file}");
+        let lazy = shaders::hlsl_with(SHADER, "main", "cs_6_0", shaders::CompileOptions::default()).compile(t).unwrap().code.clone();
+        assert!(lazy == expected, "{t:?}: hlsl_with(default) differs from the pre-change fixture {file}");
     }
 }

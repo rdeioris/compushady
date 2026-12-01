@@ -1,0 +1,160 @@
+//! Options of HLSL compiles (spec docs/superpowers/specs/2026-11-28-shader-compile-options-design.md §3.1).
+// Without DXC (the wasm build) the DXC-facing helpers (`dxc_name`, `is_default`, ...) are unused.
+#![cfg_attr(not(feature = "dxc"), allow(dead_code))]
+
+use std::sync::Arc;
+
+/// How DXC compiles an HLSL shader. The default reproduces compushady's compile without options:
+/// DXC gets no extra argument.
+#[derive(Clone, Default)]
+pub struct CompileOptions {
+    /// `-D NAME=VALUE`; an empty value is `-D NAME`.
+    pub defines: Vec<(String, String)>,
+    /// Resolves `#include`; `None` makes any `#include` a compile error, as before.
+    pub includes: Option<Arc<dyn IncludeResolver>>,
+    /// The main source's file name in diagnostics and `__FILE__`; includes resolve relative to
+    /// its directory. `None`: diagnostics say "<source>" (and DXC gets no name, as before, so
+    /// `__FILE__` is DXC's "hlsl.hlsl"; user ruling 2026-11-29). For `IncludeDir`, use a
+    /// relative name: an absolute one makes DXC ask for absolute include paths, which
+    /// `IncludeDir` refuses.
+    pub name: Option<String>,
+    /// `-HV`; 0 = DXC's default (2021).
+    pub hlsl_version: u32,
+    /// `-enable-16bit-types` (shader model 6.2+); see `Capabilities::shader_16bit`.
+    pub enable_16bit_types: bool,
+    /// `-O0`..`-O3`; default O3 (DXC's default).
+    pub optimization: Optimization,
+    /// DXIL: `-Zi -Qembed_debug`; SPIR-V: `-Zi`, plus `-fspv-debug=vulkan-with-source` when the
+    /// SPIR-V target is Vulkan 1.2 or later. MSL and GLSL output carry none. The extended SPIR-V
+    /// debug info uses SPV_KHR_non_semantic_info, which the Vulkan backend doesn't enable: it is
+    /// meant for capture tools, and validation layers may flag such pipelines.
+    pub debug_info: bool,
+    /// `-WX`.
+    pub warnings_as_errors: bool,
+    /// `-Zpr` (row-major matrices by default; DXC's default is column-major).
+    pub row_major: bool,
+    /// `-fspv-target-env`; `None` keeps compushady's choice (DXC's default, or Vulkan 1.2 for ray
+    /// queries, ray tracing libraries and mesh shaders).
+    pub spirv_env: Option<SpirvEnv>,
+}
+
+impl std::fmt::Debug for CompileOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompileOptions")
+            .field("defines", &self.defines)
+            .field("includes", &self.includes.as_ref().map(|_| "<resolver>"))
+            .field("name", &self.name)
+            .field("hlsl_version", &self.hlsl_version)
+            .field("enable_16bit_types", &self.enable_16bit_types)
+            .field("optimization", &self.optimization)
+            .field("debug_info", &self.debug_info)
+            .field("warnings_as_errors", &self.warnings_as_errors)
+            .field("row_major", &self.row_major)
+            .field("spirv_env", &self.spirv_env)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Optimization {
+    O0,
+    O1,
+    O2,
+    #[default]
+    O3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpirvEnv {
+    Vulkan1_1,
+    Vulkan1_2,
+    Vulkan1_3,
+}
+
+impl SpirvEnv {
+    pub(crate) fn dxc_name(self) -> &'static str {
+        match self {
+            Self::Vulkan1_1 => "vulkan1.1",
+            Self::Vulkan1_2 => "vulkan1.2",
+            Self::Vulkan1_3 => "vulkan1.3",
+        }
+    }
+
+    /// DXC needs Vulkan 1.2 for `-fspv-debug=vulkan-with-source` (spec §4).
+    pub(crate) fn has_extended_debug_info(self) -> bool {
+        !matches!(self, Self::Vulkan1_1)
+    }
+}
+
+/// Resolves `#include`s.
+pub trait IncludeResolver: Send + Sync {
+    /// The text of the file at `path`, or `None` if there is none. `path` is the name in the
+    /// `#include`, joined to the including file's directory by DXC and normalised by compushady
+    /// (forward slashes, no `./`, `..` collapsed); it is also the file name diagnostics use.
+    fn resolve(&self, path: &str) -> Option<String>;
+}
+
+impl<T: IncludeResolver + ?Sized> IncludeResolver for Arc<T> {
+    fn resolve(&self, path: &str) -> Option<String> {
+        (**self).resolve(path)
+    }
+}
+
+impl CompileOptions {
+    pub fn define(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.defines.push((name.into(), value.into()));
+        self
+    }
+    pub fn includes(mut self, resolver: impl IncludeResolver + 'static) -> Self {
+        self.includes = Some(Arc::new(resolver));
+        self
+    }
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+    pub fn hlsl_version(mut self, version: u32) -> Self {
+        self.hlsl_version = version;
+        self
+    }
+    pub fn enable_16bit_types(mut self) -> Self {
+        self.enable_16bit_types = true;
+        self
+    }
+    pub fn optimization(mut self, level: Optimization) -> Self {
+        self.optimization = level;
+        self
+    }
+    pub fn debug_info(mut self) -> Self {
+        self.debug_info = true;
+        self
+    }
+    pub fn warnings_as_errors(mut self) -> Self {
+        self.warnings_as_errors = true;
+        self
+    }
+    pub fn row_major(mut self) -> Self {
+        self.row_major = true;
+        self
+    }
+    pub fn spirv_env(mut self, env: SpirvEnv) -> Self {
+        self.spirv_env = Some(env);
+        self
+    }
+
+    /// Every field at its default: the compile is exactly the one without options.
+    // Task 4: unused until ray tracing library blobs carry the options; Task 4 removes this allow.
+    #[allow(dead_code)]
+    pub(crate) fn is_default(&self) -> bool {
+        self.defines.is_empty()
+            && self.includes.is_none()
+            && self.name.is_none()
+            && self.hlsl_version == 0
+            && !self.enable_16bit_types
+            && self.optimization == Optimization::O3
+            && !self.debug_info
+            && !self.warnings_as_errors
+            && !self.row_major
+            && self.spirv_env.is_none()
+    }
+}
