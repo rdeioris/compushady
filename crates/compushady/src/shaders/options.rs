@@ -2,7 +2,11 @@
 // Without DXC (the wasm build) the DXC-facing helpers (`dxc_name`, `is_default`, ...) are unused.
 #![cfg_attr(not(feature = "dxc"), allow(dead_code))]
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use super::diagnostics::normalize_include_path;
 
 /// How DXC compiles an HLSL shader. The default reproduces compushady's compile without options:
 /// DXC gets no extra argument.
@@ -156,5 +160,78 @@ impl CompileOptions {
             && !self.warnings_as_errors
             && !self.row_major
             && self.spirv_env.is_none()
+    }
+}
+
+/// Files under a directory on disk. A path that would leave the directory (`..` past the root,
+/// an absolute path or a drive) resolves to `None`.
+#[derive(Debug, Clone)]
+pub struct IncludeDir {
+    root: PathBuf,
+}
+
+impl IncludeDir {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+impl IncludeResolver for IncludeDir {
+    fn resolve(&self, path: &str) -> Option<String> {
+        let path = normalize_include_path(path);
+        if path.is_empty() || path.starts_with('/') || path.split('/').any(|p| p == ".." || p.contains(':')) {
+            return None;
+        }
+        std::fs::read_to_string(self.root.join(&path)).ok()
+    }
+}
+
+/// Files in memory, typically from `include_str!`. Paths are normalized like the ones DXC asks for.
+#[derive(Debug, Clone, Default)]
+pub struct IncludeMap {
+    files: HashMap<String, String>,
+}
+
+impl IncludeMap {
+    pub fn new<I: IntoIterator<Item = (S, T)>, S: Into<String>, T: Into<String>>(files: I) -> Self {
+        Self { files: files.into_iter().map(|(path, text)| (normalize_include_path(&path.into()), text.into())).collect() }
+    }
+}
+
+impl IncludeResolver for IncludeMap {
+    fn resolve(&self, path: &str) -> Option<String> {
+        self.files.get(&normalize_include_path(path)).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_map_normalizes_both_sides() {
+        let map = IncludeMap::new([("./lib\\a.hlsl", "A"), ("b.hlsl", "B")]);
+        assert_eq!(map.resolve("lib/a.hlsl").as_deref(), Some("A"));
+        assert_eq!(map.resolve(".\\lib/./x/../a.hlsl").as_deref(), Some("A"));
+        assert_eq!(map.resolve("b.hlsl").as_deref(), Some("B"));
+        assert_eq!(map.resolve("c.hlsl"), None);
+    }
+
+    #[test]
+    fn include_dir_stays_inside_its_root() {
+        let base = std::env::temp_dir().join(format!("compushady-includedir-unit-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib").join("a.hlsl"), "A").unwrap();
+        std::fs::write(base.join("outside.hlsl"), "OUT").unwrap();
+        let dir = IncludeDir::new(&root);
+        assert_eq!(dir.resolve("./lib/a.hlsl").as_deref(), Some("A"));
+        assert_eq!(dir.resolve("lib/../lib/a.hlsl").as_deref(), Some("A"));
+        assert_eq!(dir.resolve("../outside.hlsl"), None);
+        assert_eq!(dir.resolve("lib/../../outside.hlsl"), None);
+        let absolute = base.join("outside.hlsl").to_string_lossy().into_owned();
+        assert_eq!(dir.resolve(&absolute), None);
+        assert_eq!(dir.resolve("lib/missing.hlsl"), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

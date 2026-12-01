@@ -34,7 +34,7 @@ pub(crate) use diagnostics::{SOURCE_NAME, msl_error, normalize_include_path, sha
 #[cfg(feature = "naga")]
 pub(crate) use diagnostics::naga_diagnostic;
 mod options;
-pub use options::{CompileOptions, IncludeResolver, Optimization, SpirvEnv};
+pub use options::{CompileOptions, IncludeDir, IncludeMap, IncludeResolver, Optimization, SpirvEnv};
 pub use reflect::{Reflection, ResolvedBindings, ShaderBinding, reflect_spirv};
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;

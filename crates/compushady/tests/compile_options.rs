@@ -1,5 +1,5 @@
 //! HLSL compile options (spec docs/superpowers/specs/2026-11-28-shader-compile-options-design.md §6).
-use compushady::shaders::{CompileOptions, Optimization, SpirvEnv};
+use compushady::shaders::{CompileOptions, IncludeDir, IncludeMap, Optimization, SpirvEnv};
 use compushady::*;
 
 fn devices() -> Vec<Device> {
@@ -330,4 +330,106 @@ void main()
     assert!(shaders::reflect_hlsl_with(source, "main", "cs_6_0", &with).unwrap().get("extra").is_some());
     assert!(shaders::reflect_hlsl_with(source, "main", "cs_6_0", &CompileOptions::default()).unwrap().get("extra").is_none());
     assert!(shaders::hlsl_with(source, "main", "cs_6_0", with).reflect().unwrap().get("extra").is_some());
+}
+
+const INCLUDING: &str = "#include \"lib/a.hlsl\"
+RWStructuredBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = A() * 100 + B() * 10 + 1; }
+";
+const LIB_A: &str = "#include \"b.hlsl\"\nuint A() { return 2; }\n";
+const LIB_B: &str = "uint B() { return 3; }\n";
+
+/// Spec §6.2: `lib/a.hlsl` includes `b.hlsl`, which resolves next to it as `lib/b.hlsl`.
+#[test]
+fn include_map() {
+    if no_dxc() {
+        return;
+    }
+    let files = IncludeMap::new([("lib/a.hlsl", LIB_A), ("lib/b.hlsl", LIB_B)]);
+    for t in binary_types() {
+        shaders::compile_hlsl_with(INCLUDING, "main", "cs_6_0", &CompileOptions::default().includes(files.clone()), t).unwrap_or_else(|e| panic!("{t:?}: {e}"));
+    }
+    for device in devices() {
+        let shader = shaders::hlsl_with(INCLUDING, "main", "cs_6_0", CompileOptions::default().includes(files.clone()));
+        assert_eq!(run(&device, &shader, &[], 4)[0], 231, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §4: includes resolve relative to the main file's directory.
+#[test]
+fn includes_follow_the_name() {
+    if no_dxc() {
+        return;
+    }
+    let source = "#include \"common.hlsl\"
+RWStructuredBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = C(); }
+";
+    let options = CompileOptions::default().name("passes/lights.hlsl").includes(IncludeMap::new([("passes/common.hlsl", "uint C() { return 4; }\n")]));
+    for device in devices() {
+        assert_eq!(run(&device, &shaders::hlsl_with(source, "main", "cs_6_0", options.clone()), &[], 4)[0], 4, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §6.2: a missing include is reported at the including line of `lib/a.hlsl`.
+#[test]
+fn missing_include() {
+    if no_dxc() {
+        return;
+    }
+    let files = IncludeMap::new([("lib/a.hlsl", "uint A() { return 2; }\n#include \"missing.hlsl\"\n")]);
+    for t in binary_types() {
+        let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(INCLUDING, "main", "cs_6_0", &CompileOptions::default().includes(files.clone()), t));
+        let d = &diagnostics[0];
+        assert_eq!((d.file.as_deref(), d.line, d.severity), (Some("lib/a.hlsl"), 2, Severity::Error), "{t:?}: {message}");
+    }
+}
+
+/// Spec §6.4: an error inside an include also has a note for the include chain.
+#[test]
+fn include_chain_note() {
+    if no_dxc() {
+        return;
+    }
+    let source = "#include \"lib/bad.hlsl\"
+RWStructuredBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = Bad(); }
+";
+    let options = CompileOptions::default().name("main.hlsl").includes(IncludeMap::new([("lib/bad.hlsl", "uint Bad()\n{\n    return missing;\n}\n")]));
+    for t in binary_types() {
+        let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(source, "main", "cs_6_0", &options, t));
+        let d = &diagnostics[0];
+        assert_eq!((d.file.as_deref(), d.line, d.column, d.severity), (Some("lib/bad.hlsl"), 3, 12, Severity::Error), "{t:?}: {message}");
+        assert!(diagnostics.iter().any(|d| d.severity == Severity::Note && d.file.as_deref() == Some("main.hlsl") && d.line == 1), "{t:?}: {diagnostics:#?}");
+    }
+}
+
+/// Spec §6.3: files on disk, and `..` past the root resolving to nothing although the file exists.
+#[test]
+fn include_dir() {
+    if no_dxc() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("compushady-includedir-{}", std::process::id()));
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::write(root.join("lib").join("a.hlsl"), LIB_A).unwrap();
+    std::fs::write(root.join("lib").join("b.hlsl"), LIB_B).unwrap();
+    std::fs::write(base.join("outside.hlsl"), "uint A() { return 2; }\nuint B() { return 3; }\n").unwrap();
+    let options = CompileOptions::default().includes(IncludeDir::new(&root));
+    for device in devices() {
+        assert_eq!(run(&device, &shaders::hlsl_with(INCLUDING, "main", "cs_6_0", options.clone()), &[], 4)[0], 231, "{:?}", device.backend());
+        clean(&device);
+    }
+    let escaping = INCLUDING.replace("lib/a.hlsl", "../outside.hlsl");
+    for t in binary_types() {
+        let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(&escaping, "main", "cs_6_0", &options, t));
+        assert!(diagnostics[0].severity == Severity::Error && message.contains("outside.hlsl"), "{t:?}: {message}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

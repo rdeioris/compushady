@@ -2,17 +2,19 @@
 //!
 //! DXC is C++ and is not linked: the shared library is located at runtime
 //! (`COMPUSHADY_DXC_PATH`, next to the executable/Python package, or the system search path).
+//! `#include`s go through an `IDxcIncludeHandler` implemented in Rust over [`IncludeResolver`].
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::diagnostics::{SOURCE_NAME, normalize_include_path, parse_clang, shader_error};
-use super::options::{CompileOptions, Optimization, SpirvEnv};
+use super::options::{CompileOptions, IncludeResolver, Optimization, SpirvEnv};
 use crate::{Error, Result};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
 const CLSID_DXC_COMPILER: Guid = Guid(0x73e22d93, 0xe6ce, 0x47f3, [0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0]);
@@ -188,6 +190,160 @@ unsafe fn blob_bytes(blob: &Com) -> Vec<u8> {
     }
 }
 
+// ------------------------------------------------------------------------- include handler
+
+const IID_IUNKNOWN: Guid = Guid(0x0000_0000, 0x0000, 0x0000, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IDXC_INCLUDE_HANDLER: Guid = Guid(0x7f61fc7d, 0x950d, 0x467f, [0xb3, 0xe3, 0x3c, 0x02, 0xfb, 0x49, 0x18, 0x7c]);
+const CLSID_DXC_LIBRARY: Guid = Guid(0x6245d6af, 0x66e0, 0x48fd, [0x80, 0xb4, 0x4d, 0x27, 0x17, 0x96, 0x74, 0x8c]);
+const IID_IDXC_LIBRARY: Guid = Guid(0xe5204dc7, 0xd18c, 0x4c3c, [0xbd, 0xfb, 0x85, 0x16, 0x73, 0x98, 0x0f, 0xe7]);
+const S_OK: i32 = 0;
+const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+
+/// An `IDxcIncludeHandler` implemented in Rust, one per compile so concurrent compiles share
+/// nothing (spec §4). DXC sees a pointer to this struct as the COM object, so `vtable` stays the
+/// first field. The compile that creates it owns it (through [`OwnedHandler`]): the reference
+/// count never frees it.
+#[repr(C)]
+struct IncludeHandler {
+    vtable: *const usize,
+    refs: AtomicU32,
+    slots: Vec<usize>,
+    create: CreateInstance,
+    resolver: Option<Arc<dyn IncludeResolver>>,
+    /// Every file handed to DXC, by normalized path (first load only).
+    loaded: Mutex<Vec<(String, String)>>,
+}
+
+/// The compile's handle on its [`IncludeHandler`]. Dropping it frees the handler, unless DXC
+/// still holds a reference (it releases every one it takes before `Compile` returns): then the
+/// handler is leaked rather than freed under it.
+struct OwnedHandler(*mut IncludeHandler);
+
+impl OwnedHandler {
+    fn new(create: CreateInstance, resolver: Option<Arc<dyn IncludeResolver>>) -> Self {
+        let mut slots = vec![
+            handler_query_interface as *const () as usize,
+            handler_add_ref as *const () as usize,
+            handler_release as *const () as usize,
+        ];
+        // DXC builds whose IUnknown has a virtual destructor expect its two slots here.
+        while slots.len() < iunknown_slots() {
+            slots.push(handler_destructor as *const () as usize);
+        }
+        slots.push(handler_load_source as *const () as usize);
+        let mut handler = Box::new(IncludeHandler { vtable: std::ptr::null(), refs: AtomicU32::new(1), slots, create, resolver, loaded: Mutex::default() });
+        handler.vtable = handler.slots.as_ptr();
+        Self(Box::into_raw(handler))
+    }
+
+    fn as_com(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+
+    /// The files DXC loaded so far, taken out of the handler.
+    fn take_loaded(&self) -> Vec<(String, String)> {
+        let handler = unsafe { &*self.0 };
+        std::mem::take(&mut *handler.loaded.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for OwnedHandler {
+    fn drop(&mut self) {
+        unsafe {
+            if (*self.0).refs.load(Ordering::SeqCst) == 1 {
+                drop(Box::from_raw(self.0));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn handler_query_interface(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+    unsafe {
+        if out.is_null() {
+            return E_FAIL;
+        }
+        if !iid.is_null() && (*iid == IID_IUNKNOWN || *iid == IID_IDXC_INCLUDE_HANDLER) {
+            handler_add_ref(this);
+            *out = this;
+            S_OK
+        } else {
+            *out = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+}
+
+unsafe extern "system" fn handler_add_ref(this: *mut c_void) -> u32 {
+    unsafe { (*(this as *const IncludeHandler)).refs.fetch_add(1, Ordering::SeqCst) + 1 }
+}
+
+unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
+    unsafe { (*(this as *const IncludeHandler)).refs.fetch_sub(1, Ordering::SeqCst).saturating_sub(1) }
+}
+
+unsafe extern "system" fn handler_destructor(_this: *mut c_void) {}
+
+unsafe fn from_wide(p: *const WChar) -> String {
+    unsafe {
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let s = std::slice::from_raw_parts(p, n);
+        #[cfg(windows)]
+        {
+            String::from_utf16_lossy(s)
+        }
+        #[cfg(not(windows))]
+        {
+            s.iter().map(|&c| char::from_u32(c).unwrap_or('\u{fffd}')).collect()
+        }
+    }
+}
+
+/// `LoadSource`: normalise the path, ask the resolver, hand DXC the text as a UTF-8 blob.
+/// Without a resolver (or a file) it fails, which DXC reports as "file not found" at the `#include`.
+unsafe extern "system" fn handler_load_source(this: *mut c_void, filename: *const WChar, out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_FAIL;
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    // Nothing may unwind into DXC: a panic (in the resolver or here) is a failed load.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { load_source(&*(this as *const IncludeHandler), filename, out) })).unwrap_or(E_FAIL)
+}
+
+unsafe fn load_source(handler: &IncludeHandler, filename: *const WChar, out: *mut *mut c_void) -> i32 {
+    let Some(resolver) = handler.resolver.as_ref() else { return E_FAIL };
+    if filename.is_null() {
+        return E_FAIL;
+    }
+    let path = normalize_include_path(&unsafe { from_wide(filename) });
+    let Some(text) = resolver.resolve(&path) else { return E_FAIL };
+    let Ok(size) = u32::try_from(text.len()) else { return E_FAIL };
+    unsafe {
+        let mut library = std::ptr::null_mut();
+        if (handler.create)(&CLSID_DXC_LIBRARY, &IID_IDXC_LIBRARY, &mut library) < 0 || library.is_null() {
+            return E_FAIL;
+        }
+        let library = Com(library);
+        // IDxcLibrary: SetMalloc, CreateBlobFromBlob, CreateBlobFromFile,
+        // CreateBlobWithEncodingFromPinned, CreateBlobWithEncodingOnHeapCopy (copies the text).
+        type CreateBlob = unsafe extern "system" fn(*mut c_void, *const c_void, u32, u32, *mut *mut c_void) -> i32;
+        let create_blob: CreateBlob = library.method(iunknown_slots() + 4);
+        let mut blob = std::ptr::null_mut();
+        if create_blob(library.0, text.as_ptr() as *const c_void, size, 65001 /* CP_UTF8 */, &mut blob) < 0 || blob.is_null() {
+            return E_FAIL;
+        }
+        let mut loaded = handler.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if !loaded.iter().any(|(p, _)| *p == path) {
+            loaded.push((path, text));
+        }
+        *out = blob;
+    }
+    S_OK
+}
+
 /// What DXC should produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DxcOutput {
@@ -261,6 +417,12 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
 
 /// [`compile`] with [`CompileOptions`].
 pub fn compile_with_options(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> Result<Vec<u8>> {
+    compile_recording(source, entry_point, target, output, extra_args, options).map(|(code, _)| code)
+}
+
+/// As [`compile_with_options`], also returning every include file DXC loaded,
+/// `(normalized path, text)` (Metal ray tracing libraries keep them, see `rt_emulation`).
+pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> Result<(Vec<u8>, Vec<(String, String)>)> {
     // Newer-DXC flags: an older DXC that reports one as unknown gets it dropped and the
     // compile retried (the features they enable are then not available).
     let mut optional: Vec<&[&str]> = Vec::new();
@@ -310,7 +472,7 @@ pub fn compile_with_options(source: &str, entry_point: &str, target: &str, outpu
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str], options: &CompileOptions, tail: &[String]) -> Result<Vec<u8>> {
+fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &[&str], options: &CompileOptions, tail: &[String]) -> Result<(Vec<u8>, Vec<(String, String)>)> {
     let dxc = load()?;
     unsafe {
         let mut compiler = std::ptr::null_mut();
@@ -319,6 +481,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
             return Err(Error::Compiler(format!("unable to create DXC compiler instance ({hr:#x})")));
         }
         let compiler = Com(compiler);
+        let handler = OwnedHandler::new(dxc.create, options.includes.clone());
 
         let mut args: Vec<String> = if target.starts_with("lib_") {
             // Libraries export every [shader("...")] entry point.
@@ -349,7 +512,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
         type CompileFn = unsafe extern "system" fn(*mut c_void, *const DxcBuffer, *const *const WChar, u32, *mut c_void, *const Guid, *mut *mut c_void) -> i32;
         let compile: CompileFn = compiler.method(iunknown_slots());
         let mut result = std::ptr::null_mut();
-        let hr = compile(compiler.0, &buffer, arg_ptrs.as_ptr(), arg_ptrs.len() as u32, std::ptr::null_mut(), &IID_IDXC_RESULT, &mut result);
+        let hr = compile(compiler.0, &buffer, arg_ptrs.as_ptr(), arg_ptrs.len() as u32, handler.as_com(), &IID_IDXC_RESULT, &mut result);
         if hr < 0 || result.is_null() {
             return Err(Error::Compiler(format!("Unable to compile HLSL shader ({hr:#x})")));
         }
@@ -390,7 +553,7 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
                 if dxc.path.parent().is_some_and(|p| !p.as_os_str().is_empty()) { dxc.path.display().to_string() } else { format!("{} (found on the library search path)", dxc.path.display()) }
             )));
         }
-        Ok(code)
+        Ok((code, handler.take_loaded()))
     }
 }
 
@@ -476,6 +639,53 @@ mod tests {
         for (level, flag) in [(Optimization::O0, Some("-O0")), (Optimization::O1, Some("-O1")), (Optimization::O2, Some("-O2")), (Optimization::O3, None)] {
             let args = option_args(&CompileOptions::default().optimization(level), DxcOutput::Dxil, None);
             assert_eq!(args.first().map(String::as_str), flag);
+        }
+    }
+
+    const INCLUDING_TWICE: &str = "#include \"./lib/a.hlsl\"\n#include \"lib\\a.hlsl\"\nRWStructuredBuffer<uint> output : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { output[0] = A(); }\n";
+
+    /// `compile_recording` returns each loaded include once, by its normalized path.
+    #[test]
+    fn records_loaded_includes() {
+        if !available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let lib = "#ifndef A_HLSL\n#define A_HLSL\nuint A() { return 2; }\n#endif\n";
+        let options = CompileOptions::default().includes(crate::shaders::IncludeMap::new([("lib/a.hlsl", lib)]));
+        // DXIL only where D3D12 is (the tests' binary types): it needs the validator to sign it.
+        let outputs: &[DxcOutput] = if cfg!(windows) { &[DxcOutput::Spirv, DxcOutput::Dxil] } else { &[DxcOutput::Spirv] };
+        for &output in outputs {
+            let (code, loaded) = compile_recording(INCLUDING_TWICE, "main", "cs_6_0", output, &[], &options).unwrap();
+            assert!(!code.is_empty());
+            assert_eq!(loaded, [("lib/a.hlsl".to_string(), lib.to_string())], "{output:?}");
+        }
+        // Without includes nothing is recorded.
+        let (_, loaded) = compile_recording("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", DxcOutput::Spirv, &[], &CompileOptions::default()).unwrap();
+        assert!(loaded.is_empty());
+    }
+
+    struct Panicking;
+
+    impl IncludeResolver for Panicking {
+        fn resolve(&self, _path: &str) -> Option<String> {
+            panic!("a resolver panicking on purpose (test)")
+        }
+    }
+
+    /// A panicking resolver is a failed load: DXC reports the include as not found.
+    #[test]
+    fn panicking_resolver_is_a_missing_file() {
+        if !available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let options = CompileOptions::default().includes(Panicking);
+        match compile_with_options(INCLUDING_TWICE, "main", "cs_6_0", DxcOutput::Spirv, &[], &options) {
+            Err(Error::Shader { message, diagnostics }) => {
+                assert_eq!((diagnostics[0].file.as_deref(), diagnostics[0].line), (Some(SOURCE_NAME), 1), "{message}");
+            }
+            other => panic!("expected Error::Shader, got {:?}", other.map(|c| c.len())),
         }
     }
 }
