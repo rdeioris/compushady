@@ -16,6 +16,7 @@ mod rasterizer;
 mod raytracing;
 mod resource;
 mod swapchain;
+mod timestamps;
 
 pub use swapchain::create_metal_layer;
 
@@ -236,6 +237,15 @@ pub(crate) struct Gpu {
     pub scratch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
     /// The first command buffer failure, also of command buffers nobody waits on (review M-6).
     pub lost: Mutex<Option<String>>,
+    /// The timestamp counter set, when the device samples at stage boundaries.
+    pub timestamp_set: Option<Retained<ProtocolObject<dyn MTLCounterSet>>>,
+    /// CPU/GPU timestamp pairs for the tick period (Q18).
+    pub correlation: Mutex<timestamps::Correlation>,
+    /// 16 private bytes the encoders that only carry timestamps fill: Apple GPUs take no
+    /// samples on an empty blit encoder.
+    pub scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The compute pipeline that makes samples land before a resolve (`timestamps::flush_pipeline`).
+    pub sample_flush: Mutex<Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -358,7 +368,23 @@ impl MetalDevice {
         };
         let queue = device.newCommandQueue().expect("Metal command queue");
         let fence = device.newFence().expect("Metal fence");
-        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()), scratch_pool: Mutex::new(crate::scratch::Pool::new()), lost: Mutex::new(None) }), info }
+        let timestamp_set = timestamps::timestamp_set(&device);
+        let correlation = Mutex::new(timestamps::Correlation::new(&device));
+        let scratch = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate).expect("Metal timestamp scratch buffer");
+        let gpu = Gpu {
+            device,
+            queue,
+            lock: Mutex::new(()),
+            fence,
+            depth_states: Mutex::new(HashMap::new()),
+            scratch_pool: Mutex::new(crate::scratch::Pool::new()),
+            lost: Mutex::new(None),
+            timestamp_set,
+            correlation,
+            scratch,
+            sample_flush: Mutex::new(None),
+        };
+        Self { gpu: Arc::new(gpu), info }
     }
 }
 
@@ -384,7 +410,17 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: false }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some() }
+    }
+    fn timestamp_period_ns(&self) -> f64 {
+        if self.gpu.timestamp_set.is_none() {
+            return 0.0;
+        }
+        self.gpu.correlation.lock().unwrap().period(&self.gpu.device)
+    }
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
+        let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;
+        Ok(Arc::new(timestamps::MetalTimestamps { store }))
     }
     fn limits(&self) -> crate::Limits {
         // Apple7+ and Mac2 feature set tables, and the device's buffer and thread group sizes.

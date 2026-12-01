@@ -15,6 +15,7 @@ use objc2_metal::*;
 use super::{Gpu, mtl_format};
 use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
+use super::timestamps::Attachment;
 use super::compute::{BoundSlots, MetalBindingVersion, MetalSampler, Slots};
 use super::raytracing::MetalAccel;
 use super::resource::{MetalResource, is_untracked};
@@ -509,7 +510,8 @@ impl MetalRasterizer {
 
     /// Encode `op` in a render pass of its own on `cb`, over the pipeline's targets (a clear
     /// clears them, other operations keep their contents). With `fence`, the pass waits for it
-    /// before its first stage and updates it after its last. `label` names the encoder.
+    /// before its first stage and updates it after its last. `label` names the encoder; it
+    /// takes the timestamp `samples` of the list.
     pub(crate) fn encode_pass(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -519,6 +521,7 @@ impl MetalRasterizer {
         push: &[u8],
         fence: Option<&ProtocolObject<dyn MTLFence>>,
         label: Option<&str>,
+        samples: Option<&Attachment>,
     ) -> Result<()> {
         // Everything that can fail runs before the encoder exists.
         if self.rtv.is_empty() && self.dsv.is_none() {
@@ -579,6 +582,9 @@ impl MetalRasterizer {
             if let Some(layers) = layers {
                 rpd.setRenderTargetArrayLength(layers);
             }
+        }
+        if let Some(a) = samples {
+            super::command_list::sample_render(&rpd, a);
         }
         let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
         enc.setLabel(label.map(NSString::from_str).as_deref());

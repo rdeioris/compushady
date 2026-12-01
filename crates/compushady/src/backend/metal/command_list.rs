@@ -16,6 +16,11 @@
 //! - A render pass's encoder always waits for the fence when it opens (its draws are not known
 //!   yet) and updates it when the pass ends if a target, an index buffer or a draw of the pass
 //!   touched an untracked resource. Hazards inside a pass are refused by the core.
+//!
+//! Timestamps (spec Â§3.3, Q5) are samples at encoder boundaries: a timestamp takes the end of the
+//! encoder before it (every encoder after the list's first timestamp carries a speculative end
+//! sample), or the start of the next one when no encoder came before it since the last
+//! timestamp. Two timestamps with nothing between share one blit encoder that only carries them.
 
 use std::any::Any;
 use std::ptr::NonNull;
@@ -24,15 +29,16 @@ use std::sync::Arc;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::*;
 
 use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
 use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
+use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps};
 use super::{Gpu, MetalFence, command_buffer_error};
-use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
 use crate::{Error, Result};
@@ -69,6 +75,8 @@ struct Open {
     waited: bool,
     /// An operation in it touches an untracked resource: it updates the fence when it ends.
     touched: bool,
+    /// Its speculative end sample (buffer index, sample), once the list has seen a timestamp.
+    end_sample: Option<(usize, u32)>,
 }
 
 impl Open {
@@ -148,6 +156,12 @@ pub(crate) struct MetalCommandList {
     index: Option<IndexBinding>,
     /// The open debug groups, outermost first: encoders are labelled with the innermost.
     groups: Vec<String>,
+    /// The timestamp samples of the list.
+    samples: ListSamples,
+    /// Encoders opened so far (`debug_encoder_count`).
+    encoders: usize,
+    /// The end sample of the last encoder closed, while no encoder opened after it (review I-5).
+    last_end: Option<(usize, u32)>,
 }
 
 // The command buffer and encoders are used by one thread at a time (CommandList is not Sync).
@@ -172,46 +186,126 @@ impl MetalCommandList {
             in_pass: false,
             index: None,
             groups: Vec::new(),
+            samples: ListSamples::default(),
+            encoders: 0,
+            last_end: None,
         })
     }
 
-    /// End the open encoder (updating the fence if it touched untracked resources).
+    /// An encoder was just opened (compute, blit, accel, render, flush or carrier).
+    fn note_encoder(&mut self) {
+        self.encoders += 1;
+        self.last_end = None;
+    }
+
+    /// End the open encoder (updating the fence if it touched untracked resources), keeping its
+    /// end sample for a timestamp that follows (review I-5).
     fn close(&mut self) {
         if let Some(open) = self.open.take() {
+            self.last_end = open.end_sample;
             open.end(&self.gpu.fence);
         }
     }
 
-    /// Open an encoder of `kind`, waiting for the fence first when it will touch untracked resources.
+    /// Open an encoder of `kind`, waiting for the fence first when it will touch untracked
+    /// resources, with the samples the list's timestamps need.
     fn begin(&mut self, kind: Kind, touches: bool) -> Result<()> {
+        if kind == Kind::Render {
+            return Err(Error::Backend("render encoders open with a render pass".into()));
+        }
         let fence = &*self.gpu.fence;
+        let samples = self.samples.start_end(&self.gpu)?;
+        // A pass descriptor sampling at the encoder's start and end, or the plain encoder.
+        macro_rules! open {
+            ($descriptor:ty, $with:ident, $plain:expr) => {
+                match &samples {
+                    Some((a, _)) => {
+                        let d = <$descriptor>::new();
+                        let s = unsafe { d.sampleBufferAttachments().objectAtIndexedSubscript(0) };
+                        s.setSampleBuffer(Some(&a.buffer));
+                        unsafe {
+                            s.setStartOfEncoderSampleIndex(a.start);
+                            s.setEndOfEncoderSampleIndex(a.end);
+                        }
+                        self.cb.$with(&d)
+                    }
+                    None => $plain,
+                }
+            };
+        }
         let encoder = match kind {
             Kind::Compute => {
-                let e = self.cb.computeCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
+                let e = open!(MTLComputePassDescriptor, computeCommandEncoderWithDescriptor, self.cb.computeCommandEncoder())
+                    .ok_or_else(|| Error::Backend("unable to create a Metal compute encoder".into()))?;
                 if touches {
                     e.waitForFence(fence);
                 }
                 Encoder::Compute(e)
             }
             Kind::Blit => {
-                let e = self.cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
+                let e = open!(MTLBlitPassDescriptor, blitCommandEncoderWithDescriptor, self.cb.blitCommandEncoder()).ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()))?;
                 if touches {
                     e.waitForFence(fence);
                 }
                 Encoder::Blit(e)
             }
             Kind::Accel => {
-                let e = self.cb.accelerationStructureCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure encoder".into()))?;
+                // The descriptor variant returns the encoder itself.
+                let e = open!(MTLAccelerationStructurePassDescriptor, accelerationStructureCommandEncoderWithDescriptor, {
+                    self.cb.accelerationStructureCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure encoder".into()))?
+                });
                 if touches {
                     e.waitForFence(fence);
                 }
                 Encoder::Accel(e)
             }
-            Kind::Render => return Err(Error::Backend("render encoders open with a render pass".into())),
+            Kind::Render => unreachable!(),
         };
-        let open = Open { encoder, waited: touches, touched: false };
+        self.note_encoder();
+        let open = Open { encoder, waited: touches, touched: false, end_sample: samples.and_then(|(_, end)| end) };
         open.encoder().setLabel(self.encoder_label().as_deref());
         self.open = Some(open);
+        Ok(())
+    }
+
+    /// A blit encoder that only carries samples: the pending timestamp at its start, and its end
+    /// sample, returned. Apple GPUs sample no empty blit encoder: it fills 4 scratch bytes.
+    fn carrier(&mut self) -> Result<Option<(usize, u32)>> {
+        self.begin(Kind::Blit, false)?;
+        let mut open = self.open.take().expect("begin opened an encoder");
+        let Encoder::Blit(e) = &open.encoder else { unreachable!() };
+        e.fillBuffer_range_value(&self.gpu.scratch, NSRange::new(0, 4), 0);
+        let end = open.end_sample.take();
+        open.end(&self.gpu.fence);
+        Ok(end)
+    }
+
+    /// Resolve this list's mapped samples into their stores.
+    fn flush_samples(&mut self) -> Result<()> {
+        if !self.samples.has_mapped() {
+            return Ok(());
+        }
+        debug_assert!(self.samples.pending_start.is_none(), "a pending start needs its carrier first");
+        self.close();
+        // Apple GPUs write the samples of the last encoders late: a resolve right after them (or
+        // in the next command buffer) can read their old contents. A dispatch between them and
+        // the resolve makes them land first (task 6 spike). The dispatch itself samples nothing.
+        let pipeline = timestamps::flush_pipeline(&self.gpu)?;
+        let seen = std::mem::replace(&mut self.samples.seen, false);
+        let opened = self.begin(Kind::Compute, false);
+        self.samples.seen = seen;
+        opened?;
+        let Some(Open { encoder: Encoder::Compute(e), .. }) = &self.open else { unreachable!() };
+        e.setComputePipelineState(&pipeline);
+        let one = MTLSize { width: 1, height: 1, depth: 1 };
+        e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+        self.close();
+        // Through `begin`, so it is counted and its group numbers recorded (review I-4).
+        self.begin(Kind::Blit, false)?;
+        let Some(Open { encoder: Encoder::Blit(e), .. }) = &self.open else { unreachable!() };
+        let e = e.clone();
+        self.samples.resolve_mapped(&e);
+        self.close();
         Ok(())
     }
 
@@ -284,6 +378,23 @@ fn rasterizer(p: &dyn Any) -> Result<&MetalRasterizer> {
 
 fn resource(r: &dyn ResourceImpl) -> Result<&MetalResource> {
     r.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))
+}
+
+fn timestamps_of(q: &dyn TimestampsImpl) -> Result<&MetalTimestamps> {
+    q.as_any().downcast_ref::<MetalTimestamps>().ok_or_else(|| Error::Value("Expected metal timestamps".into()))
+}
+
+/// A render pass descriptor samples at the start of its vertex stage and the end of its
+/// fragment stage (a pass without draws samples both: task 6 spike).
+pub(crate) fn sample_render(rpd: &MTLRenderPassDescriptor, a: &Attachment) {
+    let s = unsafe { rpd.sampleBufferAttachments().objectAtIndexedSubscript(0) };
+    s.setSampleBuffer(Some(&a.buffer));
+    unsafe {
+        s.setStartOfVertexSampleIndex(a.start);
+        s.setEndOfVertexSampleIndex(timestamps::DONT_SAMPLE);
+        s.setStartOfFragmentSampleIndex(timestamps::DONT_SAMPLE);
+        s.setEndOfFragmentSampleIndex(a.end);
+    }
 }
 
 fn accel(r: &dyn ResourceImpl) -> Result<&MetalAccel> {
@@ -384,7 +495,12 @@ impl CommandListImpl for MetalCommandList {
         // Tracked resources need no fix-ups, and every encoder touching an untracked one waits
         // for the fence the previous lists updated.
         self.close();
-        let keep = std::mem::take(&mut self.keep);
+        // A timestamp at the end of the list: its encoder, then every sample into its store.
+        if self.samples.pending_start.is_some() {
+            self.carrier()?;
+        }
+        self.flush_samples()?;
+        let keep = (std::mem::take(&mut self.keep), self.samples.take_buffers());
         // Always registered: a failure nobody waits on still marks the device lost (review M-6).
         // A `Weak`, so the handler keeps no device alive.
         let gpu = Arc::downgrade(&self.gpu);
@@ -420,6 +536,56 @@ impl CommandListImpl for MetalCommandList {
 
     fn debug_scratch_bytes(&self) -> u64 {
         self.accel_scratch.held()
+    }
+
+    fn write_timestamp(&mut self, q: &dyn TimestampsImpl, index: u32) -> Result<()> {
+        let store = timestamps_of(q)?.store.clone();
+        self.samples.seen = true;
+        // A timestamp ends the current encoder (spec Â§3.3): the open encoder's speculative end
+        // sample, or the last closed encoder's, whatever closed it (review I-5).
+        self.close();
+        if let Some(end) = self.last_end.take() {
+            self.samples.map(store, index, end);
+            return Ok(());
+        }
+        if self.samples.pending_start.is_some() {
+            // Two timestamps with nothing between: one blit encoder carries both.
+            let end = self.carrier()?.ok_or_else(|| Error::Backend("the timestamp encoder has no end sample".into()))?;
+            self.samples.map(store, index, end);
+            return Ok(());
+        }
+        self.samples.pending_start = Some((store, index));
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn TimestampsImpl, runs: &[TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let store = timestamps_of(q)?.store.clone();
+        let dst_buf = resource(dst)?.buffer.clone().ok_or_else(|| Error::Value("resolve_timestamps writes into a Buffer".into()))?;
+        self.close();
+        // A pending start sample needs its encoder first; then every sample of this list so far.
+        if self.samples.pending_start.is_some() {
+            self.carrier()?;
+        }
+        self.flush_samples()?;
+        let touches = is_untracked(dst);
+        self.begin(Kind::Blit, touches)?;
+        let Some(open) = self.open.as_mut() else { unreachable!() };
+        open.touched |= touches;
+        let Encoder::Blit(e) = &open.encoder else { unreachable!() };
+        for run in runs {
+            let (at, size) = (run.offset as usize, 8 * (run.slots.end - run.slots.start) as usize);
+            if run.written {
+                unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&store, 8 * run.slots.start as usize, &dst_buf, at, size) };
+            } else {
+                e.fillBuffer_range_value(&dst_buf, NSRange::new(at, size), 0);
+            }
+        }
+        self.close();
+        Ok(())
+    }
+
+    fn debug_encoder_count(&self) -> usize {
+        self.encoders
     }
 }
 
@@ -637,7 +803,12 @@ impl MetalCommandList {
             self.barriers_emitted += 1;
         }
         self.close();
+        let samples = self.samples.start_end(&self.gpu)?;
+        if let Some((a, _)) = &samples {
+            sample_render(&rpd, a);
+        }
         let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+        self.note_encoder();
         // The pass's draws are not known yet: wait for the fence in case one touches an untracked
         // resource (cheap when it is already updated).
         let mut stages = MTLRenderStages::Vertex | MTLRenderStages::Fragment;
@@ -650,7 +821,7 @@ impl MetalCommandList {
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: w as usize, height: h as usize });
         enc.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, 0.0);
-        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches });
+        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches, end_sample: samples.and_then(|(_, end)| end) });
         self.in_pass = true;
         self.index = None;
         Ok(())
@@ -707,8 +878,13 @@ impl MetalCommandList {
             self.barriers_emitted += 1;
         }
         self.close();
+        let samples = self.samples.start_end(&self.gpu)?;
+        self.note_encoder();
         let fence = if touches { Some(&*self.gpu.fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str))
+        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), samples.as_ref().map(|(a, _)| a))?;
+        // `encode_pass` ended its encoder: a timestamp that follows takes its end.
+        self.last_end = samples.and_then(|(_, end)| end);
+        Ok(())
     }
 }
