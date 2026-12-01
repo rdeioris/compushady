@@ -536,10 +536,15 @@ fn depth_buffer_offsets() {
         let t = device.create_texture(TextureDesc::d2(4, 4, Format::D32_FLOAT)).unwrap();
         let rb = device.create_buffer(BufferDesc { size: t.size() + 1024, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
         assert!(value(t.copy_to(&rb, &CopyRegion { dst_offset: 2, ..Default::default() })), "{b:?}");
-        // D3D12 places footprints at multiples of 512, so it gets that offset instead.
-        let offset = if b == BackendKind::D3D12 { 512 } else { 4 };
         if !lacks(&device, Format::D32_FLOAT, |c| c.copy) {
-            t.copy_to(&rb, &CopyRegion { dst_offset: offset, ..Default::default() }).unwrap();
+            let r = t.copy_to(&rb, &CopyRegion { dst_offset: 4, ..Default::default() });
+            if b == BackendKind::D3D12 {
+                // D3D12 places footprints at multiples of 512: the core refuses the rest
+                assert!(matches!(r, Err(Error::Unsupported(_))), "{b:?}: {r:?}");
+                t.copy_to(&rb, &CopyRegion { dst_offset: 512, ..Default::default() }).unwrap();
+            } else {
+                r.unwrap();
+            }
         }
         clean(&device);
     }

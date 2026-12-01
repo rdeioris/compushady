@@ -538,6 +538,10 @@ impl DeviceImpl for D3d12Device {
     fn format_caps(&self, format: Format) -> FormatCaps {
         self.logical().map_or_else(|_| FormatCaps::default(), |logical| resource::format_caps(&logical, format))
     }
+    fn buffer_copy_offset_alignment(&self) -> u64 {
+        // CopyTextureRegion's placed footprints start at multiples of 512.
+        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::D3d12Sampler::new(desc)))
     }

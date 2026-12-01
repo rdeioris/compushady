@@ -778,7 +778,9 @@ impl D3d12Resource {
                         bottom: (src[1] + extent[1]).next_multiple_of(bh),
                         back: src[2] + extent[2],
                     };
-                    list.CopyTextureRegion(&to, at[0], at[1], at[2], &from, Some(&b));
+                    // Depth-stencil copies take no source box: the core keeps them to whole subresources.
+                    let depth = self.info.texture.is_some_and(|t| t.format.is_depth() || t.format.has_stencil());
+                    list.CopyTextureRegion(&to, at[0], at[1], at[2], &from, if depth { None } else { Some(&b) });
                 }
             }
         }
