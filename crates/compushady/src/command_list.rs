@@ -1184,6 +1184,21 @@ mod tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities { rasterizer: !self.log.lock().unwrap().no_rasterizer, bindless: true, ..Default::default() }
         }
+        fn limits(&self) -> crate::Limits {
+            crate::Limits {
+                max_texture_2d: 16384,
+                max_texture_array_layers: 2048,
+                max_buffer_size: 1 << 31,
+                max_structured_buffer_range: 1 << 31,
+                max_color_targets: 8,
+                max_color_target_bytes_per_sample: 64,
+                max_compute_workgroup_size_x: 1024,
+                max_compute_workgroups_per_dimension: 65535,
+                max_srv_per_stage: 128,
+                max_uav_per_stage: 64,
+                max_samplers_per_stage: 16,
+            }
+        }
         fn shader_binary_type(&self) -> ShaderBinaryType {
             ShaderBinaryType::Spirv
         }
