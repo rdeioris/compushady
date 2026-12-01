@@ -611,19 +611,19 @@ impl DeviceImpl for D3d12Device {
         }
         Ok(Arc::new(compute::D3d12Compute::new_raytracing(logical, library, desc)?))
     }
-    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_blas(&self, desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, geometry)?))
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, desc)?))
     }
-    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, max_instances)?))
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, desc)?))
     }
     unsafe fn create_swapchain(
         &self,

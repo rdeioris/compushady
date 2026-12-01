@@ -185,6 +185,7 @@ fn main() -> Result<()> {
         vertex_stride: 12,
         vertex_count: 8,
         indices: Some(&cube_indices),
+        index_offset: 0,
         index_count: 36,
     }])?;
 
@@ -196,6 +197,7 @@ fn main() -> Result<()> {
         vertex_stride: 12,
         vertex_count: 6,
         indices: None,
+        index_offset: 0,
         index_count: 0,
     }])?;
 

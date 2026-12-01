@@ -23,6 +23,7 @@ mod bindings;
 mod command_list;
 mod copy;
 mod error;
+mod accel;
 mod fence;
 mod heap;
 mod layout;
@@ -38,6 +39,7 @@ mod view;
 
 use std::sync::{Arc, Mutex, Weak};
 
+pub use accel::{AccelFlags, Blas, BlasDesc, BlasGeometry, BuildMode, BuildPreference, GeometryDesc, GeometryFlags, InstanceFlags, Tlas, TlasDesc, TlasInstance, VertexFormat};
 pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
 use bindings::{BindingTable, Bindings};
 pub use command_list::CommandList;
@@ -155,11 +157,11 @@ impl Device {
 
     /// A new resource: drop any state left at its address, and forget it once it is freed.
     ///
-    /// Only called by [`new_resource`](Self::new_resource) and [`new_blas`](Self::new_blas),
-    /// which take the backend object straight from its creation: tracking resets the state, so
-    /// it must come before any command list uses the object (creation-time lists such as
-    /// `init_texture` and `build_blas` take the core handle these return, never the bare
-    /// object), or the state that list committed would be wiped.
+    /// Only called by [`new_resource`](Self::new_resource) and
+    /// [`create_blas_with`](Self::create_blas_with), which take the backend object straight
+    /// from its creation: tracking resets the state, so it must come before any command list
+    /// uses the object (lists such as `init_texture` and `build_blas` take the core handle these
+    /// return, never the bare object), or the state that list committed would be wiped.
     fn track(&self, inner: &Arc<dyn ResourceImpl>) -> Arc<TrackGuard> {
         let key = resource_key(inner);
         self.state.lock().unwrap_or_else(|e| e.into_inner()).forget(key);
@@ -170,12 +172,6 @@ impl Device {
     fn new_resource(&self, inner: Arc<dyn ResourceImpl>, heap: Option<&Heap>) -> Resource {
         let tracked = Some(self.track(&inner));
         Resource { inner, _heap: heap.cloned(), device: self.clone(), _tracked: tracked }
-    }
-
-    /// The core handle of a BLAS just created: tracked first (see [`track`](Self::track)).
-    fn new_blas(&self, inner: Arc<dyn ResourceImpl>) -> Blas {
-        let tracked = self.track(&inner);
-        Blas { inner, device: self.clone(), _tracked: tracked }
     }
 
     /// Open the best device of a backend without blocking: the only way to get a device in a
@@ -436,120 +432,6 @@ impl Swapchain {
             |state| state.set_common(key),
         )?;
         self.inner.present(texture.inner.as_ref(), x, y)
-    }
-}
-
-/// Geometry of a [`Blas`]; buffers live in GPU memory (`HeapType::Default`).
-pub enum BlasGeometry<'a> {
-    /// Triangles: positions are 3 x f32 at the start of each `vertex_stride` bytes element;
-    /// `indices` (u32) are optional.
-    Triangles { vertices: &'a Buffer, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a Buffer>, index_count: u32 },
-    /// Procedural primitives: `count` boxes of 6 x f32 (min xyz, max xyz) every `stride` bytes.
-    /// Shaders intersect them themselves (`CANDIDATE_PROCEDURAL_PRIMITIVE` in a `RayQuery`).
-    Aabbs { aabbs: &'a Buffer, offset: u64, stride: u32, count: u32 },
-}
-
-/// The backend view of BLAS geometry.
-pub(crate) fn blas_geometry_impl<'a>(geometry: &[BlasGeometry<'a>]) -> Vec<backend::BlasGeometryImpl<'a>> {
-    geometry
-        .iter()
-        .map(|g| match *g {
-            BlasGeometry::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count } => backend::BlasGeometryImpl::Triangles {
-                vertices: vertices.inner.as_ref(),
-                vertex_offset,
-                vertex_stride,
-                vertex_count,
-                indices: indices.map(|i| i.inner.as_ref()),
-                index_count,
-            },
-            BlasGeometry::Aabbs { aabbs, offset, stride, count } => backend::BlasGeometryImpl::Aabbs { aabbs: aabbs.inner.as_ref(), offset, stride, count },
-        })
-        .collect()
-}
-
-/// Bottom level acceleration structure: geometry, built once.
-#[derive(Clone)]
-pub struct Blas {
-    inner: Arc<dyn ResourceImpl>,
-    device: Device,
-    _tracked: Arc<TrackGuard>,
-}
-
-/// An instance of a [`Blas`] in a [`Tlas`].
-#[derive(Clone)]
-pub struct TlasInstance<'a> {
-    pub blas: &'a Blas,
-    /// Row-major 3x4 object-to-world transform.
-    pub transform: [[f32; 4]; 3],
-    /// `InstanceID()` in shaders (24 bits).
-    pub id: u32,
-    /// Matched against the ray's instance mask.
-    pub mask: u8,
-    /// Offset of this instance's hit groups in a [`RayTracer`]'s `hit_groups` (24 bits;
-    /// ignored by inline ray queries).
-    pub hit_group: u32,
-}
-
-impl<'a> TlasInstance<'a> {
-    pub const IDENTITY: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-
-    pub fn new(blas: &'a Blas, transform: [[f32; 4]; 3], id: u32) -> Self {
-        Self { blas, transform, id, mask: 0xff, hit_group: 0 }
-    }
-}
-
-/// Top level acceleration structure: instances of BLASes, rebuilt with [`Tlas::build`] (every
-/// frame if things move). Bind it as an SRV ([`Tlas::resource`]) and trace with `RayQuery`.
-#[derive(Clone)]
-pub struct Tlas {
-    resource: Resource,
-    max_instances: u32,
-}
-
-impl Tlas {
-    pub fn max_instances(&self) -> u32 {
-        self.max_instances
-    }
-
-    /// The TLAS as a resource, to put in a compute pipeline's SRVs.
-    pub fn resource(&self) -> &Resource {
-        &self.resource
-    }
-
-    pub fn build(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
-        Device::finish(self.resource.device.one_shot(|l| l.build_tlas(self, instances))?)
-    }
-
-    /// Check `instances` and convert them for the backend (one-shot and command list builds).
-    pub(crate) fn instances_impl<'a>(&self, instances: &[TlasInstance<'a>]) -> Result<Vec<backend::TlasInstanceImpl<'a>>> {
-        if instances.len() as u32 > self.max_instances {
-            return Err(Error::Value(format!("{} instances, the TLAS holds at most {}", instances.len(), self.max_instances)));
-        }
-        Ok(instances
-            .iter()
-            .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, hit_group: i.hit_group & 0xff_ffff, opaque: false })
-            .collect())
-    }
-}
-
-impl Device {
-    pub fn create_blas(&self, geometry: &[BlasGeometry<'_>]) -> Result<Blas> {
-        if geometry.is_empty() {
-            return Err(Error::Value("a BLAS needs at least one geometry".into()));
-        }
-        // The BLAS is created unbuilt, and a list builds it.
-        let mut list = self.create_command_list()?;
-        let blas = self.new_blas(self.inner.create_blas(&blas_geometry_impl(geometry))?);
-        list.build_blas(&blas, geometry)?;
-        Device::finish(self.submit(list)?)?;
-        Ok(blas)
-    }
-
-    pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
-        if max_instances == 0 {
-            return Err(Error::Value("a TLAS needs room for at least one instance".into()));
-        }
-        Ok(Tlas { resource: self.new_resource(self.inner.create_tlas(max_instances)?, None), max_instances })
     }
 }
 

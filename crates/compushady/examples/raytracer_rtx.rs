@@ -108,7 +108,7 @@ impl Scene {
         let plain_buffer = gpu_buffer(device, &floats(&plain_vertices))?;
         let sphere_box = gpu_buffer(device, &floats(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]))?;
         let bulb_box = gpu_buffer(device, &floats(&[-1.25, -1.25, -1.25, 1.25, 1.25, 1.25]))?;
-        let triangles = |b, v: &[f32]| BlasGeometry::Triangles { vertices: b, vertex_offset: 0, vertex_stride: 12, vertex_count: (v.len() / 3) as u32, indices: None, index_count: 0 };
+        let triangles = |b, v: &[f32]| BlasGeometry::Triangles { vertices: b, vertex_offset: 0, vertex_stride: 12, vertex_count: (v.len() / 3) as u32, indices: None, index_offset: 0, index_count: 0 };
         let boxes = |b| BlasGeometry::Aabbs { aabbs: b, offset: 0, stride: 24, count: 1 };
         Ok(Self {
             disc: device.create_blas(&[triangles(&disc_buffer, &disc_vertices)])?,

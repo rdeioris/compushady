@@ -151,10 +151,10 @@ pub trait DeviceImpl: Send + Sync {
     fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing pipelines on the {} backend", self.backend().name())))
     }
-    fn create_blas(&self, _geometry: &[BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
-    fn create_tlas(&self, _max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
     /// # Safety
@@ -345,11 +345,12 @@ pub trait CommandListImpl: Send {
     }
 }
 
-/// Geometry of a bottom level acceleration structure (buffers in GPU memory).
+/// Geometry of a bottom level acceleration structure build (buffers in GPU memory). Formats and
+/// flags are the BLAS's: each backend keeps its `GeometryDesc`s from creation.
 pub enum BlasGeometryImpl<'a> {
-    /// `vertex_count` positions (3 x f32 at the start of each `vertex_stride` element), with an
-    /// optional u32 index buffer of `index_count` entries.
-    Triangles { vertices: &'a dyn ResourceImpl, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a dyn ResourceImpl>, index_count: u32 },
+    /// `vertex_count` positions every `vertex_stride` bytes, with an optional index buffer of
+    /// `index_count` entries from `index_offset` bytes.
+    Triangles { vertices: &'a dyn ResourceImpl, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a dyn ResourceImpl>, index_offset: u64, index_count: u32 },
     /// `count` axis aligned boxes (6 x f32: min xyz, max xyz) for procedural primitives.
     Aabbs { aabbs: &'a dyn ResourceImpl, offset: u64, stride: u32, count: u32 },
 }
@@ -364,8 +365,7 @@ pub struct TlasInstanceImpl<'a> {
     pub mask: u8,
     /// Hit group offset of the instance in a ray tracing pipeline's shader binding table.
     pub hit_group: u32,
-    /// Treat every geometry as opaque.
-    pub opaque: bool,
+    pub flags: crate::InstanceFlags,
 }
 
 pub trait SwapchainImpl: Send + Sync {

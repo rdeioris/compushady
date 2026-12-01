@@ -1269,7 +1269,7 @@ pub unsafe extern "C" fn compushady_device_create_blas_triangles(
         let i = if indices.is_null() { None } else { Some(&unsafe { obj(indices)? }.0) };
         let b = d
             .0
-            .create_blas(&[cs::BlasGeometry::Triangles { vertices: &v.0, vertex_offset, vertex_stride, vertex_count, indices: i, index_count }])
+            .create_blas(&[cs::BlasGeometry::Triangles { vertices: &v.0, vertex_offset, vertex_stride, vertex_count, indices: i, index_offset: 0, index_count }])
             .check()?;
         unsafe { out(blas, CompushadyBlas(b)) }
     })
@@ -2642,7 +2642,7 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas(
                 instance
             })
             .collect();
-        unsafe { with_list(list, |l| l.build_tlas(&t.0, &instances).check()) }
+        unsafe { with_list(list, |l| l.build_tlas(&t.0, &instances, cs::BuildMode::Build).check()) }
     })
 }
 

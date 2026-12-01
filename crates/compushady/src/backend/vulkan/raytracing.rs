@@ -1,7 +1,7 @@
 //! Vulkan acceleration structures for inline ray tracing (`VK_KHR_ray_query`), mirroring the
-//! D3D12 backend: a BLAS is built once from GPU buffers, a TLAS owns scratch memory and is
-//! rebuilt from scratch by every `build_tlas` (in a command list, from an instance buffer the
-//! list owns).
+//! D3D12 backend: a BLAS is built from GPU buffers by every `build_blas`, a TLAS owns scratch
+//! memory and is rebuilt from scratch by every `build_tlas` (in a command list, from an instance
+//! buffer the list owns).
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ use super::resource::VulkanResource;
 use super::{Logical, vkerr};
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
 use crate::types::{BufferDesc, HeapType};
-use crate::{Error, Result};
+use crate::{AccelFlags, BlasDesc, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
 /// A raw buffer with device-local or host-visible memory and a device address.
 pub(crate) struct RawBuffer {
@@ -116,46 +116,110 @@ fn scratch(logical: &Arc<Logical>, size: u64) -> Result<(RawBuffer, u64)> {
 /// The geometry of a BLAS build, its build ranges and its primitive counts.
 type BlasInputs = (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<vk::AccelerationStructureBuildRangeInfoKHR>, Vec<u32>);
 
-fn blas_inputs(logical: &Logical, geometry: &[BlasGeometryImpl<'_>]) -> Result<BlasInputs> {
-    let mut geometries = Vec::with_capacity(geometry.len());
-    let mut ranges = Vec::with_capacity(geometry.len());
-    let mut counts = Vec::with_capacity(geometry.len());
-    for g in geometry {
-        match *g {
-            BlasGeometryImpl::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count } => {
-                let v = as_buffer(vertices, "BLAS vertices")?;
-                let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                    .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, v)? + vertex_offset })
-                    .vertex_stride(vertex_stride as u64)
-                    .max_vertex(vertex_count.saturating_sub(1))
-                    .index_type(vk::IndexType::NONE_KHR);
-                let primitives = match indices {
-                    Some(i) => {
-                        let i = as_buffer(i, "BLAS indices")?;
-                        triangles = triangles.index_type(vk::IndexType::UINT32).index_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, i)? });
-                        index_count / 3
+fn vertex_format(f: VertexFormat) -> vk::Format {
+    match f {
+        VertexFormat::F32x3 => vk::Format::R32G32B32_SFLOAT,
+        VertexFormat::F16x4 => vk::Format::R16G16B16A16_SFLOAT,
+        VertexFormat::Snorm16x4 => vk::Format::R16G16B16A16_SNORM,
+    }
+}
+
+fn geometry_flags(f: GeometryFlags) -> vk::GeometryFlagsKHR {
+    let mut out = vk::GeometryFlagsKHR::empty();
+    if f.opaque {
+        out |= vk::GeometryFlagsKHR::OPAQUE;
+    }
+    if f.no_duplicate_any_hit {
+        out |= vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION;
+    }
+    out
+}
+
+pub(crate) fn build_flags(flags: AccelFlags) -> vk::BuildAccelerationStructureFlagsKHR {
+    let mut out = match flags.prefer {
+        BuildPreference::FastTrace => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+        BuildPreference::FastBuild => vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD,
+    };
+    if flags.allow_update {
+        out |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+    }
+    out
+}
+
+pub(crate) fn instance_flags(f: InstanceFlags) -> vk::GeometryInstanceFlagsKHR {
+    let mut out = vk::GeometryInstanceFlagsKHR::empty();
+    if f.no_cull {
+        out |= vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE;
+    }
+    // Q3: the same bit as D3D12's TRIANGLE_FRONT_COUNTERCLOCKWISE; test 4 checks they agree.
+    if f.front_ccw {
+        out |= vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING;
+    }
+    if f.force_opaque {
+        out |= vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE;
+    }
+    if f.force_non_opaque {
+        out |= vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE;
+    }
+    out
+}
+
+/// Geometries, ranges and primitive counts from the BLAS's descriptions. Sizing passes `None`:
+/// maximum counts and null addresses, which `vkGetAccelerationStructureBuildSizesKHR` ignores.
+/// A build passes its inputs.
+fn blas_inputs(logical: &Logical, descs: &[GeometryDesc], geometry: Option<&[BlasGeometryImpl<'_>]>) -> Result<BlasInputs> {
+    let mut geometries = Vec::with_capacity(descs.len());
+    let mut ranges = Vec::with_capacity(descs.len());
+    let mut counts = Vec::with_capacity(descs.len());
+    for (k, d) in descs.iter().enumerate() {
+        match (*d, geometry.map(|g| &g[k])) {
+            (GeometryDesc::Triangles { vertex_format: vf, max_vertices, index_format, max_indices, flags }, g) => {
+                let mut triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default().vertex_format(vertex_format(vf)).index_type(match index_format {
+                    Some(IndexFormat::U32) => vk::IndexType::UINT32,
+                    Some(IndexFormat::U16) => vk::IndexType::UINT16,
+                    None => vk::IndexType::NONE_KHR,
+                });
+                let (vertices, primitives, primitive_offset) = match g {
+                    Some(&BlasGeometryImpl::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_offset, index_count }) => {
+                        let v = as_buffer(vertices, "BLAS vertices")?;
+                        triangles = triangles.vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, v)? + vertex_offset }).vertex_stride(vertex_stride as u64);
+                        match indices {
+                            Some(i) => {
+                                let i = as_buffer(i, "BLAS indices")?;
+                                triangles = triangles.index_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, i)? });
+                                // primitiveOffset carries the index offset (spec §4.2); firstVertex stays 0.
+                                (vertex_count, index_count / 3, index_offset as u32)
+                            }
+                            None => (vertex_count, vertex_count / 3, 0),
+                        }
                     }
-                    None => vertex_count / 3,
+                    Some(_) => return Err(Error::Value("BLAS geometry kinds differ from the description".into())),
+                    None => (max_vertices, if index_format.is_some() { max_indices / 3 } else { max_vertices / 3 }, 0),
                 };
+                triangles = triangles.max_vertex(vertices.saturating_sub(1));
                 geometries.push(
                     vk::AccelerationStructureGeometryKHR::default()
                         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
                         .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
-                        .flags(vk::GeometryFlagsKHR::OPAQUE),
+                        .flags(geometry_flags(flags)),
                 );
-                ranges.push(vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitives));
+                ranges.push(vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitives).primitive_offset(primitive_offset));
                 counts.push(primitives);
             }
-            BlasGeometryImpl::Aabbs { aabbs, offset, stride, count } => {
-                let b = as_buffer(aabbs, "BLAS AABBs")?;
-                let data = vk::AccelerationStructureGeometryAabbsDataKHR::default()
-                    .data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, b)? + offset })
-                    .stride(stride as u64);
+            (GeometryDesc::Aabbs { max_count, flags }, g) => {
+                let (data, count) = match g {
+                    Some(&BlasGeometryImpl::Aabbs { aabbs, offset, stride, count }) => {
+                        let b = as_buffer(aabbs, "BLAS AABBs")?;
+                        (vk::AccelerationStructureGeometryAabbsDataKHR::default().data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, b)? + offset }).stride(stride as u64), count)
+                    }
+                    Some(_) => return Err(Error::Value("BLAS geometry kinds differ from the description".into())),
+                    None => (vk::AccelerationStructureGeometryAabbsDataKHR::default().stride(24), max_count),
+                };
                 geometries.push(
                     vk::AccelerationStructureGeometryKHR::default()
                         .geometry_type(vk::GeometryTypeKHR::AABBS)
-                        .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: data }),
+                        .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: data })
+                        .flags(geometry_flags(flags)),
                 );
                 ranges.push(vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count));
                 counts.push(count);
@@ -174,6 +238,9 @@ pub struct VulkanAccelerationStructure {
     tlas: Option<Arc<Mutex<TlasState>>>,
     /// Scratch bytes of the BLAS build (`record_build_blas`).
     blas_scratch: u64,
+    /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
+    descs: Vec<GeometryDesc>,
+    flags: AccelFlags,
 }
 
 struct TlasState {
@@ -211,13 +278,13 @@ impl VulkanAccelerationStructure {
         Ok((handle, address, storage))
     }
 
-    /// A BLAS for `geometry`, not built yet: a command list builds it (`record_build_blas`).
-    pub fn new_blas(logical: Arc<Logical>, geometry: &[BlasGeometryImpl<'_>]) -> Result<Self> {
+    /// A BLAS sized for `desc`, not built yet: a command list builds it (`record_build_blas`).
+    pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
         let accel = logical.accel.clone().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let (geometries, _, counts) = blas_inputs(&logical, geometry)?;
+        let (geometries, _, counts) = blas_inputs(&logical, desc.geometry, None)?;
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .flags(build_flags(desc.flags))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&geometries);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -234,21 +301,23 @@ impl VulkanAccelerationStructure {
             info: info(sizes.acceleration_structure_size),
             tlas: None,
             blas_scratch: sizes.build_scratch_size,
+            descs: desc.geometry.to_vec(),
+            flags: desc.flags,
         })
     }
 
-    /// Record the build of this BLAS from `geometry` (the geometry it was created for). Returns
+    /// Record the build of this BLAS from `geometry` (checked against its descriptions). Returns
     /// the scratch buffer, to keep until the work completes.
     pub fn record_build_blas(&self, cmd: vk::CommandBuffer, geometry: &[BlasGeometryImpl<'_>]) -> Result<RawBuffer> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
         let accel = self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let (geometries, ranges, _) = blas_inputs(&self.logical, geometry)?;
+        let (geometries, ranges, _) = blas_inputs(&self.logical, &self.descs, Some(geometry))?;
         let (scratch, scratch_address) = scratch(&self.logical, self.blas_scratch)?;
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .flags(build_flags(self.flags))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&geometries)
             .dst_acceleration_structure(self.handle)
@@ -257,13 +326,14 @@ impl VulkanAccelerationStructure {
         Ok(scratch)
     }
 
-    pub fn new_tlas(logical: Arc<Logical>, max: u32) -> Result<Self> {
+    pub fn new_tlas(logical: Arc<Logical>, desc: &TlasDesc) -> Result<Self> {
         let accel = logical.accel.clone().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+        let max = desc.max_instances;
         // Build sizes do not depend on where the instances are.
         let geometry = [instances_geometry(0)];
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .flags(build_flags(desc.flags))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&geometry);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -278,6 +348,8 @@ impl VulkanAccelerationStructure {
             info: info(sizes.acceleration_structure_size),
             tlas: Some(Arc::new(Mutex::new(TlasState { scratch, scratch_address, max, blases: Vec::new() }))),
             blas_scratch: 0,
+            descs: Vec::new(),
+            flags: desc.flags,
         })
     }
 
@@ -304,7 +376,7 @@ impl VulkanAccelerationStructure {
             for r in 0..3 {
                 matrix[r * 4..r * 4 + 4].copy_from_slice(&inst.transform[r]);
             }
-            let flags = if inst.opaque { vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE } else { vk::GeometryInstanceFlagsKHR::empty() };
+            let flags = instance_flags(inst.flags);
             descs.push(vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix },
                 instance_custom_index_and_mask: vk::Packed24_8::new(inst.id & 0x00ff_ffff, inst.mask),
@@ -320,7 +392,7 @@ impl VulkanAccelerationStructure {
         let geometry = [instances_geometry(upload.address)];
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .flags(build_flags(self.flags))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(&geometry)
             .dst_acceleration_structure(self.handle)

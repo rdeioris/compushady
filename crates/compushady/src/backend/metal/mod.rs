@@ -403,17 +403,17 @@ impl DeviceImpl for MetalDevice {
     fn create_raytracer(&self, library: &ShaderBlob, desc: &super::RayTracerDescImpl<'_>) -> Result<Arc<dyn super::RayTracerImpl>> {
         Ok(Arc::new(compute::MetalRayTracer::new(self.gpu.clone(), library, &desc.bindings)?))
     }
-    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_blas(&self, desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         if !self.gpu.device.supportsRaytracing() {
             return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
         }
-        Ok(Arc::new(raytracing::MetalAccel::new_blas(self.gpu.clone(), geometry)?))
+        Ok(Arc::new(raytracing::MetalAccel::new_blas(self.gpu.clone(), desc)?))
     }
-    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         if !self.gpu.device.supportsRaytracing() {
             return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
         }
-        Ok(Arc::new(raytracing::MetalAccel::new_tlas(self.gpu.clone(), max_instances)?))
+        Ok(Arc::new(raytracing::MetalAccel::new_tlas(self.gpu.clone(), desc)?))
     }
     unsafe fn create_swapchain(
         &self,

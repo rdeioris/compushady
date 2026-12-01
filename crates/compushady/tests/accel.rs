@@ -1,0 +1,312 @@
+//! Acceleration structures on command lists (spec 2026-11-28-ray-tracing-design §7).
+mod accel_common;
+
+use accel_common::*;
+use compushady::*;
+
+/// One ray per thread, straight down from (x, 10, z) of `origins[i]`. Writes t (or -1), the
+/// primitive index, the instance id and the committed front face (1 or 0). `CULL` is the ray
+/// flag; with `ODD` only odd non-opaque candidates are committed.
+const QUERY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+StructuredBuffer<float2> origins : register(t1);
+RWStructuredBuffer<float4> result : register(u0);
+
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RayDesc ray;
+    ray.Origin = float3(origins[id.x].x, 10, origins[id.x].y);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, CULL, 0xff, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && (ODD == 0 || (q.CandidatePrimitiveIndex() & 1) == 1))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        result[id.x] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), q.CommittedInstanceID(), q.CommittedTriangleFrontFace() ? 1 : 0);
+    else
+        result[id.x] = float4(-1, -1, -1, -1);
+}
+"#;
+
+fn query_shader(cull: &str, odd: bool) -> Shader {
+    let defines = vec![("CULL".to_string(), cull.to_string()), ("ODD".to_string(), if odd { "1" } else { "0" }.to_string())];
+    shaders::hlsl_with(QUERY, "main", "cs_6_5", shaders::CompileOptions { defines, ..Default::default() })
+}
+
+/// One ray per origin against `tlas`: [t, primitive, instance id, front face].
+fn trace(device: &Device, tlas: &Tlas, origins: &[[f32; 2]], cull: &str, odd: bool) -> Vec<[f32; 4]> {
+    let o = gpu_buffer(device, &bytes(origins), 8);
+    let out = device.create_buffer(BufferDesc { size: 16 * origins.len() as u64, stride: 16, ..Default::default() }).unwrap();
+    let c = device.create_compute(&query_shader(cull, odd), ComputeDesc { srv: &[tlas.resource(), &o], uav: &[&out], ..Default::default() }).unwrap();
+    c.dispatch(origins.len() as u32, 1, 1, &[]).unwrap();
+    floats_of(device, &out).chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+}
+
+/// A BLAS of one geometry and a TLAS of one identity instance (id 5), built in one list.
+fn scene(device: &Device, desc: GeometryDesc, geometry: BlasGeometry<'_>, flags: InstanceFlags) -> (Blas, Tlas) {
+    let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+    let tlas = device.create_tlas(1).unwrap();
+    let mut list = device.create_command_list().unwrap();
+    list.build_blas(&blas, &[geometry], BuildMode::Build).unwrap();
+    list.build_tlas(&tlas, &[TlasInstance { flags, ..TlasInstance::new(&blas, TlasInstance::IDENTITY, 5) }], BuildMode::Build).unwrap();
+    device.submit(list).unwrap().wait().unwrap();
+    (blas, tlas)
+}
+
+/// Half floats of the only values used here.
+fn f16(v: f32) -> u16 {
+    match v {
+        0.0 => 0x0000,
+        0.5 => 0x3800,
+        1.0 => 0x3C00,
+        _ => unreachable!(),
+    }
+}
+
+fn snorm(v: f32) -> i16 {
+    (v * 32767.0).round() as i16
+}
+
+/// Spec §7 test 2: the triangle (0, .5, 0) (1, .5, 0) (0, .5, 1) in each vertex format, with u32,
+/// u16 and no indices; a ray down from y = 10 hits it at t = 9.5.
+#[test]
+fn vertex_and_index_formats() {
+    let tri = [[0.0f32, 0.5, 0.0], [1.0, 0.5, 0.0], [0.0, 0.5, 1.0]];
+    for device in rt_devices() {
+        for vf in [VertexFormat::F32x3, VertexFormat::F16x4, VertexFormat::Snorm16x4] {
+            let (data, stride): (Vec<u8>, u32) = match vf {
+                VertexFormat::F32x3 => (bytes(&tri.concat()), 12),
+                VertexFormat::F16x4 => (bytes(&tri.iter().flat_map(|p| [f16(p[0]), f16(p[1]), f16(p[2]), 0]).collect::<Vec<u16>>()), 8),
+                VertexFormat::Snorm16x4 => (bytes(&tri.iter().flat_map(|p| [snorm(p[0]), snorm(p[1]), snorm(p[2]), 0]).collect::<Vec<i16>>()), 8),
+            };
+            let vertices = gpu_buffer(&device, &data, 0);
+            // One unused index first: every indexed case has a non-zero index_offset.
+            let u32s = gpu_buffer(&device, &bytes(&[0u32, 0, 1, 2]), 0);
+            let u16s = gpu_buffer(&device, &bytes(&[0u16, 0, 1, 2]), 0);
+            for index in [Some(IndexFormat::U32), Some(IndexFormat::U16), None] {
+                let desc = GeometryDesc::Triangles { vertex_format: vf, max_vertices: 3, index_format: index, max_indices: 3, flags: GeometryFlags::default() };
+                let (indices, index_offset) = match index {
+                    Some(IndexFormat::U32) => (Some(&u32s), 4),
+                    Some(IndexFormat::U16) => (Some(&u16s), 2),
+                    None => (None, 0),
+                };
+                let geometry = BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: stride, vertex_count: 3, indices, index_offset, index_count: if indices.is_some() { 3 } else { 0 } };
+                let (_blas, tlas) = scene(&device, desc, geometry, InstanceFlags::default());
+                let r = trace(&device, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
+                // snorm 0.5 is 16384/32767: t is off by 1.5e-5
+                let tolerance = if vf == VertexFormat::Snorm16x4 { 1e-3 } else { 1e-5 };
+                assert!((r[0] - 9.5).abs() < tolerance, "{:?} {vf:?} {index:?}: {r:?}", device.backend());
+                assert_eq!(r[2], 5.0, "{:?} {vf:?} {index:?}: instance id", device.backend());
+            }
+        }
+        clean(&device);
+    }
+}
+
+/// Four triangles stacked at y = 4, 3, 2, 1 (primitives 0 to 3), each covering x = z = 0.25.
+fn stack(device: &Device) -> Buffer {
+    let mut v = Vec::new();
+    for y in [4.0f32, 3.0, 2.0, 1.0] {
+        v.extend_from_slice(&[0.0, y, 0.0, 1.0, y, 0.0, 0.0, y, 1.0]);
+    }
+    gpu_buffer(device, &bytes(&v), 0)
+}
+
+fn stack_desc(opaque: bool) -> GeometryDesc {
+    GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 12, index_format: None, max_indices: 0, flags: GeometryFlags { opaque, no_duplicate_any_hit: false } }
+}
+
+fn stack_geometry(vertices: &Buffer) -> BlasGeometry<'_> {
+    BlasGeometry::Triangles { vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 12, indices: None, index_offset: 0, index_count: 0 }
+}
+
+/// Spec §7 test 3, ray query: opaque geometry commits the nearest triangle (primitive 0, t = 6);
+/// non-opaque geometry committing only odd primitives gives primitive 1 (t = 7).
+#[test]
+fn opaque_flag_in_ray_queries() {
+    for device in rt_devices() {
+        let v = stack(&device);
+        let (_b, opaque) = scene(&device, stack_desc(true), stack_geometry(&v), InstanceFlags::default());
+        assert_close(&trace(&device, &opaque, &[[0.25, 0.25]], "RAY_FLAG_NONE", true)[0][..2], &[6.0, 0.0], &format!("{:?}: opaque", device.backend()));
+        let (_b, non_opaque) = scene(&device, stack_desc(false), stack_geometry(&v), InstanceFlags::default());
+        assert_close(&trace(&device, &non_opaque, &[[0.25, 0.25]], "RAY_FLAG_NONE", true)[0][..2], &[7.0, 1.0], &format!("{:?}: non-opaque", device.backend()));
+        clean(&device);
+    }
+}
+
+/// Any-hit ignores even primitives and counts its calls.
+const ANY_HIT: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+RWStructuredBuffer<uint> calls : register(u1);
+
+struct Payload { float t; float primitive; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    RayDesc ray;
+    ray.Origin = float3(0.25, 10, 0.25);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload p;
+    p.t = -1;
+    p.primitive = -1;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, p);
+    result[0] = p.t;
+    result[1] = p.primitive;
+}
+
+[shader("miss")]
+void miss(inout Payload p) { p.t = -1; }
+
+[shader("anyhit")]
+void any(inout Payload p, BuiltInTriangleIntersectionAttributes a)
+{
+    InterlockedAdd(calls[0], 1);
+    if ((PrimitiveIndex() & 1) == 0)
+        IgnoreHit();
+}
+
+[shader("closesthit")]
+void closest(inout Payload p, BuiltInTriangleIntersectionAttributes a) { p.t = RayTCurrent(); p.primitive = PrimitiveIndex(); }
+"#;
+
+/// Run `ANY_HIT` on `tlas`: (t, primitive, any-hit calls).
+fn any_hit_run(device: &Device, tlas: &Tlas) -> (f32, f32, u32) {
+    let out = device.create_buffer(BufferDesc { size: 8, stride: 4, ..Default::default() }).unwrap();
+    let calls = gpu_buffer(device, &bytes(&[0u32]), 4);
+    let rt = device
+        .create_raytracer(
+            &shaders::hlsl(ANY_HIT, "", "lib_6_3"),
+            RayTracerDesc {
+                raygen: "raygen",
+                miss: &["miss"],
+                hit_groups: &[HitGroup { closest_hit: Some("closest"), any_hit: Some("any"), intersection: None }],
+                srv: &[tlas.resource()],
+                uav: &[&out, &calls],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    rt.dispatch_rays(1, 1, 1, &[]).unwrap();
+    let r = floats_of(device, &out);
+    (r[0], r[1], u32::from_le_bytes(words_of(device, &calls)[0]))
+}
+
+/// Spec §7 tests 3 and 4, pipelines: any-hit runs on non-opaque geometry (ignoring even
+/// primitives) and never on opaque geometry; instance flags override geometry flags.
+#[test]
+fn opaque_flag_in_ray_tracing_pipelines() {
+    for device in rt_devices() {
+        if !device.capabilities().raytracing_pipeline {
+            println!("skipped: {:?} has no ray tracing pipelines", device.backend());
+            continue;
+        }
+        let v = stack(&device);
+        let (_b, opaque) = scene(&device, stack_desc(true), stack_geometry(&v), InstanceFlags::default());
+        let (t, p, n) = any_hit_run(&device, &opaque);
+        assert_close(&[t, p], &[6.0, 0.0], &format!("{:?}: opaque", device.backend()));
+        assert_eq!(n, 0, "{:?}: any-hit on opaque geometry", device.backend());
+        let (_b, non_opaque) = scene(&device, stack_desc(false), stack_geometry(&v), InstanceFlags::default());
+        let (t, p, n) = any_hit_run(&device, &non_opaque);
+        assert_close(&[t, p], &[7.0, 1.0], &format!("{:?}: non-opaque", device.backend()));
+        // primitives 0 and 1 at least; the rest depends on the traversal order
+        assert!(n >= 2, "{:?}: any-hit ran {n} times", device.backend());
+        let (_b, forced) = scene(&device, stack_desc(false), stack_geometry(&v), InstanceFlags { force_opaque: true, ..Default::default() });
+        let (t, p, n) = any_hit_run(&device, &forced);
+        assert_close(&[t, p], &[6.0, 0.0], &format!("{:?}: force_opaque", device.backend()));
+        assert_eq!(n, 0, "{:?}: any-hit with force_opaque", device.backend());
+        let (_b, forced) = scene(&device, stack_desc(true), stack_geometry(&v), InstanceFlags { force_non_opaque: true, ..Default::default() });
+        let (t, p, n) = any_hit_run(&device, &forced);
+        assert_close(&[t, p], &[7.0, 1.0], &format!("{:?}: force_non_opaque", device.backend()));
+        assert!(n >= 2, "{:?}: force_non_opaque any-hit ran {n} times", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §7 test 4, facing. W0 is (0,0,0) (1,0,0) (0,0,1); W1 swaps its last two vertices. Seen
+/// from above, the API's default front face makes exactly one of them front-facing. `W1_FRONT`
+/// says which: D3D12, the reference, decides it once (Step 14), and every backend must agree.
+const W1_FRONT: bool = true;
+
+#[test]
+fn instance_flags() {
+    for device in rt_devices() {
+        let w0 = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let w1 = [w0[0], w0[2], w0[1]];
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let at = [[0.25f32, 0.25]];
+        let cull = "RAY_FLAG_CULL_BACK_FACING_TRIANGLES";
+        for (name, tri, front) in [("w0", w0, !W1_FRONT), ("w1", w1, W1_FRONT)] {
+            let v = gpu_buffer(&device, &bytes(&tri.concat()), 0);
+            let g = || BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+            let (_b, plain) = scene(&device, desc, g(), InstanceFlags::default());
+            assert_eq!(trace(&device, &plain, &at, "RAY_FLAG_NONE", false)[0][3] == 1.0, front, "{:?} {name}: reported facing", device.backend());
+            // back-face culling follows the reported facing
+            assert_eq!(trace(&device, &plain, &at, cull, false)[0][0] == -1.0, !front, "{:?} {name}: culling", device.backend());
+            // no_cull keeps the triangle whatever its facing
+            let (_b, kept) = scene(&device, desc, g(), InstanceFlags { no_cull: true, ..Default::default() });
+            assert_close(&trace(&device, &kept, &at, cull, false)[0][..1], &[10.0], &format!("{:?} {name}: no_cull", device.backend()));
+            // front_ccw flips the facing, and with it what is culled
+            let (_b, flipped) = scene(&device, desc, g(), InstanceFlags { front_ccw: true, ..Default::default() });
+            assert_eq!(trace(&device, &flipped, &at, "RAY_FLAG_NONE", false)[0][3] == 1.0, !front, "{:?} {name}: front_ccw facing", device.backend());
+            assert_eq!(trace(&device, &flipped, &at, cull, false)[0][0] == -1.0, front, "{:?} {name}: front_ccw culling", device.backend());
+        }
+        // both forcing flags: an error at record time
+        let v = gpu_buffer(&device, &bytes(&w0.concat()), 0);
+        let blas = device.create_blas(&[BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }]).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        let both = InstanceFlags { force_opaque: true, force_non_opaque: true, ..Default::default() };
+        let mut list = device.create_command_list().unwrap();
+        let r = list.build_tlas(&tlas, &[TlasInstance { flags: both, ..TlasInstance::new(&blas, TlasInstance::IDENTITY, 0) }], BuildMode::Build);
+        assert!(matches!(r, Err(Error::Value(_))), "{:?}: both forcing flags", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §3.2 validation, at record time and at submit.
+#[test]
+fn build_validation() {
+    for device in rt_devices() {
+        let v = gpu_buffer(&device, &bytes(&[0.0f32; 18]), 0);
+        let i = gpu_buffer(&device, &bytes(&[0u32, 1, 2, 0, 1, 2]), 0);
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: Some(IndexFormat::U32), max_indices: 3, flags: GeometryFlags::default() };
+        let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+        let tri = |vertex_count, indices, index_offset, index_count| BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count, indices, index_offset, index_count };
+        let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.build_blas(&blas, &[tri(4, Some(&i), 0, 3)], BuildMode::Build)), "too many vertices");
+        assert!(value(list.build_blas(&blas, &[tri(3, Some(&i), 0, 6)], BuildMode::Build)), "too many indices");
+        assert!(value(list.build_blas(&blas, &[tri(3, None, 0, 0)], BuildMode::Build)), "indices missing");
+        assert!(value(list.build_blas(&blas, &[tri(3, Some(&i), 2, 3)], BuildMode::Build)), "index offset unaligned");
+        assert!(value(list.build_blas(&blas, &[], BuildMode::Build)), "geometry count");
+        assert!(value(list.build_blas(&blas, &[BlasGeometry::Aabbs { aabbs: &v, offset: 0, stride: 24, count: 1 }], BuildMode::Build)), "geometry kind");
+        assert!(value(device.create_blas_with(&BlasDesc { geometry: &[], flags: AccelFlags::default() }).map(|_| ())), "no geometry");
+        // a refused record leaves the list usable
+        list.build_blas(&blas, &[tri(3, Some(&i), 12, 3)], BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        // a TLAS over a BLAS that nothing built: an error at submit
+        let unbuilt = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&unbuilt, TlasInstance::IDENTITY, 0)], BuildMode::Build).unwrap();
+        assert!(matches!(device.submit(list), Err(Error::Value(_))), "{:?}: unbuilt BLAS", device.backend());
+        // built later in the same list comes too late
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&unbuilt, TlasInstance::IDENTITY, 0)], BuildMode::Build).unwrap();
+        list.build_blas(&unbuilt, &[tri(3, Some(&i), 0, 3)], BuildMode::Build).unwrap();
+        assert!(matches!(device.submit(list), Err(Error::Value(_))), "{:?}: BLAS built after the TLAS", device.backend());
+        // updates are not supported yet
+        let mut list = device.create_command_list().unwrap();
+        assert!(matches!(list.build_blas(&blas, &[tri(3, Some(&i), 0, 3)], BuildMode::Update), Err(Error::Unsupported(_))));
+        clean(&device);
+    }
+}

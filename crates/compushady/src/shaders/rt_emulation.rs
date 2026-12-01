@@ -398,8 +398,6 @@ void cs_rt_TraceRay(RaytracingAccelerationStructure scene, uint flags, uint mask
     cs_rt_store_payload(payload);
     while (q.Proceed())
     {
-        if (q.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE)
-            continue;
         uint user = q.CandidateInstanceID();
         cs_rt.instance_index = q.CandidateInstanceIndex();
         cs_rt.instance_id = user & 0xFFFFFFu;
@@ -409,19 +407,37 @@ void cs_rt_TraceRay(RaytracingAccelerationStructure scene, uint flags, uint mask
         cs_rt.object_direction = q.CandidateObjectRayDirection();
         cs_rt.object_to_world = q.CandidateObjectToWorld3x4();
         cs_rt.world_to_object = q.CandidateWorldToObject3x4();
-        cs_rt_limit = q.CommittedStatus() == COMMITTED_NOTHING ? ray.TMax : q.CommittedRayT();
-        cs_rt.t = cs_rt_limit;
         cs_rt_group = hit_offset + (user >> 24) + geometry_stride * cs_rt.geometry_index;
-        cs_rt_reported = false;
-        cs_rt_end = false;
-        cs_rt_intersection(cs_rt_group, payload);
-        if (cs_rt_reported)
+        if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE)
         {
-            q.CommitProceduralPrimitiveHit(cs_rt_report_t);
-            cs_rt_committed_kind = cs_rt_report_kind;
+            cs_rt_limit = q.CommittedStatus() == COMMITTED_NOTHING ? ray.TMax : q.CommittedRayT();
+            cs_rt.t = cs_rt_limit;
+            cs_rt_reported = false;
+            cs_rt_end = false;
+            cs_rt_intersection(cs_rt_group, payload);
+            if (cs_rt_reported)
+            {
+                q.CommitProceduralPrimitiveHit(cs_rt_report_t);
+                cs_rt_committed_kind = cs_rt_report_kind;
+            }
+            if (cs_rt_end)
+                q.Abort();
         }
-        if (cs_rt_end)
-            q.Abort();
+        else
+        {
+            // A non-opaque triangle: any-hit decides (a group without any-hit commits it).
+            cs_rt.t = q.CandidateTriangleRayT();
+            cs_rt.barycentrics = q.CandidateTriangleBarycentrics();
+            cs_rt.hit_kind = q.CandidateTriangleFrontFace() ? HIT_KIND_TRIANGLE_FRONT_FACE : HIT_KIND_TRIANGLE_BACK_FACE;
+            cs_rt_action = 0;
+            cs_rt_triangle_any_hit(cs_rt_group, payload);
+            if (cs_rt_action != 1)
+            {
+                q.CommitNonOpaqueTriangleHit();
+                if (cs_rt_action == 2 || (flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0)
+                    q.Abort();
+            }
+        }
     }
     cs_rt_load_payload(payload);
     if (q.CommittedStatus() == COMMITTED_NOTHING)
@@ -574,6 +590,19 @@ pub fn emulation_hlsl(source: &str, desc: &RayTracerDescImpl<'_>) -> Result<Stri
         for (i, g) in groups.iter().enumerate() {
             if let Some(name) = g.intersection {
                 epilogue += &format!("    case {i}: {name}(); break;\n");
+            }
+        }
+        epilogue += "    default: break;\n    }\n}\n";
+        // Payload-typed only so that the call from the TraceRay template binds late.
+        epilogue += &format!("void cs_rt_triangle_any_hit(uint group, {p} payload)\n{{\n    switch (group)\n    {{\n");
+        for (i, g) in groups.iter().enumerate() {
+            if g.intersection.is_some() {
+                continue;
+            }
+            if let Some((name, pk, _)) = &g.any {
+                if *pk == k {
+                    epilogue += &format!("    case {i}: {{ cs_rt_TriangleAttributes a; a.barycentrics = cs_rt.barycentrics; {name}(cs_rt_payload_{pk}, a); }} break;\n");
+                }
             }
         }
         epilogue += "    default: break;\n    }\n}\n";
