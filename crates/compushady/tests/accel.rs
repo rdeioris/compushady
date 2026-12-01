@@ -578,3 +578,61 @@ fn refused_updates_leave_no_check() {
         clean(&device);
     }
 }
+
+/// A full-screen triangle; each pixel traces a ray along -z from (u, v, 1), u and v in [0, 1]
+/// across the target, and writes 1 on a hit.
+const RASTER: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id], 0, 1);
+}
+
+float4 ps(float4 position : SV_Position) : SV_Target
+{
+    RayDesc ray;
+    ray.Origin = float3(position.x / 16.0, position.y / 16.0, 1);
+    ray.Direction = float3(0, 0, -1);
+    ray.TMin = 0;
+    ray.TMax = 10;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? float4(1, 1, 1, 1) : float4(0, 0, 0, 1);
+}
+"#;
+
+/// Spec §7 test 6: a quad over x in [0, 0.5] (the left half of the target) at z = 0.
+#[test]
+fn ray_queries_in_a_rasterizer() {
+    for device in rt_devices() {
+        if !device.capabilities().rasterizer {
+            println!("skipped: {:?} has no rasterizer", device.backend());
+            continue;
+        }
+        let quad = [[0.0f32, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.0], [0.5, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let v = gpu_buffer(&device, &bytes(&quad.concat()), 0);
+        let blas = device.create_blas(&[BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 6, indices: None, index_offset: 0, index_count: 0 }]).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        tlas.build(&[TlasInstance { flags: InstanceFlags { no_cull: true, ..Default::default() }, ..TlasInstance::new(&blas, TlasInstance::IDENTITY, 0) }]).unwrap();
+        let target = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device
+            .create_rasterizer(&shaders::hlsl(RASTER, "vs", "vs_6_5"), &shaders::hlsl(RASTER, "ps", "ps_6_5"), RasterizerDesc { rtv: &[&target], srv: &[tlas.resource()], ..Default::default() })
+            .unwrap();
+        r.draw(3, 1, 0, 0, &[]).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: target.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        target.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let pixels = rb.readback2d(target.row_pitch(), 16, 16, 4).unwrap();
+        for y in 0..16 {
+            for x in 0..16 {
+                let red = pixels[(y * 16 + x) * 4];
+                assert_eq!(red, if x < 8 { 255 } else { 0 }, "{:?}: pixel ({x}, {y})", device.backend());
+            }
+        }
+        clean(&device);
+    }
+}
