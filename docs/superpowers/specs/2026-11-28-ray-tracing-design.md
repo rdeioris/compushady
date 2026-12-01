@@ -314,3 +314,33 @@ All of these run on Windows (D3D12, Vulkan), Linux (Vulkan, RADV: no ray query i
 - Acceleration structure serialization and copies.
 - Per-geometry transform buffers.
 - The hit-group offset limit of 255 on Metal (`metal/raytracing.rs:199`), which stays.
+
+## Errata (2026-12-01)
+
+Planning step 4 (`docs/superpowers/plans/2026-12-01-acceleration-structures.md`, questions Q1–Q12) found places where this spec does not match the code or the APIs. These amend the sections above; where they disagree, the errata win.
+
+- **wgpu is deferred to its own step (user ruling, 2026-12-01).** §4.4's premise that wgpu's API "maps directly" does not hold for compushady:
+  - the wgpu backend has no ray tracing today (no BLAS or TLAS, no acceleration structure binding, `raytracing` false);
+  - its shaders are DXC SPIR-V read by naga, whose SPIR-V front end has no ray queries, so only WGSL shaders could trace there;
+  - wgpu 30 implements `PreferUpdate` as a full rebuild, and its `TlasInstance` has no instance flags and no hit-group offset.
+
+  So wgpu keeps returning `Error::Unsupported` for acceleration structures in this step. Deferred with it: all of §4.4, the wgpu parts of §5, and in §7 the sentence "wgpu runs tests 1, 2, 5 and 8, and skips instance flags".
+- **No JS front end in this step.** WebGPU has no ray tracing, so §5's JS bullet and the JS half of §7 test 9 are deferred, as the user's 2026-11-29 ruling deferring JS already says.
+- **§3.1 `IndexFormat`.** `compushady::IndexFormat { U16, U32 }` already exists for render passes. The descriptions use `index_format: Option<IndexFormat>` (`None` = no index buffer) instead of a new enum with a `None` variant. C uses a three-value code (0 U32, 1 U16, 2 none); Python keeps `INDEX_U16` = 0 and `INDEX_U32` = 1 and adds `INDEX_NONE` = 2, mapped to the C codes in `_native`.
+- **§3.2 validation.** Two rules are added beyond §3.2's list, both `Error::Value` at record time: a triangle vertex stride must be a multiple of the vertex component size, and an AABB stride a multiple of 8 and at least 24.
+- **§3.2 updates across lists.** An update needs a build of the structure recorded earlier in its own list, or one already submitted. A build in another list that has not been submitted yet does not count. An update that relies on a submitted build is checked again at submit, because another list may have rebuilt the structure with other counts in between.
+- **§4.2 front face.** The claim that Vulkan's default front face is the opposite of D3D12's is not supported by the evidence:
+  - `TRIANGLE_FLIP_FACING` is an alias of `TRIANGLE_FRONT_COUNTERCLOCKWISE`, the same bit as D3D12's flag;
+  - vkd3d-proton passes D3D12 instance flags to Vulkan unchanged.
+
+  `front_ccw` maps to the same bit on both backends, pending test 4 (§7), which decides. If test 4 shows a difference, the Vulkan mapping is inverted. The goal is unchanged: the same facing on every backend for the same triangles.
+- **§4.3 Metal BLAS residency (known limit).** Residency of the BLASes a TLAS references is resolved when the using draw or dispatch is recorded, from the TLAS's BLAS set at that point (this list's own pending build, else the last submitted one). If a Build in another list changes which BLASes the TLAS references, the using list must be recorded after that build has been submitted; updates and rebuilds with the same BLASes are unaffected. Apple silicon tolerates it, other Metal GPUs may not. Tracked as a follow-up: resolve at submit, with an `MTLResidencySet` on macOS 15+ or a registry of pending builds.
+- **§4.3 mesh pipelines on Metal.** Metal has vertex and fragment acceleration structure bindings but no object or mesh ones. A mesh rasterizer with an acceleration structure bound is therefore `Error::Unsupported` on Metal; vertex and fragment pipelines get ray queries.
+- **§5 C API shape.** `CompushadyTlasInstance` and `CompushadyBlasGeometry` do not exist today: instances travel as parallel arrays and BLAS geometry as arguments. So:
+  - `compushady_command_list_build_tlas` gains a parallel `flags` array (NULL for none) and `mode`;
+  - `compushady_tlas_build` keeps its arguments and takes no instance flags;
+  - `compushady_command_list_build_blas` takes a new `CompushadyBlasGeometry` struct array that has `index_offset`;
+  - `compushady_device_create_blas_with` and `compushady_device_create_tlas_with` take new `CompushadyBlasDesc` and `CompushadyTlasDesc` structs.
+- **§5 Python.** The new keywords (`descs`, `prefer`, `allow_update`, `flags`, `mode`) go on the existing classes (`BLAS`, `TLAS`, `TLASInstance`, `CommandList`), after the existing arguments, so existing calls keep their signatures.
+- **§6 Metal emulation.** Metal's emulated `RayTracer` skipped every non-procedural candidate, so non-opaque triangles never ran any-hit. It now runs any-hit on them and commits the hit unless `IgnoreHit()` is called.
+- **§8 `create_blas`.** The shorthand keeps today's behaviour: triangles are opaque and boxes non-opaque (`opaque: false`), so the existing procedural any-hit test is unchanged.

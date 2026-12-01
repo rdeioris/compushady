@@ -562,7 +562,7 @@ fn ray_queries_in_an_include() {
         let triangle: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
         let vertices = gpu_buffer(&device, &triangle);
         let blas = device
-            .create_blas(&[BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_count: 0 }])
+            .create_blas(&[BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }])
             .unwrap();
         let tlas = device.create_tlas(1).unwrap();
         tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();

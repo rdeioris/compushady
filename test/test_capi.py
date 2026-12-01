@@ -1,5 +1,6 @@
 """The new C API through ctypes, before the Python layer wraps it."""
 import ctypes
+import struct
 import unittest
 
 import compushady
@@ -51,6 +52,27 @@ class RenderPassDesc(ctypes.Structure):
     _fields_ = [("color", _vp), ("color_count", _u32), ("depth", ctypes.POINTER(DepthTarget))]
 
 
+class GeometryDesc(ctypes.Structure):
+    _fields_ = [(n, _u32) for n in ("kind", "vertex_format", "max_vertices", "index_format", "max_indices", "max_aabbs", "flags")]
+
+
+class BlasDesc(ctypes.Structure):
+    _fields_ = [("geometry", ctypes.POINTER(GeometryDesc)), ("count", _u32), ("prefer", _u32), ("allow_update", _u32)]
+
+
+class BlasGeometry(ctypes.Structure):
+    _fields_ = [
+        ("kind", _u32),
+        ("buffer", _vp),
+        ("offset", ctypes.c_uint64),
+        ("stride", _u32),
+        ("count", _u32),
+        ("indices", _vp),
+        ("index_offset", ctypes.c_uint64),
+        ("index_count", _u32),
+    ]
+
+
 _out = ctypes.POINTER(_vp)
 for name, args in (
     ("compushady_device_create_texture2", [_vp, ctypes.POINTER(TextureDesc), _vp, ctypes.c_uint64, _out]),
@@ -58,6 +80,11 @@ for name, args in (
     ("compushady_texture_view", [_vp, ctypes.POINTER(ViewDesc), _out]),
     ("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(FormatCaps)]),
     ("compushady_texture_plane_layout", [_vp, _u32, _u32, ctypes.POINTER(SubresourceLayout)]),
+    ("compushady_device_create_blas_with", [_vp, ctypes.POINTER(BlasDesc), _out]),
+    ("compushady_command_list_build_blas", [_vp, _vp, ctypes.POINTER(BlasGeometry), ctypes.c_size_t, _u32]),
+    ("compushady_device_create_command_list", [_vp, _out]),
+    ("compushady_device_submit", [_vp, _vp, _out]),
+    ("compushady_fence_wait", [_vp]),
 ):
     getattr(_new, name).argtypes = args
     getattr(_new, name).restype = ctypes.c_int32
@@ -171,3 +198,45 @@ class CApiTests(unittest.TestCase):
         target.stencil_load = 2  # DontCare: what depth-only callers set
         self.assertEqual(_lib.compushady_command_list_begin_render(cl, as_native(desc)), 0)
         self.assertEqual(_lib.compushady_command_list_end_render(cl), 0)
+
+    def test_build_blas_and_update(self):
+        if compushady.get_backend().name not in ("d3d12", "vulkan", "metal"):
+            self.skipTest("ray tracing needs the d3d12, vulkan or metal backend")
+        staging = Buffer(36, HEAP_UPLOAD)
+        staging.upload(struct.pack("9f", 0, 0, 0, 1, 0, 0, 0, 0, 1))
+        vertices = Buffer(36)
+        staging.copy_to(vertices)
+        descs = (GeometryDesc * 1)(GeometryDesc(0, 0, 6, 2, 0, 0, 0))  # triangles, F32x3, up to 6 vertices, no indices
+
+        def geometry(count):
+            return (BlasGeometry * 1)(BlasGeometry(0, vertices.handle._as_parameter_, 0, 12, count, None, 0, 0))
+
+        def run(blas, count, mode):
+            code, lst = call(_new.compushady_device_create_command_list, self.device)
+            self.assertEqual(code, 0)
+            result = _new.compushady_command_list_build_blas(lst, blas, geometry(count), 1, mode)
+            code, fence = call(_new.compushady_device_submit, self.device, lst)  # consumes the list
+            self.assertEqual(code, 0)
+            self.assertEqual(_new.compushady_fence_wait(fence), 0)
+            _lib.compushady_fence_free(fence)
+            return result
+
+        code, fixed = call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(descs, 1, 0, 0)))
+        if code == ERROR_UNSUPPORTED:
+            self.skipTest("no ray tracing on this device")
+        self.assertEqual(code, 0)
+        self.addCleanup(_lib.compushady_blas_free, fixed)
+        code, updatable = call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(descs, 1, 0, 1)))
+        self.assertEqual(code, 0)
+        self.addCleanup(_lib.compushady_blas_free, updatable)
+        self.assertEqual(run(updatable, 3, 1), ERROR_VALUE, "update before a build")
+        self.assertEqual(run(updatable, 3, 0), 0)
+        self.assertEqual(run(updatable, 3, 1), 0)
+        self.assertEqual(run(updatable, 6, 1), ERROR_VALUE, "another vertex count")
+        self.assertEqual(run(fixed, 3, 0), 0)
+        self.assertEqual(run(fixed, 3, 1), ERROR_VALUE, "no allow_update")
+        self.assertEqual(run(updatable, 9, 0), ERROR_VALUE, "more vertices than the description")
+        # Unknown flag bits and a non 0/1 allow_update are refused at creation.
+        bad_flags = (GeometryDesc * 1)(GeometryDesc(0, 0, 6, 2, 0, 0, 4))
+        self.assertEqual(call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(bad_flags, 1, 0, 0)))[0], ERROR_VALUE, "unknown geometry flag bit")
+        self.assertEqual(call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(descs, 1, 0, 2)))[0], ERROR_VALUE, "allow_update must be 0 or 1")

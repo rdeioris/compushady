@@ -85,7 +85,7 @@ struct State {
     last: Option<Arc<dyn FenceImpl>>,
 }
 
-/// An application-owned descriptor heap shared by pipelines (see the [module](self) docs).
+/// An application-owned descriptor heap shared by pipelines (see the module docs).
 #[derive(Clone)]
 pub struct DescriptorHeap {
     pub(crate) inner: Arc<dyn DescriptorHeapImpl>,

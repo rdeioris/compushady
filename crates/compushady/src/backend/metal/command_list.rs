@@ -28,11 +28,12 @@ use objc2_metal::*;
 
 use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
 use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
-use super::raytracing::{MetalAccel, PendingTlas};
+use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::{Gpu, MetalFence};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::render_pass::Load;
+use crate::scratch::ListScratch;
 use crate::{Error, Result};
 
 /// What encoding needs besides the encoder: the TLAS builds recorded so far in the list (a TLAS
@@ -127,6 +128,8 @@ pub(crate) struct MetalCommandList {
     keep: Vec<Retained<ProtocolObject<dyn MTLResource>>>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingTlas>,
+    /// Scratch memory of the list's acceleration structure builds.
+    accel_scratch: ListScratch<Buffer>,
     barriers_emitted: usize,
     /// Between `BeginRender` and `EndRender`: draws go to the pass's encoder.
     in_pass: bool,
@@ -151,6 +154,7 @@ impl MetalCommandList {
             split: false,
             keep: Vec::new(),
             tlas_builds: Vec::new(),
+            accel_scratch: ListScratch::new(crate::scratch::cap(), 256),
             barriers_emitted: 0,
             in_pass: false,
             index: None,
@@ -232,8 +236,11 @@ impl MetalCommandList {
 
 impl Drop for MetalCommandList {
     fn drop(&mut self) {
-        // Dropped unsubmitted (or poisoned): end the encoder, the command buffer is never committed.
+        // Dropped unsubmitted (or poisoned): end the encoder, the command buffer is never committed
+        // and the scratch goes back to the device (a submitted list gave it back in `submit`).
         self.close();
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        self.gpu.give_back_scratch(chunks, None);
     }
 }
 
@@ -315,6 +322,9 @@ impl CommandListImpl for MetalCommandList {
             let _guard = self.gpu.lock.lock().unwrap();
             self.cb.commit();
         }
+        // A commit does not fail part-way: the scratch is free once this command buffer completes.
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        self.gpu.give_back_scratch(chunks, Some(self.cb.clone()));
         // `Device::submit` holds the core's device state lock across this call (not only the
         // commit above), so hand-offs happen in submission order: the TLASes now reference
         // these BLASes, in recording order.
@@ -326,6 +336,10 @@ impl CommandListImpl for MetalCommandList {
 
     fn debug_barrier_count(&self) -> usize {
         self.barriers_emitted
+    }
+
+    fn debug_scratch_bytes(&self) -> u64 {
+        self.accel_scratch.held()
     }
 }
 
@@ -430,31 +444,43 @@ impl MetalCommandList {
                 let Encoder::Blit(e) = &open.encoder else { unreachable!() };
                 s.record_copy(e, dst, copy)
             }
-            Op::BuildTlas { tlas, instances } => {
+            Op::BuildTlas { tlas, instances, mode } => {
                 let a = accel(tlas)?;
+                let (chunk, offset) = self.scratch_region(a.scratch_size(mode))?;
                 // BLASes and the TLAS are device objects (tracked); the instances are a buffer of this build.
                 self.encoder_for(Kind::Accel, false)?;
                 let Some(Open { encoder: Encoder::Accel(e), .. }) = &self.open else { unreachable!() };
                 let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-                let pending = a.record_build_tlas(e, instances, &mut residency)?;
+                let pending = a.record_build_tlas(e, instances, &mut residency, &chunk, offset, mode)?;
                 self.tlas_builds.push(pending);
                 Ok(())
             }
-            Op::BuildBlas { blas, geometry } => {
+            Op::BuildBlas { blas, geometry, mode } => {
                 let a = accel(blas)?;
                 let touches = geometry.iter().any(|g| match *g {
                     BlasGeometryImpl::Triangles { vertices, indices, .. } => is_untracked(vertices) || indices.is_some_and(is_untracked),
                     BlasGeometryImpl::Aabbs { aabbs, .. } => is_untracked(aabbs),
                 });
+                let (chunk, offset) = self.scratch_region(a.scratch_size(mode))?;
                 self.encoder_for(Kind::Accel, touches)?;
                 let open = self.open.as_mut().unwrap();
                 open.touched |= touches;
                 let Encoder::Accel(e) = &open.encoder else { unreachable!() };
-                let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-                a.record_build_blas(e, geometry, &mut residency)
+                a.record_build_blas(e, geometry, &chunk, offset, mode)
             }
             Op::InitTexture { .. } => Err(Error::Unsupported("texture initialisation on Metal (textures need none)".into())),
         }
+    }
+
+    /// A scratch region for a build of `size` bytes: its chunk and offset. A region used earlier
+    /// in the list (past the scratch cap) needs the builds before it finished: a new encoder
+    /// (Metal orders the tracked chunk's uses between encoders).
+    fn scratch_region(&mut self, size: u64) -> Result<(Buffer, usize)> {
+        let gpu = self.gpu.clone();
+        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| gpu.take_scratch(n))?;
+        let (chunk, offset) = (chunk.clone(), offset as usize);
+        self.split |= barrier;
+        Ok((chunk, offset))
     }
 
     /// The encoder of the open render pass.

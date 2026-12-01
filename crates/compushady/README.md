@@ -213,10 +213,60 @@ list.copy(&data, &readback, &CopyRegion::default())?;
 device.submit(list)?.wait()?; // or `device.submit_async(list).await?`
 ```
 
-Lists also record `dispatch_indirect`, `draw*`, `dispatch_mesh*`, `dispatch_rays`, `clear`, `build_tlas`
-and `barrier`.
+Lists also record `dispatch_indirect`, `draw*`, `dispatch_mesh*`, `dispatch_rays`, `clear`, `build_blas`,
+`build_tlas` and `barrier`.
 The Python (`CommandList`), C (`compushady_device_create_command_list`, `compushady_command_list_*`
 and `compushady_device_submit`) and JavaScript (`CommandList`) APIs have the same feature.
+
+## Ray tracing
+
+`create_blas` and `create_tlas` build a structure at once. To build, rebuild or refit one inside
+a command list, create it from a description and record the build. Builds of different
+structures need no barrier between them: compushady batches the independent BLAS builds, and
+takes scratch memory from a per-device pool, about `COMPUSHADY_SCRATCH_CAP` bytes per list
+(256 MiB by default; past it the scratch is reused, and a single build larger than the cap gets
+its own).
+
+```rust,ignore
+let blas = device.create_blas_with(&BlasDesc {
+    geometry: &[GeometryDesc::Triangles {
+        vertex_format: VertexFormat::F16x4,
+        max_vertices: 1024,
+        index_format: Some(IndexFormat::U16),
+        max_indices: 3072,
+        flags: GeometryFlags::default(),
+    }],
+    flags: AccelFlags { allow_update: true, ..Default::default() },
+})?;
+let tlas = device.create_tlas_with(&TlasDesc { max_instances: 64, flags: AccelFlags::default() })?;
+let mut list = device.create_command_list()?;
+list.build_blas(&blas, &[BlasGeometry::Triangles {
+    vertices: &vb, vertex_offset: 0, vertex_stride: 8, vertex_count: 1024,
+    indices: Some(&ib), index_offset: 0, index_count: 3072,
+}], BuildMode::Build)?;
+list.build_tlas(&tlas, &[TlasInstance {
+    flags: InstanceFlags { no_cull: true, ..Default::default() },
+    ..TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)
+}], BuildMode::Build)?;
+device.submit(list)?.wait()?;
+```
+
+* `BuildMode::Update` refits a structure created with `allow_update`. It must keep the counts of
+  the build it refits, and for a TLAS the same BLASes and instance flags (transforms, ids,
+  masks and hit groups may change). For a BLAS it must also keep the geometry's topology and
+  the index contents: only vertex positions and AABB bounds change. Breaking that gives
+  undefined results on D3D12 and Vulkan, not an error.
+* Geometry is opaque unless `GeometryFlags::opaque` is false; instance flags override it. The
+  `create_blas` shorthand makes boxes non-opaque instead.
+* On Metal, the BLASes a TLAS references are made resident from the TLAS's BLAS set as known when
+  the using draw or dispatch is recorded. If a build in another list changes which BLASes the TLAS
+  references, record the using list after that build has been submitted (updates and rebuilds
+  with the same BLASes are unaffected). Apple silicon tolerates the difference; other Metal GPUs
+  may not.
+* Offsets: Metal refuses vertex and AABB offsets that are not multiples of their stride, and
+  Vulkan refuses an `index_offset` above `u32::MAX`.
+* Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`)
+  in vertex and pixel shaders on all three; on Metal, mesh pipelines cannot.
 
 ## Shaders
 

@@ -72,6 +72,8 @@ TOPOLOGY_TRIANGLE_LIST, TOPOLOGY_TRIANGLE_STRIP, TOPOLOGY_LINE_LIST, TOPOLOGY_LI
 # Render pass loads: LOAD keeps the contents, DONT_CARE leaves them undefined, and a clear value
 # (4 floats for a colour target, a float for the depth target) clears.
 LOAD, DONT_CARE = "load", "dont_care"
+# Index format codes for draws and GeometryDesc; INDEX_NONE (2) is only for GeometryDesc.
+# _native._INDEX_CODE maps them to the C API's own codes (0 U32, 1 U16, 2 none).
 INDEX_U16, INDEX_U32 = 0, 1
 DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
 
@@ -821,6 +823,25 @@ class Compute(_NamedBind):
 
 
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
+from compushady._native import (  # noqa: E402,F401
+    BUILD,
+    GEOMETRY_AABBS,
+    GEOMETRY_NO_DUPLICATE_ANY_HIT,
+    GEOMETRY_NON_OPAQUE,
+    GEOMETRY_TRIANGLES,
+    INDEX_NONE,
+    INSTANCE_FORCE_NON_OPAQUE,
+    INSTANCE_FORCE_OPAQUE,
+    INSTANCE_FRONT_CCW,
+    INSTANCE_NO_CULL,
+    PREFER_FAST_BUILD,
+    PREFER_FAST_TRACE,
+    UPDATE,
+    VERTEX_F16X4,
+    VERTEX_F32X3,
+    VERTEX_SNORM16X4,
+    GeometryDesc,
+)
 
 
 class BlendComponent:
@@ -1128,6 +1149,28 @@ SHADER_TARGET_TYPE_LIB = 1
 IDENTITY = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
 
 
+class TriangleGeometry:
+    """The buffers of a triangle geometry of a BLAS build."""
+
+    def __init__(self, vertex_buffer, vertex_count, vertex_stride=12, vertex_offset=0, index_buffer=None, index_count=0, index_offset=0):
+        self.vertex_buffer, self.vertex_count, self.vertex_stride, self.vertex_offset = vertex_buffer, vertex_count, vertex_stride, vertex_offset
+        self.index_buffer, self.index_count, self.index_offset = index_buffer, index_count, index_offset
+
+    def _native(self):
+        indices = self.index_buffer.handle if self.index_buffer is not None else None
+        return (GEOMETRY_TRIANGLES, self.vertex_buffer.handle, self.vertex_offset, self.vertex_stride, self.vertex_count, indices, self.index_offset, self.index_count)
+
+
+class AabbGeometry:
+    """The buffer of a box geometry of a BLAS build (6 floats per box: min xyz, max xyz)."""
+
+    def __init__(self, aabbs, count, stride=24, offset=0):
+        self.aabbs, self.count, self.stride, self.offset = aabbs, count, stride, offset
+
+    def _native(self):
+        return (GEOMETRY_AABBS, self.aabbs.handle, self.offset, self.stride, self.count, None, 0, 0)
+
+
 class BLAS:
     """Bottom level acceleration structure: triangles from a vertex buffer (3 floats at the
     start of every ``vertex_stride`` bytes) and an optional uint32 index buffer, or, with
@@ -1145,8 +1188,14 @@ class BLAS:
         aabb_count=None,
         aabb_stride=24,
         device=None,
+        descs=None,
+        prefer=PREFER_FAST_TRACE,
+        allow_update=False,
     ):
         self.device = device if device else get_current_device()
+        if descs is not None:
+            self.handle = self.device.create_blas_with(descs, prefer, allow_update)
+            return
         if aabbs is not None:
             count = aabb_count if aabb_count is not None else aabbs.size // aabb_stride
             self.handle = self.device.create_blas_aabbs(aabbs.handle, count, aabb_stride)
@@ -1166,12 +1215,19 @@ class BLAS:
             index_count or 0,
         )
 
+    def build(self, geometry, mode=BUILD):
+        """Build (or update, ``mode=UPDATE``) from ``TriangleGeometry`` / ``AabbGeometry`` in a
+        one-operation list, and wait."""
+        lst = CommandList(self.device)
+        lst.build_blas(self, geometry, mode)
+        lst.submit().wait()
+
 
 class TLASInstance:
     """A BLAS placed in a TLAS: ``transform`` is a row-major 3x4 matrix (12 floats),
     ``id`` is ``InstanceID()``, ``hit_group`` the offset of its hit groups in a RayTracer."""
 
-    def __init__(self, blas, transform=IDENTITY, id=0, mask=0xFF, hit_group=0):
+    def __init__(self, blas, transform=IDENTITY, id=0, mask=0xFF, hit_group=0, flags=0):
         self.blas = blas
         self.transform = tuple(transform)
         if len(self.transform) != 12:
@@ -1179,18 +1235,19 @@ class TLASInstance:
         self.id = id
         self.mask = mask
         self.hit_group = hit_group
+        self.flags = flags
 
 
 class TLAS(Resource):
     """Top level acceleration structure, bound as an SRV (``RaytracingAccelerationStructure``).
     ``instances`` is a BLAS, or a list of BLAS / TLASInstance."""
 
-    def __init__(self, instances=None, max_instances=None, device=None):
+    def __init__(self, instances=None, max_instances=None, device=None, prefer=PREFER_FAST_TRACE, allow_update=False):
         self.device = device if device else get_current_device()
         instances = self._instances(instances)
         if max_instances is None:
             max_instances = max(len(instances), 1)
-        self.tlas = self.device.create_tlas(max_instances)
+        self.tlas = self.device.create_tlas(max_instances, prefer, allow_update)
         self.handle = self.tlas.resource()
         if instances:
             self.build(instances)
@@ -1205,9 +1262,19 @@ class TLAS(Resource):
 
     def build(self, instances):
         """Rebuild with new instances (no more than ``max_instances``)."""
-        self.tlas.build(
-            [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group) for i in self._instances(instances)]
-        )
+        instances = self._instances(instances)
+        lst = CommandList(self.device)
+        lst.build_tlas(self, instances)
+        lst.submit().wait()
+        self._blases = [i.blas for i in instances]
+
+    def update(self, instances):
+        """Refit (``allow_update``): only transforms, ids, masks and hit groups may change."""
+        instances = self._instances(instances)
+        lst = CommandList(self.device)
+        lst.build_tlas(self, instances, UPDATE)
+        lst.submit().wait()
+        self._blases = [i.blas for i in instances]
 
 
 class HitGroup:
@@ -1393,10 +1460,14 @@ class CommandList:
             dst_plane,
         )
 
-    def build_tlas(self, tlas, instances):
-        """Rebuild ``tlas`` with ``instances`` (as ``TLAS.build``)."""
+    def build_blas(self, blas, geometry, mode=BUILD):
+        """Build (or update) ``blas`` from ``TriangleGeometry`` / ``AabbGeometry``."""
+        self.handle.build_blas(blas.handle, [g._native() for g in geometry], mode)
+
+    def build_tlas(self, tlas, instances, mode=BUILD):
+        """Build (or update, ``mode=UPDATE``) ``tlas`` with ``instances`` (as ``TLAS.build``)."""
         self.handle.build_tlas(
-            tlas.tlas, [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group) for i in TLAS._instances(instances)]
+            tlas.tlas, [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group, i.flags) for i in TLAS._instances(instances)], mode
         )
 
     def barrier(self, *resources):

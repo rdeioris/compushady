@@ -465,7 +465,7 @@ fn tlas_build_feeds_ray_query_and_dispatch_rays() {
         let tri = gpu_buffer(&device, &floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
         let boxes = gpu_buffer(&device, &floats(&[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]));
         let blas = device
-            .create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_count: 0 }])
+            .create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }])
             .unwrap();
         let box_blas = device.create_blas(&[BlasGeometry::Aabbs { aabbs: &boxes, offset: 0, stride: 24, count: 1 }]).unwrap();
         // Pipelines are created with the TLAS before it is ever built.
@@ -486,13 +486,13 @@ fn tlas_build_feeds_ray_query_and_dispatch_rays() {
         };
         let mut list = device.create_command_list().unwrap();
         // The triangle only: the box ray misses.
-        list.build_tlas(&tlas, &instances[..1]).unwrap();
+        list.build_tlas(&tlas, &instances[..1], BuildMode::Build).unwrap();
         list.dispatch(&first, 1, 1, 1, &[]).unwrap();
         if let Some(rt) = &rt {
             list.dispatch_rays(rt, 2, 1, 1, &[]).unwrap();
         }
         // A rebuild in the same list waits for the traces before it.
-        list.build_tlas(&tlas, &instances).unwrap();
+        list.build_tlas(&tlas, &instances, BuildMode::Build).unwrap();
         list.dispatch(&second, 1, 1, 1, &[]).unwrap();
         device.submit(list).unwrap().wait().unwrap();
         assert_eq!(read_f32(&device, &first_out), vec![5.0, 7.0, -1.0, -1.0], "{:?}", device.backend());

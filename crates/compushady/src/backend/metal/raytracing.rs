@@ -5,9 +5,10 @@
 //! them away). Bound as SRVs they take a `[[buffer(n)]]` slot, and every BLAS of a bound TLAS is
 //! made resident with `useResource`.
 //!
-//! Builds are recorded in command lists. A BLAS is allocated at creation and built by the list
-//! `Device::create_blas` submits; a TLAS is allocated for its maximum instance count and every
-//! build writes its instances to a buffer of its own. The BLASes a TLAS references (kept alive
+//! Builds are recorded in command lists. A BLAS is allocated at creation, sized for its
+//! description, and built by `build_blas`; a TLAS is allocated for its maximum instance count
+//! and every build writes its instances to a buffer of its own. Scratch memory is a region the
+//! list gives each build (`crate::scratch`). The BLASes a TLAS references (kept alive
 //! and made resident when it is bound) change when the list holding the build is submitted, in
 //! submission order; work recorded later in the same list already sees them.
 
@@ -25,22 +26,25 @@ use super::command_list::Residency;
 use super::resource::MetalResource;
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
 use crate::types::*;
-use crate::{Error, Result};
+use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
 pub(crate) type Accel = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
-type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+pub(super) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 pub struct MetalAccel {
     gpu: Arc<Gpu>,
     accel: Accel,
     info: ResourceInfo,
     tlas: Option<Arc<Mutex<TlasState>>>,
+    /// Scratch bytes of a build and of a refit.
+    scratch: [u64; 2],
+    /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
+    descs: Vec<GeometryDesc>,
+    flags: AccelFlags,
 }
 
 struct TlasState {
     max_instances: u32,
-    /// Build scratch, shared by the builds of this TLAS (they are ordered by the tracker).
-    scratch: Buffer,
     /// BLASes of the last submitted build: kept alive, and made resident when the TLAS is bound.
     blases: Vec<Arc<dyn ResourceImpl>>,
     resident: Vec<Accel>,
@@ -82,58 +86,111 @@ fn new_accel(gpu: &Gpu, size: usize) -> Result<Accel> {
     gpu.device.newAccelerationStructureWithSize(size.max(1)).ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure".into()))
 }
 
-fn new_scratch(gpu: &Gpu, size: usize) -> Result<Buffer> {
+pub(super) fn new_scratch(gpu: &Gpu, size: usize) -> Result<Buffer> {
     gpu.device
         .newBufferWithLength_options(size.max(16), MTLResourceOptions::StorageModePrivate)
         .ok_or_else(|| Error::Backend("unable to create the acceleration structure scratch buffer".into()))
 }
 
-/// The descriptor of a BLAS over `geometry`.
-fn blas_descriptor(geometry: &[BlasGeometryImpl<'_>]) -> Result<Retained<MTLPrimitiveAccelerationStructureDescriptor>> {
-    let mut descs: Vec<Retained<MTLAccelerationStructureGeometryDescriptor>> = Vec::new();
-    for g in geometry {
-        match *g {
-            BlasGeometryImpl::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_count } => {
-                let v = buffer_of(vertices, "BLAS vertices")?;
+fn usage(flags: AccelFlags) -> MTLAccelerationStructureUsage {
+    let mut out = MTLAccelerationStructureUsage::None;
+    if flags.allow_update {
+        out |= MTLAccelerationStructureUsage::Refit;
+    }
+    if flags.prefer == BuildPreference::FastBuild {
+        out |= MTLAccelerationStructureUsage::PreferFastBuild;
+    }
+    out
+}
+
+pub(crate) fn instance_options(f: InstanceFlags) -> MTLAccelerationStructureInstanceOptions {
+    let mut out = MTLAccelerationStructureInstanceOptions::None;
+    if f.no_cull {
+        out |= MTLAccelerationStructureInstanceOptions::DisableTriangleCulling;
+    }
+    if f.front_ccw {
+        out |= MTLAccelerationStructureInstanceOptions::TriangleFrontFacingWindingCounterClockwise;
+    }
+    if f.force_opaque {
+        out |= MTLAccelerationStructureInstanceOptions::Opaque;
+    }
+    if f.force_non_opaque {
+        out |= MTLAccelerationStructureInstanceOptions::NonOpaque;
+    }
+    out
+}
+
+/// A primitive descriptor from the BLAS's descriptions. Sizing passes `None` (maximum counts, no
+/// buffers: Metal needs them only at build time); a build passes its inputs.
+fn blas_descriptor(descs: &[GeometryDesc], flags: AccelFlags, geometry: Option<&[BlasGeometryImpl<'_>]>) -> Result<Retained<MTLPrimitiveAccelerationStructureDescriptor>> {
+    let mut out: Vec<Retained<MTLAccelerationStructureGeometryDescriptor>> = Vec::new();
+    for (k, desc) in descs.iter().enumerate() {
+        match (*desc, geometry.map(|g| &g[k])) {
+            (GeometryDesc::Triangles { vertex_format, max_vertices, index_format, max_indices, flags: gf }, g) => {
                 let d = MTLAccelerationStructureTriangleGeometryDescriptor::descriptor();
-                d.setVertexBuffer(Some(&v));
-                unsafe { d.setVertexBufferOffset(vertex_offset as usize) };
-                d.setVertexStride(vertex_stride as usize);
-                d.setVertexFormat(MTLAttributeFormat::Float3);
-                match indices {
-                    Some(i) => {
-                        let i = buffer_of(i, "BLAS indices")?;
-                        d.setIndexBuffer(Some(&i));
-                        d.setIndexType(MTLIndexType::UInt32);
-                        d.setTriangleCount(index_count as usize / 3);
+                d.setVertexFormat(match vertex_format {
+                    VertexFormat::F32x3 => MTLAttributeFormat::Float3,
+                    VertexFormat::F16x4 => MTLAttributeFormat::Half4,
+                    VertexFormat::Snorm16x4 => MTLAttributeFormat::Short4Normalized,
+                });
+                if let Some(f) = index_format {
+                    d.setIndexType(if f == IndexFormat::U16 { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 });
+                }
+                match g {
+                    Some(&BlasGeometryImpl::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_offset, index_count }) => {
+                        let v = buffer_of(vertices, "BLAS vertices")?;
+                        d.setVertexBuffer(Some(&v));
+                        unsafe { d.setVertexBufferOffset(vertex_offset as usize) };
+                        d.setVertexStride(vertex_stride as usize);
+                        match indices {
+                            Some(i) => {
+                                let i = buffer_of(i, "BLAS indices")?;
+                                d.setIndexBuffer(Some(&i));
+                                unsafe { d.setIndexBufferOffset(index_offset as usize) };
+                                d.setTriangleCount(index_count as usize / 3);
+                            }
+                            None => d.setTriangleCount(vertex_count as usize / 3),
+                        }
                     }
-                    None => d.setTriangleCount(vertex_count as usize / 3),
+                    Some(_) => return Err(Error::Value("BLAS geometry kinds differ from the description".into())),
+                    None => d.setTriangleCount(if index_format.is_some() { max_indices } else { max_vertices } as usize / 3),
                 }
-                // As on D3D12/Vulkan: triangles are opaque (no any hit).
-                d.setOpaque(true);
-                descs.push(Retained::into_super(d));
+                d.setOpaque(gf.opaque);
+                d.setAllowDuplicateIntersectionFunctionInvocation(!gf.no_duplicate_any_hit);
+                out.push(Retained::into_super(d));
             }
-            BlasGeometryImpl::Aabbs { aabbs, offset, stride, count } => {
-                let b = buffer_of(aabbs, "BLAS AABBs")?;
+            (GeometryDesc::Aabbs { max_count, flags: gf }, g) => {
                 let d = MTLAccelerationStructureBoundingBoxGeometryDescriptor::descriptor();
-                d.setBoundingBoxBuffer(Some(&b));
-                unsafe {
-                    d.setBoundingBoxBufferOffset(offset as usize);
-                    d.setBoundingBoxStride(stride as usize);
+                match g {
+                    Some(&BlasGeometryImpl::Aabbs { aabbs, offset, stride, count }) => {
+                        let b = buffer_of(aabbs, "BLAS AABBs")?;
+                        d.setBoundingBoxBuffer(Some(&b));
+                        unsafe {
+                            d.setBoundingBoxBufferOffset(offset as usize);
+                            d.setBoundingBoxStride(stride as usize);
+                        }
+                        d.setBoundingBoxCount(count as usize);
+                    }
+                    Some(_) => return Err(Error::Value("BLAS geometry kinds differ from the description".into())),
+                    None => {
+                        unsafe { d.setBoundingBoxStride(24) };
+                        d.setBoundingBoxCount(max_count as usize);
+                    }
                 }
-                d.setBoundingBoxCount(count as usize);
-                d.setOpaque(false);
-                descs.push(Retained::into_super(d));
+                d.setOpaque(gf.opaque);
+                d.setAllowDuplicateIntersectionFunctionInvocation(!gf.no_duplicate_any_hit);
+                out.push(Retained::into_super(d));
             }
         }
     }
     let desc = MTLPrimitiveAccelerationStructureDescriptor::descriptor();
-    desc.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&descs)));
+    desc.setGeometryDescriptors(Some(&NSArray::from_retained_slice(&out)));
+    desc.setUsage(usage(flags));
     Ok(desc)
 }
 
 /// A TLAS descriptor over `count` instances in `instances`, referencing `blases`.
-fn tlas_descriptor(instances: &Buffer, count: usize, blases: &[Accel]) -> Retained<MTLInstanceAccelerationStructureDescriptor> {
+fn tlas_descriptor(instances: &Buffer, count: usize, blases: &[Accel], flags: AccelFlags) -> Retained<MTLInstanceAccelerationStructureDescriptor> {
     let desc = MTLInstanceAccelerationStructureDescriptor::descriptor();
     desc.setInstanceDescriptorBuffer(Some(instances));
     unsafe {
@@ -143,73 +200,100 @@ fn tlas_descriptor(instances: &Buffer, count: usize, blases: &[Accel]) -> Retain
     desc.setInstanceCount(count);
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(blases)));
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
+    desc.setUsage(usage(flags));
     desc
 }
 
 impl MetalAccel {
-    /// A BLAS for `geometry`, not built yet: a command list builds it (`record_build_blas`).
-    pub fn new_blas(gpu: Arc<Gpu>, geometry: &[BlasGeometryImpl<'_>]) -> Result<Self> {
-        let desc = blas_descriptor(geometry)?;
-        let sizes = gpu.device.accelerationStructureSizesWithDescriptor(&desc);
+    /// A BLAS sized for `desc`, not built yet: a command list builds it (`record_build_blas`).
+    pub fn new_blas(gpu: Arc<Gpu>, desc: &BlasDesc<'_>) -> Result<Self> {
+        let sizing = blas_descriptor(desc.geometry, desc.flags, None)?;
+        let sizes = gpu.device.accelerationStructureSizesWithDescriptor(&sizing);
         let accel = new_accel(&gpu, sizes.accelerationStructureSize)?;
         let size = accel.size() as u64;
-        Ok(Self { gpu, accel, info: info(size), tlas: None })
+        let scratch = [sizes.buildScratchBufferSize as u64, sizes.refitScratchBufferSize as u64];
+        Ok(Self { gpu, accel, info: info(size), tlas: None, scratch, descs: desc.geometry.to_vec(), flags: desc.flags })
     }
 
-    /// A TLAS with room for `max_instances`, built empty (valid to bind before its first build).
-    pub fn new_tlas(gpu: Arc<Gpu>, max_instances: u32) -> Result<Self> {
+    /// A TLAS with room for `desc.max_instances`, built empty (valid to bind before its first build).
+    pub fn new_tlas(gpu: Arc<Gpu>, desc: &TlasDesc) -> Result<Self> {
+        let max_instances = desc.max_instances;
         // Build sizes depend on the instance count only; Metal wants an instance buffer anyway.
         let stride = std::mem::size_of::<MTLAccelerationStructureUserIDInstanceDescriptor>();
         let instances = gpu
             .device
             .newBufferWithLength_options(stride, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| Error::Backend("unable to create the TLAS instance buffer".into()))?;
-        let sizing = tlas_descriptor(&instances, max_instances.max(1) as usize, &[]);
+        let sizing = tlas_descriptor(&instances, max_instances.max(1) as usize, &[], desc.flags);
         let sizes = gpu.device.accelerationStructureSizesWithDescriptor(&sizing);
         let accel = new_accel(&gpu, sizes.accelerationStructureSize)?;
         let scratch = new_scratch(&gpu, sizes.buildScratchBufferSize)?;
         let size = accel.size() as u64;
-        let empty = tlas_descriptor(&instances, 0, &[]);
+        let empty = tlas_descriptor(&instances, 0, &[], desc.flags);
         // Creation-time work outside command lists: the TLAS is new, nothing else uses it yet.
+        // The scratch of this build is its own, released once the build is done.
         gpu.submit(|cb| {
             let enc = cb.accelerationStructureCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal acceleration structure encoder".into()))?;
             enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&accel, &empty, &scratch, 0);
             enc.endEncoding();
             Ok(())
         })?;
-        let state = TlasState { max_instances, scratch, blases: Vec::new(), resident: Vec::new() };
-        Ok(Self { gpu, accel, info: info(size), tlas: Some(Arc::new(Mutex::new(state))) })
+        drop(scratch);
+        let state = TlasState { max_instances, blases: Vec::new(), resident: Vec::new() };
+        let scratch = [sizes.buildScratchBufferSize as u64, sizes.refitScratchBufferSize as u64];
+        Ok(Self { gpu, accel, info: info(size), tlas: Some(Arc::new(Mutex::new(state))), scratch, descs: Vec::new(), flags: desc.flags })
     }
 
-    /// Record the build of this BLAS from `geometry` (its scratch buffer goes to `residency`).
-    pub(crate) fn record_build_blas(
-        &self,
-        enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
-        geometry: &[BlasGeometryImpl<'_>],
-        residency: &mut Residency<'_>,
-    ) -> Result<()> {
+    /// Record the build (or in-place refit) of this BLAS from `geometry`, with its scratch
+    /// memory at `offset` of `scratch` (`scratch_size(mode)` bytes).
+    pub(crate) fn record_build_blas(&self, enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, geometry: &[BlasGeometryImpl<'_>], scratch: &Buffer, offset: usize, mode: BuildMode) -> Result<()> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
-        let desc = blas_descriptor(geometry)?;
-        let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(&desc);
-        if sizes.accelerationStructureSize > self.accel.size() {
-            return Err(Error::Value("the BLAS geometry changed since its creation".into()));
-        }
-        let scratch = new_scratch(&self.gpu, sizes.buildScratchBufferSize)?;
-        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, &scratch, 0);
-        let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*scratch);
-        residency.keep.push(r.retain());
+        let desc = blas_descriptor(&self.descs, self.flags, Some(geometry))?;
+        self.check_sizes(&desc, mode, "BLAS")?;
+        self.encode(enc, &desc, scratch, offset, mode);
         Ok(())
     }
 
-    /// Record a rebuild of this TLAS from `instances`: the instances go to a buffer of this
-    /// build (kept in `residency`), and the BLASes to hand to the TLAS at submit are returned.
+    /// The structure and the scratch region (`scratch_size(mode)` bytes: the build scratch, or
+    /// the refit scratch of an update) hold what `desc` needs.
+    fn check_sizes(&self, desc: &MTLAccelerationStructureDescriptor, mode: BuildMode, what: &str) -> Result<()> {
+        let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(desc);
+        let scratch = match mode {
+            BuildMode::Build => sizes.buildScratchBufferSize,
+            BuildMode::Update => sizes.refitScratchBufferSize,
+        };
+        if sizes.accelerationStructureSize > self.accel.size() || scratch as u64 > self.scratch_size(mode) {
+            let work = match mode {
+                BuildMode::Build => "build",
+                BuildMode::Update => "refit",
+            };
+            return Err(Error::Backend(format!("the Metal {what} is smaller than this {work} needs")));
+        }
+        Ok(())
+    }
+
+    /// A build of `desc`, or a refit in place (no destination: the source is updated).
+    fn encode(&self, enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, desc: &MTLAccelerationStructureDescriptor, scratch: &Buffer, offset: usize, mode: BuildMode) {
+        match mode {
+            BuildMode::Build => enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, desc, scratch, offset),
+            BuildMode::Update => unsafe { enc.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(&self.accel, desc, None, Some(scratch), offset) },
+        }
+    }
+
+    /// Record a rebuild (or in-place refit) of this TLAS from `instances`, with its scratch
+    /// memory at `offset` of `scratch` (`scratch_size(mode)` bytes): the instances go to a
+    /// buffer of this build (kept in `residency`), and the BLASes to hand to the TLAS at submit
+    /// are returned.
     pub(crate) fn record_build_tlas(
         &self,
         enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
         instances: &[TlasInstanceImpl<'_>],
         residency: &mut Residency<'_>,
+        scratch: &Buffer,
+        offset: usize,
+        mode: BuildMode,
     ) -> Result<PendingTlas> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         let state = shared.lock().unwrap();
@@ -241,7 +325,7 @@ impl MetalAccel {
             let column = |j: usize| MTLPackedFloat3 { x: m[0][j], y: m[1][j], z: m[2][j] };
             descs.push(MTLAccelerationStructureUserIDInstanceDescriptor {
                 transformationMatrix: MTLPackedFloat4x3 { columns: [column(0), column(1), column(2), column(3)] },
-                options: if inst.opaque { MTLAccelerationStructureInstanceOptions::Opaque } else { MTLAccelerationStructureInstanceOptions::None },
+                options: instance_options(inst.flags),
                 mask: inst.mask as u32,
                 intersectionFunctionTableOffset: 0,
                 accelerationStructureIndex: index as u32,
@@ -256,30 +340,50 @@ impl MetalAccel {
             .ok_or_else(|| Error::Backend("unable to create the TLAS instance buffer".into()))?;
         let ptr = upload.contents().as_ptr() as *mut MTLAccelerationStructureUserIDInstanceDescriptor;
         unsafe { std::ptr::copy_nonoverlapping(descs.as_ptr(), ptr, descs.len()) };
-        let desc = tlas_descriptor(&upload, descs.len(), &list);
-        let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(&desc);
-        if sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize > state.scratch.length() {
-            return Err(Error::Backend("the Metal TLAS is smaller than this build needs".into()));
-        }
-        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, &state.scratch, 0);
+        let desc = tlas_descriptor(&upload, descs.len(), &list, self.flags);
+        self.check_sizes(&desc, mode, "TLAS")?;
+        self.encode(enc, &desc, scratch, offset, mode);
         let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*upload);
         residency.keep.push(r.retain());
         Ok(PendingTlas { state: shared.clone(), blases, resident: list })
     }
 
-    /// Bind at `index` of a compute encoder, with the BLASes it references made resident: those
-    /// of the last build recorded earlier in this list, or else of the last submitted one.
-    pub(crate) fn bind(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
-        unsafe { enc.setAccelerationStructure_atBufferIndex(Some(&self.accel), index) };
-        let Some(shared) = &self.tlas else { return };
-        let resident = match residency.pending.iter().rev().find(|p| Arc::ptr_eq(&p.state, shared)) {
+    pub(super) fn is_tlas(&self) -> bool {
+        self.tlas.is_some()
+    }
+
+    /// The BLASes this TLAS references for work recorded now: those of the last build recorded
+    /// earlier in this list, or else of the last submitted one (none for a BLAS).
+    pub(super) fn resident(&self, residency: &Residency<'_>) -> Vec<Accel> {
+        let Some(shared) = &self.tlas else { return Vec::new() };
+        match residency.pending.iter().rev().find(|p| Arc::ptr_eq(&p.state, shared)) {
             Some(p) => p.resident.clone(),
             None => shared.lock().unwrap().resident.clone(),
-        };
-        for blas in &resident {
+        }
+    }
+
+    /// Bind at `index` of a compute encoder, with the BLASes it references made resident.
+    pub(crate) fn bind(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
+        unsafe { enc.setAccelerationStructure_atBufferIndex(Some(&self.accel), index) };
+        for blas in &self.resident(residency) {
             let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**blas);
             enc.useResource_usage(r, MTLResourceUsage::Read);
             // useResource does not retain: kept until the work completes.
+            residency.keep.push(r.retain());
+        }
+    }
+
+    /// Bind this TLAS at `index` of the vertex and fragment stages of a render encoder, with the
+    /// BLASes it references made resident for those stages (their references are only in the
+    /// TLAS). The rasterizer only takes TLASes (`check_slot`).
+    pub(super) fn bind_render(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
+        unsafe {
+            enc.setVertexAccelerationStructure_atBufferIndex(Some(&self.accel), index);
+            enc.setFragmentAccelerationStructure_atBufferIndex(Some(&self.accel), index);
+        }
+        for blas in &self.resident(residency) {
+            let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**blas);
+            enc.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
             residency.keep.push(r.retain());
         }
     }
@@ -300,5 +404,8 @@ impl ResourceImpl for MetalAccel {
     }
     fn is_acceleration_structure(&self) -> bool {
         true
+    }
+    fn scratch_size(&self, mode: BuildMode) -> u64 {
+        self.scratch[(mode == BuildMode::Update) as usize]
     }
 }

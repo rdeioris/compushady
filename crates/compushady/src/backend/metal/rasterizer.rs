@@ -16,6 +16,7 @@ use super::{Gpu, mtl_format};
 use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
 use super::compute::{BoundSlots, MetalBindingVersion, MetalSampler, Slots};
+use super::raytracing::MetalAccel;
 use super::resource::{MetalResource, is_untracked};
 use crate::backend::msl_graphics as slots;
 use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
@@ -184,8 +185,8 @@ fn msl_uses_heap(blob: &ShaderBlob) -> bool {
 }
 
 /// Check a resource fits its fixed slot (bindless: its heap slot; the fixed slots it fits are
-/// also bound for classic registers).
-fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u32) -> Result<()> {
+/// also bound for classic registers). A TLAS takes an SRV buffer slot, outside mesh pipelines.
+fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u32, mesh: bool) -> Result<()> {
     if bindless > 0 {
         r.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
         if index as u32 >= bindless {
@@ -193,11 +194,18 @@ fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u
         }
         return Ok(());
     }
-    let m = r
-        .as_any()
-        .downcast_ref::<MetalResource>()
-        .ok_or_else(|| Error::Value("Expected a metal Resource object (acceleration structures cannot be bound to a Rasterizer on Metal)".into()))?;
-    let max = if m.texture.is_some() { slots::TEXTURE_COUNT[class] } else { slots::BUFFER_COUNT[class] };
+    let max = if let Some(a) = r.as_any().downcast_ref::<MetalAccel>() {
+        if class != 1 || !a.is_tlas() {
+            return Err(Error::Value("only a TLAS can be bound to a pipeline, as an SRV".into()));
+        }
+        if mesh {
+            return Err(Error::Unsupported("acceleration structures in mesh pipelines on Metal".into()));
+        }
+        slots::BUFFER_COUNT[class]
+    } else {
+        let m = r.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
+        if m.texture.is_some() { slots::TEXTURE_COUNT[class] } else { slots::BUFFER_COUNT[class] }
+    };
     if index as u32 >= max {
         let class = ["CBV", "SRV", "UAV"][class];
         return Err(Error::Value(format!("Invalid {class} index {index}: Metal graphics pipelines take at most {max} of them")));
@@ -212,9 +220,10 @@ impl MetalRasterizer {
         let dsv = desc.dsv.map(|r| texture_of(r, "the depth target")).transpose()?;
         let b = &desc.bindings;
         let lists = [b.cbv, b.srv, b.uav];
+        let mesh = matches!(geometry, GraphicsStages::Mesh(..));
         for (class, list) in lists.iter().enumerate() {
             for (i, r) in list.iter().enumerate() {
-                check_slot(class, i, r, b.bindless)?;
+                check_slot(class, i, r, b.bindless, mesh)?;
             }
         }
         let heap = msl_uses_heap(ps)
@@ -320,7 +329,7 @@ impl MetalRasterizer {
     }
 
     /// Pipeline, depth and rasterizer state of a draw, then the resources.
-    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8]) {
+    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], residency: &mut Residency<'_>) {
         enc.setRenderPipelineState(&self.pipeline);
         enc.setDepthStencilState(Some(&self.depth_stencil));
         enc.setCullMode(self.cull);
@@ -330,7 +339,7 @@ impl MetalRasterizer {
         let b = self.bias;
         let clamp = if b.constant != 0 || b.slope != 0.0 { b.clamp } else { 0.0 };
         enc.setDepthBias_slopeScale_clamp(b.constant as f32, b.slope, clamp);
-        self.bind_all(enc, resources, push);
+        self.bind_all(enc, resources, push, residency);
     }
 
     fn check_push(&self, push: &[u8]) -> Result<()> {
@@ -403,7 +412,7 @@ impl MetalRasterizer {
         if let Some(table) = planned.heap {
             self.bind_heap(enc, table, residency);
         }
-        self.prepare(enc, planned.resources, push);
+        self.prepare(enc, planned.resources, push, residency);
         let primitive = self.primitive;
         match op {
             RenderOp::Clear { .. } => {}
@@ -605,11 +614,16 @@ impl MetalRasterizer {
         residency.keep.extend(table.used);
     }
 
-    fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8]) {
+    fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], residency: &mut Residency<'_>) {
         let mesh = self.mesh.is_some();
         for (class, list) in resources.iter().enumerate() {
             for (i, slot) in list.iter().enumerate() {
                 let Some(r) = slot else { continue };
+                if let Some(a) = r.as_any().downcast_ref::<MetalAccel>() {
+                    // A TLAS SRV (never bindless, never mesh: check_slot) takes a buffer slot.
+                    a.bind_render(enc, (slots::BUFFER_BASE[class] as usize) + i, residency);
+                    continue;
+                }
                 let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
                 // Bindless slots past the fixed ones are only reachable through the heap.
                 let fixed = if r.texture.is_some() { slots::TEXTURE_COUNT[class] } else { slots::BUFFER_COUNT[class] };
@@ -712,7 +726,7 @@ impl RasterizerImpl for MetalRasterizer {
             BindingClass::Uav => 2,
             BindingClass::Sampler => return Err(Error::Value("samplers cannot be rebound".into())),
         };
-        check_slot(class, index as usize, resource, self.bindless)?;
+        check_slot(class, index as usize, resource, self.bindless, self.mesh.is_some())?;
         let mut resources = self.resources.lock().unwrap();
         let list = &mut resources.slots_mut()[class];
         if index as usize >= list.len() {

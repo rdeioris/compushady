@@ -5,6 +5,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use crate::accel::{AccelList, Built};
 use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
@@ -12,7 +13,7 @@ use crate::fence::{Fence, GpuFuture};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
-    BindingClass, Blas, BlasGeometry, Buffer, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
+    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
 };
 
@@ -86,6 +87,8 @@ pub struct CommandList {
     resolved: Vec<BarrierImpl<'static>>,
     /// The render pass between `begin_render` and `end_render`.
     pass: Option<OpenPass>,
+    /// The acceleration structure builds recorded, and their submit-time checks.
+    accel: AccelList,
 }
 
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
@@ -110,7 +113,7 @@ impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
         let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -133,12 +136,14 @@ impl Device {
         // Held across the backend submit: submissions and state updates happen in one order.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
-        let CommandList { inner, tracker, resources, heaps, keep: mut kept, .. } = list;
+        list.accel.check_submit()?;
+        let CommandList { inner, tracker, resources, heaps, keep: mut kept, accel, .. } = list;
         let fence = {
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
             let fence = inner.submit(&resolved, fix.full)?;
             state.commit(&tracker, fix.full);
+            accel.commit();
             finish(&mut state);
             drop(state);
             fence
@@ -949,8 +954,55 @@ impl CommandList {
         self.run(&uses, false, Op::Copy { src: src.inner.as_ref(), dst: dst.inner.as_ref(), copy: &resolved })
     }
 
-    /// Rebuild `tlas` from `instances`.
-    pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>]) -> Result<()> {
+    /// Build (or update) `blas` from `geometry`, whose counts and offsets must fit the BLAS's
+    /// description. Builds of different structures need no barrier between them.
+    pub fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("build_blas")?;
+        self.check_device(&blas.device)?;
+        if !self.device.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
+        let inputs: Vec<_> = geometry.iter().map(|g| g.input_shape()).collect();
+        let built = Built::Blas(crate::accel::check_inputs(blas.descs(), &inputs)?);
+        if self.device.backend() == BackendKind::Metal {
+            crate::accel::check_metal_offsets(&inputs)?;
+        }
+        // Everything that can refuse the build outside `run` comes before the update check,
+        // which may leave a submit-time check behind.
+        for g in geometry {
+            let buffers = match *g {
+                BlasGeometry::Triangles { vertices, indices, .. } => [Some(vertices), indices],
+                BlasGeometry::Aabbs { aabbs, .. } => [Some(aabbs), None],
+            };
+            for b in buffers.into_iter().flatten() {
+                self.check_device(&b.device)?;
+            }
+        }
+        if mode == BuildMode::Update {
+            self.accel.check_update(&blas.state, &built)?;
+        }
+        let mut uses = Vec::new();
+        // An update reads the BLAS too (in place, spec §3.4): the write covers it.
+        self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
+        for g in geometry {
+            let inputs = match *g {
+                BlasGeometry::Triangles { vertices, indices, .. } => [Some(vertices), indices],
+                BlasGeometry::Aabbs { aabbs, .. } => [Some(aabbs), None],
+            };
+            for r in inputs.into_iter().flatten() {
+                self.resource_use(&mut uses, r, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+            }
+        }
+        let list = crate::accel::blas_geometry_impl(geometry);
+        self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list, mode })?;
+        self.accel.record(&blas.state, built);
+        Ok(())
+    }
+
+    /// Build (or update) `tlas` from `instances`. Every referenced BLAS must be built earlier in
+    /// this list or by a list submitted before this one (checked at submit).
+    pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>], mode: BuildMode) -> Result<()> {
         self.usable()?;
         self.not_in_pass("build_tlas")?;
         self.check_device(&tlas.resource.device)?;
@@ -961,12 +1013,22 @@ impl CommandList {
             self.check_device(&i.blas.device)?;
         }
         let list = tlas.instances_impl(instances)?;
+        let built = Tlas::built(instances);
+        if mode == BuildMode::Update {
+            self.accel.check_update(&tlas.state, &built)?;
+        }
         let mut uses = Vec::new();
+        // An update reads the TLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &tlas.resource.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
         for i in instances {
             self.touch(&mut uses, &i.blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
         }
-        self.run(&uses, false, Op::BuildTlas { tlas: tlas.resource.inner.as_ref(), instances: &list })
+        self.run(&uses, false, Op::BuildTlas { tlas: tlas.resource.inner.as_ref(), instances: &list, mode })?;
+        for i in instances {
+            self.accel.require_built(&i.blas.state);
+        }
+        self.accel.record(&tlas.state, built);
+        Ok(())
     }
 
     /// Mark `resources` so that their next use waits for everything before it (an escape
@@ -986,11 +1048,23 @@ impl CommandList {
         Ok(())
     }
 
-    /// Barriers the backend emitted so far (tests: Vulkan and D3D12 count them, other
-    /// backends return 0).
+    /// Barriers the backend emitted so far (tests: D3D12 and Vulkan count barriers, Metal
+    /// counts encoder boundaries and memory barriers, other backends return 0).
     #[doc(hidden)]
     pub fn barrier_count(&self) -> usize {
         self.inner.debug_barrier_count()
+    }
+
+    /// Acceleration structure build calls recorded so far: on Vulkan, merged builds count once; 0 elsewhere (tests).
+    #[doc(hidden)]
+    pub fn build_call_count(&self) -> usize {
+        self.inner.debug_build_calls()
+    }
+
+    /// Scratch bytes this list holds for its builds (tests).
+    #[doc(hidden)]
+    pub fn scratch_bytes(&self) -> u64 {
+        self.inner.debug_scratch_bytes()
     }
 }
 
@@ -1026,27 +1100,6 @@ impl CommandList {
             self.poisoned = true;
         }
         result
-    }
-
-    /// Build `blas` from `geometry` (the build at `Device::create_blas`). Takes the core handle,
-    /// which exists only once the BLAS is tracked (see `Device::track`).
-    pub(crate) fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>]) -> Result<()> {
-        self.usable()?;
-        self.not_in_pass("build_blas")?;
-        self.check_device(&blas.device)?;
-        let mut uses = Vec::new();
-        self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
-        for g in geometry {
-            let inputs = match *g {
-                BlasGeometry::Triangles { vertices, indices, .. } => [Some(vertices), indices],
-                BlasGeometry::Aabbs { aabbs, .. } => [Some(aabbs), None],
-            };
-            for r in inputs.into_iter().flatten() {
-                self.resource_use(&mut uses, r, Access::ShaderRead, Stages::ACCEL_BUILD)?;
-            }
-        }
-        let list = crate::blas_geometry_impl(geometry);
-        self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list })
     }
 
     /// Initial layout and zero fill of a new texture. Takes the core handle, which exists only

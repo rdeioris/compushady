@@ -157,6 +157,8 @@ pub(crate) struct Logical {
     pub unrestricted_copy_offsets: bool,
     /// Shader model 6.2 and OPTIONS4 Native16BitShaderOpsSupported (`enable_16bit_types`).
     pub shader_16bit: bool,
+    /// Free acceleration structure scratch chunks, with the fence value of their last list.
+    pub(crate) scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -360,6 +362,21 @@ impl Logical {
         unsafe { self.fence.GetCompletedValue() >= value }
     }
 
+    /// A scratch chunk of `size` bytes: a free one whose list is done, else a new buffer.
+    pub(crate) fn take_scratch(&self, size: u64) -> Result<ID3D12Resource> {
+        let pooled = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(v));
+        match pooled {
+            Some(c) => Ok(c),
+            None => raytracing::buffer(self, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+        }
+    }
+
+    /// The chunks of a list, free once fence value `value` is reached (0: never submitted).
+    pub(crate) fn give_back_scratch(&self, chunks: Vec<(u64, ID3D12Resource)>, value: u64) {
+        let dropped = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(v));
+        drop(dropped);
+    }
+
     /// Block until the fence reaches `value` (a null event makes D3D12 wait, from any thread).
     pub fn wait_for(&self, value: u64) -> Result<()> {
         unsafe {
@@ -514,6 +531,7 @@ impl D3d12Device {
                 fence,
                 event,
                 state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), garbage: Vec::new(), fence_value: 0 }),
+                scratch_pool: Mutex::new(crate::scratch::Pool::new()),
                 _driver_release: super::DriverRelease,
             })
         }
@@ -635,19 +653,19 @@ impl DeviceImpl for D3d12Device {
         }
         Ok(Arc::new(compute::D3d12Compute::new_raytracing(logical, library, desc)?))
     }
-    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_blas(&self, desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, geometry)?))
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, desc)?))
     }
-    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, max_instances)?))
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, desc)?))
     }
     unsafe fn create_swapchain(
         &self,

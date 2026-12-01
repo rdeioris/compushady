@@ -251,6 +251,8 @@ pub(crate) struct Logical {
     /// Indirect draws with a GPU draw count (VK_KHR_draw_indirect_count).
     pub draw_indirect_count: Option<ash::khr::draw_indirect_count::Device>,
     pub scratch_alignment: u64,
+    /// Free acceleration structure scratch chunks, with the timeline value of their last list.
+    pub(crate) scratch_pool: Mutex<crate::scratch::Pool<raytracing::ScratchChunk, u64>>,
     /// Mesh and task shaders (VK_EXT_mesh_shader) and their limits.
     pub mesh: Option<(ash::ext::mesh_shader::Device, crate::MeshShaderLimits)>,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
@@ -698,6 +700,7 @@ impl VulkanDevice {
                 rt_handle,
                 draw_indirect_count,
                 scratch_alignment,
+                scratch_pool: Mutex::new(crate::scratch::Pool::new()),
                 mesh,
                 dynamic_rendering,
                 shader_16bit,
@@ -1014,6 +1017,23 @@ impl Logical {
         Ok(value)
     }
 
+    /// A scratch chunk of `size` bytes: a free one whose list is done, else a new buffer.
+    pub(crate) fn take_scratch(self: &Arc<Self>, size: u64) -> Result<raytracing::ScratchChunk> {
+        let pooled = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(v));
+        match pooled {
+            Some(c) => Ok(c),
+            None => raytracing::ScratchChunk::new(self, size),
+        }
+    }
+
+    /// The chunks of a list, free once timeline value `value` is reached (0: never submitted).
+    pub(crate) fn give_back_scratch(&self, chunks: Vec<(u64, raytracing::ScratchChunk)>, value: u64) {
+        let dropped = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(v));
+        for c in dropped {
+            unsafe { c.handles.destroy(&self.device) };
+        }
+    }
+
     pub fn value_done(&self, value: u64) -> bool {
         match self.timeline {
             Some(t) => unsafe { self.device.get_semaphore_counter_value(t) }.is_ok_and(|v| v >= value),
@@ -1146,6 +1166,9 @@ impl Drop for Logical {
             let inflight = std::mem::take(&mut *self.inflight.lock().unwrap());
             for (_, h) in inflight.graveyard {
                 h.destroy(&self.device);
+            }
+            for c in self.scratch_pool.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+                c.handles.destroy(&self.device);
             }
             for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
                 self.device.destroy_command_pool(p.pool, None);
@@ -1301,19 +1324,19 @@ impl DeviceImpl for VulkanDevice {
         }
         Ok(Arc::new(compute::VulkanCompute::new_raytracing(logical, library, desc)?))
     }
-    fn create_blas(&self, geometry: &[super::BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_blas(&self, desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) on this device".into()));
         }
-        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_blas(logical, geometry)?))
+        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_blas(logical, desc)?))
     }
-    fn create_tlas(&self, max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) on this device".into()));
         }
-        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_tlas(logical, max_instances)?))
+        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_tlas(logical, desc)?))
     }
     unsafe fn create_swapchain(
         &self,

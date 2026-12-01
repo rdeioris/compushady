@@ -152,10 +152,10 @@ pub trait DeviceImpl: Send + Sync {
     fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing pipelines on the {} backend", self.backend().name())))
     }
-    fn create_blas(&self, _geometry: &[BlasGeometryImpl<'_>]) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
-    fn create_tlas(&self, _max_instances: u32) -> Result<Arc<dyn ResourceImpl>> {
+    fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
     /// # Safety
@@ -226,8 +226,9 @@ pub enum Op<'a> {
     },
     Clear { pipeline: &'a Arc<dyn RasterizerImpl>, color: [f32; 4], depth: f32 },
     Copy { src: &'a dyn ResourceImpl, dst: &'a dyn ResourceImpl, copy: &'a ResolvedCopy },
-    BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>] },
-    BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>] },
+    /// `mode` Update refits in place: the structure is the source and the destination.
+    BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>], mode: crate::BuildMode },
+    BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>], mode: crate::BuildMode },
     InitTexture { texture: &'a dyn ResourceImpl },
     /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
     /// blend constant to [0; 4]. Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*
@@ -333,8 +334,16 @@ pub trait CommandListImpl: Send {
     fn record(&mut self, op: Op<'_>) -> Result<()>;
     /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility barrier, submit.
     fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
-    /// Barriers emitted so far (tests only; backends that emit none return 0).
+    /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
     fn debug_barrier_count(&self) -> usize {
+        0
+    }
+    /// Acceleration structure build calls recorded so far (tests only; Vulkan merges builds into one call, others return 0).
+    fn debug_build_calls(&self) -> usize {
+        0
+    }
+    /// Scratch bytes the list holds (tests only; 0 without acceleration structure builds).
+    fn debug_scratch_bytes(&self) -> u64 {
         0
     }
     /// Return `sub` of `resource`, which the submitted lists left in `from`, to the state of a
@@ -346,11 +355,12 @@ pub trait CommandListImpl: Send {
     }
 }
 
-/// Geometry of a bottom level acceleration structure (buffers in GPU memory).
+/// Geometry of a bottom level acceleration structure build (buffers in GPU memory). Formats and
+/// flags are the BLAS's: each backend keeps its `GeometryDesc`s from creation.
 pub enum BlasGeometryImpl<'a> {
-    /// `vertex_count` positions (3 x f32 at the start of each `vertex_stride` element), with an
-    /// optional u32 index buffer of `index_count` entries.
-    Triangles { vertices: &'a dyn ResourceImpl, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a dyn ResourceImpl>, index_count: u32 },
+    /// `vertex_count` positions every `vertex_stride` bytes, with an optional index buffer of
+    /// `index_count` entries from `index_offset` bytes.
+    Triangles { vertices: &'a dyn ResourceImpl, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a dyn ResourceImpl>, index_offset: u64, index_count: u32 },
     /// `count` axis aligned boxes (6 x f32: min xyz, max xyz) for procedural primitives.
     Aabbs { aabbs: &'a dyn ResourceImpl, offset: u64, stride: u32, count: u32 },
 }
@@ -365,8 +375,7 @@ pub struct TlasInstanceImpl<'a> {
     pub mask: u8,
     /// Hit group offset of the instance in a ray tracing pipeline's shader binding table.
     pub hit_group: u32,
-    /// Treat every geometry as opaque.
-    pub opaque: bool,
+    pub flags: crate::InstanceFlags,
 }
 
 pub trait SwapchainImpl: Send + Sync {
@@ -498,6 +507,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     /// Alignment of texture rows in buffers (copies): 256 on D3D12 and wgpu, 1 elsewhere.
     fn row_alignment(&self) -> u32 {
         1
+    }
+    /// Scratch bytes a build (or update) of this acceleration structure needs (0: not one).
+    fn scratch_size(&self, _mode: crate::BuildMode) -> u64 {
+        0
     }
     /// True for views ([`view`](Self::view)): they cannot be copied or tiled.
     fn is_view(&self) -> bool {
