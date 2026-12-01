@@ -9,6 +9,9 @@
 //! - Every fallible function returns a status (`COMPUSHADY_OK` = 0, otherwise one of the
 //!   `COMPUSHADY_ERROR_*` codes); the message is available from `compushady_last_error()` on the
 //!   same thread.
+//! - HLSL compile options (defines, includes, the source's name, DXC flags) are passed to
+//!   `compushady_compile_hlsl_with()` and `compushady_reflect_hlsl_with()` as a
+//!   `CompushadyCompileOptions` (NULL or a zeroed struct: the plain compile).
 //! - Shader compile failures return `COMPUSHADY_ERROR_SHADER` (12); their diagnostics are read with
 //!   `compushady_last_diagnostic_count()` and `compushady_last_diagnostic()`.
 //! - Strings are UTF-8, NUL terminated.
@@ -912,7 +915,12 @@ impl IncludeResolver for CIncludes {
         if let (Some(callback), Ok(c_path)) = (self.callback, CString::new(path)) {
             let text = unsafe { callback(c_path.as_ptr(), self.user) };
             if !text.is_null() {
-                let owned = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+                // Text that isn't UTF-8 is refused like every other C string: the compile then
+                // fails at the include with a message saying so (as IncludeDir does for files).
+                let owned = match unsafe { CStr::from_ptr(text) }.to_str() {
+                    Ok(text) => text.to_owned(),
+                    Err(_) => format!("#error \"{} is not valid UTF-8 (include callback)\"\n", path.replace('"', "'")),
+                };
                 if let Some(free) = self.free {
                     unsafe { free(text, self.user) };
                 }
@@ -2876,5 +2884,70 @@ mod tests {
 
         c.optimization = 9;
         assert_eq!(unsafe { compile_options(&c) }.err(), Some(COMPUSHADY_ERROR_VALUE));
+    }
+
+    /// What the include callback was asked and what was freed, through `include_user`.
+    #[derive(Default)]
+    struct Calls {
+        asked: Vec<String>,
+        freed: Vec<String>,
+    }
+
+    unsafe extern "C" fn counting_callback(path: *const c_char, user: *mut c_void) -> *const c_char {
+        let calls = unsafe { &mut *(user as *mut Calls) };
+        let path = unsafe { CStr::from_ptr(path) }.to_str().unwrap().to_string();
+        calls.asked.push(path.clone());
+        let text: &CStr = match path.as_str() {
+            "both.hlsl" => c"from the callback",
+            "callback.hlsl" => c"from the callback",
+            "latin1.hlsl" => c"// caf\xe9",
+            _ => return ptr::null(),
+        };
+        // A copy the free callback releases, so a double free or a free of NULL would show.
+        CString::from(text).into_raw()
+    }
+
+    unsafe extern "C" fn counting_free(text: *const c_char, user: *mut c_void) {
+        let calls = unsafe { &mut *(user as *mut Calls) };
+        assert!(!text.is_null());
+        let text = unsafe { CString::from_raw(text as *mut c_char) };
+        calls.freed.push(text.to_string_lossy().into_owned());
+    }
+
+    /// Files, then the callback, then the directories; every non-NULL text is freed once with
+    /// the user pointer, NULL never is.
+    #[test]
+    fn include_lookup_order_and_free() {
+        let dir = std::env::temp_dir().join(format!("compushady-capi-includes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["both.hlsl", "dir.hlsl", "file.hlsl"] {
+            std::fs::write(dir.join(name), "from the directory").unwrap();
+        }
+        let files = [CompushadyIncludeFile { path: c"file.hlsl".as_ptr(), text: c"from the files".as_ptr() }];
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let dirs = [dir_c.as_ptr()];
+        let mut calls = Calls::default();
+        let mut c = CompushadyCompileOptions::zeroed();
+        c.include_files = files.as_ptr();
+        c.include_files_count = 1;
+        c.include_callback = Some(counting_callback);
+        c.include_free = Some(counting_free);
+        c.include_user = &mut calls as *mut Calls as *mut c_void;
+        c.include_dirs = dirs.as_ptr();
+        c.include_dirs_count = 1;
+        let o = unsafe { compile_options(&c) }.unwrap();
+        let r = o.includes.as_ref().unwrap();
+        assert_eq!(r.resolve("file.hlsl").as_deref(), Some("from the files"));
+        assert_eq!(r.resolve("both.hlsl").as_deref(), Some("from the callback"));
+        assert_eq!(r.resolve("callback.hlsl").as_deref(), Some("from the callback"));
+        assert_eq!(r.resolve("dir.hlsl").as_deref(), Some("from the directory"));
+        assert_eq!(r.resolve("nowhere.hlsl"), None);
+        // Not converted lossily: refused with a message at the include.
+        assert_eq!(r.resolve("latin1.hlsl").as_deref(), Some("#error \"latin1.hlsl is not valid UTF-8 (include callback)\"\n"));
+        drop(o);
+        // The files answered first, so the callback never saw file.hlsl.
+        assert_eq!(calls.asked, ["both.hlsl", "callback.hlsl", "dir.hlsl", "nowhere.hlsl", "latin1.hlsl"]);
+        assert_eq!(calls.freed, ["from the callback", "from the callback", "// caf\u{fffd}"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
