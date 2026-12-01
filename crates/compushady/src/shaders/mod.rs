@@ -29,8 +29,10 @@ pub mod naga_compile;
 mod reflect;
 mod diagnostics;
 pub use diagnostics::{Diagnostic, Severity};
-#[allow(unused_imports)]
-pub(crate) use diagnostics::{SOURCE_NAME, msl_error, normalize_include_path, shader_error};
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub(crate) use diagnostics::msl_error;
+#[cfg(any(feature = "naga", feature = "spirv-cross"))]
+pub(crate) use diagnostics::shader_error;
 #[cfg(feature = "naga")]
 pub(crate) use diagnostics::naga_diagnostic;
 mod options;
@@ -445,7 +447,8 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
     }
 }
 
-#[cfg(all(test, feature = "dxc"))]
+// The SPIR-V and DXIL scanners need no DXC; the tests compiling HLSL do.
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -477,9 +480,11 @@ mod tests {
         check_spirv_16bit_features(words.iter().copied(), false, true, "test").unwrap();
     }
 
+    #[cfg(feature = "dxc")]
     #[test]
     fn sixteen_bit_push_constants_need_the_feature() {
         if !dxc::available() {
+            println!("skipped: no dxc");
             return;
         }
         let blob = compile_hlsl_with(PUSH_HALF, "main", "cs_6_2", &CompileOptions::default().enable_16bit_types(), ShaderBinaryType::Spirv).unwrap();
@@ -502,20 +507,25 @@ mod tests {
         assert!(!dxil_uses_16bit(&code));
     }
 
+    #[cfg(feature = "dxc")]
     const HALF: &str = "struct Half2 { float16_t2 v; };
 RWStructuredBuffer<Half2> output : register(u0);
 [numthreads(1, 1, 1)]
 void main() { output[0].v = float16_t2(0.5, 1.5); }
 ";
+    #[cfg(feature = "dxc")]
     const FLOAT: &str = "RWStructuredBuffer<float> output : register(u0);
 [numthreads(1, 1, 1)]
 void main() { output[0] = 0.5; }
 ";
+    #[cfg(feature = "dxc")]
     const PUSH_HALF: &str = "struct Push { float16_t2 v; };\n[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);\nRWStructuredBuffer<uint> output : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { output[0] = uint(asuint16(push.v.x)) | (uint(asuint16(push.v.y)) << 16); }\n";
 
+    #[cfg(feature = "dxc")]
     #[test]
     fn sixteen_bit_blobs_are_detected() {
         if !dxc::available() {
+            println!("skipped: no dxc");
             return;
         }
         let half = CompileOptions::default().enable_16bit_types();
@@ -530,9 +540,11 @@ void main() { output[0] = 0.5; }
         }
     }
 
+    #[cfg(feature = "dxc")]
     #[test]
     fn sixteen_bit_blobs_need_the_capability() {
         if !dxc::available() {
+            println!("skipped: no dxc");
             return;
         }
         let blob = compile_hlsl_with(HALF, "main", "cs_6_2", &CompileOptions::default().enable_16bit_types(), ShaderBinaryType::Spirv).unwrap();

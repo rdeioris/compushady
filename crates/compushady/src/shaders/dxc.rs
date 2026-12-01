@@ -418,12 +418,25 @@ pub(crate) fn option_args(options: &CompileOptions, output: DxcOutput, auto_env:
     args
 }
 
+/// `option_args` for a compile whose `extra_args` may already name a SPIR-V target
+/// (`-fspv-target-env=…`). That one wins, as it already does over the automatic Vulkan 1.2: the
+/// target of `options.spirv_env` is left out, and the debug flags follow the `extra_args` target.
+pub(crate) fn tail_args(options: &CompileOptions, output: DxcOutput, extra_args: &[&str], auto_env: Option<SpirvEnv>) -> Vec<String> {
+    let Some(given) = extra_args.iter().find_map(|a| a.strip_prefix("-fspv-target-env")) else {
+        return option_args(options, output, auto_env);
+    };
+    let given = given.strip_prefix('=').and_then(SpirvEnv::from_dxc_name);
+    let options = CompileOptions { spirv_env: None, ..options.clone() };
+    option_args(&options, output, given)
+}
+
 /// Compile HLSL with DXC. `target` is a profile such as `cs_6_0`.
 pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str]) -> Result<Vec<u8>> {
     compile_with_options(source, entry_point, target, output, extra_args, &CompileOptions::default())
 }
 
-/// [`compile`] with [`CompileOptions`].
+/// [`compile`] with [`CompileOptions`]. A `-fspv-target-env=…` in `extra_args` wins over
+/// `options.spirv_env` (and over compushady's automatic Vulkan 1.2).
 pub fn compile_with_options(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> Result<Vec<u8>> {
     compile_recording(source, entry_point, target, output, extra_args, options).map(|(code, _)| code)
 }
@@ -462,13 +475,13 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
     if auto {
         extra.push("-fspv-target-env=vulkan1.2");
     }
-    let tail = option_args(options, output, auto.then_some(SpirvEnv::Vulkan1_2));
+    let tail = tail_args(options, output, &extra, auto.then_some(SpirvEnv::Vulkan1_2));
     let (result, loaded) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
     // Ray queries only an include uses show up once DXC has loaded it: compile again for Vulkan
     // 1.2, whether the first compile failed or not (only these shaders pay a second compile).
     if may_pick && !auto && loaded.iter().any(|(_, text)| uses_ray_queries(text)) {
         extra.push("-fspv-target-env=vulkan1.2");
-        let tail = option_args(options, output, Some(SpirvEnv::Vulkan1_2));
+        let tail = tail_args(options, output, &extra, Some(SpirvEnv::Vulkan1_2));
         let (result, loaded) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
         return result.map(|code| (code, loaded));
     }
@@ -668,6 +681,20 @@ mod tests {
         assert_eq!(option_args(&explicit, DxcOutput::Spirv, Some(SpirvEnv::Vulkan1_2)), ["-fspv-target-env=vulkan1.1", "-Zi"]);
     }
 
+    // A target in `extra_args` wins over `options.spirv_env`, and the debug flags follow it.
+    #[test]
+    fn extra_args_target_wins() {
+        let o = CompileOptions::default().debug_info().spirv_env(SpirvEnv::Vulkan1_1);
+        assert_eq!(tail_args(&o, DxcOutput::Spirv, &[], None), ["-fspv-target-env=vulkan1.1", "-Zi"]);
+        assert_eq!(tail_args(&o, DxcOutput::Spirv, &["-fspv-target-env=vulkan1.2"], None), ["-Zi", "-fspv-debug=vulkan-with-source"]);
+        let o = CompileOptions::default().debug_info().spirv_env(SpirvEnv::Vulkan1_3);
+        assert_eq!(tail_args(&o, DxcOutput::Spirv, &["-O1", "-fspv-target-env=vulkan1.1"], None), ["-Zi"]);
+        // A target compushady doesn't know (universal1.5, vulkan1.4): no extended debug info.
+        assert_eq!(tail_args(&o, DxcOutput::Spirv, &["-fspv-target-env=universal1.5"], None), ["-Zi"]);
+        // Without a target in `extra_args`, the same as `option_args`.
+        assert_eq!(tail_args(&o, DxcOutput::Spirv, &["-O1"], None), option_args(&o, DxcOutput::Spirv, None));
+    }
+
     #[test]
     fn optimization_levels() {
         for (level, flag) in [(Optimization::O0, Some("-O0")), (Optimization::O1, Some("-O1")), (Optimization::O2, Some("-O2")), (Optimization::O3, None)] {
@@ -697,6 +724,33 @@ mod tests {
         // Without includes nothing is recorded.
         let (_, loaded) = compile_recording("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", DxcOutput::Spirv, &[], &CompileOptions::default()).unwrap();
         assert!(loaded.is_empty());
+    }
+
+    /// Counts the resolver calls, per path.
+    struct Counting(crate::shaders::IncludeMap, std::sync::Mutex<Vec<String>>);
+
+    impl IncludeResolver for Counting {
+        fn resolve(&self, path: &str) -> Option<String> {
+            self.1.lock().unwrap().push(path.to_string());
+            self.0.resolve(path)
+        }
+    }
+
+    /// DXC asks for the same file under two spellings twice (so the include handler's duplicate
+    /// check is needed): `compile_recording` keeps it once.
+    #[test]
+    fn two_spellings_are_recorded_once() {
+        if !available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let lib = "#ifndef A_HLSL\n#define A_HLSL\nuint A() { return 2; }\n#endif\n";
+        let counting = std::sync::Arc::new(Counting(crate::shaders::IncludeMap::new([("lib/a.hlsl", lib)]), Default::default()));
+        let options = CompileOptions { includes: Some(counting.clone()), ..Default::default() };
+        let (_, loaded) = compile_recording(INCLUDING_TWICE, "main", "cs_6_0", DxcOutput::Spirv, &[], &options).unwrap();
+        // DXC doesn't merge "./lib/a.hlsl" and "lib\a.hlsl": the handler sees both loads.
+        assert_eq!(*counting.1.lock().unwrap(), ["lib/a.hlsl", "lib/a.hlsl"]);
+        assert_eq!(loaded, [("lib/a.hlsl".to_string(), lib.to_string())]);
     }
 
     struct Panicking;

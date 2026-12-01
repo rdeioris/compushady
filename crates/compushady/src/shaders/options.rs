@@ -30,15 +30,23 @@ pub struct CompileOptions {
     pub optimization: Optimization,
     /// DXIL: `-Zi -Qembed_debug`; SPIR-V: `-Zi`, plus `-fspv-debug=vulkan-with-source` when the
     /// SPIR-V target is Vulkan 1.2 or later. MSL and GLSL output carry none. The extended SPIR-V
-    /// debug info uses SPV_KHR_non_semantic_info, which the Vulkan backend doesn't enable: it is
-    /// meant for capture tools, and validation layers may flag such pipelines.
+    /// debug info uses SPV_KHR_non_semantic_info: the Vulkan backend enables
+    /// VK_KHR_shader_non_semantic_info wherever the device has it; on a device without it,
+    /// validation layers flag such pipelines.
     pub debug_info: bool,
     /// `-WX`.
     pub warnings_as_errors: bool,
     /// `-Zpr` (row-major matrices by default; DXC's default is column-major).
     pub row_major: bool,
-    /// `-fspv-target-env`; `None` keeps compushady's choice (DXC's default, or Vulkan 1.2 for ray
-    /// queries, ray tracing libraries and mesh shaders).
+    /// `-fspv-target-env`, for SPIR-V and for what is made from it (MSL, GLSL, the Metal ray
+    /// tracing emulation); ignored for DXIL. `None` keeps compushady's choice: DXC's default, or
+    /// Vulkan 1.2 for ray queries, ray tracing libraries and mesh shaders.
+    ///
+    /// To make that choice, compushady also scans the includes DXC loaded: when one mentions
+    /// `RayQuery` or `RaytracingAccelerationStructure` and the main source doesn't, the shader is
+    /// compiled a second time for Vulkan 1.2 (so a shared header declaring the scene's TLAS
+    /// doubles the compile time of every shader including it). An explicit target, such as
+    /// `spirv_env(SpirvEnv::Vulkan1_2)`, skips the scan and the second compile.
     pub spirv_env: Option<SpirvEnv>,
 }
 
@@ -84,6 +92,11 @@ impl SpirvEnv {
         }
     }
 
+    /// The target of a `-fspv-target-env=` value, `None` for one compushady doesn't know.
+    pub(crate) fn from_dxc_name(name: &str) -> Option<Self> {
+        [Self::Vulkan1_1, Self::Vulkan1_2, Self::Vulkan1_3].into_iter().find(|e| e.dxc_name() == name)
+    }
+
     /// DXC needs Vulkan 1.2 for `-fspv-debug=vulkan-with-source` (spec §4).
     pub(crate) fn has_extended_debug_info(self) -> bool {
         !matches!(self, Self::Vulkan1_1)
@@ -91,6 +104,11 @@ impl SpirvEnv {
 }
 
 /// Resolves `#include`s.
+///
+/// Called from DXC's include handler, possibly from several compiles on several threads at
+/// once. `None` is reported by DXC as a file it cannot open; a resolver that finds a file it
+/// cannot hand over (text that isn't valid UTF-8, say) can return an `#error` line saying why
+/// instead, as [`IncludeDir`] does, so the diagnostic names the real problem.
 pub trait IncludeResolver: Send + Sync {
     /// The text of the file at `path`, or `None` if there is none. `path` is the name in the
     /// `#include`, joined to the including file's directory by DXC and normalised by compushady
@@ -168,6 +186,9 @@ impl CompileOptions {
 ///
 /// The check works on the path's text only: a symlink inside the directory is followed wherever
 /// it points, and Windows device names (`CON`, `NUL`, `COM1`, ...) are not refused.
+///
+/// A file that exists but isn't valid UTF-8 resolves to a one-line `#error` saying so, so the
+/// compile fails with that message at the include rather than with "file not found".
 #[derive(Debug, Clone)]
 pub struct IncludeDir {
     root: PathBuf,
@@ -185,7 +206,8 @@ impl IncludeResolver for IncludeDir {
         if path.is_empty() || path.starts_with('/') || path.split('/').any(|p| p == ".." || p.contains(':')) {
             return None;
         }
-        std::fs::read_to_string(self.root.join(&path)).ok()
+        let bytes = std::fs::read(self.root.join(&path)).ok()?;
+        Some(String::from_utf8(bytes).unwrap_or_else(|_| format!("#error \"{} is not valid UTF-8\"\n", path.replace('"', "'"))))
     }
 }
 
@@ -235,6 +257,8 @@ mod tests {
         let absolute = base.join("outside.hlsl").to_string_lossy().into_owned();
         assert_eq!(dir.resolve(&absolute), None);
         assert_eq!(dir.resolve("lib/missing.hlsl"), None);
+        std::fs::write(root.join("lib").join("latin1.hlsl"), b"// caf\xe9\n").unwrap();
+        assert_eq!(dir.resolve("lib/latin1.hlsl").as_deref(), Some("#error \"lib/latin1.hlsl is not valid UTF-8\"\n"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

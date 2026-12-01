@@ -183,7 +183,7 @@ mod tests {
     fn lines_without_a_location() {
         let d = parse("error: validation errors\nsomething else\nfile.hlsl:4: warning: no column\n");
         assert_eq!(d.len(), 2, "{d:#?}");
-        assert_eq!(d[0],Diagnostic { file: None, line: 0, column: 0, severity: Severity::Error, message: "validation errors".into() });
+        assert_eq!(d[0], Diagnostic { file: None, line: 0, column: 0, severity: Severity::Error, message: "validation errors".into() });
         assert_eq!((d[1].file.as_deref(), d[1].line, d[1].column), (Some("file.hlsl"), 4, 0));
     }
 

@@ -21,8 +21,7 @@ fn clean(device: &Device) {
     // Validation layer 1.3.280 reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
     let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
     let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
-    assert!(reports.is_empty(), "{:?} validation reports:
-{reports:#?}", device.backend());
+    assert!(reports.is_empty(), "{:?} validation reports:\n{reports:#?}", device.backend());
 }
 
 /// Without DXC these tests cannot run: say so and return true.
@@ -93,7 +92,7 @@ fn defines() {
         assert_eq!(run(&device, &nine, &[], 4)[0], 9, "{:?}", device.backend());
         assert_eq!(run(&device, &extra, &[], 4)[0], 105, "{:?}", device.backend());
         // A second pipeline from the same shader reuses its compile.
-        assert_eq!(run(&device, &seven, &[], 4)[0], 7);
+        assert_eq!(run(&device, &seven, &[], 4)[0], 7, "{:?}", device.backend());
         assert_eq!(seven.compile_count(), 1, "{:?}", device.backend());
         clean(&device);
     }
@@ -134,6 +133,11 @@ fn named_source_diagnostics() {
         let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(BROKEN, "main", "cs_6_0", &CompileOptions::default().name("pass.hlsl"), t));
         let d = &diagnostics[0];
         assert_eq!((d.file.as_deref(), d.line, d.column, d.severity), (Some("pass.hlsl"), 7, 5, Severity::Error), "{t:?}: {message}");
+        // A name that looks like an option is still the file (DXC gets "./-x.hlsl").
+        let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(BROKEN, "main", "cs_6_0", &CompileOptions::default().name("-x.hlsl"), t));
+        let d = &diagnostics[0];
+        assert_eq!((d.file.as_deref(), d.line, d.column, d.severity), (Some("-x.hlsl"), 7, 5, Severity::Error), "{t:?}: {message}");
+        shaders::compile_hlsl_with(VALUE_SHADER, "main", "cs_6_0", &CompileOptions::default().name("-x.hlsl").define("VALUE", "1"), t).unwrap_or_else(|e| panic!("{t:?}: {e}"));
     }
 }
 
@@ -272,6 +276,71 @@ fn spirv_env() {
     };
     assert_eq!(version(SpirvEnv::Vulkan1_1), 0x0001_0300);
     assert_eq!(version(SpirvEnv::Vulkan1_3), 0x0001_0600);
+    // A target in the raw API's extra_args wins over the option.
+    let options = CompileOptions::default().spirv_env(SpirvEnv::Vulkan1_1);
+    let code = shaders::dxc::compile_with_options(&source, "main", "cs_6_0", shaders::dxc::DxcOutput::Spirv, &["-fspv-target-env=vulkan1.3"], &options).unwrap();
+    assert_eq!(u32::from_le_bytes(code[4..8].try_into().unwrap()), 0x0001_0600);
+}
+
+/// An IncludeMap that counts the files it is asked for.
+struct Counting {
+    files: IncludeMap,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Counting {
+    fn new(files: IncludeMap) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { files, calls: Default::default() })
+    }
+    fn take(&self) -> usize {
+        self.calls.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl shaders::IncludeResolver for Counting {
+    fn resolve(&self, path: &str) -> Option<String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.files.resolve(path)
+    }
+}
+
+/// Ray queries only an include uses cost a second compile (one resolver call each) for the
+/// automatic Vulkan 1.2; an explicit `spirv_env` skips the include scan and that compile.
+#[test]
+fn explicit_spirv_env_skips_the_include_scan() {
+    if no_dxc() {
+        return;
+    }
+    let counting = Counting::new(IncludeMap::new([("lib/trace.hlsl", TRACE_LIB)]));
+    let options = CompileOptions::default().includes(counting.clone());
+    shaders::compile_hlsl_with(TRACING, "main", "cs_6_5", &options, ShaderBinaryType::Spirv).unwrap();
+    assert_eq!(counting.take(), 2);
+    let spirv = shaders::compile_hlsl_with(TRACING, "main", "cs_6_5", &options.clone().spirv_env(SpirvEnv::Vulkan1_2), ShaderBinaryType::Spirv).unwrap();
+    assert_eq!(counting.take(), 1);
+    assert_eq!(u32::from_le_bytes(spirv.code[4..8].try_into().unwrap()), 0x0001_0500);
+}
+
+/// HLSL 2018 ray tracing libraries compile for D3D12 and Vulkan; Metal's emulation, which is
+/// HLSL 2021 code, refuses them when they are compiled.
+#[test]
+fn library_hlsl_version() {
+    if no_dxc() {
+        return;
+    }
+    let library = "RWStructuredBuffer<float> result : register(u0);\n[shader(\"raygeneration\")]\nvoid raygen() { result[0] = 1; }\n";
+    let options = CompileOptions::default().hlsl_version(2018);
+    let mut types = vec![ShaderBinaryType::Spirv];
+    if cfg!(windows) {
+        types.push(ShaderBinaryType::Dxil);
+    }
+    for t in types {
+        shaders::compile_hlsl_with(library, "", "lib_6_3", &options, t).unwrap_or_else(|e| panic!("{t:?}: {e}"));
+    }
+    match shaders::compile_hlsl_with(library, "", "lib_6_3", &options, ShaderBinaryType::Msl) {
+        Err(Error::Unsupported(message)) => assert!(message.contains("HLSL 2021"), "{message}"),
+        other => panic!("expected Error::Unsupported, got {:?}", other.map(|_| ())),
+    }
+    shaders::compile_hlsl_with(library, "", "lib_6_3", &CompileOptions::default().hlsl_version(2021), ShaderBinaryType::Msl).unwrap();
 }
 
 /// Spec §3.2: an explicit target overrides the automatic Vulkan 1.2 for ray queries.
@@ -433,6 +502,15 @@ fn include_dir() {
         assert_eq!((d.file.as_deref(), d.line, d.severity), (Some("<source>"), 1, Severity::Error), "{t:?}: {message}");
         assert!(message.contains("outside.hlsl"), "{t:?}: {message}");
     }
+    // A file that isn't UTF-8 says so, at the file.
+    std::fs::write(root.join("lib").join("latin1.hlsl"), b"uint A() { return 2; } // caf\xe9\n").unwrap();
+    let latin1 = INCLUDING.replace("lib/a.hlsl", "lib/latin1.hlsl");
+    for t in binary_types() {
+        let (message, diagnostics) = shader_error(shaders::compile_hlsl_with(&latin1, "main", "cs_6_0", &options, t));
+        let d = &diagnostics[0];
+        assert_eq!((d.file.as_deref(), d.line, d.severity), (Some("lib/latin1.hlsl"), 1, Severity::Error), "{t:?}: {message}");
+        assert!(d.message.contains("lib/latin1.hlsl is not valid UTF-8"), "{t:?}: {message}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -563,6 +641,156 @@ void main() { output[0] = uint(asuint16(push.v.x)) | (uint(asuint16(push.v.y)) <
         out.copy_to(&rb, &CopyRegion::default()).unwrap();
         let value = u32::from_le_bytes(rb.readback(0, 0).unwrap()[..4].try_into().unwrap());
         assert_eq!(value, 0x3E00_3800, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §6.6: `debug_info` pipelines run. SPIR-V for Vulkan 1.2 carries
+/// NonSemantic.Shader.DebugInfo (SPV_KHR_non_semantic_info): with COMPUSHADY_TEST_DEBUG=1 the
+/// validation layers check that the device enabled VK_KHR_shader_non_semantic_info.
+#[test]
+fn debug_info_pipelines() {
+    if no_dxc() {
+        return;
+    }
+    for device in devices() {
+        let shader = shaders::hlsl_with(VALUE_SHADER, "main", "cs_6_0", CompileOptions::default().define("VALUE", "7").debug_info().spirv_env(SpirvEnv::Vulkan1_2));
+        assert_eq!(run(&device, &shader, &[], 4)[0], 7, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// The pixel at (`x`, `y`) of an RGBA8 texture (from tests/rasterizer.rs).
+fn pixel(device: &Device, target: &Texture, x: u32, y: u32) -> Vec<u8> {
+    let rb = device.create_buffer(BufferDesc { size: target.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    target.copy_to(&rb, &CopyRegion::default()).unwrap();
+    let w = target.info().width();
+    let all = rb.readback2d(target.row_pitch(), w, target.info().height(), 4).unwrap();
+    all[((y * w + x) * 4) as usize..][..4].to_vec()
+}
+
+/// A full-screen triangle whose colour comes from an include and a define.
+const RASTER_SHADER: &str = "#include \"color.hlsl\"
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id], 0, 1);
+}
+float4 ps() : SV_Target { return Color(); }
+";
+
+/// Options and includes reach vertex and pixel shaders as they reach compute shaders.
+#[test]
+fn rasterizer_with_options() {
+    if no_dxc() {
+        return;
+    }
+    let options = CompileOptions::default().define("GREEN", "51").includes(IncludeMap::new([("color.hlsl", "float4 Color() { return float4(1, GREEN / 255.0, 0, 1); }\n")]));
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            println!("skipped: {:?} has no rasterizer", device.backend());
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
+        let vs = shaders::hlsl_with(RASTER_SHADER, "vs", "vs_6_0", options.clone());
+        let ps = shaders::hlsl_with(RASTER_SHADER, "ps", "ps_6_0", options.clone());
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], ..Default::default() }).unwrap_or_else(|e| panic!("{:?}: {e}", device.backend()));
+        r.clear([0.0, 0.0, 0.0, 0.0]).unwrap();
+        r.draw(3, 1, 0, 0, &[]).unwrap();
+        assert_eq!(pixel(&device, &target, 4, 4), [255, 51, 0, 255], "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// A `half` interpolant from the vertex to the pixel shader (16-bit stage IO).
+const HALF_VARYING: &str = "struct V { float4 position : SV_Position; half4 color : COLOR; };
+V vs(uint id : SV_VertexID)
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    V v;
+    v.position = float4(p[id], 0, 1);
+    v.color = half4(1, 0, 1, 1);
+    return v;
+}
+float4 ps(V v) : SV_Target { return v.color; }
+";
+
+/// 16-bit stage inputs/outputs render where the device has them; a Vulkan device without
+/// storageInputOutput16 refuses the pipeline with Error::Unsupported naming the feature.
+#[test]
+fn sixteen_bit_stage_io() {
+    if no_dxc() {
+        return;
+    }
+    let options = CompileOptions::default().enable_16bit_types();
+    for device in devices() {
+        if !device.capabilities().rasterizer {
+            println!("skipped: {:?} has no rasterizer", device.backend());
+            continue;
+        }
+        if !device.capabilities().shader_16bit {
+            println!("skipped: {:?} has no 16-bit shader types", device.backend());
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
+        let vs = shaders::hlsl_with(HALF_VARYING, "vs", "vs_6_2", options.clone());
+        let ps = shaders::hlsl_with(HALF_VARYING, "ps", "ps_6_2", options.clone());
+        let r = match device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], ..Default::default() }) {
+            Err(Error::Unsupported(m)) if device.backend() == BackendKind::Vulkan => {
+                assert!(m.contains("storageInputOutput16"), "{m}");
+                println!("skipped: {:?} has no storageInputOutput16 ({m})", device.backend());
+                clean(&device);
+                continue;
+            }
+            r => r.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())),
+        };
+        r.clear([0.0, 0.0, 0.0, 0.0]).unwrap();
+        r.draw(3, 1, 0, 0, &[]).unwrap();
+        assert_eq!(pixel(&device, &target, 4, 4), [255, 0, 255, 255], "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Concurrent compiles sharing one resolver: 4 threads x 4 shaders, each compiled for every
+/// binary type, then run where there is a device.
+#[test]
+fn concurrent_compiles_share_a_resolver() {
+    if no_dxc() {
+        return;
+    }
+    let counting = Counting::new(IncludeMap::new([("lib/a.hlsl", LIB_A), ("lib/b.hlsl", LIB_B)]));
+    let source = "#include \"lib/a.hlsl\"
+RWStructuredBuffer<uint> output : register(u0);
+[numthreads(1, 1, 1)]
+void main() { output[0] = A() * 100 + B() * 10 + VALUE; }
+";
+    let shaders: Vec<(u32, Shader)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4u32)
+            .map(|thread| {
+                let counting = counting.clone();
+                s.spawn(move || {
+                    (0..4u32)
+                        .map(|i| {
+                            let value = thread * 4 + i;
+                            let options = CompileOptions::default().includes(counting.clone()).define("VALUE", value.to_string());
+                            let shader = shaders::hlsl_with(source, "main", "cs_6_0", options);
+                            for t in binary_types() {
+                                shader.compile(t).unwrap_or_else(|e| panic!("{t:?}: {e}"));
+                            }
+                            (230 + value, shader)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    // Every compile asked for lib/a.hlsl and lib/b.hlsl once.
+    assert_eq!(counting.take(), 16 * binary_types().len() * 2);
+    for device in devices() {
+        for (expected, shader) in &shaders {
+            assert_eq!(run(&device, shader, &[], 4)[0], *expected, "{:?}", device.backend());
+        }
         clean(&device);
     }
 }
