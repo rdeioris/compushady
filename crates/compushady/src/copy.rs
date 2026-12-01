@@ -99,6 +99,13 @@ pub fn resolve_copy(src: &ResourceInfo, src_align: u32, dst: &ResourceInfo, dst_
                     src.width(), src.height(), src.depth(), src.slices(), dst.width(), dst.height(), dst.depth(), dst.slices()
                 )));
             }
+            // D3D12 and Vulkan copy depth and stencil only by whole subresources.
+            if ds(st.format) && (r.src_x | r.src_y | r.src_z | r.dst_x | r.dst_y | r.dst_z != 0 || [width, height, depth] != [sw, sh, sd] || [width, height, depth] != [dw, dh, dd]) {
+                return Err(Error::Value(format!(
+                    "{:?} texture copies cover the whole mip on both sides: origins 0 and the full extent ({sw}x{sh}x{sd} to {dw}x{dh}x{dd}, {width}x{height}x{depth} given)",
+                    st.format
+                )));
+            }
             let (bw, bh) = sf.block_extent();
             let edge_x = r.src_x + width == sw && r.dst_x + width == dw;
             let edge_y = r.src_y + height == sh && r.dst_y + height == dh;
@@ -151,7 +158,7 @@ fn plane_size(info: &ResourceInfo, align: u32, mip: u32, plane: Plane) -> Result
     Ok(crate::layout::plane_layout(&t, mip, plane, align)?.size)
 }
 
-/// Compressed formats: buffer offsets go by whole blocks. Depth and stencil formats (every plane,
+/// Buffer offsets go by whole texels (blocks of compressed formats) of the plane. Depth and stencil formats (every plane,
 /// and D32_FLOAT, whose depth resolves to `Plane::All`): by 4 bytes, as Vulkan and WebGPU require
 /// (D3D12 is stricter still, Metal is satisfied).
 fn check_block_offset(texture: &ResourceInfo, plane: Plane, offset: u64) -> Result<()> {
@@ -161,7 +168,7 @@ fn check_block_offset(texture: &ResourceInfo, plane: Plane, offset: u64) -> Resu
     }
     let f = plane_format(texture, plane);
     let block = f.block_size().unwrap_or(1) as u64;
-    if f.is_compressed() && offset % block != 0 {
+    if offset % block != 0 {
         return Err(Error::Value(format!("the buffer offset of a {f:?} copy must be a multiple of {block} bytes ({offset} given)")));
     }
     Ok(())
@@ -297,12 +304,49 @@ mod tests {
         assert!(resolve_copy(&d32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 4, ..Default::default() }).is_ok());
         assert!(matches!(resolve_copy(&buffer(2048), 1, &ds, 256, &CopyRegion { size: 1024, src_offset: 1, dst_plane: Plane::Stencil, ..Default::default() }), Err(Error::Value(_))));
         assert!(resolve_copy(&buffer(2048), 1, &ds, 256, &CopyRegion { size: 1024, src_offset: 4, dst_plane: Plane::Stencil, ..Default::default() }).is_ok());
-        // colour formats keep their own rules
-        assert!(resolve_copy(&r32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 2, ..Default::default() }).is_ok());
+        // colour formats go by their own texel size
+        assert!(matches!(resolve_copy(&r32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 2, ..Default::default() }), Err(Error::Value(_))));
+        assert!(resolve_copy(&r32, 256, &buffer(2048), 1, &CopyRegion { dst_offset: 4, ..Default::default() }).is_ok());
         // depth and stencil formats copy between textures of the same format only
         assert!(matches!(resolve_copy(&r32, 1, &d32, 1, &CopyRegion::default()), Err(Error::Value(_))));
         assert!(matches!(resolve_copy(&d32, 1, &r32, 1, &CopyRegion::default()), Err(Error::Value(_))));
         assert!(resolve_copy(&d32, 1, &d32, 1, &CopyRegion::default()).is_ok());
+    }
+
+    #[test]
+    fn depth_stencil_texture_copies_are_whole() {
+        let a = texture(TextureDesc::d2(8, 8, Format::D32_FLOAT_S8X24_UINT).with_mips(2), 1);
+        let b = texture(TextureDesc::d2(8, 8, Format::D32_FLOAT_S8X24_UINT).with_mips(2), 1);
+        let small = texture(TextureDesc::d2(4, 4, Format::D32_FLOAT_S8X24_UINT), 1);
+        let d32 = texture(TextureDesc::d2(8, 8, Format::D32_FLOAT), 1);
+        let value = |r: Result<ResolvedCopy>| matches!(r, Err(Error::Value(_)));
+        let depth = CopyRegion { src_plane: Plane::Depth, dst_plane: Plane::Depth, ..Default::default() };
+        assert!(resolve_copy(&a, 1, &b, 1, &depth).is_ok());
+        assert!(resolve_copy(&a, 1, &b, 1, &CopyRegion { src_mip: 1, dst_mip: 1, ..depth }).is_ok());
+        assert!(resolve_copy(&a, 1, &small, 1, &CopyRegion { src_mip: 1, ..depth }).is_ok(), "mip 1 of 8x8 is the whole 4x4");
+        // partial extents, non-zero origins, or mips of different sizes are refused
+        assert!(value(resolve_copy(&a, 1, &b, 1, &CopyRegion { width: 4, height: 4, ..depth })));
+        assert!(value(resolve_copy(&a, 1, &b, 1, &CopyRegion { src_x: 4, dst_x: 4, width: 4, ..depth })));
+        assert!(value(resolve_copy(&a, 1, &b, 1, &CopyRegion { dst_y: 4, height: 4, src_mip: 1, ..depth })));
+        assert!(value(resolve_copy(&small, 1, &b, 1, &depth)), "4x4 into the 8x8 mip 0");
+        assert!(value(resolve_copy(&a, 1, &b, 1, &CopyRegion { src_plane: Plane::Stencil, dst_plane: Plane::Stencil, width: 2, height: 2, ..Default::default() })));
+        assert!(value(resolve_copy(&d32, 1, &d32, 1, &CopyRegion { src_x: 1, width: 7, ..Default::default() })));
+        assert!(resolve_copy(&d32, 1, &d32, 1, &CopyRegion::default()).is_ok());
+    }
+
+    #[test]
+    fn buffer_offsets_go_by_texels() {
+        let f = texture(TextureDesc::d2(4, 4, Format::R32G32B32A32_FLOAT), 256);
+        let value = |r: Result<ResolvedCopy>| matches!(r, Err(Error::Value(_)));
+        assert!(value(resolve_copy(&buffer(4096), 1, &f, 256, &CopyRegion { size: 1024, src_offset: 4, ..Default::default() })));
+        assert!(value(resolve_copy(&f, 256, &buffer(4096), 1, &CopyRegion { dst_offset: 8, ..Default::default() })));
+        assert!(resolve_copy(&buffer(4096), 1, &f, 256, &CopyRegion { size: 1024, src_offset: 16, ..Default::default() }).is_ok());
+        assert!(resolve_copy(&f, 256, &buffer(4096), 1, &CopyRegion { dst_offset: 16, ..Default::default() }).is_ok());
+        // the plane decides: NV12's chroma texels are 2 bytes, its luma 1
+        let nv = texture(TextureDesc::d2(8, 4, Format::NV12), 1);
+        assert!(value(resolve_copy(&nv, 1, &buffer(64), 1, &CopyRegion { dst_offset: 1, src_plane: Plane::Uv, ..Default::default() })));
+        assert!(resolve_copy(&nv, 1, &buffer(64), 1, &CopyRegion { dst_offset: 2, src_plane: Plane::Uv, ..Default::default() }).is_ok());
+        assert!(resolve_copy(&nv, 1, &buffer(64), 1, &CopyRegion { dst_offset: 1, src_plane: Plane::Y, ..Default::default() }).is_ok());
     }
 
     #[test]

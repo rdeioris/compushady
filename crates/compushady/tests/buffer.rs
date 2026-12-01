@@ -93,3 +93,16 @@ fn zero_size_buffer_fails() {
         assert!(matches!(device.create_buffer(BufferDesc::default()), Err(Error::Buffer(_))));
     }
 }
+
+/// Typed buffers keep the formats of earlier releases, on every backend.
+#[test]
+fn typed_buffers_take_legacy_formats() {
+    for device in devices() {
+        let b = device.backend();
+        let typed = |format| device.create_buffer(BufferDesc { size: 64, format: Some(format), ..Default::default() });
+        for format in [Format::R9G9B9E5_SHAREDEXP, Format::R11G11B10_FLOAT, Format::BC1_UNORM, Format::NV12, Format::D24_UNORM_S8_UINT] {
+            assert!(matches!(typed(format), Err(Error::Buffer(_))), "{b:?} {format:?}");
+        }
+        typed(Format::R32_FLOAT).unwrap();
+    }
+}

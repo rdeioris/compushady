@@ -332,6 +332,46 @@ fn depth_stencil() {
     }
 }
 
+const WRITE_FLOAT: &str = r#"
+RWTexture2D<float> t : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    t[uint2(0, 0)] = 1;
+}
+"#;
+
+#[test]
+fn storage_views_of_depth_planes_are_refused() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let b = device.backend();
+        let shader = shaders::hlsl(WRITE_FLOAT, "main", "cs_6_0");
+        let mut tried = 0;
+        for format in [Format::D32_FLOAT, Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT] {
+            let caps = device.format_caps(format);
+            if !(caps.depth && caps.sampled) {
+                continue;
+            }
+            let t = device.create_texture(TextureDesc::d2(4, 4, format)).unwrap();
+            let planes: &[Plane] = if format.has_stencil() { &[Plane::Depth, Plane::Stencil] } else { &[Plane::Depth] };
+            for &plane in planes {
+                // the view shows R32_FLOAT or R8_UINT, which may be storage formats: the texture's format decides
+                let v = t.view(&ViewDesc::new().with_plane(plane)).unwrap();
+                let r = device.create_compute(&shader, ComputeDesc { uav: &[&v], ..Default::default() });
+                assert!(matches!(r, Err(Error::Unsupported(_))), "{b:?} {format:?} {plane:?}: {:?}", r.err());
+                tried += 1;
+            }
+        }
+        if tried == 0 {
+            println!("skipped: {b:?}: no depth-stencil format");
+        }
+        clean(&device);
+    }
+}
+
 #[test]
 fn srgb_view_of_a_unorm_texture() {
     for device in command_list_devices() {
@@ -445,6 +485,35 @@ fn baked_clear_of_one_slice() {
         assert_eq!(texel(&device, &t, 0, 0), [1, 2, 3, 4], "{b:?}: slice 0");
         assert_eq!(texel(&device, &t, 0, 1), [255, 0, 0, 255], "{b:?}: slice 1");
         assert_eq!(texel(&device, &t, 0, 2), [21, 2, 3, 4], "{b:?}: slice 2");
+        clean(&device);
+    }
+}
+
+/// A mip view of a whole array texture is a baked target: the one-shot indexed draw lands in its
+/// first slice, as on the texture itself.
+#[test]
+fn baked_mip_view_of_an_array() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in command_list_devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(8, 8, RGBA).with_mips(2).with_slices(2)).unwrap();
+        for slice in 0..2 {
+            fill(&device, &t, 0, slice, [1, 2, 3, 4]);
+            fill(&device, &t, 1, slice, [5, 6, 7, 8]);
+        }
+        let v = supported!(device, t.view(&ViewDesc::new().with_mips(1..2)));
+        let r = supported!(device, baked(&device, &v, "ps"));
+        let bytes: Vec<u8> = [0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let up = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload(&bytes, 0).unwrap();
+        let ib = device.create_buffer(BufferDesc { size: 12, ..Default::default() }).unwrap();
+        up.copy_to(&ib, &CopyRegion::default()).unwrap();
+        r.draw_indexed(&ib, 0, IndexFormat::U32, 3, 1, 0, 0, 0, &[]).unwrap();
+        assert_eq!(texel(&device, &t, 1, 0), [0, 0, 0, 255], "{b:?}: mip 1, slice 0");
+        assert_eq!(texel(&device, &t, 1, 1), [5, 6, 7, 8], "{b:?}: mip 1, slice 1");
+        assert_eq!(texel(&device, &t, 0, 0), [1, 2, 3, 4], "{b:?}: mip 0, slice 0");
         clean(&device);
     }
 }

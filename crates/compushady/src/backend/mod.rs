@@ -116,6 +116,11 @@ pub trait DeviceImpl: Send + Sync {
     fn check_plane_copy(&self, _format: Format, _plane: Plane, _into_texture: bool, _texture_to_texture: bool) -> Result<()> {
         Ok(())
     }
+    /// Buffer offsets of buffer-texture copies must be multiples of this (D3D12's footprint
+    /// placement: 512). The core refuses the rest as unsupported.
+    fn buffer_copy_offset_alignment(&self) -> u64 {
+        1
+    }
     fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>>;
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>>;

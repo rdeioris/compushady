@@ -647,8 +647,9 @@ impl CommandList {
 
     /// Rule 2: a target is a 2D texture (no array), or a view of one mip and one slice of a 2D
     /// texture, of the pass's size, with a depth format exactly when it is the depth target. A
-    /// depth target view is `Plane::All` (spec §4.1). `arrays` lets a whole 2D array through (the
-    /// one-shot `Rasterizer::draw_indexed` on baked targets: slice 0, like `Rasterizer::draw`).
+    /// depth target view is `Plane::All` (spec §4.1). `arrays` lets a whole 2D array, or a view of
+    /// one mip of the whole array, through (the one-shot `Rasterizer::draw_indexed` on baked
+    /// targets: slice 0, like `Rasterizer::draw`).
     fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>) -> Result<Format> {
         self.check_device(&t.device)?;
         let (texture, view) = match t.backend_impl().view_of() {
@@ -661,7 +662,8 @@ impl CommandList {
         }
         match view {
             None if tex.slices > 1 && !arrays => return Err(Error::Value("an array texture is a render pass target through a view of one slice (ViewDesc::with_slices)".into())),
-            Some(v) if v.mips.len() != 1 || v.slices.len() != 1 => {
+            // baked targets: a mip view of the whole array draws into its first slice, as on the texture
+            Some(v) if v.mips.len() != 1 || (v.slices.len() != 1 && !(arrays && v.slices == (0..tex.slices))) => {
                 return Err(Error::Value(format!("a render pass target view shows one mip and one slice ({} mips, {} slices given)", v.mips.len(), v.slices.len())));
             }
             Some(v) if v.plane != Plane::All => return Err(Error::Value("a plane view cannot be a render pass target".into())),

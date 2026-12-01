@@ -257,7 +257,8 @@ impl Device {
             return Err(Error::Buffer("zero size buffer".into()));
         }
         if let Some(format) = desc.format {
-            if format.pixel_size().is_none() || format.has_stencil() {
+            // typed buffers keep the formats of earlier releases (not RGB9E5, RG11B10 or any new one)
+            if format.pixel_size().is_none() || format.has_stencil() || !crate::backend::legacy_caps(format).sampled {
                 return Err(Error::Buffer("invalid pixel format".into()));
             }
         }
@@ -759,6 +760,12 @@ impl Resource {
             return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane".into()));
         }
         let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
+        let placement = self.device.inner.buffer_copy_offset_alignment();
+        if let ResolvedCopy::BufferToTexture { src_offset: offset, .. } | ResolvedCopy::TextureToBuffer { dst_offset: offset, .. } = resolved {
+            if offset % placement != 0 {
+                return Err(Error::Unsupported(format!("{:?} places buffer-texture copies at multiples of {placement} bytes ({offset} given)", self.device.backend())));
+            }
+        }
         match resolved {
             ResolvedCopy::BufferToTexture { dst_plane, .. } => self.device.inner.check_plane_copy(dst.info().texture.unwrap().format, dst_plane, true, false)?,
             ResolvedCopy::TextureToBuffer { src_plane, .. } => self.device.inner.check_plane_copy(self.info().texture.unwrap().format, src_plane, false, false)?,

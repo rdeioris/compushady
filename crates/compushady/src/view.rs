@@ -181,8 +181,14 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
                     return Err(Error::Value(format!("a storage view shows exactly one mip ({} given)", v.mips.len())));
                 }
             }
-            let format = view.map_or(parent.format, |v| v.format);
-            if !r.device.format_caps(format).storage {
+            // A plane view of a depth-stencil or multi-plane texture shows the plane's format,
+            // but storage is decided by the texture's format (never for depth, NV12's own caps).
+            let format = match view {
+                Some(_) if parent.format.is_depth() || parent.format.planes().len() > 1 => parent.format,
+                Some(v) => v.format,
+                None => parent.format,
+            };
+            if format.is_depth() || !r.device.format_caps(format).storage {
                 return Err(Error::Unsupported(format!("{format:?} cannot be bound as storage on this device (format_caps)")));
             }
             Ok(())
