@@ -161,6 +161,19 @@ fn a_resolve_destination_is_refused_later_in_its_list_on_metal() {
         if device.backend() == BackendKind::Metal {
             assert!(matches!(copied, Err(Error::Value(_))), "a copy out of the destination");
             assert!(matches!(again, Err(Error::Value(_))), "a second resolve into it");
+            // The two pass sites: a draw binding it, and it as the index buffer.
+            if shaders::dxc::available() {
+                let vs = shaders::hlsl(DRAW, "vs", "vs_6_0");
+                let ps = shaders::hlsl(DRAW, "ps", "ps_6_0");
+                let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], srv: &[&gpu], ..Default::default() }).unwrap();
+                let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
+                list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+                assert!(matches!(list.draw(&r, 3, 1, 0, 0, &[]), Err(Error::Value(_))), "a draw binding the destination");
+                assert!(matches!(list.set_index_buffer(&gpu, 0, IndexFormat::U32), Err(Error::Value(_))), "the destination as index buffer");
+                list.end_render().unwrap();
+            } else {
+                println!("skipped: the pass sites need DXC");
+            }
         } else {
             copied.unwrap();
             again.unwrap();
@@ -170,6 +183,88 @@ fn a_resolve_destination_is_refused_later_in_its_list_on_metal() {
         let t = ticks(&rb);
         assert!(t[0] != 0 && t[0] <= t[1], "{:?}: {t:?}", device.backend());
         clean(&device);
+    }
+}
+
+/// A draw reading a structured buffer (the refusal test's pass sites).
+const DRAW: &str = r#"
+StructuredBuffer<float4> verts : register(t0);
+float4 vs(uint id : SV_VertexID) : SV_Position { return verts[id]; }
+float4 ps() : SV_Target0 { return 1; }
+"#;
+
+/// A slot written twice in one list: a later list resolves the second write (review I-2).
+#[test]
+fn a_later_list_resolves_the_last_write_of_a_slot() {
+    for device in ts_devices() {
+        let Some((c, _data)) = long_compute(&device, 1 << 16) else { return };
+        let q = device.create_timestamps(1).unwrap();
+        let in_list = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let later = device.create_buffer(BufferDesc { size: 8, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.resolve_timestamps(&q, 0..1, &in_list, 0).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.resolve_timestamps(&q, 0..1, &later, 0).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let (second, resolved) = (ticks(&in_list)[0], ticks(&later)[0]);
+        assert!(second != 0 && resolved == second, "{:?}: the second write {second}, resolved later {resolved}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Many lists with timestamps recorded before any is submitted, then in flight together: more
+/// than Metal's 32 counter sample buffers (review I-3), so its lists share the device's pool.
+#[test]
+fn many_timestamped_lists_in_flight() {
+    const LISTS: u32 = 40;
+    for device in ts_devices() {
+        let Some((c, _data)) = long_compute(&device, 1 << 10) else { return };
+        let q = device.create_timestamps(2 * LISTS).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16 * LISTS as u64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let lists: Vec<CommandList> = (0..LISTS)
+            .map(|i| {
+                let mut list = device.create_command_list().unwrap();
+                list.write_timestamp(&q, 2 * i).unwrap();
+                list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+                list.write_timestamp(&q, 2 * i + 1).unwrap();
+                list.resolve_timestamps(&q, 2 * i..2 * i + 2, &rb, 16 * i as u64).unwrap();
+                list
+            })
+            .collect();
+        let fences: Vec<Fence> = lists.into_iter().map(|l| device.submit(l).unwrap()).collect();
+        for f in fences {
+            f.wait().unwrap();
+        }
+        let t = ticks(&rb);
+        for pair in t.chunks(2) {
+            assert!(pair[0] != 0 && pair[0] < pair[1], "{:?}: {t:?}", device.backend());
+        }
+        clean(&device);
+    }
+}
+
+/// A list with timestamps reports a loss from its own wait (review I-1: on Metal its fence is
+/// the trailing command buffer, which must not hide the list's own).
+#[test]
+fn a_timestamped_list_reports_a_loss() {
+    for device in ts_devices() {
+        let Some((c, _data)) = long_compute(&device, 1 << 10) else { return };
+        let q = device.create_timestamps(2).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        list.resolve_timestamps(&q, 0..2, &rb, 0).unwrap();
+        let fence = device.submit(list).unwrap();
+        device.debug_lose("test hook");
+        let b = device.backend();
+        assert!(matches!(fence.wait(), Err(Error::DeviceLost { reason, .. }) if reason == "test hook"), "{b:?}");
+        assert!(device.is_lost(), "{b:?}");
     }
 }
 

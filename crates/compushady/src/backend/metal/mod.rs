@@ -242,8 +242,11 @@ pub(crate) struct Gpu {
     /// CPU/GPU timestamp pairs for the tick period (Q18).
     pub correlation: Mutex<timestamps::Correlation>,
     /// 16 private bytes the encoders that only carry timestamps fill: Apple GPUs take no
-    /// samples on an empty blit encoder.
+    /// samples on an empty blit encoder. Untracked: nothing reads it, so the carriers of
+    /// different lists need no order.
     pub scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The counter sample buffers lists take their timestamp samples from.
+    pub sample_pool: Mutex<timestamps::SamplePool>,
 }
 
 unsafe impl Send for Gpu {}
@@ -293,13 +296,17 @@ impl Gpu {
             let _guard = self.lock.lock().unwrap();
             cb.commit();
         }
-        MetalFence { cb }.wait()
+        MetalFence { cb, first: None }.wait()
     }
 }
 
-/// Completion of a committed Metal command buffer.
+/// Completion of a committed Metal command buffer: a list's last one, and its first when the
+/// list has a trailing command buffer (timestamps, see `timestamps`).
 pub(crate) struct MetalFence {
     pub(crate) cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// The list's own command buffer when `cb` is its trailing one: its failure is the list's
+    /// loss, reported first (the trailing one only runs blits and usually succeeds, review I-1).
+    pub(crate) first: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 unsafe impl Send for MetalFence {}
@@ -310,9 +317,12 @@ impl super::FenceImpl for MetalFence {
         matches!(self.cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
     }
     fn wait(&self) -> Result<()> {
+        // The trailing command buffer runs after the first one completed (also on failure).
         self.cb.waitUntilCompleted();
-        if let Some(e) = self.cb.error() {
-            return Err(Error::DeviceLost { reason: command_buffer_error(&e), report: None });
+        for cb in self.first.iter().chain(std::iter::once(&self.cb)) {
+            if let Some(e) = cb.error() {
+                return Err(Error::DeviceLost { reason: command_buffer_error(&e), report: None });
+            }
         }
         Ok(())
     }
@@ -368,7 +378,7 @@ impl MetalDevice {
         let fence = device.newFence().expect("Metal fence");
         let timestamp_set = timestamps::timestamp_set(&device);
         let correlation = Mutex::new(timestamps::Correlation::new(&device));
-        let scratch = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate).expect("Metal timestamp scratch buffer");
+        let scratch = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked).expect("Metal timestamp scratch buffer");
         let gpu = Gpu {
             device,
             queue,
@@ -380,6 +390,7 @@ impl MetalDevice {
             timestamp_set,
             correlation,
             scratch,
+            sample_pool: Mutex::new(timestamps::SamplePool::default()),
         };
         Self { gpu: Arc::new(gpu), info }
     }

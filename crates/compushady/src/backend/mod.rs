@@ -399,6 +399,11 @@ pub trait CommandListImpl: Send {
     fn debug_group(&mut self, _cmd: GroupCmd<'_>) -> Result<()> {
         Ok(())
     }
+    /// Checks before `write_timestamp` that record nothing (Metal: room in its sample pool): an
+    /// error leaves the list usable.
+    fn prepare_timestamp(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Write a timestamp into slot `index` of `q` (outside a render pass; the core checks the
     /// index).
     fn write_timestamp(&mut self, _q: &dyn TimestampsImpl, _index: u32) -> Result<()> {

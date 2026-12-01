@@ -40,7 +40,7 @@ use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
 use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
-use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps};
+use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
 use super::{Gpu, MetalFence, command_buffer_error};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
@@ -218,15 +218,15 @@ impl MetalCommandList {
             return Err(Error::Backend("render encoders open with a render pass".into()));
         }
         let fence = &*self.gpu.fence;
-        let samples = self.samples.start_end(&self.gpu)?;
+        let planned = self.samples.plan(&self.gpu);
         // After a timestamp, encoders are chained on the fence (module docs).
         let chained = self.samples.seen;
         let touches = touches || chained;
         // A pass descriptor sampling at the encoder's start and end, or the plain encoder.
         macro_rules! open {
             ($descriptor:ty, $with:ident, $plain:expr) => {
-                match &samples {
-                    Some((a, _)) => {
+                match &planned {
+                    Some(Planned { attachment: a, .. }) => {
                         let d = <$descriptor>::new();
                         let s = unsafe { d.sampleBufferAttachments().objectAtIndexedSubscript(0) };
                         s.setSampleBuffer(Some(&a.buffer));
@@ -269,7 +269,10 @@ impl MetalCommandList {
             Kind::Render => unreachable!(),
         };
         self.note_encoder();
-        let open = Open { encoder, waited: touches, touched: chained, end_sample: samples.and_then(|(_, end)| end) };
+        if let Some(p) = &planned {
+            self.samples.opened(p);
+        }
+        let open = Open { encoder, waited: touches, touched: chained, end_sample: planned.and_then(|p| p.end) };
         open.encoder().setLabel(self.encoder_label().as_deref());
         self.open = Some(open);
         Ok(())
@@ -277,7 +280,7 @@ impl MetalCommandList {
 
     /// A blit encoder that only carries samples: the pending timestamp at its start, and its end
     /// sample, returned. Apple GPUs sample no empty blit encoder: it fills 4 scratch bytes.
-    fn carrier(&mut self) -> Result<Option<(usize, u32)>> {
+    fn carrier(&mut self) -> Result<Option<Sample>> {
         self.begin(Kind::Blit, false)?;
         let mut open = self.open.take().expect("begin opened an encoder");
         let Encoder::Blit(e) = &open.encoder else { unreachable!() };
@@ -339,6 +342,12 @@ impl Drop for MetalCommandList {
         self.close();
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.gpu.give_back_scratch(chunks, None);
+        // Never committed: its timestamp samples go back at once (a submitted list's go back
+        // when its last command buffer completes).
+        let samples = self.samples.take_chunks();
+        if !samples.is_empty() {
+            self.gpu.sample_pool.lock().unwrap().give_back(samples);
+        }
     }
 }
 
@@ -505,18 +514,24 @@ impl CommandListImpl for MetalCommandList {
         } else {
             None
         };
-        let keep = (std::mem::take(&mut self.keep), self.samples.take_buffers());
+        // Kept until the last command buffer completes; then the samples go back to the pool.
+        let keep = std::mem::take(&mut self.keep);
+        let samples = std::sync::Mutex::new(self.samples.take_chunks());
+        let pool = Arc::downgrade(&self.gpu);
+        let release = move || {
+            let _ = &keep;
+            let samples = std::mem::take(&mut *samples.lock().unwrap());
+            if let (false, Some(g)) = (samples.is_empty(), pool.upgrade()) {
+                g.sample_pool.lock().unwrap().give_back(samples);
+            }
+        };
         match &trailing {
             Some((cb, event)) => {
                 let event = event.clone();
                 on_completed(&self.cb, &self.gpu, move || event.setSignaledValue(1));
-                on_completed(cb, &self.gpu, move || {
-                    let _ = &keep;
-                });
+                on_completed(cb, &self.gpu, release);
             }
-            None => on_completed(&self.cb, &self.gpu, move || {
-                let _ = &keep;
-            }),
+            None => on_completed(&self.cb, &self.gpu, release),
         }
         {
             let _guard = self.gpu.lock.lock().unwrap();
@@ -534,9 +549,11 @@ impl CommandListImpl for MetalCommandList {
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        // The list is done when its trailing command buffer is.
-        let last = trailing.map_or_else(|| self.cb.clone(), |(cb, _)| cb);
-        Ok(Arc::new(MetalFence { cb: last }))
+        // The list is done when its trailing command buffer is; its own reports its loss.
+        Ok(Arc::new(match trailing {
+            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()) },
+            None => MetalFence { cb: self.cb.clone(), first: None },
+        }))
     }
 
     fn debug_barrier_count(&self) -> usize {
@@ -545,6 +562,12 @@ impl CommandListImpl for MetalCommandList {
 
     fn debug_scratch_bytes(&self) -> u64 {
         self.accel_scratch.held()
+    }
+
+    fn prepare_timestamp(&mut self) -> Result<()> {
+        // The samples this timestamp may need (a pending start and its encoder's end, or a
+        // carrier), taken now so that an exhausted pool refuses it before anything is recorded.
+        self.samples.reserve(&self.gpu, 2)
     }
 
     fn write_timestamp(&mut self, q: &dyn TimestampsImpl, index: u32) -> Result<()> {
@@ -803,14 +826,17 @@ impl MetalCommandList {
             self.barriers_emitted += 1;
         }
         self.close();
-        let samples = self.samples.start_end(&self.gpu)?;
-        if let Some((a, _)) = &samples {
-            sample_render(&rpd, a);
+        let planned = self.samples.plan(&self.gpu);
+        if let Some(p) = &planned {
+            sample_render(&rpd, &p.attachment);
         }
         // After a timestamp, the pass is chained on the fence (module docs).
         let touches = touches || self.samples.seen;
         let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
         self.note_encoder();
+        if let Some(p) = &planned {
+            self.samples.opened(p);
+        }
         // The pass's draws are not known yet: wait for the fence in case one touches an untracked
         // resource (cheap when it is already updated).
         let mut stages = MTLRenderStages::Vertex | MTLRenderStages::Fragment;
@@ -823,7 +849,7 @@ impl MetalCommandList {
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: w as usize, height: h as usize });
         enc.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, 0.0);
-        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches, end_sample: samples.and_then(|(_, end)| end) });
+        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches, end_sample: planned.and_then(|p| p.end) });
         self.in_pass = true;
         self.index = None;
         Ok(())
@@ -880,14 +906,18 @@ impl MetalCommandList {
             self.barriers_emitted += 1;
         }
         self.close();
-        let samples = self.samples.start_end(&self.gpu)?;
-        self.note_encoder();
+        let planned = self.samples.plan(&self.gpu);
         // After a timestamp, the pass is chained on the fence (module docs).
         let fence = if touches || self.samples.seen { Some(&*self.gpu.fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), samples.as_ref().map(|(a, _)| a))?;
+        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), planned.as_ref().map(|p| &p.attachment))?;
+        // The pass exists: count it, and let it carry the pending timestamp (review m-5).
+        self.note_encoder();
+        if let Some(p) = &planned {
+            self.samples.opened(p);
+        }
         // `encode_pass` ended its encoder: a timestamp that follows takes its end.
-        self.last_end = samples.and_then(|(_, end)| end);
+        self.last_end = planned.and_then(|p| p.end);
         Ok(())
     }
 }

@@ -563,7 +563,10 @@ impl CommandList {
 
     /// Record a timestamp in slot `index`: when the work recorded before it has finished (and
     /// the work after it may start). Not inside a render pass. compushady adds no barrier for
-    /// it; use them in pairs around passes (spec §3.1 "Precision").
+    /// it; use them in pairs around passes (spec §3.1 "Precision"). On Metal, a list's first
+    /// timestamp follows only the encoder open when it is written, so write it before the work
+    /// you measure. On Metal it is an `Error::Value` (the list stays usable) when too many lists
+    /// with timestamps are in flight for the device's sample pool.
     pub fn write_timestamp(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
         self.usable()?;
         self.not_in_pass("write_timestamp")?;
@@ -571,6 +574,8 @@ impl CommandList {
         if index >= queries.count() {
             return Err(Error::Value(format!("timestamp slot {index} is outside the {} slots", queries.count())));
         }
+        // Validation in the backend: it records nothing, so an error leaves the list usable.
+        self.inner.prepare_timestamp()?;
         self.list_timestamps(queries);
         if let Err(e) = self.inner.write_timestamp(queries.inner.as_ref(), index) {
             self.poisoned = true;
@@ -587,7 +592,9 @@ impl CommandList {
     /// Default or Readback buffer: the GPU cannot write Upload buffers on every backend (Q21).
     /// Later operations reading `buffer` get a barrier, as after a copy into it. On Metal the
     /// ticks are written when the list completes (its fence): there, any later use of `buffer`
-    /// in the same list is an `Error::Value`.
+    /// in the same list is an `Error::Value`. Uses the list cannot see are not refused: a
+    /// resource aliasing `buffer` in a heap, or `buffer` reached through a descriptor heap or
+    /// bindless slots, reads its old contents there.
     pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
         self.usable()?;
         self.not_in_pass("resolve_timestamps")?;

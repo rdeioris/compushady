@@ -7,6 +7,9 @@
 //! deferred to a trailing command buffer that waits for an event the list's own command buffer
 //! signals from its completed handler (0/200 runs). A resolve's destination is written only then:
 //! the core refuses it later in the same list (`DeviceImpl::resolves_at_submit`).
+//!
+//! Lists take their samples in chunks from a device pool of a few counter sample buffers
+//! (`SamplePool`): Metal allows only about 32 live counter sample buffers per process.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -16,8 +19,13 @@ use objc2_metal::*;
 use super::Gpu;
 use crate::{Error, Result};
 
-/// Samples per counter sample buffer of a list.
-const SAMPLES_PER_BUFFER: u32 = 1024;
+/// Samples per chunk a list takes from the device's pool.
+const CHUNK: u32 = 64;
+/// Counter sample buffers of the pool: Metal allows about 32 live ones per process (task 6), so
+/// lists share a few.
+const POOL_BUFFERS: usize = 4;
+/// The largest counter sample buffer the M2 Pro accepts (32 KB); smaller devices get halves.
+const POOL_BUFFER_SAMPLES: u32 = 4096;
 /// `MTLCounterDontSample`.
 pub(crate) const DONT_SAMPLE: usize = usize::MAX;
 
@@ -43,6 +51,56 @@ pub(crate) fn timestamp_set(device: &ProtocolObject<dyn MTLDevice>) -> Option<Re
     sets.iter().find(|s| &*s.name() == wanted)
 }
 
+/// The device's counter sample buffers, cut into chunks of `CHUNK` samples. A list holds its
+/// chunks from its first timestamp until its last command buffer completes (or until it is
+/// dropped unsubmitted), so a chunk is reused only once every sample in it has landed.
+#[derive(Default)]
+pub(crate) struct SamplePool {
+    buffers: Vec<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>>,
+    /// Free chunks: (buffer index, first sample).
+    free: Vec<(usize, u32)>,
+}
+
+impl SamplePool {
+    /// A free chunk, creating a buffer (lazily, up to `POOL_BUFFERS`) when none is left.
+    /// `None` when the pool is exhausted.
+    fn take(&mut self, gpu: &Gpu) -> Option<Chunk> {
+        if self.free.is_empty() && self.buffers.len() < POOL_BUFFERS {
+            let set = gpu.timestamp_set.as_ref()?;
+            let mut samples = POOL_BUFFER_SAMPLES;
+            while samples >= CHUNK {
+                let desc = MTLCounterSampleBufferDescriptor::new();
+                desc.setCounterSet(Some(set));
+                desc.setStorageMode(MTLStorageMode::Private);
+                unsafe { desc.setSampleCount(samples as usize) };
+                if let Ok(buffer) = gpu.device.newCounterSampleBufferWithDescriptor_error(&desc) {
+                    let index = self.buffers.len();
+                    self.buffers.push(buffer);
+                    self.free.extend((0..samples / CHUNK).rev().map(|c| (index, c * CHUNK)));
+                    break;
+                }
+                samples /= 2;
+            }
+        }
+        let (index, base) = self.free.pop()?;
+        Some(Chunk { buffer: self.buffers[index].clone(), index, base })
+    }
+
+    pub(crate) fn give_back(&mut self, chunks: Vec<(usize, u32)>) {
+        self.free.extend(chunks);
+    }
+}
+
+/// A chunk of a pool buffer.
+struct Chunk {
+    buffer: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
+    index: usize,
+    base: u32,
+}
+
+/// A sample: (chunk of the list, sample index in the chunk's buffer).
+pub(crate) type Sample = (usize, u32);
+
 /// Where an encoder samples: one buffer, its start and end indices (`DONT_SAMPLE` for none).
 pub(crate) struct Attachment {
     pub buffer: Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>,
@@ -50,18 +108,27 @@ pub(crate) struct Attachment {
     pub end: usize,
 }
 
+/// The samples an encoder about to open takes (`ListSamples::plan`).
+pub(crate) struct Planned {
+    pub attachment: Attachment,
+    /// The pending timestamp's sample, mapped by `ListSamples::opened`.
+    start: Option<Sample>,
+    /// The speculative end sample.
+    pub end: Option<Sample>,
+}
+
 /// The samples of one list.
 #[derive(Default)]
 pub(crate) struct ListSamples {
-    buffers: Vec<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>>,
-    /// Next free sample of the last buffer.
+    chunks: Vec<Chunk>,
+    /// Next free sample of the last chunk (from its base).
     next: u32,
     /// The list wrote a timestamp: every encoder from now on carries an end sample.
     pub seen: bool,
     /// A timestamp waiting for the next encoder's start sample: (store, slot).
     pub pending_start: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u32)>,
-    /// Samples taken for slots and not yet resolved into their store: (store, slot, buffer index, sample).
-    mapped: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, u32, usize, u32)>,
+    /// Samples taken for slots and not yet resolved into their store: (store, slot, sample).
+    mapped: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, u32, Sample)>,
     /// The list's resolves, for the trailing command buffer.
     deferred: Vec<DeferredResolve>,
 }
@@ -76,8 +143,8 @@ struct DeferredResolve {
 }
 
 enum ResolveCopy {
-    /// A sample of this list (buffer index, sample) into the destination offset.
-    Sample(usize, u32, usize),
+    /// A sample of this list into the destination offset.
+    Sample(Sample, usize),
     /// A slot written by an earlier list: 8 bytes from the store offset to the destination offset.
     Store(usize, usize),
     /// Slots never written: zeros at the destination offset, for a size.
@@ -85,49 +152,56 @@ enum ResolveCopy {
 }
 
 impl ListSamples {
-    /// Two consecutive samples in one buffer (a new buffer when the last one is full).
-    fn alloc(&mut self, gpu: &Gpu, n: u32) -> Result<(usize, u32)> {
-        if self.buffers.is_empty() || self.next + n > SAMPLES_PER_BUFFER {
-            let set = gpu.timestamp_set.as_ref().ok_or_else(|| Error::Unsupported("timestamps on this Metal device".into()))?;
-            let desc = MTLCounterSampleBufferDescriptor::new();
-            desc.setCounterSet(Some(set));
-            desc.setStorageMode(MTLStorageMode::Private);
-            unsafe { desc.setSampleCount(SAMPLES_PER_BUFFER as usize) };
-            let buffer = gpu.device.newCounterSampleBufferWithDescriptor_error(&desc).map_err(|e| Error::Backend(format!("unable to create a Metal counter sample buffer: {}", e.localizedDescription())))?;
-            self.buffers.push(buffer);
+    /// Make sure the last chunk has `n` free samples, taking a chunk from the pool if needed.
+    /// `write_timestamp` reserves what its own samples need before it records anything: an
+    /// exhausted pool is an `Error::Value` there, and later allocations for its samples succeed.
+    pub(crate) fn reserve(&mut self, gpu: &Gpu, n: u32) -> Result<()> {
+        if self.chunks.is_empty() || self.next + n > CHUNK {
+            let chunk = gpu.sample_pool.lock().unwrap().take(gpu).ok_or_else(|| Error::Value("too many lists with timestamps in flight on this Metal device".into()))?;
+            self.chunks.push(chunk);
             self.next = 0;
         }
-        let first = self.next;
-        self.next += n;
-        Ok((self.buffers.len() - 1, first))
+        Ok(())
+    }
+
+    /// Two consecutive samples, `None` when the pool is exhausted.
+    fn alloc(&mut self, gpu: &Gpu) -> Option<Sample> {
+        self.reserve(gpu, 2).ok()?;
+        let last = self.chunks.len() - 1;
+        let first = self.chunks[last].base + self.next;
+        self.next += 2;
+        Some((last, first))
     }
 
     /// The samples of an encoder about to open: the pending timestamp at its start, a
-    /// speculative end once the list has seen a timestamp. `None` when it samples nothing.
-    pub(crate) fn start_end(&mut self, gpu: &Gpu) -> Result<Option<(Attachment, Option<(usize, u32)>)>> {
+    /// speculative end once the list has seen a timestamp. `None` when it samples nothing, or
+    /// (speculative ends only) when the pool is exhausted. Nothing is mapped until `opened`.
+    pub(crate) fn plan(&mut self, gpu: &Gpu) -> Option<Planned> {
         if self.pending_start.is_none() && !self.seen {
-            return Ok(None);
+            return None;
         }
-        let (b, first) = self.alloc(gpu, 2)?;
-        let start_index = match self.pending_start.take() {
-            Some((store, slot)) => {
-                self.mapped.push((store, slot, b, first));
-                first as usize
-            }
-            None => DONT_SAMPLE,
-        };
-        let end = self.seen.then_some((b, first + 1));
-        let a = Attachment { buffer: self.buffers[b].clone(), start: start_index, end: end.map_or(DONT_SAMPLE, |(_, s)| s as usize) };
-        Ok(Some((a, end)))
+        // A pending start was reserved by its `write_timestamp`.
+        let (c, first) = self.alloc(gpu)?;
+        let start = self.pending_start.as_ref().map(|_| (c, first));
+        let end = self.seen.then_some((c, first + 1));
+        let attachment = Attachment { buffer: self.chunks[c].buffer.clone(), start: start.map_or(DONT_SAMPLE, |s| s.1 as usize), end: end.map_or(DONT_SAMPLE, |s| s.1 as usize) };
+        Some(Planned { attachment, start, end })
     }
 
-    pub(crate) fn map(&mut self, store: Retained<ProtocolObject<dyn MTLBuffer>>, slot: u32, sample: (usize, u32)) {
-        self.mapped.push((store, slot, sample.0, sample.1));
+    /// The encoder `planned` was made for exists: the pending timestamp takes its start.
+    pub(crate) fn opened(&mut self, planned: &Planned) {
+        if let (Some(sample), Some((store, slot))) = (planned.start, self.pending_start.take()) {
+            self.mapped.push((store, slot, sample));
+        }
+    }
+
+    pub(crate) fn map(&mut self, store: Retained<ProtocolObject<dyn MTLBuffer>>, slot: u32, sample: Sample) {
+        self.mapped.push((store, slot, sample));
     }
 
     /// The latest sample this list took for `slot` of `store`.
-    fn lookup(&self, store: &ProtocolObject<dyn MTLBuffer>, slot: u32) -> Option<(usize, u32)> {
-        self.mapped.iter().rev().find(|(s, i, _, _)| std::ptr::eq(&**s, store) && *i == slot).map(|(_, _, b, sample)| (*b, *sample))
+    fn lookup(&self, store: &ProtocolObject<dyn MTLBuffer>, slot: u32) -> Option<Sample> {
+        self.mapped.iter().rev().find(|(s, i, _)| std::ptr::eq(&**s, store) && *i == slot).map(|(_, _, sample)| *sample)
     }
 
     /// Record a resolve of `runs` of `store` into `dst` for the trailing command buffer: the
@@ -143,7 +217,7 @@ impl ListSamples {
             }
             for (i, slot) in run.slots.clone().enumerate() {
                 copies.push(match self.lookup(&store, slot) {
-                    Some((b, sample)) => ResolveCopy::Sample(b, sample, at + 8 * i),
+                    Some(sample) => ResolveCopy::Sample(sample, at + 8 * i),
                     None => ResolveCopy::Store(8 * slot as usize, at + 8 * i),
                 });
             }
@@ -157,18 +231,21 @@ impl ListSamples {
     }
 
     /// Encode the trailing command buffer's work on `cb`: every deferred resolve in recording
-    /// order, then every sample into its store (for later lists).
+    /// order, then every slot's latest sample into its store (for later lists).
     pub(crate) fn encode_trailing(&mut self, cb: &ProtocolObject<dyn MTLCommandBuffer>, fence: &ProtocolObject<dyn MTLFence>) -> Result<()> {
         let blit = || cb.blitCommandEncoder().ok_or_else(|| Error::Backend("unable to create a Metal blit encoder".into()));
+        let resolve = |e: &ProtocolObject<dyn MTLBlitCommandEncoder>, (c, sample): Sample, dst: &ProtocolObject<dyn MTLBuffer>, at: usize| unsafe {
+            e.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.chunks[c].buffer, NSRange::new(sample as usize, 1), dst, at)
+        };
         // One encoder each: blit commands of one encoder are not ordered.
-        for d in self.deferred.drain(..) {
+        for d in &self.deferred {
             let e = blit()?;
             if d.untracked {
                 e.waitForFence(fence);
             }
             for c in &d.copies {
                 match *c {
-                    ResolveCopy::Sample(b, sample, at) => unsafe { e.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.buffers[b], NSRange::new(sample as usize, 1), &d.dst, at) },
+                    ResolveCopy::Sample(sample, at) => resolve(&e, sample, &d.dst, at),
                     ResolveCopy::Store(from, at) => unsafe { e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&d.store, from, &d.dst, at, 8) },
                     ResolveCopy::Zero(at, size) => e.fillBuffer_range_value(&d.dst, NSRange::new(at, size), 0),
                 }
@@ -180,17 +257,25 @@ impl ListSamples {
         }
         if !self.mapped.is_empty() {
             let e = blit()?;
-            for (store, slot, b, sample) in self.mapped.drain(..) {
-                unsafe { e.resolveCounters_inRange_destinationBuffer_destinationOffset(&self.buffers[b], NSRange::new(sample as usize, 1), &store, 8 * slot as usize) };
+            // A slot written twice in the list: only its latest sample, as the copies of one
+            // encoder are not ordered (review I-2).
+            let mut done = std::collections::HashSet::new();
+            for (store, slot, sample) in self.mapped.iter().rev() {
+                if done.insert((Retained::as_ptr(store), *slot)) {
+                    resolve(&e, *sample, store, 8 * *slot as usize);
+                }
             }
             e.endEncoding();
         }
+        self.deferred.clear();
+        self.mapped.clear();
         Ok(())
     }
 
-    /// The sample buffers, kept alive until the trailing command buffer completes.
-    pub(crate) fn take_buffers(&mut self) -> Vec<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>> {
-        std::mem::take(&mut self.buffers)
+    /// The list's chunks, for the pool once its last command buffer completes.
+    pub(crate) fn take_chunks(&mut self) -> Vec<(usize, u32)> {
+        self.next = 0;
+        self.chunks.drain(..).map(|c| (c.index, c.base)).collect()
     }
 }
 
@@ -243,7 +328,17 @@ impl Correlation {
         if elapsed < std::time::Duration::from_millis(1) {
             std::thread::sleep(std::time::Duration::from_millis(1) - elapsed);
         }
-        let (cpu, gpu) = sample(device);
+        // A GPU stamp that has not moved yet (an idle GPU can be slow to report): retry for up
+        // to 10 ms, so a working device never reports 0 (review m-2).
+        let mut pair = sample(device);
+        for _ in 0..10 {
+            if pair.1 > self.gpu && pair.0 > self.cpu {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            pair = sample(device);
+        }
+        let (cpu, gpu) = pair;
         let wall = self.at.elapsed().as_nanos() as f64;
         if self.cpu_ns == 0.0 && cpu > self.cpu && wall > 0.0 {
             // Nanosecond stamps advance about as fast as `Instant`; 24 MHz mach ticks about 0.024 times as fast.
