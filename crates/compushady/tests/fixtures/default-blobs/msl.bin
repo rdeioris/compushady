@@ -1,0 +1,15 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_RWStructuredBuffer_uint
+{
+    uint _m0[1];
+};
+
+kernel void main0(device type_RWStructuredBuffer_uint& _output [[buffer(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    _output._m0[gl_GlobalInvocationID.x] = (gl_GlobalInvocationID.x * 3u) + 1u;
+}
+
