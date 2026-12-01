@@ -384,7 +384,7 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: false }
     }
     fn limits(&self) -> crate::Limits {
         // Apple7+ and Mac2 feature set tables, and the device's buffer and thread group sizes.

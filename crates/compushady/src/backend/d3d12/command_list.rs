@@ -665,6 +665,10 @@ fn compute(p: &dyn Any) -> Result<&D3d12Compute> {
     p.downcast_ref::<D3d12Compute>().ok_or_else(|| Error::Value("Expected a d3d12 pipeline".into()))
 }
 
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::D3d12Timestamps> {
+    q.as_any().downcast_ref::<super::D3d12Timestamps>().ok_or_else(|| Error::Value("Expected d3d12 timestamps".into()))
+}
+
 fn resource(r: &dyn ResourceImpl) -> Result<&D3d12Resource> {
     r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))
 }
@@ -976,6 +980,33 @@ impl CommandListImpl for D3d12CommandList {
                 unsafe { list.SetMarker(0, Some(w.as_ptr() as *const std::ffi::c_void), (w.len() * 2) as u32) };
             }
         }
+        Ok(())
+    }
+
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        let heap = &timestamps(q)?.heap;
+        unsafe { self.list()?.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+        self.content = true;
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let heap = &timestamps(q)?.heap;
+        let dst = resource(dst)?;
+        let list = self.list()?;
+        for run in runs {
+            let n = run.slots.end - run.slots.start;
+            if run.written {
+                unsafe { list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, run.slots.start, n, &dst.resource, run.offset) };
+            } else {
+                // The destination is in COPY_DEST, as the tracker left it (Q2).
+                let list2: ID3D12GraphicsCommandList2 = list.cast().map_err(|_| Error::Unsupported("WriteBufferImmediate (ID3D12GraphicsCommandList2)".into()))?;
+                let base = unsafe { dst.resource.GetGPUVirtualAddress() } + run.offset;
+                let words: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..2 * n as u64).map(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: base + 4 * k, Value: 0 }).collect();
+                unsafe { list2.WriteBufferImmediate(words.len() as u32, words.as_ptr(), None) };
+            }
+        }
+        self.content = true;
         Ok(())
     }
 

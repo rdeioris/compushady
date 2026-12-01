@@ -123,6 +123,10 @@ fn pipeline(p: &dyn Any) -> Result<&VulkanCompute> {
     p.downcast_ref::<VulkanCompute>().ok_or_else(|| Error::Value("Expected a vulkan pipeline".into()))
 }
 
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<vk::QueryPool> {
+    Ok(q.as_any().downcast_ref::<super::VulkanTimestamps>().ok_or_else(|| Error::Value("Expected vulkan timestamps".into()))?.pool)
+}
+
 fn resource(r: &dyn ResourceImpl) -> Result<&VulkanResource> {
     r.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))
 }
@@ -529,6 +533,41 @@ impl CommandListImpl for VulkanCommandList {
                 GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
                 GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
                 GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        self.flush_builds()?;
+        let pool = timestamps(q)?;
+        let cmd = self.cmd()?;
+        let d = &self.logical.device;
+        // Reset right before every write (Q3): the caller never resets, and the slot is
+        // available again for any later copy of the same queue (query commands run in
+        // submission order).
+        unsafe {
+            d.cmd_reset_query_pool(cmd, pool, index, 1);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, index);
+        }
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        self.flush_builds()?;
+        let pool = timestamps(q)?;
+        let buffer = resource(dst)?.buffer().ok_or_else(|| Error::Value("resolve_timestamps writes into a Buffer".into()))?;
+        let cmd = self.cmd()?;
+        let d = &self.logical.device;
+        for run in runs {
+            let n = run.slots.end - run.slots.start;
+            unsafe {
+                if run.written {
+                    d.cmd_copy_query_pool_results(cmd, pool, run.slots.start, n, buffer, run.offset, 8, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT);
+                } else {
+                    // Never a copy of a slot that may never become available (Q2).
+                    d.cmd_fill_buffer(cmd, buffer, run.offset, 8 * n as u64, 0);
+                }
             }
         }
         Ok(())

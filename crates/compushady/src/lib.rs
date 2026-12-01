@@ -36,6 +36,7 @@ mod raytracer;
 mod render_pass;
 mod scratch;
 pub mod shaders;
+mod timestamps;
 mod tracker;
 mod types;
 mod view;
@@ -61,6 +62,7 @@ pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWr
 pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
+pub use timestamps::TimestampQueries;
 pub use types::*;
 pub use view::ViewDesc;
 

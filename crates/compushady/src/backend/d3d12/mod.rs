@@ -455,6 +455,20 @@ impl Logical {
 }
 
 /// Completion of an asynchronous D3D12 submission (a fence value).
+/// A timestamp query heap.
+pub(crate) struct D3d12Timestamps {
+    pub(crate) heap: ID3D12QueryHeap,
+}
+
+unsafe impl Send for D3d12Timestamps {}
+unsafe impl Sync for D3d12Timestamps {}
+
+impl super::TimestampsImpl for D3d12Timestamps {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub(crate) struct D3d12Fence {
     pub logical: Arc<Logical>,
     pub value: u64,
@@ -626,6 +640,7 @@ impl DeviceImpl for D3d12Device {
             // Every D3D12 device blends with a second pixel shader output (on target 0).
             dual_source_blending: true,
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
+            timestamps: l.is_some(),
         }
     }
     fn limits(&self) -> crate::Limits {
@@ -742,6 +757,17 @@ impl DeviceImpl for D3d12Device {
 
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?)?))
+    }
+
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
+        let l = self.logical()?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { l.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 }, &mut heap) }.map_err(hr("Unable to create a timestamp query heap"))?;
+        Ok(Arc::new(D3d12Timestamps { heap: heap.ok_or_else(|| Error::Backend("Unable to create a timestamp query heap".into()))? }))
+    }
+
+    fn timestamp_period_ns(&self) -> f64 {
+        self.logical().ok().and_then(|l| unsafe { l.queue.GetTimestampFrequency() }.ok()).map_or(0.0, |f| 1e9 / f as f64)
     }
 
     fn lost_reason(&self) -> Option<String> {

@@ -176,6 +176,14 @@ pub trait DeviceImpl: Send + Sync {
     }
     /// A command list recording work to submit as one unit.
     fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>>;
+    /// `count` timestamp slots (the core checks `count > 0` and `Capabilities::timestamps`).
+    fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
+        Err(crate::Error::Unsupported(format!("timestamps on the {} backend", self.backend().name())))
+    }
+    /// Nanoseconds per timestamp tick (0 without timestamps).
+    fn timestamp_period_ns(&self) -> f64 {
+        0.0
+    }
     /// New textures need GPU work (an `Op::InitTexture` in a command list) before first use.
     fn needs_texture_init(&self) -> bool {
         false
@@ -381,6 +389,31 @@ pub trait CommandListImpl: Send {
     fn debug_group(&mut self, _cmd: GroupCmd<'_>) -> Result<()> {
         Ok(())
     }
+    /// Write a timestamp into slot `index` of `q` (outside a render pass; the core checks the
+    /// index).
+    fn write_timestamp(&mut self, _q: &dyn TimestampsImpl, _index: u32) -> Result<()> {
+        Err(crate::Error::Unsupported("timestamps on this backend".into()))
+    }
+    /// Write each run's slots of `q` into buffer `dst` at the run's offset, 8 bytes per slot:
+    /// the resolved ticks for written runs, zeros for the others (Q2). `dst` is in the copy
+    /// destination state; the core checked the range and the buffer.
+    fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
+        Err(crate::Error::Unsupported("timestamps on this backend".into()))
+    }
+}
+
+/// A backend's timestamp slots.
+pub trait TimestampsImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Slots of one resolve that are all written or all not, and where they go in the destination
+/// buffer (8 bytes per slot from `offset`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampRun {
+    pub slots: std::ops::Range<u32>,
+    pub written: bool,
+    pub offset: u64,
 }
 
 /// A debug group event for the backend (names already cut to 64 bytes).

@@ -94,6 +94,14 @@ pub struct CommandList {
     label: String,
     /// The open debug groups and their nesting rules.
     groups: GroupLog,
+    /// The timestamp slots each `TimestampQueries` was written in this list.
+    timestamps: Vec<ListTimestamps>,
+}
+
+/// The slots one `TimestampQueries` was written in this list (committed at submit, Q2).
+struct ListTimestamps {
+    written: Arc<std::sync::Mutex<Vec<bool>>>,
+    local: Vec<bool>,
 }
 
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
@@ -119,7 +127,7 @@ impl Device {
     pub fn create_command_list(&self) -> Result<CommandList> {
         self.alive()?;
         let inner = self.observe(self.inner.create_command_list())?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default() })
+        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default(), timestamps: Vec::new() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -145,7 +153,7 @@ impl Device {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
         list.accel.check_submit()?;
-        let CommandList { inner, tracker, resources, heaps, keep: mut kept, accel, .. } = list;
+        let CommandList { inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, .. } = list;
         let fence = {
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
@@ -157,6 +165,12 @@ impl Device {
             };
             state.commit(&tracker, fix.full);
             accel.commit();
+            for t in &timestamps {
+                let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
+                for (slot, local) in w.iter_mut().zip(&t.local) {
+                    *slot |= *local;
+                }
+            }
             finish(&mut state);
             drop(state);
             fence
@@ -464,20 +478,24 @@ impl CommandList {
     /// The tracker moves on before the backend calls, so any error from here on poisons the
     /// list (validation errors happen before and leave it usable).
     fn run(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
-        let result = self.run_unchecked(uses, fenced, op);
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        self.run_with(uses, fenced, |inner| inner.record(op))
     }
 
-    fn run_unchecked(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
-        self.barriers_before(uses, fenced)?;
-        self.inner.record(op)?;
-        if fenced {
-            self.tracker.mark_unknown_after();
+    /// `run` with a backend call in place of an operation.
+    fn run_with(&mut self, uses: &[Use], fenced: bool, call: impl FnOnce(&mut dyn CommandListImpl) -> Result<()>) -> Result<()> {
+        let result = self.barriers_before(uses, fenced).and_then(|_| call(self.inner.as_mut()));
+        match result {
+            Ok(()) => {
+                if fenced {
+                    self.tracker.mark_unknown_after();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     /// The tracker records `uses` as one operation, and the backend gets the barriers it needs
@@ -506,6 +524,69 @@ impl CommandList {
         }
         self.resolved = recycle(resolved);
         self.barriers = barriers;
+        Ok(())
+    }
+
+    /// This list's record of the slots of `q`, created (and `q` kept alive) on first use.
+    fn list_timestamps(&mut self, q: &crate::TimestampQueries) -> &mut ListTimestamps {
+        let i = match self.timestamps.iter().position(|t| Arc::ptr_eq(&t.written, &q.written)) {
+            Some(i) => i,
+            None => {
+                self.timestamps.push(ListTimestamps { written: q.written.clone(), local: vec![false; q.count() as usize] });
+                if self.kept.insert(Arc::as_ptr(&q.inner) as *const () as usize) {
+                    self.keep.push(keep(q.inner.clone()));
+                }
+                self.timestamps.len() - 1
+            }
+        };
+        &mut self.timestamps[i]
+    }
+
+    /// Record a timestamp in slot `index`: when the work recorded before it has finished (and
+    /// the work after it may start). Not inside a render pass. compushady adds no barrier for
+    /// it; use them in pairs around passes (spec §3.1 "Precision").
+    pub fn write_timestamp(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("write_timestamp")?;
+        self.check_device(&queries.device)?;
+        if index >= queries.count() {
+            return Err(Error::Value(format!("timestamp slot {index} is outside the {} slots", queries.count())));
+        }
+        self.list_timestamps(queries);
+        if let Err(e) = self.inner.write_timestamp(queries.inner.as_ref(), index) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.list_timestamps(queries).local[index as usize] = true;
+        Ok(())
+    }
+
+    /// Write slots `range` as consecutive little-endian u64 ticks into `buffer` at `offset` (a
+    /// multiple of 8). A slot that no earlier operation of this list wrote, and that no list
+    /// submitted before this call wrote, resolves to 0 (a list submitted later does not count,
+    /// even if it is submitted before this one). `buffer` is a Default or Readback buffer: the
+    /// GPU cannot write Upload buffers on every backend (Q21). Later operations reading
+    /// `buffer` get a barrier, as after a copy into it.
+    pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("resolve_timestamps")?;
+        self.check_device(&queries.device)?;
+        self.check_device(&buffer.device)?;
+        if !buffer.info().is_buffer() || buffer.inner.is_view() || buffer.inner.is_acceleration_structure() {
+            return Err(Error::Value("resolve_timestamps writes into a Buffer".into()));
+        }
+        if buffer.info().heap_type == HeapType::Upload {
+            return Err(Error::Value("resolve_timestamps cannot write an Upload buffer: use a Default or Readback one".into()));
+        }
+        crate::timestamps::check_range(queries.count(), &range, offset, buffer.size())?;
+        let committed = queries.written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let local = self.list_timestamps(queries).local.clone();
+        let runs = crate::timestamps::placed_runs(range, offset, |i| committed[i as usize] || local[i as usize]);
+        let mut uses = self.take_uses();
+        self.resource_use(&mut uses, buffer, Access::CopyDst, Stages::TRANSFER)?;
+        let q = queries.inner.clone();
+        self.run_with(&uses, false, |inner| inner.resolve_timestamps(q.as_ref(), &runs, buffer.inner.as_ref()))?;
+        self.uses = uses;
         Ok(())
     }
 

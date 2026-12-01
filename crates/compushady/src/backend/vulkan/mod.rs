@@ -284,6 +284,8 @@ pub(crate) struct Logical {
     /// without them (`shaders::check_spirv_16bit_features`).
     pub push_constant16: bool,
     pub input_output16: bool,
+    /// Timestamps on the queue (timestampComputeAndGraphics and timestampValidBits > 0).
+    pub timestamps: bool,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
     /// Without dynamic rendering: render passes (they live as long as the device) and
@@ -513,6 +515,7 @@ impl VulkanDevice {
                 .or_else(|| families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
                 .ok_or("no compute queue")? as u32;
             let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+            let timestamps = i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
 
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -731,6 +734,7 @@ impl VulkanDevice {
                 mesh,
                 dynamic_rendering,
                 shader_16bit,
+                timestamps,
                 push_constant16,
                 input_output16,
                 name: self.info.name.clone(),
@@ -1153,6 +1157,25 @@ impl Logical {
 }
 
 /// Completion of an asynchronous Vulkan submission (a timeline semaphore value).
+/// A timestamp query pool.
+pub(crate) struct VulkanTimestamps {
+    logical: Arc<Logical>,
+    pub(crate) pool: vk::QueryPool,
+}
+
+impl Drop for VulkanTimestamps {
+    fn drop(&mut self) {
+        // Lists and fences keep this object alive until their work is done.
+        unsafe { self.logical.device.destroy_query_pool(self.pool, None) };
+    }
+}
+
+impl super::TimestampsImpl for VulkanTimestamps {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub(crate) struct VulkanFence {
     pub logical: Arc<Logical>,
     pub value: u64,
@@ -1285,6 +1308,7 @@ impl DeviceImpl for VulkanDevice {
             // Every supported feature is enabled at device creation, dualSrcBlend included.
             dual_source_blending: l.as_ref().is_some_and(|l| l.features.dual_src_blend != 0),
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
+            timestamps: l.as_ref().is_some_and(|l| l.timestamps),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -1307,6 +1331,16 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?)?))
+    }
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
+        let logical = self.logical()?;
+        let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(count);
+        let pool = unsafe { logical.device.create_query_pool(&info, None) }.map_err(lost_or("unable to create a timestamp query pool"))?;
+        Ok(Arc::new(VulkanTimestamps { logical, pool }))
+    }
+    /// Read fresh on every call: MoltenVK updates `timestampPeriod` at run time.
+    fn timestamp_period_ns(&self) -> f64 {
+        unsafe { self.instance.instance.get_physical_device_properties(self.physical) }.limits.timestamp_period as f64
     }
     /// Images start UNDEFINED and live in GENERAL.
     fn needs_texture_init(&self) -> bool {
