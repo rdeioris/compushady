@@ -19,18 +19,17 @@ mod debug_common;
 use compushady::*;
 use debug_common::*;
 
-/// Spins until a value the CPU never changes: never ends. The loop counts with an atomic, which
-/// compilers cannot remove (a plain loop finished at once on the Linux AMD box).
+/// Spins until a value the CPU never changes: never ends.
 const HANG: &str = r#"
 globallycoherent RWStructuredBuffer<uint> flag : register(u0);
 [numthreads(1, 1, 1)]
 void main()
 {
-    uint seen = 0;
-    while (seen == 0)
+    uint spins = 0;
+    while (flag[0] == 0)
     {
-        InterlockedAdd(flag[1], 1);
-        InterlockedOr(flag[0], 0, seen);
+        spins++;
+        flag[1] = spins;
     }
 }
 "#;
