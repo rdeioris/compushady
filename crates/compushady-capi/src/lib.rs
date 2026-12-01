@@ -1299,6 +1299,216 @@ pub unsafe extern "C" fn compushady_device_create_tlas(device: *const Compushady
     })
 }
 
+pub const COMPUSHADY_GEOMETRY_TRIANGLES: u32 = 0;
+pub const COMPUSHADY_GEOMETRY_AABBS: u32 = 1;
+pub const COMPUSHADY_VERTEX_F32X3: u32 = 0;
+pub const COMPUSHADY_VERTEX_F16X4: u32 = 1;
+pub const COMPUSHADY_VERTEX_SNORM16X4: u32 = 2;
+pub const COMPUSHADY_INDEX_U32: u32 = 0;
+pub const COMPUSHADY_INDEX_U16: u32 = 1;
+pub const COMPUSHADY_INDEX_NONE: u32 = 2;
+/// `CompushadyGeometryDesc::flags` bits (0: opaque, duplicate any-hit allowed).
+pub const COMPUSHADY_GEOMETRY_NON_OPAQUE: u32 = 1;
+pub const COMPUSHADY_GEOMETRY_NO_DUPLICATE_ANY_HIT: u32 = 2;
+pub const COMPUSHADY_PREFER_FAST_TRACE: u32 = 0;
+pub const COMPUSHADY_PREFER_FAST_BUILD: u32 = 1;
+pub const COMPUSHADY_BUILD: u32 = 0;
+pub const COMPUSHADY_UPDATE: u32 = 1;
+/// Instance flag bits (the D3D12, Vulkan and Metal values).
+pub const COMPUSHADY_INSTANCE_NO_CULL: u32 = 1;
+pub const COMPUSHADY_INSTANCE_FRONT_CCW: u32 = 2;
+pub const COMPUSHADY_INSTANCE_FORCE_OPAQUE: u32 = 4;
+pub const COMPUSHADY_INSTANCE_FORCE_NON_OPAQUE: u32 = 8;
+
+/// The shape of one BLAS geometry. Triangles use `vertex_format`, `max_vertices`,
+/// `index_format` and `max_indices`; boxes use `max_aabbs`.
+#[repr(C)]
+pub struct CompushadyGeometryDesc {
+    pub kind: u32,
+    pub vertex_format: u32,
+    pub max_vertices: u32,
+    pub index_format: u32,
+    pub max_indices: u32,
+    pub max_aabbs: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct CompushadyBlasDesc {
+    pub geometry: *const CompushadyGeometryDesc,
+    pub count: u32,
+    pub prefer: u32,
+    pub allow_update: u32,
+}
+
+#[repr(C)]
+pub struct CompushadyTlasDesc {
+    pub max_instances: u32,
+    pub prefer: u32,
+    pub allow_update: u32,
+}
+
+/// The buffers of one geometry of a BLAS build. Triangles: `buffer` holds `count` vertices
+/// every `stride` bytes from `offset`; `indices` (NULL: none) holds `index_count` indices from
+/// `index_offset`. Boxes: `buffer` holds `count` boxes every `stride` bytes from `offset`.
+#[repr(C)]
+pub struct CompushadyBlasGeometry {
+    pub kind: u32,
+    pub buffer: *const CompushadyResource,
+    pub offset: u64,
+    pub stride: u32,
+    pub count: u32,
+    pub indices: *const CompushadyResource,
+    pub index_offset: u64,
+    pub index_count: u32,
+}
+
+fn bad(what: &str) -> i32 {
+    set_error(COMPUSHADY_ERROR_VALUE, what.into())
+}
+
+fn accel_flags(prefer: u32, allow_update: u32) -> Result<cs::AccelFlags, i32> {
+    let prefer = match prefer {
+        COMPUSHADY_PREFER_FAST_TRACE => cs::BuildPreference::FastTrace,
+        COMPUSHADY_PREFER_FAST_BUILD => cs::BuildPreference::FastBuild,
+        _ => return Err(bad("unknown build preference")),
+    };
+    Ok(cs::AccelFlags { prefer, allow_update: allow_update != 0 })
+}
+
+fn build_mode(mode: u32) -> Result<cs::BuildMode, i32> {
+    match mode {
+        COMPUSHADY_BUILD => Ok(cs::BuildMode::Build),
+        COMPUSHADY_UPDATE => Ok(cs::BuildMode::Update),
+        _ => Err(bad("unknown build mode")),
+    }
+}
+
+fn geometry_flags(flags: u32) -> cs::GeometryFlags {
+    cs::GeometryFlags { opaque: flags & COMPUSHADY_GEOMETRY_NON_OPAQUE == 0, no_duplicate_any_hit: flags & COMPUSHADY_GEOMETRY_NO_DUPLICATE_ANY_HIT != 0 }
+}
+
+fn instance_flags(bits: u32) -> cs::InstanceFlags {
+    cs::InstanceFlags {
+        no_cull: bits & COMPUSHADY_INSTANCE_NO_CULL != 0,
+        front_ccw: bits & COMPUSHADY_INSTANCE_FRONT_CCW != 0,
+        force_opaque: bits & COMPUSHADY_INSTANCE_FORCE_OPAQUE != 0,
+        force_non_opaque: bits & COMPUSHADY_INSTANCE_FORCE_NON_OPAQUE != 0,
+    }
+}
+
+fn geometry_desc(d: &CompushadyGeometryDesc) -> Result<cs::GeometryDesc, i32> {
+    Ok(match d.kind {
+        COMPUSHADY_GEOMETRY_TRIANGLES => cs::GeometryDesc::Triangles {
+            vertex_format: match d.vertex_format {
+                COMPUSHADY_VERTEX_F32X3 => cs::VertexFormat::F32x3,
+                COMPUSHADY_VERTEX_F16X4 => cs::VertexFormat::F16x4,
+                COMPUSHADY_VERTEX_SNORM16X4 => cs::VertexFormat::Snorm16x4,
+                _ => return Err(bad("unknown vertex format")),
+            },
+            max_vertices: d.max_vertices,
+            index_format: match d.index_format {
+                COMPUSHADY_INDEX_U32 => Some(cs::IndexFormat::U32),
+                COMPUSHADY_INDEX_U16 => Some(cs::IndexFormat::U16),
+                COMPUSHADY_INDEX_NONE => None,
+                _ => return Err(bad("unknown index format")),
+            },
+            max_indices: d.max_indices,
+            flags: geometry_flags(d.flags),
+        },
+        COMPUSHADY_GEOMETRY_AABBS => cs::GeometryDesc::Aabbs { max_count: d.max_aabbs, flags: geometry_flags(d.flags) },
+        _ => return Err(bad("unknown geometry kind")),
+    })
+}
+
+/// An unbuilt BLAS; `compushady_command_list_build_blas` builds it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_blas_with(device: *const CompushadyDevice, desc: *const CompushadyBlasDesc, blas: *mut *mut CompushadyBlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let desc = unsafe { obj(desc)? };
+        if desc.count > 0 && desc.geometry.is_null() {
+            return Err(bad("unexpected NULL geometry"));
+        }
+        let raw = if desc.count > 0 { unsafe { slice::from_raw_parts(desc.geometry, desc.count as usize) } } else { &[] };
+        let geometry = raw.iter().map(geometry_desc).collect::<Result<Vec<_>, i32>>()?;
+        let b = d.0.create_blas_with(&cs::BlasDesc { geometry: &geometry, flags: accel_flags(desc.prefer, desc.allow_update)? }).check()?;
+        unsafe { out(blas, CompushadyBlas(b)) }
+    })
+}
+
+/// An unbuilt TLAS.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_tlas_with(device: *const CompushadyDevice, desc: *const CompushadyTlasDesc, tlas: *mut *mut CompushadyTlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let desc = unsafe { obj(desc)? };
+        let t = d.0.create_tlas_with(&cs::TlasDesc { max_instances: desc.max_instances, flags: accel_flags(desc.prefer, desc.allow_update)? }).check()?;
+        unsafe { out(tlas, CompushadyTlas(t)) }
+    })
+}
+
+/// Build (`mode` 0) or update (1) `blas` from `count` geometries, in the order of its
+/// description.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_blas(list: *mut CompushadyCommandList, blas: *const CompushadyBlas, geometry: *const CompushadyBlasGeometry, count: usize, mode: u32) -> i32 {
+    guard(|| {
+        let b = unsafe { obj(blas)? };
+        let mode = build_mode(mode)?;
+        if count > 0 && geometry.is_null() {
+            return Err(bad("unexpected NULL geometry"));
+        }
+        let raw = if count > 0 { unsafe { slice::from_raw_parts(geometry, count) } } else { &[] };
+        let mut converted = Vec::with_capacity(raw.len());
+        for g in raw {
+            let buffer = unsafe { obj(g.buffer)? };
+            converted.push(match g.kind {
+                COMPUSHADY_GEOMETRY_TRIANGLES => cs::BlasGeometry::Triangles {
+                    vertices: &buffer.0,
+                    vertex_offset: g.offset,
+                    vertex_stride: g.stride,
+                    vertex_count: g.count,
+                    indices: if g.indices.is_null() { None } else { Some(&unsafe { obj(g.indices)? }.0) },
+                    index_offset: g.index_offset,
+                    index_count: g.index_count,
+                },
+                COMPUSHADY_GEOMETRY_AABBS => cs::BlasGeometry::Aabbs { aabbs: &buffer.0, offset: g.offset, stride: g.stride, count: g.count },
+                _ => return Err(bad("unknown geometry kind")),
+            });
+        }
+        unsafe { with_list(list, |l| l.build_blas(&b.0, &converted, mode).check()) }
+    })
+}
+
+/// The instances of a TLAS build from the C arrays (`masks`, `hit_groups` and `flags` may be NULL).
+unsafe fn tlas_instances<'a>(blases: &[&'a CompushadyBlas], transforms: *const f32, ids: *const u32, masks: *const u8, hit_groups: *const u32, flags: *const u32) -> Result<Vec<cs::TlasInstance<'a>>, i32> {
+    let n = blases.len();
+    if n > 0 && (transforms.is_null() || ids.is_null()) {
+        return Err(bad("unexpected NULL transforms or ids"));
+    }
+    let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
+    let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
+    let masks = if masks.is_null() { None } else { Some(unsafe { slice::from_raw_parts(masks, n) }) };
+    let hit_groups = if hit_groups.is_null() { None } else { Some(unsafe { slice::from_raw_parts(hit_groups, n) }) };
+    let flags = if flags.is_null() { None } else { Some(unsafe { slice::from_raw_parts(flags, n) }) };
+    Ok((0..n)
+        .map(|i| {
+            let m = &transforms[i * 12..i * 12 + 12];
+            let mut instance = cs::TlasInstance::new(&blases[i].0, [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]], ids[i]);
+            if let Some(masks) = masks {
+                instance.mask = masks[i];
+            }
+            if let Some(hit_groups) = hit_groups {
+                instance.hit_group = hit_groups[i];
+            }
+            if let Some(flags) = flags {
+                instance.flags = instance_flags(flags[i]);
+            }
+            instance
+        })
+        .collect())
+}
+
 /// Rebuild a TLAS from `count` instances: `transforms` holds 12 floats (row-major 3x4) per
 /// instance; `masks` and `hit_groups` may be NULL (0xff and 0).
 #[unsafe(no_mangle)]
@@ -1314,28 +1524,7 @@ pub unsafe extern "C" fn compushady_tlas_build(
     guard(|| {
         let t = unsafe { obj(tlas)? };
         let blases = unsafe { handles(blases, count)? };
-        let n = count as usize;
-        if n > 0 && (transforms.is_null() || ids.is_null()) {
-            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
-        }
-        let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
-        let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
-        let masks = if masks.is_null() { None } else { Some(unsafe { slice::from_raw_parts(masks, n) }) };
-        let hit_groups = if hit_groups.is_null() { None } else { Some(unsafe { slice::from_raw_parts(hit_groups, n) }) };
-        let instances: Vec<cs::TlasInstance<'_>> = (0..n)
-            .map(|i| {
-                let m = &transforms[i * 12..i * 12 + 12];
-                let mut instance =
-                    cs::TlasInstance::new(&blases[i].0, [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]], ids[i]);
-                if let Some(masks) = masks {
-                    instance.mask = masks[i];
-                }
-                if let Some(hit_groups) = hit_groups {
-                    instance.hit_group = hit_groups[i];
-                }
-                instance
-            })
-            .collect();
+        let instances = unsafe { tlas_instances(&blases, transforms, ids, masks, hit_groups, std::ptr::null())? };
         t.0.build(&instances).check()
     })
 }
@@ -2605,7 +2794,9 @@ pub unsafe extern "C" fn compushady_command_list_copy(list: *mut CompushadyComma
     })
 }
 
-/// Record a TLAS rebuild; the arrays are laid out as in `compushady_tlas_build`.
+/// Build (`mode` 0) or update (1) a TLAS from `count` instances: `transforms` holds 12 floats
+/// (row-major 3x4) per instance; `masks`, `hit_groups` and `flags` (COMPUSHADY_INSTANCE_*) may
+/// be NULL (0xff, 0 and 0).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_command_list_build_tlas(
     list: *mut CompushadyCommandList,
@@ -2615,34 +2806,16 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas(
     ids: *const u32,
     masks: *const u8,
     hit_groups: *const u32,
+    flags: *const u32,
     count: usize,
+    mode: u32,
 ) -> i32 {
     guard(|| {
         let t = unsafe { obj(tlas)? };
-        let n = count;
-        let blases = unsafe { handles(blases, u32::try_from(n).map_err(|_| set_error(COMPUSHADY_ERROR_VALUE, "too many instances".into()))?)? };
-        if n > 0 && (transforms.is_null() || ids.is_null()) {
-            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL transforms or ids".into()));
-        }
-        let transforms = if n > 0 { unsafe { slice::from_raw_parts(transforms, n * 12) } } else { &[] };
-        let ids = if n > 0 { unsafe { slice::from_raw_parts(ids, n) } } else { &[] };
-        let masks = if masks.is_null() { None } else { Some(unsafe { slice::from_raw_parts(masks, n) }) };
-        let hit_groups = if hit_groups.is_null() { None } else { Some(unsafe { slice::from_raw_parts(hit_groups, n) }) };
-        let instances: Vec<cs::TlasInstance<'_>> = (0..n)
-            .map(|i| {
-                let m = &transforms[i * 12..i * 12 + 12];
-                let mut instance =
-                    cs::TlasInstance::new(&blases[i].0, [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]], ids[i]);
-                if let Some(masks) = masks {
-                    instance.mask = masks[i];
-                }
-                if let Some(hit_groups) = hit_groups {
-                    instance.hit_group = hit_groups[i];
-                }
-                instance
-            })
-            .collect();
-        unsafe { with_list(list, |l| l.build_tlas(&t.0, &instances, cs::BuildMode::Build).check()) }
+        let mode = build_mode(mode)?;
+        let blases = unsafe { handles(blases, u32::try_from(count).map_err(|_| bad("too many instances"))?)? };
+        let instances = unsafe { tlas_instances(&blases, transforms, ids, masks, hit_groups, flags)? };
+        unsafe { with_list(list, |l| l.build_tlas(&t.0, &instances, mode).check()) }
     })
 }
 

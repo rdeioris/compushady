@@ -285,6 +285,66 @@ def _sig(name, argtypes, restype=ctypes.c_int32):
 _u32, _u64, _usize, _cstr = ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_char_p
 _out = ctypes.POINTER(_vp)
 
+GEOMETRY_TRIANGLES, GEOMETRY_AABBS = 0, 1
+VERTEX_F32X3, VERTEX_F16X4, VERTEX_SNORM16X4 = 0, 1, 2
+# The index formats keep the values compushady already gives INDEX_U16 and INDEX_U32 (render passes);
+# the C API's codes (0 U32, 1 U16, 2 none) are what _INDEX_CODE maps them to.
+INDEX_U16, INDEX_U32, INDEX_NONE = 0, 1, 2
+_INDEX_CODE = {INDEX_U32: 0, INDEX_U16: 1, INDEX_NONE: 2}
+GEOMETRY_NON_OPAQUE, GEOMETRY_NO_DUPLICATE_ANY_HIT = 1, 2
+PREFER_FAST_TRACE, PREFER_FAST_BUILD = 0, 1
+BUILD, UPDATE = 0, 1
+INSTANCE_NO_CULL, INSTANCE_FRONT_CCW, INSTANCE_FORCE_OPAQUE, INSTANCE_FORCE_NON_OPAQUE = 1, 2, 4, 8
+
+
+class _GeometryDesc(ctypes.Structure):
+    _fields_ = [(n, _u32) for n in ("kind", "vertex_format", "max_vertices", "index_format", "max_indices", "max_aabbs", "flags")]
+
+
+class _BlasDesc(ctypes.Structure):
+    _fields_ = [("geometry", ctypes.POINTER(_GeometryDesc)), ("count", _u32), ("prefer", _u32), ("allow_update", _u32)]
+
+
+class _TlasDesc(ctypes.Structure):
+    _fields_ = [("max_instances", _u32), ("prefer", _u32), ("allow_update", _u32)]
+
+
+class _BlasGeometry(ctypes.Structure):
+    _fields_ = [
+        ("kind", _u32),
+        ("buffer", _vp),
+        ("offset", _u64),
+        ("stride", _u32),
+        ("count", _u32),
+        ("indices", _vp),
+        ("index_offset", _u64),
+        ("index_count", _u32),
+    ]
+
+
+class GeometryDesc:
+    """The shape of one BLAS geometry (no buffers): ``GeometryDesc.triangles(...)`` or
+    ``GeometryDesc.aabbs(...)``."""
+
+    def __init__(self, kind, vertex_format=VERTEX_F32X3, max_vertices=0, index_format=INDEX_NONE, max_indices=0, max_aabbs=0, opaque=True, no_duplicate_any_hit=False):
+        self.kind, self.vertex_format, self.max_vertices = kind, vertex_format, max_vertices
+        if index_format not in _INDEX_CODE:
+            raise ValueError("index_format is INDEX_U16, INDEX_U32 or INDEX_NONE")
+        self.index_format, self.max_indices, self.max_aabbs = index_format, max_indices, max_aabbs
+        self.flags = (0 if opaque else GEOMETRY_NON_OPAQUE) | (GEOMETRY_NO_DUPLICATE_ANY_HIT if no_duplicate_any_hit else 0)
+
+    @staticmethod
+    def triangles(max_vertices, vertex_format=VERTEX_F32X3, index_format=INDEX_NONE, max_indices=0, opaque=True, no_duplicate_any_hit=False):
+        return GeometryDesc(GEOMETRY_TRIANGLES, vertex_format, max_vertices, index_format, max_indices, 0, opaque, no_duplicate_any_hit)
+
+    @staticmethod
+    def aabbs(max_count, opaque=True, no_duplicate_any_hit=False):
+        return GeometryDesc(GEOMETRY_AABBS, max_aabbs=max_count, opaque=opaque, no_duplicate_any_hit=no_duplicate_any_hit)
+
+    def _native(self):
+        return _GeometryDesc(self.kind, self.vertex_format, self.max_vertices, _INDEX_CODE[self.index_format], self.max_indices, self.max_aabbs, self.flags)
+
+
 _sig("compushady_version", [], _cstr)
 _sig("compushady_last_error", [], _cstr)
 _sig("compushady_string_free", [_vp], None)
@@ -401,6 +461,8 @@ _sig("compushady_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp
 _sig("compushady_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("compushady_blas_free", [_vp], None)
 _sig("compushady_device_create_tlas", [_vp, _u32, _out])
+_sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])
+_sig("compushady_device_create_tlas_with", [_vp, ctypes.POINTER(_TlasDesc), _out])
 _sig(
     "compushady_tlas_build",
     [_vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), _u32],
@@ -432,8 +494,9 @@ _sig("compushady_command_list_clear", [_vp, _vp, ctypes.POINTER(ctypes.c_float)]
 _sig("compushady_command_list_copy", [_vp, _vp, _vp, ctypes.POINTER(_CopyRegion)])
 _sig(
     "compushady_command_list_build_tlas",
-    [_vp, _vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), _usize],
+    [_vp, _vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), ctypes.POINTER(_u32), _usize, _u32],
 )
+_sig("compushady_command_list_build_blas", [_vp, _vp, ctypes.POINTER(_BlasGeometry), _usize, _u32])
 _sig("compushady_command_list_barrier", [_vp, ctypes.POINTER(_vp), _usize])
 _sig("compushady_command_list_begin_render", [_vp, ctypes.POINTER(_RenderPassDesc)])
 _sig("compushady_command_list_end_render", [_vp])
@@ -870,8 +933,15 @@ class Device(_Handle):
         """Submit a ``CommandList``: returns a ``Fence``. The list cannot be used afterwards."""
         return Fence(_create(_lib.compushady_device_submit, self, command_list))
 
-    def create_tlas(self, max_instances):
-        return Tlas(_create(_lib.compushady_device_create_tlas, self, max_instances))
+    def create_blas_with(self, geometry, prefer=PREFER_FAST_TRACE, allow_update=False):
+        """An unbuilt BLAS for ``geometry`` (``GeometryDesc`` list)."""
+        descs = (_GeometryDesc * max(len(geometry), 1))(*[g._native() for g in geometry])
+        desc = _BlasDesc(ctypes.cast(descs, ctypes.POINTER(_GeometryDesc)), len(geometry), prefer, 1 if allow_update else 0)
+        return Blas(_create(_lib.compushady_device_create_blas_with, self, ctypes.byref(desc)))
+
+    def create_tlas(self, max_instances, prefer=PREFER_FAST_TRACE, allow_update=False):
+        desc = _TlasDesc(max_instances, prefer, 1 if allow_update else 0)
+        return Tlas(_create(_lib.compushady_device_create_tlas_with, self, ctypes.byref(desc)))
 
     def create_raytracer(
         self,
@@ -1411,17 +1481,25 @@ class CommandList(_Handle):
         )
         _check(_lib.compushady_command_list_copy(self, source, destination, ctypes.byref(region)))
 
-    def build_tlas(self, tlas, instances):
-        """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group) tuples."""
+    def build_blas(self, blas, geometry, mode=BUILD):
+        """``geometry``: (kind, buffer, offset, stride, count, indices or None, index_offset, index_count) tuples."""
+        items = (_BlasGeometry * max(len(geometry), 1))(
+            *[_BlasGeometry(k, b._as_parameter_, o, s, c, i._as_parameter_ if i is not None else None, io, ic) for (k, b, o, s, c, i, io, ic) in geometry]
+        )
+        _check(_lib.compushady_command_list_build_blas(self, blas, ctypes.cast(items, ctypes.POINTER(_BlasGeometry)), len(geometry), mode))
+
+    def build_tlas(self, tlas, instances, mode=BUILD):
+        """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group[, flags]) tuples."""
         count = len(instances)
         blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
         transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
         ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
         masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
         hit_groups = (_u32 * max(count, 1))(*[i[4] for i in instances])
+        flags = (_u32 * max(count, 1))(*[i[5] if len(i) > 5 else 0 for i in instances])
         _check(
             _lib.compushady_command_list_build_tlas(
-                self, tlas, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, count
+                self, tlas, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, flags, count, mode
             )
         )
 
