@@ -875,7 +875,7 @@ impl VulkanCompute {
         }
 
         for (words, _, _) in &sources {
-            crate::shaders::check_spirv_16bit_features(words.iter().copied(), logical.push_constant16, logical.input_output16, "this vulkan device")?;
+            crate::shaders::check_spirv_16bit_features(words.iter().copied(), logical.push_constant16, logical.input_output16, &logical.name)?;
         }
         let d = &logical.device;
         let mut modules = Vec::new();

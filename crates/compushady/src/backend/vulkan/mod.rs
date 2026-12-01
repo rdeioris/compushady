@@ -264,6 +264,8 @@ pub(crate) struct Logical {
     /// without them (`shaders::check_spirv_16bit_features`).
     pub push_constant16: bool,
     pub input_output16: bool,
+    /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
+    pub name: String,
     /// Without dynamic rendering: render passes (they live as long as the device) and
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
@@ -369,6 +371,12 @@ impl VulkanDevice {
             let swapchain = self.instance.surfaces && has(ash::khr::swapchain::NAME);
             if swapchain {
                 extensions.push(ash::khr::swapchain::NAME.as_ptr());
+            }
+            // SPIR-V compiled with CompileOptions::debug_info for Vulkan 1.2+ uses
+            // SPV_KHR_non_semantic_info. It is core in Vulkan 1.3, but the instance asks for 1.2,
+            // so the extension is enabled wherever the device has it.
+            if has(ash::khr::shader_non_semantic_info::NAME) {
+                extensions.push(ash::khr::shader_non_semantic_info::NAME.as_ptr());
             }
             let bindless = mutable && indexing;
 
@@ -695,6 +703,7 @@ impl VulkanDevice {
                 shader_16bit,
                 push_constant16,
                 input_output16,
+                name: self.info.name.clone(),
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
             })
