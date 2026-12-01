@@ -244,31 +244,44 @@ impl MetalAccel {
         Ok(Self { gpu, accel, info: info(size), tlas: Some(Arc::new(Mutex::new(state))), scratch, descs: Vec::new(), flags: desc.flags })
     }
 
-    /// Record the build of this BLAS from `geometry`, with its scratch memory at `offset` of
-    /// `scratch` (`scratch_size(BuildMode::Build)` bytes).
-    pub(crate) fn record_build_blas(
-        &self,
-        enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
-        geometry: &[BlasGeometryImpl<'_>],
-        _residency: &mut Residency<'_>,
-        scratch: &Buffer,
-        offset: usize,
-    ) -> Result<()> {
+    /// Record the build (or in-place refit) of this BLAS from `geometry`, with its scratch
+    /// memory at `offset` of `scratch` (`scratch_size(mode)` bytes).
+    pub(crate) fn record_build_blas(&self, enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, geometry: &[BlasGeometryImpl<'_>], scratch: &Buffer, offset: usize, mode: BuildMode) -> Result<()> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
         let desc = blas_descriptor(&self.descs, self.flags, Some(geometry))?;
-        let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(&desc);
-        if sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize as u64 > self.scratch[0] {
-            return Err(Error::Backend("the Metal BLAS is smaller than this build needs".into()));
-        }
-        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, scratch, offset);
+        self.check_sizes(&desc, mode, "BLAS")?;
+        self.encode(enc, &desc, scratch, offset, mode);
         Ok(())
     }
 
-    /// Record a rebuild of this TLAS from `instances`, with its scratch memory at `offset` of
-    /// `scratch` (`scratch_size(BuildMode::Build)` bytes): the instances go to a buffer of this
-    /// build (kept in `residency`), and the BLASes to hand to the TLAS at submit are returned.
+    /// The structure and the scratch region (`scratch_size(mode)` bytes: the build scratch, or
+    /// the refit scratch of an update) hold what `desc` needs.
+    fn check_sizes(&self, desc: &MTLAccelerationStructureDescriptor, mode: BuildMode, what: &str) -> Result<()> {
+        let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(desc);
+        let scratch = match mode {
+            BuildMode::Build => sizes.buildScratchBufferSize,
+            BuildMode::Update => sizes.refitScratchBufferSize,
+        };
+        if sizes.accelerationStructureSize > self.accel.size() || scratch as u64 > self.scratch_size(mode) {
+            return Err(Error::Backend(format!("the Metal {what} is smaller than this build needs")));
+        }
+        Ok(())
+    }
+
+    /// A build of `desc`, or a refit in place (no destination: the source is updated).
+    fn encode(&self, enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, desc: &MTLAccelerationStructureDescriptor, scratch: &Buffer, offset: usize, mode: BuildMode) {
+        match mode {
+            BuildMode::Build => enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, desc, scratch, offset),
+            BuildMode::Update => unsafe { enc.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(&self.accel, desc, None, Some(scratch), offset) },
+        }
+    }
+
+    /// Record a rebuild (or in-place refit) of this TLAS from `instances`, with its scratch
+    /// memory at `offset` of `scratch` (`scratch_size(mode)` bytes): the instances go to a
+    /// buffer of this build (kept in `residency`), and the BLASes to hand to the TLAS at submit
+    /// are returned.
     pub(crate) fn record_build_tlas(
         &self,
         enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
@@ -276,6 +289,7 @@ impl MetalAccel {
         residency: &mut Residency<'_>,
         scratch: &Buffer,
         offset: usize,
+        mode: BuildMode,
     ) -> Result<PendingTlas> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         let state = shared.lock().unwrap();
@@ -323,11 +337,8 @@ impl MetalAccel {
         let ptr = upload.contents().as_ptr() as *mut MTLAccelerationStructureUserIDInstanceDescriptor;
         unsafe { std::ptr::copy_nonoverlapping(descs.as_ptr(), ptr, descs.len()) };
         let desc = tlas_descriptor(&upload, descs.len(), &list, self.flags);
-        let sizes = self.gpu.device.accelerationStructureSizesWithDescriptor(&desc);
-        if sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize as u64 > self.scratch[0] {
-            return Err(Error::Backend("the Metal TLAS is smaller than this build needs".into()));
-        }
-        enc.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(&self.accel, &desc, scratch, offset);
+        self.check_sizes(&desc, mode, "TLAS")?;
+        self.encode(enc, &desc, scratch, offset, mode);
         let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*upload);
         residency.keep.push(r.retain());
         Ok(PendingTlas { state: shared.clone(), blases, resident: list })

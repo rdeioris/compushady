@@ -245,17 +245,23 @@ impl D3d12AccelerationStructure {
         Ok(Self { logical, result, info: info(size), tlas: None, scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes], descs: desc.geometry.to_vec(), flags: desc.flags })
     }
 
-    /// Record the build of this BLAS from `geometry`, with its scratch memory at GPU address
-    /// `scratch`.
-    pub(crate) fn record_build_blas(&self, list: &ID3D12GraphicsCommandList, geometry: &[BlasGeometryImpl<'_>], scratch: u64) -> Result<()> {
+    /// Record the build (or in-place update) of this BLAS from `geometry`, with its scratch
+    /// memory at GPU address `scratch`.
+    pub(crate) fn record_build_blas(&self, list: &ID3D12GraphicsCommandList, geometry: &[BlasGeometryImpl<'_>], scratch: u64, mode: BuildMode) -> Result<()> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
         let descs = geometry_descs(&self.descs, Some(geometry))?;
+        let update = mode == BuildMode::Update;
+        let mut inputs = blas_inputs(&descs, self.flags);
+        if update {
+            inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        }
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: self.gpu_address(),
-            Inputs: blas_inputs(&descs, self.flags),
-            SourceAccelerationStructureData: 0,
+            Inputs: inputs,
+            // In place: the source is the destination.
+            SourceAccelerationStructureData: if update { self.gpu_address() } else { 0 },
             ScratchAccelerationStructureData: scratch,
         };
         unsafe { list4(list)?.BuildRaytracingAccelerationStructure(&build, None) };
@@ -293,10 +299,10 @@ impl D3d12AccelerationStructure {
         })
     }
 
-    /// Record a rebuild of this TLAS from `instances`, whose descriptors go to a new upload
-    /// buffer (returned: it must live until the work completes), with the BLASes to hand over
-    /// at submit. Its scratch memory is at GPU address `scratch`.
-    pub(crate) fn record_build_tlas(&self, list: &ID3D12GraphicsCommandList, instances: &[TlasInstanceImpl<'_>], scratch: u64) -> Result<(ID3D12Resource, PendingBlases)> {
+    /// Record a rebuild (or in-place update) of this TLAS from `instances`, whose descriptors go
+    /// to a new upload buffer (returned: it must live until the work completes), with the
+    /// BLASes to hand over at submit. Its scratch memory is at GPU address `scratch`.
+    pub(crate) fn record_build_tlas(&self, list: &ID3D12GraphicsCommandList, instances: &[TlasInstanceImpl<'_>], scratch: u64, mode: BuildMode) -> Result<(ID3D12Resource, PendingBlases)> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         let state = shared.lock().unwrap();
         if instances.len() as u32 > state.max {
@@ -326,16 +332,22 @@ impl D3d12AccelerationStructure {
             blases.push(inst.blas.clone());
         }
         unsafe { upload.Unmap(0, None) };
+        let update = mode == BuildMode::Update;
+        let mut flags = build_flags(self.flags);
+        if update {
+            flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        }
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: self.gpu_address(),
             Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-                Flags: build_flags(self.flags),
+                Flags: flags,
                 NumDescs: instances.len() as u32,
                 DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                 Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: unsafe { upload.GetGPUVirtualAddress() } },
             },
-            SourceAccelerationStructureData: 0,
+            // In place: the source is the destination.
+            SourceAccelerationStructureData: if update { self.gpu_address() } else { 0 },
             ScratchAccelerationStructureData: scratch,
         };
         unsafe { list4(list)?.BuildRaytracingAccelerationStructure(&build, None) };

@@ -53,7 +53,7 @@ use crate::render_pass::Load;
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, State, Sub, subresource};
 use crate::types::HeapType;
-use crate::{BuildMode, Error, Result};
+use crate::{Error, Result};
 
 /// Per subresource of a buffer or simultaneous-access texture (which start every list in
 /// COMMON), by D3D12 subresource index.
@@ -757,20 +757,20 @@ impl CommandListImpl for D3d12CommandList {
                     _ => unsafe { src.record_copy(&list, dst, *copy) },
                 }
             }
-            Op::BuildTlas { tlas, instances } => {
+            Op::BuildTlas { tlas, instances, mode } => {
                 // Set everything again after a build (it may leave the list's state undefined).
                 self.bound = Bound::default();
                 let a = acceleration_structure(tlas)?;
-                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
-                let (upload, blases) = a.record_build_tlas(&self.list()?, instances, scratch)?;
+                let scratch = self.scratch_region(a.scratch_size(mode))?;
+                let (upload, blases) = a.record_build_tlas(&self.list()?, instances, scratch, mode)?;
                 self.keep.push(unknown(&upload)?);
                 self.tlas_builds.push(blases);
             }
-            Op::BuildBlas { blas, geometry } => {
+            Op::BuildBlas { blas, geometry, mode } => {
                 self.bound = Bound::default();
                 let a = acceleration_structure(blas)?;
-                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
-                a.record_build_blas(&self.list()?, geometry, scratch)?;
+                let scratch = self.scratch_region(a.scratch_size(mode))?;
+                a.record_build_blas(&self.list()?, geometry, scratch, mode)?;
             }
             // D3D12 textures need no initialisation (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Ok(()),

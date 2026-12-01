@@ -225,8 +225,9 @@ pub enum Op<'a> {
     },
     Clear { pipeline: &'a Arc<dyn RasterizerImpl>, color: [f32; 4], depth: f32 },
     Copy { src: &'a dyn ResourceImpl, dst: &'a dyn ResourceImpl, copy: &'a ResolvedCopy },
-    BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>] },
-    BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>] },
+    /// `mode` Update refits in place: the structure is the source and the destination.
+    BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>], mode: crate::BuildMode },
+    BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>], mode: crate::BuildMode },
     InitTexture { texture: &'a dyn ResourceImpl },
     /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
     /// blend constant to [0; 4]. Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*

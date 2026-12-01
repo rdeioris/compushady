@@ -969,9 +969,10 @@ impl CommandList {
             crate::accel::check_metal_offsets(&inputs)?;
         }
         if mode == BuildMode::Update {
-            return Err(Error::Unsupported("acceleration structure updates".into()));
+            self.accel.check_update(&blas.state, &built)?;
         }
         let mut uses = Vec::new();
+        // An update reads the BLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
         for g in geometry {
             let inputs = match *g {
@@ -983,7 +984,7 @@ impl CommandList {
             }
         }
         let list = crate::accel::blas_geometry_impl(geometry);
-        self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list })?;
+        self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list, mode })?;
         self.accel.record(&blas.state, built);
         Ok(())
     }
@@ -1001,19 +1002,21 @@ impl CommandList {
             self.check_device(&i.blas.device)?;
         }
         let list = tlas.instances_impl(instances)?;
+        let built = Tlas::built(instances);
         if mode == BuildMode::Update {
-            return Err(Error::Unsupported("acceleration structure updates".into()));
+            self.accel.check_update(&tlas.state, &built)?;
         }
         let mut uses = Vec::new();
+        // An update reads the TLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &tlas.resource.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
         for i in instances {
             self.touch(&mut uses, &i.blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
         }
-        self.run(&uses, false, Op::BuildTlas { tlas: tlas.resource.inner.as_ref(), instances: &list })?;
+        self.run(&uses, false, Op::BuildTlas { tlas: tlas.resource.inner.as_ref(), instances: &list, mode })?;
         for i in instances {
             self.accel.require_built(&i.blas.state);
         }
-        self.accel.record(&tlas.state, Tlas::built(instances));
+        self.accel.record(&tlas.state, built);
         Ok(())
     }
 

@@ -436,9 +436,9 @@ fn build_validation() {
         list.build_tlas(&tlas, &[TlasInstance::new(&unbuilt, TlasInstance::IDENTITY, 0)], BuildMode::Build).unwrap();
         list.build_blas(&unbuilt, &[tri(3, Some(&i), 0, 3)], BuildMode::Build).unwrap();
         assert!(matches!(device.submit(list), Err(Error::Value(_))), "{:?}: BLAS built after the TLAS", device.backend());
-        // updates are not supported yet
+        // `blas` was built without allow_update
         let mut list = device.create_command_list().unwrap();
-        assert!(matches!(list.build_blas(&blas, &[tri(3, Some(&i), 0, 3)], BuildMode::Update), Err(Error::Unsupported(_))));
+        assert!(matches!(list.build_blas(&blas, &[tri(3, Some(&i), 0, 3)], BuildMode::Update), Err(Error::Value(_))));
         clean(&device);
     }
 }
@@ -463,6 +463,74 @@ fn batched_builds() {
         assert_eq!(after_blases, 0, "{:?}: barriers between independent BLAS builds", device.backend());
         // D3D12 and Vulkan: one barrier; Metal: one encoder boundary.
         assert_eq!(after_tlas, 1, "{:?}: barriers before the TLAS build", device.backend());
+        clean(&device);
+    }
+}
+
+/// A triangle at height `y` covering x = z = 0.25.
+fn at_height(y: f32) -> Vec<u8> {
+    bytes(&[0.0f32, y, 0.0, 1.0, y, 0.0, 0.0, y, 1.0])
+}
+
+/// Spec §7 test 5: a BLAS whose vertices moved up by 1 is updated, then a TLAS whose instance
+/// moved up by 2; rays down from y = 10 see each move.
+#[test]
+fn updates() {
+    for device in rt_devices() {
+        let updatable = AccelFlags { allow_update: true, ..Default::default() };
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 6, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let v = gpu_buffer(&device, &at_height(0.0), 0);
+        let geometry = |count| BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: count, indices: None, index_offset: 0, index_count: 0 };
+        let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: updatable }).unwrap();
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: 2, flags: updatable }).unwrap();
+        let at = [[0.25f32, 0.25]];
+        // an update before any build
+        let mut list = device.create_command_list().unwrap();
+        assert!(matches!(list.build_blas(&blas, &[geometry(3)], BuildMode::Update), Err(Error::Value(_))), "{:?}: update before a build", device.backend());
+        // build, then update in the same list (both allowed)
+        list.build_blas(&blas, &[geometry(3)], BuildMode::Build).unwrap();
+        list.build_blas(&blas, &[geometry(3)], BuildMode::Update).unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)], BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[10.0], &format!("{:?}: built", device.backend()));
+        // the vertices move up by 1: BLAS update, then the TLAS (its bounds changed)
+        let staging = device.create_buffer(BufferDesc { size: 36, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        staging.upload(&at_height(1.0), 0).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&staging, &v, &CopyRegion::default()).unwrap();
+        list.build_blas(&blas, &[geometry(3)], BuildMode::Update).unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)], BuildMode::Update).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[9.0], &format!("{:?}: BLAS update", device.backend()));
+        // the instance moves up by 2
+        let up = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 2.0], [0.0, 0.0, 1.0, 0.0]];
+        tlas.update(&[TlasInstance::new(&blas, up, 1)]).unwrap();
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[7.0], &format!("{:?}: TLAS update", device.backend()));
+        // errors: other counts, other BLAS, other instance count, other flags
+        let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.build_blas(&blas, &[geometry(6)], BuildMode::Update)), "{:?}: vertex count", device.backend());
+        let other = device.create_blas(&[geometry(3)]).unwrap();
+        assert!(value(list.build_tlas(&tlas, &[TlasInstance::new(&other, up, 1)], BuildMode::Update)), "{:?}: BLAS reference", device.backend());
+        assert!(value(list.build_tlas(&tlas, &[TlasInstance::new(&blas, up, 1), TlasInstance::new(&blas, up, 2)], BuildMode::Update)), "{:?}: instance count", device.backend());
+        let flags = InstanceFlags { no_cull: true, ..Default::default() };
+        assert!(value(list.build_tlas(&tlas, &[TlasInstance { flags, ..TlasInstance::new(&blas, up, 1) }], BuildMode::Update)), "{:?}: instance flags", device.backend());
+        // ids, masks and hit groups may change
+        list.build_tlas(&tlas, &[TlasInstance { mask: 0x0f, hit_group: 3, ..TlasInstance::new(&blas, up, 9) }], BuildMode::Update).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][2], 9.0, "{:?}: new id", device.backend());
+        // a TLAS created without allow_update
+        let fixed = device.create_tlas(1).unwrap();
+        fixed.build(&[TlasInstance::new(&blas, up, 1)]).unwrap();
+        assert!(value(fixed.update(&[TlasInstance::new(&blas, up, 1)])), "{:?}: TLAS without allow_update", device.backend());
+        // an update relying on a submitted build, which another list rebuilds with two
+        // instances before it is submitted: an error at submit
+        let mut stale = device.create_command_list().unwrap();
+        stale.build_tlas(&tlas, &[TlasInstance::new(&blas, up, 1)], BuildMode::Update).unwrap();
+        let mut rebuild = device.create_command_list().unwrap();
+        rebuild.build_tlas(&tlas, &[TlasInstance::new(&blas, up, 1), TlasInstance::new(&blas, TlasInstance::IDENTITY, 2)], BuildMode::Build).unwrap();
+        device.submit(rebuild).unwrap().wait().unwrap();
+        assert!(matches!(device.submit(stale), Err(Error::Value(_))), "{:?}: stale update", device.backend());
         clean(&device);
     }
 }

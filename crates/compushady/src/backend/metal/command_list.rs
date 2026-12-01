@@ -34,7 +34,7 @@ use super::{Gpu, MetalFence};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
-use crate::{BuildMode, Error, Result};
+use crate::{Error, Result};
 
 /// What encoding needs besides the encoder: the TLAS builds recorded so far in the list (a TLAS
 /// bound later in the list makes their BLASes resident), and the objects to keep alive until
@@ -444,30 +444,29 @@ impl MetalCommandList {
                 let Encoder::Blit(e) = &open.encoder else { unreachable!() };
                 s.record_copy(e, dst, copy)
             }
-            Op::BuildTlas { tlas, instances } => {
+            Op::BuildTlas { tlas, instances, mode } => {
                 let a = accel(tlas)?;
-                let (chunk, offset) = self.scratch_region(a.scratch_size(BuildMode::Build))?;
+                let (chunk, offset) = self.scratch_region(a.scratch_size(mode))?;
                 // BLASes and the TLAS are device objects (tracked); the instances are a buffer of this build.
                 self.encoder_for(Kind::Accel, false)?;
                 let Some(Open { encoder: Encoder::Accel(e), .. }) = &self.open else { unreachable!() };
                 let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-                let pending = a.record_build_tlas(e, instances, &mut residency, &chunk, offset)?;
+                let pending = a.record_build_tlas(e, instances, &mut residency, &chunk, offset, mode)?;
                 self.tlas_builds.push(pending);
                 Ok(())
             }
-            Op::BuildBlas { blas, geometry } => {
+            Op::BuildBlas { blas, geometry, mode } => {
                 let a = accel(blas)?;
                 let touches = geometry.iter().any(|g| match *g {
                     BlasGeometryImpl::Triangles { vertices, indices, .. } => is_untracked(vertices) || indices.is_some_and(is_untracked),
                     BlasGeometryImpl::Aabbs { aabbs, .. } => is_untracked(aabbs),
                 });
-                let (chunk, offset) = self.scratch_region(a.scratch_size(BuildMode::Build))?;
+                let (chunk, offset) = self.scratch_region(a.scratch_size(mode))?;
                 self.encoder_for(Kind::Accel, touches)?;
                 let open = self.open.as_mut().unwrap();
                 open.touched |= touches;
                 let Encoder::Accel(e) = &open.encoder else { unreachable!() };
-                let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-                a.record_build_blas(e, geometry, &mut residency, &chunk, offset)
+                a.record_build_blas(e, geometry, &chunk, offset, mode)
             }
             Op::InitTexture { .. } => Err(Error::Unsupported("texture initialisation on Metal (textures need none)".into())),
         }

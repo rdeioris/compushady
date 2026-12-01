@@ -15,7 +15,7 @@ use super::{ListPool, Logical, VulkanFence};
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, Stages, State, Sub, split};
-use crate::{BuildMode, Error, Result};
+use crate::{Error, Result};
 
 pub(crate) struct VulkanCommandList {
     logical: Arc<Logical>,
@@ -402,18 +402,18 @@ impl CommandListImpl for VulkanCommandList {
             }
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
             Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
-            Op::BuildTlas { tlas, instances } => {
+            Op::BuildTlas { tlas, instances, mode } => {
                 let a = acceleration_structure(tlas)?;
-                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
-                let (build, upload, blases) = a.prepare_build_tlas(instances, scratch)?;
+                let scratch = self.scratch_region(a.scratch_size(mode))?;
+                let (build, upload, blases) = a.prepare_build_tlas(instances, scratch, mode)?;
                 self.pending.push(build);
                 self.keep.push(upload);
                 self.tlas_builds.push(blases);
             }
-            Op::BuildBlas { blas, geometry } => {
+            Op::BuildBlas { blas, geometry, mode } => {
                 let a = acceleration_structure(blas)?;
-                let scratch = self.scratch_region(a.scratch_size(BuildMode::Build))?;
-                self.pending.push(a.prepare_build_blas(geometry, scratch)?);
+                let scratch = self.scratch_region(a.scratch_size(mode))?;
+                self.pending.push(a.prepare_build_blas(geometry, scratch, mode)?);
             }
             Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
             Op::BeginRender { pass } => {

@@ -351,9 +351,10 @@ impl VulkanAccelerationStructure {
         })
     }
 
-    /// The build of this BLAS from `geometry` (checked against its descriptions), with its
-    /// scratch memory at device address `scratch`, for the list to record.
-    pub fn prepare_build_blas(&self, geometry: &[BlasGeometryImpl<'_>], scratch: u64) -> Result<PreparedBuild> {
+    /// The build (or in-place update) of this BLAS from `geometry` (checked against its
+    /// descriptions), with its scratch memory at device address `scratch`, for the list to
+    /// record.
+    pub fn prepare_build_blas(&self, geometry: &[BlasGeometryImpl<'_>], scratch: u64, mode: BuildMode) -> Result<PreparedBuild> {
         if self.tlas.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
@@ -362,8 +363,9 @@ impl VulkanAccelerationStructure {
         Ok(PreparedBuild {
             ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
             flags: build_flags(self.flags),
-            mode: vk::BuildAccelerationStructureModeKHR::BUILD,
-            src: vk::AccelerationStructureKHR::null(),
+            mode: if mode == BuildMode::Update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
+            // In place: the source is the destination.
+            src: if mode == BuildMode::Update { self.handle } else { vk::AccelerationStructureKHR::null() },
             dst: self.handle,
             scratch,
             geometries,
@@ -397,10 +399,10 @@ impl VulkanAccelerationStructure {
         })
     }
 
-    /// A rebuild of this TLAS from `instances`, with its scratch memory at device address
-    /// `scratch`, for the list to record. Also returns the instance buffer, to keep until the
-    /// work completes, and the BLASes to hand to the TLAS at submit.
-    pub fn prepare_build_tlas(&self, instances: &[TlasInstanceImpl<'_>], scratch: u64) -> Result<(PreparedBuild, RawBuffer, PendingBlases)> {
+    /// A rebuild (or in-place update) of this TLAS from `instances`, with its scratch memory at
+    /// device address `scratch`, for the list to record. Also returns the instance buffer, to
+    /// keep until the work completes, and the BLASes to hand to the TLAS at submit.
+    pub fn prepare_build_tlas(&self, instances: &[TlasInstanceImpl<'_>], scratch: u64, mode: BuildMode) -> Result<(PreparedBuild, RawBuffer, PendingBlases)> {
         let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
         self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
         let state = shared.lock().unwrap();
@@ -438,8 +440,9 @@ impl VulkanAccelerationStructure {
         let build = PreparedBuild {
             ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
             flags: build_flags(self.flags),
-            mode: vk::BuildAccelerationStructureModeKHR::BUILD,
-            src: vk::AccelerationStructureKHR::null(),
+            mode: if mode == BuildMode::Update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
+            // In place: the source is the destination.
+            src: if mode == BuildMode::Update { self.handle } else { vk::AccelerationStructureKHR::null() },
             dst: self.handle,
             scratch,
             geometries: vec![instances_geometry(upload.address)],

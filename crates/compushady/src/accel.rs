@@ -153,8 +153,7 @@ pub(crate) enum AccelKind {
 /// The core side of a BLAS or TLAS: its description and its last submitted build.
 pub(crate) struct AccelState {
     pub(crate) kind: AccelKind,
-    /// Read by the update checks; updates are refused for now.
-    #[allow(dead_code)]
+    /// Read by the update checks.
     pub(crate) flags: AccelFlags,
     /// Set at submit, under the device state lock (which orders submissions).
     pub(crate) submitted: Mutex<Option<Built>>,
@@ -178,9 +177,7 @@ impl AccelState {
 pub(crate) enum SubmitCheck {
     /// A TLAS build referenced this BLAS before anything in the list built it.
     Built(Arc<AccelState>),
-    /// An update was checked against this submitted build. Updates are refused for now, so
-    /// nothing records this check yet.
-    #[allow(dead_code)]
+    /// An update was checked against this submitted build: it must still be the last one.
     Same(Arc<AccelState>, Built),
 }
 
@@ -202,6 +199,33 @@ impl AccelList {
 
     pub(crate) fn record(&mut self, state: &Arc<AccelState>, built: Built) {
         self.built.insert(state.key(), (state.clone(), built));
+    }
+
+    /// An update of `state` to `built` (spec §3.2): the structure allows updates, and its last
+    /// build (earlier in this list, else submitted: Q6) has the same counts, or the same
+    /// instances' BLASes and flags. An update that relies on a submitted build is checked
+    /// again at submit.
+    pub(crate) fn check_update(&mut self, state: &Arc<AccelState>, built: &Built) -> Result<()> {
+        if !state.flags.allow_update {
+            return Err(Error::Value("update of an acceleration structure created without allow_update".into()));
+        }
+        let (last, submitted) = match self.built.get(&state.key()) {
+            Some((_, b)) => (b.clone(), false),
+            None => match state.submitted() {
+                Some(b) => (b, true),
+                None => return Err(Error::Value("update of an acceleration structure that no earlier build (in this list or a submitted one) has built".into())),
+            },
+        };
+        if &last != built {
+            return Err(Error::Value(match built {
+                Built::Blas(_) => "a BLAS update must keep the vertex, index and box counts of the build it refits".into(),
+                Built::Tlas(_) => "a TLAS update must keep the instance count, BLASes and instance flags of the build it refits".into(),
+            }));
+        }
+        if submitted {
+            self.checks.push(SubmitCheck::Same(state.clone(), last));
+        }
+        Ok(())
     }
 
     /// A TLAS build references `blas`: it must be built before (earlier in this list, or by a
@@ -649,5 +673,70 @@ mod tests {
         let mut later = AccelList::default();
         later.require_built(&state);
         assert!(later.check_submit().is_ok());
+    }
+
+    fn updatable() -> Arc<AccelState> {
+        Arc::new(AccelState::new(AccelKind::Blas(vec![tri(VertexFormat::F32x3, None)]), AccelFlags { allow_update: true, ..Default::default() }))
+    }
+
+    fn three() -> Built {
+        Built::Blas(vec![Shape::Triangles { vertices: 3, indices: 0 }])
+    }
+
+    #[test]
+    fn updates_need_allow_update_and_a_build() {
+        let fixed = Arc::new(AccelState::new(AccelKind::Blas(vec![tri(VertexFormat::F32x3, None)]), AccelFlags::default()));
+        let mut list = AccelList::default();
+        list.record(&fixed, three());
+        assert!(list.check_update(&fixed, &three()).is_err(), "no allow_update");
+        let state = updatable();
+        let mut list = AccelList::default();
+        assert!(list.check_update(&state, &three()).is_err(), "no build before");
+        list.record(&state, three());
+        assert!(list.check_update(&state, &three()).is_ok(), "built earlier in the list");
+        assert!(list.check_update(&state, &Built::Blas(vec![Shape::Triangles { vertices: 6, indices: 0 }])).is_err(), "other counts");
+    }
+
+    #[test]
+    fn updates_of_submitted_builds_are_checked_again_at_submit() {
+        let state = updatable();
+        let mut first = AccelList::default();
+        first.record(&state, three());
+        first.commit();
+        let mut list = AccelList::default();
+        assert!(list.check_update(&state, &three()).is_ok());
+        assert!(list.check_submit().is_ok());
+        // another list rebuilt it with other counts meanwhile
+        let mut other = AccelList::default();
+        other.record(&state, Built::Blas(vec![Shape::Triangles { vertices: 6, indices: 0 }]));
+        other.commit();
+        assert!(list.check_submit().is_err());
+    }
+
+    #[test]
+    fn tlas_updates_keep_blases_and_flags() {
+        let tlas = Arc::new(AccelState::new(AccelKind::Tlas { max_instances: 4 }, AccelFlags { allow_update: true, ..Default::default() }));
+        let (a, b, c) = (updatable(), updatable(), updatable());
+        let d = InstanceFlags::default();
+        let at = |s: &Arc<AccelState>, f: InstanceFlags| (Arc::downgrade(s), f);
+        let mut list = AccelList::default();
+        let built = Built::Tlas(vec![at(&a, d), at(&b, d)]);
+        list.record(&tlas, built.clone());
+        assert!(list.check_update(&tlas, &built).is_ok());
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d)])).is_err(), "instance count");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&c, d)])).is_err(), "BLAS reference");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&b, InstanceFlags { no_cull: true, ..Default::default() })])).is_err(), "instance flags");
+    }
+
+    #[test]
+    fn a_blas_created_after_a_dropped_one_is_another_blas() {
+        let tlas = Arc::new(AccelState::new(AccelKind::Tlas { max_instances: 1 }, AccelFlags { allow_update: true, ..Default::default() }));
+        let old = updatable();
+        let mut list = AccelList::default();
+        list.record(&tlas, Built::Tlas(vec![(Arc::downgrade(&old), InstanceFlags::default())]));
+        drop(old);
+        // Whatever address the allocator gives the new state, the update names another BLAS.
+        let new = updatable();
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![(Arc::downgrade(&new), InstanceFlags::default())])).is_err());
     }
 }
