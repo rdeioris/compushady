@@ -19,7 +19,7 @@
 
 ## Open questions (with the recommended answers this plan follows)
 
-The controller asks the user before Task 1 starts. Every task follows the recommended answer unless the user rules otherwise; the tasks name the places a different ruling changes.
+The user ruled on Q1 on 2026-12-01; the other answers stand as recommended, and the controller confirms them before Task 1. The spec's "Errata (2026-12-01)" section records every departure these answers make from the spec.
 
 - **Q1. wgpu (spec §4.4, §7 "wgpu runs tests 1, 2, 5 and 8").** The premise "wgpu's API maps directly" does not hold for compushady's wgpu backend:
   - it has no ray tracing at all today (`Capabilities::raytracing` is false, `Op::BuildTlas`/`BuildBlas`/`DispatchRays` return `Error::Unsupported("ray tracing on wgpu")`, there is no `create_blas`/`create_tlas`, and no acceleration-structure binding type);
@@ -27,17 +27,17 @@ The controller asks the user before Task 1 starts. Every task follows the recomm
   - wgpu 30 implements `PreferUpdate` as a full rebuild (`wgpu-core` logs "only rebuild is implemented"), exposes no instance flags, and needs `ExperimentalFeatures::enabled()` plus `Features::EXPERIMENTAL_RAY_QUERY`;
   - turning `raytracing` on for wgpu would make the existing HLSL ray tracing tests (spec test 8) fail there unless they are edited to skip wgpu, which §7.8 ("pass unchanged") forbids.
 
-  **Recommended: leave wgpu out of this step** (it keeps returning `Error::Unsupported` for every acceleration structure call, as today) and make wgpu ray tracing its own follow-up step with WGSL-only ray queries. Task 6 is written so that it can be executed if the user overrules this; with the recommended answer it is skipped.
+  **User ruling (2026-12-01): wgpu stays `Error::Unsupported` for ray tracing in this step** (every acceleration structure call, as today); wgpu ray tracing becomes its own step with WGSL-only ray queries. This defers spec §4.4 and the wgpu parts of §5 and §7 ("wgpu runs tests 1, 2, 5 and 8"): see the spec's errata. **Task 6 is deferred and is not executed.**
 - **Q2. `IndexFormat` (spec §3.1).** `compushady::IndexFormat { U16, U32 }` already exists (render passes, `set_index_buffer`), so the spec's `IndexFormat { U32, U16, None }` would clash. **Recommended:** reuse the existing type and write `index_format: Option<IndexFormat>` in `GeometryDesc::Triangles` (`None` = no index buffer). C and Python keep a three-value code (`0` U32, `1` U16, `2` none).
 - **Q3. Vulkan front face (spec §4.2 "Front face").** The spec says Vulkan's default front face is the opposite of D3D12's and asks the core to map `front_ccw` per backend. The evidence says they are the same: `VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR` is an alias of `..._TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR` (bit `0x2`, the same bit as D3D12's `TRIANGLE_FRONT_COUNTERCLOCKWISE`), and vkd3d-proton passes D3D12 instance descriptors to Vulkan unchanged. **Recommended:** map `front_ccw` to `TRIANGLE_FLIP_FACING` on Vulkan (no inversion); test 4 is the arbiter. If test 4 shows a difference on Vulkan, invert the mapping in `vulkan/raytracing.rs` `instance_flags` and say so in the task report. The spec's goal ("both report the same facing for the same triangles") is what the test checks.
 - **Q4. C structs (spec §5 C).** `CompushadyTlasInstance` and `CompushadyBlasGeometry` don't exist: the C API passes instances as parallel arrays and BLAS geometry as arguments. **Recommended:** `compushady_command_list_build_tlas` gains a `flags` array (`const uint32_t*`, NULL = none) and `mode`, in place (step 1 is unreleased); `compushady_tlas_build` and `compushady_device_create_blas_triangles`/`_aabbs` keep their arguments (index offset 0, default flags); the new `compushady_command_list_build_blas` takes a new `CompushadyBlasGeometry` struct array that has `index_offset`; `compushady_device_create_blas_with`/`_tlas_with` take new `CompushadyBlasDesc`/`CompushadyTlasDesc` structs.
-- **Q5. JS (spec §5, §7.9).** There is no ray tracing on WebGPU: `js/compushady.js` says so and has no `buildTlas`. **Recommended:** no JS change in this step (as step 5's ruling for JS); the wasm crate must still build with 0 warnings.
+- **Q5. JS (spec §5, §7.9).** There is no ray tracing on WebGPU: `js/compushady.js` says so and has no `buildTlas`. **Recommended:** no JS change in this step (as the user's 2026-11-29 ruling deferring JS); the wasm crate must still build with 0 warnings. This defers the JS parts of §5 and §7 test 9: see the spec's errata.
 - **Q6. Updates after a build in another, unsubmitted list (spec §3.2).** An update must be checked against the counts of the build it refits; a build in a list not yet submitted is not visible when the update is recorded. **Recommended:** an update needs a build recorded earlier in its own list, or submitted before it is recorded; otherwise `Error::Value` at record time. An update that relied on a submitted build is checked again at submit (another list may have rebuilt the structure with other counts in between).
 - **Q7. `COMPUSHADY_SCRATCH_CAP` (spec §3.3).** **Recommended:** read at every `create_command_list` (an environment read per list is negligible), so test 7 can set it after it has measured the build sizes. Test 7 lives in its own test binary, `tests/scratch_cap.rs`, with one test, so `set_var` races nothing.
 - **Q8. Mesh pipelines on Metal (spec §4.3).** `MTLRenderCommandEncoder` has `setVertexAccelerationStructure` and `setFragmentAccelerationStructure` but no object or mesh variant (objc2-metal 0.3.2). **Recommended:** a mesh `Rasterizer` with an acceleration structure bound is `Error::Unsupported` on Metal; vertex/fragment pipelines get ray queries.
 - **Q9. Metal's emulated `RayTracer` and non-opaque triangles.** `rt_emulation.rs`'s traversal loop `continue`s past every non-procedural candidate, so on Metal a non-opaque triangle is never committed and its any-hit shader never runs. Test 3 and 4's pipeline parts need it. **Recommended:** Task 1 adds non-opaque triangle candidates to the emulation (any-hit, then commit unless `IgnoreHit()`).
 - **Q10. Python shape (spec §5).** **Recommended:** the native device object (`compushady.get_current_device()`) gets `create_blas_with(geometry, prefer=0, allow_update=False)` and `create_tlas(max_instances, prefer=0, allow_update=False)` as the spec words them; the public layer follows its class style: `BLAS(descs=[GeometryDesc...], prefer=..., allow_update=...)` creates an unbuilt BLAS, `BLAS.build(geometry, mode=...)`, `TLAS(..., prefer=..., allow_update=...)`, `TLAS.update(instances)`, `TLASInstance(..., flags=...)`, `CommandList.build_blas(blas, geometry, mode=...)`, `CommandList.build_tlas(tlas, instances, mode=...)`.
-- **Q11. Validation beyond the spec's list.** **Recommended (both are D3D12 and Vulkan requirements, so skipping them is undefined behaviour):** a triangle `vertex_stride` must be a multiple of the vertex component size; an AABB stride must be a multiple of 8 and at least 24. Both are `Error::Value` at record time.
+- **Q11. Validation beyond the spec's list.** **Recommended (compushady's own rules, stricter than the APIs):** a triangle `vertex_stride` must be a multiple of the vertex component size; an AABB stride must be a multiple of 8 (that part is a D3D12 and Vulkan requirement) and at least 24 (the size of one box, and wgpu's minimum). Both are `Error::Value` at record time.
 - **Q12. What `create_blas` keeps (spec §8).** Today triangles are opaque and boxes are not (D3D12 `FLAG_NONE`, Vulkan no `OPAQUE` bit, Metal `setOpaque(false)`). **Recommended:** the `create_blas` shorthand describes triangles with `GeometryFlags::default()` (opaque) and boxes with `opaque: false`, so the existing procedural any-hit test keeps its behaviour.
 
 ## Global Constraints
@@ -88,9 +88,9 @@ The controller asks the user before Task 1 starts. Every task follows the recomm
     for b in d3d12 vulkan; do COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --test accel --test command_list --test raytracing -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done
     ```
 
-    From Task 2 on add `--test scratch_cap`.
+    From Task 2 on add `--test scratch_cap` (here and in L's `COMPUSHADY_TEST_DEBUG` line).
   - **WASM (Windows):** `cargo build -j 8 --target wasm32-unknown-unknown -p compushady-wasm 2>&1 | grep -cE "^warning"` prints `0`. The wasm crate builds compushady with only `wgpu` and `naga`, so it catches code that assumes a native backend (and dead code in the new core modules).
-  - **L (Linux),** after a fresh copy:
+  - **L (Linux),** after a fresh copy (from Task 2 on, its `COMPUSHADY_TEST_DEBUG` line also gets `--test scratch_cap`):
 
     ```bash
     ssh roberto@192.168.173.111 'cd /var/tmp/roberto-br/compushady-accel && export CARGO_INCREMENTAL=0 &&
@@ -129,7 +129,7 @@ The controller asks the user before Task 1 starts. Every task follows the recomm
 | `crates/compushady/src/backend/vulkan/{raytracing,command_list,mod}.rs` | The same, plus batched builds and merged memory barriers. |
 | `crates/compushady/src/backend/metal/{raytracing,command_list,mod,rasterizer}.rs` | The same, plus TLASes in rasterizers. |
 | `crates/compushady/src/shaders/rt_emulation.rs` | Any-hit on non-opaque triangles in the emulated `RayTracer` (Metal). |
-| `crates/compushady/src/backend/wgpu/*` | Only in Task 6, only if Q1 is overruled. |
+| `crates/compushady/src/backend/wgpu/*` | Unchanged: Task 6 is deferred by the user's ruling on Q1 and not executed. |
 | `crates/compushady/tests/accel.rs` (new), `tests/scratch_cap.rs` (new) | Spec §7 tests 1–7. |
 | `crates/compushady/tests/{raytracing,command_list,compile_options}.rs` | Mechanical edits only (§8). |
 | `crates/compushady-capi/src/lib.rs` | New structs and functions, `build_tlas` flags and mode. |
@@ -287,7 +287,7 @@ pub use accel::{AccelFlags, Blas, BlasDesc, BlasGeometry, BuildMode, BuildPrefer
 ```rust
 //! Acceleration structures: descriptions, the core checks of builds and updates, and the
 //! record of each structure's last build (spec 2026-11-28-ray-tracing-design §3).
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::backend::{self, ResourceImpl};
 use crate::{Buffer, Device, Error, IndexFormat, KeyMap, Resource, Result, TrackGuard};
@@ -322,13 +322,6 @@ impl VertexFormat {
             VertexFormat::F32x3 => 4,
             VertexFormat::F16x4 | VertexFormat::Snorm16x4 => 2,
         }
-    }
-}
-
-fn index_size(format: IndexFormat) -> u64 {
-    match format {
-        IndexFormat::U16 => 2,
-        IndexFormat::U32 => 4,
     }
 }
 
@@ -419,11 +412,23 @@ pub(crate) enum Shape {
 }
 
 /// A recorded build: what an update of the structure must match.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Built {
     Blas(Vec<Shape>),
-    /// Per instance: the BLAS (its `AccelState` address) and the instance flags.
-    Tlas(Vec<(usize, InstanceFlags)>),
+    /// Per instance: the BLAS and the instance flags. The `Weak` keeps the `AccelState`
+    /// allocation alive, so a BLAS created after this one is dropped never compares equal to it
+    /// (a bare address could be reused).
+    Tlas(Vec<(Weak<AccelState>, InstanceFlags)>),
+}
+
+impl PartialEq for Built {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Built::Blas(a), Built::Blas(b)) => a == b,
+            (Built::Tlas(a), Built::Tlas(b)) => a.len() == b.len() && a.iter().zip(b).all(|((x, f), (y, g))| Weak::ptr_eq(x, y) && f == g),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) enum AccelKind {
@@ -559,8 +564,8 @@ pub(crate) fn check_inputs(descs: &[GeometryDesc], inputs: &[InputShape]) -> Res
                 }
                 let index_count = match (index_format, indices) {
                     (Some(f), Some((offset, count))) => {
-                        if offset % index_size(f) != 0 {
-                            return bad(format!("geometry {i}: the index offset must be a multiple of {}", index_size(f)));
+                        if offset % f.size() != 0 {
+                            return bad(format!("geometry {i}: the index offset must be a multiple of {}", f.size()));
                         }
                         if count > max_indices {
                             return bad(format!("geometry {i}: {count} indices, the BLAS holds at most {max_indices}"));
@@ -712,7 +717,7 @@ impl Tlas {
 
     /// The record of a build from `instances` (an update must repeat it).
     pub(crate) fn built(instances: &[TlasInstance<'_>]) -> Built {
-        Built::Tlas(instances.iter().map(|i| (i.blas.state.key(), i.flags)).collect())
+        Built::Tlas(instances.iter().map(|i| (Arc::downgrade(&i.blas.state), i.flags)).collect())
     }
 }
 
@@ -1441,6 +1446,12 @@ pub fn words_of(device: &Device, out: &Buffer) -> Vec<[u8; 4]> {
 pub fn floats_of(device: &Device, out: &Buffer) -> Vec<f32> {
     words_of(device, out).into_iter().map(f32::from_le_bytes).collect()
 }
+
+/// Intersection results (`t`, barycentrics) are not bit-exact across vendors and Metal's
+/// emulation: compare them within 1e-5. Integer-valued fields (ids, kinds) stay exact.
+pub fn assert_close(got: &[f32], want: &[f32], what: &str) {
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{what}: {got:?}, expected {want:?}");
+}
 ```
 
 Then `crates/compushady/tests/accel.rs`:
@@ -1581,9 +1592,9 @@ fn opaque_flag_in_ray_queries() {
     for device in rt_devices() {
         let v = stack(&device);
         let (_b, opaque) = scene(&device, stack_desc(true), stack_geometry(&v), InstanceFlags::default());
-        assert_eq!(trace(&device, &opaque, &[[0.25, 0.25]], "RAY_FLAG_NONE", true)[0][..2], [6.0, 0.0], "{:?}: opaque", device.backend());
+        assert_close(&trace(&device, &opaque, &[[0.25, 0.25]], "RAY_FLAG_NONE", true)[0][..2], &[6.0, 0.0], &format!("{:?}: opaque", device.backend()));
         let (_b, non_opaque) = scene(&device, stack_desc(false), stack_geometry(&v), InstanceFlags::default());
-        assert_eq!(trace(&device, &non_opaque, &[[0.25, 0.25]], "RAY_FLAG_NONE", true)[0][..2], [7.0, 1.0], "{:?}: non-opaque", device.backend());
+        assert_close(&trace(&device, &non_opaque, &[[0.25, 0.25]], "RAY_FLAG_NONE", true)[0][..2], &[7.0, 1.0], &format!("{:?}: non-opaque", device.backend()));
         clean(&device);
     }
 }
@@ -1660,17 +1671,21 @@ fn opaque_flag_in_ray_tracing_pipelines() {
         }
         let v = stack(&device);
         let (_b, opaque) = scene(&device, stack_desc(true), stack_geometry(&v), InstanceFlags::default());
-        assert_eq!(any_hit_run(&device, &opaque), (6.0, 0.0, 0), "{:?}: opaque", device.backend());
+        let (t, p, n) = any_hit_run(&device, &opaque);
+        assert_close(&[t, p], &[6.0, 0.0], &format!("{:?}: opaque", device.backend()));
+        assert_eq!(n, 0, "{:?}: any-hit on opaque geometry", device.backend());
         let (_b, non_opaque) = scene(&device, stack_desc(false), stack_geometry(&v), InstanceFlags::default());
         let (t, p, n) = any_hit_run(&device, &non_opaque);
-        assert_eq!((t, p), (7.0, 1.0), "{:?}: non-opaque", device.backend());
+        assert_close(&[t, p], &[7.0, 1.0], &format!("{:?}: non-opaque", device.backend()));
         // primitives 0 and 1 at least; the rest depends on the traversal order
         assert!(n >= 2, "{:?}: any-hit ran {n} times", device.backend());
         let (_b, forced) = scene(&device, stack_desc(false), stack_geometry(&v), InstanceFlags { force_opaque: true, ..Default::default() });
-        assert_eq!(any_hit_run(&device, &forced), (6.0, 0.0, 0), "{:?}: force_opaque", device.backend());
+        let (t, p, n) = any_hit_run(&device, &forced);
+        assert_close(&[t, p], &[6.0, 0.0], &format!("{:?}: force_opaque", device.backend()));
+        assert_eq!(n, 0, "{:?}: any-hit with force_opaque", device.backend());
         let (_b, forced) = scene(&device, stack_desc(true), stack_geometry(&v), InstanceFlags { force_non_opaque: true, ..Default::default() });
         let (t, p, n) = any_hit_run(&device, &forced);
-        assert_eq!((t, p), (7.0, 1.0), "{:?}: force_non_opaque", device.backend());
+        assert_close(&[t, p], &[7.0, 1.0], &format!("{:?}: force_non_opaque", device.backend()));
         assert!(n >= 2, "{:?}: force_non_opaque any-hit ran {n} times", device.backend());
         clean(&device);
     }
@@ -1698,7 +1713,7 @@ fn instance_flags() {
             assert_eq!(trace(&device, &plain, &at, cull, false)[0][0] == -1.0, !front, "{:?} {name}: culling", device.backend());
             // no_cull keeps the triangle whatever its facing
             let (_b, kept) = scene(&device, desc, g(), InstanceFlags { no_cull: true, ..Default::default() });
-            assert_eq!(trace(&device, &kept, &at, cull, false)[0][0], 10.0, "{:?} {name}: no_cull", device.backend());
+            assert_close(&trace(&device, &kept, &at, cull, false)[0][..1], &[10.0], &format!("{:?} {name}: no_cull", device.backend()));
             // front_ccw flips the facing, and with it what is culled
             let (_b, flipped) = scene(&device, desc, g(), InstanceFlags { front_ccw: true, ..Default::default() });
             assert_eq!(trace(&device, &flipped, &at, "RAY_FLAG_NONE", false)[0][3] == 1.0, !front, "{:?} {name}: front_ccw facing", device.backend());
@@ -1766,6 +1781,10 @@ Run: `COMPUSHADY_TEST_BACKEND=d3d12 cargo test -j 8 -p compushady --test accel -
 Expected: all five pass, except possibly `instance_flags` on `W1_FRONT`. D3D12 is the reference: if it reports w0 front-facing (the "w0: reported facing" assertion fails), set `W1_FRONT = false` and rerun; say which in the report.
 
 Then the same with `COMPUSHADY_TEST_BACKEND=vulkan`. If `instance_flags` fails there only on `front_ccw`, that is Q3's case: invert the `front_ccw` mapping in `vulkan/raytracing.rs` `instance_flags` (set `TRIANGLE_FLIP_FACING` when `front_ccw` is false), rerun, and report it. Never change the test's expectations per backend.
+
+The same rules hold on the Mac (Step 15's M gate):
+- If Metal reports the opposite facing from D3D12, flip it in the Metal instance options (`front_ccw`'s mapping in `metal/raytracing.rs`, or the instance descriptor's winding there), never in the test.
+- Metal wants a vertex buffer offset (`setVertexBufferOffset`) that is a multiple of the vertex stride and of the platform's buffer offset alignment, and an aligned index offset. If `vertex_and_index_formats` fails there on its offsets (or the U16 `index_offset` of 2), refuse such offsets in the Metal `record_build_blas` with `Error::Value` naming the rule (the core check stays as is), change only that test's offsets, for every backend, to ones every backend accepts (a whole vertex stride; one whole triangle of indices), and report it.
 
 - [ ] **Step 15: The full gate**
 
@@ -1867,6 +1886,14 @@ mod tests {
     }
 
     #[test]
+    fn chunks_of_a_failed_submit_never_come_back() {
+        let mut p: Pool<&str, u64> = Pool::new();
+        let done = |t: &u64| *t <= 1_000_000;
+        assert!(p.give_back(vec![(1024, "a")], NEVER, done).is_empty(), "kept, not dropped");
+        assert_eq!(p.take(1024, done), None);
+    }
+
+    #[test]
     fn the_pool_keeps_at_most_keep_bytes_of_done_chunks() {
         let mut p: Pool<u32, u64> = Pool::new();
         let dropped = p.give_back((0..20).map(|i| (CHUNK, i)).collect(), 1, |_| true);
@@ -1918,6 +1945,9 @@ pub(crate) const DEFAULT_CAP: u64 = 256 << 20;
 pub(crate) const CHUNK: u64 = 16 << 20;
 /// Free chunks a device keeps for later lists, in bytes.
 pub(crate) const KEEP: u64 = 256 << 20;
+/// The ticket of chunks whose list may have reached the GPU without a fence value to wait on
+/// (a failed Vulkan submit): never done, so never reused; they go with the device.
+pub(crate) const NEVER: u64 = u64::MAX;
 
 /// The list scratch cap: `COMPUSHADY_SCRATCH_CAP` (bytes), else 256 MiB. Read at every list
 /// creation (Q7).
@@ -2081,7 +2111,7 @@ impl<C> ListScratch<C> {
 - [ ] **Step 4: Run the unit tests**
 
 Run: `cargo test -j 8 -p compushady --lib scratch:: 2>&1 | grep -E "^test |test result"`
-Expected: the seven `scratch::tests` pass. (`Pool`, `ListScratch` and `cap` are unused until Steps 6–9: expect dead-code warnings until then, none after.)
+Expected: the eight `scratch::tests` pass. (`Pool`, `ListScratch` and `cap` are unused until Steps 6–9: expect dead-code warnings until then, none after.)
 
 - [ ] **Step 5: Write test 1 (batched builds)**
 
@@ -2156,7 +2186,7 @@ pub fn check_batch(device: &Device, tlas: &Tlas, count: u32) {
     for k in 0..count as usize {
         let bary = [[0.25, 0.25], [0.25, 0.5], [0.5, 0.25]][k % 3];
         let got = &r[k * 5..k * 5 + 5];
-        assert_eq!(got, [5.0, 1.0, 1000.0 + k as f32, bary[0], bary[1]], "{:?}: block {k}", device.backend());
+        assert_close(got, &[5.0, 1.0, 1000.0 + k as f32, bary[0], bary[1]], &format!("{:?}: block {k}", device.backend()));
     }
 }
 
@@ -2343,10 +2373,17 @@ and the same in `impl Tlas`, reading `self.resource.inner.scratch_size(mode)`.
             }
 ```
 
-   - In `fn submit`, after `let value = submitted?;`, give the chunks back with the fence value; a list dropped unsubmitted gives them back with value 0 in its `Drop`:
+   - In `fn submit`, replace `let value = submitted?;` so the chunks always leave the list there: back with the fence value on success, and on a failure with `executed` (the fence value of segments that did execute even though the signal failed: their builds may still be using the chunks; 0 when nothing executed). Never 0 for work that ran. A list dropped unsubmitted gives them back with 0 in its `Drop` (nothing of it ran):
 
 ```rust
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        let value = match submitted {
+            Ok(value) => value,
+            Err(e) => {
+                self.logical.give_back_scratch(chunks, executed);
+                return Err(e);
+            }
+        };
         self.logical.give_back_scratch(chunks, value);
 ```
 
@@ -2357,7 +2394,7 @@ and the same in `impl Tlas`, reading `self.resource.inner.scratch_size(mode)`.
         self.logical.give_back_scratch(chunks, 0);
 ```
 
-   (A submitted list's `Drop` then finds an empty `ListScratch`.) If `submit_segments` fails, the chunks drop with the list as `keep` does today.
+   (A submitted list's `Drop`, failed or not, then finds an empty `ListScratch`: `Drop`'s 0 only covers lists that never reached the queue.)
    - `fn debug_scratch_bytes(&self) -> u64 { self.accel_scratch.held() }`.
 
 D3D12 orders UAV accesses to the same memory only with a UAV barrier: builds in distinct regions need none, which is why the BLAS builds record no barriers. The TLAS's AccelWrite → AccelRead hazards already collapse into one global UAV barrier (`push_unique_global_uav`).
@@ -2510,8 +2547,23 @@ pub(crate) fn record_builds(logical: &Logical, cmd: vk::CommandBuffer, builds: &
             }
 ```
 
-   - `fn full_barrier`, `fn settle` and `fn submit` call `self.flush_builds()?` first (before anything they record or before ending the command buffer).
-   - `fn submit`: after the timeline value is known and the submission succeeded, `self.logical.give_back_scratch(std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks(), value)`; `Drop` (add one if the list has none) gives the remaining chunks back with value 0.
+   - `fn full_barrier`, `fn settle` and `fn submit` call `self.flush_builds()?` first (before anything they record or before ending the command buffer). Vulkan has no `settle` of its own (it uses the trait default): add a `settle` override that calls `self.flush_builds()` and then does what the default does.
+   - `fn submit`: take the chunks out before `logical.submit_list` and give them back with the timeline value on success. `submit_list` has no "executed" value to report, and a failed `vkQueueSubmit` (device lost) may leave work running, so any error gives them back with `crate::scratch::NEVER` (they stay in the pool until the device drops):
+
+```rust
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
+            Ok(value) => value,
+            Err(e) => {
+                self.logical.give_back_scratch(chunks, crate::scratch::NEVER);
+                return Err(e);
+            }
+        };
+        self.logical.give_back_scratch(chunks, value);
+        prefix_result?;
+```
+
+     `Drop` (add one if the list has none) gives the remaining chunks back with value 0: it only sees lists that never reached the queue.
    - `fn debug_scratch_bytes(&self) -> u64 { self.accel_scratch.held() }`.
    - In `fn record_barriers`, identical memory barriers of one stage pair count once: replace `VkBarrier::Memory(m) => groups[index].2.push(m),` with
 
@@ -2563,7 +2615,9 @@ impl Gpu {
                 self.split |= barrier;
 ```
 
-   then pass `&chunk, offset` to `record_build_*`. (`self.gpu` is the list's `Arc<Gpu>` or equivalent; `split` is reset by `begin` as for other splits — check that it is, and reset it after `encoder_for` if not.) `fn submit` gives the chunks back with the committed command buffer (`Some(cb.clone())`), `Drop` with `None`; `fn debug_scratch_bytes(&self) -> u64 { self.accel_scratch.held() }`.
+   then pass `&chunk, offset` to `record_build_*`. In `record_build_tlas`, the size check `sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize > state.scratch.length()` becomes `sizes.accelerationStructureSize > self.accel.size() || sizes.buildScratchBufferSize as u64 > self.scratch[0]` (the region is `scratch[0]` bytes), and `TlasState.scratch` goes (`record_build_blas` has no such check). (`self.gpu` is the list's `Arc<Gpu>` or equivalent; `split` is reset by `begin` as for other splits — check that it is, and reset it after `encoder_for` if not.) `fn submit` gives the chunks back with the committed command buffer (`Some(cb.clone())`), `Drop` with `None`; `fn debug_scratch_bytes(&self) -> u64 { self.accel_scratch.held() }`.
+
+A Metal commit does not fail part-way: a list that reached `commit` gives its chunks back with its command buffer, so a pooled chunk is never handed out while a build that ran still uses it.
 
 Metal tracks hazards of tracked buffers (the scratch chunks are private, tracked buffers) across encoders, and the split opens a new encoder: the reuse is ordered. Within one acceleration structure encoder, builds of distinct structures with distinct scratch need nothing.
 
@@ -2577,11 +2631,13 @@ Expected: all pass (`batched_builds`, `builds_past_the_scratch_cap` new).
 Run: `COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --test accel --test scratch_cap -- --test-threads=1 2>&1 | grep -E "^test |test result|panicked"`
 Expected: all pass with no validation reports. A `VUID-vkCmdBuildAccelerationStructuresKHR-*` about overlapping scratch means two regions of one batched call overlap: check `Arena` alignment against `scratch_alignment`. A `SYNC-HAZARD` between builds means a barrier is missing on reuse.
 
+Sync validation does not see the host-side fence check that frees a pooled chunk, so it may report a WAW `SYNC-HAZARD` on the first build into a chunk taken from the pool. If W2 or L shows one, record a memory barrier (`ACCELERATION_STRUCTURE_BUILD` write to `ACCELERATION_STRUCTURE_BUILD` read and write) before the first build of a list into a chunk it took from the pool, do not count it in `barriers_emitted` (it orders nothing inside the list, and `batched_builds` counts the list's own dependencies), and say so in the report.
+
 If `batched_builds` reports 2 barriers before the TLAS on D3D12, print the barriers (`COMPUSHADY_TEST_DEBUG=1` and the D3D12 debug layer) and find the second dependency; do not change the expected count.
 
 - [ ] **Step 12: The full gate**
 
-W (W2 with `--test accel --test scratch_cap`), WASM (the new `scratch` module compiles on wasm: `cap`, `Pool` and `ListScratch` are used only by native backends, so mark them `#[cfg_attr(target_arch = "wasm32", allow(dead_code))]` if the wasm build warns), commit, L and M. New tests: seven `scratch::tests`, `batched_builds`, `builds_past_the_scratch_cap`.
+W (W2 with `--test accel --test scratch_cap`), WASM (the new `scratch` module compiles on wasm: `cap`, `Pool` and `ListScratch` are used only by native backends, so mark them `#[cfg_attr(target_arch = "wasm32", allow(dead_code))]` if the wasm build warns), commit, L and M. New tests: eight `scratch::tests`, `batched_builds`, `builds_past_the_scratch_cap`.
 
 - [ ] **Step 13: Commit**
 
@@ -2651,13 +2707,28 @@ Add to the test module of `crates/compushady/src/accel.rs`:
     #[test]
     fn tlas_updates_keep_blases_and_flags() {
         let tlas = Arc::new(AccelState::new(AccelKind::Tlas { max_instances: 4 }, AccelFlags { allow_update: true, ..Default::default() }));
+        let (a, b, c) = (updatable(), updatable(), updatable());
+        let d = InstanceFlags::default();
+        let at = |s: &Arc<AccelState>, f: InstanceFlags| (Arc::downgrade(s), f);
         let mut list = AccelList::default();
-        let built = Built::Tlas(vec![(1, InstanceFlags::default()), (2, InstanceFlags::default())]);
+        let built = Built::Tlas(vec![at(&a, d), at(&b, d)]);
         list.record(&tlas, built.clone());
         assert!(list.check_update(&tlas, &built).is_ok());
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![(1, InstanceFlags::default())])).is_err(), "instance count");
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![(1, InstanceFlags::default()), (3, InstanceFlags::default())])).is_err(), "BLAS reference");
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![(1, InstanceFlags::default()), (2, InstanceFlags { no_cull: true, ..Default::default() })])).is_err(), "instance flags");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d)])).is_err(), "instance count");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&c, d)])).is_err(), "BLAS reference");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&b, InstanceFlags { no_cull: true, ..Default::default() })])).is_err(), "instance flags");
+    }
+
+    #[test]
+    fn a_blas_created_after_a_dropped_one_is_another_blas() {
+        let tlas = Arc::new(AccelState::new(AccelKind::Tlas { max_instances: 1 }, AccelFlags { allow_update: true, ..Default::default() }));
+        let old = updatable();
+        let mut list = AccelList::default();
+        list.record(&tlas, Built::Tlas(vec![(Arc::downgrade(&old), InstanceFlags::default())]));
+        drop(old);
+        // Whatever address the allocator gives the new state, the update names another BLAS.
+        let new = updatable();
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![(Arc::downgrade(&new), InstanceFlags::default())])).is_err());
     }
 ```
 
@@ -2702,7 +2773,7 @@ In `impl AccelList` of `crates/compushady/src/accel.rs`:
 - [ ] **Step 4: Run the unit tests**
 
 Run: `cargo test -j 8 -p compushady --lib accel:: 2>&1 | grep -E "^test |test result"`
-Expected: the nine `accel::tests` pass.
+Expected: the ten `accel::tests` pass.
 
 - [ ] **Step 5: Record updates in the command list**
 
@@ -2807,7 +2878,7 @@ fn updates() {
         list.build_blas(&blas, &[geometry(3)], BuildMode::Update).unwrap();
         list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)], BuildMode::Build).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        assert_eq!(trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][0], 10.0, "{:?}: built", device.backend());
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[10.0], &format!("{:?}: built", device.backend()));
         // the vertices move up by 1: BLAS update, then the TLAS (its bounds changed)
         let staging = device.create_buffer(BufferDesc { size: 36, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
         staging.upload(&at_height(1.0), 0).unwrap();
@@ -2816,11 +2887,11 @@ fn updates() {
         list.build_blas(&blas, &[geometry(3)], BuildMode::Update).unwrap();
         list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)], BuildMode::Update).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        assert_eq!(trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][0], 9.0, "{:?}: BLAS update", device.backend());
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[9.0], &format!("{:?}: BLAS update", device.backend()));
         // the instance moves up by 2
         let up = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 2.0], [0.0, 0.0, 1.0, 0.0]];
         tlas.update(&[TlasInstance::new(&blas, up, 1)]).unwrap();
-        assert_eq!(trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][0], 7.0, "{:?}: TLAS update", device.backend());
+        assert_close(&trace(&device, &tlas, &at, "RAY_FLAG_NONE", false)[0][..1], &[7.0], &format!("{:?}: TLAS update", device.backend()));
         // errors: other counts, other BLAS, other instance count, other flags
         let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
         let mut list = device.create_command_list().unwrap();
@@ -2862,7 +2933,7 @@ Expected: all pass, `updates` included, with no validation reports. A `VUID-vkCm
 
 - [ ] **Step 11: The full gate**
 
-W (W2 as in Task 2), WASM, commit, L, M. New: three `accel::tests`, `updates`.
+W (W2 as in Task 2), WASM, commit, L, M. New: four `accel::tests`, `updates`.
 
 - [ ] **Step 12: Commit**
 
@@ -2877,7 +2948,7 @@ git commit -m "Update acceleration structures in place" -- crates/compushady/src
 A `Rasterizer` with a TLAS among its SRVs works on Metal: the vertex and fragment stages get the acceleration structure at the buffer slot SPIRV-Cross assigned, and the TLAS's BLASes are resident for those stages (spec §4.3, §7 test 6). Mesh pipelines refuse it (Q8).
 
 **Files:**
-- Modify: `crates/compushady/src/backend/metal/rasterizer.rs` (`fn check_slot`, `fn bind_all`), `crates/compushady/src/backend/metal/raytracing.rs` (`fn bind_render`)
+- Modify: `crates/compushady/src/backend/metal/rasterizer.rs` (`fn check_slot`, `fn bind_all`, `fn prepare`, `fn encode_draw`), `crates/compushady/src/backend/metal/raytracing.rs` (`fn bind_render`)
 - Test: `crates/compushady/tests/accel.rs` (test 6)
 
 **Interfaces:**
@@ -3018,8 +3089,8 @@ Expected: FAIL with "acceleration structures cannot be bound to a Rasterizer on 
 
    (`Accel` is the file's alias of the retained acceleration structure; `resident` is the `PendingTlas`/`TlasState` field `fn bind` reads today — use the names the code has.)
 2. `crates/compushady/src/backend/metal/rasterizer.rs`:
-   - `fn check_slot`: an SRV slot may hold a `MetalAccel` that is a TLAS when the pipeline is not a mesh pipeline; a mesh pipeline returns `Err(Error::Unsupported("acceleration structures in mesh pipelines on Metal".into()))` (Q8). Delete the old "cannot be bound to a Rasterizer on Metal" error.
-   - `fn bind_all`: where it walks SRVs and sets vertex/fragment buffers by the `msl_graphics` slot of each stage, a `MetalAccel` goes through `a.bind_render(enc, vertex_slot, fragment_slot, &mut residency)` instead of `setVertexBuffer`/`setFragmentBuffer`. `bind_all` gains the `Residency` argument its callers in `metal/command_list.rs` build as the compute path does (`Residency { pending: &self.tlas_builds, keep: &mut self.keep }`).
+   - `fn check_slot(class, index, r, bindless)` is a free function with no pipeline knowledge: it gains `mesh: bool`. Its two callers pass it: `MetalRasterizer::new` (whether `geometry` is the mesh variant; compute it before the `check_slot` loop, which runs before the `let (pipeline, mesh) = match geometry` that sets it today) and `RasterizerImpl::bind` (`self.mesh.is_some()`). In the non-bindless path, an SRV (`class == 1`) may hold a `MetalAccel` that is a TLAS; with `mesh` it returns `Err(Error::Unsupported("acceleration structures in mesh pipelines on Metal".into()))` (Q8). Delete "(acceleration structures cannot be bound to a Rasterizer on Metal)" from the `MetalResource` downcast error. The bindless branch keeps rejecting anything but a `MetalResource`, `MetalAccel` included: bindless TLAS slots are not part of this step.
+   - `fn bind_all`: where it walks SRVs and sets vertex/fragment buffers by the `msl_graphics` slot of each stage, a `MetalAccel` goes through `a.bind_render(enc, vertex_slot, fragment_slot, residency)` instead of `setVertexBuffer`/`setFragmentBuffer`. `bind_all` gains a `residency: &mut Residency<'_>` argument, and so does its caller `fn prepare`; `prepare`'s caller `fn encode_draw` (all three in `metal/rasterizer.rs`) already takes the list's `residency` and passes it on.
    - A bindless or heap rasterizer that reaches a TLAS through a descriptor heap goes through `bind_heap`'s `useResource_usage_stages`: add the TLAS's BLASes there as well, with the same stages, through `MetalAccel::resident`.
 
 - [ ] **Step 5: Run it on the Mac**
@@ -3394,12 +3465,14 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas(
 
 (`set_error` returns the code, as the existing `Err(set_error(COMPUSHADY_ERROR_VALUE, …))` calls show; `bad` wraps it.)
 
+Keep Python in step with the new C signature here, not in Step 6: in `python/compushady/_native.py`, the `_sig` of `compushady_command_list_build_tlas` gains `ctypes.POINTER(_u32)` (flags) before `_usize` and `_u32` (mode) after it, and the existing `CommandList.build_tlas` passes `None` for the flags and `0` (build) for the mode. Step 6 replaces that method.
+
 - [ ] **Step 4: Run the C API tests**
 
 Build the debug and release libraries (W), then:
 
 Run: `cargo test -j 8 -p compushady-capi -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"` and `cd test && COMPUSHADY_BACKEND=d3d12 PYTHONPATH=../python python -m unittest test_capi 2>&1 | tail -3`
-Expected: the Rust tests of the C API pass (fix any of them that call `compushady_command_list_build_tlas`: add `std::ptr::null(), count, 0` for `flags` and `mode`); the Python C API tests fail only in `_native`'s old declaration of `compushady_command_list_build_tlas` (Step 6 fixes it) or pass.
+Expected: the Rust tests of the C API pass (fix any of them that call `compushady_command_list_build_tlas`: add `std::ptr::null(), count, 0` for `flags` and `mode`); the Python C API tests pass (Step 3 already updated `_native`'s declaration of `compushady_command_list_build_tlas`).
 
 - [ ] **Step 5: Write the Python tests**
 
@@ -3476,7 +3549,8 @@ def gpu_buffer(data, stride=0):
 def trace(tlas, count):
     """[(t, primitive, id)] of one ray per block, straight down from y = 10."""
     out = Buffer(12 * count, stride=4)
-    Compute(hlsl.compile(QUERY), srv=[tlas], uav=[out]).dispatch(count, 1, 1)
+    # RayQuery needs shader model 6.5; hlsl.compile's default target is cs_6_0.
+    Compute(hlsl.compile(QUERY, "main", "cs_6_5"), srv=[tlas], uav=[out]).dispatch(count, 1, 1)
     readback = Buffer(out.size, HEAP_READBACK)
     out.copy_to(readback)
     values = struct.unpack("%df" % (3 * count), readback.readback())
@@ -3487,8 +3561,12 @@ class AccelTests(unittest.TestCase):
     def setUp(self):
         if compushady.get_backend().name not in ("d3d12", "vulkan", "metal"):
             self.skipTest("ray tracing needs the d3d12, vulkan or metal backend")
-        if not compushady.get_current_device().capabilities().raytracing:
-            self.skipTest("no ray tracing on this device")
+        # There is no capabilities binding in Python: a device without ray tracing refuses the
+        # TLAS with COMPUSHADY_ERROR_UNSUPPORTED, which _native raises as NotImplementedError.
+        try:
+            TLAS(max_instances=1)
+        except NotImplementedError as e:
+            self.skipTest(str(e))
 
     def test_batched_builds(self):
         """Test 1: BLASes over one shared vertex and index buffer, built in one list."""
@@ -3508,7 +3586,9 @@ class AccelTests(unittest.TestCase):
             lst.build_blas(b, [TriangleGeometry(vb, 3, vertex_offset=36 * k, index_buffer=ib, index_count=6, index_offset=24 * k)])
         lst.build_tlas(tlas, [TLASInstance(b, id=1000 + k) for k, b in enumerate(blases)])
         lst.submit().wait()
-        self.assertEqual(trace(tlas, count), [(10.0, 1.0, 1000.0 + k) for k in range(count)])
+        for k, (t, primitive, instance) in enumerate(trace(tlas, count)):
+            self.assertAlmostEqual(t, 10.0, places=5)
+            self.assertEqual((primitive, instance), (1.0, 1000.0 + k))
 
     def test_updates(self):
         """Test 5: a BLAS update after its vertices move, a TLAS update after its instance moves."""
@@ -3516,7 +3596,7 @@ class AccelTests(unittest.TestCase):
         blas = BLAS(descs=[GeometryDesc.triangles(3)], allow_update=True)
         blas.build([TriangleGeometry(vb, 3)])
         tlas = TLAS(blas, allow_update=True)
-        self.assertEqual(trace(tlas, 1)[0][0], 10.0)
+        self.assertAlmostEqual(trace(tlas, 1)[0][0], 10.0, places=5)
         staging = Buffer(36, HEAP_UPLOAD)
         staging.upload(struct.pack("9f", 0, 1, 0, 1, 1, 0, 0, 1, 1))
         staging.copy_to(vb)
@@ -3524,9 +3604,9 @@ class AccelTests(unittest.TestCase):
         lst.build_blas(blas, [TriangleGeometry(vb, 3)], mode=UPDATE)
         lst.build_tlas(tlas, [TLASInstance(blas)], mode=UPDATE)
         lst.submit().wait()
-        self.assertEqual(trace(tlas, 1)[0][0], 9.0)
+        self.assertAlmostEqual(trace(tlas, 1)[0][0], 9.0, places=5)
         tlas.update([TLASInstance(blas, transform=(1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1, 0))])
-        self.assertEqual(trace(tlas, 1)[0][0], 7.0)
+        self.assertAlmostEqual(trace(tlas, 1)[0][0], 7.0, places=5)
         fixed = BLAS(descs=[GeometryDesc.triangles(3)])
         fixed.build([TriangleGeometry(vb, 3)])
         with self.assertRaises(ValueError):
@@ -3536,14 +3616,15 @@ class AccelTests(unittest.TestCase):
 
     def test_ray_queries_in_a_rasterizer(self):
         """Test 6: a quad over the left half of a 16x16 target."""
-        if not compushady.get_current_device().capabilities().rasterizer:
-            self.skipTest("no rasterizer")
         quad = [0, 0, 0, 0.5, 0, 0, 0, 1, 0, 0.5, 0, 0, 0.5, 1, 0, 0, 1, 0]
         vb = gpu_buffer(struct.pack("18f", *quad))
         tlas = TLAS(TLASInstance(BLAS(vb, vertex_count=6), flags=INSTANCE_NO_CULL))
         target = Texture2D(16, 16, R8G8B8A8_UNORM)
         source = RASTER
-        r = Rasterizer(hlsl.compile(source, "vs", "vs_6_5"), hlsl.compile(source, "ps", "ps_6_5"), rtv=[target], srv=[tlas])
+        try:
+            r = Rasterizer(hlsl.compile(source, "vs", "vs_6_5"), hlsl.compile(source, "ps", "ps_6_5"), rtv=[target], srv=[tlas])
+        except NotImplementedError as e:
+            self.skipTest(str(e))
         r.draw(3)
         readback = Buffer(target.size, HEAP_READBACK)
         target.copy_to(readback)
@@ -3579,7 +3660,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
 """
 ```
 
-Check the attribute and method names this file uses (`capabilities()`, `row_pitch`, `readback2d`, `Texture2D.size`, `Rasterizer(..., srv=)`, `Buffer(size, heap, stride=)`) against `python/compushady/__init__.py` and the existing tests (`test_rasterizer.py`, `test_command_list.py`); the code wins. `AabbGeometry` is imported to check it is exported. Python's errors: `ValueError` is what `compushady` raises for `COMPUSHADY_ERROR_VALUE` (check `_check` in `_native.py`; use what it raises).
+Check the attribute and method names this file uses (`get_backend().name`, `row_pitch`, `readback2d`, `Texture2D.size`, `Rasterizer(..., srv=)`, `Buffer(size, heap, stride=)`) against `python/compushady/__init__.py` and the existing tests (`test_rasterizer.py`, `test_command_list.py`); the code wins. `AabbGeometry` is imported to check it is exported. Unsupported devices are skipped by backend name, then by the `NotImplementedError` that `_native` raises for `COMPUSHADY_ERROR_UNSUPPORTED` (code 8); no Python capabilities binding is added. Python's errors: `ValueError` is what `compushady` raises for `COMPUSHADY_ERROR_VALUE` (check `_check` in `_native.py`; use what it raises).
 
 - [ ] **Step 6: Write the Python layer**
 
@@ -3634,7 +3715,7 @@ class GeometryDesc:
         return _GeometryDesc(self.kind, self.vertex_format, self.max_vertices, self.index_format, self.max_indices, self.max_aabbs, self.flags)
 ```
 
-   - Declarations: `_sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])`, `_sig("compushady_device_create_tlas_with", [_vp, ctypes.POINTER(_TlasDesc), _out])`, `_sig("compushady_command_list_build_blas", [_vp, _vp, ctypes.POINTER(_BlasGeometry), _usize, _u32])`; `compushady_command_list_build_tlas` gains `ctypes.POINTER(_u32)` (flags) before `_usize`, and `_u32` (mode) after it.
+   - Declarations: `_sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])`, `_sig("compushady_device_create_tlas_with", [_vp, ctypes.POINTER(_TlasDesc), _out])`, `_sig("compushady_command_list_build_blas", [_vp, _vp, ctypes.POINTER(_BlasGeometry), _usize, _u32])`; `compushady_command_list_build_tlas` already has its flags and mode (Step 3).
    - `Device` methods:
 
 ```python
@@ -3703,7 +3784,7 @@ class AabbGeometry:
         return (GEOMETRY_AABBS, self.aabbs.handle, self.offset, self.stride, self.count, None, 0, 0)
 ```
 
-   - `BLAS.__init__` gains `descs=None, prefer=PREFER_FAST_TRACE, allow_update=False` (after `aabb_stride`, before `device`); with `descs` it creates an unbuilt BLAS and returns: `self.handle = self.device.create_blas_with(descs, prefer, allow_update)`. New method:
+   - `BLAS.__init__` gains `descs=None, prefer=PREFER_FAST_TRACE, allow_update=False` (after `device`, so calls that pass `device` positionally keep working, spec §5); with `descs` it creates an unbuilt BLAS and returns: `self.handle = self.device.create_blas_with(descs, prefer, allow_update)`. New method:
 
 ```python
     def build(self, geometry, mode=BUILD):
@@ -3715,7 +3796,7 @@ class AabbGeometry:
 ```
 
    - `TLASInstance.__init__` gains `flags=0` (`INSTANCE_*` bits), stored as `self.flags`.
-   - `TLAS.__init__` gains `prefer=PREFER_FAST_TRACE, allow_update=False` (before `device`) and calls `self.device.create_tlas(max_instances, prefer, allow_update)`. `TLAS.build` and the new `TLAS.update` go through a one-operation `CommandList`, so instance flags apply:
+   - `TLAS.__init__` gains `prefer=PREFER_FAST_TRACE, allow_update=False` (after `device`) and calls `self.device.create_tlas(max_instances, prefer, allow_update)`. `TLAS.build` and the new `TLAS.update` go through a one-operation `CommandList`, so instance flags apply:
 
 ```python
     def build(self, instances):
@@ -3765,30 +3846,16 @@ git commit -m "Acceleration structure builds in the C API and Python" -- crates/
 
 ---
 
-### Task 6 (only if the user overrules Q1): wgpu
+### Task 6: wgpu (deferred, not executed)
 
-With Q1's recommended answer this task is skipped, and wgpu keeps returning `Error::Unsupported` for acceleration structures (the tests skip it: `raytracing` stays false). If the user rules that wgpu must do spec §7 tests 1, 2, 5 and 8 in this step, these are its steps; the controller then re-plans its details with the user's ruling, because they depend on it (WGSL-only test shaders, and how test 8 skips HLSL on wgpu).
-
-**Files:**
-- Modify: `crates/compushady/src/backend/wgpu/{mod.rs,command_list.rs}`; Create: `crates/compushady/src/backend/wgpu/raytracing.rs`
-- Test: `crates/compushady/tests/accel.rs` (WGSL variants of tests 1, 2 and 5)
-
-**Interfaces:**
-- Consumes: Tasks 1–3's `DeviceImpl::create_blas(&BlasDesc)`/`create_tlas(&TlasDesc)`, `Op::BuildBlas`/`BuildTlas` with `mode`, `InstanceFlags`.
-- Produces: `capabilities().raytracing` true on wgpu adapters with `Features::EXPERIMENTAL_RAY_QUERY`.
-
-- [ ] **Step 1:** In `wgpu/mod.rs` `open()`, request `Features::EXPERIMENTAL_RAY_QUERY | Features::EXTENDED_ACCELERATION_STRUCTURE_VERTEX_FORMATS` when the adapter has them, with `unsafe { wgpu::ExperimentalFeatures::enabled() }` in the device descriptor; `capabilities()` sets `raytracing` from the first. Bind `wgpu::BindingType::AccelerationStructure { vertex_return: false }` for a TLAS SRV in the binding-type mapping.
-- [ ] **Step 2:** `wgpu/raytracing.rs`: `create_blas(desc)` → `device.create_blas(&CreateBlasDescriptor { flags, update_mode: if allow_update { PreferUpdate } else { Build } }, BlasGeometrySizeDescriptors::Triangles { descriptors })` with `BlasTriangleGeometrySizeDescriptor { vertex_format: Float32x3 | Float16x4 | Snorm16x4, vertex_count: max_vertices, index_format, index_count, flags }`; boxes are `Error::Unsupported` (wgpu 30 has no AABB geometry). `create_tlas(desc)` → `device.create_tlas(&CreateTlasDescriptor { max_instances, flags, update_mode })`.
-- [ ] **Step 3:** `wgpu/command_list.rs`: `Op::BuildBlas` → `encoder.build_acceleration_structures([BlasBuildEntry { blas, geometry: BlasGeometries::TriangleGeometries(vec![BlasTriangleGeometry { size, vertex_buffer, first_vertex: (vertex_offset / stride) as u32, vertex_stride, index_buffer, first_index: Some((index_offset / index_size) as u32), transform_buffer: None, transform_buffer_offset: None }]) }], [])` (a `vertex_offset` that isn't a multiple of the stride is `Error::Unsupported` on wgpu); `Op::BuildTlas` writes the instances into the `Tlas`'s instance slots (`tlas[i] = Some(TlasInstance::new(&blas, transform, id, mask))`) and builds it; any instance flag set → `Error::Unsupported` (spec §4.4). Updates build again (wgpu 30 implements `PreferUpdate` as a rebuild).
-- [ ] **Step 4:** WGSL versions of the test 1, 2 and 5 shaders (`ray_query` with `rayQueryInitialize`/`rayQueryProceed`), run on wgpu only; the HLSL tests keep skipping wgpu through `raytracing`… which is now true there: this is the decision Q1 asks the user for.
-- [ ] **Step 5:** The full gate, then commit: `git add -- crates/compushady/src/backend/wgpu/raytracing.rs` and `git commit -m "Acceleration structures on wgpu" -- crates/compushady/src/backend/wgpu crates/compushady/tests/accel.rs`.
+**This task is not executed.** By the user's ruling on Q1 (2026-12-01), wgpu keeps returning `Error::Unsupported` for every acceleration structure call in this step, and its `raytracing` capability stays false, so the tests skip it. wgpu ray tracing gets its own spec and plan, with WGSL-only ray queries (naga 30's SPIR-V front end reads no ray queries; wgpu 30 implements `PreferUpdate` as a rebuild and its `TlasInstance` has no instance flags or hit-group offset). The number stays so that Task 7 keeps its own; the steps this task held are dropped rather than corrected, since a later plan redoes them against the wgpu of its day.
 
 ---
 
 ### Task 7: Documentation and the final gate
 
 **Files:**
-- Modify: `README.md`, `crates/compushady/README.md` (the ray tracing sections; find them with `grep -n -i "blas\|tlas\|ray tracing" README.md crates/compushady/README.md`)
+- Modify: `README.md`, `crates/compushady/README.md` (the ray tracing sections; find them with `grep -n -i "blas\|tlas\|ray tracing" README.md crates/compushady/README.md`); `crates/compushady/src/command_list.rs` and `crates/compushady/src/backend/mod.rs` (the barrier count doc comments)
 
 **Interfaces:**
 - Consumes: everything above. Produces: docs only.
@@ -3840,14 +3907,27 @@ lst.build_blas(blas, [TriangleGeometry(vb, 1024, 8, index_buffer=ib, index_count
 
 Write nothing about wgpu beyond "ray tracing needs the D3D12, Vulkan or Metal backend" (if the README already says that, leave it).
 
+Then the barrier count docs, which say only Vulkan and D3D12 count while the tests assert Metal's count too. In `crates/compushady/src/command_list.rs`, above `pub fn barrier_count`:
+
+```rust
+    /// Barriers the backend emitted so far (tests: D3D12 and Vulkan count barriers, Metal
+    /// counts encoder boundaries and memory barriers, other backends return 0).
+```
+
+and in `crates/compushady/src/backend/mod.rs`, above `fn debug_barrier_count`:
+
+```rust
+    /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
+```
+
 - [ ] **Step 2: The final full gate**
 
-Every line of the full gate on the final commit (after Step 3's commit for L and M), all backends, including W2 with `--test accel --test scratch_cap --test command_list --test raytracing`. Compare every backend's totals with Task 1's baseline: the differences are exactly the tests this plan added (Rust: nine `accel::tests`, seven `scratch::tests`, `accel` 8 device tests, `scratch_cap` 1; Python: `test_accel` 3, `test_capi` 1), and the known baseline failures are unchanged. Run `cargo doc -j 8 -p compushady --no-deps 2>&1 | grep -c warning` and expect `0`.
+Every line of the full gate on the final commit (after Step 3's commit for L and M), all backends, including W2 with `--test accel --test scratch_cap --test command_list --test raytracing`. Compare every backend's totals with Task 1's baseline: the differences are exactly the tests this plan added (Rust: ten `accel::tests`, eight `scratch::tests`, `accel` 8 device tests, `scratch_cap` 1; Python: `test_accel` 3, `test_capi` 1), and the known baseline failures are unchanged. Run `cargo doc -j 8 -p compushady --no-deps 2>&1 | grep -c warning` and expect `0`.
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git commit -m "Document acceleration structure builds" -- README.md crates/compushady/README.md
+git commit -m "Document acceleration structure builds" -- README.md crates/compushady/README.md crates/compushady/src/command_list.rs crates/compushady/src/backend/mod.rs
 ```
 
 ---
@@ -3856,29 +3936,31 @@ git commit -m "Document acceleration structure builds" -- README.md crates/compu
 
 | Spec | Where |
 |---|---|
-| §3.1 descriptions, flags, formats, `index_offset`, instance flags | Task 1 Steps 4, 8–10 (`IndexFormat` per Q2) |
+| §3.1 descriptions, flags, formats, `index_offset`, instance flags | Task 1 Steps 4, 8–10; **changed:** `Option<IndexFormat>` (Q2, spec errata) |
 | §3.2 `create_blas_with`/`create_tlas_with`, `build_blas`/`build_tlas` with `BuildMode`, `Blas::build`, `Tlas::build`/`update` | Task 1 Steps 4–5, Task 3 Step 5 |
-| §3.2 record-time validation (counts, kinds, index presence, alignment) | Task 1 Step 4 (`check_inputs`, plus Q11's strides) |
-| §3.2 update rules | Task 3 Steps 3, 5 (Q6) |
+| §3.2 record-time validation (counts, kinds, index presence, alignment) | Task 1 Step 4 (`check_inputs`); **changed:** Q11's stride rules added (spec errata) |
+| §3.2 update rules | Task 3 Steps 3, 5; **changed:** the rule across lists (Q6, spec errata) |
 | §3.2 unbuilt BLAS in a TLAS: error at submit | Task 1 Steps 4–5 (`require_built`, `check_submit`) |
 | §3.2 keep-alive of BLASes by the TLAS | unchanged (`PendingBlases`, `PendingTlas`), kept through Tasks 1–3 |
 | §3.3 scratch pool, cap, `COMPUSHADY_SCRATCH_CAP`, no per-TLAS scratch | Task 2 (Q7) |
 | §3.4 barriers | Task 1 Step 5, Task 2 Step 9 (merged Vulkan barriers), Task 3 Step 5 |
 | §4.1 D3D12 | Tasks 1 (Step 8), 2 (Step 8), 3 (Step 6) |
-| §4.2 Vulkan (batched calls, `primitiveOffset`, front face) | Tasks 1 (Step 9, Q3), 2 (Step 9), 3 (Step 7) |
-| §4.3 Metal (formats, usage, refit, rasterizers) | Tasks 1 (Step 10), 2 (Step 10), 3 (Step 8), 4 (Q8) |
-| §4.4 wgpu | Task 6, skipped by Q1's recommended answer |
-| §5 Python, C | Task 5 (Q4, Q10); JS: none (Q5) |
-| §6 shaders (non-opaque candidates, any-hit) | Task 1 Steps 11 and 13 (Metal emulation, Q9) |
+| §4.2 Vulkan (batched calls, `primitiveOffset`, front face) | Tasks 1 (Step 9), 2 (Step 9), 3 (Step 7); **changed:** front face mapped like D3D12, pending test 4 (Q3, spec errata) |
+| §4.3 Metal (formats, usage, refit, rasterizers) | Tasks 1 (Step 10), 2 (Step 10), 3 (Step 8), 4; **changed:** mesh pipelines Unsupported (Q8, spec errata) |
+| §4.4 wgpu | **Deferred** by the user's ruling (Q1, spec errata); Task 6 not executed |
+| §5 Python, C | Task 5; **changed:** the C API shape (Q4) and Python keywords (Q10) (spec errata) |
+| §5 JS, and wgpu behind Python and C | **Deferred** (Q5, Q1; spec errata) |
+| §6 shaders (non-opaque candidates, any-hit) | Task 1 Steps 11 and 13 (Metal emulation, Q9, spec errata) |
 | §7 tests 1–7 | `batched_builds` (T2), `vertex_and_index_formats` (T1), `opaque_flag_in_ray_queries` and `opaque_flag_in_ray_tracing_pipelines` (T1), `instance_flags` (T1), `updates` (T3), `ray_queries_in_a_rasterizer` (T4), `builds_past_the_scratch_cap` (T2) |
 | §7 test 8 | every gate (existing ray tracing tests, mechanical edits only) |
-| §7 test 9 | Task 5 (`test_accel.py`, `test_capi.test_build_blas_and_update`); JS per Q5 |
-| §8 compatibility | Global Constraints, Task 1 Steps 4 and 12 |
+| §7 test 9 | Task 5 for Python and C (`test_accel.py`, `test_capi.test_build_blas_and_update`); JS **deferred** (Q5, spec errata) |
+| §7 "wgpu runs tests 1, 2, 5 and 8" | **Deferred** (Q1, spec errata) |
+| §8 compatibility | Global Constraints, Task 1 Steps 4 and 12 (`create_blas` keeps boxes non-opaque: Q12, spec errata) |
 | §9 out of scope | not planned |
 
 ## Spec ambiguities resolved
 
-The open questions Q1–Q12 at the top of this plan, with the answers the tasks follow. In short: wgpu deferred (Q1); `Option<IndexFormat>` (Q2); Vulkan `front_ccw` = `TRIANGLE_FLIP_FACING`, settled by test 4 (Q3); C structs added only where needed, instance flags as a parallel array (Q4); no JS change (Q5); updates need a build in their list or a submitted one (Q6); the cap read per list (Q7); no ray queries in Metal mesh pipelines (Q8); Metal emulation runs any-hit on non-opaque triangles (Q9); Python keywords on the existing classes (Q10); stride checks (Q11); `create_blas` keeps boxes non-opaque (Q12).
+The open questions Q1–Q12 at the top of this plan, with the answers the tasks follow; the spec's "Errata (2026-12-01)" section records where they depart from it. In short: wgpu deferred by the user's ruling (Q1); `Option<IndexFormat>` (Q2); Vulkan `front_ccw` = `TRIANGLE_FLIP_FACING`, settled by test 4 (Q3); C structs added only where needed, instance flags as a parallel array (Q4); no JS change (Q5); updates need a build in their list or a submitted one (Q6); the cap read per list (Q7); no ray queries in Metal mesh pipelines (Q8); Metal emulation runs any-hit on non-opaque triangles (Q9); Python keywords on the existing classes (Q10); stride checks (Q11); `create_blas` keeps boxes non-opaque (Q12).
 
 Two smaller points the spec leaves open, decided here:
 - **Test 1's "exactly one barrier" on Metal.** Metal counts encoder boundaries (`barriers_emitted`); the TLAS build after the BLAS builds opens one, so the test expects 1 on every backend.
@@ -3886,7 +3968,7 @@ Two smaller points the spec leaves open, decided here:
 
 ## Known limits left as follow-ups
 
-- wgpu acceleration structures (Q1), with WGSL ray queries.
+- wgpu acceleration structures (Q1, deferred by the user's ruling of 2026-12-01), with WGSL ray queries: their own step.
 - JS (WebGPU) acceleration structures, after wgpu.
 - Ray queries in Metal mesh pipelines (Q8): would need argument-buffer plumbing for object and mesh stages.
 - The per-device scratch pool keeps up to 256 MiB of free chunks (`KEEP`) until the device is dropped; a trim on memory pressure is not planned.
