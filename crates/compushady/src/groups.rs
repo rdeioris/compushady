@@ -31,8 +31,9 @@ pub(crate) struct GroupLog {
 }
 
 impl GroupLog {
-    pub(crate) fn push(&mut self, name: &str) {
-        self.open.push(stored_name(name));
+    /// `name` is already a `stored_name`.
+    pub(crate) fn push(&mut self, name: String) {
+        self.open.push(name);
     }
 
     pub(crate) fn pop(&mut self) -> Result<()> {
@@ -76,19 +77,23 @@ mod tests {
 
     fn frame() -> GroupLog {
         let mut g = GroupLog::default();
-        g.push("frame");
-        g.push("shadows");
+        g.push("frame".into());
+        g.push("shadows".into());
         g.pop().unwrap();
-        g.push("lighting");
+        g.push("lighting".into());
         g
     }
 
     #[test]
     fn names_are_kept_up_to_64_bytes_at_a_char_boundary() {
         assert_eq!(stored_name("short"), "short");
-        let long = "é".repeat(40); // 80 bytes
+        let long = "é".repeat(40); // 80 bytes, byte 64 on a boundary
         let s = stored_name(&long);
         assert!(s.len() <= MAX_GROUP_NAME && long.starts_with(&s) && s.len() == 64);
+        // Byte 64 falls inside an "é": the cut backs off to 63.
+        let straddling = format!("a{}", "é".repeat(40));
+        let s = stored_name(&straddling);
+        assert!(straddling.starts_with(&s) && s.len() == 63, "{}", s.len());
     }
 
     #[test]
@@ -105,10 +110,10 @@ mod tests {
     #[test]
     fn a_pass_closes_what_it_opens() {
         let mut g = GroupLog::default();
-        g.push("frame");
+        g.push("frame".into());
         g.enter_pass();
         assert!(g.pop().is_err(), "a group opened outside the pass");
-        g.push("draws");
+        g.push("draws".into());
         assert!(g.leave_pass().unwrap_err().to_string().contains("draws"));
         g.pop().unwrap();
         g.leave_pass().unwrap();

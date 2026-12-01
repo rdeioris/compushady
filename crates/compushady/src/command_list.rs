@@ -287,8 +287,9 @@ impl CommandList {
             return;
         }
         let seq = self.device.lost.next_seq();
-        self.groups.push(name);
-        self.group_cmd(seq, GroupEvent::Push(stored_name(name)));
+        let name = stored_name(name);
+        self.groups.push(name.clone());
+        self.group_cmd(seq, GroupEvent::Push(name));
     }
 
     /// Close the innermost debug group.

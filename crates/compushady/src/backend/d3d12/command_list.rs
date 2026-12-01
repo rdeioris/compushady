@@ -276,12 +276,7 @@ impl D3d12CommandList {
         // Groups don't span lists (Q7): the closing segment ends the open ones, the next begins
         // them again. A segment never ends inside a pass.
         let closing = self.list()?;
-        for _ in &self.groups {
-            unsafe { closing.EndEvent() };
-        }
-        for name in &self.groups {
-            begin_event(&next.1, name);
-        }
+        carry_groups(&self.groups, || unsafe { closing.EndEvent() }, |name| begin_event(&next.1, name));
         let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         self.content = false;
@@ -503,8 +498,20 @@ impl D3d12CommandList {
 }
 
 /// PIX-readable event text: metadata 0 is a plain UTF-16 string (WINPIX_EVENT_UNICODE_VERSION).
+/// An interior NUL becomes a space, as on Vulkan.
 fn wide(name: &str) -> Vec<u16> {
-    name.encode_utf16().chain([0]).collect()
+    name.encode_utf16().map(|c| if c == 0 { u16::from(b' ') } else { c }).chain([0]).collect()
+}
+
+/// Carry the open `groups` (outermost first) across a segment boundary: `end` once per group on
+/// the closing list, then `begin` for each on the new one, outermost first.
+fn carry_groups(groups: &[String], mut end: impl FnMut(), mut begin: impl FnMut(&str)) {
+    for _ in groups {
+        end();
+    }
+    for name in groups {
+        begin(name);
+    }
 }
 
 fn begin_event(list: &ID3D12GraphicsCommandList, name: &str) {
@@ -983,5 +990,31 @@ impl CommandListImpl for D3d12CommandList {
             self.emit(&list, &out);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The calls `split` makes for `open` groups, in order.
+    fn carried(open: &[&str]) -> Vec<String> {
+        let groups: Vec<String> = open.iter().map(|s| s.to_string()).collect();
+        let calls = std::cell::RefCell::new(Vec::new());
+        carry_groups(&groups, || calls.borrow_mut().push("end".to_string()), |name| calls.borrow_mut().push(format!("begin {name}")));
+        calls.into_inner()
+    }
+
+    #[test]
+    fn a_split_ends_the_open_groups_and_begins_them_again_outermost_first() {
+        assert!(carried(&[]).is_empty());
+        assert_eq!(carried(&["frame"]), ["end", "begin frame"]);
+        assert_eq!(carried(&["frame", "shadows"]), ["end", "end", "begin frame", "begin shadows"]);
+    }
+
+    #[test]
+    fn event_text_is_nul_terminated_utf16_without_interior_nuls() {
+        assert_eq!(wide("a\0b"), [u16::from(b'a'), u16::from(b' '), u16::from(b'b'), 0]);
+        assert_eq!(wide("é"), [0xe9, 0]);
     }
 }

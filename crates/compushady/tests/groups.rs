@@ -20,7 +20,10 @@ fn long_expected(i: u32, iterations: u32, runs: u32) -> u32 {
 #[test]
 fn balanced_groups_submit_and_one_shots_still_work() {
     for device in devices() {
-        let Some((c, data)) = long_compute(&device, 4) else { return };
+        let Some((c, data)) = long_compute(&device, 4) else {
+            println!("skipped: {:?} (no DXC)", device.backend());
+            continue;
+        };
         gpu_buffer(&device, &[0u8; 64 * 64 * 4], 4).copy_to(&data, &CopyRegion::default()).unwrap();
         let mut list = device.create_command_list().unwrap();
         list.set_label("frame 7");
