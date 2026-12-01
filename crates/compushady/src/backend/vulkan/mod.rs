@@ -421,7 +421,7 @@ pub struct VulkanDevice {
     no_dynamic_rendering: bool,
     /// `BackendOptions::breadcrumbs`: the logical device records buffer markers or checkpoints
     /// and enables VK_EXT_device_fault where the driver has them.
-    pub breadcrumbs: bool,
+    breadcrumbs: bool,
 }
 
 impl VulkanDevice {
