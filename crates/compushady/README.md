@@ -246,14 +246,19 @@ compiles it for the device:
 an `#include` resolver, the main file's name, and DXC flags. `CompileOptions::default()` compiles
 exactly like `hlsl`.
 
-```rust
+```rust,no_run
 use compushady::shaders::{self, CompileOptions, IncludeMap};
 
+// In a real program the include texts come from `include_str!("common.hlsl")`.
 let options = CompileOptions::default()
     .define("SCALE", "2")
-    .includes(IncludeMap::new([("common.hlsl", include_str!("common.hlsl"))]))
+    .includes(IncludeMap::new([("common.hlsl", "static const float k = 0.5;")]))
     .name("main.hlsl");
-let shader = shaders::hlsl_with(SOURCE, "main", "cs_6_0", &options);
+let shader = shaders::hlsl_with(
+    "#include \"common.hlsl\"
+     RWStructuredBuffer<float> o : register(u0);
+     [numthreads(1, 1, 1)] void main() { o[0] = k * SCALE; }",
+    "main", "cs_6_0", options);
 ```
 
 `IncludeDir` resolves includes from a directory instead. `name` is the main file's name in error
