@@ -54,7 +54,7 @@ pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchM
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
-pub use shaders::{Shader, ShaderSource};
+pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
 pub use types::*;
 pub use view::ViewDesc;
 

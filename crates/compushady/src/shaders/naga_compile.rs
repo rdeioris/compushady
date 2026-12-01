@@ -11,21 +11,24 @@ use naga::{AddressSpace, ImageClass, Module, ResourceBinding, ShaderStage, Stora
 
 use crate::BindingClass;
 
-use crate::{Error, Result};
+use crate::shaders::{naga_diagnostic, shader_error};
+use crate::Result;
 
 pub fn parse_wgsl(source: &str) -> Result<Module> {
-    naga::front::wgsl::parse_str(source).map_err(|e| Error::Compiler(e.emit_to_string(source)))
+    naga::front::wgsl::parse_str(source)
+        .map_err(|e| shader_error(e.emit_to_string(source), vec![naga_diagnostic(e.message().to_string(), e.location(source))]))
 }
 
 pub fn parse_glsl(source: &str) -> Result<Module> {
     let mut frontend = naga::front::glsl::Frontend::default();
-    frontend
-        .parse(&naga::front::glsl::Options::from(ShaderStage::Compute), source)
-        .map_err(|e| Error::Compiler(e.emit_to_string(source)))
+    frontend.parse(&naga::front::glsl::Options::from(ShaderStage::Compute), source).map_err(|e| {
+        let diagnostics = e.errors.iter().map(|err| naga_diagnostic(err.kind.to_string(), err.location(source))).collect();
+        shader_error(e.emit_to_string(source), diagnostics)
+    })
 }
 
 pub fn parse_spirv(words: &[u8]) -> Result<Module> {
-    naga::front::spv::parse_u8_slice(words, &naga::front::spv::Options::default()).map_err(|e| Error::Compiler(format!("{e}")))
+    naga::front::spv::parse_u8_slice(words, &naga::front::spv::Options::default()).map_err(|e| shader_error(format!("{e}"), Vec::new()))
 }
 
 /// Class of a global resource, `None` for non-resources.
@@ -77,7 +80,7 @@ pub fn remap_to_compushady(module: &mut Module) {
 pub fn validate(module: &Module) -> Result<naga::valid::ModuleInfo> {
     Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(module)
-        .map_err(|e| Error::Compiler(format!("{:?}", e.into_inner())))
+        .map_err(|e| shader_error(format!("{:?}", e.into_inner()), Vec::new()))
 }
 
 /// Any entry point (compute, vertex or fragment) by name; `main` also selects a module's only one.
@@ -87,7 +90,7 @@ fn any_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::Entr
         .iter()
         .find(|e| e.name == entry_point)
         .or_else(|| module.entry_points.iter().find(|_| entry_point == "main" && module.entry_points.len() == 1))
-        .ok_or_else(|| Error::Compiler(format!("entry point '{entry_point}' not found")))
+        .ok_or_else(|| shader_error(format!("entry point '{entry_point}' not found"), Vec::new()))
 }
 
 /// SPIR-V for a single entry point (compute, or vertex/fragment for a Rasterizer). Returns
@@ -103,7 +106,7 @@ pub fn to_spirv(module: &Module, entry_point: &str) -> Result<(Vec<u8>, String, 
         ..Default::default()
     };
     let pipeline = spv::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone() };
-    let words = spv::write_vec(module, &info, &options, Some(&pipeline)).map_err(|e| Error::Compiler(format!("{e}")))?;
+    let words = spv::write_vec(module, &info, &options, Some(&pipeline)).map_err(|e| shader_error(format!("{e}"), Vec::new()))?;
     let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     Ok((bytes, ep.name.clone(), ep.workgroup_size))
 }
@@ -111,7 +114,7 @@ pub fn to_spirv(module: &Module, entry_point: &str) -> Result<(Vec<u8>, String, 
 /// WGSL text for a module (used by the wgpu/WebGPU path and for debugging).
 pub fn to_wgsl(module: &Module) -> Result<String> {
     let info = validate(module)?;
-    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| Error::Compiler(format!("{e}")))
+    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| shader_error(format!("{e}"), Vec::new()))
 }
 
 /// The DXC profile of an entry point (`cs_6_0`, `vs_6_0` or `ps_6_0`).
@@ -120,7 +123,7 @@ pub fn hlsl_profile(module: &Module, entry_point: &str) -> Result<&'static str> 
         ShaderStage::Vertex => "vs_6_0",
         ShaderStage::Fragment => "ps_6_0",
         ShaderStage::Compute => "cs_6_0",
-        other => return Err(Error::Compiler(format!("{other:?} shaders are not supported"))),
+        other => return Err(shader_error(format!("{other:?} shaders are not supported"), Vec::new())),
     })
 }
 
@@ -154,13 +157,13 @@ pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u
     let mut out = String::new();
     let reflection = hlsl::Writer::new(&mut out, &options, &pipeline)
         .write(module, &info, None)
-        .map_err(|e| Error::Compiler(format!("{e}")))?;
+        .map_err(|e| shader_error(format!("{e}"), Vec::new()))?;
     let name = reflection
         .entry_point_names
         .into_iter()
         .next()
-        .ok_or_else(|| Error::Compiler("no entry point written".into()))?
-        .map_err(|e| Error::Compiler(format!("{e}")))?;
+        .ok_or_else(|| shader_error("no entry point written", Vec::new()))?
+        .map_err(|e| shader_error(format!("{e}"), Vec::new()))?;
     Ok((direct_samplers(&out), name, ep.workgroup_size))
 }
 

@@ -58,6 +58,8 @@ fn fail(e: cs::Error) -> i32 {
         cs::Error::Backend(_) => COMPUSHADY_ERROR_BACKEND,
         cs::Error::UnknownBackend(_) => COMPUSHADY_ERROR_UNKNOWN_BACKEND,
         cs::Error::Compiler(_) => COMPUSHADY_ERROR_COMPILER,
+        // Task 6 gives shader failures their own code (12); until then they keep 11.
+        cs::Error::Shader { .. } => COMPUSHADY_ERROR_COMPILER,
     };
     set_error(code, e.to_string())
 }

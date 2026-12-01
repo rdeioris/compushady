@@ -141,7 +141,7 @@ impl MetalCompute {
         let library = gpu
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), None)
-            .map_err(|e| Error::Value(format!("unable to compile MSL: {}", e.localizedDescription())))?;
+            .map_err(|e| crate::shaders::msl_error(format!("unable to compile MSL: {}", e.localizedDescription())))?;
         let entry = shader.entry_point.clone().unwrap_or_else(|| "main0".into());
         let function = library
             .newFunctionWithName(&NSString::from_str(&entry))

@@ -167,7 +167,7 @@ fn function(gpu: &Gpu, blob: &ShaderBlob, stage: &str) -> Result<Retained<Protoc
     let library = gpu
         .device
         .newLibraryWithSource_options_error(&NSString::from_str(source), None)
-        .map_err(|e| Error::Value(format!("unable to compile the {stage} shader MSL: {}", e.localizedDescription())))?;
+        .map_err(|e| crate::shaders::msl_error(format!("unable to compile the {stage} shader MSL: {}", e.localizedDescription())))?;
     let entry = blob.entry_point.clone().unwrap_or_else(|| "main0".into());
     library.newFunctionWithName(&NSString::from_str(&entry)).ok_or_else(|| Error::Value(format!("{stage} shader function '{entry}' not found")))
 }

@@ -16,12 +16,12 @@ use crate::types::{SPIRV_RESOURCE_HEAP_BINDING, SPIRV_SAMPLER_HEAP_BINDING};
 use crate::{Error, Result};
 
 fn err(e: impl std::fmt::Display) -> Error {
-    Error::Compiler(format!("SPIRV-Cross: {e}"))
+    crate::shaders::shader_error(format!("SPIRV-Cross: {e}"), Vec::new())
 }
 
 fn words(spirv: &[u8]) -> Result<Vec<u32>> {
     if spirv.len() % 4 != 0 {
-        return Err(Error::Compiler("SPIR-V size is not a multiple of 4".into()));
+        return Err(crate::shaders::shader_error("SPIR-V size is not a multiple of 4", Vec::new()));
     }
     Ok(spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
@@ -59,7 +59,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
         for r in resources.resources_for_type(ty).map_err(err)? {
             if let Some(DecorationValue::Literal(binding)) = compiler.decoration(r.id, spirv::Decoration::Binding).map_err(err)? {
                 if binding == SPIRV_SAMPLER_HEAP_BINDING {
-                    return Err(Error::Compiler("SamplerDescriptorHeap is not supported on Metal".into()));
+                    return Err(crate::shaders::shader_error("SamplerDescriptorHeap is not supported on Metal", Vec::new()));
                 }
                 if binding == SPIRV_RESOURCE_HEAP_BINDING {
                     heap.push(r.id);
@@ -82,7 +82,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     ]
     .iter()
     .find_map(|m| entries.iter().find(|(_, em)| em == m).cloned())
-    .ok_or_else(|| Error::Compiler("no compute, vertex, pixel, amplification or mesh entry point in the SPIR-V".into()))?;
+    .ok_or_else(|| crate::shaders::shader_error("no compute, vertex, pixel, amplification or mesh entry point in the SPIR-V", Vec::new()))?;
     if model != spirv::ExecutionModel::GLCompute {
         return graphics_msl(compiler, found, &heap, has_push, ray_query, &name, model);
     }
@@ -165,7 +165,7 @@ fn graphics_msl(
             b if b >= 1024 => (1, b - 1024),
             b => (0, b),
         };
-        let too_many = |what: &str, max: u32| Error::Compiler(format!("graphics shaders on Metal take at most {max} {what} (register {slot} used)"));
+        let too_many = |what: &str, max: u32| crate::shaders::shader_error(format!("graphics shaders on Metal take at most {max} {what} (register {slot} used)"), Vec::new());
         let target = match kind {
             Kind::Sampler => {
                 if slot >= slots::SAMPLER_COUNT {
@@ -185,7 +185,7 @@ fn graphics_msl(
                 }
                 BindTarget { buffer: 0, texture: slots::TEXTURE_BASE[class] + slot, sampler: 0, count: None }
             }
-            _ => return Err(Error::Compiler(format!("unexpected resource at binding {binding}"))),
+            _ => return Err(crate::shaders::shader_error(format!("unexpected resource at binding {binding}"), Vec::new())),
         };
         compiler.add_resource_binding(model, ResourceBinding::Qualified { set: 0, binding }, &target).map_err(err)?;
     }

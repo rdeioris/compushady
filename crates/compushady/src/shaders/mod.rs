@@ -22,6 +22,12 @@ pub mod dxc;
 #[cfg(feature = "naga")]
 pub mod naga_compile;
 mod reflect;
+mod diagnostics;
+pub use diagnostics::{Diagnostic, Severity};
+#[allow(unused_imports)]
+pub(crate) use diagnostics::{SOURCE_NAME, msl_error, normalize_include_path, shader_error};
+#[cfg(feature = "naga")]
+pub(crate) use diagnostics::naga_diagnostic;
 pub use reflect::{Reflection, ResolvedBindings, ShaderBinding, reflect_spirv};
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;

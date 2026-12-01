@@ -463,8 +463,8 @@ pub fn compile_msl(source: &str, profile: &str, desc: &RayTracerDescImpl<'_>) ->
     // Inline ray queries need SM 6.5; keep a newer model the library asked for.
     let minor = profile.rsplit('_').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(5).max(5);
     let spirv = super::dxc::compile(&hlsl, ENTRY, &format!("cs_6_{minor}"), super::dxc::DxcOutput::SpirvInferredFormats, &[]).map_err(|e| match e {
-        Error::Compiler(m) if m.contains("recursi") => Error::Unsupported(format!(
-            "recursive TraceRay (a shader tracing rays with its own payload type) on Metal, where ray tracing pipelines are emulated: {m}"
+        Error::Shader { message, .. } if message.contains("recursi") => Error::Unsupported(format!(
+            "recursive TraceRay (a shader tracing rays with its own payload type) on Metal, where ray tracing pipelines are emulated: {message}"
         )),
         e => e,
     })?;

@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use super::diagnostics::{SOURCE_NAME, normalize_include_path, parse_clang, shader_error};
 use crate::{Error, Result};
 
 #[repr(C)]
@@ -57,6 +58,16 @@ struct Dxc {
 // The library handles are only used to keep function pointers alive.
 unsafe impl Send for Dxc {}
 unsafe impl Sync for Dxc {}
+
+/// DXC's name for the main source when no file name is passed (diagnostics say `hlsl.hlsl`).
+const DXC_DEFAULT_NAME: &str = "hlsl.hlsl";
+
+/// A file name from DXC's output as diagnostics report it: normalized, and the unnamed main
+/// source as `<source>`.
+fn dxc_file(file: &str, named: bool) -> String {
+    let file = normalize_include_path(file);
+    if !named && file == DXC_DEFAULT_NAME { SOURCE_NAME.to_string() } else { file }
+}
 
 fn lib_names() -> (&'static str, &'static str) {
     if cfg!(windows) {
@@ -222,11 +233,11 @@ pub fn compile(source: &str, entry_point: &str, target: &str, output: DxcOutput,
     loop {
         let flags: Vec<&str> = optional.iter().flat_map(|f| f.iter().copied()).collect();
         match compile_with(source, entry_point, target, output, extra_args, &flags) {
-            Err(Error::Compiler(m)) if m.starts_with("Unknown argument") => {
+            Err(Error::Shader { message, diagnostics }) if message.starts_with("Unknown argument") => {
                 let before = optional.len();
-                optional.retain(|f| !m.contains(f[0]));
+                optional.retain(|f| !message.contains(f[0]));
                 if optional.len() == before {
-                    return Err(Error::Compiler(m));
+                    return Err(Error::Shader { message, diagnostics });
                 }
             }
             other => return other,
@@ -291,7 +302,8 @@ fn compile_with(source: &str, entry_point: &str, target: &str, output: DxcOutput
             } else {
                 String::from_utf8_lossy(&blob_bytes(&Com(errors))).trim_end_matches('\0').to_string()
             };
-            return Err(Error::Compiler(message));
+            let diagnostics = parse_clang(&message, &|f| dxc_file(f, false));
+            return Err(shader_error(message, diagnostics));
         }
         let mut blob = std::ptr::null_mut();
         get_result(result.0, &mut blob);

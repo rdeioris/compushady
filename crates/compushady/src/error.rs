@@ -24,9 +24,14 @@ pub enum Error {
     /// The feature exists in compushady but not on this backend/device.
     #[error("unsupported: {0}")]
     Unsupported(String),
-    /// A shader failed to compile (the message is the compiler's).
+    /// DXC is missing, could not be loaded, or could not create a compiler instance (a broken
+    /// install, not a broken shader).
     #[error("{0}")]
     Compiler(String),
+    /// A shader failed to compile. `message` is the compiler's full output; `diagnostics` holds
+    /// at least one entry.
+    #[error("{message}")]
+    Shader { message: String, diagnostics: Vec<crate::shaders::Diagnostic> },
     /// A backend/driver failure.
     #[error("{0}")]
     Backend(String),
