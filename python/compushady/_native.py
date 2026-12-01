@@ -166,6 +166,50 @@ class _FormatCaps(ctypes.Structure):
     ]
 
 
+_INCLUDE_CALLBACK = ctypes.CFUNCTYPE(_vp, ctypes.c_char_p, _vp)
+_INCLUDE_FREE = ctypes.CFUNCTYPE(None, _vp, _vp)
+
+
+class _Define(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("value", ctypes.c_char_p)]
+
+
+class _IncludeFile(ctypes.Structure):
+    _fields_ = [("path", ctypes.c_char_p), ("text", ctypes.c_char_p)]
+
+
+class _CompileOptions(ctypes.Structure):
+    _fields_ = [
+        ("defines", ctypes.POINTER(_Define)),
+        ("defines_count", ctypes.c_uint32),
+        ("include_dirs", ctypes.POINTER(ctypes.c_char_p)),
+        ("include_dirs_count", ctypes.c_uint32),
+        ("include_files", ctypes.POINTER(_IncludeFile)),
+        ("include_files_count", ctypes.c_uint32),
+        ("include_callback", _INCLUDE_CALLBACK),
+        ("include_free", _INCLUDE_FREE),
+        ("include_user", _vp),
+        ("name", ctypes.c_char_p),
+        ("hlsl_version", ctypes.c_uint32),
+        ("enable_16bit_types", ctypes.c_uint32),
+        ("optimization", ctypes.c_uint32),
+        ("debug_info", ctypes.c_uint32),
+        ("warnings_as_errors", ctypes.c_uint32),
+        ("row_major", ctypes.c_uint32),
+        ("spirv_env", ctypes.c_uint32),
+    ]
+
+
+class _Diagnostic(ctypes.Structure):
+    _fields_ = [
+        ("file", ctypes.c_char_p),
+        ("line", ctypes.c_uint32),
+        ("column", ctypes.c_uint32),
+        ("severity", ctypes.c_uint32),
+        ("message", ctypes.c_char_p),
+    ]
+
+
 class _SubresourceLayout(ctypes.Structure):
     _fields_ = [
         ("width", ctypes.c_uint32),
@@ -293,6 +337,9 @@ _sig("compushady_compute_dispatch", [_vp, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_compute_dispatch_indirect", [_vp, _vp, _u64, _vp, _usize])
 _sig("compushady_compute_bind", [_vp, _u32, _u32, _vp])
 _sig("compushady_compile_hlsl", [_cstr, _cstr, _cstr, _u32, _out])
+_sig("compushady_compile_hlsl_with", [_cstr, _cstr, _cstr, _u32, ctypes.POINTER(_CompileOptions), _out])
+_sig("compushady_last_diagnostic_count", [], _u32)
+_sig("compushady_last_diagnostic", [_u32, ctypes.POINTER(_Diagnostic)])
 _sig("compushady_compile_wgsl", [_cstr, _cstr, _u32, _out])
 _sig("compushady_compile_glsl", [_cstr, _cstr, _u32, _out])
 _sig(
@@ -346,6 +393,7 @@ _sig("compushady_descriptor_heap_set_sampler", [_vp, _u32, _vp])
 _sig("compushady_descriptor_heap_remove", [_vp, _u32, _u32])
 _sig("compushady_descriptor_heap_info", [_vp] + [ctypes.POINTER(_u32)] * 4)
 _sig("compushady_reflect_hlsl", [_cstr, _cstr, _cstr, _out])
+_sig("compushady_reflect_hlsl_with", [_cstr, _cstr, _cstr, ctypes.POINTER(_CompileOptions), _out])
 _sig("compushady_reflect_wgsl", [_cstr, _out])
 _sig("compushady_reflect_glsl", [_cstr, _out])
 _sig("compushady_reflect_spirv", [_vp, _usize, _out])
@@ -415,8 +463,35 @@ _EXCEPTIONS = {
 }
 
 
+_SEVERITIES = {0: "error", 1: "warning", 2: "note"}
+
+
+def _last_diagnostics():
+    import compushady
+
+    diagnostics = []
+    for i in range(_lib.compushady_last_diagnostic_count()):
+        d = _Diagnostic()
+        if _lib.compushady_last_diagnostic(i, ctypes.byref(d)) == 0:
+            diagnostics.append(
+                compushady.Diagnostic(
+                    d.file.decode("utf8", "replace") if d.file else None,
+                    d.line,
+                    d.column,
+                    _SEVERITIES.get(d.severity, "error"),
+                    (d.message or b"").decode("utf8", "replace"),
+                )
+            )
+    return diagnostics
+
+
 def _raise(code):
     message = (_lib.compushady_last_error() or b"").decode("utf8", "replace")
+    if code == 12:
+        # read the diagnostics while they are still this thread's
+        import compushady
+
+        raise compushady.ShaderError(message, _last_diagnostics())
     if code in _EXCEPTIONS:
         import compushady
 
@@ -1458,7 +1533,12 @@ def reflect(shader):
     if source is not None:
         kind = source[0]
         if kind == "hlsl":
-            ptr = _create(_lib.compushady_reflect_hlsl, *[s.encode("utf8") for s in source[1:]])
+            args = [s.encode("utf8") for s in source[1:4]]
+            struct, keep = _options_struct(**((source[4] if len(source) > 4 else None) or {}))
+            if struct is None:
+                ptr = _create(_lib.compushady_reflect_hlsl, *args)
+            else:
+                ptr = _create(_lib.compushady_reflect_hlsl_with, *(args + [ctypes.byref(struct)]))
         elif kind == "wgsl":
             ptr = _create(_lib.compushady_reflect_wgsl, source[1].encode("utf8"))
         else:
@@ -1491,11 +1571,84 @@ def _shader(handle):
         _lib.compushady_shader_free(handle)
 
 
-def compile_hlsl(source, entry_point, binary_type, target="cs_6_0"):
-    shader = _shader(
-        _create(_lib.compushady_compile_hlsl, source.encode("utf8"), entry_point.encode("utf8"), target.encode("utf8"), binary_type)
-    )
-    shader._source = ("hlsl", source, entry_point, target)
+_SPIRV_ENVS = {None: 0, "vulkan1.1": 1, "vulkan1.2": 2, "vulkan1.3": 3}
+
+
+def _options_struct(defines=None, include_dirs=None, includes=None, name=None, hlsl_version=0, enable_16bit_types=False,
+                    optimization=3, debug_info=False, warnings_as_errors=False, row_major=False, spirv_env=None):
+    """``(struct, keepalive)`` for compushady_*_with, or ``(None, None)`` when every option is the
+    default (then the plain functions run, exactly as before)."""
+    if optimization not in (0, 1, 2, 3):
+        raise ValueError("optimization must be 0, 1, 2 or 3, got {0!r}".format(optimization))
+    if spirv_env not in _SPIRV_ENVS:
+        raise ValueError("spirv_env must be None, 'vulkan1.1', 'vulkan1.2' or 'vulkan1.3', got {0!r}".format(spirv_env))
+    if includes is not None and not (isinstance(includes, dict) or callable(includes)):
+        raise ValueError("includes must be a dict {path: text} or a callable path -> text or None")
+    if (not defines and not include_dirs and includes is None and name is None and not hlsl_version and not enable_16bit_types
+            and optimization == 3 and not debug_info and not warnings_as_errors and not row_major and spirv_env is None):
+        return None, None
+    keep = []
+    options = _CompileOptions()
+    if defines:
+        pairs = list(defines.items()) if isinstance(defines, dict) else list(defines)
+        array = (_Define * len(pairs))()
+        for i, (key, value) in enumerate(pairs):
+            array[i].name = str(key).encode("utf8")
+            array[i].value = ("" if value is None else str(value)).encode("utf8")
+        keep.append(array)
+        options.defines, options.defines_count = array, len(pairs)
+    if isinstance(include_dirs, (str, bytes, os.PathLike)):
+        include_dirs = [include_dirs]
+    if include_dirs:
+        dirs = (_cstr * len(include_dirs))(*[os.fsencode(d) if isinstance(d, bytes) else os.fspath(d).encode("utf8") for d in include_dirs])
+        keep.append(dirs)
+        options.include_dirs, options.include_dirs_count = dirs, len(include_dirs)
+    if isinstance(includes, dict):
+        files = (_IncludeFile * len(includes))()
+        for i, (path, text) in enumerate(includes.items()):
+            files[i].path = path.encode("utf8")
+            files[i].text = text.encode("utf8")
+        keep.append(files)
+        options.include_files, options.include_files_count = files, len(includes)
+    elif includes is not None:
+        # the buffers live as long as ``keep``, past the compile: no include_free needed
+        texts = []
+
+        def call(path, user):
+            try:
+                text = includes(path.decode("utf8"))
+                if text is None:
+                    return None
+                buffer = ctypes.create_string_buffer(text.encode("utf8") if isinstance(text, str) else bytes(text))
+            except Exception:  # an exception can't cross the C callback: the include is not found
+                return None
+            texts.append(buffer)
+            return ctypes.addressof(buffer)
+
+        callback = _INCLUDE_CALLBACK(call)
+        keep += [callback, texts]
+        options.include_callback = callback
+    if name is not None:
+        options.name = name.encode("utf8")
+    options.hlsl_version = hlsl_version
+    options.enable_16bit_types = int(bool(enable_16bit_types))
+    options.optimization = optimization + 1
+    options.debug_info = int(bool(debug_info))
+    options.warnings_as_errors = int(bool(warnings_as_errors))
+    options.row_major = int(bool(row_major))
+    options.spirv_env = _SPIRV_ENVS[spirv_env]
+    return options, keep
+
+
+def compile_hlsl(source, entry_point, binary_type, target="cs_6_0", options=None):
+    struct, keep = _options_struct(**(options or {}))
+    args = (source.encode("utf8"), entry_point.encode("utf8"), target.encode("utf8"), binary_type)
+    if struct is None:
+        handle = _create(_lib.compushady_compile_hlsl, *args)
+    else:
+        handle = _create(_lib.compushady_compile_hlsl_with, *(args + (ctypes.byref(struct),)))
+    shader = _shader(handle)
+    shader._source = ("hlsl", source, entry_point, target, options)
     return shader
 
 

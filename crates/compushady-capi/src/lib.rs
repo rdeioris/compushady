@@ -9,17 +9,20 @@
 //! - Every fallible function returns a status (`COMPUSHADY_OK` = 0, otherwise one of the
 //!   `COMPUSHADY_ERROR_*` codes); the message is available from `compushady_last_error()` on the
 //!   same thread.
+//! - Shader compile failures return `COMPUSHADY_ERROR_SHADER` (12); their diagnostics are read with
+//!   `compushady_last_diagnostic_count()` and `compushady_last_diagnostic()`.
 //! - Strings are UTF-8, NUL terminated.
 
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
 
 use compushady as cs;
+use compushady::shaders::IncludeResolver;
 use compushady::{BackendKind, BackendOptions};
 
 pub const COMPUSHADY_OK: i32 = 0;
@@ -34,14 +37,33 @@ pub const COMPUSHADY_ERROR_UNSUPPORTED: i32 = 8;
 pub const COMPUSHADY_ERROR_BACKEND: i32 = 9;
 pub const COMPUSHADY_ERROR_UNKNOWN_BACKEND: i32 = 10;
 pub const COMPUSHADY_ERROR_COMPILER: i32 = 11;
+pub const COMPUSHADY_ERROR_SHADER: i32 = 12;
+
+pub const COMPUSHADY_SEVERITY_ERROR: u32 = 0;
+pub const COMPUSHADY_SEVERITY_WARNING: u32 = 1;
+pub const COMPUSHADY_SEVERITY_NOTE: u32 = 2;
+
+struct StoredDiagnostic {
+    file: Option<CString>,
+    line: u32,
+    column: u32,
+    severity: u32,
+    message: CString,
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_DIAGNOSTICS: RefCell<Vec<StoredDiagnostic>> = const { RefCell::new(Vec::new()) };
+}
+
+fn c_string(s: &str) -> CString {
+    CString::new(s.replace('\0', " ")).unwrap_or_default()
 }
 
 fn set_error(code: i32, msg: String) -> i32 {
-    let msg = CString::new(msg.replace('\0', " ")).unwrap_or_default();
+    let msg = c_string(&msg);
     LAST_ERROR.with(|e| *e.borrow_mut() = msg);
+    LAST_DIAGNOSTICS.with(|d| d.borrow_mut().clear());
     code
 }
 
@@ -58,10 +80,27 @@ fn fail(e: cs::Error) -> i32 {
         cs::Error::Backend(_) => COMPUSHADY_ERROR_BACKEND,
         cs::Error::UnknownBackend(_) => COMPUSHADY_ERROR_UNKNOWN_BACKEND,
         cs::Error::Compiler(_) => COMPUSHADY_ERROR_COMPILER,
-        // Task 6 gives shader failures their own code (12); until then they keep 11.
-        cs::Error::Shader { .. } => COMPUSHADY_ERROR_COMPILER,
+        cs::Error::Shader { .. } => COMPUSHADY_ERROR_SHADER,
     };
-    set_error(code, e.to_string())
+    let code = set_error(code, e.to_string());
+    if let cs::Error::Shader { diagnostics, .. } = &e {
+        let stored = diagnostics
+            .iter()
+            .map(|d| StoredDiagnostic {
+                file: d.file.as_deref().map(c_string),
+                line: d.line,
+                column: d.column,
+                severity: match d.severity {
+                    cs::Severity::Error => COMPUSHADY_SEVERITY_ERROR,
+                    cs::Severity::Warning => COMPUSHADY_SEVERITY_WARNING,
+                    cs::Severity::Note => COMPUSHADY_SEVERITY_NOTE,
+                },
+                message: c_string(&d.message),
+            })
+            .collect();
+        LAST_DIAGNOSTICS.with(|d| *d.borrow_mut() = stored);
+    }
+    code
 }
 
 fn fail_shader(e: cs::Error) -> i32 {
@@ -143,6 +182,45 @@ pub extern "C" fn compushady_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn compushady_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+#[repr(C)]
+pub struct CompushadyDiagnostic {
+    /// NULL: no location.
+    pub file: *const c_char,
+    pub line: u32,
+    pub column: u32,
+    /// `COMPUSHADY_SEVERITY_*`.
+    pub severity: u32,
+    pub message: *const c_char,
+}
+
+/// Diagnostics of the last shader compile failure (`COMPUSHADY_ERROR_SHADER`) on this thread;
+/// any other failure clears them.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_last_diagnostic_count() -> u32 {
+    LAST_DIAGNOSTICS.with(|d| d.borrow().len() as u32)
+}
+
+/// Diagnostic `index` of the last shader failure. Its strings stay valid until the next failing
+/// call on this thread. A bad index or NULL `out` returns `COMPUSHADY_ERROR_VALUE` without
+/// touching the thread's error state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_last_diagnostic(index: u32, out: *mut CompushadyDiagnostic) -> i32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return COMPUSHADY_ERROR_VALUE };
+    LAST_DIAGNOSTICS.with(|d| match d.borrow().get(index as usize) {
+        Some(s) => {
+            *out = CompushadyDiagnostic {
+                file: s.file.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
+                line: s.line,
+                column: s.column,
+                severity: s.severity,
+                message: s.message.as_ptr(),
+            };
+            COMPUSHADY_OK
+        }
+        None => COMPUSHADY_ERROR_VALUE,
+    })
 }
 
 /// Release a string returned by this library.
@@ -758,13 +836,167 @@ unsafe fn shader_out(shader: *mut *mut CompushadyShader, r: cs::Result<cs::Shade
     unsafe { out(shader, CompushadyShader { blob, entry }) }
 }
 
+#[repr(C)]
+pub struct CompushadyDefine {
+    pub name: *const c_char,
+    /// NULL or "": `-D NAME`.
+    pub value: *const c_char,
+}
+
+#[repr(C)]
+pub struct CompushadyIncludeFile {
+    pub path: *const c_char,
+    pub text: *const c_char,
+}
+
+/// The text of the include at `path` (NUL terminated), or NULL if there is none. Called on the
+/// compiling thread; the text is copied, then passed to the `CompushadyIncludeFree` (if any).
+pub type CompushadyIncludeCallback = Option<unsafe extern "C" fn(path: *const c_char, user: *mut c_void) -> *const c_char>;
+/// Releases a non-NULL text returned by the `CompushadyIncludeCallback`, once, after copying it.
+pub type CompushadyIncludeFree = Option<unsafe extern "C" fn(text: *const c_char, user: *mut c_void)>;
+
+/// Options of an HLSL compile. A zeroed struct is the default compile. Includes are looked up in
+/// `include_files`, then through `include_callback`, then in `include_dirs` in order.
+#[repr(C)]
+pub struct CompushadyCompileOptions {
+    pub defines: *const CompushadyDefine,
+    pub defines_count: u32,
+    pub include_dirs: *const *const c_char,
+    pub include_dirs_count: u32,
+    pub include_files: *const CompushadyIncludeFile,
+    pub include_files_count: u32,
+    pub include_callback: CompushadyIncludeCallback,
+    pub include_free: CompushadyIncludeFree,
+    pub include_user: *mut c_void,
+    /// NULL: "<source>".
+    pub name: *const c_char,
+    /// 0: DXC's default.
+    pub hlsl_version: u32,
+    pub enable_16bit_types: u32,
+    /// 0 = default (O3), 1 = O0, 2 = O1, 3 = O2, 4 = O3.
+    pub optimization: u32,
+    pub debug_info: u32,
+    pub warnings_as_errors: u32,
+    pub row_major: u32,
+    /// 0 = automatic, 1 = Vulkan 1.1, 2 = Vulkan 1.2, 3 = Vulkan 1.3.
+    pub spirv_env: u32,
+}
+
+impl CompushadyCompileOptions {
+    #[cfg(test)]
+    fn zeroed() -> Self {
+        // SAFETY: every field is an integer, a raw pointer or an Option of a function pointer;
+        // all-zero is 0 / NULL / None.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// The include sources of a CompushadyCompileOptions, tried in order: files, callback, directories.
+struct CIncludes {
+    files: cs::shaders::IncludeMap,
+    callback: CompushadyIncludeCallback,
+    free: CompushadyIncludeFree,
+    user: *mut c_void,
+    dirs: Vec<cs::shaders::IncludeDir>,
+}
+
+// The callback is the caller's; compiles call it on the calling thread only.
+unsafe impl Send for CIncludes {}
+unsafe impl Sync for CIncludes {}
+
+impl IncludeResolver for CIncludes {
+    fn resolve(&self, path: &str) -> Option<String> {
+        if let Some(text) = self.files.resolve(path) {
+            return Some(text);
+        }
+        if let (Some(callback), Ok(c_path)) = (self.callback, CString::new(path)) {
+            let text = unsafe { callback(c_path.as_ptr(), self.user) };
+            if !text.is_null() {
+                let owned = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+                if let Some(free) = self.free {
+                    unsafe { free(text, self.user) };
+                }
+                return Some(owned);
+            }
+        }
+        self.dirs.iter().find_map(|d| d.resolve(path))
+    }
+}
+
+/// `CompileOptions` from the C struct (NULL = the defaults).
+unsafe fn compile_options(c: *const CompushadyCompileOptions) -> Result<cs::shaders::CompileOptions, i32> {
+    use cs::shaders::{CompileOptions, Optimization, SpirvEnv};
+    let Some(c) = (unsafe { c.as_ref() }) else { return Ok(CompileOptions::default()) };
+    let mut o = CompileOptions::default();
+    for d in unsafe { array_arg(c.defines, c.defines_count, "defines")? } {
+        let name = unsafe { str_arg(d.name)? }.to_string();
+        let value = if d.value.is_null() { String::new() } else { unsafe { str_arg(d.value)? }.to_string() };
+        o.defines.push((name, value));
+    }
+    let mut files = Vec::new();
+    for f in unsafe { array_arg(c.include_files, c.include_files_count, "include_files")? } {
+        files.push((unsafe { str_arg(f.path)? }.to_string(), unsafe { str_arg(f.text)? }.to_string()));
+    }
+    let mut dirs = Vec::new();
+    for d in unsafe { names(c.include_dirs, c.include_dirs_count)? } {
+        let d = d.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL include directory".into()))?;
+        dirs.push(cs::shaders::IncludeDir::new(d));
+    }
+    if !files.is_empty() || !dirs.is_empty() || c.include_callback.is_some() {
+        o.includes = Some(std::sync::Arc::new(CIncludes {
+            files: cs::shaders::IncludeMap::new(files),
+            callback: c.include_callback,
+            free: c.include_free,
+            user: c.include_user,
+            dirs,
+        }));
+    }
+    if !c.name.is_null() {
+        o.name = Some(unsafe { str_arg(c.name)? }.to_string());
+    }
+    o.hlsl_version = c.hlsl_version;
+    o.enable_16bit_types = c.enable_16bit_types != 0;
+    o.optimization = match c.optimization {
+        0 | 4 => Optimization::O3,
+        1 => Optimization::O0,
+        2 => Optimization::O1,
+        3 => Optimization::O2,
+        v => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid optimization level {v}"))),
+    };
+    o.debug_info = c.debug_info != 0;
+    o.warnings_as_errors = c.warnings_as_errors != 0;
+    o.row_major = c.row_major != 0;
+    o.spirv_env = match c.spirv_env {
+        0 => None,
+        1 => Some(SpirvEnv::Vulkan1_1),
+        2 => Some(SpirvEnv::Vulkan1_2),
+        3 => Some(SpirvEnv::Vulkan1_3),
+        v => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid SPIR-V target {v}"))),
+    };
+    Ok(o)
+}
+
 /// Compile HLSL (DXC) for `binary_type`. `target` is a profile such as "cs_6_0".
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_compile_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, binary_type: u32, shader: *mut *mut CompushadyShader) -> i32 {
+    unsafe { compushady_compile_hlsl_with(source, entry_point, target, binary_type, ptr::null(), shader) }
+}
+
+/// `compushady_compile_hlsl` with compile options (`options` may be NULL: the defaults).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_compile_hlsl_with(
+    source: *const c_char,
+    entry_point: *const c_char,
+    target: *const c_char,
+    binary_type: u32,
+    options: *const CompushadyCompileOptions,
+    shader: *mut *mut CompushadyShader,
+) -> i32 {
     guard(|| {
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e, tg) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
-        unsafe { shader_out(shader, cs::shaders::compile_hlsl(s, e, tg, t)) }
+        let o = unsafe { compile_options(options)? };
+        unsafe { shader_out(shader, cs::shaders::compile_hlsl_with(s, e, tg, &o, t)) }
     })
 }
 
@@ -857,7 +1089,6 @@ pub unsafe extern "C" fn compushady_device_create_swapchain(
     height: u32,
     swapchain: *mut *mut CompushadySwapchain,
 ) -> i32 {
-    use std::ffi::c_void;
     use std::num::{NonZeroIsize, NonZeroU32};
     use std::ptr::NonNull;
 
@@ -1628,9 +1859,22 @@ unsafe fn reflection_out(out_string: *mut *mut c_char, r: cs::Result<cs::shaders
 /// with `compushady_string_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_reflect_hlsl(source: *const c_char, entry_point: *const c_char, target: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    unsafe { compushady_reflect_hlsl_with(source, entry_point, target, ptr::null(), out_string) }
+}
+
+/// `compushady_reflect_hlsl` with compile options (`options` may be NULL: the defaults).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_reflect_hlsl_with(
+    source: *const c_char,
+    entry_point: *const c_char,
+    target: *const c_char,
+    options: *const CompushadyCompileOptions,
+    out_string: *mut *mut c_char,
+) -> i32 {
     guard(|| {
         let (s, e, t) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
-        unsafe { reflection_out(out_string, cs::shaders::reflect_hlsl(s, e, t)) }
+        let o = unsafe { compile_options(options)? };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_hlsl_with(s, e, t, &o)) }
     })
 }
 
@@ -2567,4 +2811,70 @@ pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevic
         let f = d.0.submit(l).check()?;
         unsafe { out(fence, CompushadyFence(f)) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BROKEN_WGSL: &CStr = c"@compute @workgroup_size(1)\nfn main() {\n    let x = ;\n}\n";
+
+    #[test]
+    fn shader_errors_carry_diagnostics() {
+        let mut shader = ptr::null_mut();
+        let code = unsafe { compushady_compile_wgsl(BROKEN_WGSL.as_ptr(), c"main".as_ptr(), 1, &mut shader) };
+        assert_eq!(code, COMPUSHADY_ERROR_SHADER);
+        assert!(!unsafe { CStr::from_ptr(compushady_last_error()) }.to_bytes().is_empty());
+        assert!(compushady_last_diagnostic_count() >= 1);
+        let mut d = CompushadyDiagnostic { file: ptr::null(), line: 0, column: 0, severity: 99, message: ptr::null() };
+        assert_eq!(unsafe { compushady_last_diagnostic(0, &mut d) }, COMPUSHADY_OK);
+        assert_eq!((d.line, d.column, d.severity), (3, 13, COMPUSHADY_SEVERITY_ERROR));
+        assert_eq!(unsafe { CStr::from_ptr(d.file) }, c"<source>");
+        assert!(!unsafe { CStr::from_ptr(d.message) }.to_bytes().is_empty());
+        assert_eq!(unsafe { compushady_last_diagnostic(999, &mut d) }, COMPUSHADY_ERROR_VALUE);
+        // A failure that isn't a shader's clears them.
+        let code = unsafe { compushady_compile_wgsl(BROKEN_WGSL.as_ptr(), c"main".as_ptr(), 99, &mut shader) };
+        assert_eq!(code, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(compushady_last_diagnostic_count(), 0);
+    }
+
+    unsafe extern "C" fn callback(path: *const c_char, _user: *mut c_void) -> *const c_char {
+        if unsafe { CStr::from_ptr(path) } == c"cb.hlsl" { c"uint C() { return 4; }".as_ptr() } else { ptr::null() }
+    }
+
+    #[test]
+    fn options_struct() {
+        let defines = [CompushadyDefine { name: c"A".as_ptr(), value: c"1".as_ptr() }, CompushadyDefine { name: c"B".as_ptr(), value: ptr::null() }];
+        let files = [CompushadyIncludeFile { path: c"./lib\\a.hlsl".as_ptr(), text: c"uint A() { return 2; }".as_ptr() }];
+        let mut c = CompushadyCompileOptions::zeroed();
+        c.defines = defines.as_ptr();
+        c.defines_count = 2;
+        c.include_files = files.as_ptr();
+        c.include_files_count = 1;
+        c.include_callback = Some(callback);
+        c.name = c"main.hlsl".as_ptr();
+        c.hlsl_version = 2018;
+        c.enable_16bit_types = 1;
+        c.optimization = 2;
+        c.debug_info = 1;
+        c.warnings_as_errors = 1;
+        c.row_major = 1;
+        c.spirv_env = 3;
+        let o = unsafe { compile_options(&c) }.unwrap();
+        assert_eq!(o.defines, vec![("A".to_string(), "1".to_string()), ("B".to_string(), String::new())]);
+        let r = o.includes.as_ref().unwrap();
+        assert_eq!(r.resolve("lib/a.hlsl").as_deref(), Some("uint A() { return 2; }"));
+        assert_eq!(r.resolve("cb.hlsl").as_deref(), Some("uint C() { return 4; }"));
+        assert_eq!(r.resolve("nope.hlsl"), None);
+        assert_eq!(o.name.as_deref(), Some("main.hlsl"));
+        assert_eq!((o.hlsl_version, o.optimization, o.spirv_env), (2018, cs::shaders::Optimization::O1, Some(cs::shaders::SpirvEnv::Vulkan1_3)));
+        assert!(o.enable_16bit_types && o.debug_info && o.warnings_as_errors && o.row_major);
+
+        let z = unsafe { compile_options(&CompushadyCompileOptions::zeroed()) }.unwrap();
+        assert!(z.defines.is_empty() && z.includes.is_none() && z.name.is_none() && z.hlsl_version == 0);
+        assert!(z.optimization == cs::shaders::Optimization::O3 && z.spirv_env.is_none() && !z.debug_info);
+
+        c.optimization = 9;
+        assert_eq!(unsafe { compile_options(&c) }.err(), Some(COMPUSHADY_ERROR_VALUE));
+    }
 }

@@ -104,6 +104,20 @@ class HeapException(Exception):
     pass
 
 
+Diagnostic = collections.namedtuple("Diagnostic", ["file", "line", "column", "severity", "message"])
+Diagnostic.__doc__ = """One message of a failed compile: ``severity`` is "error", "warning" or "note"; ``file`` is
+None and ``line``/``column`` are 0 when the compiler gave no location."""
+
+
+class ShaderError(ValueError):
+    """A shader failed to compile (a ``ValueError``, as compile errors always were).
+    ``diagnostics`` lists :data:`Diagnostic` tuples parsed from the compiler's output."""
+
+    def __init__(self, message, diagnostics=()):
+        super().__init__(message)
+        self.diagnostics = list(diagnostics)
+
+
 _backend = None
 
 
