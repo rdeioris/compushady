@@ -134,7 +134,7 @@ impl Device {
         let mut inner = self.observe(self.inner.create_command_list())?;
         let id = self.lost.next_list_id();
         inner.set_list_id(id);
-        Ok(CommandList { device: self.clone(), id, inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::default(), timestamps: Vec::new(), resolved_late: KeySet::default() })
+        Ok(CommandList { device: self.clone(), id, inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::new(self.lost.breadcrumbs), timestamps: Vec::new(), resolved_late: KeySet::default() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -330,7 +330,7 @@ impl CommandList {
         }
         let seq = self.device.lost.next_seq();
         let name = stored_name(name);
-        self.groups.marker(seq, name.clone());
+        self.groups.marker(seq, &name);
         self.group_cmd(seq, GroupEvent::Marker(name));
     }
 
@@ -340,8 +340,10 @@ impl CommandList {
             pass.commands.push(PassCommand::Group { seq, event });
             return;
         }
-        if self.inner.debug_group(group_cmd(seq, &event)).is_err() {
+        if let Err(e) = self.inner.debug_group(group_cmd(seq, &event)) {
             self.poisoned = true;
+            // The next fallible call reports the error; a loss becomes sticky now.
+            let _ = self.device.observe::<()>(Err(e));
         }
     }
 
@@ -587,7 +589,7 @@ impl CommandList {
         self.list_timestamps(queries);
         if let Err(e) = self.inner.write_timestamp(queries.inner.as_ref(), index) {
             self.poisoned = true;
-            return Err(e);
+            return self.device.observe(Err(e));
         }
         self.list_timestamps(queries).local[index as usize] = true;
         Ok(())
@@ -1306,7 +1308,7 @@ impl CommandList {
             && let Err(e) = self.inner.full_barrier()
         {
             self.poisoned = true;
-            return Err(e);
+            return self.device.observe(Err(e));
         }
         Ok(())
     }
@@ -1322,10 +1324,11 @@ impl CommandList {
         };
         let result = self.inner.settle(target.as_ref(), sub, from);
         self.resources.entry(resource_key(&target)).or_insert(target);
-        if result.is_err() {
+        if let Err(e) = result {
             self.poisoned = true;
+            return self.device.observe(Err(e));
         }
-        result
+        Ok(())
     }
 
     /// Initial layout and zero fill of a new texture. Takes the core handle, which exists only

@@ -871,15 +871,19 @@ fn dred_info(device: &ID3D12Device) -> super::LostInfo {
             };
             let (stack, completed) = dred_groups(ops, last, &contexts);
             let list = wide_str(n.pCommandListDebugNameW);
-            let history: Vec<String> = ops
-                .iter()
-                .enumerate()
-                .map(|(i, op)| {
-                    let mark = if i < last { "  done" } else if i == last { "->    " } else { "      " };
-                    let context = contexts.get(&(i as u32)).map(|c| format!(" '{c}'")).unwrap_or_default();
-                    format!("{mark} {}{context}", dred_op_name(*op))
-                })
-                .collect();
+            let window = dred_window(ops.len(), last);
+            let mut history = Vec::with_capacity(window.len() + 2);
+            if window.start > 0 {
+                history.push(format!("       ({} earlier operations)", window.start));
+            }
+            for i in window.clone() {
+                let mark = if i < last { "  done" } else if i == last { "->    " } else { "      " };
+                let context = contexts.get(&(i as u32)).map(|c| format!(" '{c}'")).unwrap_or_default();
+                history.push(format!("{mark} {}{context}", dred_op_name(ops[i])));
+            }
+            if window.end < ops.len() {
+                history.push(format!("       ({} later operations)", ops.len() - window.end));
+            }
             info.details = format!("DRED: list '{list}' completed {last} of {count} operations ({} lists in the output):\n{}", nodes.len(), history.join("\n"));
             info.groups = Some((list, stack, completed));
         }
@@ -929,6 +933,16 @@ fn dred_op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
     name.to_string()
 }
 
+/// Operations shown in `details` on each side of the first one not completed.
+const DRED_CONTEXT_OPS: usize = 16;
+
+/// The operations of a `len`-long history shown in `details`: up to `DRED_CONTEXT_OPS` before
+/// the first one not completed (`last`), it, and up to `DRED_CONTEXT_OPS` after it.
+pub(crate) fn dred_window(len: usize, last: usize) -> std::ops::Range<usize> {
+    let last = last.min(len);
+    last.saturating_sub(DRED_CONTEXT_OPS)..(last + DRED_CONTEXT_OPS + 1).min(len)
+}
+
 /// The node DRED was executing (review M-14): the first one part way through
 /// (`0 < last < count`), else the first not finished. `nodes` holds `(last, count)` in list order.
 pub(crate) fn pick_dred_node(nodes: &[(usize, usize)]) -> Option<usize> {
@@ -962,6 +976,14 @@ mod dred_tests {
         assert_eq!(pick_dred_node(&[(5, 5), (3, 9), (0, 4)]), Some(1));
         assert_eq!(pick_dred_node(&[(5, 5), (0, 4), (0, 2)]), Some(1));
         assert_eq!(pick_dred_node(&[(5, 5)]), None);
+    }
+
+    #[test]
+    fn details_show_a_window_around_the_failure() {
+        assert_eq!(dred_window(9, 3), 0..9);
+        assert_eq!(dred_window(5000, 2000), 1984..2017);
+        assert_eq!(dred_window(5000, 4995), 4979..5000);
+        assert_eq!(dred_window(40, 99), 24..40);
     }
 
     #[test]

@@ -100,8 +100,12 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         let Error::DeviceLost { reason, report } = e else { panic!("{e:?}") };
         assert_eq!(reason, "test hook");
         let report = report.unwrap_or_else(|| panic!("{:?}: no report with breadcrumbs", device.backend()));
-        // Nothing hung: the list is the last one submitted, and no group is open.
-        assert!(report.open_groups.is_empty(), "{report:?}");
         println!("{:?} ({}): {report:?}", device.backend(), device.debug_breadcrumb_kind());
+        // The hook reaches no breadcrumb: the list comes from compushady's own table (the only
+        // list, done, so the last one).
+        assert_eq!(report.list, "frame 1", "{:?}", device.backend());
+        // Tasks 8 and 9 give Vulkan and Metal their own kinds.
+        let kind = if device.backend() == BackendKind::D3D12 { "dred" } else { "none" };
+        assert_eq!(device.debug_breadcrumb_kind(), kind, "{:?}", device.backend());
     }
 }

@@ -170,7 +170,8 @@ impl Device {
     }
 
     /// The report a loss would carry now, without losing the device (tests; `None` without
-    /// breadcrumbs).
+    /// breadcrumbs). Meaningful with VK_AMD_buffer_marker only (the plan's Q20): elsewhere the
+    /// breadcrumbs are read only after a loss, so this gives the fence-state fallback.
     #[doc(hidden)]
     pub fn debug_breadcrumb_report(&self) -> Option<DeviceLostReport> {
         self.lost.current_report()

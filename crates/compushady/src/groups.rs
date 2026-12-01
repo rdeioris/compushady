@@ -24,19 +24,27 @@ pub(crate) enum GroupEvent {
 }
 
 /// The groups of one list: its events with their device-wide numbers (for device-lost
-/// reports), the open stack, and the depth at which the open render pass started.
-#[derive(Default)]
+/// reports, with breadcrumbs only), the open stack, and the depth at which the open render pass
+/// started.
 pub(crate) struct GroupLog {
+    /// Keep `events` (breadcrumbs on): without, names are not copied.
+    keep_events: bool,
     events: Vec<(u32, GroupEvent)>,
     open: Vec<String>,
     pass_floor: Option<usize>,
 }
 
 impl GroupLog {
+    pub(crate) fn new(keep_events: bool) -> Self {
+        Self { keep_events, events: Vec::new(), open: Vec::new(), pass_floor: None }
+    }
+
     /// `name` is already a `stored_name`.
     pub(crate) fn push(&mut self, seq: u32, name: String) {
-        self.open.push(name.clone());
-        self.events.push((seq, GroupEvent::Push(name)));
+        if self.keep_events {
+            self.events.push((seq, GroupEvent::Push(name.clone())));
+        }
+        self.open.push(name);
     }
 
     /// Close the innermost group. `next_seq` gives the event its number, and is called only
@@ -51,13 +59,17 @@ impl GroupLog {
         }
         self.open.pop();
         let seq = next_seq();
-        self.events.push((seq, GroupEvent::Pop));
+        if self.keep_events {
+            self.events.push((seq, GroupEvent::Pop));
+        }
         Ok(seq)
     }
 
     /// `name` is already a `stored_name`.
-    pub(crate) fn marker(&mut self, seq: u32, name: String) {
-        self.events.push((seq, GroupEvent::Marker(name)));
+    pub(crate) fn marker(&mut self, seq: u32, name: &str) {
+        if self.keep_events {
+            self.events.push((seq, GroupEvent::Marker(name.to_string())));
+        }
     }
 
     pub(crate) fn enter_pass(&mut self) {
@@ -82,7 +94,8 @@ impl GroupLog {
         Err(Error::Value(format!("submit of a command list with open debug groups: {}", self.open.join(" > "))))
     }
 
-    /// The events, in recording order (kept for reports once the list is submitted).
+    /// The events, in recording order (kept for reports once the list is submitted; empty
+    /// without breadcrumbs).
     pub(crate) fn into_events(self) -> Vec<(u32, GroupEvent)> {
         self.events
     }
@@ -122,10 +135,10 @@ mod tests {
     use super::*;
 
     fn frame() -> GroupLog {
-        let mut g = GroupLog::default();
+        let mut g = GroupLog::new(true);
         g.push(1, "frame".into());
         g.push(2, "shadows".into());
-        g.marker(3, "cascade 0 done".into());
+        g.marker(3, "cascade 0 done");
         g.pop(|| 4).unwrap();
         g.push(5, "lighting".into());
         g
@@ -156,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_pass_closes_what_it_opens() {
-        let mut g = GroupLog::default();
+        let mut g = GroupLog::new(true);
         g.push(1, "frame".into());
         g.enter_pass();
         assert!(g.pop(|| 2).is_err(), "a group opened outside the pass");
@@ -167,6 +180,16 @@ mod tests {
         g.pop(|| 5).unwrap();
         // The refused pop recorded nothing.
         assert_eq!(g.into_events().iter().map(|(s, _)| *s).collect::<Vec<_>>(), [1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn without_breadcrumbs_no_event_is_kept() {
+        let mut g = GroupLog::new(false);
+        g.push(1, "frame".into());
+        g.marker(2, "m");
+        g.pop(|| 3).unwrap();
+        g.check_closed().unwrap();
+        assert!(g.into_events().is_empty());
     }
 
     #[test]

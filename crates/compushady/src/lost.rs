@@ -13,10 +13,16 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeviceLostReport {
     /// Label of the command list that was executing, as far as the breadcrumbs tell ("" when
-    /// unknown or unlabelled). It is picked from the group events the GPU reached, numbered as
+    /// unknown or unlabelled).
+    ///
+    /// D3D12 DRED names the list itself; when the failure is in the barriers compushady put
+    /// before the list, the label is given without D3D12's " (barriers)" suffix and `details`
+    /// says so. Elsewhere the list is picked from the group events the GPU reached, numbered as
     /// they are recorded: exact only when lists are recorded in submission order. Without a
-    /// reached event (a list with no groups, or a backend without markers), the earliest list not
-    /// yet finished is named, which can be an earlier list than the one that failed.
+    /// reached event (a list with no groups, or a backend without markers), the earliest of the
+    /// last 64 lists whose fence is not done is named, or the last one when every fence reads
+    /// done (after a D3D12 removal, and on wgpu): that can be another list than the one that
+    /// failed.
     pub list: String,
     /// The debug groups the GPU had entered in that list and not left, outermost first.
     pub open_groups: Vec<String>,
@@ -40,13 +46,15 @@ pub(crate) struct Lost {
     pub(crate) breadcrumbs: bool,
     /// Numbers of group events (push, pop, marker) across the device's lists, from 1.
     seq: AtomicU32,
-    /// Submitted lists not known finished, oldest first (with breadcrumbs only).
+    /// The last `MAX_IN_FLIGHT` submitted lists, oldest first (with breadcrumbs only). Finished
+    /// lists stay: a fence that reads done (dropped, or completed by a reset) does not prove the
+    /// list ran (review of Task 7, Important 1).
     table: Mutex<VecDeque<InFlight>>,
     /// Numbers of the device's command lists, from 1.
     list_ids: AtomicU64,
 }
 
-/// A submitted list, kept for reports while its fence is not done.
+/// A submitted list, kept for reports.
 #[derive(Clone)]
 pub(crate) struct InFlight {
     pub id: u64,
@@ -56,7 +64,7 @@ pub(crate) struct InFlight {
     pub done: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// Lists kept at most (the oldest go first).
+/// Lists kept (the oldest go first).
 const MAX_IN_FLIGHT: usize = 64;
 
 /// The report of `info` against the lists in flight, oldest first (Q11, rewritten after review
@@ -64,14 +72,18 @@ const MAX_IN_FLIGHT: usize = 64;
 pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
     let mut r = DeviceLostReport { fault_address: info.fault_address, fault_resources: info.fault_resources, details: info.details, ..Default::default() };
     if let Some((list, open, last)) = info.groups {
-        // DRED names its node by the list's label (D3D12 names a list's barrier prefix
-        // "<label> (barriers)"): say when no list in flight has it (review M-14).
-        let ours = |l: &InFlight| l.label == list || list.strip_suffix(" (barriers)") == Some(l.label.as_str());
-        if !lists.is_empty() && !lists.iter().any(ours) {
-            if !r.details.is_empty() {
-                r.details.push('\n');
+        // DRED names its node by the list's label, and D3D12 names a list's barrier prefix
+        // "<label> (barriers)": report the list's own label.
+        let list = match list.strip_suffix(" (barriers)") {
+            Some(label) => {
+                note(&mut r.details, format!("DRED: the failure is in the barriers before list '{label}'"));
+                label.to_string()
             }
-            r.details.push_str(&format!("DRED's list '{list}' is not among the {} lists in flight", lists.len()));
+            None => list,
+        };
+        // Say when no list kept has the name (review M-14).
+        if !lists.is_empty() && !lists.iter().any(|l| l.label == list) {
+            note(&mut r.details, format!("DRED's list '{list}' is not among the last {} lists submitted", lists.len()));
         }
         r.list = list;
         r.open_groups = open;
@@ -81,13 +93,19 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
     // Numbers are device-wide and increase in submission order (when lists are recorded in it).
     let reached = info.open_at.iter().chain(&info.completed_at).copied().max();
     let last_of = |l: &InFlight| l.events.last().map(|(s, _)| *s);
+    // The earliest list with an event beyond the last one reached, else the one holding it.
+    let by_number = |n: u32| lists.iter().find(|l| last_of(l).is_some_and(|last| last > n)).or_else(|| lists.iter().find(|l| l.events.iter().any(|(s, _)| *s == n)));
     let faulting = match (info.list, reached) {
-        (Some(id), _) => lists.iter().find(|l| l.id == id),
-        // The earliest list with an event beyond the last one reached, else the one holding it.
-        (None, Some(n)) => lists.iter().find(|l| last_of(l).is_some_and(|last| last > n)).or_else(|| lists.iter().find(|l| l.events.iter().any(|(s, _)| *s == n))),
-        (None, None) => lists.iter().find(|l| !(l.done)()),
+        // The list the backend names, else (no longer kept) only what the numbers tell: never a
+        // list known to be the wrong one (review of Task 7, Minor 1).
+        (Some(id), _) => lists.iter().find(|l| l.id == id).or_else(|| {
+            note(&mut r.details, format!("the failed list (#{id}) is not among the last {} lists submitted", lists.len()));
+            reached.and_then(by_number)
+        }),
+        (None, Some(n)) => by_number(n).or(lists.last()),
+        (None, None) => lists.iter().find(|l| !(l.done)()).or(lists.last()),
     };
-    let Some(faulting) = faulting.or(lists.last()) else { return r };
+    let Some(faulting) = faulting else { return r };
     r.list = faulting.label.clone();
     let mine = |seqs: &[u32]| seqs.iter().copied().filter(|s| faulting.events.iter().any(|(e, _)| e == s)).max();
     if let Some(open) = mine(&info.open_at) {
@@ -97,6 +115,14 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         r.last_completed = crate::groups::completed_at(&faulting.events, done);
     }
     r
+}
+
+/// Append a line to a report's `details`.
+fn note(details: &mut String, line: String) {
+    if !details.is_empty() {
+        details.push('\n');
+    }
+    details.push_str(&line);
 }
 
 impl Lost {
@@ -152,9 +178,10 @@ impl Lost {
         self.list_ids.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// A submitted list, when breadcrumbs are on. Keeps only a `Weak` of the fence (review
-    /// M-11): a dropped fence counts as done, and "done" latches (review I-3: after a loss,
-    /// Vulkan's query fails and would read "not done" again).
+    /// A submitted list, when breadcrumbs are on: the table keeps the last `MAX_IN_FLIGHT`, done
+    /// or not. Keeps only a `Weak` of the fence (review M-11), so nothing stays alive for it: a
+    /// dropped fence reads done, and "done" latches (review I-3: after a loss, Vulkan's query
+    /// fails and would read "not done" again). Done-ness matters only without reached numbers.
     pub(crate) fn record(&self, id: u64, label: String, events: Vec<(u32, GroupEvent)>, fence: &Arc<dyn FenceImpl>) {
         if !self.breadcrumbs {
             return;
@@ -172,7 +199,7 @@ impl Lost {
             d
         };
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        while t.front().is_some_and(|l| (l.done)()) || t.len() >= MAX_IN_FLIGHT {
+        while t.len() >= MAX_IN_FLIGHT {
             t.pop_front();
         }
         t.push_back(InFlight { id, label, events, done: Arc::new(done) });
@@ -296,21 +323,65 @@ mod tests {
     #[test]
     fn done_latches_and_dropped_fences_count_as_done() {
         let lost = Lost::detached(true);
-        // Not done, then dropped: it counts as done.
+        // Not done, then dropped: it counts as done, and the table neither keeps it alive nor
+        // forgets the list.
         let fence: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
+        let weak = Arc::downgrade(&fence);
         lost.record(1, "a".into(), Vec::new(), &fence);
         drop(fence);
+        assert!(weak.upgrade().is_none(), "the table keeps no fence alive");
         let flip = Arc::new(FlipFence(AtomicBool::new(false)));
         let flip_dyn: Arc<dyn FenceImpl> = flip.clone();
         lost.record(2, "b".into(), Vec::new(), &flip_dyn);
         let t = lost.table.lock().unwrap();
-        // Recording "b" pruned the dropped "a" (it counts as done).
-        assert_eq!(t.iter().map(|l| l.id).collect::<Vec<_>>(), [2]);
-        assert!(!(t[0].done)());
+        assert_eq!(t.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2]);
+        assert!((t[0].done)(), "a dropped fence reads done");
+        assert!(!(t[1].done)());
         flip.0.store(true, Ordering::Relaxed);
-        assert!((t[0].done)());
+        assert!((t[1].done)());
         flip.0.store(false, Ordering::Relaxed);
-        assert!((t[0].done)(), "done latches");
+        assert!((t[1].done)(), "done latches");
+    }
+
+    #[test]
+    fn a_hung_list_whose_fence_was_dropped_is_still_named() {
+        // Fire and forget: the hung list's fence is dropped (it reads done), a later list is
+        // submitted, then the loss is found with markers reached in the hung list.
+        let lost = Lost::detached(true);
+        let hung: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
+        lost.record(1, "frame 1".into(), frame(0), &hung);
+        drop(hung);
+        let next: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
+        lost.record(2, "frame 2".into(), frame(10), &next);
+        let lists: Vec<InFlight> = lost.table.lock().unwrap().iter().cloned().collect();
+        let r = assemble(&lists, LostInfo { open_at: vec![3], completed_at: vec![3], ..Default::default() });
+        assert_eq!(r.list, "frame 1");
+        assert_eq!(r.open_groups, ["frame", "shadows", "cascade 2"]);
+    }
+
+    #[test]
+    fn the_table_keeps_the_last_lists() {
+        let lost = Lost::detached(true);
+        let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
+        for id in 1..=MAX_IN_FLIGHT as u64 + 1 {
+            lost.record(id, format!("list {id}"), Vec::new(), &fence);
+        }
+        let t = lost.table.lock().unwrap();
+        assert_eq!(t.len(), MAX_IN_FLIGHT);
+        assert_eq!((t.front().unwrap().id, t.back().unwrap().id), (2, MAX_IN_FLIGHT as u64 + 1));
+    }
+
+    #[test]
+    fn a_named_list_no_longer_kept_falls_back_to_the_numbers() {
+        let lists = [list(2, "frame 2", true, &frame(10)), list(3, "frame 3", false, &frame(20))];
+        // List 1 was evicted: the numbers say frame 2.
+        let r = assemble(&lists, LostInfo { list: Some(1), open_at: vec![13], completed_at: vec![13], ..Default::default() });
+        assert_eq!(r.list, "frame 2");
+        assert!(r.details.contains("#1"), "{}", r.details);
+        // Nothing reached: no list, never the last one.
+        let r = assemble(&lists, LostInfo { list: Some(1), ..Default::default() });
+        assert_eq!(r.list, "");
+        assert!(r.open_groups.is_empty());
     }
 
     #[test]
@@ -338,9 +409,11 @@ mod tests {
         let r = assemble(&lists, info);
         assert_eq!((r.list.as_str(), r.open_groups.clone(), r.last_completed.clone()), ("dred list", vec!["a".to_string()], Some("b".to_string())));
         assert_eq!((r.fault_address, r.fault_resources.clone()), (Some(0x1000), vec!["albedo".to_string()]));
-        assert!(r.details.contains("'dred list' is not among the 1 lists"), "{}", r.details);
-        // A list's barrier prefix is that list.
+        assert!(r.details.contains("'dred list' is not among the last 1 lists"), "{}", r.details);
+        // A list's barrier prefix is that list, named by its label.
         let info = LostInfo { groups: Some(("frame 2 (barriers)".into(), Vec::new(), None)), ..Default::default() };
-        assert!(assemble(&lists, info).details.is_empty());
+        let r = assemble(&lists, info);
+        assert_eq!(r.list, "frame 2");
+        assert_eq!(r.details, "DRED: the failure is in the barriers before list 'frame 2'");
     }
 }
