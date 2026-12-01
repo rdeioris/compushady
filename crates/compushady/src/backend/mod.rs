@@ -333,7 +333,7 @@ pub trait CommandListImpl: Send {
     fn record(&mut self, op: Op<'_>) -> Result<()>;
     /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility barrier, submit.
     fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
-    /// Barriers emitted so far (tests only; backends that emit none return 0).
+    /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
     fn debug_barrier_count(&self) -> usize {
         0
     }

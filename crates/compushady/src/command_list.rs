@@ -1048,8 +1048,8 @@ impl CommandList {
         Ok(())
     }
 
-    /// Barriers the backend emitted so far (tests: Vulkan and D3D12 count them, other
-    /// backends return 0).
+    /// Barriers the backend emitted so far (tests: D3D12 and Vulkan count barriers, Metal
+    /// counts encoder boundaries and memory barriers, other backends return 0).
     #[doc(hidden)]
     pub fn barrier_count(&self) -> usize {
         self.inner.debug_barrier_count()

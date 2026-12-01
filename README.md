@@ -745,6 +745,36 @@ raytracer.dispatch_rays(output.width, output.height, 1)
 * `tlas.build(instances)` rebuilds it with new transforms, up to `max_instances`.
 * A TLAS can also be used from compute shaders with inline `RayQuery`.
 
+#### Building in command lists
+
+Create a structure from descriptions, then build, rebuild or refit it in a `CommandList`. Builds of
+different structures need no barrier between them. Scratch memory comes from a per-device pool, at
+most `COMPUSHADY_SCRATCH_CAP` bytes per list (256 MiB by default).
+
+```py
+blas = BLAS(descs=[GeometryDesc.triangles(1024, VERTEX_F16X4, INDEX_U16, 3072)], allow_update=True)
+tlas = TLAS(max_instances=64)
+lst = CommandList()
+lst.build_blas(blas, [TriangleGeometry(vb, 1024, 8, index_buffer=ib, index_count=3072)])
+lst.build_tlas(tlas, [TLASInstance(blas, flags=INSTANCE_NO_CULL)])
+lst.submit().wait()
+lst = CommandList()
+lst.build_blas(blas, [TriangleGeometry(vb, 1024, 8, index_buffer=ib, index_count=3072)], mode=UPDATE)
+```
+
+* `UPDATE` refits a structure created with `allow_update=True`: the same counts, and for a TLAS the
+  same BLASes and instance flags (transforms, ids, masks and hit groups may change). A BLAS update
+  must keep the geometry's topology and the index contents: only vertex positions and AABB bounds
+  change. Breaking that gives undefined results on D3D12 and Vulkan, not an error.
+* `INDEX_NONE` (2) in a `GeometryDesc` means no index buffer; `INDEX_U16` and `INDEX_U32` keep their
+  values (0 and 1).
+* Geometry is opaque unless `GeometryDesc` is made with `opaque=False`; instance flags
+  (`INSTANCE_FORCE_OPAQUE`, `INSTANCE_FORCE_NON_OPAQUE`) override it.
+* Metal refuses vertex and AABB offsets that are not multiples of their stride, and Vulkan refuses
+  an `index_offset` above 2**32 - 1.
+* Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`) in
+  vertex and pixel shaders on all three; on Metal, mesh pipelines cannot.
+
 See [examples/raytracer.py](https://github.com/rdeioris/compushady/blob/main/examples/raytracer.py) and [examples/raytracer_cubes_callable.py](https://github.com/rdeioris/compushady/blob/main/examples/raytracer_cubes_callable.py).
 
 ### Bindless
@@ -810,7 +840,7 @@ commands.submit().wait()  # or: await commands.submit_async()
 ```
 
 Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
-`dispatch_rays`, `clear`, `build_tlas`, `barrier` and render passes (see
+`dispatch_rays`, `clear`, `build_blas`, `build_tlas`, `barrier` and render passes (see
 [Render passes](#render-passes)). Rust (`Device::create_command_list`), C
 (`compushady_device_create_command_list`, `compushady_command_list_*` and
 `compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
