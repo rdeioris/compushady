@@ -232,7 +232,7 @@ impl SwapchainImpl for VulkanSwapchain {
             match unsafe { self.loader.acquire_next_image(state.swapchain, u64::MAX, self.acquired, vk::Fence::null()) } {
                 Ok((index, _suboptimal)) => break index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => unsafe { self.recreate(&mut state)? },
-                Err(e) => return Err(Error::Backend(format!("unable to acquire next image from Swapchain: {e}"))),
+                Err(e) => return Err(lost_or("unable to acquire next image from Swapchain")(e)),
             }
         };
         let dst = state.images[index as usize];
