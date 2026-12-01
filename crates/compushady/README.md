@@ -57,6 +57,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Bindless, `DescriptorHeap` | ✅ | ✅ | ✅ | ❌ |
+| 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`) | ✅ | ✅ (`SHADER_F16`) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
@@ -238,6 +239,33 @@ compiles it for the device:
 
 `shaders::compile_hlsl`, `compile_wgsl` and `compile_glsl` compile ahead of time, and the
 `reflect_*` functions list a shader's bindings.
+
+### Compile options and diagnostics
+
+`shaders::hlsl_with` (and `compile_hlsl_with`, `reflect_hlsl_with`) take a `CompileOptions`: defines,
+an `#include` resolver, the main file's name, and DXC flags. `CompileOptions::default()` compiles
+exactly like `hlsl`.
+
+```rust
+use compushady::shaders::{self, CompileOptions, IncludeMap};
+
+let options = CompileOptions::default()
+    .define("SCALE", "2")
+    .includes(IncludeMap::new([("common.hlsl", include_str!("common.hlsl"))]))
+    .name("main.hlsl");
+let shader = shaders::hlsl_with(SOURCE, "main", "cs_6_0", &options);
+```
+
+`IncludeDir` resolves includes from a directory instead. `name` is the main file's name in error
+messages (includes resolve relative to it), and it makes DXC's `#line` and `__FILE__` use it.
+
+A shader that fails to compile gives `Error::Shader { .. }`: match it to read `diagnostics`, a list of
+`Diagnostic` with file, line, column, severity and message. `Error::Compiler` now only means DXC
+itself is missing or broken. Code that matched `Error::Compiler(_)` for bad shaders must match
+`Error::Shader { .. }`.
+
+`CompileOptions::enable_16bit_types` needs `Capabilities::shader_16bit`; without it, creating the
+pipeline gives `Error::Unsupported`.
 
 ### Bindings across backends
 

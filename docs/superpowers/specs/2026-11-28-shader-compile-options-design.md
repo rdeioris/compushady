@@ -257,3 +257,16 @@ Nothing changes in the backends except §3.4's capability and device-creation fe
 - Pre-built shader packages holding several binary types.
 - Precompiled headers.
 - Options for WGSL and GLSL. Those compilers stay as they are, apart from their errors becoming `Error::Shader`.
+
+## Errata (2026-12-01)
+
+- JS bindings are deferred entirely (user ruling 2026-11-29).
+- `__FILE__` for a source without a name stays "hlsl.hlsl"; diagnostics still say "<source>" (user ruling 2026-11-29).
+- DXC 1.9.2609 compiles ray queries even at Vulkan 1.0/1.1, so the explicit-spirv_env test checks the SPIR-V version word (1.3 for Vulkan1_1, 1.5 for Vulkan1_2 and the automatic pick) instead of expecting an error.
+- The automatic Vulkan 1.2 pick also looks at loaded include files: a ray query only in an include triggers one recompile with Vulkan 1.2.
+- Vulkan `shader_16bit` also requires and enables uniformAndStorageBuffer16BitAccess (DXC's default SPIR-V puts RW buffers in the Uniform storage class).
+- Vulkan enables storagePushConstant16 and storageInputOutput16 when supported (not part of `shader_16bit`) and refuses SPIR-V declaring StoragePushConstant16/StorageInputOutput16 without them with `Error::Unsupported`. wgpu goes through naga, which this check doesn't cover; wgpu's SHADER_F16 covers float16 but not int16.
+- D3D12's shader-model query asks for 6.6, so an old runtime that doesn't know 6.6 reports `shader_16bit` false even on a 6.2 device.
+- A failed Metal library compile is now `Error::Shader` (was `Error::Value`; C code 12, Python `ShaderError`, which is still a `ValueError`).
+- Metal ray-tracing library blobs refuse a source starting with the option marker line and a profile containing a newline (`Error::Value`).
+- C and Python don't expose `Capabilities`; a 16-bit shader on a device without support fails at pipeline creation with an unsupported error.
