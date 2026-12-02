@@ -104,7 +104,8 @@ pub struct MetalCompute {
     pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     threads: MTLSize,
     resources: Mutex<BoundSlots>,
-    samplers: Vec<Arc<dyn SamplerImpl>>,
+    /// By slot, holes as `None`.
+    samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
     push_size: u32,
     bindless: u32,
     /// The shader reads `ResourceDescriptorHeap` (see `bindless`).
@@ -158,15 +159,16 @@ impl MetalCompute {
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| Error::Value(format!("unable to create metal ComputePipelineState: {}", e.localizedDescription())))?;
         let bindless = desc.bindless;
-        let slots = |list: &[Arc<dyn ResourceImpl>]| -> Result<Vec<Option<Arc<dyn ResourceImpl>>>> {
-            let mut v: Vec<_> = list.iter().map(|r| as_metal(r).map(Some)).collect::<Result<_>>()?;
+        // Holes stay unset: the MSL counts only the resources the shader has.
+        let slots = |list: &[Option<Arc<dyn ResourceImpl>>]| -> Result<Vec<Option<Arc<dyn ResourceImpl>>>> {
+            let mut v: Vec<_> = list.iter().map(|r| r.as_ref().map(as_metal).transpose()).collect::<Result<_>>()?;
             if bindless as usize > v.len() {
                 v.resize(bindless as usize, None);
             }
             Ok(v)
         };
         let resources = [slots(desc.cbv)?, slots(desc.srv)?, slots(desc.uav)?];
-        for s in desc.samplers {
+        for s in desc.samplers.iter().flatten() {
             s.as_any().downcast_ref::<MetalSampler>().ok_or_else(|| Error::Value("Expected a metal Sampler object".into()))?;
         }
         Ok(Self {
@@ -254,7 +256,8 @@ impl MetalCompute {
                 }
             }
         }
-        for (i, s) in self.samplers.iter().enumerate() {
+        // Sequential, as the MSL numbers the samplers the shader has.
+        for (i, s) in self.samplers.iter().flatten().enumerate() {
             let s = s.as_any().downcast_ref::<MetalSampler>().unwrap();
             unsafe { enc.setSamplerState_atIndex(Some(&s.sampler), i) };
         }

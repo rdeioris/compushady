@@ -1377,7 +1377,7 @@ fn parse_module(shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga:
                     BindingClass::Uav => &desc.uav,
                     _ => return None,
                 };
-                list.get(index as usize).and_then(|r| as_wgpu(r.as_ref()).ok()).and_then(|r| r.info.buffer).and_then(|b| b.format)
+                list.get(index as usize).and_then(|r| r.as_ref()).and_then(|r| as_wgpu(r.as_ref()).ok()).and_then(|r| r.info.buffer).and_then(|b| b.format)
             };
             let code = packed_vectors::rewrite(&texel_buffers::rewrite(&shader.code, format_of)?);
             std::panic::catch_unwind(|| {
@@ -1409,7 +1409,8 @@ struct Bindings {
     layouts: Vec<wgpu::BindGroupLayout>,
     slots: Vec<Vec<Slot>>,
     resources: Mutex<[Vec<Option<Arc<dyn ResourceImpl>>>; 3]>,
-    samplers: Vec<Arc<dyn SamplerImpl>>,
+    /// By slot, holes as `None`.
+    samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
     /// The current version; `bind` drops it (never changes it), the next snapshot builds a new one.
     current: Mutex<Option<Arc<WgpuBindingVersion>>>,
     push_size: u32,
@@ -1432,16 +1433,18 @@ impl Bindings {
         if desc.bindless > 0 {
             return Err(Error::Unsupported("bindless pipelines on wgpu".into()));
         }
-        let checked = |r: &Arc<dyn ResourceImpl>| -> Result<Option<Arc<dyn ResourceImpl>>> {
-            as_wgpu(r.as_ref())?;
-            Ok(Some(r.clone()))
+        let checked = |r: &Option<Arc<dyn ResourceImpl>>| -> Result<Option<Arc<dyn ResourceImpl>>> {
+            if let Some(r) = r {
+                as_wgpu(r.as_ref())?;
+            }
+            Ok(r.clone())
         };
         let resources: [Vec<Option<Arc<dyn ResourceImpl>>>; 3] = [
             desc.cbv.iter().map(checked).collect::<Result<_>>()?,
             desc.srv.iter().map(checked).collect::<Result<_>>()?,
             desc.uav.iter().map(checked).collect::<Result<_>>()?,
         ];
-        let sampler_filtering = desc.samplers.iter().any(|s| s.as_any().downcast_ref::<WgpuSampler>().is_some_and(|s| s.filtering));
+        let sampler_filtering = desc.samplers.iter().flatten().any(|s| s.as_any().downcast_ref::<WgpuSampler>().is_some_and(|s| s.filtering));
 
         let mut slots: Vec<Vec<Slot>> = (0..4).map(|_| Vec::new()).collect();
         for (module, stage) in modules.iter_mut() {
@@ -1519,6 +1522,7 @@ impl Bindings {
                         let s = self
                             .samplers
                             .get(slot.index as usize)
+                            .and_then(|s| s.as_ref())
                             .ok_or_else(|| Error::Value(format!("shader expects sampler {} but it was not supplied", slot.index)))?;
                         let s = s.as_any().downcast_ref::<WgpuSampler>().unwrap();
                         wgpu::BindingResource::Sampler(&s.sampler)

@@ -37,7 +37,8 @@ pub struct MetalRasterizer {
     rtv: Vec<Texture>,
     dsv: Option<Texture>,
     resources: Mutex<BoundSlots>,
-    samplers: Vec<Arc<dyn SamplerImpl>>,
+    /// By slot, holes as `None`.
+    samplers: Vec<Option<Arc<dyn SamplerImpl>>>,
     push_size: u32,
     wireframe: bool,
     ccw: bool,
@@ -224,6 +225,7 @@ impl MetalRasterizer {
         let mesh = matches!(geometry, GraphicsStages::Mesh(..));
         for (class, list) in lists.iter().enumerate() {
             for (i, r) in list.iter().enumerate() {
+                let Some(r) = r else { continue };
                 check_slot(class, i, r, b.bindless, mesh)?;
             }
         }
@@ -242,7 +244,7 @@ impl MetalRasterizer {
         if b.samplers.len() as u32 > slots::SAMPLER_COUNT {
             return Err(Error::Value(format!("Metal graphics pipelines take at most {} samplers", slots::SAMPLER_COUNT)));
         }
-        for s in b.samplers {
+        for s in b.samplers.iter().flatten() {
             s.as_any().downcast_ref::<MetalSampler>().ok_or_else(|| Error::Value("Expected a metal Sampler object".into()))?;
         }
 
@@ -300,8 +302,9 @@ impl MetalRasterizer {
             Some(_) => gpu.depth_state(state.depth.compare, state.depth.write)?,
             None => gpu.depth_state(CompareOp::Always, false)?,
         };
-        let slots = |list: &[Arc<dyn ResourceImpl>]| -> Vec<Option<Arc<dyn ResourceImpl>>> {
-            let mut v: Vec<_> = list.iter().cloned().map(Some).collect();
+        // Holes stay unset (fixed slots per class: nothing reads them).
+        let slots = |list: &[Option<Arc<dyn ResourceImpl>>]| -> Vec<Option<Arc<dyn ResourceImpl>>> {
+            let mut v: Vec<_> = list.to_vec();
             if v.len() < b.bindless as usize {
                 v.resize(b.bindless as usize, None);
             }
@@ -662,6 +665,7 @@ impl MetalRasterizer {
             }
         }
         for (i, s) in self.samplers.iter().enumerate() {
+            let Some(s) = s else { continue };
             let s = s.as_any().downcast_ref::<MetalSampler>().unwrap();
             unsafe {
                 if mesh {

@@ -142,13 +142,17 @@ pub struct D3d12Compute {
     pages_released: AtomicU64,
     /// The completed fence value at the last look for idle pages: one look per value.
     swept: AtomicU64,
-    push_slot: u32,
+    /// What each root parameter is.
+    params: Vec<Param>,
     push_size: u32,
     bindless: u32,
-    /// Descriptors per class in the heap (bindless: `bindless` each; otherwise the counts).
+    /// Slots per class (bindless: `bindless` each; otherwise the counts).
     counts: [u32; 3],
-    /// Buffer view kinds declared by the shader.
-    declared: Vec<(BindingClass, u32, u32, Declared)>,
+    /// What each descriptor of the resource table holds: the class of its register and the
+    /// slot it shows (`None`: a null descriptor, for a register no slot fills).
+    positions: Vec<(BindingClass, Option<u32>)>,
+    /// The buffer view kind the stage declares at each descriptor of the resource table.
+    declared: Vec<Option<Declared>>,
     /// Render and depth targets of a graphics pipeline (Rasterizer).
     graphics: Option<Graphics>,
 }
@@ -472,11 +476,11 @@ fn as_d3d12(r: &Arc<dyn ResourceImpl>) -> Result<&D3d12Resource> {
     r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))
 }
 
-fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) -> D3D12_DESCRIPTOR_RANGE1 {
+fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, base: u32, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) -> D3D12_DESCRIPTOR_RANGE1 {
     D3D12_DESCRIPTOR_RANGE1 {
         RangeType: kind,
         NumDescriptors: count,
-        BaseShaderRegister: 0,
+        BaseShaderRegister: base,
         RegisterSpace: 0,
         Flags: flags,
         OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -490,6 +494,133 @@ fn table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
             DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: ranges.len() as u32, pDescriptorRanges: ranges.as_ptr() },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// What a root parameter of a pipeline is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Param {
+    /// A descriptor table starting at this descriptor of the resource table.
+    Resources(u32),
+    /// A descriptor table starting at this sampler of the sampler heap.
+    Samplers(u32),
+    /// The push constants.
+    Push,
+}
+
+/// What a set of stages (`visibility`) reads, by register: one table of resources, one of
+/// samplers and the push constants.
+struct Segment {
+    visibility: D3D12_SHADER_VISIBILITY,
+    /// Per class (CBV, SRV, UAV), by register: the slot there (`None`: a register no slot
+    /// fills, which the stage does not read).
+    resources: [Vec<Option<u32>>; 3],
+    samplers: Vec<Option<u32>>,
+    /// The register of the push constants.
+    push: Option<u32>,
+    /// The shader (of the pipeline's) that declares the view kinds; `None`: any of them.
+    shader: Option<usize>,
+}
+
+/// The segments of a pipeline of `stages` shaders with `visibility`. Without `registers`, one
+/// segment for every stage: register `n` is slot `n`, push constants at `b<number of CBVs>`
+/// (bindless: `b<bindless>`). With them, one segment per stage, or a single one when every
+/// stage reads the same registers.
+fn segments(stages: usize, visibility: &[D3D12_SHADER_VISIBILITY], desc: &ComputeDescImpl<'_>, counts: [u32; 3]) -> Result<Vec<Segment>> {
+    let push = |register: u32| (desc.push_size > 0).then_some(register);
+    let Some(registers) = desc.registers.filter(|_| desc.bindless == 0 && desc.heap.is_none()) else {
+        return Ok(vec![Segment {
+            visibility: D3D12_SHADER_VISIBILITY_ALL,
+            resources: counts.map(|n| (0..n).map(Some).collect()),
+            samplers: (0..desc.samplers.len() as u32).map(Some).collect(),
+            push: push(counts[0]),
+            shader: None,
+        }]);
+    };
+    if registers.len() != stages || visibility.len() != stages {
+        return Err(Error::Value(format!("registers for {} stages given for a pipeline of {stages}", registers.len())));
+    }
+    let by_register = |class: BindingClass, r: &crate::backend::StageRegisters| {
+        let mut v: Vec<Option<u32>> = Vec::new();
+        for &(c, register, slot) in &r.slots {
+            if c == class {
+                if v.len() <= register as usize {
+                    v.resize(register as usize + 1, None);
+                }
+                v[register as usize] = Some(slot);
+            }
+        }
+        v
+    };
+    let mut out: Vec<Segment> = registers
+        .iter()
+        .zip(visibility)
+        .enumerate()
+        .map(|(i, (r, v))| Segment {
+            visibility: *v,
+            resources: [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav].map(|c| by_register(c, r)),
+            samplers: by_register(BindingClass::Sampler, r),
+            push: r.push.and_then(push),
+            shader: Some(i),
+        })
+        .collect();
+    let same = |a: &Segment, b: &Segment| a.resources == b.resources && a.samplers == b.samplers && a.push == b.push;
+    if out.iter().all(|s| same(s, &out[0])) {
+        out.truncate(1);
+        out[0].visibility = D3D12_SHADER_VISIBILITY_ALL;
+        out[0].shader = None;
+    }
+    Ok(out)
+}
+
+/// The root constants parameters of `segments`: one visible to every stage when every stage
+/// reading the push constants reads them at the same register and no other stage has a CBV
+/// there (root constants cost a DWORD each of the 64 a root signature has), else one per stage.
+fn push_constants(segments: &[Segment]) -> Vec<(u32, D3D12_SHADER_VISIBILITY)> {
+    let reads: Vec<(u32, D3D12_SHADER_VISIBILITY)> = segments.iter().filter_map(|s| s.push.map(|r| (r, s.visibility))).collect();
+    let Some(&(register, _)) = reads.first() else { return reads };
+    let shared = reads.iter().all(|(r, _)| *r == register) && segments.iter().all(|s| s.push.is_some() || s.resources[0].len() <= register as usize);
+    if reads.len() > 1 && shared { vec![(register, D3D12_SHADER_VISIBILITY_ALL)] } else { reads }
+}
+
+/// Root constants of `size` bytes at `b<register>`.
+fn root_constants(register: u32, size: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: 0, Num32BitValues: size.div_ceil(4) } },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// A null descriptor of `class` at `handle`: for registers nothing is bound to (the shader
+/// does not read them).
+fn null_view(logical: &Logical, class: BindingClass, handle: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let d = &logical.device;
+    unsafe {
+        match class {
+            BindingClass::Cbv => d.CreateConstantBufferView(Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: 0, SizeInBytes: 0 }), handle),
+            BindingClass::Srv => d.CreateShaderResourceView(
+                None,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                }),
+                handle,
+            ),
+            BindingClass::Uav => d.CreateUnorderedAccessView(
+                None,
+                None,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+                }),
+                handle,
+            ),
+            BindingClass::Sampler => {}
+        }
     }
 }
 
@@ -533,7 +664,7 @@ impl PipelineStream {
 
 impl D3d12Compute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
-        Self::build(logical, &[shader], desc, None, |d, root_signature| {
+        Self::build(logical, &[shader], &[D3D12_SHADER_VISIBILITY_ALL], desc, None, |d, root_signature| {
             let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.code.as_ptr() as *const _, BytecodeLength: shader.code.len() },
@@ -624,6 +755,12 @@ impl D3d12Compute {
             GraphicsStages::Vertex(vs) => vec![vs, ps],
             GraphicsStages::Mesh(amplification, ms) => amplification.into_iter().chain([ms, ps]).collect(),
         };
+        let visibility: Vec<D3D12_SHADER_VISIBILITY> = match stages {
+            GraphicsStages::Vertex(_) => vec![D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL],
+            GraphicsStages::Mesh(amplification, _) => {
+                amplification.map(|_| D3D12_SHADER_VISIBILITY_AMPLIFICATION).into_iter().chain([D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL]).collect()
+            }
+        };
         let mut blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: true.into(), RenderTarget: [Self::blend_target(&default_blend); 8] };
         for (target, b) in blend.RenderTarget.iter_mut().zip(&state.blend) {
             *target = Self::blend_target(b);
@@ -661,7 +798,7 @@ impl D3d12Compute {
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
         let target_count = rtv_formats.len() as u32;
-        Self::build(logical.clone(), &shaders, &desc.bindings, Some(graphics), move |d, root_signature| {
+        Self::build(logical.clone(), &shaders, &visibility, &desc.bindings, Some(graphics), move |d, root_signature| {
             let bytecode = |b: &ShaderBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.code.as_ptr() as *const _, BytecodeLength: b.code.len() };
             let vs = match stages {
                 GraphicsStages::Vertex(vs) => vs,
@@ -731,7 +868,7 @@ impl D3d12Compute {
     pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
         let device5 = super::raytracing::device5(&logical)?;
         let table_logical = logical.clone();
-        Self::build(logical, &[library], &desc.bindings, None, move |_, root_signature| {
+        Self::build(logical, &[library], &[D3D12_SHADER_VISIBILITY_ALL], &desc.bindings, None, move |_, root_signature| {
             let names: Vec<String> = (0..desc.hit_groups.len()).map(|i| format!("compushady_hit_group_{i}")).collect();
             let wide_names: Vec<Vec<u16>> = names.iter().map(|n| wide(n)).collect();
             let imports: Vec<[Option<Vec<u16>>; 3]> =
@@ -820,6 +957,7 @@ impl D3d12Compute {
     fn build(
         logical: Arc<Logical>,
         shaders: &[&ShaderBlob],
+        visibility: &[D3D12_SHADER_VISIBILITY],
         desc: &ComputeDescImpl<'_>,
         graphics: Option<Graphics>,
         pipeline: impl FnOnce(&ID3D12Device, &ID3D12RootSignature) -> Result<Pipeline>,
@@ -839,50 +977,81 @@ impl D3d12Compute {
         if desc.bindless > 0 && !logical.bindless {
             return Err(Error::Value("Bindless Compute pipeline is not supported".into()));
         }
-        let cbv: Vec<&D3d12Resource> = desc.cbv.iter().map(as_d3d12).collect::<Result<_>>()?;
-        for r in desc.srv.iter() {
+        let cbv: Vec<Option<&D3d12Resource>> = desc.cbv.iter().map(|r| r.as_ref().map(as_d3d12).transpose()).collect::<Result<_>>()?;
+        for r in desc.srv.iter().flatten() {
             if r.as_any().downcast_ref::<D3d12AccelerationStructure>().is_none() {
                 as_d3d12(r)?;
             }
         }
-        let uav: Vec<&D3d12Resource> = desc.uav.iter().map(as_d3d12).collect::<Result<_>>()?;
-        for r in &cbv {
+        let uav: Vec<Option<&D3d12Resource>> = desc.uav.iter().map(|r| r.as_ref().map(as_d3d12).transpose()).collect::<Result<_>>()?;
+        for r in cbv.iter().flatten() {
             if !r.is_buffer() {
                 return Err(Error::Value("CBVs must be Buffers".into()));
             }
         }
+        let samplers: Vec<Option<&D3d12Sampler>> = desc
+            .samplers
+            .iter()
+            .map(|s| s.as_ref().map(|s| s.as_any().downcast_ref::<D3d12Sampler>().ok_or_else(|| Error::Value("Expected a d3d12 Sampler object".into()))).transpose())
+            .collect::<Result<_>>()?;
 
         let counts = if desc.bindless > 0 { [desc.bindless; 3] } else { [cbv.len() as u32, desc.srv.len() as u32, uav.len() as u32] };
+        let segments = segments(shaders.len(), visibility, desc, counts)?;
         let volatile = if desc.bindless > 0 { D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE } else { D3D12_DESCRIPTOR_RANGE_FLAG_NONE };
-        let mut ranges = Vec::new();
-        for (kind, n) in [(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, counts[0]), (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, counts[1]), (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, counts[2])] {
-            if n > 0 {
-                ranges.push(range(kind, n, volatile));
+        let shader_bindings: Vec<_> = shaders.iter().map(|s| dxil_bindings(&s.code)).collect();
+        // The descriptor tables of every segment, laid out one after the other in one resource
+        // table and one sampler heap, and the root parameters reading them.
+        let mut positions: Vec<(BindingClass, Option<u32>)> = Vec::new();
+        let mut declared = Vec::new();
+        let mut sampler_positions: Vec<Option<u32>> = Vec::new();
+        let mut tables: Vec<(Vec<D3D12_DESCRIPTOR_RANGE1>, D3D12_SHADER_VISIBILITY, Param)> = Vec::new();
+        for segment in &segments {
+            let first = positions.len() as u32;
+            let mut ranges = Vec::new();
+            for (c, (class, kind)) in [(BindingClass::Cbv, D3D12_DESCRIPTOR_RANGE_TYPE_CBV), (BindingClass::Srv, D3D12_DESCRIPTOR_RANGE_TYPE_SRV), (BindingClass::Uav, D3D12_DESCRIPTOR_RANGE_TYPE_UAV)]
+                .into_iter()
+                .enumerate()
+            {
+                let registers = &segment.resources[c];
+                // One range per run of registers, leaving out the push constants' (a CBV
+                // register too): the root constants hold it.
+                let skip = if class == BindingClass::Cbv { segment.push } else { None };
+                let len = registers.len() as u32;
+                let mut start = 0;
+                while start < len {
+                    if Some(start) == skip {
+                        start += 1;
+                        continue;
+                    }
+                    let end = (start..len).find(|r| Some(*r) == skip).unwrap_or(len);
+                    ranges.push(range(kind, start, end - start, volatile));
+                    for register in start..end {
+                        positions.push((class, registers[register as usize]));
+                        // The view kind the stage declares at that register (bindless: none).
+                        let kinds = segment.shader.map_or(&shader_bindings[..], |i| &shader_bindings[i..=i]);
+                        declared.push((desc.bindless == 0).then(|| kinds.iter().flatten().find(|(c, lo, hi, _)| *c == class && register >= *lo && register <= *hi).map(|d| d.3)).flatten());
+                    }
+                    start = end;
+                }
+            }
+            if !ranges.is_empty() {
+                tables.push((ranges, segment.visibility, Param::Resources(first)));
+            }
+            if !segment.samplers.is_empty() {
+                let first = sampler_positions.len() as u32;
+                sampler_positions.extend(&segment.samplers);
+                tables.push((vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, segment.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE)], segment.visibility, Param::Samplers(first)));
             }
         }
-        let sampler_ranges: Vec<_> = if desc.samplers.is_empty() {
-            Vec::new()
-        } else {
-            vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, desc.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE)]
-        };
         let mut params = Vec::new();
-        if !ranges.is_empty() {
-            params.push(table(&ranges));
+        let mut param_kinds = Vec::new();
+        for (ranges, visibility, kind) in &tables {
+            params.push(D3D12_ROOT_PARAMETER1 { ShaderVisibility: *visibility, ..table(ranges) });
+            param_kinds.push(*kind);
         }
-        if !sampler_ranges.is_empty() {
-            params.push(table(&sampler_ranges));
-        }
-        let push_slot = params.len() as u32;
-        if desc.push_size > 0 {
-            // Root constants follow the CBVs (b<number of CBVs>), as in the legacy backend; in
-            // bindless pipelines the CBV range has `bindless` slots, so they are b<bindless>.
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: counts[0], RegisterSpace: 0, Num32BitValues: desc.push_size.div_ceil(4) },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
+        for (register, visibility) in push_constants(&segments) {
+            params.push(root_constants(register, desc.push_size, visibility));
+            param_kinds.push(Param::Push);
         }
         let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -915,24 +1084,26 @@ impl D3d12Compute {
         let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
         let root_signature: ID3D12RootSignature = unsafe { d.CreateRootSignature(0, bytes) }.map_err(hr("Unable to create Root Signature"))?;
 
-        let total: u32 = counts.iter().sum();
+        let total = positions.len() as u32;
         let staging = if total > 0 { Some(resource_heap(&logical, total, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?) } else { None };
         // On an application DescriptorHeap the first version uses that heap: a page only once
         // a bind needs one.
         let first_page = if total > 0 && global_heaps.is_none() { Some(Arc::new(TablePage::new(&logical, total, 1)?)) } else { None };
-        let samplers_heap: Option<ID3D12DescriptorHeap> = if !desc.samplers.is_empty() {
+        let samplers_heap: Option<ID3D12DescriptorHeap> = if !sampler_positions.is_empty() {
             let heap: ID3D12DescriptorHeap = unsafe {
                 d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-                    NumDescriptors: desc.samplers.len() as u32,
+                    NumDescriptors: sampler_positions.len() as u32,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
             }
             .map_err(hr("Unable to create Sampler Descriptor Heap"))?;
             let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-            for (i, s) in desc.samplers.iter().enumerate() {
-                let s = s.as_any().downcast_ref::<D3d12Sampler>().ok_or_else(|| Error::Value("Expected a d3d12 Sampler object".into()))?;
+            // A register no sampler fills (nothing reads it) gets a default sampler.
+            let fallback = D3d12Sampler::new(&crate::SamplerDesc::default());
+            for (i, slot) in sampler_positions.iter().enumerate() {
+                let s = slot.and_then(|s| samplers.get(s as usize).copied().flatten()).unwrap_or(&fallback);
                 let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * logical.sampler_increment as usize };
                 unsafe { d.CreateSampler(&s.desc, handle) };
             }
@@ -970,21 +1141,35 @@ impl D3d12Compute {
             pages_released: AtomicU64::new(0),
             swept: AtomicU64::new(0),
             pages: Mutex::new(first_page.into_iter().filter(|_| desc.bindless == 0).collect()),
-            push_slot,
+            params: param_kinds,
             push_size: desc.push_size,
             bindless: desc.bindless,
             counts,
-            declared: shaders.iter().flat_map(|s| dxil_bindings(&s.code)).collect(),
+            positions,
+            declared,
             graphics,
         };
+        // Null descriptors first: registers no slot fills, and holes.
+        for (i, (class, _)) in compute.positions.iter().enumerate() {
+            compute.write_slot(i as u32, |handle| {
+                null_view(&compute.logical, *class, handle);
+                Ok(())
+            })?;
+        }
         for (i, r) in cbv.iter().enumerate() {
-            compute.write_view(BindingClass::Cbv, i as u32, r)?;
+            if let Some(r) = r {
+                compute.write_view(BindingClass::Cbv, i as u32, r)?;
+            }
         }
         for (i, r) in desc.srv.iter().enumerate() {
-            compute.write_any(BindingClass::Srv, i as u32, r)?;
+            if let Some(r) = r {
+                compute.write_any(BindingClass::Srv, i as u32, r)?;
+            }
         }
         for (i, r) in uav.iter().enumerate() {
-            compute.write_view(BindingClass::Uav, i as u32, r)?;
+            if let Some(r) = r {
+                compute.write_view(BindingClass::Uav, i as u32, r)?;
+            }
         }
         Ok(compute)
     }
@@ -999,7 +1184,7 @@ impl D3d12Compute {
         std::sync::atomic::fence(Ordering::Acquire);
         if held || current.busy() {
             let Some(staging) = &self.staging else { return Err(Error::Value("this pipeline has no bindings to change".into())) };
-            let total: u32 = self.counts.iter().sum();
+            let total = self.positions.len() as u32;
             let (page, slot) = self.free_table(total)?;
             let offset = page.offset(slot);
             let heap = page.heap().clone();
@@ -1086,34 +1271,36 @@ impl D3d12Compute {
         if class != BindingClass::Srv {
             return Err(Error::Value("acceleration structures can only be bound as SRVs".into()));
         }
-        if index >= self.counts[1] {
-            return Err(Error::Value(format!("Invalid bind index {index} (max: {})", self.counts[1] as i64 - 1)));
+        for position in self.positions_of(class, index)? {
+            self.write_slot(position, |handle| {
+                create_accel_view(&self.logical, accel, handle);
+                Ok(())
+            })?;
         }
-        self.write_slot(self.counts[0] + index, |handle| {
-            create_accel_view(&self.logical, accel, handle);
-            Ok(())
-        })
+        Ok(())
     }
 
     fn write_view(&self, class: BindingClass, index: u32, r: &D3d12Resource) -> Result<()> {
-        let (slot, offset) = match class {
-            BindingClass::Cbv => (0, 0),
-            BindingClass::Srv => (1, self.counts[0]),
-            BindingClass::Uav => (2, self.counts[0] + self.counts[1]),
-            BindingClass::Sampler => return Err(Error::Value("samplers cannot be rebound".into())),
-        };
-        if index >= self.counts[slot] {
-            return Err(Error::Value(format!("Invalid bind index {index} (max: {})", self.counts[slot] as i64 - 1)));
+        for position in self.positions_of(class, index)? {
+            let declared = self.declared[position as usize];
+            self.write_slot(position, |handle| create_view(&self.logical, class, r, declared, handle))?;
         }
-        let declared = self.declared_kind(class, index);
-        self.write_slot(offset + index, |handle| create_view(&self.logical, class, r, declared, handle))
+        Ok(())
     }
 
-    fn declared_kind(&self, class: BindingClass, index: u32) -> Option<Declared> {
-        if self.bindless > 0 {
-            return None;
+    /// The descriptors of the resource table showing slot `index` of `class`: none when no
+    /// stage reads it, several when stages read it at different registers.
+    fn positions_of(&self, class: BindingClass, index: u32) -> Result<Vec<u32>> {
+        let count = match class {
+            BindingClass::Cbv => self.counts[0],
+            BindingClass::Srv => self.counts[1],
+            BindingClass::Uav => self.counts[2],
+            BindingClass::Sampler => return Err(Error::Value("samplers cannot be rebound".into())),
+        };
+        if index >= count {
+            return Err(Error::Value(format!("Invalid bind index {index} (max: {})", count as i64 - 1)));
         }
-        self.declared.iter().find(|(c, lo, hi, _)| *c == class && index >= *lo && index <= *hi).map(|d| d.3)
+        Ok(self.positions.iter().enumerate().filter(|(_, (c, s))| *c == class && *s == Some(index)).map(|(i, _)| i as u32).collect())
     }
 
     /// Recorded with `version`, this pipeline reaches resources the tracker cannot see: an
@@ -1192,18 +1379,31 @@ impl D3d12Compute {
             if set_tables {
                 bound.tables[kind] = tables_key;
             }
-            let tables = || addresses.into_iter().flatten().map(|ptr| D3D12_GPU_DESCRIPTOR_HANDLE { ptr }).enumerate();
+            let increments = [self.logical.cbv_srv_uav_increment as u64, self.logical.sampler_increment as u64];
+            let tables = || {
+                self.params.iter().enumerate().filter_map(move |(i, p)| {
+                    let (heap, first) = match *p {
+                        Param::Resources(first) => (0, first),
+                        Param::Samplers(first) => (1, first),
+                        Param::Push => return None,
+                    };
+                    addresses[heap].map(|base| (i as u32, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base + first as u64 * increments[heap] }))
+                })
+            };
+            let push_params = || self.params.iter().enumerate().filter(|(_, p)| **p == Param::Push).map(|(i, _)| i as u32);
             if let Some(g) = &self.graphics {
                 if new_root {
                     list.SetGraphicsRootSignature(&self.root_signature);
                 }
                 if set_tables {
                     for (param, table) in tables() {
-                        list.SetGraphicsRootDescriptorTable(param as u32, table);
+                        list.SetGraphicsRootDescriptorTable(param, table);
                     }
                 }
                 if !push.is_empty() {
-                    list.SetGraphicsRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                    for param in push_params() {
+                        list.SetGraphicsRoot32BitConstants(param, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                    }
                 }
                 if !in_pass {
                     let rtvs = g.rtv_handles(&self.logical);
@@ -1221,11 +1421,13 @@ impl D3d12Compute {
                 }
                 if set_tables {
                     for (param, table) in tables() {
-                        list.SetComputeRootDescriptorTable(param as u32, table);
+                        list.SetComputeRootDescriptorTable(param, table);
                     }
                 }
                 if !push.is_empty() {
-                    list.SetComputeRoot32BitConstants(self.push_slot, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                    for param in push_params() {
+                        list.SetComputeRoot32BitConstants(param, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                    }
                 }
             }
         }

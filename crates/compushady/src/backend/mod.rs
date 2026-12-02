@@ -700,11 +700,28 @@ pub trait SamplerImpl: Any + Send + Sync {
     fn set_label(&self, _label: &str) {}
 }
 
+/// Where one stage of a D3D12 pipeline reads compushady's slots. DXIL numbers the registers of
+/// each stage over the resources that stage reads only, in declaration order, while
+/// compushady's slots (and SPIR-V's bindings) count every declared resource.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageRegisters {
+    /// `(class, register, slot)`: DXIL register `register` of `class` reads slot `slot`.
+    pub slots: Vec<(BindingClass, u32, u32)>,
+    /// The CBV register the stage reads the push constants at, when it reads them.
+    pub push: Option<u32>,
+}
+
+/// The resources and samplers of a pipeline by slot. `None` is a hole: a slot no resource of
+/// the shader has (the compiler dropped an unused one), which the shader never reads.
 pub struct ComputeDescImpl<'a> {
-    pub cbv: &'a [Arc<dyn ResourceImpl>],
-    pub srv: &'a [Arc<dyn ResourceImpl>],
-    pub uav: &'a [Arc<dyn ResourceImpl>],
-    pub samplers: &'a [Arc<dyn SamplerImpl>],
+    pub cbv: &'a [Option<Arc<dyn ResourceImpl>>],
+    pub srv: &'a [Option<Arc<dyn ResourceImpl>>],
+    pub uav: &'a [Option<Arc<dyn ResourceImpl>>],
+    pub samplers: &'a [Option<Arc<dyn SamplerImpl>>],
+    /// D3D12, HLSL shaders: per stage (in the order the backend gets them), the slot each DXIL
+    /// register reads. `None`: register `n` reads slot `n` and the push constants are at
+    /// `b<number of CBVs>`.
+    pub registers: Option<&'a [StageRegisters]>,
     pub push_size: u32,
     /// Number of bindless slots per class (0 = classic binding).
     pub bindless: u32,

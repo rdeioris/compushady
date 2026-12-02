@@ -40,6 +40,7 @@ pub(crate) use diagnostics::naga_diagnostic;
 mod options;
 pub use options::{CompileOptions, IncludeDir, IncludeMap, IncludeResolver, Optimization, SpirvEnv};
 pub use reflect::{Reflection, ResolvedBindings, ShaderBinding, reflect_spirv};
+pub(crate) use reflect::spirv_push_constant;
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
@@ -148,6 +149,12 @@ pub trait ShaderSource {
     fn blob_for(&self, target: ShaderBinaryType) -> Result<Arc<ShaderBlob>>;
     /// The resources by name, for named bindings.
     fn reflection(&self) -> Result<Arc<Reflection>>;
+    /// The SPIR-V of an HLSL source, `None` for anything else: D3D12 pipelines map its slots to
+    /// the registers of the DXIL.
+    #[doc(hidden)]
+    fn hlsl_spirv(&self) -> Option<Result<Arc<ShaderBlob>>> {
+        None
+    }
 }
 
 impl ShaderSource for Shader {
@@ -156,6 +163,9 @@ impl ShaderSource for Shader {
     }
     fn reflection(&self) -> Result<Arc<Reflection>> {
         self.reflect()
+    }
+    fn hlsl_spirv(&self) -> Option<Result<Arc<ShaderBlob>>> {
+        matches!(*self.source, Source::Hlsl { .. }).then(|| self.compile(ShaderBinaryType::Spirv))
     }
 }
 
