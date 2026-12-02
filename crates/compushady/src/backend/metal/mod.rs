@@ -324,7 +324,11 @@ impl Gpu {
         if let Some(c) = self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, cb_done) {
             return Ok(c);
         }
+        // The slot must stay tracked: Metal then orders the patch kernel's write before both the
+        // constant read and the indirect fetch in the same encoder. An untracked slot would need a
+        // new encoder for the fetch (a memory barrier orders shader accesses only).
         let b = self.device.newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModeShared).ok_or_else(|| Error::Backend("unable to create a dispatch_rays_indirect patch buffer".into()))?;
+        debug_assert_eq!(b.hazardTrackingMode(), MTLHazardTrackingMode::Tracked);
         b.setLabel(Some(&objc2_foundation::NSString::from_str(crate::scratch::PATCH_LABEL)));
         Ok(b)
     }
