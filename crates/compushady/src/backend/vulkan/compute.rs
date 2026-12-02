@@ -1138,6 +1138,17 @@ impl VulkanCompute {
         Ok(())
     }
 
+    /// `vkCmdTraceRaysIndirectKHR` over the pipeline's shader binding table, reading width,
+    /// height and depth at `args`' device address plus `offset` (a multiple of 4, as Vulkan needs).
+    pub(crate) fn record_dispatch_rays_indirect(&self, d: &ash::Device, cmd: vk::CommandBuffer, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()> {
+        let sbt = self.sbt.as_ref().ok_or_else(|| Error::Value("not a ray tracing pipeline".into()))?;
+        let rt = self.logical.rt_pipeline.as_ref().ok_or_else(|| Error::Unsupported("ray tracing pipelines on this vulkan device".into()))?;
+        let r = args.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("indirect arguments must be in a vulkan Buffer".into()))?;
+        let address = r.device_address()? + offset;
+        self.record_into(d, cmd, push, |_, cmd| unsafe { rt.cmd_trace_rays_indirect(cmd, &sbt.raygen, &sbt.miss, &sbt.hit, &sbt.callable, address) });
+        Ok(())
+    }
+
     /// Record `f` in the pass the command list has open (`in_pass`), or else in a pass of its
     /// own on the pipeline's baked targets (loading and storing them; without dynamic
     /// rendering, on the cached render pass and framebuffer, see `render_pass::begin_fallback`).
