@@ -1047,7 +1047,7 @@ void main(uint3 id : SV_DispatchThreadID) { InterlockedMin(buf[id.x % 16], id.x)
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) { InterlockedMin(tex[uint2(id.x % 16, 0)], value_of(id.x)); }
 ";
-    #[cfg(feature = "dxc")]
+    #[cfg(all(windows, feature = "d3d12", feature = "dxc"))]
     const TYPED: &str = "RWBuffer<uint64_t> tb : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) { InterlockedMin(tb[id.x % 16], value_of(id.x)); }
