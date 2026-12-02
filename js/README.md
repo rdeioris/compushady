@@ -92,15 +92,17 @@ await list.submit();
   stored for compushady's own errors and reports.
 - `pushGroup(name)`, `popGroup()` and `marker(name)` record debug groups and markers. Groups must
   close in the list that opens them: `submit()` rejects with an error naming the open groups.
-- Timestamps: `device.createTimestamps(count)`, `list.writeTimestamp(queries, index)`,
-  `list.resolveTimestamps(queries, [start, stop], buffer, offset)` (u64 ticks) and
+- Timestamps: `device.createTimestamps(count)` (a `compushady.Timestamps`),
+  `list.writeTimestamp(queries, index)`, `list.resolveTimestamps(queries, [start, stop], buffer,
+  offset)` (slots `start` up to, not including, `stop`, as u64 ticks) and
   `device.timestampPeriodNs`. Browsers have no timestamps inside encoders: `device.hasTimestamps`
   is false and `createTimestamps` throws an Unsupported error. They work on native wgpu (Rust and
   Python) where the adapter has them.
 - A lost device throws `compushady.DeviceLost` (an `Error` with `reason` and `report`) from every
-  later call, and `device.isLost` is true. A browser has no `COMPUSHADY_BREADCRUMBS`, so
-  `await compushady.requestDevice({ breadcrumbs: true })` makes a new device (not the current one)
-  whose losses carry a `report`: `{list, openGroups, lastCompleted, faultAddress, faultResources,
+  later call, and `device.isLost` is true. A browser has no `COMPUSHADY_BREADCRUMBS`: pass
+  `breadcrumbs: true` to the first `await compushady.init({ breadcrumbs: true })` for the current
+  device, or call `await compushady.requestDevice({ breadcrumbs: true })` for a new device (not
+  made current; `setCurrentDevice` makes it so). Their losses carry a `report`: `{list, openGroups, lastCompleted, faultAddress, faultResources,
   details}`, with the label of the list that was running. Without breadcrumbs `report` is `null`.
 
 ## Building

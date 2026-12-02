@@ -310,7 +310,9 @@ println!("shadows: {} ms", (t[1] - t[0]) as f64 * device.timestamp_period_ns() /
   write it before the work you measure. Resolved ticks arrive when the list completes, so on
   Metal the destination can't be used again later in the same list (`Error::Value`). A Metal
   device has 16384 samples, handed to lists 64 at a time; when they run out, `write_timestamp`
-  returns `Error::Value` and the list stays usable.
+  returns `Error::Value` and the list stays usable. The ticks are resolved by a second command
+  buffer that starts once the list's own has completed: on Metal a profiled list idles the GPU
+  for one CPU round trip after it.
 * wgpu caps a `TimestampQueries` at 4096 slots.
 
 **Labels.** `set_label` names resources, `Compute`, `Rasterizer`, `RayTracer`, `Blas`, `Sampler`,
@@ -322,7 +324,8 @@ have no settable label, so there the label is only stored.
 **Debug groups.** `push_group(name)`, `pop_group()` and `marker(name)` show up in capture tools
 and in Vulkan validation messages (`[groups: frame > shadows]`). Groups nest and must close in the
 list that opens them: `submit` returns `Error::Value` naming the groups left open, and
-`pop_group` with none open is an `Error::Value`. Groups may open inside a render pass, and must
+`pop_group` with none open is an `Error::Value`. Capture tools get the whole name; reports keep
+its first 64 bytes. Groups may open inside a render pass, and must
 then close inside it. One-shot calls (`dispatch`, `draw`, ...) record no groups. On Metal, a
 group boundary outside a render pass ends the current encoder.
 
@@ -345,8 +348,10 @@ off by default and cost a few percent of GPU time on group-heavy frames.
 | Metal | groups from each encoder's execution status (a fault is attributed to the groups open at its encoder's start); no address |
 | wgpu | the list's label only |
 
-The list is picked from the group numbers the GPU reached, which compushady takes as lists are
-recorded: it is exact when lists are recorded in the order they are submitted. On Linux RADV
+D3D12 (DRED), Metal (the failed command buffer) and Vulkan with `VK_AMD_buffer_marker` (the
+earliest submitted list short of its end marker) name the list itself. Elsewhere it is picked
+from the group numbers the GPU reached, which compushady takes as lists are recorded: it is exact
+when lists are recorded in the order they are submitted. On Linux RADV
 without breadcrumbs, a GPU hang may show up only at the next submit, and host-visible results
 read in between are invalid; with breadcrumbs the hung list's own wait reports it.
 
@@ -358,19 +363,19 @@ new `breadcrumbs` field, so full literals such as `BackendOptions { debug: true 
 The other front ends have the same features:
 * **Python:** `Device.create_timestamps(count)`, `Device.timestamp_period_ns`,
   `Device.has_timestamps`, `CommandList.write_timestamp`, `resolve_timestamps`, `push_group`,
-  `pop_group`, `marker`, `set_label` on resources, pipelines, samplers, heaps, descriptor heaps
-  and command lists, `Resource.label`, `compushady.DeviceLost` (`.reason`,
+  `pop_group`, `marker`, `set_label` on resources, pipelines, `BLAS`, samplers, heaps,
+  descriptor heaps and command lists, `Resource.label`, `compushady.DeviceLost` (`.reason`,
   `.report` as a dict) and `compushady.config.set_breadcrumbs(True)`.
 * **C:** `compushady_device_create_timestamps`, `compushady_device_has_timestamps`,
   `compushady_device_timestamp_period_ns`, `compushady_command_list_write_timestamp`,
   `compushady_command_list_resolve_timestamps`, `compushady_command_list_push_group`, `_pop_group`
-  and `_marker`, `compushady_{resource,compute,rasterizer,raytracer,sampler,heap,descriptor_heap,command_list}_set_label`,
+  and `_marker`, `compushady_{resource,compute,rasterizer,raytracer,blas,sampler,heap,descriptor_heap,command_list}_set_label`,
   `compushady_resource_label`, `compushady_device_is_lost`, the error code
   `COMPUSHADY_ERROR_DEVICE_LOST` (13), `compushady_last_device_lost_report` and
   `compushady_set_breadcrumbs`.
 * **JavaScript:** `device.createTimestamps(count)`, `timestampPeriodNs`, `hasTimestamps`,
   `isLost`, `writeTimestamp`, `resolveTimestamps`, `pushGroup`, `popGroup`, `marker`, `setLabel`
-  (resources, pipelines, samplers, command lists), `DeviceLost` and
+  (resources, pipelines, samplers, command lists), `DeviceLost`, `init({ breadcrumbs: true })` and
   `requestDevice({ breadcrumbs: true })`.
 
 ## Shaders

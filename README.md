@@ -888,7 +888,7 @@ print("shadows:", (t[1] - t[0]) * device.timestamp_period_ns / 1e6, "ms")
   has timestamps inside encoders (not over Metal).
 * `CommandList.write_timestamp(queries, index)` records the time when the work recorded before
   it has finished. `resolve_timestamps(queries, range, buffer, offset=0)` writes the slots in
-  `range` (a `range` or a `(start, stop)` tuple) as little-endian uint64 ticks into a
+  `range` (a `range` or a `(start, stop)` pair) as little-endian uint64 ticks into a
   `HEAP_DEFAULT` or `HEAP_READBACK` buffer, at an offset that is a multiple of 8.
   `Device.timestamp_period_ns` converts ticks to nanoseconds. A slot that was never written
   resolves to 0.
@@ -897,16 +897,20 @@ print("shadows:", (t[1] - t[0]) * device.timestamp_period_ns / 1e6, "ms")
 * Apple silicon samples only at encoder boundaries, so on Metal a `write_timestamp` ends the
   current encoder, and a list's first timestamp follows only the encoder open when it is
   written: write it before the work you measure. On Metal the ticks arrive when the list
-  completes, so the destination buffer can't be used again later in the same list.
+  completes, so the destination buffer can't be used again later in the same list. The ticks
+  are resolved by a second command buffer that starts once the list's own has completed, so
+  after each list with timestamps the GPU idles for one CPU round trip.
 * wgpu caps `create_timestamps` at 4096 slots.
 
 **Labels.** `set_label(name)` names buffers, textures, pipelines (`Compute`, `Rasterizer`,
 `RayTracer`), samplers, heaps, descriptor heaps and command lists for capture tools (PIX,
-RenderDoc, Xcode), validation messages and device-lost reports. `Resource.label` returns what
-was set (or None) on every backend. wgpu, and Metal pipelines and samplers, only store the
-label.
+RenderDoc, Xcode), validation messages and device-lost reports; `BLAS.set_label` names a
+bottom level acceleration structure. `Resource.label` returns what was set (or None) on every
+backend. wgpu, and Metal pipelines, samplers and descriptor heaps, only store the label. A label
+is a str without NUL characters.
 
 **Debug groups.** `push_group(name)`, `pop_group()` and `marker(name)` show up in capture tools.
+Capture tools get the whole name; device-lost reports keep its first 64 bytes.
 Groups nest and must close in the list that opens them: `submit()` raises `ValueError` naming the
 groups left open, and `pop_group()` with none open raises `ValueError`. A group opened inside a
 render pass must close inside it.
@@ -917,8 +921,8 @@ later call on the device or its objects raises it again, and `Device.is_lost` is
 new device to carry on. `DeviceLost` replaces the plain `Exception` raised on device loss before;
 it subclasses `Exception`, so broad handlers still catch it.
 
-**Breadcrumbs.** `compushady.config.set_breadcrumbs(True)`, called before the first device or
-resource is created, or `COMPUSHADY_BREADCRUMBS=1` in the environment (which wins), makes
+**Breadcrumbs.** `compushady.config.set_breadcrumbs(True)`, called before the first backend use
+(`get_backend()`, `get_discovered_devices()`, `get_current_device()`, or creating any object), or `COMPUSHADY_BREADCRUMBS=1` in the environment (which wins), makes
 `DeviceLost.report` a dict:
 
 * `list`: the label of the command list the GPU was running ("" when unknown)
@@ -939,7 +943,7 @@ Rust (`Device::create_timestamps`, `CommandList::write_timestamp`, `push_group`,
 `compushady_command_list_write_timestamp`, `compushady_command_list_push_group`,
 `compushady_*_set_label`, `COMPUSHADY_ERROR_DEVICE_LOST`, `compushady_last_device_lost_report`,
 `compushady_set_breadcrumbs`) and JavaScript (`createTimestamps`, `writeTimestamp`, `pushGroup`,
-`setLabel`, `DeviceLost`, `requestDevice({ breadcrumbs: true })`) have the same features. In
+`setLabel`, `DeviceLost`, `init({ breadcrumbs: true })`, `requestDevice({ breadcrumbs: true })`) have the same features. In
 browsers WebGPU has no timestamps inside encoders, so `hasTimestamps` is false there.
 
 ### compushady.Swapchain
