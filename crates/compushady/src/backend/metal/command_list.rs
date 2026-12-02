@@ -669,6 +669,10 @@ impl CommandListImpl for MetalCommandList {
     fn debug_encoder_count(&self) -> usize {
         self.encoders
     }
+
+    fn debug_encoder_numbers(&self) -> Vec<(u32, u32)> {
+        self.seqs.clone()
+    }
 }
 
 impl MetalCommandList {

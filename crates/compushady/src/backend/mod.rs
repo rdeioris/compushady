@@ -452,6 +452,11 @@ pub trait CommandListImpl: Send {
     fn debug_encoder_count(&self) -> usize {
         0
     }
+    /// The group event numbers recorded at each Metal encoder's open and close so far (tests,
+    /// with breadcrumbs); empty elsewhere.
+    fn debug_encoder_numbers(&self) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
 }
 
 /// A backend's timestamp slots.

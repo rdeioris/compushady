@@ -134,6 +134,40 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
     }
 }
 
+/// Metal records the group event numbers at each encoder's open and close, one entry per encoder
+/// (review I-4): a carrier encoder of two timestamps has its own entry inside a group, a marker
+/// between encoders goes to the next one, and one inside an encoder to its close.
+#[test]
+fn metal_numbers_every_encoder() {
+    for device in breadcrumb_devices() {
+        if device.backend() != BackendKind::Metal {
+            println!("skipped: {:?} (Metal only)", device.backend());
+            continue;
+        }
+        let Some((c, _data)) = long_compute(&device, 4) else { return };
+        let q = device.create_timestamps(4).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.push_group("outer");
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        // Nothing between the two timestamps: a carrier blit takes them.
+        list.write_timestamp(&q, 0).unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        list.marker("between");
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.marker("inside");
+        list.pop_group().unwrap();
+        let n = list.debug_encoder_numbers();
+        assert_eq!(n.len(), list.debug_encoder_count(), "{n:?}");
+        assert_eq!(n.len(), 3, "{n:?}");
+        // Numbers are device-wide: relative to the push.
+        let a = n[0].0;
+        assert!(a > 0, "{n:?}");
+        assert_eq!(n, [(a, a), (a, a), (a + 1, a + 2)]);
+        device.submit(list).unwrap().wait().unwrap();
+        clean(&device);
+    }
+}
+
 /// With VK_AMD_buffer_marker the marker buffer can be read on a live device (Q20): after a list
 /// completes, its last event is reached.
 #[test]

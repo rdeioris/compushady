@@ -25,6 +25,10 @@ pub struct DeviceLostReport {
     /// failed.
     pub list: String,
     /// The debug groups the GPU had entered in that list and not left, outermost first.
+    ///
+    /// On Metal the GPU reports encoders, not groups: a fault inside an encoder is attributed to
+    /// the groups open at that encoder's start: a group pushed inside a render pass's encoder is
+    /// not seen.
     pub open_groups: Vec<String>,
     /// The last group or marker the GPU completed in that list.
     pub last_completed: Option<String>,

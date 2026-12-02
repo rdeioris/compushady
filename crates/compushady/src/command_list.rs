@@ -571,6 +571,13 @@ impl CommandList {
         self.inner.debug_encoder_count()
     }
 
+    /// The last group event number at each Metal encoder's open and close so far, one entry per
+    /// encoder (tests); empty elsewhere.
+    #[doc(hidden)]
+    pub fn debug_encoder_numbers(&self) -> Vec<(u32, u32)> {
+        self.inner.debug_encoder_numbers()
+    }
+
     /// Record a timestamp in slot `index`: when the work recorded before it has finished (and
     /// the work after it may start). Not inside a render pass. compushady adds no barrier for
     /// it; use them in pairs around passes (spec §3.1 "Precision"). On Metal, a list's first
