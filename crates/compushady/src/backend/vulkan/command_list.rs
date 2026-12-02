@@ -397,6 +397,11 @@ impl CommandListImpl for VulkanCommandList {
                 self.bind(c, cmd, bindings)?;
                 c.record_dispatch_rays(d, cmd, size, push)?;
             }
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push } => {
+                let c = pipeline(p.as_ref() as &dyn Any)?;
+                self.bind(c, cmd, bindings)?;
+                c.record_dispatch_rays_indirect(d, cmd, args, offset, push)?;
+            }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings)?;

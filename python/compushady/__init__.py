@@ -76,6 +76,7 @@ LOAD, DONT_CARE = "load", "dont_care"
 # _native._INDEX_CODE maps them to the C API's own codes (0 U32, 1 U16, 2 none).
 INDEX_U16, INDEX_U32 = 0, 1
 DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
+DISPATCH_RAYS_ARGS_SIZE = 12
 
 
 class UnknownBackend(Exception):
@@ -1381,6 +1382,19 @@ class RayTracer(_NamedBind):
     async def dispatch_rays_async(self, x, y, z, push=None):
         await self.dispatch_rays_submit(x, y, z, push)
 
+    def dispatch_rays_indirect(self, indirect_buffer, offset=0, push=None):
+        """Like ``dispatch_rays``, with width, height and depth (3 uint32,
+        ``DISPATCH_RAYS_ARGS_SIZE`` bytes) read from ``indirect_buffer`` at ``offset`` (a
+        multiple of 4; a default or upload buffer, not sparse) when the GPU runs it."""
+        self.handle.dispatch_rays_indirect(indirect_buffer.handle, offset, push if push is not None else b"")
+
+    def dispatch_rays_indirect_submit(self, indirect_buffer, offset=0, push=None):
+        """Queue ``dispatch_rays_indirect`` without waiting; returns a ``Fence``."""
+        return self.handle.dispatch_rays_indirect_submit(indirect_buffer.handle, offset, push if push is not None else b"")
+
+    async def dispatch_rays_indirect_async(self, indirect_buffer, offset=0, push=None):
+        await self.dispatch_rays_indirect_submit(indirect_buffer, offset, push)
+
     def bind_cbv(self, index, cbv):
         self.handle.bind_cbv(index, cbv.handle)
 
@@ -1454,6 +1468,9 @@ class CommandList:
 
     def dispatch_rays(self, raytracer, x, y, z, push=None):
         self.handle.dispatch_rays(raytracer.handle, x, y, z, push if push is not None else b"")
+
+    def dispatch_rays_indirect(self, raytracer, indirect_buffer, offset=0, push=None):
+        self.handle.dispatch_rays_indirect(raytracer.handle, indirect_buffer.handle, offset, push if push is not None else b"")
 
     def draw(self, rasterizer, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
         """Record a draw with ``rasterizer`` (see ``Rasterizer.draw``: on D3D12 ``SV_VertexID``

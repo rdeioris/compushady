@@ -318,13 +318,41 @@ pub(crate) struct Bound {
 enum Pipeline {
     State(ID3D12PipelineState),
     /// A ray tracing state object and its shader table (upload heap): the ray generation
-    /// record, the miss records and the hit group records, at these offsets.
-    RayTracing { state: ID3D12StateObject, table: ID3D12Resource, miss: (u64, u64), hit: (u64, u64), callable: (u64, u64) },
+    /// record, the miss records and the hit group records, at these offsets, and at `template`
+    /// a `D3D12_DISPATCH_RAYS_DESC` of these tables with sizes 0 (dispatch_rays_indirect).
+    RayTracing { state: ID3D12StateObject, table: ID3D12Resource, miss: (u64, u64), hit: (u64, u64), callable: (u64, u64), template: u64 },
 }
 
 /// Shader table layout: records of one shader identifier, tables aligned to 64 bytes.
 const RECORD: u64 = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES as u64;
 const TABLE_ALIGNMENT: u64 = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT as u64;
+
+/// `D3D12_DISPATCH_RAYS_DESC`: its size, the bytes of its four table ranges (width, height and
+/// depth follow), and the region of the shader-table resource holding a template of it.
+pub(crate) const RAYS_DESC_BYTES: u64 = 104;
+pub(crate) const RAYS_TABLES_BYTES: u64 = 88;
+const RAYS_TEMPLATE_BYTES: u64 = 128;
+const _: () = assert!(std::mem::size_of::<D3D12_DISPATCH_RAYS_DESC>() as u64 == RAYS_DESC_BYTES);
+const _: () = assert!(std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, Width) as u64 == RAYS_TABLES_BYTES);
+
+/// The `DispatchRays` arguments of a shader table at GPU address `base` (ray generation record at
+/// 0, then the `(offset, size)` of the miss, hit group and callable tables) for a `size` grid.
+fn rays_desc(base: u64, miss: (u64, u64), hit: (u64, u64), callable: (u64, u64), [x, y, z]: [u32; 3]) -> D3D12_DISPATCH_RAYS_DESC {
+    let range = |(offset, size): (u64, u64)| D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
+        StartAddress: if size > 0 { base + offset } else { 0 },
+        SizeInBytes: size,
+        StrideInBytes: RECORD,
+    };
+    D3D12_DISPATCH_RAYS_DESC {
+        RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: base, SizeInBytes: RECORD },
+        MissShaderTable: range(miss),
+        HitGroupTable: range(hit),
+        CallableShaderTable: range(callable),
+        Width: x,
+        Height: y,
+        Depth: z,
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -771,16 +799,21 @@ impl D3d12Compute {
             for (i, c) in desc.callable.iter().enumerate() {
                 records.push((callable_offset + RECORD * i as u64, identifier(c)?));
             }
-            let table = super::raytracing::buffer(&table_logical, callable_offset + callable_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            // After the tables, the dispatch_rays_indirect template (spec 2026-12-02 §4.1): fixed
+            // for the table's lifetime, so each indirect dispatch copies its first 88 bytes.
+            let template = (callable_offset + callable_size).next_multiple_of(TABLE_ALIGNMENT);
+            let table = super::raytracing::buffer(&table_logical, template + RAYS_TEMPLATE_BYTES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let desc = rays_desc(unsafe { table.GetGPUVirtualAddress() }, (miss_offset, miss_size), (hit_offset, hit_size), (callable_offset, callable_size), [0, 0, 0]);
             unsafe {
                 let mut mapped = std::ptr::null_mut();
                 table.Map(0, None, Some(&mut mapped)).map_err(hr("Unable to map the shader table"))?;
                 for (offset, id) in records {
                     std::ptr::copy_nonoverlapping(id, (mapped as *mut u8).add(offset as usize), RECORD as usize);
                 }
+                std::ptr::copy_nonoverlapping(&desc as *const D3D12_DISPATCH_RAYS_DESC as *const u8, (mapped as *mut u8).add(template as usize), RAYS_DESC_BYTES as usize);
                 table.Unmap(0, None);
             }
-            Ok(Pipeline::RayTracing { state, table, miss: (miss_offset, miss_size), hit: (hit_offset, hit_size), callable: (callable_offset, callable_size) })
+            Ok(Pipeline::RayTracing { state, table, miss: (miss_offset, miss_size), hit: (hit_offset, hit_size), callable: (callable_offset, callable_size), template })
         })
     }
 
@@ -1217,25 +1250,19 @@ impl D3d12Compute {
     }
 
     /// The `DispatchRays` arguments of a ray tracing pipeline for an `size` grid.
-    pub(crate) fn dispatch_rays_desc(&self, [x, y, z]: [u32; 3]) -> Result<D3D12_DISPATCH_RAYS_DESC> {
+    pub(crate) fn dispatch_rays_desc(&self, size: [u32; 3]) -> Result<D3D12_DISPATCH_RAYS_DESC> {
         let Pipeline::RayTracing { table, miss, hit, callable, .. } = &self.pipeline else {
             return Err(Error::Value("dispatch_rays needs a RayTracer".into()));
         };
-        let base = unsafe { table.GetGPUVirtualAddress() };
-        let range = |(offset, size): (u64, u64)| D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE {
-            StartAddress: if size > 0 { base + offset } else { 0 },
-            SizeInBytes: size,
-            StrideInBytes: RECORD,
+        Ok(rays_desc(unsafe { table.GetGPUVirtualAddress() }, *miss, *hit, *callable, size))
+    }
+
+    /// The shader table and the offset of its `D3D12_DISPATCH_RAYS_DESC` template.
+    pub(crate) fn rays_template(&self) -> Result<(ID3D12Resource, u64)> {
+        let Pipeline::RayTracing { table, template, .. } = &self.pipeline else {
+            return Err(Error::Value("dispatch_rays_indirect needs a RayTracer".into()));
         };
-        Ok(D3D12_DISPATCH_RAYS_DESC {
-            RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE { StartAddress: base, SizeInBytes: RECORD },
-            MissShaderTable: range(*miss),
-            HitGroupTable: range(*hit),
-            CallableShaderTable: range(*callable),
-            Width: x,
-            Height: y,
-            Depth: z,
-        })
+        Ok((table.clone(), *template))
     }
 }
 
@@ -1568,5 +1595,18 @@ mod tests {
         page.state.lock().unwrap().free[1].1 = 0;
         assert_eq!(page.take(), Some(y), "a free table behind a busy one");
         assert!(!page.idle());
+    }
+
+    #[test]
+    fn empty_tables_have_no_address_and_the_size_follows_the_tables() {
+        let d = rays_desc(0x10000, (64, 32), (128, 0), (192, 64), [13, 7, 2]);
+        assert_eq!(d.RayGenerationShaderRecord.StartAddress, 0x10000);
+        assert_eq!(d.RayGenerationShaderRecord.SizeInBytes, RECORD);
+        assert_eq!([d.MissShaderTable.StrideInBytes, d.HitGroupTable.StrideInBytes, d.CallableShaderTable.StrideInBytes], [RECORD; 3]);
+        assert_eq!((d.MissShaderTable.StartAddress, d.MissShaderTable.SizeInBytes), (0x10000 + 64, 32));
+        assert_eq!((d.HitGroupTable.StartAddress, d.HitGroupTable.SizeInBytes), (0, 0));
+        assert_eq!(d.CallableShaderTable.StartAddress, 0x10000 + 192);
+        let bytes = unsafe { std::slice::from_raw_parts(&d as *const D3D12_DISPATCH_RAYS_DESC as *const u8, RAYS_DESC_BYTES as usize) };
+        assert_eq!(&bytes[RAYS_TABLES_BYTES as usize..][..12], [13u32, 7, 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().as_slice());
     }
 }

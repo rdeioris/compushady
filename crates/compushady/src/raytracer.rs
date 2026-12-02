@@ -17,6 +17,10 @@ use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
 use crate::{BindingClass, Device, Error, Resource, Result, Sampler};
 
+/// Size of the arguments of one indirect ray dispatch: 3 x u32 (width, height, depth), the
+/// layout of `VkTraceRaysIndirectCommandKHR` and the tail of `D3D12_DISPATCH_RAYS_DESC`.
+pub const DISPATCH_RAYS_ARGS_SIZE: u32 = 12;
+
 /// Shaders run when a ray hits an instance: at least a closest hit or an any hit shader;
 /// `intersection` makes it a procedural (AABB) hit group.
 #[derive(Default, Clone, Copy, Debug)]
@@ -193,6 +197,39 @@ impl RayTracer {
     /// `dispatch_rays` as a future.
     pub fn dispatch_rays_async(&self, x: u32, y: u32, z: u32, push: &[u8]) -> GpuFuture {
         GpuFuture::from_result(self.dispatch_rays_submit(x, y, z, push))
+    }
+
+    /// `dispatch_rays_indirect`'s checks (spec 2026-12-02 §6 rules 4 to 9): the push constants,
+    /// then the argument buffer (shared with `dispatch_indirect`), which also cannot be sparse
+    /// (Vulkan takes its device address).
+    pub(crate) fn check_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        self.check_push(push)?;
+        crate::check_indirect_args(args, offset, DISPATCH_RAYS_ARGS_SIZE as u64, "dispatch_rays_indirect")?;
+        if args.info().buffer.is_some_and(|b| b.sparse) {
+            return Err(Error::Value("dispatch_rays_indirect: the arguments cannot be in a sparse buffer".into()));
+        }
+        Ok(())
+    }
+
+    /// Like `dispatch_rays`, with width, height and depth read ([`DISPATCH_RAYS_ARGS_SIZE`]
+    /// bytes, 3 x u32) from `args` at `offset` when the GPU runs it, then wait. `args` is a
+    /// Default or Upload buffer, not sparse; `offset` is a multiple of 4. A size of 0 launches
+    /// nothing. Sizes past the device's limits (2^30 rays on D3D12, Vulkan's
+    /// `maxRayDispatchInvocationCount` and per-dimension limits) are the caller's to avoid: the
+    /// GPU writes them, and compushady neither checks nor clamps them. Metal's emulation has no
+    /// such limit; stay within 2^30 rays for portable code.
+    pub fn dispatch_rays_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        Device::finish(self.dispatch_rays_indirect_submit(args, offset, push)?)
+    }
+
+    /// Queue `dispatch_rays_indirect` without waiting.
+    pub fn dispatch_rays_indirect_submit(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<Fence> {
+        self.device.one_shot(|l| l.dispatch_rays_indirect(self, args, offset, push))
+    }
+
+    /// `dispatch_rays_indirect` as a future.
+    pub fn dispatch_rays_indirect_async(&self, args: &Resource, offset: u64, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.dispatch_rays_indirect_submit(args, offset, push))
     }
 
     pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<()> {

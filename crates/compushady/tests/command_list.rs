@@ -12,6 +12,9 @@
 //! exercise draw barriers (the render pass's external dependencies already drain).
 use compushady::*;
 
+mod debug_common;
+use debug_common::{args_writer, cover_raytracer, expected_cover, rays_indirect_ready};
+
 fn devices() -> Vec<Device> {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
     let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
@@ -964,5 +967,214 @@ fn bench_list_versus_one_shot() {
             println!("{:?} ({round}): 1000 one-shot dispatches {:?}, one list {:?}", device.backend(), one_shot, listed);
         }
         assert_eq!(read_u32(&device, &buf), vec![4000; 64], "{:?}", device.backend());
+    }
+}
+
+/// Spec 2026-12-02 §8 tests 1 and 8: a dispatch writes (13, 7, 2) at offset 16 (not multiples of
+/// Metal's 8 x 8 groups), and dispatch_rays_indirect in the same list launches exactly those
+/// 182 rays. No user barrier: the tracker orders the write before the argument read.
+#[test]
+fn rays_indirect_args_written_by_a_dispatch() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[0; 8]);
+        let writer = device.create_compute(&shaders::hlsl(args_writer(4, [13, 7, 2]), "main", "cs_6_0"), ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
+        let cover = gpu_u32(&device, &[u32::MAX; 256]);
+        let dims = gpu_u32(&device, &[u32::MAX; 4]);
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let rb = device.create_buffer(BufferDesc { size: 256 * 4, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&writer, 1, 1, 1, &[]).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 16, &[]).unwrap();
+        list.copy(&cover, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, expected_cover(13 * 7 * 2, 256), "{backend:?}");
+        assert_eq!(read_u32(&device, &dims), vec![13, 7, 2, u32::MAX], "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
+/// Final review I-2 (P1): test 1 with the arguments in a buffer placed in a heap. On Metal a
+/// placed buffer is untracked, so the write and the argument read in the same compute encoder
+/// are ordered only by the memory barrier the core's use of `args` brings.
+#[test]
+fn rays_indirect_args_placed_in_a_heap() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        if !device.capabilities().heaps {
+            println!("skipped: {backend:?} has no heaps");
+            continue;
+        }
+        let heap = device.create_heap(HeapType::Default, 1 << 16).unwrap();
+        let args = device.create_buffer_placed(BufferDesc { size: 32, stride: 4, ..Default::default() }, Some((&heap, 0))).unwrap();
+        gpu_u32(&device, &[0; 8]).copy_to(&args, &CopyRegion::default()).unwrap();
+        let writer = device.create_compute(&shaders::hlsl(args_writer(4, [13, 7, 2]), "main", "cs_6_0"), ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
+        let cover = gpu_u32(&device, &[u32::MAX; 256]);
+        let dims = gpu_u32(&device, &[u32::MAX; 4]);
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let rb = device.create_buffer(BufferDesc { size: 256 * 4, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&writer, 1, 1, 1, &[]).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 16, &[]).unwrap();
+        list.copy(&cover, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, expected_cover(13 * 7 * 2, 256), "{backend:?}");
+        assert_eq!(read_u32(&device, &dims), vec![13, 7, 2, u32::MAX], "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
+/// Every ray adds one to `count[0]`.
+const COUNT_LIBRARY: &str = r#"
+RWStructuredBuffer<uint> count : register(u0);
+
+[shader("raygeneration")]
+void raygen()
+{
+    InterlockedAdd(count[0], 1);
+}
+"#;
+
+/// Task 4 review minor 2: 631 indirect ray dispatches in one list take more than one patch chunk
+/// (D3D12: 630 slots a chunk, so the last starts a second chunk and grows `patch_indirect`;
+/// Metal: 256 slots a chunk, so the 257th starts the second). 630 dispatches of (1, 1, 1), then
+/// one of (5, 1, 1): 635 rays.
+#[test]
+fn rays_indirect_past_one_patch_chunk() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[1, 1, 1, 5, 1, 1]);
+        let count = gpu_u32(&device, &[0]);
+        let rt = device.create_raytracer(&shaders::hlsl(COUNT_LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "raygen", uav: &[&count], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..630 {
+            list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        }
+        list.dispatch_rays_indirect(&rt, &args, 12, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &count), vec![635], "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
+/// Spec 2026-12-02 §8 tests 3 and 8: two indirect ray dispatches in one list, from offsets 0 and
+/// 12 of one buffer, into different UAVs (rebound between them: bindings are taken at record
+/// time). On D3D12 the second reuses the first's patch chunk; on Metal it takes a second slot.
+#[test]
+fn two_rays_indirect_dispatches_in_one_list() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[4, 4, 1, 9, 1, 1]);
+        let (cover_a, dims_a) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let (cover_b, dims_b) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover_a, &dims_a);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        rt.bind_uav(0, &cover_b).unwrap();
+        rt.bind_uav(1, &dims_b).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 12, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &cover_a), expected_cover(16, 64), "{backend:?}: first");
+        assert_eq!(read_u32(&device, &dims_a), vec![4, 4, 1, u32::MAX], "{backend:?}: first");
+        assert_eq!(read_u32(&device, &cover_b), expected_cover(9, 64), "{backend:?}: second");
+        assert_eq!(read_u32(&device, &dims_b), vec![9, 1, 1, u32::MAX], "{backend:?}: second");
+        debug_common::clean(&device);
+    }
+}
+
+/// Spec 2026-12-02 §8 test 7: on Metal a compute dispatch and dispatch_rays_indirect (its patch
+/// kernel and the emulated kernel) share one compute encoder; other backends count no encoders.
+#[test]
+fn rays_indirect_shares_the_compute_encoder() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[0; 4]);
+        let writer = device.create_compute(&shaders::hlsl(args_writer(0, [5, 3, 1]), "main", "cs_6_0"), ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
+        let (cover, dims) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&writer, 1, 1, 1, &[]).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        assert_eq!(list.debug_encoder_count(), if backend == BackendKind::Metal { 1 } else { 0 }, "{backend:?}");
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &cover), expected_cover(15, 64), "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
+/// `t[i] += 1` for 64 threads, the buffer picked by heap index from the push constant.
+const HEAP_INCREMENT: &str = r#"
+struct Push { uint target; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RWStructuredBuffer<uint> t = ResourceDescriptorHeap[push.target];
+    t[id.x] += 1;
+}
+"#;
+
+/// Review I-1 (plan Q7): a heap compute dispatch between two indirect ray dispatches cuts a
+/// D3D12 list into segments (before and after it), so the second ray dispatch takes the next
+/// slot of the first's patch chunk in a later segment, where the chunk has decayed to COMMON.
+/// Under GPU-based validation (W2) a wrong chunk state is a D3D12 error. Other backends fence
+/// the heap dispatch; the results must hold there too.
+#[test]
+fn rays_indirect_across_a_segment_split() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let heap = match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
+            Ok(h) => h,
+            Err(Error::Unsupported(m)) => {
+                println!("skipped: {backend:?}: {m}");
+                continue;
+            }
+            Err(e) => panic!("{backend:?}: {e}"),
+        };
+        let shader = shaders::hlsl(HEAP_INCREMENT, "main", "cs_6_6");
+        if let Err(e) = shader.compile(device.shader_binary_type()) {
+            println!("skipped: {backend:?} cannot compile SM 6.6 heap access: {e}");
+            continue;
+        }
+        let counts = gpu_u32(&device, &[0; 64]);
+        let index = heap.add_uav(&counts).unwrap();
+        let inc = device.create_compute(&shader, ComputeDesc { heap: Some(&heap), push_size: 4, ..Default::default() }).unwrap();
+        let args = gpu_u32(&device, &[4, 4, 1, 9, 1, 1]);
+        let (cover_a, dims_a) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let (cover_b, dims_b) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover_a, &dims_a);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        list.dispatch(&inc, 1, 1, 1, &index.to_le_bytes()).unwrap();
+        rt.bind_uav(0, &cover_b).unwrap();
+        rt.bind_uav(1, &dims_b).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 12, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &cover_a), expected_cover(16, 64), "{backend:?}: before the split");
+        assert_eq!(read_u32(&device, &dims_a), vec![4, 4, 1, u32::MAX], "{backend:?}: before the split");
+        assert_eq!(read_u32(&device, &counts), vec![1; 64], "{backend:?}: the heap dispatch");
+        assert_eq!(read_u32(&device, &cover_b), expected_cover(9, 64), "{backend:?}: after the split");
+        assert_eq!(read_u32(&device, &dims_b), vec![9, 1, 1, u32::MAX], "{backend:?}: after the split");
+        debug_common::clean(&device);
     }
 }

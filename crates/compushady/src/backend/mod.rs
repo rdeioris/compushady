@@ -197,6 +197,13 @@ pub trait DeviceImpl: Send + Sync {
     fn draw_indirect_count(&self) -> bool {
         false
     }
+    /// How the backend reads `dispatch_rays_indirect`'s argument buffer, for the tracker (spec
+    /// 2026-12-02 §5): fetched as indirect arguments (Vulkan, the default), copied (D3D12), or
+    /// read by a shader (Metal).
+    #[allow(private_interfaces)]
+    fn rays_indirect_args_access(&self) -> (crate::tracker::Access, crate::tracker::Stages) {
+        (crate::tracker::Access::Indirect, crate::tracker::Stages::INDIRECT)
+    }
     /// How render passes are recorded (tests): Vulkan "dynamic-rendering" or "render-pass",
     /// "native" elsewhere.
     fn render_path(&self) -> &'static str {
@@ -263,6 +270,9 @@ pub enum Op<'a> {
     Dispatch { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, groups: [u32; 3], push: &'a [u8] },
     DispatchIndirect { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
     DispatchRays { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, size: [u32; 3], push: &'a [u8] },
+    /// `DispatchRays` with width, height and depth read (3 x u32) from `args` at `offset` when the
+    /// GPU runs it (spec 2026-12-02-dispatch-rays-indirect-design §4).
+    DispatchRaysIndirect { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
     Draw { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &'a [u8] },
     DrawIndirect {
         pipeline: &'a Arc<dyn RasterizerImpl>,

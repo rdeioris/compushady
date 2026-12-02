@@ -121,6 +121,13 @@ fn as_metal(r: &Arc<dyn ResourceImpl>) -> Result<Arc<dyn ResourceImpl>> {
     Ok(r.clone())
 }
 
+/// The emulated RayTracer's dispatch size (`cs_rt_dimensions`, `b1023`): 16 inline bytes, or 16
+/// bytes of a buffer the GPU wrote (dispatch_rays_indirect's patch slot) at an offset.
+pub(crate) enum RayConstants<'a> {
+    Inline([u32; 4]),
+    Buffer(&'a ProtocolObject<dyn MTLBuffer>, usize),
+}
+
 impl MetalCompute {
     pub fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
         if shader.binary_type != ShaderBinaryType::Msl {
@@ -187,7 +194,7 @@ impl MetalCompute {
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         residency: &mut Residency<'_>,
         resources: &MetalBindingVersion,
-        constants: Option<[u32; 4]>,
+        constants: Option<RayConstants<'_>>,
         push: &[u8],
         f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     ) -> Result<()> {
@@ -208,7 +215,11 @@ impl MetalCompute {
         for (class, list) in resources.iter().enumerate() {
             if class == 1 {
                 if let Some(c) = &constants {
-                    unsafe { enc.setBytes_length_atIndex(NonNull::new(c.as_ptr() as *mut _).unwrap(), 16, buffer_index) };
+                    match c {
+                        RayConstants::Inline(v) => unsafe { enc.setBytes_length_atIndex(NonNull::new(v.as_ptr() as *mut _).unwrap(), 16, buffer_index) },
+                        // `b` is `&&ProtocolObject<..>` here (matched through `&constants`): deref once.
+                        RayConstants::Buffer(b, offset) => unsafe { enc.setBuffer_offset_atIndex(Some(*b), *offset, buffer_index) },
+                    }
                     buffer_index += 1;
                 }
             }
@@ -363,7 +374,37 @@ impl MetalRayTracer {
         let [x, y, z] = size;
         let t = self.compute.threads;
         let groups = MTLSize { width: (x as usize).div_ceil(t.width), height: (y as usize).div_ceil(t.height), depth: (z as usize).div_ceil(t.depth) };
-        self.compute.encode_into(enc, residency, resources, Some([x, y, z, 0]), push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
+        self.compute.encode_into(enc, residency, resources, Some(RayConstants::Inline([x, y, z, 0])), push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
+    }
+
+    /// Encode rays whose size is read from `args` at `offset` (spec 2026-12-02 §4.3): the patch
+    /// kernel writes the constants and the threadgroup counts into the 256-byte slot at
+    /// `slot_offset`, then the emulated kernel runs with both from the slot. One encoder: compute
+    /// encoders dispatch serially, and Metal tracks the slot (a tracked buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_rays_indirect(
+        &self,
+        enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        residency: &mut Residency<'_>,
+        resources: &MetalBindingVersion,
+        args: &ProtocolObject<dyn MTLBuffer>,
+        offset: u64,
+        slot: &ProtocolObject<dyn MTLBuffer>,
+        slot_offset: usize,
+        push: &[u8],
+    ) -> Result<()> {
+        let t = self.compute.threads;
+        let patch = self.compute.gpu.rays_patch([t.width, t.height, t.depth])?;
+        enc.setComputePipelineState(&patch);
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(args), offset as usize, 0);
+            enc.setBuffer_offset_atIndex(Some(slot), slot_offset, 1);
+        }
+        let one = MTLSize { width: 1, height: 1, depth: 1 };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+        self.compute.encode_into(enc, residency, resources, Some(RayConstants::Buffer(slot, slot_offset)), push, |enc| unsafe {
+            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(slot, slot_offset + 16, t)
+        })
     }
 }
 

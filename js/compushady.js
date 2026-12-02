@@ -426,6 +426,11 @@ export class Compute {
   async dispatchAsync(x, y, z, push = undefined) {
     await this.dispatchSubmit(x, y, z, push).wait();
   }
+  /**
+   * Queue a dispatch whose group counts are 3 uint32 read from `indirectBuffer` at `offset`.
+   * Throws for an offset that is not a multiple of 4, a readback buffer, or an `offset + 12`
+   * past the buffer (stricter since 2026-12).
+   */
   dispatchIndirect(indirectBuffer, offset = 0, push = undefined) {
     this.handle.dispatchIndirect(indirectBuffer.handle, offset, bytes(push));
   }
@@ -575,7 +580,8 @@ function stencilOp(stencil) {
  * Many operations recorded, then submitted as one unit with `submit()`; compushady inserts the
  * barriers between them from what each one binds. Each command uses the resources its pipeline is
  * bound to when it is recorded (a later `bindUav` only affects later commands). The list cannot
- * be used after `submit`. There is no ray tracing on WebGPU, so no `buildTlas` or `dispatchRays`.
+ * be used after `submit`. There is no ray tracing on WebGPU, so no `buildTlas`, `dispatchRays` or
+ * `dispatchRaysIndirect`.
  */
 export class CommandList {
   constructor(device = undefined) {
@@ -585,6 +591,7 @@ export class CommandList {
   dispatch(compute, x, y, z, push = undefined) {
     this.handle.dispatch(compute.handle, x, y, z, bytes(push));
   }
+  /** `compute.dispatchIndirect` in the list, with the same checks (stricter since 2026-12). */
   dispatchIndirect(compute, indirectBuffer, offset = 0, push = undefined) {
     this.handle.dispatchIndirect(compute.handle, indirectBuffer.handle, offset, bytes(push));
   }

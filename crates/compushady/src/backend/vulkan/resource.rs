@@ -141,6 +141,8 @@ pub struct VulkanResource {
     /// The image's usage when it was created with EXTENDED_USAGE (mutable_format, NV12): each
     /// view then declares what its own format allows (`view_usage`). `None` otherwise.
     extended_usage: Option<vk::ImageUsageFlags>,
+    /// The buffer's device address, fetched on first use (`device_address`).
+    address: std::sync::OnceLock<u64>,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -221,6 +223,7 @@ impl VulkanResource {
             view_of: None,
             level0: vk::ImageView::null(),
             extended_usage: None,
+            address: std::sync::OnceLock::new(),
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -380,6 +383,7 @@ impl VulkanResource {
             view_of: None,
             level0: vk::ImageView::null(),
             extended_usage: None,
+            address: std::sync::OnceLock::new(),
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -539,6 +543,20 @@ impl VulkanResource {
             (Kind::Image { .. }, Some(t)) => Ok((self.single_level_view(), vk_format(t.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?)),
             _ => Err(Error::Value("render and depth targets must be textures".into())),
         }
+    }
+
+    /// The buffer's device address (fetched once). Non-sparse buffers of a ray tracing device
+    /// have SHADER_DEVICE_ADDRESS, and their memory DEVICE_ADDRESS (spec 2026-12-02 §4.2).
+    pub(crate) fn device_address(&self) -> Result<u64> {
+        if let Some(a) = self.address.get() {
+            return Ok(*a);
+        }
+        let buffer = self.buffer().ok_or_else(|| Error::Value("expected a vulkan Buffer".into()))?;
+        let a = unsafe { self.logical.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        if a == 0 {
+            return Err(Error::Value("the buffer has no device address".into()));
+        }
+        Ok(*self.address.get_or_init(|| a))
     }
 
     pub(crate) fn buffer(&self) -> Option<vk::Buffer> {
@@ -797,6 +815,7 @@ impl ResourceImpl for VulkanResource {
             view_of: Some((v.clone(), this.clone())),
             level0: vk::ImageView::null(),
             extended_usage: self.extended_usage,
+            address: std::sync::OnceLock::new(),
         }))
     }
 

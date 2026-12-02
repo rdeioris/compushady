@@ -213,8 +213,12 @@ list.copy(&data, &readback, &CopyRegion::default())?;
 device.submit(list)?.wait()?; // or `device.submit_async(list).await?`
 ```
 
-Lists also record `dispatch_indirect`, `draw*`, `dispatch_mesh*`, `dispatch_rays`, `clear`, `build_blas`,
+Lists also record `dispatch_indirect`, `draw*`, `dispatch_mesh*`, `dispatch_rays`,
+`dispatch_rays_indirect`, `clear`, `build_blas`,
 `build_tlas` and `barrier`.
+Since 2026-12, `dispatch_indirect` (in a list and as `Compute::dispatch_indirect`) returns
+`Error::Value` for an offset that is not a multiple of 4, a Readback buffer, or an
+`offset + 12` that overflows or runs past the buffer.
 The Python (`CommandList`), C (`compushady_device_create_command_list`, `compushady_command_list_*`
 and `compushady_device_submit`) and JavaScript (`CommandList`) APIs have the same feature.
 
@@ -267,6 +271,39 @@ device.submit(list)?.wait()?;
   Vulkan refuses an `index_offset` above `u32::MAX`.
 * Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`)
   in vertex and pixel shaders on all three; on Metal, mesh pipelines cannot.
+
+### Indirect ray dispatches
+
+`dispatch_rays_indirect` takes the width, height and depth from a GPU buffer, so a GPU pass
+decides how many rays to launch (no readback, no worst-case launch). It is available wherever
+ray tracing pipelines are.
+
+```rust,no_run
+use compushady::*;
+# fn record(device: &Device, rt: &RayTracer, count_pixels: &Shader) -> Result<()> {
+let args = device.create_buffer(BufferDesc { size: DISPATCH_RAYS_ARGS_SIZE as u64, stride: 4, ..Default::default() })?;
+let counter = device.create_compute(count_pixels, ComputeDesc { uav: &[&args], ..Default::default() })?;
+let mut list = device.create_command_list()?;
+list.dispatch(&counter, 64, 64, 1, &[])?; // writes uint3(count, 1, 1) into `args`
+list.dispatch_rays_indirect(rt, &args, 0, &[])?; // ordered after the write: no barrier needed
+device.submit(list)?.wait()?;
+# Ok(())
+# }
+```
+
+* The buffer holds 3 `u32` (width, height, depth) at `offset`, a multiple of 4. It is a Default
+  or Upload buffer, not Readback and not sparse. A size of 0 launches nothing. Any other offset or
+  buffer is `Error::Value`.
+* `RayTracer::dispatch_rays_indirect`, `_submit` and `_async` are the one-shot forms.
+* Sizes are not checked against the device's limits (2^30 rays on D3D12): the GPU writes them.
+  Metal's emulation has no such limit; stay within 2^30 rays for portable code.
+* `dispatch_indirect` checks its arguments the same way: the offset is a multiple of 4, the
+  buffer is not a Readback one, and the range does not overflow (refused since 2026-12; sparse
+  buffers are still accepted there).
+* The C API has `compushady_command_list_dispatch_rays_indirect`,
+  `compushady_raytracer_dispatch_rays_indirect` and `compushady_raytracer_dispatch_rays_indirect_submit`;
+  Python has `CommandList.dispatch_rays_indirect` and `RayTracer.dispatch_rays_indirect*`. There is
+  no JavaScript equivalent: WebGPU has no ray tracing.
 
 ## Profiling and debugging
 

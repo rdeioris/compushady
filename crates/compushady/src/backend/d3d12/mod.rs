@@ -210,6 +210,8 @@ pub(crate) struct Logical {
     pub shader_16bit: bool,
     /// Free acceleration structure scratch chunks, with the fence value of their last list.
     pub(crate) scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
+    /// Free dispatch_rays_indirect patch chunks, with the fence value of their last list.
+    pub(crate) patch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
     /// A command list was labelled: recycled lists get their name cleared (programs that never
     /// label pay nothing).
     pub(crate) names_used: AtomicBool,
@@ -247,6 +249,12 @@ impl Logical {
     /// The command signature of indirect mesh dispatches `stride` bytes apart (created once).
     pub(crate) fn dispatch_mesh_signature(&self, stride: u32) -> Result<ID3D12CommandSignature> {
         self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, stride)
+    }
+
+    /// The command signature of indirect ray dispatches: one DISPATCH_RAYS argument, 104 bytes
+    /// (created once, kept with the others; it changes no root arguments).
+    pub(crate) fn dispatch_rays_signature(&self) -> Result<ID3D12CommandSignature> {
+        self.indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS, compute::RAYS_DESC_BYTES as u32)
     }
 
     fn indirect_signature(&self, kind: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32) -> Result<ID3D12CommandSignature> {
@@ -441,6 +449,23 @@ impl Logical {
         drop(dropped);
     }
 
+    /// A patch chunk of `size` bytes: a free one whose list is done, else a new Default buffer in
+    /// COMMON, labelled for captures and DRED.
+    pub(crate) fn take_patch(&self, size: u64) -> Result<ID3D12Resource> {
+        let pooled = self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(v));
+        if let Some(c) = pooled {
+            return Ok(c);
+        }
+        let chunk = raytracing::buffer(self, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)?;
+        set_name(&chunk, crate::scratch::PATCH_LABEL);
+        Ok(chunk)
+    }
+
+    /// A list's patch chunks, free once fence value `value` is reached (0: never submitted).
+    pub(crate) fn give_back_patches(&self, chunks: Vec<(u64, ID3D12Resource)>, value: u64) {
+        drop(self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(v)));
+    }
+
     /// Block until the fence reaches `value` (a null event makes D3D12 wait, from any thread).
     pub fn wait_for(&self, value: u64) -> Result<()> {
         unsafe {
@@ -625,6 +650,7 @@ impl D3d12Device {
                 event,
                 state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), garbage: Vec::new(), fence_value: 0 }),
                 scratch_pool: Mutex::new(crate::scratch::Pool::new()),
+                patch_pool: Mutex::new(crate::scratch::Pool::new()),
                 names_used: AtomicBool::new(false),
                 _driver_release: super::DriverRelease,
             })
@@ -712,6 +738,11 @@ impl DeviceImpl for D3d12Device {
     /// ExecuteIndirect always takes a count buffer.
     fn draw_indirect_count(&self) -> bool {
         true
+    }
+    #[allow(private_interfaces)]
+    fn rays_indirect_args_access(&self) -> (crate::tracker::Access, crate::tracker::Stages) {
+        // Copied into the list's patch slot (spec 2026-12-02 §4.1, §5).
+        (crate::tracker::Access::CopySrc, crate::tracker::Stages::TRANSFER)
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         // Fixed by the D3D12 mesh shader spec.

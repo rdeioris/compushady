@@ -43,14 +43,14 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{IUnknown, Interface};
 
-use super::compute::{Bound, D3d12BindingVersion, D3d12Compute};
+use super::compute::{Bound, D3d12BindingVersion, D3d12Compute, RAYS_DESC_BYTES, RAYS_TABLES_BYTES};
 use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
 use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
 use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
-use crate::scratch::ListScratch;
+use crate::scratch::{ListScratch, PatchSlots};
 use crate::tracker::{Access, State, Sub, subresource};
 use crate::types::HeapType;
 use crate::{Error, Result};
@@ -164,6 +164,11 @@ pub(crate) struct D3d12CommandList {
     tlas_builds: Vec<PendingBlases>,
     /// Scratch memory of the list's acceleration structure builds.
     accel_scratch: ListScratch<ID3D12Resource>,
+    /// dispatch_rays_indirect's patch slots (spec 2026-12-02 §4.1).
+    patches: PatchSlots<ID3D12Resource>,
+    /// Per patch chunk: the current segment left it in INDIRECT_ARGUMENT (else it is in COMMON,
+    /// promoted to COPY_DEST by the next copy: every segment starts with it decayed, Q7).
+    patch_indirect: Vec<bool>,
     /// Buffers and simultaneous-access textures the current segment's barriers touched, by
     /// resource.
     decaying: HashMap<usize, Decaying>,
@@ -201,6 +206,8 @@ impl D3d12CommandList {
             keep: Vec::new(),
             tlas_builds: Vec::new(),
             accel_scratch: ListScratch::new(crate::scratch::cap(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64),
+            patches: PatchSlots::new(RAYS_DESC_BYTES),
+            patch_indirect: Vec::new(),
             decaying: HashMap::new(),
             bound: Bound::default(),
             scratch: Vec::new(),
@@ -242,6 +249,17 @@ impl D3d12CommandList {
         Ok(address)
     }
 
+    /// The next patch slot: its chunk's index, the chunk and the byte offset.
+    fn patch_slot(&mut self) -> Result<(usize, ID3D12Resource, u64)> {
+        let logical = self.logical.clone();
+        let (i, chunk, offset) = self.patches.next(|n| logical.take_patch(n))?;
+        let chunk = chunk.clone();
+        if self.patch_indirect.len() <= i {
+            self.patch_indirect.resize(i + 1, false);
+        }
+        Ok((i, chunk, offset))
+    }
+
     fn emit(&mut self, list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
         if !barriers.is_empty() {
             unsafe { list.ResourceBarrier(barriers) };
@@ -280,6 +298,9 @@ impl D3d12CommandList {
         let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         self.content = false;
+        // Buffers decay to COMMON between segments: so do the patch chunks. This holds because
+        // each segment is its own ExecuteCommandLists (see `submit_segments`).
+        self.patch_indirect.iter_mut().for_each(|s| *s = false);
         // A new list starts with nothing set.
         self.bound = Bound::default();
         Ok(())
@@ -525,6 +546,8 @@ impl Drop for D3d12CommandList {
         // submitted list gave its scratch back in `submit`).
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.logical.give_back_scratch(chunks, 0);
+        let patches = std::mem::replace(&mut self.patches, PatchSlots::new(RAYS_DESC_BYTES)).into_chunks();
+        self.logical.give_back_patches(patches, 0);
         if let Some(list) = self.list.take() {
             // Groups left open (the core refused the submit): closed before the list is reused.
             for _ in &self.groups {
@@ -734,6 +757,28 @@ impl CommandListImpl for D3d12CommandList {
                 let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
                 c.record_into(&list, &v, &mut self.bound, push, false, |_| unsafe { list4.DispatchRays(&desc) })?;
             }
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push } => {
+                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                untracked = u;
+                let c = compute(p.as_ref() as &dyn Any)?;
+                let (table, template) = c.rays_template()?;
+                let args = buffer(args)?;
+                let signature = logical.dispatch_rays_signature()?;
+                let (i, chunk, slot) = self.patch_slot()?;
+                // The template's tables and the user's 12 bytes into the slot, then the slot
+                // becomes indirect arguments (spec 2026-12-02 §4.1). The user's buffer is already
+                // in COPY_SOURCE (or an Upload buffer): the tracker's barrier came before.
+                if self.patch_indirect[i] {
+                    self.emit(&list, &[transition(&chunk, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                unsafe {
+                    list.CopyBufferRegion(&chunk, slot, &table, template, RAYS_TABLES_BYTES);
+                    list.CopyBufferRegion(&chunk, slot + RAYS_TABLES_BYTES, &args, offset, crate::DISPATCH_RAYS_ARGS_SIZE as u64);
+                }
+                self.emit(&list, &[transition(&chunk, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                self.patch_indirect[i] = true;
+                c.record_into(&list, &v, &mut self.bound, push, false, |l| unsafe { l.ExecuteIndirect(&signature, 1, &chunk, slot, None, 0) })?;
+            }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
@@ -926,14 +971,17 @@ impl CommandListImpl for D3d12CommandList {
         // on a failure once it reaches `executed`, the value of segments that did execute
         // (their builds may still use the chunks; 0 when nothing executed).
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        let patches = std::mem::replace(&mut self.patches, PatchSlots::new(RAYS_DESC_BYTES)).into_chunks();
         let value = match submitted {
             Ok(value) => value,
             Err(e) => {
                 self.logical.give_back_scratch(chunks, executed);
+                self.logical.give_back_patches(patches, executed);
                 return Err(e);
             }
         };
         self.logical.give_back_scratch(chunks, value);
+        self.logical.give_back_patches(patches, value);
         // `Device::submit` holds the core's device state lock across this call, so hand-offs
         // happen in submission order: the TLASes now reference these BLASes.
         for b in self.tlas_builds.drain(..) {

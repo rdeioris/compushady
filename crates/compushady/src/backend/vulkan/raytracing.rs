@@ -97,15 +97,6 @@ fn as_buffer<'a>(r: &'a dyn ResourceImpl, what: &str) -> Result<&'a VulkanResour
     Ok(b)
 }
 
-fn address_of(logical: &Logical, r: &VulkanResource) -> Result<u64> {
-    let buffer = r.buffer().unwrap();
-    let address = unsafe { logical.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-    if address == 0 {
-        return Err(Error::Value("the buffer has no device address".into()));
-    }
-    Ok(address)
-}
-
 /// A pooled scratch chunk: handles only (the pool lives in `Logical`; a `RawBuffer` would hold
 /// an `Arc<Logical>` and keep it alive), destroyed by `Logical`.
 pub(crate) struct ScratchChunk {
@@ -213,7 +204,7 @@ pub(crate) fn instance_flags(f: InstanceFlags) -> vk::GeometryInstanceFlagsKHR {
 /// Geometries, ranges and primitive counts from the BLAS's descriptions. Sizing passes `None`:
 /// maximum counts and null addresses, which `vkGetAccelerationStructureBuildSizesKHR` ignores.
 /// A build passes its inputs.
-fn blas_inputs(logical: &Logical, descs: &[GeometryDesc], geometry: Option<&[BlasGeometryImpl<'_>]>) -> Result<BlasInputs> {
+fn blas_inputs(descs: &[GeometryDesc], geometry: Option<&[BlasGeometryImpl<'_>]>) -> Result<BlasInputs> {
     let mut geometries = Vec::with_capacity(descs.len());
     let mut ranges = Vec::with_capacity(descs.len());
     let mut counts = Vec::with_capacity(descs.len());
@@ -228,11 +219,11 @@ fn blas_inputs(logical: &Logical, descs: &[GeometryDesc], geometry: Option<&[Bla
                 let (vertices, primitives, primitive_offset) = match g {
                     Some(&BlasGeometryImpl::Triangles { vertices, vertex_offset, vertex_stride, vertex_count, indices, index_offset, index_count }) => {
                         let v = as_buffer(vertices, "BLAS vertices")?;
-                        triangles = triangles.vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, v)? + vertex_offset }).vertex_stride(vertex_stride as u64);
+                        triangles = triangles.vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: v.device_address()? + vertex_offset }).vertex_stride(vertex_stride as u64);
                         match indices {
                             Some(i) => {
                                 let i = as_buffer(i, "BLAS indices")?;
-                                triangles = triangles.index_data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, i)? });
+                                triangles = triangles.index_data(vk::DeviceOrHostAddressConstKHR { device_address: i.device_address()? });
                                 // primitiveOffset carries the index offset (spec §4.2); firstVertex stays 0.
                                 let offset = u32::try_from(index_offset).map_err(|_| Error::Value(format!("BLAS index offset {index_offset}: Vulkan takes at most {} bytes", u32::MAX)))?;
                                 (vertex_count, index_count / 3, offset)
@@ -257,7 +248,7 @@ fn blas_inputs(logical: &Logical, descs: &[GeometryDesc], geometry: Option<&[Bla
                 let (data, count) = match g {
                     Some(&BlasGeometryImpl::Aabbs { aabbs, offset, stride, count }) => {
                         let b = as_buffer(aabbs, "BLAS AABBs")?;
-                        (vk::AccelerationStructureGeometryAabbsDataKHR::default().data(vk::DeviceOrHostAddressConstKHR { device_address: address_of(logical, b)? + offset }).stride(stride as u64), count)
+                        (vk::AccelerationStructureGeometryAabbsDataKHR::default().data(vk::DeviceOrHostAddressConstKHR { device_address: b.device_address()? + offset }).stride(stride as u64), count)
                     }
                     Some(_) => return Err(Error::Value("BLAS geometry kinds differ from the description".into())),
                     None => (vk::AccelerationStructureGeometryAabbsDataKHR::default().stride(24), max_count),
@@ -326,7 +317,7 @@ impl VulkanAccelerationStructure {
     /// A BLAS sized for `desc`, not built yet: a command list builds it (`prepare_build_blas`).
     pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
         let accel = logical.accel.clone().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let (geometries, _, counts) = blas_inputs(&logical, desc.geometry, None)?;
+        let (geometries, _, counts) = blas_inputs(desc.geometry, None)?;
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
             .flags(build_flags(desc.flags))
@@ -359,7 +350,7 @@ impl VulkanAccelerationStructure {
             return Err(Error::Value("not a BLAS".into()));
         }
         self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let (geometries, ranges, _) = blas_inputs(&self.logical, &self.descs, Some(geometry))?;
+        let (geometries, ranges, _) = blas_inputs(&self.descs, Some(geometry))?;
         let update = mode == BuildMode::Update;
         Ok(PreparedBuild {
             ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,

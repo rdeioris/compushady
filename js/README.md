@@ -37,6 +37,9 @@ Browsers cannot block, so:
   `new Compute(shader, { cbv: [a], srv: [b], uav: [c], samplers: [s], push_size: 16 })`,
   `new Buffer(size, { heap_type: HEAP_UPLOAD, stride: 4 })`, `src.copyTo(dst, { size: 16, dst_offset: 32 })`.
   Methods use camelCase (`uploadChunked`, `dispatchIndirect`, `bindUav`, `rowPitch`).
+- `dispatchIndirect` (on `Compute` and `CommandList`) throws for an offset that is not a
+  multiple of 4, a readback buffer, or an `offset + 12` that overflows or runs past the buffer
+  (stricter since 2026-12, as in Rust and Python).
 - Shaders: `wgsl.compile(source, entryPoint)`, `glsl.compile(source, entryPoint)`,
   `spirv.load(bytes)`. HLSL needs DXC, which does not run in browsers yet.
 - `new Rasterizer(vs, ps, { rtv: [color], dsv: depth, cbv: [...] })` draws triangle lists

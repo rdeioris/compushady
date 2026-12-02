@@ -659,7 +659,10 @@ impl VulkanDevice {
                 let mut p = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut p);
                 i.get_physical_device_features2(self.physical, &mut f2);
-                p.ray_tracing_pipeline != 0
+                // vkCmdTraceRaysIndirectKHR (dispatch_rays_indirect): the Vulkan spec requires it
+                // with rayTracingPipeline; a driver without it gets no ray tracing pipelines
+                // rather than half of them (spec 2026-12-02 §3.3).
+                p.ray_tracing_pipeline != 0 && p.ray_tracing_pipeline_trace_rays_indirect != 0
             };
             let rt_handle = if rt_pipeline {
                 extensions.push(ash::khr::ray_tracing_pipeline::NAME.as_ptr());
@@ -784,7 +787,7 @@ impl VulkanDevice {
             let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
             let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
-            let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
+            let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true).ray_tracing_pipeline_trace_rays_indirect(true);
             let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
             let mut rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
             // ASTC HDR (spec §5.2). The instance asks for Vulkan 1.2, so the 1.3 core feature

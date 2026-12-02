@@ -1837,6 +1837,40 @@ pub unsafe extern "C" fn compushady_raytracer_dispatch_rays_submit(
     })
 }
 
+/// Like `compushady_raytracer_dispatch_rays`, with width, height and depth (3 x u32,
+/// `DISPATCH_RAYS_ARGS_SIZE` bytes) read from `args` at `offset` (a multiple of 4; a Default or
+/// Upload buffer, not sparse) when the GPU runs it; waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_raytracer_dispatch_rays_indirect(
+    raytracer: *const CompushadyRayTracer,
+    args: *const CompushadyResource,
+    offset: u64,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let (r, a) = unsafe { (obj(raytracer)?, obj(args)?) };
+        r.0.dispatch_rays_indirect(&a.0, offset, unsafe { bytes_arg(push, push_len) }).check()
+    })
+}
+
+/// Queue `compushady_raytracer_dispatch_rays_indirect` without waiting; `fence` receives its completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_raytracer_dispatch_rays_indirect_submit(
+    raytracer: *const CompushadyRayTracer,
+    args: *const CompushadyResource,
+    offset: u64,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CompushadyFence,
+) -> i32 {
+    guard(|| {
+        let (r, a) = unsafe { (obj(raytracer)?, obj(args)?) };
+        let f = r.0.dispatch_rays_indirect_submit(&a.0, offset, unsafe { bytes_arg(push, push_len) }).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
 /// Rebind slot `index` of `class` (0 = CBV, 1 = SRV, 2 = UAV).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_raytracer_bind(raytracer: *const CompushadyRayTracer, class: u32, index: u32, resource: *const CompushadyResource) -> i32 {
@@ -2874,6 +2908,22 @@ pub unsafe extern "C" fn compushady_command_list_dispatch_rays(
     })
 }
 
+/// Record rays whose width, height and depth (3 x u32) are read from `args` at `offset`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_dispatch_rays_indirect(
+    list: *mut CompushadyCommandList,
+    raytracer: *const CompushadyRayTracer,
+    args: *const CompushadyResource,
+    offset: u64,
+    push: *const u8,
+    push_len: usize,
+) -> i32 {
+    guard(|| {
+        let (r, a) = unsafe { (obj(raytracer)?, obj(args)?) };
+        unsafe { with_list(list, |l| l.dispatch_rays_indirect(&r.0, &a.0, offset, bytes_arg(push, push_len)).check()) }
+    })
+}
+
 /// Record a draw. On D3D12 `SV_VertexID`/`SV_InstanceID` do not include
 /// `first_vertex`/`first_instance` (on Vulkan, Metal and WebGPU they do).
 #[unsafe(no_mangle)]
@@ -3528,5 +3578,80 @@ mod tests {
         // A later failure replaces it.
         fail(cs::Error::Value("x".into()));
         assert_eq!(unsafe { compushady_last_device_lost_report(&mut r) }, COMPUSHADY_ERROR_VALUE);
+    }
+
+    const COVER_LIBRARY: &str = r#"
+RWStructuredBuffer<uint> cover : register(u0);
+RWStructuredBuffer<uint> dims : register(u1);
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint3 i = DispatchRaysIndex();
+    uint3 n = DispatchRaysDimensions();
+    uint index = (i.z * n.y + i.y) * n.x + i.x;
+    cover[index] = 1 + index;
+    if (i.x == 0 && i.y == 0 && i.z == 0)
+    {
+        dims[0] = n.x;
+        dims[1] = n.y;
+        dims[2] = n.z;
+    }
+}
+"#;
+
+    /// Spec 2026-12-02 §8 test 9: the C list call and the C one-shot submit launch exactly the
+    /// (13, 7, 2) rays at offset 16; a refusal is COMPUSHADY_ERROR_VALUE. The objects are made in
+    /// Rust and wrapped in their C handles (Q12).
+    #[test]
+    fn dispatch_rays_indirect_from_c() {
+        if !cs::shaders::dxc::available() {
+            println!("skipped: no dxc");
+            return;
+        }
+        let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+        for backend in BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)) {
+            let Ok(device) = cs::Device::best(backend) else { continue };
+            if !device.capabilities().raytracing_pipeline {
+                println!("skipped: {} has no ray tracing pipelines", backend.name());
+                continue;
+            }
+            let words = |values: &[u32]| -> cs::Buffer {
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let staging = device.create_buffer(cs::BufferDesc { size: bytes.len() as u64, heap_type: cs::HeapType::Upload, ..Default::default() }).unwrap();
+                staging.upload(&bytes, 0).unwrap();
+                let b = device.create_buffer(cs::BufferDesc { size: bytes.len() as u64, stride: 4, ..Default::default() }).unwrap();
+                staging.copy_to(&b, &cs::CopyRegion::default()).unwrap();
+                b
+            };
+            let read = |b: &cs::Buffer| -> Vec<u32> {
+                let rb = device.create_buffer(cs::BufferDesc { size: b.size(), heap_type: cs::HeapType::Readback, ..Default::default() }).unwrap();
+                b.copy_to(&rb, &cs::CopyRegion::default()).unwrap();
+                rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+            };
+            let want: Vec<u32> = (0..256).map(|i| if i < 182 { i + 1 } else { u32::MAX }).collect();
+            let args = CompushadyResource(words(&[0, 0, 0, 0, 13, 7, 2, 0]));
+            let dev = CompushadyDevice(device.clone());
+            for submit in [false, true] {
+                let (cover, dims) = (words(&[u32::MAX; 256]), words(&[u32::MAX; 4]));
+                let library = cs::shaders::hlsl(COVER_LIBRARY, "", "lib_6_3");
+                let rt = CompushadyRayTracer(device.create_raytracer(&library, cs::RayTracerDesc { raygen: "raygen", uav: &[&cover, &dims], ..Default::default() }).unwrap());
+                let mut fence = ptr::null_mut();
+                if submit {
+                    assert_eq!(unsafe { compushady_raytracer_dispatch_rays_indirect_submit(&rt, &args, 16, ptr::null(), 0, &mut fence) }, COMPUSHADY_OK);
+                } else {
+                    assert_eq!(unsafe { compushady_raytracer_dispatch_rays_indirect(&rt, &args, 2, ptr::null(), 0) }, COMPUSHADY_ERROR_VALUE);
+                    let mut list = ptr::null_mut();
+                    assert_eq!(unsafe { compushady_device_create_command_list(&dev, &mut list) }, COMPUSHADY_OK);
+                    assert_eq!(unsafe { compushady_command_list_dispatch_rays_indirect(list, &rt, &args, 16, ptr::null(), 0) }, COMPUSHADY_OK);
+                    assert_eq!(unsafe { compushady_device_submit(&dev, list, &mut fence) }, COMPUSHADY_OK);
+                    unsafe { compushady_command_list_free(list) };
+                }
+                assert_eq!(unsafe { compushady_fence_wait(fence) }, COMPUSHADY_OK);
+                unsafe { compushady_fence_free(fence) };
+                assert_eq!(read(&cover), want, "{}: submit {submit}", backend.name());
+                assert_eq!(read(&dims), vec![13, 7, 2, u32::MAX], "{}: submit {submit}", backend.name());
+            }
+        }
     }
 }
