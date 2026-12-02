@@ -4,6 +4,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -12,7 +13,7 @@ use super::raytracing::{PendingBlases, PreparedBuild, RawBuffer, ScratchChunk, V
 use super::resource::{VulkanResource, aspect};
 use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl};
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, Stages, State, Sub, split};
 use crate::{Error, Result};
@@ -45,11 +46,13 @@ pub(crate) struct VulkanCommandList {
     marker_ticket: Option<u32>,
     /// The core's id of the list (`set_list_id`): its marker slot keeps it, so a loss names it.
     list_id: u64,
+    /// Begun for reuse (SIMULTANEOUS_USE, a pool of its own): `finish` may keep it.
+    reusable: bool,
 }
 
 impl VulkanCommandList {
-    pub fn new(logical: Arc<Logical>) -> Result<Self> {
-        let list = logical.begin_list()?;
+    pub fn new(logical: Arc<Logical>, reusable: bool) -> Result<Self> {
+        let list = logical.begin_list(reusable)?;
         let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
         // A fresh slot, zeroed when the list starts: what it holds later is this list's.
         let marker_ticket = logical.markers.as_ref().and_then(|m| unsafe { m.begin(list.cmd) });
@@ -67,6 +70,7 @@ impl VulkanCommandList {
             in_pass: false,
             marker_ticket,
             list_id: 0,
+            reusable,
         })
     }
 
@@ -124,6 +128,87 @@ impl Drop for VulkanCommandList {
         self.logical.give_back_scratch(chunks, 0);
         if let Some(list) = self.list.take() {
             self.logical.release_list(list);
+        }
+    }
+}
+
+/// A finished reusable list (spec 2026-12-02-reusable-command-lists §5.3): its command buffer,
+/// begun with SIMULTANEOUS_USE in a pool of its own and ended once, executes again at every
+/// submission, also while earlier submissions run (`ready` is always true: the Task 1 spike
+/// measured no cost). What its commands use stays here until it drops: the TLAS instance
+/// uploads, the binding versions (stamped at every submission), the scratch chunks (never back
+/// in the pool while it lives) and the BLASes each TLAS build hands to its TLAS.
+pub(crate) struct VulkanRecorded {
+    logical: Arc<Logical>,
+    /// `None` only while dropping.
+    list: Option<ListPool>,
+    keep: Vec<RawBuffer>,
+    versions: Vec<Arc<VulkanBindingVersion>>,
+    tlas_builds: Vec<PendingBlases>,
+    accel_scratch: ListScratch<ScratchChunk>,
+    marker_ticket: Option<u32>,
+    list_id: u64,
+    /// The timeline value of the last submission (0: none yet).
+    last: AtomicU64,
+}
+
+impl RecordedImpl for VulkanRecorded {
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+        let list = self.list.as_ref().ok_or_else(|| Error::Backend("recorded list already dropped".into()))?;
+        let logical = &self.logical;
+        // As `VulkanCommandList::submit`: the list's trailing host barrier does not order later
+        // device work, so hazards and widenings need the prefix too.
+        let needs_prefix = full || fixups.iter().any(|b| b.hazard() || b.widens());
+        let mut prefix_result = Ok(0);
+        let mut prefix = |d: &ash::Device, cmd: vk::CommandBuffer| {
+            if full {
+                unsafe { super::full_barrier(d, cmd) };
+            }
+            prefix_result = record_barriers(logical, cmd, fixups);
+        };
+        // The end marker is in the body; the slot is claimed again by every submission.
+        let number = match (&logical.markers, self.marker_ticket) {
+            (Some(m), Some(ticket)) => m.claim(ticket, self.list_id, |v| !logical.value_done(v)),
+            _ => 0,
+        };
+        let value = match logical.submit_body(list.cmd, if needs_prefix { Some(&mut prefix) } else { None }) {
+            Ok(value) => value,
+            Err(e) => {
+                if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
+                    m.abandon(ticket, number);
+                }
+                return Err(e);
+            }
+        };
+        if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
+            m.submitted_at(ticket, number, value);
+        }
+        self.last.fetch_max(value, Ordering::AcqRel);
+        prefix_result?;
+        for v in &self.versions {
+            v.used_until(value);
+        }
+        // Under the core's device state lock, in submission order (see `VulkanCommandList::submit`).
+        for b in &self.tlas_builds {
+            b.clone().apply();
+        }
+        // The instance uploads stay here: the fence keeps the recorded list, which keeps them.
+        Ok(Arc::new(VulkanFence { logical: logical.clone(), value, keep: Vec::new(), marker: self.marker_ticket.map(|t| (t, number)) }))
+    }
+}
+
+impl Drop for VulkanRecorded {
+    fn drop(&mut self) {
+        // Everything goes with the last submission's value (0: never submitted, free at once).
+        let last = *self.last.get_mut();
+        let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        self.logical.give_back_scratch(chunks, last);
+        let keep = std::mem::take(&mut self.keep);
+        if !keep.is_empty() && !self.logical.value_done(last) {
+            self.logical.retire(last, keep);
+        }
+        if let Some(list) = self.list.take() {
+            self.logical.release_body(list, last);
         }
     }
 }
@@ -486,14 +571,15 @@ impl CommandListImpl for VulkanCommandList {
         // A failed `vkQueueSubmit` (device lost) may leave work running and gives no value to
         // wait on: the chunks stay in the pool, never reused, until the device drops.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
-        if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
-            unsafe { m.end(list.cmd, ticket, self.list_id) };
-        }
+        let number = match (&logical.markers, self.marker_ticket) {
+            (Some(m), Some(ticket)) => unsafe { m.end(list.cmd, ticket, self.list_id) },
+            _ => 0,
+        };
         let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
             Ok(value) => value,
             Err(e) => {
                 if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
-                    m.abandon(ticket);
+                    m.abandon(ticket, number);
                 }
                 self.logical.give_back_scratch(chunks, crate::scratch::NEVER);
                 return Err(e);
@@ -510,7 +596,38 @@ impl CommandListImpl for VulkanCommandList {
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep), marker: self.marker_ticket }))
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep), marker: self.marker_ticket.map(|t| (t, number)) }))
+    }
+
+    /// Spec 2026-12-02-reusable-command-lists §5.3: the recorded command buffer, ended once, with
+    /// what its commands use, kept until the recorded list drops.
+    fn finish(mut self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        if !self.reusable {
+            return Ok(None);
+        }
+        // The merged builds go in before the end (review I-8).
+        self.flush_builds()?;
+        let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
+        // The end marker is recorded once; every submission claims the slot again.
+        if let (Some(m), Some(ticket)) = (&self.logical.markers, self.marker_ticket) {
+            unsafe { m.record_end(list.cmd, ticket) };
+        }
+        if let Err(e) = self.logical.end_body(&list) {
+            // Dropped as an unsubmitted list: its pool is reset when reused.
+            self.list = Some(list);
+            return Err(e);
+        }
+        Ok(Some(Box::new(VulkanRecorded {
+            logical: self.logical.clone(),
+            list: Some(list),
+            keep: std::mem::take(&mut self.keep),
+            versions: std::mem::take(&mut self.versions),
+            tlas_builds: std::mem::take(&mut self.tlas_builds),
+            accel_scratch: std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)),
+            marker_ticket: self.marker_ticket,
+            list_id: self.list_id,
+            last: AtomicU64::new(0),
+        })))
     }
 
     fn debug_barrier_count(&self) -> usize {

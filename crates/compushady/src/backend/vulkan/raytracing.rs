@@ -288,7 +288,9 @@ struct TlasState {
 }
 
 /// The BLASes of a recorded TLAS build: they become the TLAS's set when the list is submitted
-/// (in submission order), and are dropped with a list that never is.
+/// (in submission order), and are dropped with a list that never is. A recorded list applies a
+/// clone at every submission.
+#[derive(Clone)]
 pub(crate) struct PendingBlases {
     state: Arc<Mutex<TlasState>>,
     blases: Vec<Arc<dyn ResourceImpl>>,

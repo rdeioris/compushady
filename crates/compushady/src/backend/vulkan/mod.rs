@@ -214,6 +214,9 @@ struct Inflight {
     lists_free: Vec<ListPool>,
     /// Buffers a dropped fence still needed: destroyed once their timeline value is reached.
     graveyard: Vec<(u64, raytracing::RawHandles)>,
+    /// Command pools of dropped recorded lists: destroyed once their last submission's
+    /// timeline value is reached (the graveyard holds buffers only).
+    pools_dead: Vec<(u64, vk::CommandPool)>,
 }
 
 /// The command pool of one command list, with its command buffer and the one of the barriers
@@ -340,6 +343,11 @@ pub(crate) enum Markers {
         /// (final review, I-1).
         list: Box<[std::sync::atomic::AtomicU64]>,
         submitted: Box<[std::sync::atomic::AtomicU64]>,
+        /// Beside each slot's owner: the number of its latest submission, which alone may check
+        /// the end word (a recorded list submits into its slot many times), and that
+        /// submission's timeline value (recorded lists only; 0 otherwise).
+        latest: Box<[std::sync::atomic::AtomicU64]>,
+        values: Box<[std::sync::atomic::AtomicU64]>,
         /// The last submit number given.
         submits: std::sync::atomic::AtomicU64,
     },
@@ -388,7 +396,19 @@ impl Markers {
             let owner = (0..MARKER_SLOTS).map(|_| std::sync::atomic::AtomicU32::new(u32::MAX)).collect();
             let zeros = || (0..MARKER_SLOTS).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
             let submits = std::sync::atomic::AtomicU64::new(0);
-            Some(Markers::Amd { loader, buffer, memory, map: MarkerMap(map as *mut u32), next: std::sync::atomic::AtomicU32::new(0), owner, list: zeros(), submitted: zeros(), submits })
+            Some(Markers::Amd {
+                loader,
+                buffer,
+                memory,
+                map: MarkerMap(map as *mut u32),
+                next: std::sync::atomic::AtomicU32::new(0),
+                owner,
+                list: zeros(),
+                submitted: zeros(),
+                latest: zeros(),
+                values: zeros(),
+                submits,
+            })
         }
     }
 
@@ -412,39 +432,73 @@ impl Markers {
         Some(ticket)
     }
 
-    /// AMD markers: list `ticket`'s end value, written once all of its work is done, and the
-    /// slot's owner set (at submit, before the list can run), with the core's `list_id` and the
-    /// submit number. The core's state lock is held: submit numbers follow queue order.
-    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32, list_id: u64) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if let Markers::Amd { loader, buffer, owner, list, submitted, submits, .. } = self {
-            let slot = ticket % MARKER_SLOTS;
-            list[slot as usize].store(list_id, SeqCst);
-            submitted[slot as usize].store(submits.fetch_add(1, SeqCst) + 1, SeqCst);
-            owner[slot as usize].store(ticket, SeqCst);
-            let offset = 4 * (MARKER_SLOTS + slot) as u64;
+    /// AMD markers: list `ticket`'s end value, written into `cmd` once all of its work is done.
+    pub(crate) unsafe fn record_end(&self, cmd: vk::CommandBuffer, ticket: u32) {
+        if let Markers::Amd { loader, buffer, .. } = self {
+            let offset = 4 * (MARKER_SLOTS + ticket % MARKER_SLOTS) as u64;
             unsafe { loader.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, offset, end_value(ticket)) };
         }
     }
 
-    /// AMD markers: whether list `ticket`, whose fence signaled, reached its end marker. `None`
-    /// when another list was submitted into its slot since: no telling.
-    fn ended(&self, ticket: u32) -> Option<bool> {
-        let Markers::Amd { map, owner, .. } = self else { return None };
+    /// AMD markers: the slot of list `ticket` claimed by a submission (at submit, before the
+    /// list can run), with the core's `list_id`; returns the submit number (0 without AMD
+    /// markers). The core's state lock is held: submit numbers follow queue order. `pending`
+    /// tells whether a timeline value is still pending: a recorded list submitted again while
+    /// an earlier submission of it runs keeps that earlier number (`claimed`).
+    pub(crate) fn claim(&self, ticket: u32, list_id: u64, pending: impl Fn(u64) -> bool) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Markers::Amd { owner, list, submitted, latest, values, submits, .. } = self else { return 0 };
+        let slot = (ticket % MARKER_SLOTS) as usize;
+        let n = submits.fetch_add(1, SeqCst) + 1;
+        let current = MarkerSlot { owner: owner[slot].load(SeqCst), list: list[slot].load(SeqCst), submitted: submitted[slot].load(SeqCst), end_word: 0 };
+        let still_running = current.owner == ticket && pending(values[slot].load(SeqCst));
+        list[slot].store(list_id, SeqCst);
+        submitted[slot].store(claimed(current, ticket, still_running, n), SeqCst);
+        latest[slot].store(n, SeqCst);
+        values[slot].store(0, SeqCst);
+        owner[slot].store(ticket, SeqCst);
+        n
+    }
+
+    /// AMD markers: the timeline value of list `ticket`'s submission `n`, once submitted
+    /// (recorded lists: the next submission's `claim` reads it).
+    pub(crate) fn submitted_at(&self, ticket: u32, n: u64, value: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Markers::Amd { owner, latest, values, .. } = self {
+            let slot = (ticket % MARKER_SLOTS) as usize;
+            if owner[slot].load(SeqCst) == ticket && latest[slot].load(SeqCst) == n {
+                values[slot].store(value, SeqCst);
+            }
+        }
+    }
+
+    /// AMD markers: `claim` and `record_end` of a one-shot list.
+    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32, list_id: u64) -> u64 {
+        let n = self.claim(ticket, list_id, |_| false);
+        unsafe { self.record_end(cmd, ticket) };
+        n
+    }
+
+    /// AMD markers: whether submission `n` of list `ticket`, whose fence signaled, reached its
+    /// end marker. `None` when another submission (of another list, or of the same recorded
+    /// list) was made into its slot since: no telling.
+    fn ended(&self, ticket: u32, n: u64) -> Option<bool> {
+        let Markers::Amd { map, owner, latest, .. } = self else { return None };
         let slot = ticket % MARKER_SLOTS;
         let value = unsafe { std::ptr::read_volatile(map.0.add((MARKER_SLOTS + slot) as usize)) };
         // The owner after the read: a list that takes the slot is its owner before it can run
         // and write the word (review of Task 8, Minor 3).
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        (owner[slot as usize].load(std::sync::atomic::Ordering::SeqCst) == ticket).then_some(value == end_value(ticket))
+        let (o, l) = (owner[slot as usize].load(std::sync::atomic::Ordering::SeqCst), latest[slot as usize].load(std::sync::atomic::Ordering::SeqCst));
+        slot_ended(o, l, ticket, n, value)
     }
 
-    /// AMD markers: list `ticket`'s submission failed, so it never runs: no loss may name it.
-    pub(crate) fn abandon(&self, ticket: u32) {
+    /// AMD markers: submission `n` of list `ticket` failed, so it never runs: no loss may name it.
+    pub(crate) fn abandon(&self, ticket: u32, n: u64) {
         use std::sync::atomic::Ordering::SeqCst;
         if let Markers::Amd { owner, submitted, .. } = self {
             let slot = (ticket % MARKER_SLOTS) as usize;
-            if owner[slot].load(SeqCst) == ticket {
+            if owner[slot].load(SeqCst) == ticket && submitted[slot].load(SeqCst) == n {
                 submitted[slot].store(0, SeqCst);
             }
         }
@@ -483,6 +537,21 @@ pub(crate) fn hung_list(slots: impl IntoIterator<Item = MarkerSlot>) -> Option<u
         .filter(|s| s.owner != u32::MAX && s.submitted != 0 && s.end_word != end_value(s.owner))
         .min_by_key(|s| s.submitted)
         .and_then(|s| (s.list != 0).then_some(s.list))
+}
+
+/// The number a submission of list `ticket` (the queue's `n`-th) leaves in its slot, which held
+/// `current`: a recorded list submitted again while an earlier submission of it may still run
+/// (`still_running`: the slot's latest submission is pending) keeps the slot's number, the
+/// earliest of those still running, so `hung_list` orders it right when that one hangs.
+fn claimed(current: MarkerSlot, ticket: u32, still_running: bool, n: u64) -> u64 {
+    if current.owner == ticket && current.submitted != 0 && still_running { current.submitted } else { n }
+}
+
+/// Whether submission `n` of list `ticket` reached its end marker, from its slot's owner, its
+/// latest submission and end word: `None` when a later submission made into the slot since
+/// (of another list, or of the same recorded list, which zeroes the word when it begins).
+fn slot_ended(owner: u32, latest: u64, ticket: u32, n: u64, end_word: u32) -> Option<bool> {
+    (owner == ticket && latest == n).then_some(end_word == end_value(ticket))
 }
 
 /// The end marker value of list `ticket` (never 0, the value the word starts with).
@@ -1166,12 +1235,22 @@ impl Logical {
         for (_, h) in dead {
             unsafe { h.destroy(&self.device) };
         }
+        let (dead, alive): (Vec<_>, Vec<_>) = inflight.pools_dead.drain(..).partition(|(v, _)| *v <= completed);
+        inflight.pools_dead = alive;
+        for (_, pool) in dead {
+            unsafe { self.device.destroy_command_pool(pool, None) };
+        }
     }
 
-    /// The pool of a new command list, its command buffer begun.
-    pub(crate) fn begin_list(&self) -> Result<ListPool> {
+    /// The pool of a new command list, its command buffer begun. A `reusable` list (spec
+    /// 2026-12-02-reusable-command-lists §5.3) gets a pool of its own, without TRANSIENT, and its
+    /// command buffer is begun with SIMULTANEOUS_USE: a recorded list executes again while
+    /// earlier submissions of it run.
+    pub(crate) fn begin_list(&self, reusable: bool) -> Result<ListPool> {
         let d = &self.device;
-        let reused = {
+        let reused = if reusable {
+            None
+        } else {
             let mut inflight = self.inflight.lock().unwrap();
             self.collect(&mut inflight);
             inflight.lists_free.pop()
@@ -1190,7 +1269,8 @@ impl Logical {
                 p
             }
             None => unsafe {
-                let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(vk::CommandPoolCreateFlags::TRANSIENT);
+                let flags = if reusable { vk::CommandPoolCreateFlags::empty() } else { vk::CommandPoolCreateFlags::TRANSIENT };
+                let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(flags);
                 let pool = d.create_command_pool(&info, None).map_err(vkerr)?;
                 match d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)) {
                     Ok(c) => ListPool { pool, cmd: c[0], prefix: c[1] },
@@ -1201,7 +1281,8 @@ impl Logical {
                 }
             },
         };
-        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let flags = if reusable { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
+        let begin = vk::CommandBufferBeginInfo::default().flags(flags);
         if let Err(e) = unsafe { d.begin_command_buffer(list.cmd, &begin) } {
             self.release_list(list);
             return Err(vkerr(e));
@@ -1274,6 +1355,98 @@ impl Logical {
         // Recycled by the next `begin_list` (one query of the timeline per list, not two).
         inflight.lists_pending.push((value, list));
         Ok(value)
+    }
+
+    /// End a recorded list's command buffer with the host-visibility barrier, as `submit_list`
+    /// does, for `submit_body` to submit many times.
+    pub(crate) fn end_body(&self, list: &ListPool) -> Result<()> {
+        unsafe {
+            host_barrier(&self.device, list.cmd);
+            self.device.end_command_buffer(list.cmd).map_err(vkerr)
+        }
+    }
+
+    /// Submit a recorded list's ended command buffer `body` again (spec
+    /// 2026-12-02-reusable-command-lists §5.3), after `prefix`, recorded into a command buffer of
+    /// the device's resettable pool (`submit_async`'s, recycled once its timeline value is
+    /// reached), in one `vkQueueSubmit` that waits for pending sparse bindings and signals the
+    /// timeline. Returns the timeline value; without timeline semaphores it waits (value 0).
+    pub(crate) fn submit_body(&self, body: vk::CommandBuffer, prefix: Option<Prefix<'_>>) -> Result<u64> {
+        let d = &self.device;
+        // The `cmd` mutex guards the queue and the device's command pool.
+        let _queue = self.cmd.lock().unwrap();
+        let mut inflight = self.inflight.lock().unwrap();
+        let prefix_cmd = match prefix {
+            Some(prefix) => {
+                let completed = match self.timeline {
+                    Some(t) => unsafe { d.get_semaphore_counter_value(t) }.map_err(vkerr)?,
+                    None => u64::MAX,
+                };
+                let (done, still): (Vec<_>, Vec<_>) = inflight.pending.drain(..).partition(|(v, _)| *v <= completed);
+                inflight.pending = still;
+                inflight.free.extend(done.into_iter().map(|(_, c)| c));
+                let cmd = match inflight.free.pop() {
+                    Some(c) => c,
+                    None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }
+                        .map_err(vkerr)?[0],
+                };
+                let recorded = unsafe {
+                    (|| -> Result<()> {
+                        d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
+                        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
+                        prefix(d, cmd);
+                        d.end_command_buffer(cmd).map_err(vkerr)
+                    })()
+                };
+                if let Err(e) = recorded {
+                    inflight.free.push(cmd);
+                    return Err(e);
+                }
+                Some(cmd)
+            }
+            None => None,
+        };
+        let cmds: Vec<vk::CommandBuffer> = prefix_cmd.into_iter().chain([body]).collect();
+        let Some(timeline) = self.timeline else {
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            let r = unsafe {
+                d.queue_submit(self.queue, &submit, self.fence)
+                    .map_err(submit_err)
+                    .and_then(|_| d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr))
+                    .and_then(|_| d.reset_fences(&[self.fence]).map_err(vkerr))
+            };
+            inflight.free.extend(prefix_cmd);
+            return r.map(|_| 0);
+        };
+        let value = inflight.value + 1;
+        let signal_values = [value];
+        let wait_values: Vec<u64> = inflight.sparse_wait.into_iter().collect();
+        let wait_semaphores: Vec<vk::Semaphore> = wait_values.iter().map(|_| timeline).collect();
+        let wait_stages: Vec<vk::PipelineStageFlags> = wait_values.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
+        let semaphores = [timeline];
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(&cmds)
+            .signal_semaphores(&semaphores)
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .push_next(&mut timeline_info)];
+        if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
+            inflight.free.extend(prefix_cmd);
+            return Err(submit_err(e));
+        }
+        inflight.value = value;
+        inflight.sparse_wait = None;
+        inflight.pending.extend(prefix_cmd.map(|c| (value, c)));
+        Ok(value)
+    }
+
+    /// Destroy a dropped recorded list's pool (and its command buffers) once the work of
+    /// timeline value `value`, its last submission, is done (0: never submitted).
+    pub(crate) fn release_body(&self, list: ListPool, value: u64) {
+        let mut inflight = self.inflight.lock().unwrap();
+        inflight.pools_dead.push((value, list.pool));
+        self.collect(&mut inflight);
     }
 
     /// Destroy `buffers` once the work of timeline value `value` is done.
@@ -1417,8 +1590,9 @@ pub(crate) struct VulkanFence {
     pub value: u64,
     /// Buffers the work reads (TLAS instances, BLAS scratch), freed after it completes.
     pub keep: Vec<raytracing::RawBuffer>,
-    /// The list's AMD marker ticket: its end marker is checked when a wait succeeds.
-    pub marker: Option<u32>,
+    /// The list's AMD marker ticket and this submission's number: its end marker is checked
+    /// when a wait succeeds.
+    pub marker: Option<(u32, u64)>,
 }
 
 impl Drop for VulkanFence {
@@ -1439,7 +1613,7 @@ impl super::FenceImpl for VulkanFence {
         // amdgpu's per-queue reset completes the hung list's fence, and RADV reports no loss
         // (it fails the next submission): only the end marker tells (breadcrumbs on).
         match (&self.logical.markers, self.marker) {
-            (Some(m), Some(ticket)) if m.ended(ticket) == Some(false) => Err(Error::DeviceLost { reason: RESET_REASON.into(), report: None }),
+            (Some(m), Some((ticket, n))) if m.ended(ticket, n) == Some(false) => Err(Error::DeviceLost { reason: RESET_REASON.into(), report: None }),
             _ => Ok(()),
         }
     }
@@ -1547,6 +1721,9 @@ impl Drop for Logical {
             for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
                 self.device.destroy_command_pool(p.pool, None);
             }
+            for (_, pool) in inflight.pools_dead {
+                self.device.destroy_command_pool(pool, None);
+            }
             for (_, f) in self.framebuffers.get_mut().unwrap().drain() {
                 self.device.destroy_framebuffer(f, None);
             }
@@ -1613,8 +1790,8 @@ impl DeviceImpl for VulkanDevice {
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
-    fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
-        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?)?))
+    fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
+        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?, desc.reusable)?))
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let logical = self.logical()?;
@@ -1907,5 +2084,41 @@ mod tests {
         assert_eq!(r.open_groups, ["shadows"]);
         // Every list ended: the backend names none, and the numbers decide.
         assert_eq!(hung_list(vec![slot(0, 1, 1, true), slot(1, 2, 2, true)]), None);
+    }
+
+    /// A recorded list (ticket 0, list 7) submitted as the queue's 1st and 3rd submission, with
+    /// list 8 (ticket 1) as the 2nd. Both submissions of list 7 share its slot.
+    #[test]
+    fn a_resubmitted_list_that_hung_first_is_named() {
+        // The 1st submission was still running when the 3rd claimed the slot: the slot keeps
+        // the 1st's number. The 1st hung (its end word is 0), so list 8 never finished either.
+        let first = slot(0, 7, 1, false);
+        let number = claimed(first, 0, true, 3);
+        assert_eq!(number, 1);
+        assert_eq!(hung_list(vec![slot(0, 7, number, false), slot(1, 8, 2, false)]), Some(7));
+    }
+
+    #[test]
+    fn a_resubmitted_list_after_its_runs_finished_takes_the_new_number() {
+        // The 1st submission had finished when the 3rd claimed the slot: the 3rd's number. List
+        // 8 (the 2nd) hung, so the 3rd never started and the end word is still the 1st's.
+        let number = claimed(slot(0, 7, 1, true), 0, false, 3);
+        assert_eq!(number, 3);
+        assert_eq!(hung_list(vec![slot(0, 7, number, true), slot(1, 8, 2, false)]), Some(8));
+        // The 3rd hung after list 8 finished: list 7 is named.
+        assert_eq!(hung_list(vec![slot(0, 7, number, false), slot(1, 8, 2, true)]), Some(7));
+        // Another list's slot (an older ticket) never keeps its number.
+        assert_eq!(claimed(slot(5, 9, 4, false), 0, true, 6), 6);
+    }
+
+    #[test]
+    fn only_the_latest_submission_of_a_slot_checks_its_end_word() {
+        // Submission 1 of ticket 0 completed while submission 3 (the same list) had begun and
+        // zeroed the end word: no telling, not a loss.
+        assert_eq!(slot_ended(0, 3, 0, 1, 0), None);
+        assert_eq!(slot_ended(0, 3, 0, 3, end_value(0)), Some(true));
+        assert_eq!(slot_ended(0, 3, 0, 3, 0), Some(false));
+        // Another list took the slot since.
+        assert_eq!(slot_ended(MARKER_SLOTS, 4, 0, 3, 0), None);
     }
 }

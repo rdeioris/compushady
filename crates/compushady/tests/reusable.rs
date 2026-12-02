@@ -401,12 +401,13 @@ fn finish_gives_back_what_the_recording_took() {
     }
 }
 
-/// The native copies of a recorded list that submissions take turns with: two on D3D12. None
-/// elsewhere for now: Vulkan replays the log until it executes recorded bodies natively, Metal
-/// and wgpu always replay it.
+/// The native copies of a recorded list that submissions take turns with: two on D3D12. On
+/// Vulkan the one recorded command buffer (SIMULTANEOUS_USE) executes again however many
+/// submissions of it run. None on Metal and wgpu, which always replay the log.
 fn native_copies(device: &Device) -> u64 {
     match device.backend() {
         BackendKind::D3D12 => 2,
+        BackendKind::Vulkan => u64::MAX,
         _ => 0,
     }
 }
@@ -441,7 +442,8 @@ fn two_frames_in_flight() {
 
 /// Spec §4.3: three submissions in flight at once, each about 50 ms long, so that none
 /// completes before the third is submitted. On D3D12 the third finds both native copies
-/// running and replays the log. The results are those of three runs everywhere.
+/// running and replays the log; Vulkan never replays. The results are those of three runs
+/// everywhere.
 #[test]
 fn three_deep_replays() {
     for device in reusable_devices() {
@@ -451,8 +453,9 @@ fn three_deep_replays() {
         let recorded = list.finish().unwrap();
         let fences: Vec<Fence> = (0..3).map(|_| device.submit_recorded(&recorded).unwrap()).collect();
         fences.last().unwrap().wait().unwrap();
-        let replays = 3 - native_copies(&device);
+        let replays = 3u64.saturating_sub(native_copies(&device));
         assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());
+        assert_eq!(recorded.debug_submit_count(), 3 - replays, "{:?}", device.backend());
         // The same work as three one-shot lists.
         let (c2, expected) = long_on_zeros(&device, 25 << 20);
         for _ in 0..3 {
@@ -461,6 +464,128 @@ fn three_deep_replays() {
         let got = u32s(&device, &data);
         assert!(got.iter().any(|v| *v != 0), "{:?}: nothing ran", device.backend());
         assert_eq!(got, u32s(&device, &expected), "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Breadcrumbs on (Vulkan with VK_AMD_buffer_marker: every submission of the recorded body
+/// writes the same marker slot, zeroed when it begins and given the end value when it ends):
+/// submissions of one recorded list in flight together, with a one-shot list between them,
+/// each fence waited in order. An earlier submission whose fence signals after a later one
+/// began is not taken for a reset queue, and every submission counts once.
+#[test]
+fn resubmissions_with_breadcrumbs() {
+    if !shaders::dxc::available() {
+        println!("skipped: DXC not available");
+        return;
+    }
+    for device in breadcrumb_devices() {
+        if !device.capabilities().reusable_lists {
+            println!("skipped: {:?} has no reusable command lists", device.backend());
+            continue;
+        }
+        let backend = device.backend();
+        let (c, data) = counter(&device);
+        let (busy, _busy_data) = long_on_zeros(&device, 1 << 20);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.set_label("tick");
+        list.push_group("frame");
+        list.dispatch(&busy, 64, 1, 1, &[]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.pop_group().unwrap();
+        let recorded = list.finish().unwrap();
+        for round in 0..3 {
+            let mut fences = vec![device.submit_recorded(&recorded).unwrap(), device.submit_recorded(&recorded).unwrap()];
+            let mut one_shot = device.create_command_list().unwrap();
+            one_shot.dispatch(&busy, 64, 1, 1, &[]).unwrap();
+            fences.push(device.submit(one_shot).unwrap());
+            fences.push(device.submit_recorded(&recorded).unwrap());
+            for (i, f) in fences.iter().enumerate() {
+                f.wait().unwrap_or_else(|e| panic!("{backend:?}: round {round}, fence {i}: {e}"));
+            }
+        }
+        assert_eq!(u32s(&device, &data), [9], "{backend:?}");
+        assert_eq!(recorded.debug_replays(), 9 - recorded.debug_submit_count(), "{backend:?}");
+        assert!(!device.is_lost(), "{backend:?}");
+        clean(&device);
+    }
+}
+
+/// Ray down from (0.25, 5, 0.25) onto the scene: `result` gets the hit distance and instance id.
+const RAY_DOWN: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    RayDesc ray;
+    ray.Origin = float3(0.25, 5, 0.25);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    result[0] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1;
+    result[1] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? (float)q.CommittedInstanceID() : -1;
+}
+"#;
+
+/// A recorded list that builds a BLAS from vertices it uploads, a TLAS over it, and casts a ray,
+/// submitted twice per round with a one-shot list building another scene between its
+/// submissions, nothing waited until the round ends. The recorded builds keep their scratch
+/// memory and TLAS instance uploads for the list's whole life (a one-shot build takes scratch
+/// from the device's pool meanwhile), and every native submission after the first orders its
+/// builds after the previous one's. The ray sees each round's triangle height.
+#[test]
+fn recorded_builds_between_one_shot_builds() {
+    for device in reusable_devices() {
+        if !device.capabilities().raytracing {
+            println!("skipped: {:?} has no ray tracing", device.backend());
+            continue;
+        }
+        let backend = device.backend();
+        let triangle = |y: f32| bytes(&[0.0f32, y, 0.0, 1.0, y, 0.0, 0.0, y, 1.0]);
+        let upload = device.create_buffer(BufferDesc { size: 36, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let vertices = gpu_buffer(&device, &triangle(0.0), 0);
+        let geometry = [BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }];
+        let blas = device.create_blas(&geometry).unwrap();
+        let tlas = device.create_tlas(1).unwrap();
+        let out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
+        let shader = shaders::hlsl(RAY_DOWN, "main", "cs_6_5");
+        let ray = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.copy(&upload, &vertices, &CopyRegion::default()).unwrap();
+        list.build_blas(&blas, &geometry, BuildMode::Build).unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 7)], BuildMode::Build).unwrap();
+        list.dispatch(&ray, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        // The one-shot scene: its own BLAS, TLAS and output.
+        let other_vertices = gpu_buffer(&device, &triangle(-2.0), 0);
+        let other_geometry = [BlasGeometry::Triangles { vertices: &other_vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }];
+        let other_blas = device.create_blas(&other_geometry).unwrap();
+        let other_tlas = device.create_tlas(1).unwrap();
+        let other_out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
+        let other_ray = device.create_compute(&shader, ComputeDesc { srv: &[other_tlas.resource()], uav: &[&other_out], ..Default::default() }).unwrap();
+        for (round, y) in [1.0f32, 2.0, 0.5].into_iter().enumerate() {
+            upload.upload(&triangle(y), 0).unwrap();
+            let mut fences = vec![device.submit_recorded(&recorded).unwrap()];
+            let mut one_shot = device.create_command_list().unwrap();
+            one_shot.build_blas(&other_blas, &other_geometry, BuildMode::Build).unwrap();
+            one_shot.build_tlas(&other_tlas, &[TlasInstance::new(&other_blas, TlasInstance::IDENTITY, 3)], BuildMode::Build).unwrap();
+            one_shot.dispatch(&other_ray, 1, 1, 1, &[]).unwrap();
+            fences.push(device.submit(one_shot).unwrap());
+            fences.push(device.submit_recorded(&recorded).unwrap());
+            for f in &fences {
+                f.wait().unwrap();
+            }
+            let got: Vec<f32> = words_of(&device, &out).into_iter().map(f32::from_le_bytes).collect();
+            assert!((got[0] - (5.0 - y)).abs() < 1e-4 && got[1] == 7.0, "{backend:?}: round {round}: {got:?}");
+            let other: Vec<f32> = words_of(&device, &other_out).into_iter().map(f32::from_le_bytes).collect();
+            assert!((other[0] - 7.0).abs() < 1e-4 && other[1] == 3.0, "{backend:?}: round {round}, one-shot: {other:?}");
+        }
         clean(&device);
     }
 }
