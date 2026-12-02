@@ -188,14 +188,15 @@ impl MetalCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
         // Command buffers run in commit order, not creation order: created here, committed at submit.
         // With breadcrumbs, a failure tells each encoder's execution status.
-        let cb = if gpu.breadcrumbs {
-            let d = MTLCommandBufferDescriptor::new();
-            d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
-            gpu.queue.commandBufferWithDescriptor(&d)
-        } else {
-            gpu.queue.commandBuffer()
-        }
-        .ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+        let cb = new_command_buffer(|| {
+            if gpu.breadcrumbs {
+                let d = MTLCommandBufferDescriptor::new();
+                d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
+                gpu.queue.commandBufferWithDescriptor(&d)
+            } else {
+                gpu.queue.commandBuffer()
+            }
+        })?;
         Ok(Self {
             gpu,
             cb,
@@ -226,7 +227,7 @@ impl MetalCommandList {
     fn ensure_trailing(&mut self) -> Result<()> {
         if self.trailing.is_none() {
             let event = self.gpu.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
-            let cb = self.gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+            let cb = new_command_buffer(|| self.gpu.queue.commandBuffer())?;
             self.trailing = Some((cb, event));
         }
         Ok(())
@@ -376,6 +377,15 @@ impl MetalCommandList {
         self.close();
         self.begin(kind, touches)
     }
+}
+
+/// A command buffer from `make`, whose autoreleased reference is released before returning: a
+/// list dropped uncommitted (a reusable list after `finish`, a poisoned one) then frees its
+/// command buffers, and their places in the queue, when it drops. Otherwise they lived as long
+/// as the caller's autorelease pool, often the thread, and `commandBuffer` blocked once the
+/// queue's 64 places were taken.
+fn new_command_buffer(make: impl FnOnce() -> Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+    objc2::rc::autoreleasepool(|_| make()).ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))
 }
 
 impl Drop for MetalCommandList {
