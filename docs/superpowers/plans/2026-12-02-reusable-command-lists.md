@@ -51,9 +51,9 @@ Per-submit data comes from buffers the application rewrites between submits, inc
   - Allowed.
   - Vulkan bodies are begun with `SIMULTANEOUS_USE`.
   - D3D12 re-executes closed lists, since their allocators are never reset while they live.
-  - Task 1 checks both:
-    - **D3D12:** if its debug layer refuses re-executing a list still in flight, `D3d12Recorded::ready()` returns false while the last value is pending, and that submission replays the log.
-    - **Vulkan:** if `SIMULTANEOUS_USE` costs more than 5% of GPU time, bodies are begun without it, and `ready()` is false while the previous submission is pending.
+  - **Task 1 found (2026-12-02):**
+    - **D3D12** refuses re-executing a list still in flight (debug-layer error 553). By the user's ruling of 2026-12-02, `D3d12Recorded` keeps **two native copies**: the recorded one, and one built at `finish` by replaying the log into a fresh native list. Each submit uses the copy whose last value has completed, the older one if both have. `ready()` is false only when both are pending; that submission replays the log.
+    - **Vulkan:** `SIMULTANEOUS_USE` costs nothing measurable (under 1% of GPU time on the RTX 3070 and the RX 6650 XT), so bodies use it and `ready()` is always true.
 
     The results are the same either way; only the CPU cost differs (review B-1, M-8).
   - **Scratch:** a list with builds passes `full = true` on every native submission after the first. The submission number comes from `fetch_add` under the device lock (review I-7).
@@ -303,21 +303,28 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
 **Files:** `crates/compushady/src/backend/d3d12/{mod.rs,command_list.rs}`.
 
 - [ ] **Step 1: `Logical::release_after(pair, value)`.** It closes the pair if needed and puts it in `pending` with `value`, as `submit_segments` does for executed pairs (I-9).
-- [ ] **Step 2: `finish`** produces a `D3d12Recorded`:
-  - close every segment once and keep the pairs;
+- [ ] **Step 2: `finish`** produces a `D3d12Recorded` with two copies (Q3, spec §5.2):
+  - **Copy 0** is the list just recorded. Close every segment once and keep the pairs.
+  - **Copy 1:** replay the core's log into a fresh D3D12 native list and close it. The core calls a new `CommandListImpl::finish_with_second(self, second: Box<dyn CommandListImpl>)`, or the equivalent the code suggests; the code wins. Copy 1 has its own pairs, decaying maps, scratch, uploads and temporaries.
+  - **Shared:** the binding versions, held once.
+  - For each copy:
   - keep each segment's `decaying` map. The prefix code borrows it, so no clone is needed (M-2);
   - move in `keep`, the binding `versions` (not drained), `accel_scratch` (not given back), and the pending TLAS references as a cloneable `Vec` (Q7);
   - drop an empty last segment.
 - [ ] **Step 3: `D3d12Recorded::submit`.**
-  - Build the prefix lists only, from pool pairs, and call `ExecuteCommandLists([prefix, segment])` per segment, without `Close()` on the kept ones.
+  - Pick the copy whose `last` is at most `GetCompletedValue()`, the older one if both are.
+  - Build the prefix lists only, from pool pairs and that copy's decaying maps, and call `ExecuteCommandLists([prefix, segment])` per segment, without `Close()` on the kept ones.
   - Signal once. The prefix pairs go to `pending`.
-  - Stamp the versions, re-ticket the scratch, and apply a `PendingBlases` built from the kept `Vec`.
-  - Store the value as `last`.
-  - `ready()` is `true`, or, if Task 1 Step 2 found re-execution in flight refused, `GetCompletedValue() >= last`.
-- [ ] **Step 4: Drop:**
+  - Stamp the shared versions, re-ticket that copy's scratch, and apply a `PendingBlases` built from that copy's kept `Vec`.
+  - Store the value as that copy's `last`.
+  - `ready()` is true when either copy's `last` has completed.
+- [ ] **Step 4: Drop.** For each copy, with that copy's `last`:
   - the pairs through `release_after(pair, last)`;
   - the scratch through `give_back_scratch(chunks, last)`, or 0 if never submitted;
-  - the keep items into `garbage` with `last`.
+  - the keep items into `garbage`.
+- [ ] **Step 4b: Tests** (added to `tests/reusable.rs`, D3D12 and every backend):
+  - `two_frames_in_flight`: submit the same recorded list 6 times, waiting only for the fence from two submits earlier, with `COMPUSHADY_TEST_DEBUG=1`. No debug-layer error 553, and the results are right.
+  - `three_deep_replays`: submit 3 times without waiting, each submission running a 50 ms busy loop so that none completes early. A hidden `RecordedList::debug_replays()` counter reads 1 on D3D12 (the third submit), 0 on Vulkan (`SIMULTANEOUS_USE`), and 3 on Metal and wgpu (always replayed). The results are right everywhere.
 - [ ] **Step 5: Run** `reusable` on D3D12 with and without `COMPUSHADY_TEST_DEBUG=1`, then the full gate. Commit (`Resubmit recorded lists on D3D12`).
 
 ---

@@ -152,7 +152,7 @@ Data that changes per submission lives there.
 
 - A `RecordedList` may be submitted again before its earlier submissions complete. The queue runs submissions in order.
 - A list that builds a BLAS or TLAS uses the same scratch memory in every native execution. Every native submission after the first therefore begins with a full barrier, which orders its builds after the previous execution's. The submission number that decides this is taken under the device lock. Lists without builds pay nothing.
-- Where a backend cannot execute a native list that is still executing (§9), that submission replays the log instead (§5.1). The results are the same; only the CPU cost differs.
+- D3D12 cannot execute a native list that is still executing, so it alternates two native copies (§5.2). A submission that finds every native copy still running replays the log instead (§5.1). The results are the same; only the CPU cost differs.
 - Applications that rewrite per-frame buffers while a submission is in flight need one recorded list per frame in flight, each with its own buffers. The README shows the two-frame pattern.
 
 ### 4.4 Lifetimes
@@ -203,15 +203,19 @@ One-shot lists keep no log.
 ### 5.2 D3D12
 
 - **Recording** is unchanged: segments of allocator and list pairs, split around heap and bindless operations, each with its map of resources that promote from `COMMON` and decay back to it.
-- **`finish`:**
-  - closes every segment once;
-  - keeps the pairs, which never return to the pool while the recorded list lives. The pool's `acquire` resets allocators, and a closed list can be executed again as long as its allocator isn't reset;
-  - keeps the decaying maps, the binding versions, the scratch chunks, the TLAS uploads and the copy temporaries.
+- **Two native copies.** D3D12 refuses to execute a closed list again while an earlier execution of it is still running (debug-layer error 553; see the Errata). So a recorded list keeps **two** native copies of its body and alternates between them, and a renderer with one frame in flight always finds a copy that has finished.
+  - `finish` closes the list it recorded into as the first copy. It then builds the second copy by replaying the log (§5.1) into a fresh native list.
+  - Each copy keeps its own pairs, decaying maps, scratch chunks, TLAS uploads and copy temporaries. Both share the same binding versions, since the replay uses the snapshots taken at record time.
+  - A copy's pairs never return to the pool while the recorded list lives. The pool's `acquire` resets allocators, and a closed list can be executed again as long as its allocator isn't reset.
 - **Each native submit:**
-  1. builds new prefix lists only, from pool pairs, from each segment's decaying map, the barriers and the full barrier;
-  2. runs `ExecuteCommandLists([prefix, segment])` per segment with the kept segments, then signals the fence once;
-  3. stamps the versions and the scratch with the new value.
-- **Drop:** the pairs go back to the pool's pending list with the last signalled value, and the scratch and temporaries with that value too.
+  1. picks the copy whose last execution has completed, the older one if both have;
+  2. builds new prefix lists only, from pool pairs, from that copy's decaying maps, the barriers and the full barrier;
+  3. runs `ExecuteCommandLists([prefix, segment])` per segment with that copy's segments, then signals the fence once;
+  4. stamps that copy's scratch and the shared binding versions with the new value.
+
+  If both copies are still running, that submission replays the log (§5.1), as when a list is submitted more than two deep.
+- **Cost:** a second recording at `finish`, and twice the command memory.
+- **Drop:** each copy's pairs go back to the pool's pending list with that copy's last signalled value, and its scratch and temporaries with that value too.
 - **Bundles are not used.** They cannot hold barriers, copies, clears, queries or acceleration structure builds.
 
 ### 5.3 Vulkan
@@ -310,8 +314,14 @@ A measurement example, `examples/resubmit.rs`, compares re-recording with resubm
   - One-shot lists keep `ONE_TIME_SUBMIT` on Vulkan and keep no log.
 - **Rust source breaks:** the new fields `Capabilities::reusable_lists` and `DeviceLostReport::submission`, for full struct literals.
 - **The C API only grows.**
-- **Open points that the plan's first task settles before any code depends on them:**
-  - Whether the D3D12 debug layer accepts executing a closed list again while its previous execution is still running. If it doesn't, a D3D12 submission that finds its previous one still running replays the log (§5.1).
-  - Whether `SIMULTANEOUS_USE` costs GPU time on Vulkan. If it costs more than 5%, bodies are begun without it, and a submission whose previous one is still pending replays the log.
+- **The plan's first task settled the two open points** (see the Errata).
 
-  Departures go into a dated "Errata" section of this spec.
+  Departures go into the dated "Errata" section below.
+
+## Errata (2026-12-02)
+
+- **D3D12 re-execution in flight is refused.**
+  - Executing a closed list again while an earlier execution is pending gives debug-layer ERROR id 553: "Failed to execute a command list ... because the command queue fence has not advanced past previous executions of the command list."
+  - This happens for back-to-back `ExecuteCommandLists` calls and for one call holding the list twice, with GPU-based and synchronized queue validation on or off. The output was still correct, and the device wasn't removed.
+  - **User ruling, 2026-12-02:** a recorded list keeps two native copies on D3D12 and alternates (§5.2). It replays the log only when both are still running.
+- **Vulkan `SIMULTANEOUS_USE` costs nothing measurable.** The GPU time per execution changed by -0.14% / +0.67% on the RTX 3070 and 0.00% / -0.06% on a Radeon RX 6650 XT (RADV), with no CPU difference, over 10,000 submissions per variant. Resubmitting while pending is clean under validation and synchronization validation. §5.3 stands: one copy, begun with `SIMULTANEOUS_USE`.
