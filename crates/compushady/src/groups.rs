@@ -65,10 +65,10 @@ impl GroupLog {
         Ok(seq)
     }
 
-    /// `name` is already a `stored_name`.
+    /// `name` in full: the stored name is cut here (only when events are kept).
     pub(crate) fn marker(&mut self, seq: u32, name: &str) {
         if self.keep_events {
-            self.events.push((seq, GroupEvent::Marker(name.to_string())));
+            self.events.push((seq, GroupEvent::Marker(stored_name(name))));
         }
     }
 
