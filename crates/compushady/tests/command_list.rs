@@ -998,6 +998,76 @@ fn rays_indirect_args_written_by_a_dispatch() {
     }
 }
 
+/// Final review I-2 (P1): test 1 with the arguments in a buffer placed in a heap. On Metal a
+/// placed buffer is untracked, so the write and the argument read in the same compute encoder
+/// are ordered only by the memory barrier the core's use of `args` brings.
+#[test]
+fn rays_indirect_args_placed_in_a_heap() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        if !device.capabilities().heaps {
+            println!("skipped: {backend:?} has no heaps");
+            continue;
+        }
+        let heap = device.create_heap(HeapType::Default, 1 << 16).unwrap();
+        let args = device.create_buffer_placed(BufferDesc { size: 32, stride: 4, ..Default::default() }, Some((&heap, 0))).unwrap();
+        gpu_u32(&device, &[0; 8]).copy_to(&args, &CopyRegion::default()).unwrap();
+        let writer = device.create_compute(&shaders::hlsl(args_writer(4, [13, 7, 2]), "main", "cs_6_0"), ComputeDesc { uav: &[&args], ..Default::default() }).unwrap();
+        let cover = gpu_u32(&device, &[u32::MAX; 256]);
+        let dims = gpu_u32(&device, &[u32::MAX; 4]);
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let rb = device.create_buffer(BufferDesc { size: 256 * 4, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&writer, 1, 1, 1, &[]).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 16, &[]).unwrap();
+        list.copy(&cover, &rb, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, expected_cover(13 * 7 * 2, 256), "{backend:?}");
+        assert_eq!(read_u32(&device, &dims), vec![13, 7, 2, u32::MAX], "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
+/// Every ray adds one to `count[0]`.
+const COUNT_LIBRARY: &str = r#"
+RWStructuredBuffer<uint> count : register(u0);
+
+[shader("raygeneration")]
+void raygen()
+{
+    InterlockedAdd(count[0], 1);
+}
+"#;
+
+/// Task 4 review minor 2: 631 indirect ray dispatches in one list take more than one patch chunk
+/// (D3D12: 630 slots a chunk, so the last starts a second chunk and grows `patch_indirect`;
+/// Metal: 256 slots a chunk, so the 257th starts the second). 630 dispatches of (1, 1, 1), then
+/// one of (5, 1, 1): 635 rays.
+#[test]
+fn rays_indirect_past_one_patch_chunk() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[1, 1, 1, 5, 1, 1]);
+        let count = gpu_u32(&device, &[0]);
+        let rt = device.create_raytracer(&shaders::hlsl(COUNT_LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "raygen", uav: &[&count], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..630 {
+            list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        }
+        list.dispatch_rays_indirect(&rt, &args, 12, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &count), vec![635], "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
 /// Spec 2026-12-02 §8 tests 3 and 8: two indirect ray dispatches in one list, from offsets 0 and
 /// 12 of one buffer, into different UAVs (rebound between them: bindings are taken at record
 /// time). On D3D12 the second reuses the first's patch chunk; on Metal it takes a second slot.

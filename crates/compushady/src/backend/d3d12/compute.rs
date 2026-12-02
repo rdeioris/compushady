@@ -1601,6 +1601,8 @@ mod tests {
     fn empty_tables_have_no_address_and_the_size_follows_the_tables() {
         let d = rays_desc(0x10000, (64, 32), (128, 0), (192, 64), [13, 7, 2]);
         assert_eq!(d.RayGenerationShaderRecord.StartAddress, 0x10000);
+        assert_eq!(d.RayGenerationShaderRecord.SizeInBytes, RECORD);
+        assert_eq!([d.MissShaderTable.StrideInBytes, d.HitGroupTable.StrideInBytes, d.CallableShaderTable.StrideInBytes], [RECORD; 3]);
         assert_eq!((d.MissShaderTable.StartAddress, d.MissShaderTable.SizeInBytes), (0x10000 + 64, 32));
         assert_eq!((d.HitGroupTable.StartAddress, d.HitGroupTable.SizeInBytes), (0, 0));
         assert_eq!(d.CallableShaderTable.StartAddress, 0x10000 + 192);
