@@ -122,7 +122,15 @@ impl Shader {
             return Ok(blob.clone());
         }
         let blob = Arc::new(match &*self.source {
-            Source::Hlsl { source, entry_point, profile, options } => compile_hlsl_with(source, entry_point, profile, options, target)?,
+            Source::Hlsl { source, entry_point, profile, options } => {
+                let (blob, reflection) = compile_hlsl_reflecting(source, entry_point, profile, options, target)?;
+                // The SPIR-V the MSL is made from differs from the `Spirv` target only in image
+                // formats and debug info flags: the same bindings, so either reflection serves.
+                if let Some(r) = reflection {
+                    self.reflection.lock().unwrap().get_or_insert_with(|| Arc::new(r));
+                }
+                blob
+            }
             Source::Wgsl { source, entry_point } => compile_wgsl(source, entry_point, target)?,
             Source::Glsl { source, entry_point } => compile_glsl(source, entry_point, target)?,
             Source::Blob(b) if b.binary_type == target => b.clone(),
@@ -355,6 +363,12 @@ pub fn compile_hlsl(source: &str, entry_point: &str, profile: &str, binary_type:
 
 /// Compile HLSL for `binary_type` now, with `options`.
 pub fn compile_hlsl_with(source: &str, entry_point: &str, profile: &str, options: &CompileOptions, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
+    compile_hlsl_reflecting(source, entry_point, profile, options, binary_type).map(|(blob, _)| blob)
+}
+
+/// As [`compile_hlsl_with`], with the reflection of the SPIR-V MSL and GLSL are made from
+/// (so that a [`Shader`] reflects without compiling SPIR-V again).
+fn compile_hlsl_reflecting(source: &str, entry_point: &str, profile: &str, options: &CompileOptions, binary_type: ShaderBinaryType) -> Result<(ShaderBlob, Option<Reflection>)> {
     #[cfg(feature = "dxc")]
     {
         let output = match binary_type {
@@ -363,7 +377,7 @@ pub fn compile_hlsl_with(source: &str, entry_point: &str, profile: &str, options
             // MSL and GLSL: through SPIR-V and SPIRV-Cross (as the legacy module did).
             // Ray tracing libraries on Metal: kept as HLSL, the RayTracer rewrites them.
             #[cfg(feature = "spirv-cross")]
-            ShaderBinaryType::Msl if profile.starts_with("lib_") => return rt_emulation::library_blob(source, profile, options),
+            ShaderBinaryType::Msl if profile.starts_with("lib_") => return Ok((rt_emulation::library_blob(source, profile, options)?, None)),
             // MSL output exists for compute, vertex, pixel, amplification and mesh shaders (Metal
             // Rasterizer), GLSL for compute shaders only: other stages would fail deep in
             // SPIRV-Cross with a confusing message.
@@ -379,13 +393,14 @@ pub fn compile_hlsl_with(source: &str, entry_point: &str, profile: &str, options
             #[cfg(feature = "spirv-cross")]
             ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {
                 let spirv = dxc::compile_with_options(source, entry_point, profile, dxc::DxcOutput::SpirvInferredFormats, &[], options)?;
-                return from_spirv(spirv, binary_type, "HLSL");
+                let reflection = reflect_spirv(&spirv).ok();
+                return Ok((from_spirv(spirv, binary_type, "HLSL")?, reflection));
             }
             other => return Err(unsupported("HLSL", other)),
         };
         let code = dxc::compile_with_options(source, entry_point, profile, output, &[], options)?;
         let entry_point = (!profile.starts_with("lib_")).then(|| entry_point.to_string());
-        Ok(ShaderBlob { binary_type, code, entry_point, workgroup_size: [0; 3] })
+        Ok((ShaderBlob { binary_type, code, entry_point, workgroup_size: [0; 3] }, None))
     }
     #[cfg(not(feature = "dxc"))]
     {
