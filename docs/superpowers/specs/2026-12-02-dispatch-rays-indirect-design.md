@@ -1,6 +1,6 @@
 # Indirect ray dispatches (`dispatch_rays_indirect`)
 
-Status: draft, awaiting user review. This is the step after step 6 (timestamps and debugging, `2026-11-28-timestamps-debugging-design.md`) in the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1, command lists (`2026-11-28-command-lists-design.md`), and on the ray-tracing pipelines that step 4 (`2026-11-28-ray-tracing-design.md`) left in place. It doesn't depend on step 6's code: where the two meet (§4.5) it says so.
+Status: approved by the user 2026-12-02. This is the step after step 6 (timestamps and debugging, `2026-11-28-timestamps-debugging-design.md`) in the work that lets a full renderer (Sandtable) run on compushady. It builds on step 1, command lists (`2026-11-28-command-lists-design.md`), and on the ray-tracing pipelines that step 4 (`2026-11-28-ray-tracing-design.md`) left in place. It doesn't depend on step 6's code: where the two meet (§4.5) it says so.
 
 ## 1. Problem
 
