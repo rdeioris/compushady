@@ -74,3 +74,202 @@ void main(uint3 id : SV_DispatchThreadID)
         clean(&device);
     }
 }
+
+/// `value_of(i)` of the shaders below: the thread index in the low word and a hash of it in the
+/// high word, so values that a 32-bit atomic would order by their low words differ in the high one.
+const VALUE_OF: &str = "uint64_t value_of(uint i)
+{
+    uint h = i * 2654435761u;
+    h ^= h >> 13;
+    return ((uint64_t)(h & 0xffff) << 32) | i;
+}
+";
+
+fn value_of(i: u32) -> u64 {
+    let mut h = i.wrapping_mul(2654435761);
+    h ^= h >> 13;
+    (((h & 0xffff) as u64) << 32) | i as u64
+}
+
+/// The devices with `Capabilities::int64_atomics` (`shared`: `int64_atomics_shared` too); says
+/// why the others are skipped.
+fn atomic_devices(shared: bool) -> Vec<Device> {
+    devices()
+        .into_iter()
+        .filter(|d| {
+            let caps = d.capabilities();
+            assert!(caps.int64_atomics || !caps.int64_atomics_shared, "{:?}: int64_atomics_shared without int64_atomics", d.backend());
+            let has = if shared { caps.int64_atomics_shared } else { caps.int64_atomics };
+            if !has {
+                println!("skipped: {:?} has no {}", d.backend(), if shared { "int64_atomics_shared" } else { "int64_atomics" });
+            }
+            has
+        })
+        .collect()
+}
+
+/// Per slot `i % slots` of `threads` threads, `pick` (min or max) of `value_of(i)` over `init`.
+fn expected(threads: u32, slots: u32, init: u64, pick: fn(u64, u64) -> u64) -> Vec<u64> {
+    let mut out = vec![init; slots as usize];
+    for i in 0..threads {
+        let s = &mut out[(i % slots) as usize];
+        *s = pick(*s, value_of(i));
+    }
+    out
+}
+
+/// 1,024 threads min `value_of(i)` into slot `i % 16` of a structured buffer.
+#[test]
+fn min_over_many_threads() {
+    if no_dxc() {
+        return;
+    }
+    let source = format!(
+        "RWStructuredBuffer<uint64_t> slots : register(u0);
+{VALUE_OF}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{ InterlockedMin(slots[id.x % 16], value_of(id.x)); }}
+"
+    );
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    let want = expected(1024, 16, u64::MAX, u64::min);
+    // A 32-bit atomic would order by the low words (the thread index): slot s would end at s.
+    assert!(want.iter().enumerate().any(|(s, v)| *v as u32 != s as u32));
+    for device in atomic_devices(false) {
+        assert_eq!(run(&device, &shader, &[u64::MAX; 16], 8, 16), want, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// `min_over_many_threads` with InterlockedMax, the slots starting at 0.
+#[test]
+fn max_over_many_threads() {
+    if no_dxc() {
+        return;
+    }
+    let source = format!(
+        "RWStructuredBuffer<uint64_t> slots : register(u0);
+{VALUE_OF}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{ InterlockedMax(slots[id.x % 16], value_of(id.x)); }}
+"
+    );
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    let want = expected(1024, 16, 0, u64::max);
+    for device in atomic_devices(false) {
+        assert_eq!(run(&device, &shader, &[0; 16], 8, 16), want, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// 4,096 threads each add 2^32 / 4096 + 1: the sum carries into the high word.
+#[test]
+fn add_carries_into_the_high_word() {
+    if no_dxc() {
+        return;
+    }
+    let source = "RWStructuredBuffer<uint64_t> slots : register(u0);
+[numthreads(64, 1, 1)]
+void main() { InterlockedAdd(slots[0], 0x100000000ull / 4096 + 1); }
+";
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    for device in atomic_devices(false) {
+        assert_eq!(run(&device, &shader, &[0], 8, 64), [0x1_0000_1000], "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// 1,024 threads each add 1 with a compare-exchange loop, from 0xFFFF_FF00 across 2^32.
+#[test]
+fn compare_exchange_crosses_2_32() {
+    if no_dxc() {
+        return;
+    }
+    // The loop is bounded: a broken atomic gives a wrong sum, not a hang.
+    let source = "RWStructuredBuffer<uint64_t> slots : register(u0);
+[numthreads(64, 1, 1)]
+void main()
+{
+    uint64_t expected = 0xFFFFFF00ull;
+    for (uint n = 0; n < 4096; n++)
+    {
+        uint64_t original;
+        InterlockedCompareExchange(slots[0], expected, expected + 1, original);
+        if (original == expected)
+            break;
+        expected = original;
+    }
+}
+";
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    for device in atomic_devices(false) {
+        assert_eq!(run(&device, &shader, &[0xFFFF_FF00], 8, 16), [0x1_0000_0300], "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// InterlockedMin64 at 8-byte offsets of a byte-address buffer, checked as `min_over_many_threads`.
+/// D3D12 only: DXC compiles it to SPIR-V as a 32-bit atomic (spec §4.4), which could pass by
+/// accident elsewhere.
+#[test]
+fn byte_address_min() {
+    if no_dxc() {
+        return;
+    }
+    let source = format!(
+        "RWByteAddressBuffer slots : register(u0);
+{VALUE_OF}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{ slots.InterlockedMin64((id.x % 16) * 8, value_of(id.x)); }}
+"
+    );
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    let want = expected(1024, 16, u64::MAX, u64::min);
+    for device in atomic_devices(false) {
+        if device.backend() != BackendKind::D3D12 {
+            println!("skipped: {:?} (byte-address 64-bit atomics are D3D12 only)", device.backend());
+            continue;
+        }
+        assert_eq!(run(&device, &shader, &[u64::MAX; 16], 0, 16), want, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// 64 groups of 64 threads min `value_of(i)` into a group-shared `uint64_t[4]` (slot `i % 4`);
+/// thread 0 of every group writes its group's array out.
+#[test]
+fn groupshared_min() {
+    if no_dxc() {
+        return;
+    }
+    let source = format!(
+        "RWStructuredBuffer<uint64_t> slots : register(u0);
+groupshared uint64_t shared_min[4];
+{VALUE_OF}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+{{
+    if (index < 4)
+        shared_min[index] = 0xFFFFFFFFFFFFFFFFull;
+    GroupMemoryBarrierWithGroupSync();
+    InterlockedMin(shared_min[index % 4], value_of(id.x));
+    GroupMemoryBarrierWithGroupSync();
+    if (index == 0)
+    {{
+        for (uint k = 0; k < 4; k++)
+            slots[group.x * 4 + k] = shared_min[k];
+    }}
+}}
+"
+    );
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    let mut want = vec![u64::MAX; 256];
+    for i in 0..4096u32 {
+        let s = &mut want[((i / 64) * 4 + i % 4) as usize];
+        *s = (*s).min(value_of(i));
+    }
+    for device in atomic_devices(true) {
+        assert_eq!(run(&device, &shader, &[0; 256], 8, 64), want, "{:?}", device.backend());
+        clean(&device);
+    }
+}

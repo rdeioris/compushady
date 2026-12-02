@@ -210,6 +210,11 @@ pub(crate) struct Logical {
     pub shader_16bit: bool,
     /// OPTIONS1 Int64ShaderOps: 64-bit integers in shaders (DXIL flagged INT64_OPS).
     pub int64_ops: bool,
+    /// Shader model 6.6, Int64ShaderOps and OPTIONS11 AtomicInt64OnDescriptorHeapResourceSupported:
+    /// every UAV is bound through descriptor tables (spec 2026-12-02-int64-atomics §5.1).
+    pub int64_atomics: bool,
+    /// `int64_atomics` and OPTIONS9 AtomicInt64OnGroupSharedSupported.
+    pub int64_atomics_shared: bool,
     /// Free acceleration structure scratch chunks, with the fence value of their last list.
     pub(crate) scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
     /// Free dispatch_rays_indirect patch chunks, with the fence value of their last list.
@@ -667,6 +672,19 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &mut options1 as *mut _ as *mut _, std::mem::size_of_val(&options1) as u32)
                 .is_ok()
                 && options1.Int64ShaderOps.as_bool();
+            let mut options11 = D3D12_FEATURE_DATA_D3D12_OPTIONS11::default();
+            let int64_atomics = sm66
+                && int64_ops
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, &mut options11 as *mut _ as *mut _, std::mem::size_of_val(&options11) as u32)
+                    .is_ok()
+                && options11.AtomicInt64OnDescriptorHeapResourceSupported.as_bool();
+            let mut options9 = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+            let int64_atomics_shared = int64_atomics
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &mut options9 as *mut _ as *mut _, std::mem::size_of_val(&options9) as u32)
+                    .is_ok()
+                && options9.AtomicInt64OnGroupSharedSupported.as_bool();
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -681,6 +699,8 @@ impl D3d12Device {
                 unrestricted_copy_offsets,
                 shader_16bit,
                 int64_ops,
+                int64_atomics,
+                int64_atomics_shared,
                 info_queue,
                 device,
                 queue,
@@ -722,8 +742,8 @@ impl DeviceImpl for D3d12Device {
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.is_some(),
             reusable_lists: true,
-            int64_atomics: false,
-            int64_atomics_shared: false,
+            int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
+            int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
         }
     }
     fn int64_ops(&self) -> bool {
