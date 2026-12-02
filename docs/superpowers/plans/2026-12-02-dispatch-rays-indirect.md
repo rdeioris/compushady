@@ -21,6 +21,14 @@
 
 None needs the user: the one user decision in the spec (Q6, tightening `dispatch_indirect`) was ruled on 2026-12-02 and is followed as ruled. Task 8 writes every departure from the spec into a dated "Errata" section of the spec.
 
+**Plan review folded (4cafafc).** `docs/superpowers/plans/2026-12-02-dispatch-rays-indirect.review.md` is folded in, by the controller's ruling: every finding (I-1, I-2, M-1 to M-10) is adopted.
+- Q7 gains a test (I-1); Q11 lists every file step 6 still changes (M-9); Q13 is new (I-2).
+- Task 3 gains `rays_indirect_across_a_segment_split` (I-1), a slow argument writer and a negative run (I-2), VUID checks in the `command_list.rs` tests (M-5), a direct-only push-constant check (M-8) and the three `VulkanResource` literals (M-3).
+- Tasks 4 and 5 run the negative check too (I-2) and lose the dead code (M-1); Task 5 binds `Some(*b)` (M-2).
+- Task 6 and the gate run the capi tests one backend per process (M-4); `indirect` under W2 is a plain run (M-6).
+- Task 7's Python refusals add the in-pass case; the rest is an erratum (M-7). Task 8's errata grow (M-10).
+- No task boundary moved: I-1's test lands in Task 3 and starts running on D3D12 in Task 4, like the other GPU tests.
+
 - **Q1. Is `rayTracingPipelineTraceRaysIndirect` really required alongside `rayTracingPipeline` (spec §3.3, written from memory)?** Checked against the Vulkan specification on 2026-12-02 (docs.vulkan.org, Features chapter, "Feature Requirements"): "If `VK_KHR_ray_tracing_pipeline` is supported, the following features must be supported: `rayTracingPipeline`, `rayTracingPipelineTraceRaysIndirect`, `rayTraversalPrimitiveCulling` if `VK_KHR_ray_query` is supported." The claim holds.
   - **Recommended:** still read the feature at device creation and require it for `rt_pipeline`, so a non-conformant driver reports `raytracing_pipeline: false` instead of a pipeline that half works (spec §3.3). Enable it next to `rayTracingPipeline`. No new capability flag (spec Q2).
   - Task 3 also prints the feature from `vulkaninfo` on Windows and Linux, so the reports show what the test GPUs say.
@@ -41,16 +49,27 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
   - The tightening changes what JS (`dispatchIndirect`) and Python accept too: they go through the same Rust call. Their existing tests use aligned offsets on Default buffers, so nothing breaks; the docs say so (Task 8).
 - **Q7. D3D12 patch chunks across segments.** A D3D12 list is cut into segments around heap and bindless operations, each in its own `ExecuteCommandLists`, and buffers decay to `COMMON` between them (`d3d12/command_list.rs` module comment).
   - **Recommended:** the list keeps, per patch chunk, whether the current segment left it in `INDIRECT_ARGUMENT`. `split()` resets every flag to "not": the next copy into the chunk then relies on implicit promotion from `COMMON` to `COPY_DEST` (legal for buffers), exactly like a fresh chunk. A chunk already in `INDIRECT_ARGUMENT` in this segment gets an explicit `INDIRECT_ARGUMENT → COPY_DEST` first (spec §4.1 step 1).
+  - **Reachable from any frame (review I-1):** any heap or bindless operation between two `dispatch_rays_indirect` calls of one list splits it (`begin_op` before the operation, `record` after it), so the second ray dispatch takes the next slot of the same chunk in a later segment. A renderer like Sandtable does this every frame. Task 3 adds `rays_indirect_across_a_segment_split` (indirect rays, a heap compute dispatch, indirect rays again, in one list); it runs on D3D12 from Task 4 under GPU-based validation, where a wrong reset is a `D3D12 ERROR`.
 - **Q8. Where the D3D12 command signature lives (spec §4.1).** `Logical` already caches indirect command signatures by argument type and stride (`indirect_signature`, `draw_signatures`).
   - **Recommended:** `Logical::dispatch_rays_signature()` is `indirect_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS, 104)`: created on first use and kept in `Logical`, without a new field. Erratum (the spec says "next to `dispatch_signature`").
 - **Q9. Patch pools.** Spec §4.1 and §4.3 ask for per-device pools recycled when the list's fence or command buffer completes, "as the scratch pool does".
   - **Recommended:** a second `crate::scratch::Pool` per device (`patch_pool`, next to `scratch_pool`), not the scratch pool itself: patch chunks carry the label `"compushady dispatch_rays_indirect patch"` (spec §4.5), which a scratch chunk must not inherit. D3D12 chunks: Default heap, no flags, created in `COMMON`. Metal chunks: tracked, `StorageModeShared` buffers made by the device (spec §4.3).
 - **Q10. The Metal patch kernel's divisors (spec §4.3, "generated from `THREADS`").** `shaders::rt_emulation` (which holds `THREADS`) compiles only with the `dxc` and `spirv-cross` features, and the Metal backend never names it.
   - **Recommended:** the kernel source is generated from the `RayTracer`'s own `MTLComputePipeline` threadgroup size (`MetalCompute::threads`, which the emulation sets from `THREADS`), and `Gpu` caches one patch pipeline per threadgroup size (one entry in practice). It can't drift from the dispatch it feeds. Erratum.
-- **Q11. Narrow edits in files step 6 still changes.** `crates/compushady-capi/src/lib.rs`, `python/compushady/{__init__,_native}.py` and `crates/compushady/src/backend/metal/command_list.rs` change again in step 6 Tasks 8–11.
-  - **Recommended:** every edit to them in this plan is an insertion next to a named anchor (a function, a `def`, a `_sig` line, an `Op` arm, a struct field), never a reformat or a move. Task 1 Step 1 checks the anchors exist after the rebase. If an anchor is gone, adapt to the code and say so in the report.
+- **Q11. Narrow edits in files step 6 still changes.** Step 6 Tasks 8–13 change these files again (review M-9 completed the list):
+  - `crates/compushady-capi/src/lib.rs`;
+  - `python/compushady/{__init__,_native}.py`;
+  - `crates/compushady/src/backend/metal/{command_list,mod}.rs`;
+  - `crates/compushady/src/backend/vulkan/mod.rs` (`Logical`, device creation), `vulkan/command_list.rs` (`marker_ticket`, `debug_group`), `vulkan/resource.rs` (a `VulkanFence` literal);
+  - the core `crates/compushady/src/command_list.rs` and `crates/compushady/src/backend/mod.rs` (`debug_encoder_numbers`).
+  - **Recommended:** every edit to them in this plan is an insertion next to a named anchor (a function, a `def`, a `_sig` line, an `Op` arm, a struct field, the `rt_pipeline` block), never a reformat or a move. Task 1 Step 1 checks the anchors exist after the rebase. If an anchor is gone, adapt to the code and say so in the report.
 - **Q12. The C test.** Spec §8 test 9 asks for the C list call and the C one-shot submit with test 1's coverage check.
-  - **Recommended:** a `compushady-capi` unit test builds the device, buffers and `RayTracer` in Rust, wraps them in the C handle types (`CompushadyDevice(..)`, `CompushadyResource(..)`, `CompushadyRayTracer(..)`, possible inside the crate), and drives `compushady_command_list_dispatch_rays_indirect`, `compushady_device_submit`, `compushady_raytracer_dispatch_rays_indirect_submit` and `compushady_fence_wait` through their C signatures. The arguments are uploaded, not GPU-written: test 1's GPU write is a core path the Rust test covers; the C test checks the C plumbing and the coverage.
+  - **Recommended:** a `compushady-capi` unit test builds the device, buffers and `RayTracer` in Rust, wraps them in the C handle types (`CompushadyDevice(..)`, `CompushadyResource(..)`, `CompushadyRayTracer(..)`, possible inside the crate), and drives `compushady_command_list_dispatch_rays_indirect`, `compushady_device_submit`, `compushady_raytracer_dispatch_rays_indirect_submit` and `compushady_fence_wait` through their C signatures. The arguments are uploaded, not GPU-written: test 1's GPU write is a core path the Rust test covers; the C test checks the C plumbing and the coverage. It honours `COMPUSHADY_TEST_BACKEND`, and the gate runs it one backend per process (review M-4).
+- **Q13. Can test 1 see a missing barrier? (review I-2)** Only D3D12 can tell by itself: its debug layer checks `CopyBufferRegion`'s source state. On Vulkan, `vkCmdTraceRaysIndirectKHR` reads its arguments through a device address, which synchronization validation cannot attribute to a buffer, so a missing `SHADER_WRITE → INDIRECT_COMMAND_READ` dependency goes unreported. Metal has no hazard validator. And a one-thread writer of three words finishes long before the argument fetch, barrier or not.
+  - **Recommended:**
+    - the argument writer runs a dependent multiply-add chain of `1 << 18` steps (about 1 ms on one thread) before it stores, and the stored values depend on the chain, so a fetch that doesn't wait reads the zeros the buffer starts with and test 1 fails;
+    - Tasks 3, 4 and 5 each run a one-off negative check on their backend: a local, uncommitted patch drops `resource_use(args)` from `CommandList::dispatch_rays_indirect`, test 1 runs, the result goes into the report, and the patch is reverted (`git checkout -- crates/compushady/src/command_list.rs`). If test 1 still passes on a backend, the report says the barrier is untested there; nothing else changes;
+    - an erratum to spec §8 tests 1 and 8 (Task 8).
 
 ## Global Constraints
 
@@ -78,6 +97,9 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
   The archive is of `HEAD`, so commit first: every remote run, including a "see it fail" run, is of a commit. A test goes in with whatever stub makes it compile everywhere; WIP commits by path are fine, amending is not. Without the `touch`, cargo reuses stale objects.
 - **Tests that create devices** use the debug-aware `devices()` (`tests/command_list.rs`'s own, or `debug_common::devices()`), and fail on validation reports (`no_hazards` in `command_list.rs`, `clean` in `raytracing.rs`). Skips print `println!("skipped: …")`.
 - **Validation runs (spec §8 test 8):** every task that touches barriers, argument buffers or a backend's recording (Tasks 1–5) also runs the binaries in `$NEW` with validation (W2, L's debug line, M's debug line) and greps the output for `VUID`, `SYNC-HAZARD` and `D3D12 ERROR`/`D3D12 CORRUPTION`. On Windows W2 turns on Vulkan synchronization validation (`VK_LAYER_VALIDATE_SYNC=1 VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1`) and D3D12 GPU-based validation (`COMPUSHADY_SYNC_VALIDATION=1`), as `tests/command_list.rs`'s module comment describes. Metal runs of the new tests use `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`.
+  - Vulkan messages go to the device's debug-message list, not to stdout, so the `grep VUID` of these lines only catches what a test prints: the new tests themselves fail on `VUID-` messages (`clean` in `raytracing.rs`, `no_hazards_or_vuids` in `command_list.rs`, review M-5).
+  - `tests/indirect.rs` keeps its plain `devices()` and checks no messages: its `indirect` run under W2 is a plain run (its refusals touch no barriers, review M-6).
+  - **Negative barrier check (Q13):** Tasks 3, 4 and 5 run it once each, on their backend, with a local patch that is never committed.
 - **`$NEW`:** `NEW="--test command_list --test raytracing --test indirect"` in every task.
 - **The full gate.** Every task ends with it. A task may skip a platform only when it changes no code compiled there, and then says so. Write the per-backend counts into the task report and compare them with the baseline (Task 1 Step 1).
   - **W (Windows, Git Bash),** GPU check before each GPU line:
@@ -87,7 +109,7 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
     export CARGO_TARGET_DIR=R:/cs-ri-target-w CARGO_INCREMENTAL=0
     for b in d3d12 vulkan; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done
     for w in dx12 vulkan; do WGPU_BACKEND=$w COMPUSHADY_TEST_BACKEND=wgpu cargo test -j 8 -p compushady --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done
-    cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"
+    for b in d3d12 vulkan; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done
     cargo build -j 8 -p compushady-capi && cargo build -j 8 --release -p compushady-capi
     export COMPUSHADY_NATIVE_LIB=R:/cs-ri-target-w/release/compushady_native.dll
     export COMPUSHADY_DXC_PATH="$(find R:/cs-ri-target-w/debug -type d -name windows-x64 -path '*compushady-dxc*' | head -1)"
@@ -113,7 +135,7 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
     ssh roberto@192.168.173.111 'cd /var/tmp/roberto-br/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
       for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done;
       COMPUSHADY_TEST_DEBUG=1 VK_LAYER_VALIDATE_SYNC=1 VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing --test indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|VUID|SYNC-HAZARD";
-      cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; cargo build -j 8 --release -p compushady-capi &&
+      for b in vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; done; cargo build -j 8 --release -p compushady-capi &&
       export COMPUSHADY_DXC_PATH=$(find target -type d -name linux-x64 -path "*compushady-dxc*" | head -1 | xargs realpath) &&
       cd test && for b in vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.so COMPUSHADY_BACKEND=$b PYTHONPATH=../python /var/tmp/roberto-br/cmdlist-venv/bin/python -m unittest 2>&1 | grep -E "^(OK|FAILED|Ran)"; done'
     ```
@@ -124,13 +146,14 @@ None needs the user: the one user decision in the spec (Q6, tightening `dispatch
     ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
       for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked"; done;
       MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing --test indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked";
-      cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; cargo build -j 8 --release -p compushady -p compushady-capi &&
+      for b in metal vulkan wgpu; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1 2>&1 | grep -E "^test result|FAILED"; done; cargo build -j 8 --release -p compushady -p compushady-capi &&
       export COMPUSHADY_DXC_PATH="$(cd "$(find target -type d -name macos-universal | head -1)" && pwd)" &&
       cd test && for b in metal vulkan wgpu; do COMPUSHADY_NATIVE_LIB=../target/release/libcompushady_native.dylib COMPUSHADY_BACKEND=$b PYTHONPATH=../python python3 -m unittest 2>&1 | grep -E "^(OK|FAILED|Ran)"; done'
     ```
 
     `COMPUSHADY_DXC_PATH` must be absolute on the Mac: a relative one breaks after `cd test`.
   - **Known flakes:** Mac Metal `placed_resources_in_a_pass` flaked once on the step 6 baseline, and Python on Metal occasionally reports `errors=3` and passes on rerun: rerun once before treating either as a failure, and say so in the report.
+  - **capi per backend (review M-4):** every capi line runs one backend per process, like the Rust suites. The existing capi tests use the default backend whatever the variable says, so they count once per line: compare per line with the baseline, which Task 1 Step 1 records with these same lines.
   - **Baseline:** Task 1 Step 1 records it after the rebase onto `main` with step 6 merged (the counts of `9d0c529` in the step 6 plan are out of date: step 6 added tests). New tests add to the passed count; nothing else may change. Python wgpu `errors=` counts and Mac Vulkan's `errors=1` (`test_bindless`) stay as in the baseline.
 - **Compatibility (spec §6, Q6):**
   - Nothing existing changes behaviour, except `dispatch_indirect` (Rust, C, Python, JS), which now refuses an unaligned offset, a Readback buffer and an `offset + 12` that overflows, with `Error::Value`. All three were undefined behaviour in the APIs before.
@@ -203,6 +226,11 @@ grep -n "compushady_command_list_dispatch_rays\"\|def dispatch_rays_submit" pyth
 grep -n "Op::DispatchRays {" crates/compushady/src/backend/metal/command_list.rs
 grep -n "fn debug_encoder_count" crates/compushady/src/command_list.rs
 grep -n "DRAW_INDEXED_INDIRECT_ARGS_SIZE = " python/compushady/__init__.py
+grep -n "let mut rt_pipeline_features" crates/compushady/src/backend/vulkan/mod.rs
+grep -n "fn record_dispatch_rays(" crates/compushady/src/backend/vulkan/compute.rs
+grep -n "extended_usage:" crates/compushady/src/backend/vulkan/resource.rs
+grep -n "fn draw_indirect_count" crates/compushady/src/backend/mod.rs
+grep -n "Op::DispatchRays {" crates/compushady/src/backend/vulkan/command_list.rs crates/compushady/src/backend/d3d12/command_list.rs
 ```
 
 Run the full gate (W; W2; WASM; L; M) on the rebased, unchanged branch, after the GPU check. Write each backend's `test result` lines, the capi count and the Python totals into the report: this is the baseline every later task compares with.
@@ -656,12 +684,12 @@ W, W2, WASM, L, M (the Mac build is the check that the Metal arm compiles). Expe
 - Modify: `crates/compushady/src/backend/vulkan/resource.rs` (`struct VulkanResource`, its one literal, a new method)
 - Modify: `crates/compushady/src/backend/vulkan/compute.rs` (`record_dispatch_rays_indirect` after `record_dispatch_rays`)
 - Modify: `crates/compushady/src/backend/vulkan/command_list.rs` (the arm of Task 2)
-- Test: `crates/compushady/tests/command_list.rs` (helpers, tests 1, 3, 7), `crates/compushady/tests/raytracing.rs` (helpers, tests 2, 4, 5, 6)
+- Test: `crates/compushady/tests/command_list.rs` (helpers, tests 1, 3, 7, and the segment-split test of review I-1), `crates/compushady/tests/raytracing.rs` (helpers, tests 2, 4, 5, 6)
 
 **Interfaces:**
 - Consumes: `Op::DispatchRaysIndirect`, `CommandList::dispatch_rays_indirect`, the `RayTracer` one-shots (Task 2); `VulkanCompute::{sbt, record_into}`, `Logical::rt_pipeline`.
 - Produces (backend): `VulkanResource::device_address(&self) -> Result<u64>` (cached); `VulkanCompute::record_dispatch_rays_indirect(&self, d: &ash::Device, cmd: vk::CommandBuffer, args: &dyn ResourceImpl, offset: u64, push: &[u8]) -> Result<()>`.
-- Produces (tests): `RAYS_INDIRECT_NOT_YET: &[BackendKind]` in both test files (Tasks 4 and 5 edit it); `COVER_LIBRARY`, `args_writer`, `cover_raytracer`, `expected_cover` in both test files.
+- Produces (tests): `RAYS_INDIRECT_NOT_YET: &[BackendKind]` in both test files (Tasks 4 and 5 edit it); `COVER_LIBRARY`, `args_writer` (slow, Q13), `cover_raytracer`, `expected_cover`, `rays_indirect_ready` in both test files; `no_hazards_or_vuids` and `HEAP_INCREMENT` in `tests/command_list.rs` only.
 
 - [ ] **Step 1: Write the GPU tests**
 
@@ -693,9 +721,26 @@ void raygen()
 }
 "#;
 
-/// A compute shader writing `(x, y, z)` at u32 `index` of `args` (a structured buffer of uints).
+/// A compute shader writing `(x, y, z)` at u32 `index` of `args` (a structured buffer of uints,
+/// zeros before), after a dependent multiply-add chain of 1 << 18 steps (about 1 ms on one
+/// thread, plan Q13). The stored values depend on the chain (`k` is 0 unless the chain lands on
+/// one constant), so the compiler keeps it, and a read of `args` that doesn't wait for this
+/// write sees zeros: test 1 then fails.
 fn args_writer(index: u32, [x, y, z]: [u32; 3]) -> String {
-    format!("RWStructuredBuffer<uint> args : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() {{ args[{index}] = {x}; args[{}] = {y}; args[{}] = {z}; }}\n", index + 1, index + 2)
+    format!(
+        "RWStructuredBuffer<uint> args : register(u0);\n\
+         [numthreads(1, 1, 1)]\n\
+         void main()\n\
+         {{\n\
+         uint v = args[{index}];\n\
+         for (uint i = 0; i < (1u << 18); i++)\n\
+         v = v * 1664525u + 1013904223u;\n\
+         uint k = v == 0x9e3779b9u ? 0x80000000u : 0u;\n\
+         args[{index}] = {x}u ^ k; args[{i1}] = {y}u ^ k; args[{i2}] = {z}u ^ k;\n\
+         }}\n",
+        i1 = index + 1,
+        i2 = index + 2
+    )
 }
 
 fn cover_raytracer(device: &Device, cover: &Buffer, dims: &Buffer) -> RayTracer {
@@ -705,6 +750,18 @@ fn cover_raytracer(device: &Device, cover: &Buffer, dims: &Buffer) -> RayTracer 
 /// `len` words: `1 + i` for the first `count`, the 0xFFFFFFFF prefill after.
 fn expected_cover(count: u32, len: u32) -> Vec<u32> {
     (0..len).map(|i| if i < count { i + 1 } else { u32::MAX }).collect()
+}
+
+/// `no_hazards`, plus validation-layer VUIDs (review M-5), with the exception `clean` in
+/// tests/raytracing.rs makes. One read of the messages: reading them clears them.
+fn no_hazards_or_vuids(device: &Device) {
+    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
+    let hazard = |m: &str| {
+        !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"))
+    };
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
+    assert!(reports.is_empty(), "{:?}: {reports:#?}", device.backend());
 }
 
 /// Devices that run dispatch_rays_indirect (with DXC), or why not.
@@ -748,7 +805,7 @@ fn rays_indirect_args_written_by_a_dispatch() {
         let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(got, expected_cover(13 * 7 * 2, 256), "{backend:?}");
         assert_eq!(read_u32(&device, &dims), vec![13, 7, 2, u32::MAX], "{backend:?}");
-        no_hazards(&device);
+        no_hazards_or_vuids(&device);
     }
 }
 
@@ -776,7 +833,7 @@ fn two_rays_indirect_dispatches_in_one_list() {
         assert_eq!(read_u32(&device, &dims_a), vec![4, 4, 1, u32::MAX], "{backend:?}: first");
         assert_eq!(read_u32(&device, &cover_b), expected_cover(9, 64), "{backend:?}: second");
         assert_eq!(read_u32(&device, &dims_b), vec![9, 1, 1, u32::MAX], "{backend:?}: second");
-        no_hazards(&device);
+        no_hazards_or_vuids(&device);
     }
 }
 
@@ -799,10 +856,72 @@ fn rays_indirect_shares_the_compute_encoder() {
         assert_eq!(list.debug_encoder_count(), if backend == BackendKind::Metal { 1 } else { 0 }, "{backend:?}");
         device.submit(list).unwrap().wait().unwrap();
         assert_eq!(read_u32(&device, &cover), expected_cover(15, 64), "{backend:?}");
-        no_hazards(&device);
+        no_hazards_or_vuids(&device);
+    }
+}
+
+/// `t[i] += 1` for 64 threads, the buffer picked by heap index from the push constant.
+const HEAP_INCREMENT: &str = r#"
+struct Push { uint target; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RWStructuredBuffer<uint> t = ResourceDescriptorHeap[push.target];
+    t[id.x] += 1;
+}
+"#;
+
+/// Review I-1 (plan Q7): a heap compute dispatch between two indirect ray dispatches cuts a
+/// D3D12 list into segments (before and after it), so the second ray dispatch takes the next
+/// slot of the first's patch chunk in a later segment, where the chunk has decayed to COMMON.
+/// Under GPU-based validation (W2) a wrong chunk state is a D3D12 error. Other backends fence
+/// the heap dispatch; the results must hold there too.
+#[test]
+fn rays_indirect_across_a_segment_split() {
+    for device in devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let heap = match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
+            Ok(h) => h,
+            Err(Error::Unsupported(m)) => {
+                println!("skipped: {backend:?}: {m}");
+                continue;
+            }
+            Err(e) => panic!("{backend:?}: {e}"),
+        };
+        let shader = shaders::hlsl(HEAP_INCREMENT, "main", "cs_6_6");
+        if let Err(e) = shader.compile(device.shader_binary_type()) {
+            println!("skipped: {backend:?} cannot compile SM 6.6 heap access: {e}");
+            continue;
+        }
+        let counts = gpu_u32(&device, &[0; 64]);
+        let index = heap.add_uav(&counts).unwrap();
+        let inc = device.create_compute(&shader, ComputeDesc { heap: Some(&heap), push_size: 4, ..Default::default() }).unwrap();
+        let args = gpu_u32(&device, &[4, 4, 1, 9, 1, 1]);
+        let (cover_a, dims_a) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let (cover_b, dims_b) = (gpu_u32(&device, &[u32::MAX; 64]), gpu_u32(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover_a, &dims_a);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        list.dispatch(&inc, 1, 1, 1, &index.to_le_bytes()).unwrap();
+        rt.bind_uav(0, &cover_b).unwrap();
+        rt.bind_uav(1, &dims_b).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 12, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &cover_a), expected_cover(16, 64), "{backend:?}: before the split");
+        assert_eq!(read_u32(&device, &dims_a), vec![4, 4, 1, u32::MAX], "{backend:?}: before the split");
+        assert_eq!(read_u32(&device, &counts), vec![1; 64], "{backend:?}: the heap dispatch");
+        assert_eq!(read_u32(&device, &cover_b), expected_cover(9, 64), "{backend:?}: after the split");
+        assert_eq!(read_u32(&device, &dims_b), vec![9, 1, 1, u32::MAX], "{backend:?}: after the split");
+        no_hazards_or_vuids(&device);
     }
 }
 ```
+
+If `DescriptorHeap::add_uav` returns another type than `u32`, push its index as 4 little-endian bytes all the same (`tests/heap.rs` shows the call).
 
 In `crates/compushady/tests/raytracing.rs`, after `use compushady::*;`:
 
@@ -928,14 +1047,16 @@ fn rays_indirect_matches_dispatch_rays() {
         rt.bind_uav(0, &direct_out).unwrap();
         rt.dispatch_rays(16, 8, 1, &push).unwrap();
         let (indirect, direct) = (read_bytes(&device, &indirect_out), read_bytes(&device, &direct_out));
-        assert_eq!(indirect, direct, "{backend:?}");
-        // Not a trivially equal pair: every ray wrote one of the three outcomes, and each occurs.
-        let values: Vec<f32> = indirect.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        // The direct image alone first (review M-8): no ray tracing test used push constants
+        // before this one. Not a trivial image either: every ray wrote one of the three
+        // outcomes, and each occurs.
+        let values: Vec<f32> = direct.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         let outcomes = [103.75f32, 204.75, -0.75];
-        assert!(values.iter().all(|v| outcomes.contains(v)), "{backend:?}: {values:?}");
+        assert!(values.iter().all(|v| outcomes.contains(v)), "{backend:?}: direct dispatch_rays with push constants: {values:?}");
         for o in outcomes {
-            assert!(values.contains(&o), "{backend:?}: no {o} in {values:?}");
+            assert!(values.contains(&o), "{backend:?}: direct dispatch_rays with push constants: no {o} in {values:?}");
         }
+        assert_eq!(indirect, direct, "{backend:?}: indirect against direct");
         clean(&device);
     }
 }
@@ -1061,7 +1182,7 @@ git commit -m "WIP: dispatch_rays_indirect GPU tests" -- crates/compushady/tests
 COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing rays_indirect -- --test-threads=1
 ```
 
-Expected: the 7 new tests FAIL with "dispatch_rays_indirect on vulkan: not implemented yet" (the poisoned list), except that `rays_indirect_refusals_leave_the_list_usable` gets through its refusals first. On `COMPUSHADY_TEST_BACKEND=d3d12` they print `skipped` and pass.
+Expected: the 8 new tests FAIL with "dispatch_rays_indirect on vulkan: not implemented yet" (the poisoned list), except that `rays_indirect_refusals_leave_the_list_usable` gets through its refusals first. On `COMPUSHADY_TEST_BACKEND=d3d12` they print `skipped` and pass.
 
 - [ ] **Step 3: The feature (Q1)**
 
@@ -1094,7 +1215,7 @@ In `crates/compushady/src/backend/vulkan/resource.rs`, `struct VulkanResource`, 
     address: std::sync::OnceLock<u64>,
 ```
 
-In the struct's one literal (`Ok(Arc::new(VulkanResource {`, find it with `grep -n "VulkanResource {" crates/compushady/src/backend/vulkan/*.rs`), add `address: std::sync::OnceLock::new(),`. In `impl VulkanResource`:
+Add `address: std::sync::OnceLock::new(),` to all three literals of the struct (review M-3): the buffer's `Self {` in the buffer constructor, the texture's `Self {` in the texture constructor, and the view's `Ok(Arc::new(VulkanResource {`. The compiler lists any you miss ("missing field `address`"). In `impl VulkanResource`:
 
 ```rust
     /// The buffer's device address (fetched once). Non-sparse buffers of a ray tracing device
@@ -1144,7 +1265,7 @@ The barriers need nothing new: the core asks the default `rays_indirect_args_acc
 - [ ] **Step 6: Run the tests**
 
 Windows Vulkan, GPU check first: `COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing rays_indirect -- --test-threads=1`
-Expected: PASS (7 tests).
+Expected: PASS (8 tests).
 
 Then the validation run (W2's line, Vulkan only first): no `VUID`, no `SYNC-HAZARD`.
 
@@ -1163,9 +1284,23 @@ If `vulkaninfo` is missing on a machine, say so; the tests passing on that machi
 git commit -m "Run dispatch_rays_indirect on Vulkan" -- crates/compushady/src/backend/vulkan/mod.rs crates/compushady/src/backend/vulkan/resource.rs crates/compushady/src/backend/vulkan/compute.rs crates/compushady/src/backend/vulkan/command_list.rs crates/compushady/tests/command_list.rs crates/compushady/tests/raytracing.rs
 ```
 
-- [ ] **Step 8: The full gate**
+- [ ] **Step 8: The negative barrier check on Vulkan (Q13, review I-2)**
 
-W, W2, WASM, L, M. Expected: `command_list` +3 and `raytracing` +4 on every backend (passing, or skipping inside the test where not ready: D3D12, Metal, wgpu, Mac Vulkan); Windows and Linux Vulkan actually run them (check for the absence of `skipped: Vulkan` lines in a `--nocapture` run of one of them); the validation lines are clean.
+On the committed tree, drop the argument buffer's use with a local patch that is never committed, run test 1 on Windows Vulkan without validation (GPU check first), and restore the file:
+
+```bash
+sed -i 's/^        self.resource_use(&mut uses, args, access, stages)?;$/        let _ = (access, stages); \/\/ negative check: no barrier for args/' crates/compushady/src/command_list.rs
+git diff --stat                     # exactly crates/compushady/src/command_list.rs, 1 line
+COMPUSHADY_TEST_BACKEND=vulkan cargo test -j 8 -p compushady --no-fail-fast --test command_list rays_indirect_args_written_by_a_dispatch -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|left:|right:"
+git checkout -- crates/compushady/src/command_list.rs
+git diff --stat                     # empty
+```
+
+Expected: test 1 FAILS (the fetch reads the zeros, or partial coverage). Write the outcome and the assertion message into the report. If it passes, write "the barrier is untested on Vulkan by test 1" in the report and change nothing else. Run the same on Linux Vulkan only if the Windows run passed: apply the same `sed` in `/var/tmp/roberto-br/compushady-rays-indirect` after a fresh copy, run the test there, then undo it with a fresh copy of `HEAD`.
+
+- [ ] **Step 9: The full gate**
+
+W, W2, WASM, L, M. Expected: `command_list` +4 and `raytracing` +4 on every backend (passing, or skipping inside the test where not ready: D3D12, Metal, wgpu, Mac Vulkan); Windows and Linux Vulkan actually run them (check for the absence of `skipped: Vulkan` lines in a `--nocapture` run of one of them); `rays_indirect_across_a_segment_split` runs where descriptor heaps exist and skips with a note elsewhere; the validation lines are clean.
 
 ---
 
@@ -1225,13 +1360,18 @@ Expected: compile error: `PatchSlots` doesn't exist.
 Add to `crates/compushady/src/scratch.rs`, before `#[cfg(test)]`:
 
 ```rust
+// Only the D3D12 and Metal backends use patch slots (review M-1): no dead-code warnings on
+// Linux. The same pattern as `backend/mod.rs`.
 /// The chunk size of dispatch_rays_indirect's patch slots (spec 2026-12-02 §4.1, §4.3).
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 pub(crate) const PATCH_CHUNK: u64 = 64 << 10;
 /// The label of patch chunks, in captures and device-lost reports (spec 2026-12-02 §4.5).
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 pub(crate) const PATCH_LABEL: &str = "compushady dispatch_rays_indirect patch";
 
 /// A list's patch slots: `slot`-byte slots cut in order from chunks of `PATCH_CHUNK` bytes, a
 /// new chunk when the last one is full. The chunks go back to the device's pool with the list.
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 pub(crate) struct PatchSlots<C> {
     slot: u64,
     chunks: Vec<(u64, C)>,
@@ -1505,7 +1645,9 @@ COMPUSHADY_TEST_BACKEND=d3d12 cargo test -j 8 -p compushady --no-fail-fast --tes
 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_SYNC_VALIDATION=1 COMPUSHADY_TEST_BACKEND=d3d12 cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing rays_indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|D3D12 ERROR|D3D12 CORRUPTION"
 ```
 
-Expected: `--lib` PASS (+3: two `patch` tests, `rays_desc_tests`); the 7 GPU tests PASS on D3D12; the validation run reports no `D3D12 ERROR` or `D3D12 CORRUPTION` (GPU-based validation checks the chunk's states as `ExecuteIndirect` reads it). A debug-layer error about the patch chunk's state is a bug in Step 4 (or in Q7's reasoning): fix it, don't filter it.
+Expected: `--lib` PASS (+3: two `patch` tests, `rays_desc_tests`); the 8 GPU tests PASS on D3D12; the validation run reports no `D3D12 ERROR` or `D3D12 CORRUPTION` (GPU-based validation checks the chunk's states as `ExecuteIndirect` reads it). A debug-layer error about the patch chunk's state is a bug in Step 4 (or in Q7's reasoning): fix it, don't filter it.
+
+`rays_indirect_across_a_segment_split` is the run that checks Q7's reset (review I-1): confirm with `--nocapture` that it ran on D3D12 (no `skipped:` line for it) under the validation line above, and write that into the report. If D3D12 here has no descriptor heaps or can't compile SM 6.6 heap access, it skips: stop and report, since Q7 would then be untested.
 
 - [ ] **Step 6: Commit**
 
@@ -1513,9 +1655,24 @@ Expected: `--lib` PASS (+3: two `patch` tests, `rays_desc_tests`); the 7 GPU tes
 git commit -m "Run dispatch_rays_indirect on D3D12" -- crates/compushady/src/scratch.rs crates/compushady/src/backend/d3d12/compute.rs crates/compushady/src/backend/d3d12/mod.rs crates/compushady/src/backend/d3d12/command_list.rs crates/compushady/tests/command_list.rs crates/compushady/tests/raytracing.rs
 ```
 
-- [ ] **Step 7: The full gate**
+- [ ] **Step 7: The negative barrier check on D3D12 (Q13, review I-2)**
 
-W, W2, WASM, L, M. Linux and the Mac compile `scratch.rs` (+2 `--lib` there); the D3D12 code compiles on Windows only. Expected: D3D12 runs the 7 tests; nothing else changes.
+On the committed tree, drop the argument buffer's use with a local patch that is never committed, run test 1 on D3D12 twice (plain, then with the debug layer), and restore the file (GPU check first):
+
+```bash
+sed -i 's/^        self.resource_use(&mut uses, args, access, stages)?;$/        let _ = (access, stages); \/\/ negative check: no barrier for args/' crates/compushady/src/command_list.rs
+git diff --stat                     # exactly crates/compushady/src/command_list.rs, 1 line
+COMPUSHADY_TEST_BACKEND=d3d12 cargo test -j 8 -p compushady --no-fail-fast --test command_list rays_indirect_args_written_by_a_dispatch -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|left:|right:"
+COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=d3d12 cargo test -j 8 -p compushady --no-fail-fast --test command_list rays_indirect_args_written_by_a_dispatch -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|D3D12 ERROR"
+git checkout -- crates/compushady/src/command_list.rs
+git diff --stat                     # empty
+```
+
+Expected: the debug run FAILS with a `D3D12 ERROR` about the argument buffer's state as a copy source; the plain run fails on coverage or passes. Write both outcomes into the report. If the debug run passes too, write "the barrier is untested on D3D12 by test 1" and change nothing else.
+
+- [ ] **Step 8: The full gate**
+
+W, W2, WASM, L, M. Linux and the Mac compile `scratch.rs` (+2 `--lib` there; no dead-code warnings there, M-1); the D3D12 code compiles on Windows only. Expected: D3D12 runs the 8 tests; nothing else changes.
 
 ---
 
@@ -1524,7 +1681,7 @@ W, W2, WASM, L, M. Linux and the Mac compile `scratch.rs` (+2 `--lib` there); th
 Spec §4.3, §4.5 (labels, timestamps), §5 (the Metal access), §8 test 7, Q9, Q10. Metal compiles only on the Mac: write it here, then build and fix it on the Mac in this task.
 
 **Files:**
-- Modify: `crates/compushady/src/backend/metal/compute.rs` (`RayConstants`, `encode_into`, its three callers, `MetalCompute::threads`, `MetalRayTracer::encode_rays_indirect`)
+- Modify: `crates/compushady/src/backend/metal/compute.rs` (`RayConstants`, `encode_into`, its three callers, `MetalRayTracer::encode_rays_indirect`)
 - Modify: `crates/compushady/src/backend/metal/mod.rs` (`struct Gpu`, its literal, `rays_patch`, `rays_patch_source`, `take_patch`, `give_back_patches`, `rays_indirect_args_access`, a unit test)
 - Modify: `crates/compushady/src/backend/metal/command_list.rs` (Q11: one field, its initializer, `Drop`, `submit`, the arm)
 - Test: `crates/compushady/tests/{command_list,raytracing}.rs` (delete `RAYS_INDIRECT_NOT_YET` and its uses)
@@ -1650,21 +1807,15 @@ pub(crate) enum RayConstants<'a> {
                 if let Some(c) = &constants {
                     match c {
                         RayConstants::Inline(v) => unsafe { enc.setBytes_length_atIndex(NonNull::new(v.as_ptr() as *mut _).unwrap(), 16, buffer_index) },
-                        RayConstants::Buffer(b, offset) => unsafe { enc.setBuffer_offset_atIndex(Some(b), *offset, buffer_index) },
+                        // `b` is `&&ProtocolObject<..>` here (matched through `&constants`): deref once (review M-2).
+                        RayConstants::Buffer(b, offset) => unsafe { enc.setBuffer_offset_atIndex(Some(*b), *offset, buffer_index) },
                     }
                     buffer_index += 1;
                 }
             }
 ```
 
-`encode_rays` passes `Some(RayConstants::Inline([x, y, z, 0]))`; `encode_dispatch` and `encode_dispatch_indirect` keep `None`. Add to `impl MetalCompute`:
-
-```rust
-    /// Threads per threadgroup.
-    pub(crate) fn threads(&self) -> MTLSize {
-        self.threads
-    }
-```
+`encode_rays` passes `Some(RayConstants::Inline([x, y, z, 0]))`; `encode_dispatch` and `encode_dispatch_indirect` keep `None`. No accessor for `MetalCompute::threads`: `MetalRayTracer` is in the same module and reads the field (review M-1).
 
 In `impl MetalRayTracer`, after `encode_rays`:
 
@@ -1765,11 +1916,26 @@ ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-rays-indirect && ex
   MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --no-fail-fast --test command_list --test raytracing rays_indirect -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|skipped"'
 ```
 
-Expected: `rays_patch_tests` PASS; the 7 GPU tests PASS on Metal, `rays_indirect_shares_the_compute_encoder` included (one encoder). Compile errors are fixed here, in follow-up commits by path (`git commit -m "Fix the Metal dispatch_rays_indirect build" -- <paths>`), then copied and rerun. If the encoder count is 2, find out what closed the encoder (a hazard path in `encoder_for`) and report it before changing anything: spec §4.3 says the patch adds no encoder.
+Expected: `rays_patch_tests` PASS; the 8 GPU tests PASS on Metal, `rays_indirect_shares_the_compute_encoder` included (one encoder). Compile errors are fixed here, in follow-up commits by path (`git commit -m "Fix the Metal dispatch_rays_indirect build" -- <paths>`), then copied and rerun. If the encoder count is 2, find out what closed the encoder (a hazard path in `encoder_for`) and report it before changing anything: spec §4.3 says the patch adds no encoder.
 
-- [ ] **Step 7: The full gate**
+- [ ] **Step 7: The negative barrier check on Metal (Q13, review I-2)**
 
-W, W2, WASM, L, M. Expected: every backend with ray tracing pipelines runs the 7 tests (Mac Vulkan skips: MoltenVK has none); Windows `--lib` is unchanged by this task (Metal code doesn't compile there), Mac `--lib` +1.
+On the Mac's copy of the committed tree, drop the argument buffer's use with the same one-line `sed` (never committed: it is applied to the remote tree only), run test 1, then restore the tree with a fresh copy of `HEAD`:
+
+```bash
+ssh roberta@192.168.173.5 '. ~/.cargo/env && cd ~/compushady-rays-indirect && export CARGO_INCREMENTAL=0 &&
+  sed -i "" "s/^        self.resource_use(&mut uses, args, access, stages)?;\$/        let _ = (access, stages); \/\/ negative check: no barrier for args/" crates/compushady/src/command_list.rs &&
+  grep -c "negative check: no barrier for args" crates/compushady/src/command_list.rs &&
+  COMPUSHADY_TEST_BACKEND=metal cargo test -j 8 -p compushady --no-fail-fast --test command_list rays_indirect_args_written_by_a_dispatch -- --test-threads=1 2>&1 | grep -E "^test result|FAILED|panicked|left:|right:"'
+```
+
+Then copy the sources again (Global Constraints), which overwrites the patched file, and check `grep -c "negative check" ~/compushady-rays-indirect/crates/compushady/src/command_list.rs` prints `0`.
+
+Expected: the `grep -c` before the run prints `1`. Metal tracks device-created buffers itself, so test 1 may still pass without the core's barrier: write the outcome into the report either way ("the core's barrier is untested on Metal by test 1" if it passes) and change nothing else.
+
+- [ ] **Step 8: The full gate**
+
+W, W2, WASM, L, M. Expected: every backend with ray tracing pipelines runs the 8 tests (Mac Vulkan skips: MoltenVK has none); Windows `--lib` is unchanged by this task (Metal code doesn't compile there), Mac `--lib` +1.
 
 ---
 
@@ -1931,7 +2097,7 @@ pub unsafe extern "C" fn compushady_command_list_dispatch_rays_indirect(
 
 - [ ] **Step 4: Run the test**
 
-Run on `COMPUSHADY_TEST_BACKEND=vulkan` and `=d3d12` (GPU check first): `cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1`
+Run one backend per process (review M-4; GPU check first): `for b in d3d12 vulkan; do COMPUSHADY_TEST_BACKEND=$b cargo test -j 8 -p compushady-capi --no-fail-fast -- --test-threads=1; done`
 Expected: PASS, capi count +1.
 
 - [ ] **Step 5: Commit**
@@ -1942,7 +2108,7 @@ git commit -m "Add dispatch_rays_indirect to the C API" -- crates/compushady-cap
 
 - [ ] **Step 6: The full gate**
 
-W (the capi line runs every Windows backend: no `COMPUSHADY_TEST_BACKEND` there), L, M; W2 and WASM may be skipped (no core or wasm code changed): say so. Expected: capi +1 everywhere (skips inside the test on wgpu and Mac Vulkan).
+W (its capi line runs one backend per process, review M-4), L, M; W2 and WASM may be skipped (no core or wasm code changed): say so. Expected: capi +1 everywhere (skips inside the test on wgpu and Mac Vulkan).
 
 ---
 
@@ -1986,8 +2152,20 @@ void raygen()
 
 
 def args_writer(index, x, y, z):
-    return "RWStructuredBuffer<uint> args : register(u0);\n[numthreads(1, 1, 1)]\nvoid main() { args[%d] = %d; args[%d] = %d; args[%d] = %d; }\n" % (
-        index, x, index + 1, y, index + 2, z)
+    # Slow on purpose, as tests/command_list.rs's args_writer (plan Q13): a dependent chain of
+    # 1 << 18 multiply-adds, and stored values that depend on it.
+    return (
+        "RWStructuredBuffer<uint> args : register(u0);\n"
+        "[numthreads(1, 1, 1)]\n"
+        "void main()\n"
+        "{\n"
+        "uint v = args[%d];\n"
+        "for (uint i = 0; i < (1u << 18); i++)\n"
+        "v = v * 1664525u + 1013904223u;\n"
+        "uint k = v == 0x9e3779b9u ? 0x80000000u : 0u;\n"
+        "args[%d] = %du ^ k; args[%d] = %du ^ k; args[%d] = %du ^ k;\n"
+        "}\n" % (index, index, x, index + 1, y, index + 2, z)
+    )
 
 
 class CommandListRaysIndirectTests(unittest.TestCase):
@@ -2079,6 +2257,13 @@ and in `class RayTracingTests`:
         ):
             with self.assertRaises(ValueError, msg=what):
                 call()
+        # Inside a render pass (review M-7); sparse and other-device arguments are left to the
+        # Rust tests (an erratum, Task 8).
+        target = Texture2D(16, 16, R8G8B8A8_UNORM)
+        cl.begin_render([(target, (0.0, 0.0, 0.0, 1.0))])
+        with self.assertRaises(ValueError, msg="in a pass"):
+            cl.dispatch_rays_indirect(raytracer, args, 0)
+        cl.end_render()
         cl.dispatch_rays_indirect(raytracer, args, 0)
         cl.submit().wait()
         self.assertEqual(read_words(cover), cover_of(2, 64))
@@ -2270,6 +2455,10 @@ Recorded with the implementation plan (`docs/superpowers/plans/2026-12-02-dispat
 - §8 test 6, last bullet: without ray tracing pipelines no `RayTracer` exists, so the GPU test asserts `create_raytracer`'s `Error::Unsupported`; the list call's own check is tested on the fake backend (Q4).
 - §8 test 7: the test also asserts 0 encoders on the other backends, where the hook counts none.
 - §8 test 9: the C test makes its objects in Rust and wraps them in the C handle types; its arguments are uploaded (Q12).
+- §8 test 9, Python: the refusal test covers the unaligned, too-small and overflowing offsets, a Readback buffer, a texture, oversized push constants and a call inside a render pass; sparse and other-device arguments are tested in Rust only (review M-7).
+- §8 test 1: the argument writer runs a dependent multiply-add chain of about 1 ms before it stores, on purpose, so that a fetch which doesn't wait for the write reads zeros and fails the coverage check (Q13).
+- §8 test 8: the Vulkan validation layer cannot see `vkCmdTraceRaysIndirectKHR`'s argument read (a device address, not a buffer range), and Metal has no hazard validator. The slow writer and a one-off negative run per backend (test 1 without the core's barrier, recorded in each task's report) stand in for them (Q13).
+- Added test: `rays_indirect_across_a_segment_split` in `tests/command_list.rs` (a heap compute dispatch between two indirect ray dispatches), which runs D3D12's segment reset under GPU-based validation (Q7, review I-1).
 ```
 
 - [ ] **Step 4: The full gate, once more, on everything**
@@ -2277,12 +2466,12 @@ Recorded with the implementation plan (`docs/superpowers/plans/2026-12-02-dispat
 W, W2, WASM, L, M, and the doctests on Windows.
 
 Expected against the baseline:
-- **Rust, per backend:** `--lib` +6 on Windows (`dispatch_indirect_checks_its_arguments`, the two fake `dispatch_rays_indirect` tests, the two `patch` tests, `rays_desc_tests`), +5 on Linux (no D3D12 test), +6 on the Mac (`rays_patch_tests` instead of the D3D12 one); `indirect` +1; `command_list` +3; `raytracing` +4.
-- **capi:** +1.
+- **Rust, per backend:** `--lib` +6 on Windows (`dispatch_indirect_checks_its_arguments`, the two fake `dispatch_rays_indirect` tests, the two `patch` tests, `rays_desc_tests`), +5 on Linux (no D3D12 test), +6 on the Mac (`rays_patch_tests` instead of the D3D12 one); `indirect` +1; `command_list` +4; `raytracing` +4.
+- **capi:** +1 on every capi line (one backend per process; the test skips inside where there are no ray tracing pipelines).
 - **Python:** `Ran` +4; d3d12, vulkan and metal `OK`; wgpu and Mac Vulkan error counts as the baseline.
 - **Warnings:** 0 in WASM and cargo doc.
 
-Put a table of every count into the report, with which backends ran (not skipped) the 7 GPU tests.
+Put a table of every count into the report, with which backends ran (not skipped) the 8 GPU tests.
 
 - [ ] **Step 5: Commit**
 
@@ -2312,14 +2501,15 @@ git commit -m "Document dispatch_rays_indirect" -- README.md crates/compushady/R
 | §7 C | T6 |
 | §7 Python | T7 |
 | §7 JS note, README | T8 |
-| §8 test 1 | T3 `rays_indirect_args_written_by_a_dispatch` |
+| §8 test 1 | T3 `rays_indirect_args_written_by_a_dispatch` (slow writer, negative runs in T3–T5, Q13) |
+| §4.1 segment reset (Q7) | T3 `rays_indirect_across_a_segment_split`, run on D3D12 from T4 (I-1) |
 | §8 test 2 | T3 `rays_indirect_matches_dispatch_rays` |
 | §8 test 3 | T3 `two_rays_indirect_dispatches_in_one_list` |
 | §8 test 4 | T3 `rays_indirect_zero_sizes_launch_nothing` |
 | §8 test 5 | T3 `rays_indirect_one_shot_forms` |
 | §8 test 6 | T3 `rays_indirect_refusals_leave_the_list_usable`, T2 fake test (Q4) |
 | §8 test 7 | T3 `rays_indirect_shares_the_compute_encoder`, running on Metal from T5 |
-| §8 test 8 | W2, L and M validation lines in T3, T4, T5 |
+| §8 test 8 | W2, L and M validation lines in T3, T4, T5; `no_hazards_or_vuids` and `clean` in the tests (M-5); the slow writer and the negative runs (Q13, I-2) |
 | §8 test 9 | T6 (C), T7 (Python) |
 | §8 platforms | every task's full gate |
 | §9 out of scope | not built: counts and strides, GPU-chosen shader tables, clamping, shader-record data, wgpu/JS, enhanced barriers |
@@ -2334,9 +2524,12 @@ git commit -m "Document dispatch_rays_indirect" -- README.md crates/compushady/R
   - `PatchSlots::{new, next, into_chunks}`, `PATCH_CHUNK`, `PATCH_LABEL` (T4) are used unchanged by T5.
   - `RAYS_DESC_BYTES` and `RAYS_TABLES_BYTES` (T4 `compute.rs`) are imported by `mod.rs` and `command_list.rs` in T4.
   - `RayConstants` (T5) replaces `Option<[u32; 4]>` at all three `encode_into` call sites.
-  - Test helpers `COVER_LIBRARY`, `args_writer`, `cover_raytracer`, `expected_cover`, `rays_indirect_ready`, `RAYS_INDIRECT_NOT_YET` exist in both `tests/command_list.rs` and `tests/raytracing.rs` (T3); T4 edits the constant in both, T5 deletes it from both.
+  - Test helpers `COVER_LIBRARY`, `args_writer`, `cover_raytracer`, `expected_cover`, `rays_indirect_ready`, `RAYS_INDIRECT_NOT_YET` exist in both `tests/command_list.rs` and `tests/raytracing.rs` (T3); T4 edits the constant in both, T5 deletes it from both. `no_hazards_or_vuids` and `HEAP_INCREMENT` live in `tests/command_list.rs` only and are used there by the four new tests and the segment-split test.
+  - The negative-check `sed` (T3, T4, T5) matches the exact line T2 writes in `CommandList::dispatch_rays_indirect`: `        self.resource_use(&mut uses, args, access, stages)?;`. The `git diff --stat` / `grep -c` lines after it fail loudly if it didn't match.
+  - Python's `args_writer` (T7) is the same slow shader as the Rust one (T3).
 - **Signatures not confirmed by reading this session:** `ash`'s `cmd_trace_rays_indirect` argument order (raygen, miss, hit, callable, address, as `cmd_trace_rays` minus the sizes); the objc2 names in T5 (copied from calls the Metal backend already makes); `windows`' `CopyBufferRegion` taking `&ID3D12Resource` for both buffers. Each task's lesson applies: the code wins, say so in the report.
 - **Hard to test by design:**
   - The Vulkan feature-off path (a non-conformant driver) has no test: the spec requires the feature; T3 records what `vulkaninfo` reports.
-  - The D3D12 segment reset (Q7) runs only with a heap or bindless `RayTracer`; the debug layer and GPU-based validation in T4 cover the plain path, and the reset is three lines with no state of its own.
+  - The D3D12 segment reset (Q7) runs whenever a heap or bindless operation sits between two indirect ray dispatches of one list (corrected after review I-1: no heap `RayTracer` needed). `rays_indirect_across_a_segment_split` (T3, running on D3D12 from T4) reaches it under GPU-based validation.
+  - A missing barrier before the argument read is visible by itself only on D3D12's debug layer (Q13). Test 1's slow writer and the per-backend negative runs (T3, T4, T5) are what checks it elsewhere; a backend where the negative run still passes is recorded as untested, not hidden.
   - `dispatch_rays_indirect`'s own `Unsupported` check is reachable only on the fake backend (Q4).
