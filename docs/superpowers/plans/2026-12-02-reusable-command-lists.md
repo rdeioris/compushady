@@ -319,6 +319,7 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
   - Stamp the shared versions, re-ticket that copy's scratch, and apply a `PendingBlases` built from that copy's kept `Vec`.
   - Store the value as that copy's `last`.
   - `ready()` is true when either copy's `last` has completed.
+- [ ] **Step 3b: If `rays-indirect` is merged by now:** `dispatch_rays_indirect` takes per-list *patch* chunks from a device pool (D3D12: `patches` in `backend/d3d12/command_list.rs`, returned at submit and on drop; Metal: returned at submit). Treat them exactly like `accel_scratch`: kept per native copy, re-stamped with each submit's fence value, and returned on drop. Otherwise a re-executed copy copies into, and runs `ExecuteIndirect` from, chunks another list has taken, which silently corrupts the dispatch on the GPU (merge note from the rays-indirect session, 2026-12-02). Add the `LoggedOp` for it (Task 3's report says what that takes), and a test that submits a recorded `dispatch_rays_indirect` while one-shot ones run in between.
 - [ ] **Step 4: Drop.** For each copy, with that copy's `last`:
   - the pairs through `release_after(pair, last)`;
   - the scratch through `give_back_scratch(chunks, last)`, or 0 if never submitted;
@@ -459,6 +460,15 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
 - [ ] **Step 4: The full gate** on every platform, compared against Task 1's baseline. Commit (`Document reusable command lists`).
 
 ---
+
+## Merge note: `dispatch_rays_indirect` (2026-12-02)
+
+`dispatch_rays_indirect` is being implemented on branch `rays-indirect` (worktree `compushady-rays-indirect`). Whichever of the two branches merges second rebases onto the other, and then:
+- **D3D12:** the per-list `patches` pool is handled like `accel_scratch`: kept per native copy of a recorded list, re-stamped at every submit, returned on drop.
+- **Metal:** recorded lists replay, so `finish` must return the patches the discarded recording took, as it returns its scratch and counter samples.
+- **The log:** a `LoggedOp` for `DispatchRaysIndirect`.
+
+The rays-indirect session has recorded the same rule on its side.
 
 ## Spec coverage
 
