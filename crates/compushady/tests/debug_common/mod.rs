@@ -103,9 +103,6 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
-/// Backends whose dispatch_rays_indirect is not built yet: their tests skip.
-pub const RAYS_INDIRECT_NOT_YET: &[BackendKind] = &[BackendKind::Metal];
-
 /// dispatch_rays_indirect's ray generation (spec 2026-12-02 §8): every ray writes 1 + its linear
 /// index into `cover`; ray (0, 0, 0) writes DispatchRaysDimensions() into `dims`.
 pub const COVER_LIBRARY: &str = r#"
@@ -165,7 +162,7 @@ pub fn rays_indirect_ready(device: &Device) -> bool {
         println!("skipped: no dxc");
         return false;
     }
-    if !device.capabilities().raytracing_pipeline || RAYS_INDIRECT_NOT_YET.contains(&device.backend()) {
+    if !device.capabilities().raytracing_pipeline {
         println!("skipped: {:?} has no dispatch_rays_indirect", device.backend());
         return false;
     }

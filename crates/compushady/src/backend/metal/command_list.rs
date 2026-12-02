@@ -44,7 +44,7 @@ use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned,
 use super::{Committed, Gpu, MetalFence, command_buffer_error, keep_failure, no_seqs};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
-use crate::scratch::ListScratch;
+use crate::scratch::{ListScratch, PatchSlots};
 use crate::{Error, Result};
 
 /// What encoding needs besides the encoder: the TLAS builds recorded so far in the list (a TLAS
@@ -153,6 +153,8 @@ pub(crate) struct MetalCommandList {
     tlas_builds: Vec<PendingTlas>,
     /// Scratch memory of the list's acceleration structure builds.
     accel_scratch: ListScratch<Buffer>,
+    /// dispatch_rays_indirect's 256-byte patch slots (spec 2026-12-02 §4.3).
+    patches: PatchSlots<Buffer>,
     barriers_emitted: usize,
     /// Between `BeginRender` and `EndRender`: draws go to the pass's encoder.
     in_pass: bool,
@@ -205,6 +207,7 @@ impl MetalCommandList {
             keep: Vec::new(),
             tlas_builds: Vec::new(),
             accel_scratch: ListScratch::new(crate::scratch::cap(), 256),
+            patches: PatchSlots::new(256),
             barriers_emitted: 0,
             in_pass: false,
             index: None,
@@ -382,6 +385,8 @@ impl Drop for MetalCommandList {
         self.close();
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.gpu.give_back_scratch(chunks, None);
+        let patches = std::mem::replace(&mut self.patches, PatchSlots::new(256)).into_chunks();
+        self.gpu.give_back_patches(patches, None);
         // Never committed: its timestamp samples go back at once (a submitted list's go back
         // when its last command buffer completes).
         let samples = self.samples.take_chunks();
@@ -612,6 +617,8 @@ impl CommandListImpl for MetalCommandList {
         // A commit does not fail part-way: the scratch is free once this command buffer completes.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.gpu.give_back_scratch(chunks, Some(self.cb.clone()));
+        let patches = std::mem::replace(&mut self.patches, PatchSlots::new(256)).into_chunks();
+        self.gpu.give_back_patches(patches, Some(self.cb.clone()));
         // `Device::submit` holds the core's device state lock across this call (not only the
         // commit above), so hand-offs happen in submission order: the TLASes now reference
         // these BLASes, in recording order.
@@ -711,7 +718,19 @@ impl MetalCommandList {
                 let v = version(bindings)?;
                 self.compute_op(rt.compute().is_bindless() || v.untracked().0, |enc, residency| rt.encode_rays(enc, residency, v, size, push))
             }
-            Op::DispatchRaysIndirect { .. } => Err(Error::Unsupported("dispatch_rays_indirect on metal: not implemented yet".into())),
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push } => {
+                let rt = (p.as_ref() as &dyn Any).downcast_ref::<MetalRayTracer>().ok_or_else(|| Error::Value("Expected a metal RayTracer".into()))?;
+                let v = version(bindings)?;
+                let args_buffer = resource(args)?.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be in a Buffer".into()))?;
+                let gpu = self.gpu.clone();
+                let (_, slot, slot_offset) = self.patches.next(|n| gpu.take_patch(n))?;
+                let slot = slot.clone();
+                // The patch kernel reads the arguments as a shader: an untracked (heap) buffer
+                // written earlier in the encoder is ordered by the memory barrier the tracker's
+                // barrier brings, so no split is needed (spec 2026-12-02 §4.3).
+                let touches = rt.compute().is_bindless() || v.untracked().0 || is_untracked(args);
+                self.compute_op(touches, |enc, residency| rt.encode_rays_indirect(enc, residency, v, &args_buffer, offset, &slot, slot_offset as usize, push))
+            }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;

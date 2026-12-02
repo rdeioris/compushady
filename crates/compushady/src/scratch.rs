@@ -172,19 +172,19 @@ impl<C> ListScratch<C> {
     }
 }
 
-// Only the D3D12 backend uses patch slots so far (review M-1): no dead-code warnings elsewhere.
+// Only the D3D12 and Metal backends use patch slots (review M-1): no dead-code warnings elsewhere.
 // The same pattern as `backend/mod.rs`; the `impl` needs its own attribute (rustc reports an
 // impl's unused methods apart from its struct).
 /// The chunk size of dispatch_rays_indirect's patch slots (spec 2026-12-02 §4.1, §4.3).
-#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 pub(crate) const PATCH_CHUNK: u64 = 64 << 10;
 /// The label of patch chunks, in captures and device-lost reports (spec 2026-12-02 §4.5).
-#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 pub(crate) const PATCH_LABEL: &str = "compushady dispatch_rays_indirect patch";
 
 /// A list's patch slots: `slot`-byte slots cut in order from chunks of `PATCH_CHUNK` bytes, a
 /// new chunk when the last one is full. The chunks go back to the device's pool with the list.
-#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 pub(crate) struct PatchSlots<C> {
     slot: u64,
     chunks: Vec<(u64, C)>,
@@ -192,7 +192,7 @@ pub(crate) struct PatchSlots<C> {
     used: u64,
 }
 
-#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "d3d12", windows), all(feature = "metal", target_vendor = "apple"))), allow(dead_code))]
 impl<C> PatchSlots<C> {
     pub(crate) fn new(slot: u64) -> Self {
         Self { slot, chunks: Vec::new(), used: PATCH_CHUNK }

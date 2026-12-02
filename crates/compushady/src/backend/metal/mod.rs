@@ -238,6 +238,10 @@ pub(crate) struct Gpu {
     /// Free acceleration structure scratch chunks, with the command buffer of their last list
     /// (`None`: never committed).
     pub scratch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
+    /// Free dispatch_rays_indirect patch chunks, with the command buffer of their last list.
+    pub patch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
+    /// The patch kernel, by threadgroup size (Q10: one entry in practice).
+    rays_patch: Mutex<HashMap<[usize; 3], Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
     /// The first command buffer failure, also of command buffers nobody waits on (review M-6).
     pub lost: Mutex<Option<String>>,
     /// The timestamp counter set, when the device samples at stage boundaries.
@@ -312,6 +316,36 @@ impl Gpu {
     /// The chunks of a list, free once its command buffer `cb` completes (`None`: never committed).
     pub(crate) fn give_back_scratch(&self, chunks: Vec<(u64, raytracing::Buffer)>, cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) {
         drop(self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, cb, cb_done));
+    }
+
+    /// A patch chunk of `size` bytes: a free one whose list is done, else a new tracked,
+    /// shared-storage buffer, labelled for captures.
+    pub(crate) fn take_patch(&self, size: u64) -> Result<raytracing::Buffer> {
+        if let Some(c) = self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, cb_done) {
+            return Ok(c);
+        }
+        let b = self.device.newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModeShared).ok_or_else(|| Error::Backend("unable to create a dispatch_rays_indirect patch buffer".into()))?;
+        b.setLabel(Some(&objc2_foundation::NSString::from_str(crate::scratch::PATCH_LABEL)));
+        Ok(b)
+    }
+
+    /// A list's patch chunks, free once its command buffer `cb` completes (`None`: never committed).
+    pub(crate) fn give_back_patches(&self, chunks: Vec<(u64, raytracing::Buffer)>, cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) {
+        drop(self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, cb, cb_done));
+    }
+
+    /// The patch kernel for `threads` per threadgroup (compiled on first use).
+    pub(crate) fn rays_patch(&self, threads: [usize; 3]) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
+        let mut cache = self.rays_patch.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = cache.get(&threads) {
+            return Ok(p.clone());
+        }
+        let source = objc2_foundation::NSString::from_str(&rays_patch_source(threads));
+        let library = self.device.newLibraryWithSource_options_error(&source, None).map_err(|e| Error::Backend(format!("dispatch_rays_indirect patch kernel: {}", e.localizedDescription())))?;
+        let function = library.newFunctionWithName(&objc2_foundation::NSString::from_str("cs_rays_patch")).ok_or_else(|| Error::Backend("dispatch_rays_indirect patch kernel: no cs_rays_patch".into()))?;
+        let pipeline = self.device.newComputePipelineStateWithFunction_error(&function).map_err(|e| Error::Backend(format!("dispatch_rays_indirect patch kernel: {}", e.localizedDescription())))?;
+        cache.insert(threads, pipeline.clone());
+        Ok(pipeline)
     }
 
     /// The depth-stencil state of a depth compare and write (created once per device).
@@ -565,6 +599,8 @@ impl MetalDevice {
             fence,
             depth_states: Mutex::new(HashMap::new()),
             scratch_pool: Mutex::new(crate::scratch::Pool::new()),
+            patch_pool: Mutex::new(crate::scratch::Pool::new()),
+            rays_patch: Mutex::new(HashMap::new()),
             lost: Mutex::new(None),
             timestamp_set,
             correlation,
@@ -618,6 +654,11 @@ impl DeviceImpl for MetalDevice {
     }
     fn resolves_at_submit(&self) -> bool {
         true
+    }
+    #[allow(private_interfaces)]
+    fn rays_indirect_args_access(&self) -> (crate::tracker::Access, crate::tracker::Stages) {
+        // The patch kernel reads the arguments as a shader (spec 2026-12-02 §4.3, §5).
+        (crate::tracker::Access::ShaderRead, crate::tracker::Stages::COMPUTE)
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;
@@ -734,9 +775,34 @@ impl DeviceImpl for MetalDevice {
     }
 }
 
+/// dispatch_rays_indirect's patch kernel (spec 2026-12-02 §4.3) for an emulated RayTracer of
+/// `threads` per threadgroup: from the user's 3 x u32, the `b1023` constants (bytes 0..16 of the
+/// slot) and the threadgroup counts, rounded up without overflow (bytes 16..28).
+fn rays_patch_source([tx, ty, tz]: [usize; 3]) -> String {
+    format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n\
+         kernel void cs_rays_patch(device const uint* args [[buffer(0)]], device uint* slot [[buffer(1)]]) {{\n\
+         uint w = args[0], h = args[1], d = args[2];\n\
+         slot[0] = w; slot[1] = h; slot[2] = d; slot[3] = 0;\n\
+         slot[4] = w / {tx}u + (w % {tx}u != 0u ? 1u : 0u);\n\
+         slot[5] = h / {ty}u + (h % {ty}u != 0u ? 1u : 0u);\n\
+         slot[6] = d / {tz}u + (d % {tz}u != 0u ? 1u : 0u);\n\
+         }}\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rays_patch_divides_by_the_threadgroup_size() {
+        let s = rays_patch_source([8, 8, 1]);
+        assert!(s.contains("kernel void cs_rays_patch("), "{s}");
+        assert!(s.contains("slot[4] = w / 8u + (w % 8u != 0u ? 1u : 0u);"), "{s}");
+        assert!(s.contains("slot[5] = h / 8u + (h % 8u != 0u ? 1u : 0u);"), "{s}");
+        assert!(s.contains("slot[6] = d / 1u + (d % 1u != 0u ? 1u : 0u);"), "{s}");
+    }
 
     #[test]
     fn the_faulted_encoder_gives_the_stack_and_the_last_completed_its_end() {
