@@ -288,6 +288,7 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
   - `finish` on a backend whose `CommandListImpl::finish` is `Unsupported` keeps the log and sets `body: None`.
   - Metal's `finish` hook returns the counter samples and scratch its unused recording took. Add `CommandListImpl::discard(self: Box<Self>)` (default: drop). Metal implements it, and wgpu uses the default.
   - `submit_recorded` replays when `body` is `None` or `!ready()`, and submits through `submit_with`, before any device lock.
+  - A replayed submission registers in the in-flight table under the *recorded* list's id, with the recorded events (`Arc`), not as a new list. Otherwise the earliest-unfinished rule can't group a recorded list's submissions (Task 2 concern 3).
 - [ ] **Step 3: Unit tests on the fake** (`finish` returns `Unsupported`):
   - the replay produces the same backend op sequence as the original recording (the fake logs ops);
   - a rebind after `finish` doesn't reach the replay;
@@ -347,6 +348,7 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
   - stamp, re-ticket, apply;
   - `ready()` per Task 1 Step 3.
 - [ ] **Step 5: Drop.** The graveyard holds buffers only (M-1), so add a deferred list of `(VkCommandPool, value)` to `Logical`. `collect()` destroys the pools whose value has been reached. The instance buffers go to the graveyard.
+- [ ] **Step 5b: Breadcrumbs.** `main`'s Vulkan breadcrumbs write marker slots and tickets into the command buffer at record time (`MarkerSlot`; "own each marker slot by the list last submitted into it"), and a resubmitted body repeats them. Check that hung-list naming still names the recorded list. Add a unit test of the slot logic with a list submitted twice, and fix it if needed.
 - [ ] **Step 6: Run** `reusable` on Windows and Linux Vulkan with `COMPUSHADY_TEST_DEBUG=1` (grep for `VUID` and `SYNC-HAZARD`), and on MoltenVK. Then the full gate. Commit (`Resubmit recorded lists on Vulkan`).
 
 ---
@@ -398,6 +400,7 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
 
 - [ ] **Step 1: The spec §7 functions.**
   - `CompushadyRecordedList` is opaque.
+  - Expose `DeviceLostReport::submission` in the C report struct, appended at the end (Task 2 concern 5).
   - `finish` takes the list out of its `Mutex<Option<..>>` the way `compushady_device_submit` does, so the handle is invalid whatever the outcome (I-12).
   - `compushady_tlas_instances_write` takes the same parallel arrays as `compushady_command_list_build_tlas`.
   - Find the existing capability query by symbol. If none exists, add `compushady_device_has_reusable_lists(device) -> int32_t`.
@@ -449,7 +452,7 @@ The API, the per-submit path and the breadcrumb change, proven on the fake backe
   - Run it on D3D12, Vulkan (Windows and Linux), Metal and wgpu, and put the table in the report.
   - **Expected:** on D3D12 and Vulkan, resubmit's CPU time before the wait is under a quarter of re-record's. If they miss it, stop and report rather than tune.
 - [ ] **Step 2: Docs.**
-  - A "Reusable command lists" section in `crates/compushady/README.md` after "Command lists": the record-once loop, the two-frame pattern, the rules of spec §4.1 and the Metal one-shot rule of §3.2.
+  - A "Reusable command lists" section in `crates/compushady/README.md` after "Command lists": the record-once loop, the two-frame pattern, the rules of spec §4.1, the Metal one-shot rule of §3.2, and §4.2's narrowed rule: a resource written then read in a list transitions back at every resubmission.
   - The backend table gets a "Reusable lists" row: D3D12 and Vulkan native, Metal and wgpu replayed.
   - The same in `README.md` (Python) and `js/README.md`.
 - [ ] **Step 3: Spec errata:** every departure, including the Task 1 findings, in a dated "Errata" section of the spec.

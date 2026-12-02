@@ -146,7 +146,9 @@ Data that changes per submission lives there.
 
 - Barriers inside a recorded list depend only on the list's own uses. Its first use of each resource is its entry state, as for any list (command-lists spec §6).
 - At **every** submission, compushady computes the barriers from the device's current state to the list's entry states, puts them in a prefix that runs before the list, and records the list's exit states as the device's new state.
-- Two back-to-back submissions of the same list need no state *transitions*. They still get the hazard barriers the list's writes require, as any two consecutive lists do: a write followed by a write or a read of the same resource. A one-shot list submitted in between gets its own barriers, as today.
+- Two back-to-back submissions of the same list need no state *transitions* for a resource whose first and last uses in the list are the same kind. They still get the hazard barriers the list's writes require, as any two consecutive lists do: a write followed by a write or a read of the same resource.
+- A resource that a list first writes and then reads (or the other way round) gets a transition back to its entry state at every resubmission. That is correct and costs one barrier in the prefix.
+- A one-shot list submitted in between gets its own barriers, as today.
 
 ### 4.3 Overlapping submissions
 
@@ -324,4 +326,5 @@ A measurement example, `examples/resubmit.rs`, compares re-recording with resubm
   - Executing a closed list again while an earlier execution is pending gives debug-layer ERROR id 553: "Failed to execute a command list ... because the command queue fence has not advanced past previous executions of the command list."
   - This happens for back-to-back `ExecuteCommandLists` calls and for one call holding the list twice, with GPU-based and synchronized queue validation on or off. The output was still correct, and the device wasn't removed.
   - **User ruling, 2026-12-02:** a recorded list keeps two native copies on D3D12 and alternates (§5.2). It replays the log only when both are still running.
+- **§4.2 narrowed (Task 2):** "no transitions back to back" holds only for resources whose first and last uses in the list are the same kind. A list that writes a resource and then reads it transitions it back to its entry state at every resubmission.
 - **Vulkan `SIMULTANEOUS_USE` costs nothing measurable.** The GPU time per execution changed by -0.14% / +0.67% on the RTX 3070 and 0.00% / -0.06% on a Radeon RX 6650 XT (RADV), with no CPU difference, over 10,000 submissions per variant. Resubmitting while pending is clean under validation and synchronization validation. §5.3 stands: one copy, begun with `SIMULTANEOUS_USE`.
