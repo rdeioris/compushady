@@ -293,6 +293,10 @@ pub(crate) struct Logical {
     pub timestamps: bool,
     /// A portability implementation (VK_KHR_portability_subset, as MoltenVK).
     pub portability: bool,
+    /// 64-bit atomics on storage buffers (shaderInt64 and shaderBufferInt64Atomics, enabled), and
+    /// on group-shared memory too (shaderSharedInt64Atomics). Never on portability devices.
+    pub int64_atomics: bool,
+    pub int64_atomics_shared: bool,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
     /// Without dynamic rendering: render passes (they live as long as the device) and
@@ -929,6 +933,26 @@ impl VulkanDevice {
                 .uniform_and_storage_buffer16_bit_access(true)
                 .storage_push_constant16(push_constant16)
                 .storage_input_output16(input_output16);
+            // 64-bit atomics: shaderInt64 (core, already enabled with the base features) and
+            // VkPhysicalDeviceShaderAtomicInt64Features (core in 1.2, VK_KHR_shader_atomic_int64
+            // before), chained with exactly the supported bits. Never on portability devices:
+            // MoltenVK translates through SPIRV-Cross, which can't translate 64-bit atomics.
+            let atomic_int64_available = vulkan12 || has(ash::khr::shader_atomic_int64::NAME);
+            let (int64_atomics, int64_atomics_shared) = if !portability && features.shader_int64 != 0 && atomic_int64_available {
+                let mut a = vk::PhysicalDeviceShaderAtomicInt64Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                let buffer = a.shader_buffer_int64_atomics != 0;
+                (buffer, buffer && a.shader_shared_int64_atomics != 0)
+            } else {
+                (false, false)
+            };
+            if int64_atomics && !vulkan12 && !extensions.contains(&ash::khr::shader_atomic_int64::NAME.as_ptr()) {
+                extensions.push(ash::khr::shader_atomic_int64::NAME.as_ptr());
+            }
+            let mut atomic_int64_features = vk::PhysicalDeviceShaderAtomicInt64Features::default()
+                .shader_buffer_int64_atomics(int64_atomics)
+                .shader_shared_int64_atomics(int64_atomics_shared);
             let max_anisotropy = i.get_physical_device_properties(self.physical).limits.max_sampler_anisotropy;
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
@@ -965,8 +989,11 @@ impl VulkanDevice {
             if fault {
                 features2 = features2.push_next(&mut fault_features);
             }
+            if int64_atomics {
+                features2 = features2.push_next(&mut atomic_int64_features);
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on || shader_16bit || fault {
+            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on || shader_16bit || fault || int64_atomics {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -1038,6 +1065,8 @@ impl VulkanDevice {
                 shader_16bit,
                 timestamps,
                 portability,
+                int64_atomics,
+                int64_atomics_shared,
                 push_constant16,
                 input_output16,
                 name: self.info.name.clone(),
@@ -1770,8 +1799,8 @@ impl DeviceImpl for VulkanDevice {
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.as_ref().is_some_and(|l| l.timestamps),
             reusable_lists: true,
-            int64_atomics: false,
-            int64_atomics_shared: false,
+            int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
+            int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
