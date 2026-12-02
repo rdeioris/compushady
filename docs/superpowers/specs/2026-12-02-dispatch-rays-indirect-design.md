@@ -262,8 +262,8 @@ Answer: no. The direct call doesn't check its sizes either, clamping on D3D12 wo
 **Q5. Where does the template live on D3D12?**
 Answer: in the `RayTracer`'s existing shader-table upload resource, as an extra 128-byte region written at creation. It lives exactly as long as the tables it points at, and needs no new allocation.
 
-**Q6. USER DECISION: fix `dispatch_indirect`'s validation gaps in this step?**
-`Compute::check_indirect` accepts unaligned offsets and Readback buffers and can overflow on `offset + 12` (§6). All three are undefined behaviour in the APIs today, so making them `Error::Value` only turns silent misbehaviour into an error, but it does change what an existing call accepts. Recommendation: yes, as a separate commit in this step, sharing one helper with `dispatch_rays_indirect`, with the three refusals added to `tests/indirect.rs`.
+**Q6. Fix `dispatch_indirect`'s validation gaps in this step?**
+`Compute::check_indirect` accepts unaligned offsets and Readback buffers and can overflow on `offset + 12` (§6). All three are undefined behaviour in the APIs today, so making them `Error::Value` only turns silent misbehaviour into an error, but it does change what an existing call accepts. Answer (user, 2026-12-02): yes, as a separate commit in this step, sharing one helper with `dispatch_rays_indirect`, with the three refusals added to `tests/indirect.rs`.
 
 **Q7. Does this step wait for step 6 to merge?**
-Answer: implement it on main after step 6 merges. The two share the `Op` enum, the Metal compute-encoder code and test helpers (`debug_encoder_count`); landing in order avoids a conflict and lets test 7 use step 6's counter.
+Answer: implement it on main after step 6 merges. The two share the `Op` enum, the Metal compute-encoder code and test helpers (`debug_encoder_count`); landing in order avoids a conflict and lets test 7 use step 6's counter. (Step 6 Tasks 1–7, including `debug_encoder_count`, reached main at 8f116fa on 2026-12-02; the rest of step 6 still comes first.)
