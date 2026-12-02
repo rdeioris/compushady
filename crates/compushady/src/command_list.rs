@@ -6,11 +6,12 @@ use std::any::Any;
 use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, DepthTargetImpl, FenceImpl, GroupCmd, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, DepthTargetImpl, FenceImpl, GroupCmd, Op, RasterizerImpl, RayTracerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::groups::{GroupEvent, GroupLog, stored_name};
+use crate::oplog::{LoggedOp, LoggedPass, PipeRef, RasterRef};
 use crate::recorded::RecordedList;
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
@@ -104,6 +105,9 @@ pub struct CommandList {
     resolved_late: KeySet<ResourceKey>,
     /// From `Device::create_reusable_command_list`: `finish` may close it for reuse.
     reusable: bool,
+    /// A reusable list's operation log (spec 2026-12-02-reusable-command-lists §5.1): every
+    /// successful recording call, to record the list again. Empty for one-shot lists.
+    log: Vec<LoggedOp>,
 }
 
 /// What a submission of a list needs once its recording is over: the device-state dependent
@@ -156,9 +160,15 @@ impl Device {
 
     /// A new, empty command list, reusable (`CommandList::finish`) or not.
     pub(crate) fn new_command_list(&self, reusable: bool) -> Result<CommandList> {
+        self.new_command_list_as(reusable, None)
+    }
+
+    /// `new_command_list` with the id `id` (a replay of a recorded list keeps the list's id), or a
+    /// new one.
+    pub(crate) fn new_command_list_as(&self, reusable: bool, id: Option<u64>) -> Result<CommandList> {
         self.alive()?;
         let mut inner = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable }))?;
-        let id = self.lost.next_list_id();
+        let id = id.unwrap_or_else(|| self.lost.next_list_id());
         inner.set_list_id(id);
         Ok(CommandList {
             device: self.clone(),
@@ -183,6 +193,7 @@ impl Device {
             timestamps: Vec::new(),
             resolved_late: KeySet::default(),
             reusable,
+            log: Vec::new(),
         })
     }
 
@@ -195,7 +206,24 @@ impl Device {
     /// `submit`, with `prepare` recording into the list and `finish` updating the device state
     /// under the device state lock (before the submit and after its commit): what `prepare`
     /// reads from the state is still true when the list runs.
-    pub(crate) fn submit_with(&self, mut list: CommandList, prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>, finish: impl FnOnce(&mut DeviceState)) -> Result<Fence> {
+    pub(crate) fn submit_with(&self, list: CommandList, prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>, finish: impl FnOnce(&mut DeviceState)) -> Result<Fence> {
+        self.submit_list(list, prepare, finish, None)
+    }
+
+    /// Submit `list`, a replay of a recorded list (spec §5.1): the device-lost table records it
+    /// with the recorded list's `events` (the list has the recorded list's id), and the fence
+    /// keeps `recorded` too.
+    pub(crate) fn submit_replay(&self, list: CommandList, events: Arc<[(u32, GroupEvent)]>, recorded: Keep) -> Result<Fence> {
+        self.submit_list(list, |_, _| Ok(()), |_| {}, Some((events, recorded)))
+    }
+
+    fn submit_list(
+        &self,
+        mut list: CommandList,
+        prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>,
+        finish: impl FnOnce(&mut DeviceState),
+        replay: Option<(Arc<[(u32, GroupEvent)]>, Keep)>,
+    ) -> Result<Fence> {
         if !list.device.same(self) {
             return Err(Error::Value("the command list was created by another device".into()));
         }
@@ -210,13 +238,17 @@ impl Device {
         prepare(&state, &mut list)?;
         let CommandList { id, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
         let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
-        let events = groups.into_events();
-        let fence = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| {
-            self.lost.record(id, submission, label, events, fence)
+        let (shared, recorded) = replay.unzip();
+        let fence = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| match shared {
+            // A replay is registered as a submission of its recorded list, with its events: the
+            // earliest-unfinished rule groups them (spec §6).
+            Some(events) => self.lost.record(id, submission, label, events, fence),
+            None => self.lost.record(id, submission, label, groups.into_events(), fence),
         })?;
         let SubmitParts { resources, heaps, .. } = parts;
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
+        kept.extend(recorded);
         Ok(Fence::new(fence, kept, &self.waits, &self.lost))
     }
 
@@ -380,6 +412,17 @@ impl CommandList {
             return;
         }
         let seq = self.device.lost.next_seq();
+        self.push_group_with(seq, name);
+        if self.reusable {
+            self.log.push(LoggedOp::PushGroup { seq, name: name.to_string() });
+        }
+    }
+
+    /// `push_group` with the event number `seq` (a replay keeps the recorded numbers).
+    pub(crate) fn push_group_with(&mut self, seq: u32, name: &str) {
+        if self.usable().is_err() {
+            return;
+        }
         // Reports keep `MAX_GROUP_NAME` bytes; capture tools get the whole name (spec §5).
         self.groups.push(seq, stored_name(name));
         self.group_cmd(seq, GroupEvent::Push(name.to_string()));
@@ -391,6 +434,17 @@ impl CommandList {
         let lost = &self.device.lost;
         let seq = self.groups.pop(|| lost.next_seq())?;
         self.group_cmd(seq, GroupEvent::Pop);
+        if self.reusable {
+            self.log.push(LoggedOp::PopGroup { seq });
+        }
+        Ok(())
+    }
+
+    /// `pop_group` with the event number `seq`.
+    pub(crate) fn pop_group_with(&mut self, seq: u32) -> Result<()> {
+        self.usable()?;
+        self.groups.pop(|| seq)?;
+        self.group_cmd(seq, GroupEvent::Pop);
         Ok(())
     }
 
@@ -400,8 +454,48 @@ impl CommandList {
             return;
         }
         let seq = self.device.lost.next_seq();
+        self.marker_with(seq, name);
+        if self.reusable {
+            self.log.push(LoggedOp::Marker { seq, name: name.to_string() });
+        }
+    }
+
+    /// `marker` with the event number `seq`.
+    pub(crate) fn marker_with(&mut self, seq: u32, name: &str) {
+        if self.usable().is_err() {
+            return;
+        }
         self.groups.marker(seq, name);
         self.group_cmd(seq, GroupEvent::Marker(name.to_string()));
+    }
+
+    /// Log `op` when `result` is a success and the list is reusable (a refused call records
+    /// nothing, and logs nothing).
+    fn logged(&mut self, result: Result<()>, op: impl FnOnce() -> LoggedOp) -> Result<()> {
+        if result.is_ok() && self.reusable {
+            self.log.push(op());
+        }
+        result
+    }
+
+    /// Record a pipeline operation with `record`, giving it where the pipeline's bindings
+    /// snapshot comes from: `take`, the bindings now, whose stamp is `stamp`. A one-shot list
+    /// leaves the snapshot to its cache; a reusable list takes it now and returns it for its log.
+    fn snapped(&mut self, stamp: u64, take: &dyn Fn() -> Snapshot, record: impl FnOnce(&mut Self, u64, &dyn Fn() -> Snapshot) -> Result<()>) -> Result<Option<Snapshot>> {
+        if !self.reusable {
+            record(self, stamp, take)?;
+            return Ok(None);
+        }
+        let snap = take();
+        record(self, snap.stamp, &|| snap.clone())?;
+        Ok(Some(snap))
+    }
+
+    /// Log the entry `op` makes of a snapshot `snapped` returned.
+    fn log_snapped(&mut self, snap: Option<Snapshot>, op: impl FnOnce(Snapshot) -> LoggedOp) {
+        if let Some(s) = snap {
+            self.log.push(op(s));
+        }
     }
 
     /// To the open pass's commands, or to the backend now (a failure poisons the list).
@@ -490,11 +584,11 @@ impl CommandList {
         }
     }
 
-    fn target_uses(&mut self, uses: &mut Vec<Use>, r: &Rasterizer) {
-        for t in &r.targets {
+    fn target_uses(&mut self, uses: &mut Vec<Use>, r: RasterRef<'_>) {
+        for t in r.targets {
             self.touch(uses, t.backend_impl(), Access::ColorTarget, Stages::GRAPHICS);
         }
-        if let Some(d) = &r.depth_target {
+        if let Some(d) = r.depth_target {
             self.touch(uses, d.backend_impl(), Access::DepthTarget, Stages::GRAPHICS);
         }
     }
@@ -509,7 +603,7 @@ impl CommandList {
     /// (empty so far). The last snapshot is used again while `stamp` (the pipeline's stamp now)
     /// is the one it was taken at, so no bind came in between: its resources are already
     /// registered with the list.
-    fn bindings_of(&mut self, stamp: u64, stages: Stages, take: impl FnOnce() -> Snapshot, uses: &mut Vec<Use>) -> RecordedBindings {
+    fn bindings_of(&mut self, stamp: u64, stages: Stages, take: &dyn Fn() -> Snapshot, uses: &mut Vec<Use>) -> RecordedBindings {
         if let Some(s) = &self.snap
             && s.stamp == stamp
             && s.stages == stages
@@ -656,6 +750,11 @@ impl CommandList {
     /// you measure. On Metal it is an `Error::Value` (the list stays usable) when the device's
     /// timestamp sample pool is exhausted.
     pub fn write_timestamp(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
+        let result = self.write_timestamp_now(queries, index);
+        self.logged(result, || LoggedOp::WriteTimestamp { queries: queries.clone(), index })
+    }
+
+    fn write_timestamp_now(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
         self.usable()?;
         self.not_in_pass("write_timestamp")?;
         self.check_device(&queries.device)?;
@@ -684,6 +783,13 @@ impl CommandList {
     /// resource aliasing `buffer` in a heap, or `buffer` reached through a descriptor heap or
     /// bindless slots, reads its old contents there.
     pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
+        let result = self.resolve_timestamps_now(queries, range.clone(), buffer, offset);
+        self.logged(result, || LoggedOp::ResolveTimestamps { queries: queries.clone(), range, buffer: buffer.clone(), offset })
+    }
+
+    /// `resolve_timestamps`: the written runs are decided now, from the slots written so far
+    /// (at every replay of a recorded list, spec §4.1).
+    fn resolve_timestamps_now(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
         self.usable()?;
         self.not_in_pass("resolve_timestamps")?;
         self.check_device(&queries.device)?;
@@ -715,11 +821,17 @@ impl CommandList {
         self.not_in_pass("dispatch")?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
+        let snap = self.snapped(c.bindings.stamp(), &|| c.snapshot(), |l, stamp, take| l.dispatch_with(c.pipe_ref(), stamp, take, [x, y, z], push))?;
+        self.log_snapped(snap, |s| LoggedOp::dispatch(c, s, [x, y, z], push));
+        Ok(())
+    }
+
+    /// `dispatch` after its validation, with the bindings snapshot from `take` (see `snapped`).
+    pub(crate) fn dispatch_with(&mut self, c: PipeRef<'_, dyn ComputeImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, groups: [u32; 3], push: &[u8]) -> Result<()> {
         let mut uses = self.take_uses();
-        let bindings = self.bindings_of(c.bindings.stamp(), Stages::COMPUTE, || c.snapshot(), &mut uses);
-        let fenced = c.heap.is_some() || c.bindless > 0;
-        self.run(&uses, fenced, Op::Dispatch { pipeline: &c.inner, bindings: &bindings, groups: [x, y, z], push })?;
-        self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
+        let bindings = self.bindings_of(stamp, Stages::COMPUTE, take, &mut uses);
+        self.run(&uses, c.untracked(), Op::Dispatch { pipeline: c.inner, bindings: &bindings, groups, push })?;
+        self.hold(c.inner, Some(bindings), c.samplers, c.heap);
         self.uses = uses;
         Ok(())
     }
@@ -731,12 +843,17 @@ impl CommandList {
         self.not_in_pass("dispatch_indirect")?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
+        let snap = self.snapped(c.bindings.stamp(), &|| c.snapshot(), |l, stamp, take| l.dispatch_indirect_with(c.pipe_ref(), stamp, take, args, offset, push))?;
+        self.log_snapped(snap, |s| LoggedOp::dispatch_indirect(c, s, args, offset, push));
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_indirect_with(&mut self, c: PipeRef<'_, dyn ComputeImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         let mut uses = self.take_uses();
-        let bindings = self.bindings_of(c.bindings.stamp(), Stages::COMPUTE, || c.snapshot(), &mut uses);
+        let bindings = self.bindings_of(stamp, Stages::COMPUTE, take, &mut uses);
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
-        let fenced = c.heap.is_some() || c.bindless > 0;
-        self.run(&uses, fenced, Op::DispatchIndirect { pipeline: &c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
-        self.hold(&c.inner, Some(bindings), &c._samplers, c.heap.as_ref());
+        self.run(&uses, c.untracked(), Op::DispatchIndirect { pipeline: c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        self.hold(c.inner, Some(bindings), c.samplers, c.heap);
         self.uses = uses;
         Ok(())
     }
@@ -751,10 +868,16 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
         }
         rt.check_push(push)?;
+        let snap = self.snapped(rt.bindings.stamp(), &|| rt.snapshot(), |l, stamp, take| l.dispatch_rays_with(rt.pipe_ref(), stamp, take, [x, y, z], push))?;
+        self.log_snapped(snap, |s| LoggedOp::dispatch_rays(rt, s, [x, y, z], push));
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_rays_with(&mut self, rt: PipeRef<'_, dyn RayTracerImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, size: [u32; 3], push: &[u8]) -> Result<()> {
         let mut uses = self.take_uses();
-        let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, || rt.snapshot(), &mut uses);
-        self.run(&uses, rt.heap.is_some(), Op::DispatchRays { pipeline: &rt.inner, bindings: &bindings, size: [x, y, z], push })?;
-        self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
+        let bindings = self.bindings_of(stamp, Stages::RAY_TRACING, take, &mut uses);
+        self.run(&uses, rt.untracked(), Op::DispatchRays { pipeline: rt.inner, bindings: &bindings, size, push })?;
+        self.hold(rt.inner, Some(bindings), rt.samplers, rt.heap);
         self.uses = uses;
         Ok(())
     }
@@ -776,7 +899,7 @@ impl CommandList {
         }
         rt.check_indirect(args, offset, push)?;
         let mut uses = self.take_uses();
-        let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, || rt.snapshot(), &mut uses);
+        let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, &|| rt.snapshot(), &mut uses);
         let (access, stages) = self.device.inner.rays_indirect_args_access();
         self.resource_use(&mut uses, args, access, stages)?;
         self.run(&uses, rt.heap.is_some(), Op::DispatchRaysIndirect { pipeline: &rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
@@ -786,9 +909,9 @@ impl CommandList {
     }
 
     /// The uses of a draw-like operation outside a pass: bindings and baked targets.
-    fn draw_uses(&mut self, r: &Rasterizer) -> (RecordedBindings, Vec<Use>) {
+    fn draw_uses(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot) -> (RecordedBindings, Vec<Use>) {
         let mut uses = self.take_uses();
-        let bindings = self.bindings_of(r.bindings.stamp(), Stages::GRAPHICS, || r.snapshot(), &mut uses);
+        let bindings = self.bindings_of(stamp, Stages::GRAPHICS, take, &mut uses);
         self.target_uses(&mut uses, r);
         (bindings, uses)
     }
@@ -803,7 +926,7 @@ impl CommandList {
     }
 
     /// Rule 4: outside a pass, a pipeline draws into its baked targets.
-    fn check_baked(&self, r: &Rasterizer) -> Result<()> {
+    fn check_baked(&self, r: RasterRef<'_>) -> Result<()> {
         if self.pass.is_none() && r.formats_only() {
             return Err(Error::Value("this Rasterizer has target formats only: draw it inside a render pass (begin_render)".into()));
         }
@@ -815,7 +938,9 @@ impl CommandList {
     /// the pass's replace them) must not need a barrier against the earlier ones of the pass.
     fn pass_draw(
         &mut self,
-        r: &Rasterizer,
+        r: RasterRef<'_>,
+        stamp: u64,
+        take: &dyn Fn() -> Snapshot,
         indirect: Option<(&Resource, Option<(&Resource, u64)>)>,
         command: impl FnOnce(Arc<dyn RasterizerImpl>, RecordedBindings) -> PassCommand,
     ) -> Result<()> {
@@ -829,16 +954,16 @@ impl CommandList {
         let mut uses = self.take_uses();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.
-        let bindings = self.bindings_of(r.bindings.stamp(), Stages::GRAPHICS, || r.snapshot(), &mut uses);
+        let bindings = self.bindings_of(stamp, Stages::GRAPHICS, take, &mut uses);
         if let Some((args, count)) = indirect {
             self.indirect_uses(&mut uses, args, count)?;
         }
         self.not_resolved_late(&uses)?;
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
-        pass.untracked |= r.heap.is_some() || r.bindless > 0;
-        pass.commands.push(command(r.inner.clone(), bindings.clone()));
-        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        pass.untracked |= r.pipe.untracked();
+        pass.commands.push(command(r.pipe.inner.clone(), bindings.clone()));
+        self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
     }
@@ -852,14 +977,20 @@ impl CommandList {
         self.check_device(&r.device)?;
         r.check_vertex()?;
         r.check_push(push)?;
+        let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_with(r.raster_ref(), stamp, take, vertices, instances, first_vertex, first_instance, push))?;
+        self.log_snapped(snap, |s| LoggedOp::draw(r, s, vertices, instances, first_vertex, first_instance, push));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, None, |pipeline, bindings| PassCommand::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: push.to_vec() });
+            return self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: push.to_vec() });
         }
         self.check_baked(r)?;
-        let (bindings, uses) = self.draw_uses(r);
-        let fenced = r.heap.is_some() || r.bindless > 0;
-        self.run(&uses, fenced, Op::Draw { pipeline: &r.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
-        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        let (bindings, uses) = self.draw_uses(r, stamp, take);
+        self.run(&uses, r.pipe.untracked(), Op::Draw { pipeline: r.pipe.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
+        self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
     }
@@ -871,8 +1002,14 @@ impl CommandList {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDIRECT_ARGS_SIZE)?;
+        let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
+        self.log_snapped(snap, |s| LoggedOp::draw_indirect(r, s, &indirect, push));
+        Ok(())
+    }
+
+    pub(crate) fn draw_indirect_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndirect {
+            return self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndirect {
                 pipeline,
                 bindings,
                 args: indirect.args.inner.clone(),
@@ -884,14 +1021,13 @@ impl CommandList {
             });
         }
         self.check_baked(r)?;
-        let (bindings, mut uses) = self.draw_uses(r);
+        let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
-        let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(
             &uses,
-            fenced,
+            r.pipe.untracked(),
             Op::DrawIndirect {
-                pipeline: &r.inner,
+                pipeline: r.pipe.inner,
                 bindings: &bindings,
                 args: indirect.args.inner.as_ref(),
                 offset: indirect.offset,
@@ -901,7 +1037,7 @@ impl CommandList {
                 push,
             },
         )?;
-        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
     }
@@ -912,14 +1048,19 @@ impl CommandList {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_mesh(x, y, z, push)?;
+        let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.dispatch_mesh_with(r.raster_ref(), stamp, take, [x, y, z], push))?;
+        self.log_snapped(snap, |s| LoggedOp::dispatch_mesh(r, s, [x, y, z], push));
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_mesh_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, groups: [u32; 3], push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, None, |pipeline, bindings| PassCommand::DispatchMesh { pipeline, bindings, groups: [x, y, z], push: push.to_vec() });
+            return self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::DispatchMesh { pipeline, bindings, groups, push: push.to_vec() });
         }
         self.check_baked(r)?;
-        let (bindings, uses) = self.draw_uses(r);
-        let fenced = r.heap.is_some() || r.bindless > 0;
-        self.run(&uses, fenced, Op::DispatchMesh { pipeline: &r.inner, bindings: &bindings, groups: [x, y, z], push })?;
-        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        let (bindings, uses) = self.draw_uses(r, stamp, take);
+        self.run(&uses, r.pipe.untracked(), Op::DispatchMesh { pipeline: r.pipe.inner, bindings: &bindings, groups, push })?;
+        self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
     }
@@ -930,8 +1071,14 @@ impl CommandList {
         self.usable()?;
         self.check_device(&r.device)?;
         r.check_mesh_indirect(&indirect, push)?;
+        let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.dispatch_mesh_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
+        self.log_snapped(snap, |s| LoggedOp::dispatch_mesh_indirect(r, s, &indirect, push));
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_mesh_indirect_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DispatchMeshIndirect {
+            return self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DispatchMeshIndirect {
                 pipeline,
                 bindings,
                 args: indirect.args.inner.clone(),
@@ -943,14 +1090,13 @@ impl CommandList {
             });
         }
         self.check_baked(r)?;
-        let (bindings, mut uses) = self.draw_uses(r);
+        let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
-        let fenced = r.heap.is_some() || r.bindless > 0;
         self.run(
             &uses,
-            fenced,
+            r.pipe.untracked(),
             Op::DispatchMeshIndirect {
-                pipeline: &r.inner,
+                pipeline: r.pipe.inner,
                 bindings: &bindings,
                 args: indirect.args.inner.as_ref(),
                 offset: indirect.offset,
@@ -960,7 +1106,7 @@ impl CommandList {
                 push,
             },
         )?;
-        self.hold(&r.inner, Some(bindings), &r._samplers, r.heap.as_ref());
+        self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
     }
@@ -1023,16 +1169,18 @@ impl CommandList {
     /// barrier against an earlier one of the pass (a UAV written by one and read by the next,
     /// say) is refused.
     pub fn begin_render(&mut self, desc: &RenderPassDesc<'_>) -> Result<()> {
-        self.begin_render_on(desc, false)
+        let result = self.begin_render_on(desc, false);
+        self.logged(result, || LoggedOp::BeginRender { pass: LoggedPass::of(desc), arrays: false })
     }
 
     /// `begin_render` on a pipeline's baked targets, which may be 2D arrays: the pass draws
     /// into their slice 0, as the baked `Rasterizer::draw` does.
     pub(crate) fn begin_render_baked(&mut self, desc: &RenderPassDesc<'_>) -> Result<()> {
-        self.begin_render_on(desc, true)
+        let result = self.begin_render_on(desc, true);
+        self.logged(result, || LoggedOp::BeginRender { pass: LoggedPass::of(desc), arrays: true })
     }
 
-    fn begin_render_on(&mut self, desc: &RenderPassDesc<'_>, arrays: bool) -> Result<()> {
+    pub(crate) fn begin_render_on(&mut self, desc: &RenderPassDesc<'_>, arrays: bool) -> Result<()> {
         self.usable()?;
         self.not_in_pass("begin_render")?;
         // Before anything reaches the backend: a refusal there would poison the list.
@@ -1091,6 +1239,11 @@ impl CommandList {
 
     /// End the open render pass: its barriers, then the pass and every command recorded in it.
     pub fn end_render(&mut self) -> Result<()> {
+        let result = self.end_render_now();
+        self.logged(result, || LoggedOp::EndRender)
+    }
+
+    fn end_render_now(&mut self) -> Result<()> {
         self.usable()?;
         if self.pass.is_none() {
             return Err(Error::Value("end_render without begin_render".into()));
@@ -1129,6 +1282,11 @@ impl CommandList {
 
     /// Set the viewport of the open render pass (until it ends or the next `set_viewport`).
     pub fn set_viewport(&mut self, v: Viewport) -> Result<()> {
+        let result = self.set_viewport_now(v);
+        self.logged(result, || LoggedOp::SetViewport(v))
+    }
+
+    fn set_viewport_now(&mut self, v: Viewport) -> Result<()> {
         self.usable()?;
         let pass = self.open_pass("set_viewport")?;
         // D3D12_VIEWPORT_BOUNDS_MIN/MAX; Vulkan's viewportBoundsRange is at least as wide.
@@ -1143,6 +1301,11 @@ impl CommandList {
 
     /// Set the scissor rectangle of the open render pass (inside its targets).
     pub fn set_scissor(&mut self, r: Rect) -> Result<()> {
+        let result = self.set_scissor_now(r);
+        self.logged(result, || LoggedOp::SetScissor(r))
+    }
+
+    fn set_scissor_now(&mut self, r: Rect) -> Result<()> {
         self.usable()?;
         let pass = self.open_pass("set_scissor")?;
         if r.x as u64 + r.width as u64 > pass.size.0 as u64 || r.y as u64 + r.height as u64 > pass.size.1 as u64 {
@@ -1156,12 +1319,20 @@ impl CommandList {
     pub fn set_blend_constant(&mut self, c: [f32; 4]) -> Result<()> {
         self.usable()?;
         self.open_pass("set_blend_constant")?.commands.push(PassCommand::SetBlendConstant(c));
+        if self.reusable {
+            self.log.push(LoggedOp::SetBlendConstant(c));
+        }
         Ok(())
     }
 
     /// Bind the index buffer of the following indexed draws of the open render pass: indices
     /// of `format` from `offset` (a multiple of the index size).
     pub fn set_index_buffer(&mut self, buffer: &Buffer, offset: u64, format: IndexFormat) -> Result<()> {
+        let result = self.set_index_buffer_now(buffer, offset, format);
+        self.logged(result, || LoggedOp::SetIndexBuffer { buffer: buffer.clone(), offset, format })
+    }
+
+    fn set_index_buffer_now(&mut self, buffer: &Buffer, offset: u64, format: IndexFormat) -> Result<()> {
         self.usable()?;
         self.open_pass("set_index_buffer")?;
         self.check_device(&buffer.device)?;
@@ -1201,7 +1372,29 @@ impl CommandList {
         if end > size {
             return Err(Error::Value(format!("{indices} indices from index {first_index} at offset {offset} need {end} bytes, the index buffer has {size}")));
         }
-        self.pass_draw(r, None, |pipeline, bindings| PassCommand::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push: push.to_vec() })
+        let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| {
+            l.draw_indexed_with(r.raster_ref(), stamp, take, indices, instances, first_index, base_vertex, first_instance, push)
+        })?;
+        self.log_snapped(snap, |s| LoggedOp::draw_indexed(r, s, indices, instances, first_index, base_vertex, first_instance, push));
+        Ok(())
+    }
+
+    /// `draw_indexed` after its validation (the index buffer's range was checked when it was
+    /// recorded).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_indexed_with(
+        &mut self,
+        r: RasterRef<'_>,
+        stamp: u64,
+        take: &dyn Fn() -> Snapshot,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+        push: &[u8],
+    ) -> Result<()> {
+        self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push: push.to_vec() })
     }
 
     /// Indexed draws with arguments from a GPU buffer ([`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)
@@ -1214,7 +1407,13 @@ impl CommandList {
             return Err(Error::Value("draw_indexed_indirect needs set_index_buffer first (in this pass)".into()));
         }
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
-        self.pass_draw(r, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndexedIndirect {
+        let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indexed_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
+        self.log_snapped(snap, |s| LoggedOp::draw_indexed_indirect(r, s, &indirect, push));
+        Ok(())
+    }
+
+    pub(crate) fn draw_indexed_indirect_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndexedIndirect {
             pipeline,
             bindings,
             args: indirect.args.inner.clone(),
@@ -1234,16 +1433,26 @@ impl CommandList {
         if r.formats_only() {
             return Err(Error::Value("this Rasterizer has target formats only: nothing to clear (clear with Load::Clear in a render pass)".into()));
         }
+        let result = self.clear_with(r.raster_ref(), color);
+        self.logged(result, || LoggedOp::clear(r, color))
+    }
+
+    pub(crate) fn clear_with(&mut self, r: RasterRef<'_>, color: [f32; 4]) -> Result<()> {
         let mut uses = Vec::new();
         self.target_uses(&mut uses, r);
         // No shader runs: the pipeline's heap or bindless slots are not involved.
-        self.run(&uses, false, Op::Clear { pipeline: &r.inner, color, depth: 1.0 })?;
-        self.hold(&r.inner, None, &[], None);
+        self.run(&uses, false, Op::Clear { pipeline: r.pipe.inner, color, depth: 1.0 })?;
+        self.hold(r.pipe.inner, None, &[], None);
         Ok(())
     }
 
     /// GPU copy from `src` to `dst` (buffer to buffer, buffer to texture, texture to texture).
     pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &CopyRegion) -> Result<()> {
+        let result = self.copy_now(src, dst, region);
+        self.logged(result, || LoggedOp::Copy { src: src.clone(), dst: dst.clone(), region: *region })
+    }
+
+    fn copy_now(&mut self, src: &Resource, dst: &Resource, region: &CopyRegion) -> Result<()> {
         self.usable()?;
         self.not_in_pass("copy")?;
         self.check_device(&src.device)?;
@@ -1290,6 +1499,11 @@ impl CommandList {
     /// Build (or update) `blas` from `geometry`, whose counts and offsets must fit the BLAS's
     /// description. Builds of different structures need no barrier between them.
     pub fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
+        let result = self.build_blas_now(blas, geometry, mode);
+        self.logged(result, || LoggedOp::build_blas(blas, geometry, mode))
+    }
+
+    fn build_blas_now(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
         self.usable()?;
         self.not_in_pass("build_blas")?;
         self.check_device(&blas.device)?;
@@ -1336,6 +1550,11 @@ impl CommandList {
     /// Build (or update) `tlas` from `instances`. Every referenced BLAS must be built earlier in
     /// this list or by a list submitted before this one (checked at submit).
     pub fn build_tlas(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>], mode: BuildMode) -> Result<()> {
+        let result = self.build_tlas_now(tlas, instances, mode);
+        self.logged(result, || LoggedOp::build_tlas(tlas, instances, mode))
+    }
+
+    fn build_tlas_now(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>], mode: BuildMode) -> Result<()> {
         self.usable()?;
         self.not_in_pass("build_tlas")?;
         self.check_device(&tlas.resource.device)?;
@@ -1378,6 +1597,9 @@ impl CommandList {
             });
         }
         self.tracker.barrier_on(&keys);
+        if self.reusable {
+            self.log.push(LoggedOp::Barrier(resources.iter().map(|r| (*r).clone()).collect()));
+        }
         Ok(())
     }
 
@@ -1418,10 +1640,11 @@ impl CommandList {
             return Err(Error::Value("finish of a command list with an open render pass: call end_render first".into()));
         }
         self.groups.check_closed("finish")?;
-        let CommandList { device, id, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, .. } = self;
+        let CommandList { device, id, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, log, .. } = self;
+        // Without a native body (the backend's lists run once), every submission replays `log`.
         let body = device.observe(inner.finish())?;
         let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
-        Ok(RecordedList::new(device, id, parts, keep, groups.into_events().into(), label, Some(body)))
+        Ok(RecordedList::new(device, id, parts, keep, groups.into_events().into(), label, body, log))
     }
 }
 
@@ -1514,6 +1737,15 @@ mod tests {
         recorded_submits: Vec<(Vec<(Access, Access)>, bool)>,
         /// `FakeRecorded`s dropped.
         recorded_drops: usize,
+        /// `FakeList::finish` makes no native body: every submission replays the log.
+        no_native: bool,
+        /// Each `set_label` of a list.
+        labels: Vec<String>,
+        /// The push bytes of each dispatch, and the resolved region of each copy.
+        pushes: Vec<Vec<u8>>,
+        copies: Vec<crate::ResolvedCopy>,
+        /// Each one-shot submit's fixups: the resource's size and the accesses (before, after).
+        fixups: Vec<Vec<(u64, Access, Access)>>,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1544,8 +1776,14 @@ mod tests {
                 Op::DrawIndexed { .. } => "DrawIndexed",
                 Op::SetIndexBuffer { .. } => "SetIndexBuffer",
                 Op::SetViewport(_) => "SetViewport",
-                Op::Copy { .. } => "Copy",
-                Op::Dispatch { .. } => "Dispatch",
+                Op::Copy { copy, .. } => {
+                    log.copies.push(*copy);
+                    "Copy"
+                }
+                Op::Dispatch { push, .. } => {
+                    log.pushes.push(push.to_vec());
+                    "Dispatch"
+                }
                 Op::DispatchIndirect { .. } => "DispatchIndirect",
                 Op::DispatchRaysIndirect { .. } => "DispatchRaysIndirect",
                 _ => "other",
@@ -1567,15 +1805,23 @@ mod tests {
             log.groups.push(text);
             Ok(())
         }
-        fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+        fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
             if self.0.lock().unwrap().lose_on_submit {
                 return Err(Error::DeviceLost { reason: "fake removal".into(), report: None });
             }
-            self.0.lock().unwrap().submits.push(full);
+            let mut log = self.0.lock().unwrap();
+            log.submits.push(full);
+            log.fixups.push(fixups.iter().map(|b| (b.resource.info().size, b.before.access, b.after.access)).collect());
             Ok(Arc::new(SignaledFence))
         }
-        fn finish(self: Box<Self>) -> Result<Box<dyn RecordedImpl>> {
-            Ok(Box::new(FakeRecorded(self.0.clone())))
+        fn set_label(&mut self, label: &str) {
+            self.0.lock().unwrap().labels.push(label.to_string());
+        }
+        fn finish(self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
+            if self.0.lock().unwrap().no_native {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(FakeRecorded(self.0.clone()))))
         }
     }
 
@@ -2388,17 +2634,162 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_body_has_no_replay_yet() {
-        // The operation log comes in Task 3 of the plan: until then a body that cannot execute
-        // now is refused, and the list stays usable.
+    fn a_busy_body_replays_the_log() {
         let (device, log) = fake(None);
         let (a, b) = (buffer(&device), buffer(&device));
         let recorded = recorded_copy(&device, &a, &b);
         log.lock().unwrap().recorded_busy = true;
-        assert!(matches!(device.submit_recorded(&recorded), Err(Error::Unsupported(_))));
+        device.submit_recorded(&recorded).unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!((log.recorded_submits.len(), log.submits.len(), log.copies.len()), (0, 1, 2), "recorded once, replayed once");
+        }
         log.lock().unwrap().recorded_busy = false;
         device.submit_recorded(&recorded).unwrap();
         assert_eq!(log.lock().unwrap().recorded_submits.len(), 1);
+        assert_eq!((recorded.debug_replays(), recorded.debug_submit_count()), (1, 1));
+    }
+
+    /// A fake device whose reusable lists have no native body (Metal and wgpu).
+    fn replaying(breadcrumbs: bool) -> (Device, Arc<Mutex<Log>>) {
+        let log = Arc::new(Mutex::new(Log { no_native: true, ..Default::default() }));
+        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() }), breadcrumbs), log)
+    }
+
+    /// The backend calls since the last `take`, and the group commands.
+    fn take_ops(log: &Arc<Mutex<Log>>) -> (Vec<&'static str>, Vec<String>) {
+        let mut log = log.lock().unwrap();
+        (std::mem::take(&mut log.ops), std::mem::take(&mut log.groups))
+    }
+
+    #[test]
+    fn a_replay_records_the_same_operations() {
+        let (device, log) = replaying(false);
+        let (a, b, ib) = (buffer(&device), buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&b], ..Default::default() }).unwrap();
+        let r = raster(&device, &[&a], &[], 0);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.push_group("frame");
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.dispatch(&c, 1, 2, 3, &[]).unwrap();
+        list.marker("half");
+        begin(&mut list, &t);
+        list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
+        list.set_index_buffer(&ib, 0, IndexFormat::U16).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.draw_indexed(&r, 3, 1, 0, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        list.pop_group().unwrap();
+        // A refused call is not logged.
+        assert!(value(list.end_render()));
+        let recorded_ops = take_ops(&log);
+        let recorded = list.finish().unwrap();
+        for _ in 0..2 {
+            device.submit_recorded(&recorded).unwrap();
+            assert_eq!(take_ops(&log), recorded_ops, "the same backend calls, with the recorded group numbers");
+        }
+        let log = log.lock().unwrap();
+        assert_eq!((log.submits.len(), log.recorded_submits.len(), recorded.debug_replays()), (2, 0, 2));
+        assert_eq!(log.created, [true, false, false], "replays record into one-shot lists");
+    }
+
+    #[test]
+    fn a_rebind_after_finish_does_not_reach_the_replay() {
+        let (device, log) = replaying(false);
+        let a = buffer(&device);
+        let b = device.create_buffer(BufferDesc { size: 512, ..Default::default() }).unwrap();
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&a], ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        c.bind_uav(0, &b).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let log = log.lock().unwrap();
+        // A new resource enters the list's state: the replay's fix-ups name what it uses.
+        assert_eq!(log.fixups.last().unwrap().iter().map(|f| (f.0, f.2)).collect::<Vec<_>>(), [(256, Access::Storage)]);
+    }
+
+    #[test]
+    fn a_replay_uses_the_recorded_push_bytes_and_regions() {
+        let (device, log) = replaying(false);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&b], push_size: 8, ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        let mut push = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        list.dispatch(&c, 1, 1, 1, &push).unwrap();
+        let region = CopyRegion { size: 16, src_offset: 4, dst_offset: 32, ..Default::default() };
+        list.copy(&a, &b, &region).unwrap();
+        // The caller's buffer changes after recording: the log owns its own copy.
+        push.fill(0);
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.pushes, [vec![1u8, 2, 3, 4, 5, 6, 7, 8], vec![1, 2, 3, 4, 5, 6, 7, 8]]);
+        assert_eq!(log.copies.len(), 2);
+        assert_eq!(log.copies[0], log.copies[1]);
+        assert!(matches!(log.copies[1], crate::ResolvedCopy::BufferToBuffer { size: 16, src_offset: 4, dst_offset: 32 }), "{:?}", log.copies[1]);
+    }
+
+    #[test]
+    fn a_replay_copies_the_label() {
+        let (device, log) = replaying(false);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.set_label("frame");
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        recorded.set_label("tick");
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!(log.lock().unwrap().labels, ["frame", "frame", "tick"]);
+    }
+
+    #[test]
+    fn a_replay_is_a_submission_of_the_recorded_list() {
+        let (device, _) = replaying(true);
+        let mut list = device.create_reusable_command_list().unwrap();
+        let id = list.id;
+        list.set_label("tick");
+        list.push_group("frame");
+        list.pop_group().unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let table = device.lost.in_flight();
+        assert_eq!(table.iter().map(|f| (f.id, f.submission, f.label.as_str())).collect::<Vec<_>>(), [(id, 1, "tick"), (id, 2, "tick")]);
+        assert!(Arc::ptr_eq(&table[0].events, &table[1].events), "the recorded events are shared");
+        assert_eq!(table[0].events.len(), 2);
+        let report = device.lost.current_report().unwrap();
+        assert_eq!((report.list.as_str(), report.submission), ("tick", 2));
+    }
+
+    #[test]
+    fn a_failed_replay_leaves_the_list_usable() {
+        let (device, log) = replaying(false);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let recorded = recorded_copy(&device, &a, &b);
+        // The replay's copy is the second record call.
+        log.lock().unwrap().fail_record = Some(1);
+        assert_eq!(device.submit_recorded(&recorded).err(), Some(Error::Backend("fake record failure".into())));
+        log.lock().unwrap().fail_record = None;
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!((log.lock().unwrap().submits.len(), recorded.debug_replays()), (1, 1));
+    }
+
+    #[test]
+    fn one_shot_lists_keep_no_log() {
+        let (device, _) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&b], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.push_group("g");
+        list.pop_group().unwrap();
+        assert!(list.log.is_empty());
+        let mut reusable = device.create_reusable_command_list().unwrap();
+        reusable.copy(&a, &b, &CopyRegion::default()).unwrap();
+        reusable.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        assert_eq!(reusable.log.len(), 2);
     }
 
     #[test]

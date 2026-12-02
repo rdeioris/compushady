@@ -112,7 +112,8 @@ pub struct Capabilities {
     pub timestamps: bool,
     /// Reusable command lists: [`Device::create_reusable_command_list`](crate::Device::create_reusable_command_list),
     /// [`CommandList::finish`](crate::CommandList::finish) and
-    /// [`Device::submit_recorded`](crate::Device::submit_recorded).
+    /// [`Device::submit_recorded`](crate::Device::submit_recorded). Every backend has them;
+    /// [`RecordedList`](crate::RecordedList) says how each one submits a recorded list.
     pub reusable_lists: bool,
 }
 

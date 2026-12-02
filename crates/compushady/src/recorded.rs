@@ -8,6 +8,7 @@ use crate::backend::RecordedImpl;
 use crate::command_list::{Keep, SubmitParts};
 use crate::fence::{Fence, GpuFuture};
 use crate::groups::GroupEvent;
+use crate::oplog::LoggedOp;
 use crate::{CommandList, Device, Error, Result};
 
 /// A command list closed for reuse by [`CommandList::finish`]: submit it with
@@ -18,13 +19,23 @@ use crate::{CommandList, Device, Error, Result};
 /// recording. What changes between submissions goes through the contents of buffers and
 /// textures, which the GPU reads when it runs the list. Dropping it while submissions are in
 /// flight is safe: each submission's fence keeps it alive.
+///
+/// D3D12 and Vulkan execute the recorded native lists again. Metal and wgpu, whose command
+/// buffers run once, record the list again from its operation log at every submission: there
+/// the saving is the application's own recording, not the backend's encoding. Timestamp
+/// resolves are then decided again at each submission (a slot counts as written if a list
+/// submitted earlier wrote it).
 pub struct RecordedList {
     inner: Arc<RecordedInner>,
 }
 
 pub(crate) struct RecordedInner {
-    /// First, so the native body goes before what its commands reference.
+    /// First, so the native body goes before what its commands reference. `None`: every
+    /// submission replays `log`.
     body: Option<Box<dyn RecordedImpl>>,
+    /// The operation log (spec §5.1): replayed into a one-shot list when the body is missing or
+    /// cannot execute now.
+    log: Vec<LoggedOp>,
     device: Device,
     /// The list's id, kept by every submission (device-lost reports).
     id: u64,
@@ -37,6 +48,8 @@ pub(crate) struct RecordedInner {
     /// Native submissions so far: from the second on, a list with builds orders its builds
     /// after the previous execution's (they share its scratch memory).
     submits: AtomicU64,
+    /// Submissions that replayed the log.
+    replays: AtomicU64,
 }
 
 const _: () = {
@@ -45,8 +58,22 @@ const _: () = {
 };
 
 impl RecordedList {
-    pub(crate) fn new(device: Device, id: u64, parts: SubmitParts, keep: Vec<Keep>, events: Arc<[(u32, GroupEvent)]>, label: String, body: Option<Box<dyn RecordedImpl>>) -> Self {
-        Self { inner: Arc::new(RecordedInner { body, device, id, parts, _keep: keep, events, label: Mutex::new(label), submits: AtomicU64::new(0) }) }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(device: Device, id: u64, parts: SubmitParts, keep: Vec<Keep>, events: Arc<[(u32, GroupEvent)]>, label: String, body: Option<Box<dyn RecordedImpl>>, log: Vec<LoggedOp>) -> Self {
+        Self {
+            inner: Arc::new(RecordedInner {
+                body,
+                log,
+                device,
+                id,
+                parts,
+                _keep: keep,
+                events,
+                label: Mutex::new(label),
+                submits: AtomicU64::new(0),
+                replays: AtomicU64::new(0),
+            }),
+        }
     }
 
     /// The label (device-lost reports): the list's at `finish`, or the last `set_label`.
@@ -63,6 +90,12 @@ impl RecordedList {
     #[doc(hidden)]
     pub fn debug_submit_count(&self) -> u64 {
         self.inner.submits.load(Ordering::Relaxed)
+    }
+
+    /// Submissions that replayed the operation log so far (tests).
+    #[doc(hidden)]
+    pub fn debug_replays(&self) -> u64 {
+        self.inner.replays.load(Ordering::Relaxed)
     }
 }
 
@@ -87,9 +120,9 @@ impl Device {
             return Err(Error::Value("the recorded list was created by another device".into()));
         }
         self.alive()?;
-        // Decided before the device lock (spec §5.1): replaying the operation log comes with it.
+        // Decided before the device lock (spec §5.1): a replay records a whole list first.
         let Some(body) = r.body.as_deref().filter(|b| b.ready()) else {
-            return Err(Error::Unsupported("submitting a recorded list whose native body cannot execute now (no operation log yet)".into()));
+            return self.replay(list);
         };
         let has_builds = r.parts.has_builds();
         let label = if self.lost.breadcrumbs { list.label() } else { String::new() };
@@ -108,6 +141,22 @@ impl Device {
             |fence, submission| self.lost.record(r.id, submission, label, r.events.clone(), fence),
         )?;
         Ok(Fence::new(fence, vec![list.inner.clone() as Keep], &self.waits, &self.lost))
+    }
+
+    /// Submit `list` by recording its operation log again into a one-shot list (spec §5.1),
+    /// with the list's id, current label and group event numbers: the device-lost table sees a
+    /// submission of the recorded list. A failure leaves the recorded list usable.
+    fn replay(&self, list: &RecordedList) -> Result<Fence> {
+        let r = &list.inner;
+        let mut one_shot = self.new_command_list_as(false, Some(r.id))?;
+        let label = list.label();
+        if !label.is_empty() {
+            one_shot.set_label(&label);
+        }
+        crate::oplog::replay(&mut one_shot, &r.log)?;
+        let fence = self.submit_replay(one_shot, r.events.clone(), list.inner.clone() as Keep)?;
+        r.replays.fetch_add(1, Ordering::Relaxed);
+        Ok(fence)
     }
 
     /// `submit_recorded` as a future.

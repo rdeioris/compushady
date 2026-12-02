@@ -1,5 +1,6 @@
 //! Reusable command lists (spec docs/superpowers/specs/2026-12-02-reusable-command-lists-design.md
-//! §8, tests 1 to 9 and 12). Every test skips devices without `Capabilities::reusable_lists`.
+//! §8, tests 1 to 9 and 12), and the replay of a render pass and what `finish` gives back (§5.1,
+//! §5.4). Every test skips devices without `Capabilities::reusable_lists`.
 //!
 //! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation, and every test fails on
 //! a validation report (run with `--test-threads=1` to attribute one to its test).
@@ -319,6 +320,83 @@ fn submit_once() {
         list.dispatch(&c, 1, 1, 1, &[]).unwrap();
         device.submit(list).unwrap().wait().unwrap();
         assert_eq!(u32s(&device, &data), [1], "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// A full-screen triangle in the colour `color[0]`.
+const FILL: &str = r#"
+StructuredBuffer<float4> color : register(t0);
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id], 0.5, 1);
+}
+float4 ps() : SV_Target { return color[0]; }
+"#;
+
+/// u0[0] = texel (4, 4) of t0.
+const FETCH: &str = r#"
+Texture2D<float4> source : register(t0);
+RWStructuredBuffer<float4> result : register(u0);
+[numthreads(1, 1, 1)]
+void main() { result[0] = source.Load(int3(4, 4, 0)); }
+"#;
+
+#[test]
+fn render_pass_in_a_recorded_list() {
+    for device in reusable_devices() {
+        if !device.capabilities().rasterizer {
+            println!("skipped: {:?} has no rasterizer", device.backend());
+            continue;
+        }
+        let target = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let upload = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let color = gpu_buffer(&device, &bytes(&[0f32; 4]), 16);
+        let out = gpu_buffer(&device, &bytes(&[0f32; 4]), 16);
+        let r = device
+            .create_rasterizer(&shaders::hlsl(FILL, "vs", "vs_6_0"), &shaders::hlsl(FILL, "ps", "ps_6_0"), RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], srv: &[&color], ..Default::default() })
+            .unwrap();
+        let fetch = device.create_compute(&shaders::hlsl(FETCH, "main", "cs_6_0"), ComputeDesc { srv: &[&target], uav: &[&out], ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.copy(&upload, &color, &CopyRegion::default()).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        list.dispatch(&fetch, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        for (k, rgba) in [[1f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]].into_iter().enumerate() {
+            upload.upload(&bytes(&rgba), 0).unwrap();
+            device.submit_recorded(&recorded).unwrap().wait().unwrap();
+            let got: Vec<f32> = u32s(&device, &out).into_iter().map(f32::from_bits).collect();
+            assert_eq!(got, rgba, "{:?}: submit {}", device.backend(), k + 1);
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn finish_gives_back_what_the_recording_took() {
+    for device in reusable_devices() {
+        if !device.capabilities().timestamps {
+            println!("skipped: {:?} has no timestamps", device.backend());
+            continue;
+        }
+        let q = device.create_timestamps(2).unwrap();
+        // More lists than Metal's sample pool has chunks (256): a recording whose samples
+        // `finish` kept would exhaust it.
+        let mut kept = Vec::new();
+        for i in 0..300 {
+            let mut list = device.create_reusable_command_list().unwrap();
+            list.write_timestamp(&q, 0).unwrap_or_else(|e| panic!("{:?}: list {i}: {e}", device.backend()));
+            kept.push(list.finish().unwrap());
+        }
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        // The recorded lists still submit (each takes its samples at the submission).
+        device.submit_recorded(&kept[0]).unwrap().wait().unwrap();
         clean(&device);
     }
 }

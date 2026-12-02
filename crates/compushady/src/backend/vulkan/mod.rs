@@ -1592,7 +1592,7 @@ impl DeviceImpl for VulkanDevice {
             dual_source_blending: l.as_ref().is_some_and(|l| l.features.dual_src_blend != 0),
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.as_ref().is_some_and(|l| l.timestamps),
-            reusable_lists: false,
+            reusable_lists: true,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

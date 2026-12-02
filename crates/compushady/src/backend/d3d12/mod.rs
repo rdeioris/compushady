@@ -683,7 +683,7 @@ impl DeviceImpl for D3d12Device {
             dual_source_blending: true,
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.is_some(),
-            reusable_lists: false,
+            reusable_lists: true,
         }
     }
     fn limits(&self) -> crate::Limits {

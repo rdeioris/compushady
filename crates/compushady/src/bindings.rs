@@ -54,6 +54,7 @@ pub(crate) struct Bindings {
 
 /// What a command records of a pipeline's bindings: frozen in the backend, and as the tracker
 /// sees them, with the stamp they were taken at.
+#[derive(Clone)]
 pub(crate) struct Snapshot {
     pub stamp: u64,
     pub recorded: RecordedBindings,

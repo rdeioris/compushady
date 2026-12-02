@@ -407,10 +407,12 @@ pub trait CommandListImpl: Send {
     /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility barrier, submit.
     fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
     /// Close a reusable list (created with `CommandListImplDesc::reusable`) into a body that
-    /// `RecordedImpl::submit` executes again at every submission. Backends whose lists can run
-    /// only once return `Unsupported`.
-    fn finish(self: Box<Self>) -> Result<Box<dyn RecordedImpl>> {
-        Err(crate::Error::Unsupported("reusable command lists on this backend".into()))
+    /// `RecordedImpl::submit` executes again at every submission. `None` (the default): the
+    /// backend's lists run only once, so the core replays the list's operation log at every
+    /// submission, and this list, never submitted, is dropped. Dropping an unsubmitted list
+    /// gives back what it took from device pools (Metal: its scratch and timestamp samples).
+    fn finish(self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        Ok(None)
     }
     /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
     fn debug_barrier_count(&self) -> usize {

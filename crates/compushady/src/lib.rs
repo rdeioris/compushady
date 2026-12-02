@@ -28,6 +28,7 @@ mod fence;
 mod heap;
 mod layout;
 mod lost;
+mod oplog;
 mod groups;
 pub mod format;
 mod raster_state;

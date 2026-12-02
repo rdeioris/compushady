@@ -208,6 +208,12 @@ impl Lost {
         Some(assemble(&lists, info))
     }
 
+    /// The in-flight table (tests).
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> Vec<InFlight> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+
     /// The next list id (from 1).
     pub(crate) fn next_list_id(&self) -> u64 {
         self.list_ids.fetch_add(1, Ordering::Relaxed) + 1
