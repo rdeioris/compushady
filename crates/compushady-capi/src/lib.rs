@@ -3261,6 +3261,7 @@ set_label_fn!(compushady_raytracer_set_label, CompushadyRayTracer);
 set_label_fn!(compushady_sampler_set_label, CompushadySampler);
 set_label_fn!(compushady_heap_set_label, CompushadyHeap);
 set_label_fn!(compushady_descriptor_heap_set_label, CompushadyDescriptorHeap);
+set_label_fn!(compushady_blas_set_label, CompushadyBlas);
 
 /// What `compushady_resource_set_label` stored; NULL for none (free with `compushady_string_free`).
 #[unsafe(no_mangle)]

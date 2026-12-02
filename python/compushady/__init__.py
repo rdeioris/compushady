@@ -114,9 +114,14 @@ class DeviceLost(Exception):
     None."""
 
     def __init__(self, message, reason, report=None):
-        super().__init__(message)
+        # Every argument in ``args``: the exception pickles and copies (multiprocessing).
+        super().__init__(message, reason, report)
+        self.message = message
         self.reason = reason
         self.report = report
+
+    def __str__(self):
+        return self.message
 
 
 Diagnostic = collections.namedtuple("Diagnostic", ["file", "line", "column", "severity", "message"])
@@ -1200,7 +1205,7 @@ class AabbGeometry:
         return (GEOMETRY_AABBS, self.aabbs.handle, self.offset, self.stride, self.count, None, 0, 0)
 
 
-class BLAS:
+class BLAS(_Labelled):
     """Bottom level acceleration structure: triangles from a vertex buffer (3 floats at the
     start of every ``vertex_stride`` bytes) and an optional uint32 index buffer, or, with
     ``aabbs``, procedural boxes (6 floats: min xyz, max xyz)."""
@@ -1421,12 +1426,24 @@ class CommandList:
         """Write the slots in ``range`` (a ``range`` or ``(start, stop)``) of ``queries`` as
         little-endian uint64 ticks into ``buffer`` at ``offset``; ``timestamp_period_ns`` converts
         ticks to nanoseconds."""
-        if isinstance(range, tuple):
-            start, stop = range
-        elif range.step != 1:
-            raise ValueError("a timestamp range must have a step of 1")
-        else:
+        import builtins
+
+        if isinstance(range, builtins.range):
+            if range.step != 1:
+                raise ValueError("a timestamp range must have a step of 1")
             start, stop = range.start, range.stop
+        else:
+            try:
+                start, stop = range
+            except TypeError:
+                raise TypeError("a timestamp range is a range or a (start, stop) pair, not {0}".format(type(range).__name__)) from None
+            except ValueError:
+                raise ValueError("a timestamp range is a range or a (start, stop) pair, not {0!r}".format(range)) from None
+        # ctypes would wrap a negative number to a huge unsigned one.
+        if start < 0 or stop < 0:
+            raise ValueError("timestamp range {0}..{1} is negative".format(start, stop))
+        if offset < 0:
+            raise ValueError("resolve offset {0} is negative".format(offset))
         self.handle.resolve_timestamps(queries, start, stop, buffer.handle, offset)
 
     def dispatch(self, compute, x, y, z, push=None):

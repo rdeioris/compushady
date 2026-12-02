@@ -1,6 +1,9 @@
+import copy
 import os
+import pickle
 import struct
 import unittest
+from unittest import mock
 
 import compushady
 import compushady.config
@@ -28,7 +31,11 @@ def fresh_device(breadcrumbs=False):
     backend = Backend(compushady.config.wanted_backend)
     if breadcrumbs:
         backend.enable_breadcrumbs()
-    return compushady._best_of(backend.get_discovered_devices())
+    # COMPUSHADY_BREADCRUMBS=1 turns breadcrumbs on at discovery: hidden for a device without.
+    with mock.patch.dict(os.environ):
+        if not breadcrumbs:
+            os.environ.pop("COMPUSHADY_BREADCRUMBS", None)
+        return compushady._best_of(backend.get_discovered_devices())
 
 
 class TimestampTests(unittest.TestCase):
@@ -60,10 +67,29 @@ class TimestampTests(unittest.TestCase):
         q = self.device.create_timestamps(2)
         rb = Buffer(16, HEAP_READBACK)
         cl = CommandList()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as cm:
             cl.resolve_timestamps(q, range(0, 3), rb)
-        with self.assertRaises(ValueError):
+        self.assertIn("outside the 2 slots", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
             cl.resolve_timestamps(q, (0, 2), rb, 4)
+        self.assertIn("not a multiple of 8", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            cl.resolve_timestamps(q, range(-1, 2), rb)
+        self.assertIn("negative", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            cl.resolve_timestamps(q, (0, 2), rb, -8)
+        self.assertIn("negative", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            cl.resolve_timestamps(q, range(0, 2, 2), rb)
+        self.assertIn("step of 1", str(cm.exception))
+        # Any 2-sequence is a range; anything else says what it wants.
+        with self.assertRaises(ValueError) as cm:
+            cl.resolve_timestamps(q, [0, 1, 2], rb)
+        self.assertIn("(start, stop) pair", str(cm.exception))
+        with self.assertRaises(TypeError) as cm:
+            cl.resolve_timestamps(q, 2, rb)
+        self.assertIn("(start, stop) pair", str(cm.exception))
+        cl.resolve_timestamps(q, [0, 2], rb)
 
 
 class LabelAndGroupTests(unittest.TestCase):
@@ -74,6 +100,13 @@ class LabelAndGroupTests(unittest.TestCase):
         self.assertEqual(b.label, "shadow cascades")
         cl = CommandList()
         cl.set_label("frame")
+        with self.assertRaises(ValueError) as cm:
+            cl.set_label("fr\0ame")
+        self.assertIn("NUL", str(cm.exception))
+        with self.assertRaises(TypeError) as cm:
+            b.set_label(7)
+        self.assertIn("str", str(cm.exception))
+        self.assertEqual(b.label, "shadow cascades")
         cl.submit()
 
     def test_groups(self):
@@ -96,7 +129,6 @@ class LabelAndGroupTests(unittest.TestCase):
 
 
 class DeviceLostTests(unittest.TestCase):
-    @unittest.skipIf(os.environ.get("COMPUSHADY_BREADCRUMBS") == "1", "the environment turns breadcrumbs on for every device")
     def test_hook_without_breadcrumbs(self):
         device = fresh_device()
         device.debug_lose("test hook")
@@ -106,15 +138,26 @@ class DeviceLostTests(unittest.TestCase):
         self.assertEqual(cm.exception.reason, "test hook")
         self.assertIsNone(cm.exception.report)
         self.assertIsInstance(cm.exception, Exception)
+        # It pickles and copies (multiprocessing), with its reason and report.
+        for e in (pickle.loads(pickle.dumps(cm.exception)), copy.copy(cm.exception)):
+            self.assertIsInstance(e, compushady.DeviceLost)
+            self.assertEqual((str(e), e.reason, e.report), (str(cm.exception), "test hook", None))
 
     def test_hook_with_breadcrumbs_gives_a_dict(self):
         device = fresh_device(breadcrumbs=True)
         device.debug_lose("test hook")
         with self.assertRaises(compushady.DeviceLost) as cm:
             Buffer(16, device=device)
+        self.assertEqual(cm.exception.reason, "test hook")
         report = cm.exception.report
         self.assertEqual(sorted(report), ["details", "fault_address", "fault_resources", "last_completed", "list", "open_groups"])
         self.assertEqual(report["open_groups"], [])
+        self.assertIsNone(report["fault_address"])
+        self.assertEqual(report["fault_resources"], [])
+        self.assertIsInstance(report["list"], str)
+        self.assertIsInstance(report["details"], str)
+        e = pickle.loads(pickle.dumps(cm.exception))
+        self.assertEqual((e.reason, e.report), ("test hook", report))
 
 
 if __name__ == "__main__":
