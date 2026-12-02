@@ -178,3 +178,32 @@ fn amd_end_markers_pass_lists_that_ran() {
         clean(&device);
     }
 }
+
+/// A list held while 256 later lists are created shares its AMD marker slot with the last of
+/// them, and runs after it: neither fence may then read as lost (review of Task 8, Important 1).
+#[test]
+fn amd_end_markers_pass_a_held_list() {
+    for device in breadcrumb_devices() {
+        if device.debug_breadcrumb_kind() != "amd-buffer-marker" {
+            println!("skipped: {:?} records {}", device.backend(), device.debug_breadcrumb_kind());
+            continue;
+        }
+        let mut held = device.create_command_list().unwrap();
+        held.push_group("held");
+        held.pop_group().unwrap();
+        // The 256th of these takes the held list's slot; the others are dropped unsubmitted.
+        let mut later: Vec<CommandList> = (0..256).map(|_| device.create_command_list().unwrap()).collect();
+        let mut sharing = later.pop().unwrap();
+        drop(later);
+        sharing.push_group("sharing");
+        sharing.pop_group().unwrap();
+        let sharing = device.submit(sharing).unwrap();
+        sharing.wait().unwrap();
+        let held = device.submit(held).unwrap();
+        held.wait().unwrap();
+        sharing.wait().unwrap();
+        assert!(!device.is_lost());
+        device.submit(device.create_command_list().unwrap()).unwrap().wait().unwrap();
+        clean(&device);
+    }
+}

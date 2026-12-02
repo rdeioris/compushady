@@ -324,7 +324,18 @@ pub(crate) enum Markers {
     /// per slot (from `MARKER_SLOTS` on) gets the list's end value when the list ends: a list
     /// whose fence signaled without it was cut short by a reset that the driver does not report
     /// (amdgpu's per-queue reset under RADV).
-    Amd { loader: ash::amd::buffer_marker::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, map: MarkerMap, next: std::sync::atomic::AtomicU32 },
+    Amd {
+        loader: ash::amd::buffer_marker::Device,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        map: MarkerMap,
+        /// The next list's ticket (its slot is the ticket modulo `MARKER_SLOTS`).
+        next: std::sync::atomic::AtomicU32,
+        /// The ticket of the list last submitted into each slot: lists take their ticket when
+        /// created, so a list held across `MARKER_SLOTS` creations runs after a newer list of
+        /// its slot (review of Task 8, Important 1).
+        owner: Box<[std::sync::atomic::AtomicU32]>,
+    },
     /// VK_NV_device_diagnostic_checkpoints: each group event sets its number as a checkpoint,
     /// read back only after a loss.
     Nv { loader: ash::nv::device_diagnostic_checkpoints::Device },
@@ -344,13 +355,16 @@ impl Markers {
             let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None).ok()?;
             let req = device.get_buffer_memory_requirements(buffer);
             // Coherent explicitly: a cached, non-coherent type would need an invalidate before
-            // each read (review M-9).
+            // each read (review M-9). System memory first: VRAM (a resizable BAR) is uncached for
+            // the CPU and need not survive an adapter reset.
             let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let types = &mem_props.memory_types[..mem_props.memory_type_count as usize];
+            let fits = |i: usize, t: &vk::MemoryType| req.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(wanted);
             let memory = types
                 .iter()
                 .enumerate()
-                .position(|(i, t)| req.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(wanted))
+                .position(|(i, t)| fits(i, t) && !t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .or_else(|| types.iter().enumerate().position(|(i, t)| fits(i, t)))
                 .and_then(|t| device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t as u32), None).ok());
             let Some(memory) = memory else {
                 device.destroy_buffer(buffer, None);
@@ -364,7 +378,8 @@ impl Markers {
             };
             std::ptr::write_bytes(map as *mut u8, 0, size as usize);
             let loader = ash::amd::buffer_marker::Device::new(i, device);
-            Some(Markers::Amd { loader, buffer, memory, map: MarkerMap(map as *mut u32), next: std::sync::atomic::AtomicU32::new(0) })
+            let owner = (0..MARKER_SLOTS).map(|_| std::sync::atomic::AtomicU32::new(u32::MAX)).collect();
+            Some(Markers::Amd { loader, buffer, memory, map: MarkerMap(map as *mut u32), next: std::sync::atomic::AtomicU32::new(0), owner })
         }
     }
 
@@ -388,22 +403,27 @@ impl Markers {
         Some(ticket)
     }
 
-    /// AMD markers: list `ticket`'s end value, written once all of its work is done.
+    /// AMD markers: list `ticket`'s end value, written once all of its work is done, and the
+    /// slot's owner set (at submit, before the list can run).
     pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32) {
-        if let Markers::Amd { loader, buffer, .. } = self {
-            let offset = 4 * (MARKER_SLOTS + ticket % MARKER_SLOTS) as u64;
+        if let Markers::Amd { loader, buffer, owner, .. } = self {
+            let slot = ticket % MARKER_SLOTS;
+            owner[slot as usize].store(ticket, std::sync::atomic::Ordering::SeqCst);
+            let offset = 4 * (MARKER_SLOTS + slot) as u64;
             unsafe { loader.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, offset, end_value(ticket)) };
         }
     }
 
     /// AMD markers: whether list `ticket`, whose fence signaled, reached its end marker. `None`
-    /// when its slot went to a later list (`MARKER_SLOTS` lists created since): no telling.
+    /// when another list was submitted into its slot since: no telling.
     fn ended(&self, ticket: u32) -> Option<bool> {
-        let Markers::Amd { map, next, .. } = self else { return None };
-        let value = unsafe { std::ptr::read_volatile(map.0.add((MARKER_SLOTS + ticket % MARKER_SLOTS) as usize)) };
-        // After the read: a list that reuses the slot is created before it zeroes the word.
-        let reused = next.load(std::sync::atomic::Ordering::SeqCst).wrapping_sub(ticket) > MARKER_SLOTS;
-        (!reused).then_some(value == end_value(ticket))
+        let Markers::Amd { map, owner, .. } = self else { return None };
+        let slot = ticket % MARKER_SLOTS;
+        let value = unsafe { std::ptr::read_volatile(map.0.add((MARKER_SLOTS + slot) as usize)) };
+        // The owner after the read: a list that takes the slot is its owner before it can run
+        // and write the word (review of Task 8, Minor 3).
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        (owner[slot as usize].load(std::sync::atomic::Ordering::SeqCst) == ticket).then_some(value == end_value(ticket))
     }
 }
 
@@ -1432,7 +1452,11 @@ unsafe fn fault_info(device: &ash::Device, fault: &ash::ext::device_fault::Devic
     vendors.truncate(counts.vendor_info_count as usize);
     let text = |c: &[std::ffi::c_char]| unsafe { CStr::from_ptr(c.as_ptr()) }.to_string_lossy().into_owned();
     Some((
-        addresses.first().map(|a| a.reported_address),
+        // The faulting access, not an instruction pointer (review of Task 8, Minor 5).
+        addresses
+            .iter()
+            .find(|a| matches!(a.address_type, vk::DeviceFaultAddressTypeEXT::READ_INVALID | vk::DeviceFaultAddressTypeEXT::WRITE_INVALID | vk::DeviceFaultAddressTypeEXT::EXECUTE_INVALID))
+            .map(|a| a.reported_address),
         format!(
             "VK_EXT_device_fault: {}\naddresses: {:?}\nvendor: {:?}",
             text(&fi.description),
@@ -1568,6 +1592,9 @@ impl DeviceImpl for VulkanDevice {
             _ => 0,
         }
     }
+    /// The driver's loss, through the timeline semaphore's query: always `None` on a device
+    /// without timeline semaphores (so NV checkpoints and fault information are never read
+    /// there; `lost_info` says so).
     fn lost_reason(&self) -> Option<String> {
         let Some(Ok(l)) = self.logical.get() else { return None };
         let t = l.timeline?;
@@ -1602,6 +1629,9 @@ impl DeviceImpl for VulkanDevice {
             }
             Some(Markers::Nv { .. }) => note(&mut info.details, "NV checkpoints are read only after the driver reports the loss".into()),
             None => note(&mut info.details, "no breadcrumb extension (VK_AMD_buffer_marker or VK_NV_device_diagnostic_checkpoints): no groups".into()),
+        }
+        if l.timeline.is_none() && (l.fault.is_some() || matches!(l.markers, Some(Markers::Nv { .. }))) {
+            note(&mut info.details, "no timeline semaphore: the driver's loss cannot be queried, so NV checkpoints and VK_EXT_device_fault are not read".into());
         }
         if let Some((address, text)) = l.fault.as_ref().filter(|_| driver_lost()).and_then(|fault| unsafe { fault_info(&l.device, fault) }) {
             info.fault_address = address;

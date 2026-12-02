@@ -40,9 +40,8 @@ pub(crate) struct VulkanCommandList {
     bound: Bound,
     /// Between `BeginRender` and `EndRender`: draws record into the open pass.
     in_pass: bool,
-    /// The list's slot in the AMD marker buffer (with VK_AMD_buffer_marker).
-    marker_slot: Option<u32>,
-    /// The ticket that slot was taken with (its end marker's value comes from it).
+    /// The list's ticket in the AMD marker buffer (with VK_AMD_buffer_marker): its slot is the
+    /// ticket modulo `MARKER_SLOTS`, and its end marker's value comes from it.
     marker_ticket: Option<u32>,
 }
 
@@ -52,7 +51,6 @@ impl VulkanCommandList {
         let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
         // A fresh slot, zeroed when the list starts: what it holds later is this list's.
         let marker_ticket = logical.markers.as_ref().and_then(|m| unsafe { m.begin(list.cmd) });
-        let marker_slot = marker_ticket.map(|t| t % super::MARKER_SLOTS);
         Ok(Self {
             logical,
             list: Some(list),
@@ -65,7 +63,6 @@ impl VulkanCommandList {
             pending: Vec::new(),
             bound: Bound::default(),
             in_pass: false,
-            marker_slot,
             marker_ticket,
         })
     }
@@ -557,9 +554,9 @@ impl CommandListImpl for VulkanCommandList {
             GroupCmd::Push { seq, .. } | GroupCmd::Pop { seq } | GroupCmd::Marker { seq, .. } => seq,
         };
         // The number, once the work recorded before it is done.
-        match (&logical.markers, self.marker_slot) {
-            (Some(super::Markers::Amd { loader, buffer, .. }), Some(slot)) => unsafe {
-                loader.cmd_write_buffer_marker(cmdbuf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, 4 * slot as u64, seq)
+        match (&logical.markers, self.marker_ticket) {
+            (Some(super::Markers::Amd { loader, buffer, .. }), Some(ticket)) => unsafe {
+                loader.cmd_write_buffer_marker(cmdbuf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, 4 * (ticket % super::MARKER_SLOTS) as u64, seq)
             },
             (Some(super::Markers::Nv { loader }), _) => unsafe { loader.cmd_set_checkpoint(cmdbuf, seq as usize as *const std::ffi::c_void) },
             _ => {}

@@ -65,6 +65,7 @@ fn a_hung_dispatch_reports_its_groups() {
         let start = std::time::Instant::now();
         let waited = fence.wait();
         println!("{b:?}: the hung list's wait returned after {:?}: {waited:?}", start.elapsed());
+        let from_wait = waited.is_err();
         let e = match waited {
             Err(e) => e,
             Ok(()) => {
@@ -92,7 +93,12 @@ fn a_hung_dispatch_reports_its_groups() {
                 assert!(report.details.starts_with("DRED"), "{}", report.details);
             }
             (BackendKind::Vulkan, "none") => assert!(report.open_groups.is_empty() && !report.details.is_empty()),
-            (BackendKind::Vulkan, _) => {
+            (BackendKind::Vulkan, kind) => {
+                // The end marker catches the reset at the hung list's own wait; RADV alone
+                // reports it only at the follow-up submission (review of Task 8, Minor 1).
+                if kind == "amd-buffer-marker" {
+                    assert!(from_wait, "the loss came from the follow-up submission, not the hung list's wait");
+                }
                 assert_eq!(report.open_groups, groups);
                 assert_eq!(report.list, "hang test");
                 assert!(!report.details.is_empty());

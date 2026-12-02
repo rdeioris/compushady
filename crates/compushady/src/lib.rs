@@ -163,7 +163,9 @@ impl Device {
         let _ = self.lost.mark(reason.to_string());
     }
 
-    /// Which breadcrumbs this device records (tests): "none" without breadcrumbs.
+    /// Which breadcrumbs this device records (tests): "none" without breadcrumbs. On Vulkan,
+    /// `COMPUSHADY_VULKAN_NV_CHECKPOINTS=1` prefers VK_NV_device_diagnostic_checkpoints over
+    /// VK_AMD_buffer_marker where the driver has both (tests only, not a supported option).
     #[doc(hidden)]
     pub fn debug_breadcrumb_kind(&self) -> &'static str {
         if self.lost.breadcrumbs { self.inner.breadcrumb_kind() } else { "none" }
