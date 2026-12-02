@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::backend::RecordedImpl;
+use crate::backend::{CommandListImpl, RecordedImpl};
 use crate::command_list::{Keep, SubmitParts};
 use crate::fence::{Fence, GpuFuture};
 use crate::groups::GroupEvent;
@@ -157,6 +157,17 @@ impl Device {
         let fence = self.submit_replay(one_shot, r.events.clone(), list.inner.clone() as Keep)?;
         r.replays.fetch_add(1, Ordering::Relaxed);
         Ok(fence)
+    }
+
+    /// The backend list of a second native copy of the recorded list `id` (spec §5.2): `log`
+    /// recorded again, with the same snapshots, into a one-shot list labelled `label`.
+    pub(crate) fn native_copy(&self, id: u64, label: &str, log: &[LoggedOp]) -> Result<Box<dyn CommandListImpl>> {
+        let mut list = self.new_command_list_as(false, Some(id))?;
+        if !label.is_empty() {
+            list.set_label(label);
+        }
+        crate::oplog::replay(&mut list, log)?;
+        Ok(list.into_inner())
     }
 
     /// `submit_recorded` as a future.

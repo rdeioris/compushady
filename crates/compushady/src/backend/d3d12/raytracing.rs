@@ -201,6 +201,7 @@ struct TlasState {
 }
 
 /// The BLASes of a recorded TLAS build, handed to the TLAS when its list is submitted.
+#[derive(Clone)]
 pub(crate) struct PendingBlases {
     state: Arc<Mutex<TlasState>>,
     blases: Vec<Arc<dyn ResourceImpl>>,

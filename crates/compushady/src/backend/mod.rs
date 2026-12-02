@@ -414,6 +414,22 @@ pub trait CommandListImpl: Send {
     fn finish(self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
         Ok(None)
     }
+    /// `finish` wants a second native copy of the list (D3D12, which cannot execute a list
+    /// again while it runs: spec 2026-12-02-reusable-command-lists §5.2). The core then
+    /// records the operation log again into a list of the same device and calls
+    /// `finish_with_second` instead of `finish`.
+    fn wants_second_copy(&self) -> bool {
+        false
+    }
+    /// `finish`, with `second`: the same operations recorded again into another list of this
+    /// backend (see `wants_second_copy`).
+    fn finish_with_second(self: Box<Self>, _second: Box<dyn CommandListImpl>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        self.finish()
+    }
+    /// The list as `Any`, where a backend needs its concrete type back (D3D12's second copy).
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
     /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
     fn debug_barrier_count(&self) -> usize {
         0

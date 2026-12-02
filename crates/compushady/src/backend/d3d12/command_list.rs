@@ -38,6 +38,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -48,7 +49,7 @@ use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
 use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RecordedImpl, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::{ListScratch, PatchSlots};
 use crate::tracker::{Access, State, Sub, subresource};
@@ -306,6 +307,39 @@ impl D3d12CommandList {
         Ok(())
     }
 
+    /// Close the list's segments for a recorded list (spec 2026-12-02-reusable-command-lists
+    /// §5.2), with what they use: the list keeps nothing (its `Drop` gives back nothing more).
+    fn into_copy(&mut self) -> Result<NativeCopy> {
+        let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
+        let mut segments = std::mem::take(&mut self.done);
+        if !self.content && !segments.is_empty() && self.decaying.is_empty() {
+            // Nothing after the last heap or bindless operation.
+            self.logical.release_list(list);
+        } else {
+            segments.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
+        }
+        // Closed once: a closed list executes again as long as its allocator is not reset.
+        let mut closed = Ok(());
+        for segment in &segments {
+            closed = closed.and(unsafe { segment.list.1.Close() });
+        }
+        if let Err(e) = closed {
+            for segment in segments {
+                self.logical.release_after(segment.list, 0);
+            }
+            return Err(super::hr("unable to close Command List")(e));
+        }
+        Ok(NativeCopy {
+            segments,
+            versions: std::mem::take(&mut self.versions),
+            keep: std::mem::take(&mut self.keep),
+            tlas_builds: std::mem::take(&mut self.tlas_builds),
+            accel_scratch: std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)),
+            patches: std::mem::replace(&mut self.patches, PatchSlots::new(RAYS_DESC_BYTES)),
+            last: AtomicU64::new(0),
+        })
+    }
+
     /// Before a pipeline operation: its binding version, whether it reaches untracked resources
     /// (then it starts a segment: one before it, if any, ends; the first segment always ends, so
     /// that the submit-time fix-ups run before it), and the list to record into. Inside a pass
@@ -463,23 +497,9 @@ impl D3d12CommandList {
 
     /// The D3D12 barriers of one tracker barrier recorded in the list.
     fn translate(&mut self, b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-        let uav = b.before.dirty || (b.before.access == Access::Storage && b.after.access == Access::Storage);
+        let uav = orders_uav(b);
         match class(b.resource) {
-            Class::Fixed => {}
-            Class::Accel => {
-                if b.hazard() {
-                    push_unique_global_uav(out);
-                }
-            }
-            Class::Persistent(r) => {
-                let (before, after) = (state(b.before, r.is_buffer()), state(b.after, r.is_buffer()));
-                if before != after {
-                    transitions(out, &r.resource, b.sub, before, after);
-                }
-                if uav && uav_capable(r) {
-                    out.push(uav_barrier(Some(&r.resource)));
-                }
-            }
+            Class::Fixed | Class::Accel | Class::Persistent(_) => translate_kept(b, out),
             Class::Decaying(r) => {
                 let d = self.decaying.entry(key(b.resource)).or_insert_with(|| Decaying::new(r));
                 let tracked = state(b.before, d.buffer);
@@ -540,6 +560,71 @@ fn begin_event(list: &ID3D12GraphicsCommandList, name: &str) {
     unsafe { list.BeginEvent(0, Some(w.as_ptr() as *const std::ffi::c_void), (w.len() * 2) as u32) };
 }
 
+/// A tracker barrier also orders UAV accesses.
+fn orders_uav(b: &BarrierImpl<'_>) -> bool {
+    b.before.dirty || (b.before.access == Access::Storage && b.after.access == Access::Storage)
+}
+
+/// The D3D12 barriers of a tracker barrier on a resource that does not decay to COMMON (Upload,
+/// Readback, acceleration structures, depth and sparse textures): the same in a list and in a
+/// submission's prefix. Decaying resources are the list's business (`translate`, `prefix`).
+fn translate_kept(b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    match class(b.resource) {
+        Class::Fixed | Class::Decaying(_) => {}
+        Class::Accel => {
+            if b.hazard() {
+                push_unique_global_uav(out);
+            }
+        }
+        Class::Persistent(r) => {
+            let (before, after) = (state(b.before, r.is_buffer()), state(b.after, r.is_buffer()));
+            if before != after {
+                transitions(out, &r.resource, b.sub, before, after);
+            }
+            if orders_uav(b) && uav_capable(r) {
+                out.push(uav_barrier(Some(&r.resource)));
+            }
+        }
+    }
+}
+
+/// The prefix of each segment of a submission, from the segments' `decaying` maps: the first
+/// also gets the fix-ups and the full barrier. Decaying resources are COMMON when a submission
+/// starts; the state the list starts from (the fix-up's `after`, or the `before` of the list's
+/// first barrier) is reached by implicit promotion for buffers and by a prefix transition for
+/// simultaneous-access textures (see `prefix`). The fix-up's `before` (the device state) is what
+/// the last list left, which decayed since.
+fn segment_prefixes<'a>(fixups: &[BarrierImpl<'_>], full: bool, decaying: impl Iterator<Item = &'a HashMap<usize, Decaying>>) -> Vec<Vec<D3D12_RESOURCE_BARRIER>> {
+    let mut first = Vec::new();
+    if full {
+        push_unique_global_uav(&mut first);
+    }
+    let mut targets: HashMap<usize, Decaying> = HashMap::new();
+    for b in fixups {
+        match class(b.resource) {
+            Class::Decaying(r) => {
+                let d = targets.entry(key(b.resource)).or_insert_with(|| Decaying::new(r));
+                let after = state(b.after, d.buffer);
+                match b.sub {
+                    Sub::Whole => d.first.iter_mut().for_each(|s| *s = Some(after)),
+                    Sub::Sub(i) => d.first[i as usize] = Some(after),
+                }
+                d.dirty |= b.before.dirty && d.uav;
+            }
+            _ => translate_kept(b, &mut first),
+        }
+    }
+    let mut targets = Some(targets);
+    decaying
+        .enumerate()
+        .map(|(i, d)| {
+            let mut prefix = if i == 0 { std::mem::take(&mut first) } else { Vec::new() };
+            D3d12CommandList::prefix(targets.take().unwrap_or_default(), d, i == 0, &mut prefix);
+            prefix
+        })
+        .collect()
+}
+
 impl Drop for D3d12CommandList {
     fn drop(&mut self) {
         // Dropped unsubmitted: nothing ran, the lists and the scratch go back to the pools (a
@@ -557,6 +642,89 @@ impl Drop for D3d12CommandList {
         }
         for segment in self.done.drain(..) {
             self.logical.release_list(segment.list);
+        }
+    }
+}
+
+/// One native copy of a recorded list (spec 2026-12-02-reusable-command-lists §5.2): its closed
+/// segments, executed again by each submission that picks the copy, and what they use. Its
+/// pairs, scratch and patch chunks never go back to the pools while it lives: they are given
+/// back on drop with the value of its last execution, as its kept buffers are.
+struct NativeCopy {
+    segments: Vec<Segment>,
+    /// Binding versions, stamped with each execution's value. Both copies record from the same
+    /// snapshots, so they hold the same versions.
+    versions: Vec<Arc<D3d12BindingVersion>>,
+    /// TLAS instance uploads, copy temporaries and replaced target heaps.
+    keep: Vec<IUnknown>,
+    /// Applied again at each execution: the TLASes reference these BLASes.
+    tlas_builds: Vec<PendingBlases>,
+    accel_scratch: ListScratch<ID3D12Resource>,
+    /// dispatch_rays_indirect's patch chunks: each execution copies into them again.
+    patches: PatchSlots<ID3D12Resource>,
+    /// The fence value of the copy's last execution (0: never executed).
+    last: AtomicU64,
+}
+
+/// A finished reusable list on D3D12: two native copies taking turns, since D3D12 refuses to
+/// execute a list again while an earlier execution of it runs (spec §5.2, Errata).
+pub(crate) struct D3d12Recorded {
+    logical: Arc<Logical>,
+    copies: Vec<NativeCopy>,
+    /// The list's label at `finish`: the prefix lists are named after it.
+    label: Option<String>,
+}
+
+// COM objects are free threaded; the copies change only through `last` (atomic), and their
+// executions are serialized by the core's device state lock.
+unsafe impl Send for D3d12Recorded {}
+unsafe impl Sync for D3d12Recorded {}
+
+impl RecordedImpl for D3d12Recorded {
+    fn ready(&self) -> bool {
+        let done = self.logical.completed_value();
+        self.copies.iter().any(|c| c.last.load(Ordering::Acquire) <= done)
+    }
+
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+        // The copy whose last execution completed, the older one if both did.
+        let copy = self.copies.iter().min_by_key(|c| c.last.load(Ordering::Acquire)).ok_or_else(|| Error::Backend("a recorded list without native copies".into()))?;
+        let last = copy.last.load(Ordering::Acquire);
+        if !self.logical.value_done(last) {
+            // `ready` found a copy free, but another thread's submission took it since: the
+            // older one completes first.
+            self.logical.wait_for(last)?;
+        }
+        let prefixes = segment_prefixes(fixups, full, copy.segments.iter().map(|s| &s.decaying));
+        let segments = prefixes.into_iter().zip(copy.segments.iter().map(|s| s.list.1.clone())).collect();
+        let mut executed = 0;
+        let submitted = self.logical.execute_kept(segments, self.label.as_deref(), &mut executed);
+        // Stamped even if the signal failed after executing: the GPU may read them.
+        if executed != 0 {
+            for v in &copy.versions {
+                v.used_until(executed);
+            }
+            copy.last.store(executed, Ordering::Release);
+        }
+        let value = submitted?;
+        // Under the core's device state lock, in submission order (see `D3d12CommandList::submit`).
+        for b in &copy.tlas_builds {
+            b.clone().apply();
+        }
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value, keep: Vec::new() }))
+    }
+}
+
+impl Drop for D3d12Recorded {
+    fn drop(&mut self) {
+        for copy in self.copies.drain(..) {
+            let last = copy.last.into_inner();
+            for segment in copy.segments {
+                self.logical.release_after(segment.list, last);
+            }
+            self.logical.give_back_scratch(copy.accel_scratch.into_chunks(), last);
+            self.logical.give_back_patches(copy.patches.into_chunks(), last);
+            self.logical.defer(last, copy.keep);
         }
     }
 }
@@ -922,36 +1090,11 @@ impl CommandListImpl for D3d12CommandList {
         let mut segments = std::mem::take(&mut self.done);
         let last_empty = !self.content && !segments.is_empty();
         segments.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
-        // The first segment's prefix: the fix-ups. Decaying resources are COMMON now; the
-        // state the list starts from (the fix-up's `after`, or the `before` of the list's
-        // first barrier) is reached by implicit promotion for buffers and by a prefix
-        // transition for simultaneous-access textures (see `prefix`). The fix-up's `before` (the
-        // device state) is what the last list left, which decayed since.
-        let mut first = Vec::new();
-        if full {
-            push_unique_global_uav(&mut first);
-        }
-        let mut targets: HashMap<usize, Decaying> = HashMap::new();
-        for b in fixups {
-            match class(b.resource) {
-                Class::Decaying(r) => {
-                    let d = targets.entry(key(b.resource)).or_insert_with(|| Decaying::new(r));
-                    let after = state(b.after, d.buffer);
-                    match b.sub {
-                        Sub::Whole => d.first.iter_mut().for_each(|s| *s = Some(after)),
-                        Sub::Sub(i) => d.first[i as usize] = Some(after),
-                    }
-                    d.dirty |= b.before.dirty && d.uav;
-                }
-                _ => self.translate(b, &mut first),
-            }
-        }
+        // The first segment's prefix holds the fix-ups (see `segment_prefixes`).
+        let prefixes = segment_prefixes(fixups, full, segments.iter().map(|s| &s.decaying));
         let count = segments.len();
         let mut batches = Vec::with_capacity(count);
-        let mut targets = Some(targets);
-        for (i, segment) in segments.into_iter().enumerate() {
-            let mut prefix = if i == 0 { std::mem::take(&mut first) } else { Vec::new() };
-            Self::prefix(targets.take().unwrap_or_default(), &segment.decaying, i == 0, &mut prefix);
+        for (i, (segment, prefix)) in segments.into_iter().zip(prefixes).enumerate() {
             if i == count - 1 && last_empty && prefix.is_empty() {
                 // Nothing after the last heap or bindless operation.
                 self.logical.release_list(segment.list);
@@ -988,6 +1131,30 @@ impl CommandListImpl for D3d12CommandList {
             b.apply();
         }
         Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep) }))
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        let copy = self.into_copy()?;
+        Ok(Some(Box::new(D3d12Recorded { logical: self.logical.clone(), copies: vec![copy], label: self.label.clone() })))
+    }
+
+    fn wants_second_copy(&self) -> bool {
+        // D3D12 refuses to execute a list again before its earlier execution completes
+        // (debug-layer error 553): two copies take turns (spec 2026-12-02-reusable-command-lists
+        // §5.2 and Errata).
+        true
+    }
+
+    fn finish_with_second(mut self: Box<Self>, mut second: Box<dyn CommandListImpl>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        let other = second.as_any_mut().and_then(|a| a.downcast_mut::<D3d12CommandList>()).ok_or_else(|| Error::Backend("expected a d3d12 command list".into()))?;
+        let mut recorded = D3d12Recorded { logical: self.logical.clone(), copies: vec![self.into_copy()?], label: self.label.clone() };
+        // A failure drops `recorded`, which gives the first copy back.
+        recorded.copies.push(other.into_copy()?);
+        Ok(Some(Box::new(recorded)))
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
     }
 
     fn debug_barrier_count(&self) -> usize {

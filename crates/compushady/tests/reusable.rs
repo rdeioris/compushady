@@ -400,3 +400,120 @@ fn finish_gives_back_what_the_recording_took() {
         clean(&device);
     }
 }
+
+/// The native copies of a recorded list that submissions take turns with: two on D3D12. None
+/// elsewhere for now: Vulkan replays the log until it executes recorded bodies natively, Metal
+/// and wgpu always replay it.
+fn native_copies(device: &Device) -> u64 {
+    match device.backend() {
+        BackendKind::D3D12 => 2,
+        _ => 0,
+    }
+}
+
+/// Spec §4.3: a renderer with two frames in flight, each waiting only for the submission
+/// two before it. D3D12 always finds a native copy that has finished (no debug-layer error 553
+/// with `COMPUSHADY_TEST_DEBUG=1`), and every submission counts once.
+#[test]
+fn two_frames_in_flight() {
+    for device in reusable_devices() {
+        let (c, data) = counter(&device);
+        let (busy, _busy_data) = long_on_zeros(&device, 1 << 20);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.dispatch(&busy, 64, 1, 1, &[]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        let mut fences: Vec<Fence> = Vec::new();
+        for i in 0..6 {
+            if i >= 2 {
+                fences[i - 2].wait().unwrap();
+            }
+            fences.push(device.submit_recorded(&recorded).unwrap());
+        }
+        fences.last().unwrap().wait().unwrap();
+        assert_eq!(u32s(&device, &data), [6], "{:?}", device.backend());
+        let replays = if native_copies(&device) >= 2 { 0 } else { 6 };
+        assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());
+        assert_eq!(recorded.debug_submit_count(), 6 - replays, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Spec §4.3: three submissions in flight at once, each about 50 ms long, so that none
+/// completes before the third is submitted. On D3D12 the third finds both native copies
+/// running and replays the log. The results are those of three runs everywhere.
+#[test]
+fn three_deep_replays() {
+    for device in reusable_devices() {
+        let (c, data) = long_on_zeros(&device, 25 << 20);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        let fences: Vec<Fence> = (0..3).map(|_| device.submit_recorded(&recorded).unwrap()).collect();
+        fences.last().unwrap().wait().unwrap();
+        let replays = 3 - native_copies(&device);
+        assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());
+        // The same work as three one-shot lists.
+        let (c2, expected) = long_on_zeros(&device, 25 << 20);
+        for _ in 0..3 {
+            c2.dispatch(64, 1, 1, &[]).unwrap();
+        }
+        let got = u32s(&device, &data);
+        assert!(got.iter().any(|v| *v != 0), "{:?}: nothing ran", device.backend());
+        assert_eq!(got, u32s(&device, &expected), "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// A recorded dispatch_rays_indirect, submitted with one-shot ones between its submissions and
+/// without waiting: each keeps its own patch slots (D3D12: a native copy's patch chunks never go
+/// back to the pool while the recorded list lives), and every dispatch covers what its
+/// arguments say.
+#[test]
+fn recorded_rays_indirect_between_one_shots() {
+    for device in reusable_devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let upload = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let args = gpu_buffer(&device, &bytes(&[0u32; 3]), 4);
+        let (fill, fill_dims) = (gpu_buffer(&device, &bytes(&[u32::MAX; 64]), 4), gpu_buffer(&device, &bytes(&[u32::MAX; 4]), 4));
+        let (cover, dims) = (gpu_buffer(&device, &bytes(&[u32::MAX; 64]), 4), gpu_buffer(&device, &bytes(&[u32::MAX; 4]), 4));
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.copy(&upload, &args, &CopyRegion::default()).unwrap();
+        list.copy(&fill, &cover, &CopyRegion::default()).unwrap();
+        list.copy(&fill_dims, &dims, &CopyRegion::default()).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        // The one-shot lists: another ray tracer over buffers of their own, other sizes.
+        let one_shot_args = device.create_buffer(BufferDesc { size: 24, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        one_shot_args.upload(&bytes(&[4u32, 4, 1, 1, 3, 5]), 0).unwrap();
+        for [x, y, z] in [[3u32, 2, 1], [5, 1, 2], [2, 2, 2]] {
+            upload.upload(&bytes(&[x, y, z]), 0).unwrap();
+            let mut outs = Vec::new();
+            let mut fences = vec![device.submit_recorded(&recorded).unwrap()];
+            for (offset, count) in [(0u64, 16u32), (12, 15)] {
+                let (c, d) = (gpu_buffer(&device, &bytes(&[u32::MAX; 64]), 4), gpu_buffer(&device, &bytes(&[u32::MAX; 4]), 4));
+                let other = cover_raytracer(&device, &c, &d);
+                let mut one_shot = device.create_command_list().unwrap();
+                one_shot.dispatch_rays_indirect(&other, &one_shot_args, offset, &[]).unwrap();
+                fences.push(device.submit(one_shot).unwrap());
+                fences.push(device.submit_recorded(&recorded).unwrap());
+                outs.push((c, d, count, offset));
+            }
+            for f in &fences {
+                f.wait().unwrap();
+            }
+            assert_eq!(u32s(&device, &cover), expected_cover(x * y * z, 64), "{backend:?}: recorded ({x}, {y}, {z})");
+            assert_eq!(u32s(&device, &dims), vec![x, y, z, u32::MAX], "{backend:?}: recorded ({x}, {y}, {z})");
+            for (c, d, count, offset) in outs {
+                assert_eq!(u32s(&device, &c), expected_cover(count, 64), "{backend:?}: one-shot at {offset}");
+                let want = if offset == 0 { vec![4, 4, 1, u32::MAX] } else { vec![1, 3, 5, u32::MAX] };
+                assert_eq!(u32s(&device, &d), want, "{backend:?}: one-shot at {offset}");
+            }
+        }
+        clean(&device);
+    }
+}

@@ -898,12 +898,18 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
         }
         rt.check_indirect(args, offset, push)?;
+        let snap = self.snapped(rt.bindings.stamp(), &|| rt.snapshot(), |l, stamp, take| l.dispatch_rays_indirect_with(rt.pipe_ref(), stamp, take, args, offset, push))?;
+        self.log_snapped(snap, |s| LoggedOp::dispatch_rays_indirect(rt, s, args, offset, push));
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_rays_indirect_with(&mut self, rt: PipeRef<'_, dyn RayTracerImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         let mut uses = self.take_uses();
-        let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, &|| rt.snapshot(), &mut uses);
+        let bindings = self.bindings_of(stamp, Stages::RAY_TRACING, take, &mut uses);
         let (access, stages) = self.device.inner.rays_indirect_args_access();
         self.resource_use(&mut uses, args, access, stages)?;
-        self.run(&uses, rt.heap.is_some(), Op::DispatchRaysIndirect { pipeline: &rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
-        self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
+        self.run(&uses, rt.untracked(), Op::DispatchRaysIndirect { pipeline: rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        self.hold(rt.inner, Some(bindings), rt.samplers, rt.heap);
         self.uses = uses;
         Ok(())
     }
@@ -1642,9 +1648,22 @@ impl CommandList {
         self.groups.check_closed("finish")?;
         let CommandList { device, id, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, log, .. } = self;
         // Without a native body (the backend's lists run once), every submission replays `log`.
-        let body = device.observe(inner.finish())?;
+        let body = if inner.wants_second_copy() {
+            // Two native copies taking turns (D3D12, spec §5.2): the second records the log
+            // again. A failure drops this list, which gives back what it took.
+            let second = device.native_copy(id, &label, &log)?;
+            device.observe(inner.finish_with_second(second))?
+        } else {
+            device.observe(inner.finish())?
+        };
         let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
         Ok(RecordedList::new(device, id, parts, keep, groups.into_events().into(), label, body, log))
+    }
+
+    /// The backend list alone (a second native copy: the recorded list's own parts hold the
+    /// same pipelines, versions and resources).
+    pub(crate) fn into_inner(self) -> Box<dyn CommandListImpl> {
+        self.inner
     }
 }
 
@@ -1746,6 +1765,10 @@ mod tests {
         copies: Vec<crate::ResolvedCopy>,
         /// Each one-shot submit's fixups: the resource's size and the accesses (before, after).
         fixups: Vec<Vec<(u64, Access, Access)>>,
+        /// `finish` takes a second copy (`wants_second_copy`), as on D3D12.
+        second_copy: bool,
+        /// `finish_with_second` calls.
+        second_copies: usize,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1822,6 +1845,13 @@ mod tests {
                 return Ok(None);
             }
             Ok(Some(Box::new(FakeRecorded(self.0.clone()))))
+        }
+        fn wants_second_copy(&self) -> bool {
+            self.0.lock().unwrap().second_copy
+        }
+        fn finish_with_second(self: Box<Self>, _second: Box<dyn CommandListImpl>) -> Result<Option<Box<dyn RecordedImpl>>> {
+            self.0.lock().unwrap().second_copies += 1;
+            self.finish()
         }
     }
 
@@ -2692,6 +2722,52 @@ mod tests {
         let log = log.lock().unwrap();
         assert_eq!((log.submits.len(), log.recorded_submits.len(), recorded.debug_replays()), (2, 0, 2));
         assert_eq!(log.created, [true, false, false], "replays record into one-shot lists");
+    }
+
+    /// Spec §5.2: a backend that keeps two native copies gets the second recorded from the log at
+    /// `finish`, into a one-shot list with the same backend calls and group numbers.
+    #[test]
+    fn a_second_copy_records_the_log_again() {
+        let (device, log) = fake(None);
+        log.lock().unwrap().second_copy = true;
+        let (a, b) = (buffer(&device), buffer(&device));
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&b], ..Default::default() }).unwrap();
+        let rt = device.create_raytracer(&blob(), RayTracerDesc::default()).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.set_label("tick");
+        list.push_group("frame");
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.dispatch(&c, 1, 2, 3, &[]).unwrap();
+        list.dispatch_rays_indirect(&rt, &a, 0, &[]).unwrap();
+        list.pop_group().unwrap();
+        let recorded_ops = take_ops(&log);
+        let recorded = list.finish().unwrap();
+        assert_eq!(take_ops(&log), recorded_ops, "the second copy records the same calls");
+        let log = log.lock().unwrap();
+        assert_eq!(log.second_copies, 1);
+        assert_eq!(log.created, [true, false], "the second copy records into a one-shot list");
+        assert_eq!(log.labels, ["tick", "tick"]);
+        drop(log);
+        // Both copies belong to one body: submissions execute it natively.
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!((recorded.debug_submit_count(), recorded.debug_replays()), (1, 0));
+    }
+
+    /// A recorded dispatch_rays_indirect replays with its arguments buffer and offset.
+    #[test]
+    fn a_replay_records_dispatch_rays_indirect() {
+        let (device, log) = replaying(false);
+        let (src, args) = (buffer(&device), buffer(&device));
+        let rt = device.create_raytracer(&blob(), RayTracerDesc::default()).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.copy(&src, &args, &CopyRegion::default()).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 16, &[]).unwrap();
+        let recorded_ops = take_ops(&log);
+        assert_eq!(recorded_ops.0, ["Copy", "barriers", "DispatchRaysIndirect"]);
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!(take_ops(&log), recorded_ops);
+        assert_eq!(recorded.debug_replays(), 1);
     }
 
     #[test]

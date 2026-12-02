@@ -321,6 +321,12 @@ impl Logical {
         self.state.lock().unwrap().free.push((allocator, list));
     }
 
+    /// The pair of a recorded list's native copy, which the GPU may use until fence `value`
+    /// (0: never executed): it is closed, and reset only once `value` is reached.
+    pub fn release_after(&self, (allocator, list): ListPair, value: u64) {
+        self.state.lock().unwrap().pending.push((value, allocator, list));
+    }
+
     /// Close and execute the `segments` of a command list in order, each in an
     /// ExecuteCommandLists of its own after a list holding its `prefix` barriers when there are
     /// some (resource states carry over from a prefix into its segment; buffers and
@@ -338,14 +344,39 @@ impl Logical {
             s.free.extend(segments.into_iter().map(|(_, pair)| pair));
             return Err(hr("unable to close Command List")(e));
         }
+        let (prefixes, pairs): (Vec<_>, Vec<ListPair>) = segments.into_iter().unzip();
+        let lists = prefixes.into_iter().zip(pairs.iter().map(|(_, l)| l.clone())).collect();
+        let submitted = self.execute(&mut s, lists, label, executed);
+        if *executed == 0 {
+            s.free.extend(pairs);
+        } else {
+            let value = *executed;
+            s.pending.extend(pairs.into_iter().map(|(a, l)| (value, a, l)));
+        }
+        submitted
+    }
+
+    /// `submit_segments` for the closed lists of a recorded list's native copy (spec
+    /// 2026-12-02-reusable-command-lists §5.2): they stay with their owner, which must not
+    /// execute them again before the returned value is reached; only the prefix lists come from
+    /// the pool.
+    pub fn execute_kept(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+        let mut s = self.state.lock().unwrap();
+        self.execute(&mut s, segments, label, executed)
+    }
+
+    /// Record and close the prefixes of closed `segments`, then execute each prefix and
+    /// segment and signal once (see `submit_segments`). The prefix pairs go back to the pool:
+    /// `pending` once executed, `free` if nothing was.
+    fn execute(&self, s: &mut Submission, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
         // Record and close every prefix before executing anything: an error executes nothing.
-        let mut used = Vec::with_capacity(segments.len() * 2);
+        let mut used = Vec::with_capacity(segments.len());
         let mut batches: Vec<Vec<Option<ID3D12CommandList>>> = Vec::with_capacity(segments.len());
         let mut failed = None;
-        for (prefix, (allocator, list)) in segments {
+        for (prefix, list) in segments {
             let mut batch = Vec::with_capacity(2);
             if failed.is_none() && !prefix.is_empty() {
-                match self.acquire(&mut s) {
+                match self.acquire(s) {
                     Ok((pa, pl)) => {
                         if let Some(label) = label {
                             set_name(&pl, &format!("{label} (barriers)"));
@@ -361,7 +392,6 @@ impl Logical {
                 }
             }
             batch.push(list.cast::<ID3D12CommandList>().ok());
-            used.push((allocator, list));
             batches.push(batch);
         }
         if let Some(e) = failed {

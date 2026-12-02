@@ -205,6 +205,7 @@ pub(crate) enum LoggedOp {
     Dispatch { pipe: Pipe<dyn ComputeImpl>, snap: Snapshot, groups: [u32; 3], push: Vec<u8> },
     DispatchIndirect { pipe: Pipe<dyn ComputeImpl>, snap: Snapshot, args: Resource, offset: u64, push: Vec<u8> },
     DispatchRays { pipe: Pipe<dyn RayTracerImpl>, snap: Snapshot, size: [u32; 3], push: Vec<u8> },
+    DispatchRaysIndirect { pipe: Pipe<dyn RayTracerImpl>, snap: Snapshot, args: Resource, offset: u64, push: Vec<u8> },
     Draw { raster: LoggedRaster, snap: Snapshot, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: Vec<u8> },
     DrawIndirect { raster: LoggedRaster, snap: Snapshot, indirect: LoggedIndirect, push: Vec<u8> },
     DrawIndexed { raster: LoggedRaster, snap: Snapshot, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: Vec<u8> },
@@ -242,6 +243,10 @@ impl LoggedOp {
 
     pub fn dispatch_rays(rt: &RayTracer, snap: Snapshot, size: [u32; 3], push: &[u8]) -> Self {
         Self::DispatchRays { pipe: Pipe::of(rt.pipe_ref()), snap, size, push: push.to_vec() }
+    }
+
+    pub fn dispatch_rays_indirect(rt: &RayTracer, snap: Snapshot, args: &Resource, offset: u64, push: &[u8]) -> Self {
+        Self::DispatchRaysIndirect { pipe: Pipe::of(rt.pipe_ref()), snap, args: args.clone(), offset, push: push.to_vec() }
     }
 
     pub fn draw(r: &Rasterizer, snap: Snapshot, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Self {
@@ -297,6 +302,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
             LoggedOp::Dispatch { pipe, snap, groups, push } => list.dispatch_with(pipe.as_ref(), snap.stamp, &given(snap), *groups, push)?,
             LoggedOp::DispatchIndirect { pipe, snap, args, offset, push } => list.dispatch_indirect_with(pipe.as_ref(), snap.stamp, &given(snap), args, *offset, push)?,
             LoggedOp::DispatchRays { pipe, snap, size, push } => list.dispatch_rays_with(pipe.as_ref(), snap.stamp, &given(snap), *size, push)?,
+            LoggedOp::DispatchRaysIndirect { pipe, snap, args, offset, push } => list.dispatch_rays_indirect_with(pipe.as_ref(), snap.stamp, &given(snap), args, *offset, push)?,
             LoggedOp::Draw { raster, snap, vertices, instances, first_vertex, first_instance, push } => {
                 list.draw_with(raster.as_ref(), snap.stamp, &given(snap), *vertices, *instances, *first_vertex, *first_instance, push)?
             }
