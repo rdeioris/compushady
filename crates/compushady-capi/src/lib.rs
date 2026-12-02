@@ -3605,6 +3605,7 @@ mod tests {
             fault_address: Some(0x1234),
             fault_resources: vec!["albedo".into()],
             details: "ring reset".into(),
+            submission: 3,
         };
         assert_eq!(fail(cs::Error::DeviceLost { reason: "hang".into(), report: Some(Box::new(report)) }), COMPUSHADY_ERROR_DEVICE_LOST);
         let mut r: CompushadyDeviceLostReport = unsafe { std::mem::zeroed() };
