@@ -267,3 +267,35 @@ Answer: in the `RayTracer`'s existing shader-table upload resource, as an extra 
 
 **Q7. Does this step wait for step 6 to merge?**
 Answer: implement it on main after step 6 merges. The two share the `Op` enum, the Metal compute-encoder code and test helpers (`debug_encoder_count`); landing in order avoids a conflict and lets test 7 use step 6's counter. (Step 6 Tasks 1–7, including `debug_encoder_count`, reached main at 8f116fa on 2026-12-02; the rest of step 6 still comes first.)
+
+## Errata (2026-12-02)
+
+Planning and building the step (`docs/superpowers/plans/2026-12-02-dispatch-rays-indirect.md`, questions Q1–Q13, and the rulings recorded while it was built) found places where this spec does not match the code or the APIs. These amend the sections above; where they disagree, the errata win. Each item names the plan's open question or review finding.
+
+### Design
+
+- **§3.3 Vulkan feature (plan Q1).** The requirement was checked against the Vulkan specification ("Feature Requirements": `rayTracingPipelineTraceRaysIndirect` is required with `VK_KHR_ray_tracing_pipeline`). compushady still reads the feature at device creation and requires it for `raytracing_pipeline`.
+- **§4.1 D3D12 template and copies (Q1, Q5).** The template is a 128-byte region of the `RayTracer`'s own shader-table upload resource, written at creation. Each `dispatch_rays_indirect` copies the template into a list-owned patch slot, copies the caller's width, height and depth over the slot's dimension fields, and runs `ExecuteIndirect` on the slot. The caller's buffer is only a copy source (`COPY_SOURCE`).
+- **§4.1 command signature (Q8).** The `DISPATCH_RAYS` command signature is cached in `Logical`'s existing per-type signature map (`indirect_signature`), not in a field next to `dispatch_signature`.
+- **§4.1, §4.3 patch pools (Q9).** Patch chunks come from a per-device pool of their own (`patch_pool`, next to the scratch pool), not from the scratch pool, so they carry the label `"compushady dispatch_rays_indirect patch"`. D3D12 chunks are Default buffers created in `COMMON`; Metal chunks are tracked, shared-storage buffers.
+- **§4.1 segment split (Q7).** A segment split resets every chunk's "left in `INDIRECT_ARGUMENT`" flag: each segment starts with the chunks in `COMMON`, because each segment is its own `ExecuteCommandLists`. The reset is correct and is kept, but validation cannot tell it from its absence: without it the second segment emits an `INDIRECT_ARGUMENT -> COPY_DEST` transition on a chunk that has decayed to `COMMON`, and for a buffer that is also legal (the debug layer accepts that before-state). It would matter if segments were ever batched into one `ExecuteCommandLists`.
+- **§4.3 Metal patch kernel (Q10).** The kernel's divisors come from the `RayTracer`'s own threadgroup size (`MetalCompute::threads`, which the emulation sets from `THREADS`), with one cached pipeline per size, not from `THREADS` directly: `shaders::rt_emulation` compiles only with the `dxc` and `spirv-cross` features and the Metal backend never names it.
+- **§4.3 Metal encoder.** The patch kernel and the emulated dispatch share one compute encoder, so `debug_encoder_count` is unchanged by the patch.
+- **§6 `dispatch_indirect` (Q6, user ruling 2026-12-02).** `dispatch_indirect` now refuses unaligned offsets, Readback argument buffers and ranges that overflow (`offset + 12`), all as `Error::Value`, from one helper shared with `dispatch_rays_indirect` (`check_indirect_args`: rules 5, 6, 8 and 9). The change is a separate commit with the three refusals in `tests/indirect.rs`. Rule 7 (sparse) applies to `dispatch_rays_indirect` only; `dispatch_indirect` still accepts sparse buffers. The tightening reaches Python and JavaScript too (`dispatchIndirect` calls the same Rust).
+- **§3.2 limits.** Sizes are not clamped or checked against the device's limits (Q4); the doc comments and the READMEs say so.
+
+### Tests
+
+- **§8 test 5 (R3).** Futures are driven with `pollster::block_on`, as the spec says. The plan's draft erratum (that the crate has no `pollster`) was wrong: it is a dependency through the default `wgpu` feature and other test files already use it, so no erratum applies.
+- **§8 test 6, last bullet (Q4).** Without ray tracing pipelines no `RayTracer` exists, so the GPU test asserts `create_raytracer`'s `Error::Unsupported`; the list call's own check is tested on the fake backend.
+- **§8 test 7.** The test also asserts 0 encoders on the other backends, where the hook counts none.
+- **§8 test 9 (Q12).** The C test makes its objects in Rust and wraps them in the C handle types; its arguments are uploaded, not written by the GPU.
+- **§8 test 9, Python (review M-7).** The refusal test covers the unaligned, too-small and overflowing offsets, a Readback buffer, a texture, oversized push constants and a call inside a render pass. Sparse and other-device arguments are tested in Rust only.
+- **§8 test 1 (Q13, review I-2).** The argument writer runs a dependent multiply-add chain of about 1 ms before it stores, on purpose, so that a fetch which doesn't wait for the write reads zeros and fails the coverage check.
+- **§8 test 8 (Q13, review I-2).** The Vulkan validation layer cannot see `vkCmdTraceRaysIndirectKHR`'s argument read (a device address, not a buffer range), and Metal has no hazard validator. The slow writer and a one-off negative run per backend stand in for them: test 1 run with the core's `resource_use(args)` removed. Results: on Vulkan (Windows and Linux) it fails 3 runs out of 3, and on D3D12 it fails (also under GPU-based validation), so the barrier is load-bearing on both. On Metal test 1 still passes without the barrier, because Metal tracks the device-created arguments buffer itself and the patch kernel waits on the writer anyway: the core's barrier is untested there by test 1.
+- **Coverage gap (queued for the final fix wave).** No Metal test places the arguments in a heap, the one case where the core's barrier matters on Metal (the buffer is then untracked).
+- **Added test: `rays_indirect_across_a_segment_split` (Q7, review I-1).** In `tests/command_list.rs`: a heap compute dispatch between two indirect ray dispatches. It runs D3D12's segment split under GPU-based validation and passes; as noted above it covers the path, not the reset itself. It skips on Metal, which has no descriptor heaps (7 of the 8 new GPU tests run there).
+
+### Validation layers
+
+- **VUID-vkCmd\*-None-08608 (layer 1.3.280).** On Windows Vulkan the layer reports `VUID-vkCmdTraceRaysIndirectKHR-None-08608` (and the same for direct ray dispatches) after a `begin_render` that set the viewport, scissor and blend constants, before a ray tracing bind: it believes the pipeline does not use that dynamic state. A direct `dispatch_rays` in the same sequence reports the same ID, so it is a false positive of that layer version, not of this step. The tests' `clean()` filters exactly five IDs (the TraceRays, TraceRaysIndirect, Dispatch, DispatchIndirect and DispatchBase forms), so a real 08608 on a draw is still reported.

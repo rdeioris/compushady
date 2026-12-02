@@ -575,7 +575,8 @@ function stencilOp(stencil) {
  * Many operations recorded, then submitted as one unit with `submit()`; compushady inserts the
  * barriers between them from what each one binds. Each command uses the resources its pipeline is
  * bound to when it is recorded (a later `bindUav` only affects later commands). The list cannot
- * be used after `submit`. There is no ray tracing on WebGPU, so no `buildTlas` or `dispatchRays`.
+ * be used after `submit`. There is no ray tracing on WebGPU, so no `buildTlas`, `dispatchRays` or
+ * `dispatchRaysIndirect`.
  */
 export class CommandList {
   constructor(device = undefined) {

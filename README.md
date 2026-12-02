@@ -67,6 +67,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
+Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
+
 When a device lacks a feature, compushady raises an error that names the missing feature. It
 never fails silently. MoltenVK does not support mutable descriptors, so on macOS bindless needs
 the `metal` backend.
@@ -509,6 +511,8 @@ Try experimenting with different dispatch() arguments to see how the behaviour c
 Other Compute features:
 
 * `dispatch_indirect(buffer, offset=0)`: the group counts are 3 uint32 read from a GPU buffer
+  (`offset` a multiple of 4, in a default or upload buffer, with 12 bytes at `offset`: others raise
+  `ValueError`; unaligned offsets, Readback buffers and offsets that overflow were accepted before 2026-12)
 * `push_size=N` and `dispatch(x, y, z, push=bytes)`: push constants, small per-dispatch data with
   no buffer involved. In HLSL they are a `[[vk::push_constant]] ConstantBuffer<T>`, at the
   register right after the last CBV, so `b<number of cbvs>`.
@@ -745,6 +749,28 @@ raytracer.dispatch_rays(output.width, output.height, 1)
 * `tlas.build(instances)` rebuilds it with new transforms, up to `max_instances`.
 * A TLAS can also be used from compute shaders with inline `RayQuery`.
 
+Indirect ray dispatches take width, height and depth from a GPU buffer, so a GPU pass decides how
+many rays to launch (no readback, no worst-case launch):
+
+```py
+args = Buffer(DISPATCH_RAYS_ARGS_SIZE, stride=4)
+counter = Compute(hlsl.compile(COUNT_PIXELS), uav=[args, ...])  # writes uint3(count, 1, 1)
+commands = CommandList()
+commands.dispatch(counter, 64, 64, 1)
+commands.dispatch_rays_indirect(raytracer, args)  # ordered after the write: no barrier needed
+commands.submit().wait()
+```
+
+* The buffer holds 3 uint32 (width, height, depth) at `offset`, a multiple of 4. It is a default
+  or upload buffer, not readback and not sparse. A size of 0 launches nothing. Anything else is a
+  `ValueError`.
+* `raytracer.dispatch_rays_indirect(args, offset=0)`, `_submit` and `_async` are the one-shot forms.
+* Sizes are not checked against the device's limits (2^30 rays on D3D12): the GPU writes them.
+* Rust has `CommandList::dispatch_rays_indirect` and `RayTracer::dispatch_rays_indirect*`, and C
+  has `compushady_command_list_dispatch_rays_indirect`,
+  `compushady_raytracer_dispatch_rays_indirect` and
+  `compushady_raytracer_dispatch_rays_indirect_submit`.
+
 #### Building in command lists
 
 Create a structure from descriptions, then build, rebuild or refit it in a `CommandList`. Builds of
@@ -818,7 +844,7 @@ Every blocking operation has two non-blocking variants:
 * `*_async()`: an asyncio coroutine
 
 The operations are `dispatch`, `dispatch_indirect`, `copy_to`, `draw`, `draw_indirect`,
-`dispatch_mesh`, `dispatch_rays`, `clear` and `bind_tiles`. The GPU runs submitted work in
+`dispatch_mesh`, `dispatch_rays`, `dispatch_rays_indirect`, `clear` and `bind_tiles`. The GPU runs submitted work in
 order.
 
 ```py
@@ -847,7 +873,7 @@ commands.submit().wait()  # or: await commands.submit_async()
 ```
 
 Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
-`dispatch_rays`, `clear`, `build_blas`, `build_tlas`, `barrier` and render passes (see
+`dispatch_rays`, `dispatch_rays_indirect`, `clear`, `build_blas`, `build_tlas`, `barrier` and render passes (see
 [Render passes](#render-passes)). Rust (`Device::create_command_list`), C
 (`compushady_device_create_command_list`, `compushady_command_list_*` and
 `compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
