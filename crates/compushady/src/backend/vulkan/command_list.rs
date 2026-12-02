@@ -43,6 +43,8 @@ pub(crate) struct VulkanCommandList {
     /// The list's ticket in the AMD marker buffer (with VK_AMD_buffer_marker): its slot is the
     /// ticket modulo `MARKER_SLOTS`, and its end marker's value comes from it.
     marker_ticket: Option<u32>,
+    /// The core's id of the list (`set_list_id`): its marker slot keeps it, so a loss names it.
+    list_id: u64,
 }
 
 impl VulkanCommandList {
@@ -64,6 +66,7 @@ impl VulkanCommandList {
             bound: Bound::default(),
             in_pass: false,
             marker_ticket,
+            list_id: 0,
         })
     }
 
@@ -479,11 +482,14 @@ impl CommandListImpl for VulkanCommandList {
         // wait on: the chunks stay in the pool, never reused, until the device drops.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
-            unsafe { m.end(list.cmd, ticket) };
+            unsafe { m.end(list.cmd, ticket, self.list_id) };
         }
         let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
             Ok(value) => value,
             Err(e) => {
+                if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
+                    m.abandon(ticket);
+                }
                 self.logical.give_back_scratch(chunks, crate::scratch::NEVER);
                 return Err(e);
             }
@@ -512,6 +518,10 @@ impl CommandListImpl for VulkanCommandList {
 
     fn debug_scratch_bytes(&self) -> u64 {
         self.accel_scratch.held()
+    }
+
+    fn set_list_id(&mut self, id: u64) {
+        self.list_id = id;
     }
 
     fn set_label(&mut self, label: &str) {

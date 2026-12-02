@@ -335,6 +335,13 @@ pub(crate) enum Markers {
         /// created, so a list held across `MARKER_SLOTS` creations runs after a newer list of
         /// its slot (review of Task 8, Important 1).
         owner: Box<[std::sync::atomic::AtomicU32]>,
+        /// Beside each slot's owner: the core's id of its list (`set_list_id`), and its submit
+        /// number (from 1; 0 when the submission failed), so a loss names the list that hung
+        /// (final review, I-1).
+        list: Box<[std::sync::atomic::AtomicU64]>,
+        submitted: Box<[std::sync::atomic::AtomicU64]>,
+        /// The last submit number given.
+        submits: std::sync::atomic::AtomicU64,
     },
     /// VK_NV_device_diagnostic_checkpoints: each group event sets its number as a checkpoint,
     /// read back only after a loss.
@@ -379,7 +386,9 @@ impl Markers {
             std::ptr::write_bytes(map as *mut u8, 0, size as usize);
             let loader = ash::amd::buffer_marker::Device::new(i, device);
             let owner = (0..MARKER_SLOTS).map(|_| std::sync::atomic::AtomicU32::new(u32::MAX)).collect();
-            Some(Markers::Amd { loader, buffer, memory, map: MarkerMap(map as *mut u32), next: std::sync::atomic::AtomicU32::new(0), owner })
+            let zeros = || (0..MARKER_SLOTS).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+            let submits = std::sync::atomic::AtomicU64::new(0);
+            Some(Markers::Amd { loader, buffer, memory, map: MarkerMap(map as *mut u32), next: std::sync::atomic::AtomicU32::new(0), owner, list: zeros(), submitted: zeros(), submits })
         }
     }
 
@@ -404,11 +413,15 @@ impl Markers {
     }
 
     /// AMD markers: list `ticket`'s end value, written once all of its work is done, and the
-    /// slot's owner set (at submit, before the list can run).
-    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32) {
-        if let Markers::Amd { loader, buffer, owner, .. } = self {
+    /// slot's owner set (at submit, before the list can run), with the core's `list_id` and the
+    /// submit number. The core's state lock is held: submit numbers follow queue order.
+    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32, list_id: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Markers::Amd { loader, buffer, owner, list, submitted, submits, .. } = self {
             let slot = ticket % MARKER_SLOTS;
-            owner[slot as usize].store(ticket, std::sync::atomic::Ordering::SeqCst);
+            list[slot as usize].store(list_id, SeqCst);
+            submitted[slot as usize].store(submits.fetch_add(1, SeqCst) + 1, SeqCst);
+            owner[slot as usize].store(ticket, SeqCst);
             let offset = 4 * (MARKER_SLOTS + slot) as u64;
             unsafe { loader.cmd_write_buffer_marker(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, offset, end_value(ticket)) };
         }
@@ -425,6 +438,51 @@ impl Markers {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         (owner[slot as usize].load(std::sync::atomic::Ordering::SeqCst) == ticket).then_some(value == end_value(ticket))
     }
+
+    /// AMD markers: list `ticket`'s submission failed, so it never runs: no loss may name it.
+    pub(crate) fn abandon(&self, ticket: u32) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Markers::Amd { owner, submitted, .. } = self {
+            let slot = (ticket % MARKER_SLOTS) as usize;
+            if owner[slot].load(SeqCst) == ticket {
+                submitted[slot].store(0, SeqCst);
+            }
+        }
+    }
+
+    /// AMD markers: the core's id of the list that hung (`hung_list`), `None` when every
+    /// submitted list kept in a slot reached its end marker.
+    fn hung(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Markers::Amd { map, owner, list, submitted, .. } = self else { return None };
+        hung_list((0..MARKER_SLOTS as usize).map(|i| MarkerSlot {
+            owner: owner[i].load(SeqCst),
+            list: list[i].load(SeqCst),
+            submitted: submitted[i].load(SeqCst),
+            end_word: unsafe { std::ptr::read_volatile(map.0.add(MARKER_SLOTS as usize + i)) },
+        }))
+    }
+}
+
+/// What a marker slot holds: its owner's ticket (`u32::MAX`: never submitted), the core's id
+/// of its list, its submit number (0: none) and its end word.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MarkerSlot {
+    pub owner: u32,
+    pub list: u64,
+    pub submitted: u64,
+    pub end_word: u32,
+}
+
+/// The list that hung: the earliest submitted one whose end word is not its end value. The
+/// queue runs lists in submission order, so the ones before it finished and the ones after it
+/// did not start (or were cut short with it). `None` when that list has no id (0).
+pub(crate) fn hung_list(slots: impl IntoIterator<Item = MarkerSlot>) -> Option<u64> {
+    slots
+        .into_iter()
+        .filter(|s| s.owner != u32::MAX && s.submitted != 0 && s.end_word != end_value(s.owner))
+        .min_by_key(|s| s.submitted)
+        .and_then(|s| (s.list != 0).then_some(s.list))
 }
 
 /// The end marker value of list `ticket` (never 0, the value the word starts with).
@@ -1614,6 +1672,9 @@ impl DeviceImpl for VulkanDevice {
             Some(m @ Markers::Amd { .. }) => {
                 let reached = m.reached();
                 note(&mut info.details, format!("VK_AMD_buffer_marker: reached {reached:?}"));
+                // The end markers name the list, also when the hang follows its last group
+                // event or it has none; the reached numbers then give its groups.
+                info.list = m.hung();
                 info.open_at = reached.clone();
                 info.completed_at = reached;
             }
@@ -1777,5 +1838,70 @@ mod tests {
             messages.remove(i)
         };
         assert_eq!(message, "callback unit test: printed [objects: shadow cascades] [groups: frame > shadows]");
+    }
+
+    use crate::groups::GroupEvent;
+    use crate::lost::{InFlight, assemble};
+
+    /// A slot of list `list`, submitted `submitted`-th, that reached its end marker or not.
+    fn slot(ticket: u32, list: u64, submitted: u64, ended: bool) -> MarkerSlot {
+        MarkerSlot { owner: ticket, list, submitted, end_word: if ended { end_value(ticket) } else { 0 } }
+    }
+
+    fn in_flight(id: u64, label: &str, events: &[(u32, GroupEvent)]) -> InFlight {
+        InFlight { id, label: label.into(), events: events.to_vec(), done: std::sync::Arc::new(|| true) }
+    }
+
+    /// A group with a dispatch after it, outside any group.
+    fn grouped(base: u32) -> Vec<(u32, GroupEvent)> {
+        vec![(base + 1, GroupEvent::Push("shadows".into())), (base + 2, GroupEvent::Pop)]
+    }
+
+    /// The report of a loss whose AMD slots are `slots` and whose reached numbers are `reached`.
+    fn report(lists: &[InFlight], slots: Vec<MarkerSlot>, reached: Vec<u32>) -> crate::DeviceLostReport {
+        let info = super::super::LostInfo { list: hung_list(slots), open_at: reached.clone(), completed_at: reached, ..Default::default() };
+        assemble(lists, info)
+    }
+
+    #[test]
+    fn a_hang_after_the_last_pop_names_its_list() {
+        // Frame 1 popped its group (event 2 reached), then hung in a dispatch outside it; frame 2
+        // has groups and did not start. The numbers alone would name frame 2.
+        let lists = [in_flight(1, "frame 1", &grouped(0)), in_flight(2, "frame 2", &grouped(2))];
+        let r = report(&lists, vec![slot(0, 1, 1, false), slot(1, 2, 2, false)], vec![2]);
+        assert_eq!(r.list, "frame 1");
+        assert!(r.open_groups.is_empty(), "{r:?}");
+        assert_eq!(r.last_completed.as_deref(), Some("shadows"));
+    }
+
+    #[test]
+    fn a_hang_in_a_list_without_groups_names_it() {
+        // Frame 1 (groups) finished; the upload list has none and hung. The numbers alone would
+        // name frame 1, the list holding the last number reached.
+        let lists = [in_flight(1, "frame 1", &grouped(0)), in_flight(2, "upload", &[])];
+        let r = report(&lists, vec![slot(0, 1, 1, true), slot(1, 2, 2, false)], vec![2]);
+        assert_eq!(r.list, "upload");
+        assert!(r.open_groups.is_empty() && r.last_completed.is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn the_earliest_unfinished_submission_wins_over_recording_order() {
+        // Four lists, recorded in another order than submitted: the slot order (tickets) is
+        // not the queue order. Submitted 1 and 2 finished; 3 (list 4, in its group) hung; 4
+        // never started. A slot never submitted and a failed submission count for nothing.
+        let lists = [in_flight(1, "a", &grouped(0)), in_flight(2, "b", &grouped(2)), in_flight(3, "c", &grouped(4)), in_flight(4, "d", &grouped(6))];
+        let slots = vec![
+            slot(0, 3, 4, false),
+            slot(1, 1, 1, true),
+            slot(2, 4, 3, false),
+            slot(3, 2, 2, true),
+            MarkerSlot { owner: u32::MAX, list: 0, submitted: 0, end_word: 0 },
+            slot(5, 9, 0, false),
+        ];
+        let r = report(&lists, slots, vec![2, 4, 7]);
+        assert_eq!(r.list, "d");
+        assert_eq!(r.open_groups, ["shadows"]);
+        // Every list ended: the backend names none, and the numbers decide.
+        assert_eq!(hung_list(vec![slot(0, 1, 1, true), slot(1, 2, 2, true)]), None);
     }
 }

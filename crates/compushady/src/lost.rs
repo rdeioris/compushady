@@ -17,12 +17,21 @@ pub struct DeviceLostReport {
     ///
     /// D3D12 DRED names the list itself; when the failure is in the barriers compushady put
     /// before the list, the label is given without D3D12's " (barriers)" suffix and `details`
-    /// says so. Elsewhere the list is picked from the group events the GPU reached, numbered as
-    /// they are recorded: exact only when lists are recorded in submission order. Without a
-    /// reached event (a list with no groups, or a backend without markers), the earliest of the
-    /// last 64 lists whose fence is not done is named, or the last one when every fence reads
-    /// done (after a D3D12 removal, and on wgpu): that can be another list than the one that
-    /// failed.
+    /// says so. Metal names the list of the failed command buffer; work Metal runs outside
+    /// lists (presenting, the empty build of a new TLAS) has no list (id 0), so a failure there
+    /// is told by the numbers and fences below. Vulkan with VK_AMD_buffer_marker names the
+    /// earliest submitted list that did not reach its end marker: the queue runs in order, so
+    /// that list hung, also when the hang comes after its last group event or the list has no
+    /// groups.
+    ///
+    /// Otherwise (NV checkpoints, or a backend list no longer among the last 64) the list is
+    /// picked from the group events the GPU reached, numbered as they are recorded: exact only
+    /// when lists are recorded in submission order, and a hang after a list's last group event,
+    /// or in a list without groups, can be blamed on the next or the previous list with groups.
+    /// Without a reached event (no markers, wgpu, D3D12 without DRED output), the earliest of
+    /// the last 64 lists whose fence is not done is named, or the last one when every fence
+    /// reads done (after a D3D12 removal, and on wgpu): that can be another list than the one
+    /// that failed.
     pub list: String,
     /// The debug groups the GPU had entered in that list and not left, outermost first.
     ///
@@ -90,8 +99,9 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
             note(&mut r.details, format!("DRED's list '{list}' is not among the last {} lists submitted", lists.len()));
         }
         r.list = list;
-        r.open_groups = open;
-        r.last_completed = last;
+        // DRED holds the full names the backend was given: reports keep `MAX_GROUP_NAME` bytes.
+        r.open_groups = open.iter().map(|n| crate::groups::stored_name(n)).collect();
+        r.last_completed = last.map(|n| crate::groups::stored_name(&n));
         return r;
     }
     // Numbers are device-wide and increase in submission order (when lists are recorded in it).
@@ -419,5 +429,9 @@ mod tests {
         let r = assemble(&lists, info);
         assert_eq!(r.list, "frame 2");
         assert_eq!(r.details, "DRED: the failure is in the barriers before list 'frame 2'");
+        // DRED has the whole names the backend got: the report keeps 64 bytes, as elsewhere.
+        let long = "g".repeat(100);
+        let r = assemble(&lists, LostInfo { groups: Some(("frame 2".into(), vec![long.clone()], Some(long))), ..Default::default() });
+        assert_eq!((r.open_groups, r.last_completed), (vec!["g".repeat(64)], Some("g".repeat(64))));
     }
 }

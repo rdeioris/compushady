@@ -237,7 +237,8 @@ pub trait DeviceImpl: Send + Sync {
 /// What a backend can tell about a loss, with breadcrumbs (spec §6.2).
 #[derive(Debug, Default, Clone)]
 pub struct LostInfo {
-    /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal).
+    /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal's
+    /// failed command buffer, Vulkan's earliest submitted list short of its AMD end marker).
     pub list: Option<u64>,
     /// The backend read the groups itself (D3D12 DRED): list label, open groups, last completed.
     pub groups: Option<(String, Vec<String>, Option<String>)>,
