@@ -41,7 +41,7 @@ use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
-use super::{Gpu, MetalFence, command_buffer_error, keep_failure};
+use super::{Committed, Gpu, MetalFence, command_buffer_error, keep_failure, no_seqs};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
@@ -233,7 +233,10 @@ impl MetalCommandList {
     fn note_encoder(&mut self) {
         self.encoders += 1;
         self.last_end = None;
-        self.seqs.push((self.last_seq, self.last_seq));
+        // Only a failure's report reads them (breadcrumbs).
+        if self.gpu.breadcrumbs {
+            self.seqs.push((self.last_seq, self.last_seq));
+        }
     }
 
     /// End the open encoder (updating the fence if it touched untracked resources), keeping its
@@ -415,7 +418,10 @@ fn on_completed(cb: &ProtocolObject<dyn MTLCommandBuffer>, gpu: &Arc<Gpu>, seqs:
         if cb.status() == MTLCommandBufferStatus::Error
             && let (Some(g), Some(e)) = (gpu.upgrade(), cb.error())
         {
-            // The report before the loss: whoever sees the loss finds its report.
+            // The reports before the loss: whoever sees the loss finds them. Every failed command
+            // buffer first (one committed earlier may have faulted, its handler still to run),
+            // then this one.
+            g.sweep_failures();
             keep_failure(&g, &e, &seqs, list_id, trailing);
             g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
         }
@@ -579,15 +585,22 @@ impl CommandListImpl for MetalCommandList {
         };
         // The numbers of the list's encoders, for a failure's report (the trailing command
         // buffer's encoders carry none).
-        let seqs = Arc::new(std::mem::take(&mut self.seqs));
+        // Without breadcrumbs nothing reads them: no allocation per list.
+        let seqs = if self.gpu.breadcrumbs { Arc::new(std::mem::take(&mut self.seqs)) } else { no_seqs() };
         let list_id = self.list_id;
         match &trailing {
             Some((cb, event)) => {
                 let event = event.clone();
                 on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, move || event.setSignaledValue(1));
-                on_completed(cb, &self.gpu, Arc::default(), list_id, true, release);
+                on_completed(cb, &self.gpu, no_seqs(), list_id, true, release);
             }
             None => on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, release),
+        }
+        // A failure sweeps them (breadcrumbs only), in commit order.
+        if self.gpu.breadcrumbs {
+            let main = Committed { cb: self.cb.clone(), seqs: seqs.clone(), list_id, trailing: false };
+            let after = trailing.as_ref().map(|(cb, _)| Committed { cb: cb.clone(), seqs: no_seqs(), list_id, trailing: true });
+            self.gpu.note_committed(std::iter::once(main).chain(after));
         }
         {
             let _guard = self.gpu.lock.lock().unwrap();

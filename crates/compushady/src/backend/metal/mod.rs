@@ -256,6 +256,39 @@ pub(crate) struct Gpu {
     /// What the most telling failed command buffer told (with breadcrumbs), for `lost_info`
     /// (`keep_failure`).
     pub failure: Mutex<Option<Failure>>,
+    /// The lists' command buffers committed lately (with breadcrumbs, `note_committed`): a
+    /// failure sweeps them (`sweep_failures`), so every failed one is kept before the loss
+    /// reaches the core, also when its completed handler has not run yet (final review, I-2).
+    pub recent: Mutex<std::collections::VecDeque<Committed>>,
+}
+
+/// A list's command buffer, as its completed handler reports it (`keep_failure`).
+pub(crate) struct Committed {
+    pub cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    pub seqs: Arc<Vec<(u32, u32)>>,
+    pub list_id: u64,
+    pub trailing: bool,
+}
+
+/// Command buffers `Gpu::recent` keeps at most.
+const MAX_RECENT: usize = 64;
+
+/// Add `item` to `ring`, oldest first: the oldest entries go once they succeeded (command
+/// buffers complete in commit order), and past `MAX_RECENT`.
+pub(crate) fn push_recent<T>(ring: &mut std::collections::VecDeque<T>, item: T, succeeded: impl Fn(&T) -> bool) {
+    while ring.front().is_some_and(&succeeded) {
+        ring.pop_front();
+    }
+    while ring.len() >= MAX_RECENT {
+        ring.pop_front();
+    }
+    ring.push_back(item);
+}
+
+/// The no-encoder numbers of command buffers without breadcrumbs (no allocation per list).
+pub(crate) fn no_seqs() -> Arc<Vec<(u32, u32)>> {
+    static EMPTY: std::sync::OnceLock<Arc<Vec<(u32, u32)>>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(Arc::default).clone()
 }
 
 unsafe impl Send for Gpu {}
@@ -307,7 +340,34 @@ impl Gpu {
             let _guard = self.lock.lock().unwrap();
             cb.commit();
         }
-        MetalFence { cb, first: None, seqs: Arc::default(), list_id: 0, gpu: self.clone() }.wait()
+        MetalFence { cb, first: None, seqs: no_seqs(), list_id: 0, gpu: self.clone() }.wait()
+    }
+
+    /// A list's command buffers, about to be committed (with breadcrumbs: `recent`).
+    pub(crate) fn note_committed(&self, committed: impl IntoIterator<Item = Committed>) {
+        if !self.breadcrumbs {
+            return;
+        }
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        for c in committed {
+            push_recent(&mut recent, c, |c| c.cb.status() == MTLCommandBufferStatus::Completed);
+        }
+    }
+
+    /// Keep the report of every failed command buffer in `recent`, oldest first (with
+    /// breadcrumbs): a completed command buffer's status is final before its completed handler
+    /// runs. A failed one not completed yet, or older than `MAX_RECENT` lists, is not seen.
+    pub(crate) fn sweep_failures(&self) {
+        if !self.breadcrumbs {
+            return;
+        }
+        let failed: Vec<_> = {
+            let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            recent.iter().filter(|c| c.cb.status() == MTLCommandBufferStatus::Error).filter_map(|c| Some((c.cb.error()?, c.seqs.clone(), c.list_id, c.trailing))).collect()
+        };
+        for (e, seqs, list_id, trailing) in failed {
+            keep_failure(self, &e, &seqs, list_id, trailing);
+        }
     }
 }
 
@@ -338,8 +398,11 @@ impl super::FenceImpl for MetalFence {
         self.cb.waitUntilCompleted();
         for (i, cb) in self.first.iter().chain(std::iter::once(&self.cb)).enumerate() {
             if let Some(e) = cb.error() {
-                // The completed handler may not have run yet: the report must be there when the
-                // core reads it, right after this returns. The second one is the trailing one.
+                // The completed handlers may not have run yet: the reports must be there when
+                // the core reads them, right after this returns. Every failed command buffer
+                // first (an earlier list's may have faulted), then this one (the second one is
+                // the trailing one).
+                self.gpu.sweep_failures();
                 let trailing = i == 1;
                 keep_failure(&self.gpu, &e, &self.seqs, self.list_id, trailing);
                 return Err(Error::DeviceLost { reason: command_buffer_error(&e), report: None });
@@ -509,6 +572,7 @@ impl MetalDevice {
             sample_pool: Mutex::new(timestamps::SamplePool::default()),
             breadcrumbs,
             failure: Mutex::new(None),
+            recent: Mutex::default(),
         };
         Self { gpu: Arc::new(gpu), info }
     }
@@ -714,5 +778,33 @@ mod tests {
         // Two victims (or two faulters): the first stays.
         assert_eq!(keep(&[(1, false, false), (2, false, false)]), 1);
         assert_eq!(keep(&[(1, true, false), (2, true, false)]), 1);
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_faulter_before_the_victim_report_freezes() {
+        // Frame 1 faulted, frame 2 failed as a victim. The wait on frame 2 sweeps the recent
+        // command buffers (frame 1 then frame 2) before its own report: frame 1 is kept although
+        // its completed handler has not run, and also when frame 2's handler came first.
+        assert_eq!(keep(&[(1, true, false), (2, false, false), (2, false, false)]), 1);
+        assert_eq!(keep(&[(2, false, false), (1, true, false), (2, false, false)]), 1);
+        // Two victims (a timeout): the earliest committed one.
+        assert_eq!(keep(&[(1, false, false), (2, false, false), (2, false, false)]), 1);
+    }
+
+    #[test]
+    fn the_recent_ring_drops_succeeded_and_old_entries() {
+        // (id, succeeded)
+        let mut ring = std::collections::VecDeque::new();
+        let ok = |e: &(u32, bool)| e.1;
+        push_recent(&mut ring, (1, true), ok);
+        push_recent(&mut ring, (2, false), ok);
+        // 1 succeeded: it goes; 2 (failed, or still running) stays, and so does what follows it.
+        push_recent(&mut ring, (3, true), ok);
+        assert_eq!(ring.iter().map(|e| e.0).collect::<Vec<_>>(), [2, 3]);
+        for id in 4..4 + MAX_RECENT as u32 {
+            push_recent(&mut ring, (id, false), ok);
+        }
+        assert_eq!(ring.len(), MAX_RECENT);
+        assert_eq!(ring.front().unwrap().0, 4);
     }
 }
