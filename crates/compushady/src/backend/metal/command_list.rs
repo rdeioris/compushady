@@ -41,7 +41,7 @@ use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
-use super::{Gpu, MetalFence, command_buffer_error};
+use super::{Gpu, MetalFence, command_buffer_error, keep_failure};
 use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
@@ -170,6 +170,13 @@ pub(crate) struct MetalCommandList {
     /// timestamp or resolve: `commandBuffer` can block on a full queue, which must not happen in
     /// `submit` under the core's device lock.
     trailing: Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLSharedEvent>>)>,
+    /// The core's id of the list (`set_list_id`): a failure names it (review I-3).
+    list_id: u64,
+    /// The number of the last group event recorded (`debug_group`).
+    last_seq: u32,
+    /// The last group event number at each encoder's open and close, in encoder order: one entry
+    /// per `note_encoder`, so they line up with the encoder statuses of a failure (review I-4).
+    seqs: Vec<(u32, u32)>,
 }
 
 // The command buffer and encoders are used by one thread at a time (CommandList is not Sync).
@@ -178,7 +185,15 @@ unsafe impl Send for MetalCommandList {}
 impl MetalCommandList {
     pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
         // Command buffers run in commit order, not creation order: created here, committed at submit.
-        let cb = gpu.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+        // With breadcrumbs, a failure tells each encoder's execution status.
+        let cb = if gpu.breadcrumbs {
+            let d = MTLCommandBufferDescriptor::new();
+            d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
+            gpu.queue.commandBufferWithDescriptor(&d)
+        } else {
+            gpu.queue.commandBuffer()
+        }
+        .ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
         Ok(Self {
             gpu,
             cb,
@@ -198,6 +213,9 @@ impl MetalCommandList {
             encoders: 0,
             last_end: None,
             trailing: None,
+            list_id: 0,
+            last_seq: 0,
+            seqs: Vec::new(),
         })
     }
 
@@ -215,6 +233,7 @@ impl MetalCommandList {
     fn note_encoder(&mut self) {
         self.encoders += 1;
         self.last_end = None;
+        self.seqs.push((self.last_seq, self.last_seq));
     }
 
     /// End the open encoder (updating the fence if it touched untracked resources), keeping its
@@ -223,6 +242,9 @@ impl MetalCommandList {
         if let Some(open) = self.open.take() {
             self.last_end = open.end_sample;
             open.end(&self.gpu.fence);
+            if let Some(s) = self.seqs.last_mut() {
+                s.1 = self.last_seq;
+            }
         }
     }
 
@@ -383,14 +405,18 @@ fn resource(r: &dyn ResourceImpl) -> Result<&MetalResource> {
 }
 
 /// Register a completed handler on `cb`: a failure marks the device lost (also when nobody
-/// waits, review M-6), then `then` runs. A `Weak`, so the handler keeps no device alive.
-fn on_completed(cb: &ProtocolObject<dyn MTLCommandBuffer>, gpu: &Arc<Gpu>, then: impl Fn() + 'static) {
+/// waits, review M-6), keeping its report first (with breadcrumbs: the encoders of `seqs`, the
+/// list `list_id`, `trailing` for the list's trailing command buffer), then `then` runs. A
+/// `Weak`, so the handler keeps no device alive.
+fn on_completed(cb: &ProtocolObject<dyn MTLCommandBuffer>, gpu: &Arc<Gpu>, seqs: Arc<Vec<(u32, u32)>>, list_id: u64, trailing: bool, then: impl Fn() + 'static) {
     let gpu = Arc::downgrade(gpu);
     let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
         let cb = unsafe { cb.as_ref() };
         if cb.status() == MTLCommandBufferStatus::Error
             && let (Some(g), Some(e)) = (gpu.upgrade(), cb.error())
         {
+            // The report before the loss: whoever sees the loss finds its report.
+            keep_failure(&g, &e, &seqs, list_id, trailing);
             g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
         }
         then();
@@ -437,8 +463,8 @@ impl CommandListImpl for MetalCommandList {
     fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
         // Q6: inside a pass, groups go to the pass's encoder; outside, to the command buffer,
         // after the open encoder ends (an encoder cannot span a command buffer group's edge).
-        match cmd {
-            GroupCmd::Push { name, .. } => {
+        let seq = match cmd {
+            GroupCmd::Push { name, seq } => {
                 let s = NSString::from_str(name);
                 match self.pass_encoder_open() {
                     Some(e) => e.pushDebugGroup(&s),
@@ -448,8 +474,9 @@ impl CommandListImpl for MetalCommandList {
                     }
                 }
                 self.groups.push(name.to_string());
+                seq
             }
-            GroupCmd::Pop { .. } => {
+            GroupCmd::Pop { seq } => {
                 match self.pass_encoder_open() {
                     Some(e) => e.popDebugGroup(),
                     None => {
@@ -458,8 +485,9 @@ impl CommandListImpl for MetalCommandList {
                     }
                 }
                 self.groups.pop();
+                seq
             }
-            GroupCmd::Marker { name, .. } => {
+            GroupCmd::Marker { name, seq } => {
                 let s = NSString::from_str(name);
                 match &self.open {
                     Some(open) => open.encoder().insertDebugSignpost(&s),
@@ -468,9 +496,18 @@ impl CommandListImpl for MetalCommandList {
                         self.cb.popDebugGroup();
                     }
                 }
+                seq
             }
-        }
+        };
+        // After the open encoder ended (outside a pass): the event belongs to the encoders that
+        // follow, or to the open one (a marker, a group inside a pass). A command buffer group
+        // with no encoder open is no encoder: Metal does not list it, so it has no entry.
+        self.last_seq = seq;
         Ok(())
+    }
+
+    fn set_list_id(&mut self, id: u64) {
+        self.list_id = id;
     }
 
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
@@ -540,13 +577,17 @@ impl CommandListImpl for MetalCommandList {
                 g.sample_pool.lock().unwrap().give_back(samples);
             }
         };
+        // The numbers of the list's encoders, for a failure's report (the trailing command
+        // buffer's encoders carry none).
+        let seqs = Arc::new(std::mem::take(&mut self.seqs));
+        let list_id = self.list_id;
         match &trailing {
             Some((cb, event)) => {
                 let event = event.clone();
-                on_completed(&self.cb, &self.gpu, move || event.setSignaledValue(1));
-                on_completed(cb, &self.gpu, release);
+                on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, move || event.setSignaledValue(1));
+                on_completed(cb, &self.gpu, Arc::default(), list_id, true, release);
             }
-            None => on_completed(&self.cb, &self.gpu, release),
+            None => on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, release),
         }
         {
             let _guard = self.gpu.lock.lock().unwrap();
@@ -565,9 +606,10 @@ impl CommandListImpl for MetalCommandList {
             b.apply();
         }
         // The list is done when its trailing command buffer is; its own reports its loss.
+        let gpu = self.gpu.clone();
         Ok(Arc::new(match trailing {
-            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()) },
-            None => MetalFence { cb: self.cb.clone(), first: None },
+            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()), seqs, list_id, gpu },
+            None => MetalFence { cb: self.cb.clone(), first: None, seqs, list_id, gpu },
         }))
     }
 
@@ -928,7 +970,8 @@ impl MetalCommandList {
         let fence = if touches || self.samples.seen { Some(&*self.gpu.fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
         r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), planned.as_ref().map(|p| &p.attachment))?;
-        // The pass exists: count it, and let it carry the pending timestamp (review m-5).
+        // The pass exists: count it, and let it carry the pending timestamp (review m-5). Its
+        // number entry closes where it opened: no group event comes inside it.
         self.note_encoder();
         if let Some(p) = &planned {
             self.samples.opened(p);

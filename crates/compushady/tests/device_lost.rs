@@ -95,6 +95,12 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         list.push_group("frame");
         list.pop_group().unwrap();
         device.submit(list).unwrap().wait().unwrap();
+        // Before any loss: on Metal no command buffer failed, so the report has only the table.
+        if device.backend() == BackendKind::Metal {
+            let now = device.debug_breadcrumb_report().unwrap();
+            assert_eq!(now.list, "frame 1", "{now:?}");
+            assert!(now.open_groups.is_empty() && now.last_completed.is_none() && now.details.is_empty(), "{now:?}");
+        }
         device.debug_lose("test hook");
         let e = device.create_command_list().err().unwrap();
         let Error::DeviceLost { reason, report } = e else { panic!("{e:?}") };
@@ -104,8 +110,9 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         // The hook reaches no breadcrumb: the list comes from compushady's own table (the only
         // list, done, so the last one).
         assert_eq!(report.list, "frame 1", "{:?}", device.backend());
-        // Task 9 gives Metal its own kind. Vulkan's depends on the driver: AMD markers first
-        // (RADV, and NVIDIA too), checkpoints with COMPUSHADY_VULKAN_NV_CHECKPOINTS=1.
+        // Metal reads its encoder statuses from a failed command buffer. Vulkan's depends on the
+        // driver: AMD markers first (RADV, and NVIDIA too), checkpoints with
+        // COMPUSHADY_VULKAN_NV_CHECKPOINTS=1.
         let kind = device.debug_breadcrumb_kind();
         match device.backend() {
             BackendKind::D3D12 => assert_eq!(kind, "dred"),
@@ -116,6 +123,11 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
                 if kind == "amd-buffer-marker" {
                     assert_eq!(report.last_completed.as_deref(), Some("frame"), "{report:?}");
                 }
+            }
+            BackendKind::Metal => {
+                assert_eq!(kind, "metal-encoder-status");
+                // No command buffer failed: no encoder status, no group reached.
+                assert!(report.open_groups.is_empty() && report.last_completed.is_none() && report.details.is_empty(), "{report:?}");
             }
             b => assert_eq!(kind, "none", "{b:?}"),
         }
