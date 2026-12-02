@@ -52,6 +52,8 @@ export class DeviceLost extends Error {
 /**
  * Load the WebAssembly module and open the GPU. Await it once before using anything else.
  * `options.wasm`: URL, Response or bytes of `compushady_wasm_bg.wasm` (default: next to the module).
+ * `options.breadcrumbs`: the current device makes a lost device's `DeviceLost.report` available
+ * (there is no `COMPUSHADY_BREADCRUMBS` in a browser); it applies to the first `init` only.
  */
 export async function init(options = {}) {
   if (!loaded) {
@@ -60,7 +62,7 @@ export async function init(options = {}) {
   }
   await loaded;
   if (!currentDevice) {
-    currentDevice = new Device(await native.requestDevice());
+    currentDevice = new Device(await native.requestDevice(options.breadcrumbs ?? undefined));
   }
   return currentDevice;
 }
@@ -70,7 +72,8 @@ export async function init(options = {}) {
  * device's `DeviceLost.report` available (there is no `COMPUSHADY_BREADCRUMBS` in a browser).
  */
 export async function requestDevice(options = {}) {
-  await init(options);
+  // The current device keeps its own options.
+  await init({ wasm: options.wasm });
   return new Device(await native.requestDevice(options.breadcrumbs ?? undefined));
 }
 
@@ -122,7 +125,7 @@ export class Device {
   }
   /** `count` timestamp slots for `CommandList.writeTimestamp` (throws Unsupported without `hasTimestamps`). */
   createTimestamps(count) {
-    return this.handle.createTimestamps(count);
+    return new Timestamps(this.handle.createTimestamps(count));
   }
   /** Nanoseconds per tick of resolved timestamps (0 without timestamps). */
   get timestampPeriodNs() {
@@ -192,6 +195,14 @@ function blendComponent(c = {}) {
 }
 
 /** Completion of queued GPU work: `done`, `wait()`, or simply `await fence`. */
+/** Timestamp slots (`Device.createTimestamps`), for `CommandList.writeTimestamp` and
+ * `resolveTimestamps`. */
+export class Timestamps {
+  constructor(handle) {
+    this.handle = handle;
+  }
+}
+
 export class Fence {
   constructor(handle) {
     this.handle = handle;
@@ -650,11 +661,12 @@ export class CommandList {
   }
   /** Record a timestamp in slot `index` of `queries` (not inside a render pass). */
   writeTimestamp(queries, index) {
-    this.handle.writeTimestamp(queries, index);
+    this.handle.writeTimestamp(queries.handle, index);
   }
-  /** Write slots `[start, stop]` of `queries` as u64 ticks into `buffer` at `offset` (a multiple of 8). */
+  /** Write slots `start` up to, not including, `stop` of `queries` as u64 ticks into `buffer` at
+   * `offset` (a multiple of 8). */
   resolveTimestamps(queries, [start, stop], buffer, offset = 0) {
-    this.handle.resolveTimestamps(queries, start, stop, buffer.handle, offset);
+    this.handle.resolveTimestamps(queries.handle, start, stop, buffer.handle, offset);
   }
   /** Open a named debug group (capture tools, device-lost reports); close it with `popGroup`. */
   pushGroup(name) {

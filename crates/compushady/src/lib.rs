@@ -163,6 +163,14 @@ impl Device {
         let _ = self.lost.mark(reason.to_string());
     }
 
+    /// Ask the backend whether the device is lost, as the next fallible call would, and make
+    /// the loss sticky: `Err(DeviceLost)` once it is (bindings that saw a backend message of a
+    /// loss: the WASM crate).
+    #[doc(hidden)]
+    pub fn poll_lost(&self) -> Result<()> {
+        self.lost.poll()
+    }
+
     /// Which breadcrumbs this device records (tests): "none" without breadcrumbs. On Vulkan,
     /// `COMPUSHADY_VULKAN_NV_CHECKPOINTS=1` prefers VK_NV_device_diagnostic_checkpoints over
     /// VK_AMD_buffer_marker where the driver has both (tests only, not a supported option).

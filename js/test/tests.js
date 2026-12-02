@@ -734,12 +734,20 @@ test('mips: 0 is the full chain', async () => {
 test('timestamps (or Unsupported in browsers)', async () => {
   const device = cs.getCurrentDevice();
   if (!device.hasTimestamps) {
-    let refused = false;
-    try { device.createTimestamps(2); } catch (e) { refused = /unsupported/i.test(String(e.message || e)); }
-    assert(refused, 'createTimestamps without timestamps is Unsupported');
+    let error = null;
+    try { device.createTimestamps(2); } catch (e) { error = e; }
+    assert(error instanceof Error && /^unsupported:/.test(error.message), `createTimestamps without timestamps is Unsupported: ${error}`);
+    assert(device.timestampPeriodNs === 0, `period ${device.timestampPeriodNs}`);
     return;
   }
   const q = device.createTimestamps(2);
+  assert(q instanceof cs.Timestamps, 'a Timestamps wrapper');
+  const bad = device.createCommandList();
+  for (const index of [-1, 0.5, NaN]) {
+    let error = null;
+    try { bad.writeTimestamp(q, index); } catch (e) { error = e; }
+    assert(error && /index must be a non-negative integer/.test(error.message), `index ${index}: ${error}`);
+  }
   const rb = new cs.Buffer(16, cs.HEAP_READBACK);
   const cl = device.createCommandList();
   cl.writeTimestamp(q, 0);
@@ -764,29 +772,50 @@ test('labels and debug groups', async () => {
   const open = cs.getCurrentDevice().createCommandList();
   open.pushGroup('frame');
   await assertRejects(() => open.submit(), /open debug groups: frame/);
-  let refused = false;
-  try { cs.getCurrentDevice().createCommandList().popGroup(); } catch (e) { refused = true; }
-  assert(refused, 'popGroup with no open group');
+  // Other errors keep their shape: an Error, not a DeviceLost.
+  let refused = null;
+  try { cs.getCurrentDevice().createCommandList().popGroup(); } catch (e) { refused = e; }
+  assert(refused instanceof Error && !(refused instanceof cs.DeviceLost), `popGroup with no open group: ${refused}`);
+  assert(/pop_group with no open debug group/.test(refused.message), refused.message);
+  // Pipelines and samplers take labels too.
+  new cs.Sampler({}).setLabel('linear');
+  new cs.Compute(cs.wgsl.compile('@compute @workgroup_size(1) fn main() {}')).setLabel('nothing');
+  const t = new cs.Texture2D(4, 4, cs.R8G8B8A8_UNORM);
+  new cs.Rasterizer(cs.wgsl.compile(RASTER, 'up'), cs.wgsl.compile(RASTER, 'one'), { rtv: [t], cbv: [rasterParams([0, 1, 0, 1])] }).setLabel('raster');
 });
 
 test('a lost device throws DeviceLost', async () => {
   const device = await cs.requestDevice();
+  assert(!device.isLost, 'a fresh device is not lost');
+  const rb = new cs.Buffer(16, { heap_type: cs.HEAP_READBACK, device });
   device._debugLose('test hook');
   assert(device.isLost);
   let error = null;
   try { device.createCommandList(); } catch (e) { error = e; }
-  assert(error instanceof cs.DeviceLost, `got ${error}`);
+  assert(error instanceof cs.DeviceLost && error instanceof Error, `got ${error}`);
+  assert(error.name === 'DeviceLost' && /test hook/.test(error.message), `${error.name}: ${error.message}`);
   assert(error.reason === 'test hook' && error.report === null, JSON.stringify({ reason: error.reason, report: error.report }));
+  // A promise rejects with it too.
+  let rejected = null;
+  try { await rb.readback(); } catch (e) { rejected = e; }
+  assert(rejected instanceof cs.DeviceLost && rejected.reason === 'test hook', `readback: ${rejected}`);
 });
 
 test('a lost device with breadcrumbs carries a report', async () => {
   const device = await cs.requestDevice({ breadcrumbs: true });
+  const cl = device.createCommandList();
+  cl.setLabel('frame');
+  await cl.submit();
   device._debugLose('test hook');
   let error = null;
   try { device.createCommandList(); } catch (e) { error = e; }
   assert(error instanceof cs.DeviceLost, `got ${error}`);
   const r = error.report;
-  assert(r !== null && typeof r.list === 'string' && Array.isArray(r.openGroups) && r.faultAddress === null, JSON.stringify(r));
+  const keys = JSON.stringify(Object.keys(r).sort());
+  assert(keys === JSON.stringify(['details', 'faultAddress', 'faultResources', 'lastCompleted', 'list', 'openGroups']), keys);
+  // wgpu: every fence reads done, so the last list is named; a core-only report (no details).
+  assert(r.list === 'frame' && r.openGroups.length === 0 && r.lastCompleted === null, JSON.stringify(r));
+  assert(r.faultAddress === null && r.faultResources.length === 0 && r.details === '', JSON.stringify(r));
 });
 
 export async function run(log) {

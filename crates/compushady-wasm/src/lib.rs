@@ -62,10 +62,17 @@ pub fn start() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&format!("compushady panicked: {info}").into())));
 }
 
-/// Validation errors reported by WebGPU since the last check, as an `Err`.
+/// Validation errors reported by WebGPU since the last check, as an `Err`. A loss among them
+/// is made sticky first: the error is then a `DeviceLost`, and `isLost` turns true.
 fn check(device: &cs::Device) -> Result<(), JsValue> {
     let messages = device.debug_messages();
-    if messages.is_empty() { Ok(()) } else { Err(js_error(&messages.join("\n"))) }
+    if messages.is_empty() {
+        return Ok(());
+    }
+    if messages.iter().any(|m| m.starts_with("device lost")) {
+        device.poll_lost().map_err(js_err)?;
+    }
+    Err(js_error(&messages.join("\n")))
 }
 
 /// Run `fut` as a promise, rejecting with pending WebGPU validation errors.
@@ -901,13 +908,15 @@ impl CommandList {
 
     /// Record a timestamp in slot `index`.
     #[wasm_bindgen(js_name = writeTimestamp)]
-    pub fn write_timestamp(&mut self, queries: &Timestamps, index: u32) -> Result<(), JsValue> {
+    pub fn write_timestamp(&mut self, queries: &Timestamps, index: f64) -> Result<(), JsValue> {
+        let index = uint(index, "index")?;
         self.list()?.write_timestamp(&queries.inner, index).map_err(js_err)
     }
 
     /// Write slots `start..end` as little-endian u64 ticks into `buffer` at `offset`.
     #[wasm_bindgen(js_name = resolveTimestamps)]
-    pub fn resolve_timestamps(&mut self, queries: &Timestamps, start: u32, end: u32, buffer: &Resource, offset: f64) -> Result<(), JsValue> {
+    pub fn resolve_timestamps(&mut self, queries: &Timestamps, start: f64, end: f64, buffer: &Resource, offset: f64) -> Result<(), JsValue> {
+        let (start, end) = (uint(start, "start")?, uint(end, "stop")?);
         self.list()?.resolve_timestamps(&queries.inner, start..end, &buffer.inner, offset_u64(offset)?).map_err(js_err)
     }
 
