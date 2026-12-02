@@ -510,8 +510,10 @@ Other Compute features:
 
 * `dispatch_indirect(buffer, offset=0)`: the group counts are 3 uint32 read from a GPU buffer
 * `push_size=N` and `dispatch(x, y, z, push=bytes)`: push constants, small per-dispatch data with
-  no buffer involved. In HLSL they are a `[[vk::push_constant]] ConstantBuffer<T>`, at the
-  register right after the last CBV, so `b<number of cbvs>`.
+  no buffer involved. In HLSL they are a `[[vk::push_constant]] ConstantBuffer<T>`. On D3D12,
+  for HLSL source shaders, compushady reads the register DXC gave them (DXIL numbers each
+  stage's registers over what that stage reads); for precompiled DXIL, give them the register
+  right after the last CBV, `b<number of cbvs>`.
 * `bind_cbv(index, resource)`, `bind_srv(...)`, `bind_uav(...)`: swap a resource without
   recreating the pipeline
 

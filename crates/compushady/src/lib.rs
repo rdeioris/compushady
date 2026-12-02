@@ -453,14 +453,22 @@ impl Device {
     }
 
     /// D3D12: the slot each DXIL register of each stage reads (see `registers`), for pipelines
-    /// binding by slot (not bindless, no descriptor heap).
+    /// binding by slot (not bindless, no descriptor heap). Where it cannot be known, holes are
+    /// refused: slot `n` at register `n` would be wrong after one.
     pub(crate) fn stage_registers(&self, stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderBlob>], lists: &BindingLists<'_>, push_size: u32, bindless: u32, heap: bool) -> Result<Option<Vec<backend::StageRegisters>>> {
         if self.shader_binary_type() != ShaderBinaryType::Dxil || bindless > 0 || heap {
             return Ok(None);
         }
         let bound = |l: &[Option<&Resource>]| l.iter().map(Option::is_some).collect::<Vec<_>>();
         let samplers: Vec<bool> = lists.samplers.iter().map(Option::is_some).collect();
-        registers::stage_registers(stages, blobs, [&bound(&lists.cbv), &bound(&lists.srv), &bound(&lists.uav), &samplers], push_size)
+        match registers::stage_registers(stages, blobs, [&bound(&lists.cbv), &bound(&lists.srv), &bound(&lists.uav), &samplers], push_size)? {
+            registers::Registers::SlotIsRegister => Ok(None),
+            registers::Registers::PerStage(r) => Ok(Some(r)),
+            registers::Registers::Unknown(why) => {
+                lists.refuse_holes(why)?;
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1003,6 +1011,24 @@ fn named_lists<'a>(
 }
 
 impl BindingLists<'_> {
+    /// Refuse the holes (`why` D3D12 cannot place them), naming each slot.
+    pub(crate) fn refuse_holes(&self, why: &str) -> Result<()> {
+        let holes = |letter: char, bound: Vec<bool>| bound.into_iter().enumerate().filter(|(_, b)| !b).map(move |(s, _)| format!("{letter}{s}"));
+        let bound = |l: &[Option<&Resource>]| l.iter().map(Option::is_some).collect::<Vec<_>>();
+        let holes: Vec<String> = holes('b', bound(&self.cbv))
+            .chain(holes('t', bound(&self.srv)))
+            .chain(holes('u', bound(&self.uav)))
+            .chain(holes('s', self.samplers.iter().map(Option::is_some).collect()))
+            .collect();
+        if holes.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Value(format!(
+            "no resource for {} (no resource of the shader is there: the compiler dropped an unused one); on D3D12 such a hole is refused here because {why}, so the registers of the shader cannot be matched to its slots",
+            holes.join(", ")
+        )))
+    }
+
     /// The lists as the backends take them, holes kept.
     #[allow(clippy::type_complexity)]
     pub(crate) fn backend_lists(&self) -> (Vec<Option<Arc<dyn ResourceImpl>>>, Vec<Option<Arc<dyn ResourceImpl>>>, Vec<Option<Arc<dyn ResourceImpl>>>, Vec<Option<Arc<dyn SamplerImpl>>>) {

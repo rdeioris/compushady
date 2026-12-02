@@ -448,11 +448,11 @@ fn as_d3d12(r: &Arc<dyn ResourceImpl>) -> Result<&D3d12Resource> {
     r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))
 }
 
-fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) -> D3D12_DESCRIPTOR_RANGE1 {
+fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, base: u32, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) -> D3D12_DESCRIPTOR_RANGE1 {
     D3D12_DESCRIPTOR_RANGE1 {
         RangeType: kind,
         NumDescriptors: count,
-        BaseShaderRegister: 0,
+        BaseShaderRegister: base,
         RegisterSpace: 0,
         Flags: flags,
         OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -543,6 +543,16 @@ fn segments(stages: usize, visibility: &[D3D12_SHADER_VISIBILITY], desc: &Comput
         out[0].shader = None;
     }
     Ok(out)
+}
+
+/// The root constants parameters of `segments`: one visible to every stage when every stage
+/// reading the push constants reads them at the same register and no other stage has a CBV
+/// there (root constants cost a DWORD each of the 64 a root signature has), else one per stage.
+fn push_constants(segments: &[Segment]) -> Vec<(u32, D3D12_SHADER_VISIBILITY)> {
+    let reads: Vec<(u32, D3D12_SHADER_VISIBILITY)> = segments.iter().filter_map(|s| s.push.map(|r| (r, s.visibility))).collect();
+    let Some(&(register, _)) = reads.first() else { return reads };
+    let shared = reads.iter().all(|(r, _)| *r == register) && segments.iter().all(|s| s.push.is_some() || s.resources[0].len() <= register as usize);
+    if reads.len() > 1 && shared { vec![(register, D3D12_SHADER_VISIBILITY_ALL)] } else { reads }
 }
 
 /// Root constants of `size` bytes at `b<register>`.
@@ -962,7 +972,6 @@ impl D3d12Compute {
         let mut declared = Vec::new();
         let mut sampler_positions: Vec<Option<u32>> = Vec::new();
         let mut tables: Vec<(Vec<D3D12_DESCRIPTOR_RANGE1>, D3D12_SHADER_VISIBILITY, Param)> = Vec::new();
-        let mut constants: Vec<(u32, D3D12_SHADER_VISIBILITY, usize)> = Vec::new();
         for segment in &segments {
             let first = positions.len() as u32;
             let mut ranges = Vec::new();
@@ -971,16 +980,25 @@ impl D3d12Compute {
                 .enumerate()
             {
                 let registers = &segment.resources[c];
-                if registers.is_empty() {
-                    continue;
-                }
-                ranges.push(range(kind, registers.len() as u32, volatile));
-                for (register, slot) in registers.iter().enumerate() {
-                    positions.push((class, *slot));
-                    // The view kind the stage declares at that register (bindless: none).
-                    let kinds = segment.shader.map_or(&shader_bindings[..], |i| &shader_bindings[i..=i]);
-                    let register = register as u32;
-                    declared.push((desc.bindless == 0).then(|| kinds.iter().flatten().find(|(c, lo, hi, _)| *c == class && register >= *lo && register <= *hi).map(|d| d.3)).flatten());
+                // One range per run of registers, leaving out the push constants' (a CBV
+                // register too): the root constants hold it.
+                let skip = if class == BindingClass::Cbv { segment.push } else { None };
+                let len = registers.len() as u32;
+                let mut start = 0;
+                while start < len {
+                    if Some(start) == skip {
+                        start += 1;
+                        continue;
+                    }
+                    let end = (start..len).find(|r| Some(*r) == skip).unwrap_or(len);
+                    ranges.push(range(kind, start, end - start, volatile));
+                    for register in start..end {
+                        positions.push((class, registers[register as usize]));
+                        // The view kind the stage declares at that register (bindless: none).
+                        let kinds = segment.shader.map_or(&shader_bindings[..], |i| &shader_bindings[i..=i]);
+                        declared.push((desc.bindless == 0).then(|| kinds.iter().flatten().find(|(c, lo, hi, _)| *c == class && register >= *lo && register <= *hi).map(|d| d.3)).flatten());
+                    }
+                    start = end;
                 }
             }
             if !ranges.is_empty() {
@@ -989,25 +1007,16 @@ impl D3d12Compute {
             if !segment.samplers.is_empty() {
                 let first = sampler_positions.len() as u32;
                 sampler_positions.extend(&segment.samplers);
-                tables.push((vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, segment.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE)], segment.visibility, Param::Samplers(first)));
-            }
-            if let Some(register) = segment.push {
-                // After this segment's tables.
-                constants.push((register, segment.visibility, tables.len()));
+                tables.push((vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, segment.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE)], segment.visibility, Param::Samplers(first)));
             }
         }
         let mut params = Vec::new();
         let mut param_kinds = Vec::new();
-        let mut constants = constants.into_iter().peekable();
-        for (i, (ranges, visibility, kind)) in tables.iter().enumerate() {
-            while let Some((register, visibility, _)) = constants.next_if(|c| c.2 == i) {
-                params.push(root_constants(register, desc.push_size, visibility));
-                param_kinds.push(Param::Push);
-            }
+        for (ranges, visibility, kind) in &tables {
             params.push(D3D12_ROOT_PARAMETER1 { ShaderVisibility: *visibility, ..table(ranges) });
             param_kinds.push(*kind);
         }
-        for (register, visibility, _) in constants {
+        for (register, visibility) in push_constants(&segments) {
             params.push(root_constants(register, desc.push_size, visibility));
             param_kinds.push(Param::Push);
         }

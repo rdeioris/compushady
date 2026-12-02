@@ -122,6 +122,10 @@ impl Device {
         }
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), 0)?;
         let lists = crate::binding_lists(|| library.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        // D3D12 libraries number their registers as DXIL does: holes cannot be placed.
+        if self.shader_binary_type() == crate::ShaderBinaryType::Dxil {
+            lists.refuse_holes("ray tracing libraries are not matched by name")?;
+        }
         let (cbv, srv, uav, samplers) = lists.backend_lists();
         let desc_impl = backend::RayTracerDescImpl {
             raygen: desc.raygen,

@@ -118,6 +118,15 @@ fn a_dropped_resource_leaves_a_legal_hole() {
         compute.bind_named("values", &other).unwrap();
         compute.dispatch(1, 1, 1, &[]).unwrap();
         assert_eq!(read_u32(&device, &output, 3), [7, 17, 13], "{backend:?}");
+        // A hole takes nothing, by slot either, on every backend.
+        for (what, result) in [("t0", compute.bind_srv(0, &other)), ("t2", compute.bind_srv(2, &other)), ("b0", compute.bind_cbv(0, &cb)), ("u0", compute.bind_uav(0, &output))] {
+            match result {
+                Err(Error::Value(m)) => assert!(m.contains(&format!("{what} is a hole")), "{backend:?}: {m}"),
+                other => panic!("{backend:?}: binding into {what} gave {:?}", other.err()),
+            }
+        }
+        compute.dispatch(1, 1, 1, &[]).unwrap();
+        assert_eq!(read_u32(&device, &output, 3), [7, 17, 13], "{backend:?}");
         clean(&device);
     }
 }
@@ -305,5 +314,176 @@ fn explicit_and_implicit_registers_mixed() {
         compute.dispatch(1, 1, 1, &[]).unwrap();
         assert_eq!(read_u32(&device, &output, 1), [304], "{backend:?}");
         clean(&device);
+    }
+}
+
+/// One stage reads the push constant and a CBV declared after it: DXIL puts the push constant
+/// at b0 and the CBV at b1, so the CBV table must start at b1.
+const PUSH_FIRST: &str = r#"
+struct Value { uint value; };
+[[vk::push_constant]] ConstantBuffer<Value> push;
+ConstantBuffer<Value> params;
+RWStructuredBuffer<uint> output;
+[numthreads(1, 1, 1)]
+void main() { output[0] = push.value * 100 + params.value; }
+"#;
+
+#[test]
+fn push_constant_before_a_cbv_in_one_stage() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    let explicit = PUSH_FIRST.replace("ConstantBuffer<Value> push;", "ConstantBuffer<Value> push : register(b0);");
+    for device in devices() {
+        let backend = device.backend();
+        if !device.capabilities().push_constants {
+            continue;
+        }
+        for source in [PUSH_FIRST, explicit.as_str()] {
+            let params = constants(&device, &bytes(&[7u32]));
+            let output = upload(&device, &bytes(&[0u32]), 4);
+            let compute = device
+                .create_compute(&shaders::hlsl(source, "main", "cs_6_0"), ComputeDesc { named: &[("params", &params), ("output", &output)], push_size: 4, ..Default::default() })
+                .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+            compute.dispatch(1, 1, 1, &bytes(&[3u32])).unwrap();
+            assert_eq!(read_u32(&device, &output, 1), [307], "{backend:?}");
+            clean(&device);
+        }
+    }
+}
+
+/// A 128-byte push constant both stages read at b0, with different SRVs: one root constants
+/// parameter for both (two would take 64 of the 64 DWORDs a root signature has, plus a table).
+const BIG_PUSH: &str = r#"
+struct Push { float4 v[8]; };
+[[vk::push_constant]] ConstantBuffer<Push> push;
+StructuredBuffer<float4> colors;
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id] * push.v[0].x, 0, 1);
+}
+float4 ps() : SV_Target { return push.v[7] + colors[0]; }
+"#;
+
+fn pixel(device: &Device, target: &Texture) -> [u8; 4] {
+    let rb = device.create_buffer(BufferDesc { size: target.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    target.copy_to(&rb, &CopyRegion::default()).unwrap();
+    let w = target.info().width();
+    let h = target.info().height();
+    rb.readback2d(target.row_pitch(), w, h, 4).unwrap()[..4].try_into().unwrap()
+}
+
+#[test]
+fn a_large_push_constant_read_by_two_stages() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        if !device.capabilities().rasterizer || !device.capabilities().push_constants {
+            continue;
+        }
+        let colors = upload(&device, &bytes(&[0.0f32, 0.0, 1.0, 1.0]), 16);
+        let target = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device.create_rasterizer(
+            &shaders::hlsl(BIG_PUSH, "vs", "vs_6_0"),
+            &shaders::hlsl(BIG_PUSH, "ps", "ps_6_0"),
+            RasterizerDesc { rtv: &[&target], named: &[("colors", &colors)], push_size: 128, ..Default::default() },
+        );
+        let r = match r {
+            // WebGPU immediates may be smaller than 128 bytes.
+            Err(e) if backend == BackendKind::Wgpu => {
+                println!("skipped on wgpu: {e}");
+                continue;
+            }
+            r => r.unwrap_or_else(|e| panic!("{backend:?}: {e}")),
+        };
+        let mut push = [0.0f32; 32];
+        push[0] = 1.0;
+        push[28..32].copy_from_slice(&[1.0, 1.0, 0.0, 0.0]);
+        r.draw(3, 1, 0, 0, &bytes(&push)).unwrap();
+        assert_eq!(pixel(&device, &target), [255, 255, 255, 255], "{backend:?}");
+        clean(&device);
+    }
+}
+
+/// `both` is read by both stages, at t0 in the vertex stage and t1 in the pixel stage.
+const SHARED: &str = r#"
+StructuredBuffer<float4> unused;
+StructuredBuffer<float4> colors;
+StructuredBuffer<float4> both;
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    return float4(p[id] * both[0].x, 0, 1);
+}
+float4 ps() : SV_Target { return colors[0] + float4(0, both[0].y, 0, 0); }
+"#;
+
+#[test]
+fn a_slot_two_stages_read_at_different_registers_rebinds_in_both() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        if !device.capabilities().rasterizer {
+            continue;
+        }
+        let floats = |v: &[f32]| upload(&device, &bytes(v), 16);
+        let colors = floats(&[1.0, 0.0, 0.0, 1.0]);
+        let target = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device
+            .create_rasterizer(
+                &shaders::hlsl(SHARED, "vs", "vs_6_0"),
+                &shaders::hlsl(SHARED, "ps", "ps_6_0"),
+                RasterizerDesc { rtv: &[&target], named: &[("both", &floats(&[1.0, 1.0, 0.0, 0.0])), ("colors", &colors)], ..Default::default() },
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        // Recorded in command lists, a rebind between them.
+        let draw = || {
+            let mut list = device.create_command_list().unwrap();
+            list.clear(&r, [0.0; 4]).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            pixel(&device, &target)
+        };
+        assert_eq!(draw(), [255, 255, 0, 255], "{backend:?}");
+        // The pixel stage sees the new one...
+        r.bind_named("both", &floats(&[1.0, 0.0, 0.0, 0.0])).unwrap();
+        assert_eq!(draw(), [255, 0, 0, 255], "{backend:?}");
+        // ...and so does the vertex stage (a scale of 0 draws nothing).
+        r.bind_named("both", &floats(&[0.0, 1.0, 0.0, 0.0])).unwrap();
+        assert_eq!(draw(), [0, 0, 0, 0], "{backend:?}");
+        clean(&device);
+    }
+}
+
+/// A resource array makes D3D12 fall back to register n = slot n, which a hole would shift:
+/// refused there, by name.
+const ARRAY_AFTER_A_HOLE: &str = r#"
+StructuredBuffer<uint> unused;
+StructuredBuffer<uint> values;
+StructuredBuffer<uint> pages[2];
+RWStructuredBuffer<uint> output;
+[numthreads(1, 1, 1)]
+void main() { output[0] = values[0] + pages[1][0]; }
+"#;
+
+#[test]
+fn d3d12_refuses_a_hole_it_cannot_place() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices().into_iter().filter(|d| d.backend() == BackendKind::D3D12) {
+        let values = upload(&device, &bytes(&[1u32]), 4);
+        let output = upload(&device, &bytes(&[0u32]), 4);
+        let shader = shaders::hlsl(ARRAY_AFTER_A_HOLE, "main", "cs_6_0");
+        match device.create_compute(&shader, ComputeDesc { named: &[("values", &values), ("pages", &values), ("output", &output)], ..Default::default() }) {
+            Err(Error::Value(m)) => assert!(m.contains("no resource for t0") && m.contains("resource arrays"), "{m}"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("expected a refusal"),
+        }
     }
 }

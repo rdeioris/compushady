@@ -24,12 +24,9 @@ fn letter(class: BindingClass) -> char {
 
 /// The slots each stage reads, for the D3D12 pipeline of `stages` compiled to `blobs` (DXIL)
 /// with `bound` slots per class (CBV, SRV, UAV, sampler; `false` for a hole) and `push_size`
-/// bytes of push constants. `None` when
-/// register `n` is slot `n` for every stage (each stage reads every slot of every class), or
-/// when the registers cannot be known (not HLSL, resource arrays, no DXC): the pipeline then
-/// binds slot `n` at register `n`, as it always did.
+/// bytes of push constants.
 #[cfg_attr(not(feature = "dxc"), allow(unused_variables))]
-pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderBlob>], bound: [&[bool]; 4], push_size: u32) -> Result<Option<Vec<StageRegisters>>> {
+pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderBlob>], bound: [&[bool]; 4], push_size: u32) -> Result<Registers> {
     #[cfg(feature = "dxc")]
     {
         let class_index = |c: BindingClass| match c {
@@ -41,17 +38,21 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
         let mut reflected = Vec::new();
         for blob in blobs {
             if blob.binary_type != crate::ShaderBinaryType::Dxil {
-                return Ok(None);
+                return Ok(Registers::Unknown("the shader is not DXIL"));
             }
-            let Ok(resources) = crate::shaders::dxc::dxil_resources(&blob.code) else { return Ok(None) };
+            let Ok(resources) = crate::shaders::dxc::dxil_resources(&blob.code) else { return Ok(Registers::Unknown("DXC cannot reflect the DXIL")) };
             let resources: Vec<_> = resources.into_iter().filter(|r| r.space == 0).collect();
             if resources.iter().any(|r| r.count != 1) {
-                return Ok(None);
+                return Ok(Registers::Unknown("the shader has resource arrays"));
             }
             reflected.push(resources);
         }
-        // Each stage reads every slot of every class: register n is slot n. Not with push
-        // constants and CBVs: the push constants are a CBV in DXIL, which one is not known here.
+        // Each stage reads every slot of every class: register n is slot n. This assumes DXIL
+        // gives implicit registers in the order SPIR-V gives bindings (declaration order, around
+        // the explicit ones) when both see the same resources, which DXC does for HLSL; anything
+        // else (counter buffers, a resource read by name only in SPIR-V) changes the counts and
+        // takes the name matching below. Not with push constants and CBVs: the push constants
+        // are a CBV in DXIL, which one is not known here.
         let reads_all = reflected.iter().all(|resources| {
             if push_size > 0 && resources.iter().any(|r| r.class == BindingClass::Cbv) {
                 return false;
@@ -63,11 +64,11 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
             })
         });
         if reads_all {
-            return Ok(None);
+            return Ok(Registers::SlotIsRegister);
         }
         let mut out = Vec::new();
         for (stage, (source, resources)) in stages.iter().zip(&reflected).enumerate() {
-            let Some(Ok(spirv)) = source.hlsl_spirv() else { return Ok(None) };
+            let Some(Ok(spirv)) = source.hlsl_spirv() else { return Ok(Registers::Unknown("the shader is not HLSL source compiling to SPIR-V too")) };
             let reflection = crate::shaders::reflect_spirv(&spirv.code)?;
             let push = crate::shaders::spirv_push_constant(&spirv.code);
             let mut registers = StageRegisters::default();
@@ -87,8 +88,19 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
             }
             out.push(registers);
         }
-        Ok(Some(out))
+        Ok(Registers::PerStage(out))
     }
     #[cfg(not(feature = "dxc"))]
-    Ok(None)
+    Ok(Registers::Unknown("compushady was built without DXC"))
+}
+
+/// Where the stages of a D3D12 pipeline read their slots.
+pub(crate) enum Registers {
+    /// Register `n` is slot `n` in every stage.
+    SlotIsRegister,
+    /// Per stage, from the names.
+    PerStage(Vec<StageRegisters>),
+    /// Not known (why): the pipeline binds slot `n` at register `n`, right only when each
+    /// stage reads a prefix of every class, and refuses holes.
+    Unknown(&'static str),
 }

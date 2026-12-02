@@ -12,20 +12,26 @@ use crate::types::BindingClass;
 #[derive(Clone, Default)]
 pub(crate) struct BindingTable {
     slots: Arc<HashMap<(BindingClass, u32), Arc<dyn ResourceImpl>>>,
+    /// The holes the pipeline was created with: slots no resource of the shader has.
+    holes: Arc<Vec<(BindingClass, u32)>>,
 }
 
 impl BindingTable {
     /// The slots of `cbv`, `srv` and `uav`, holes (`None`) left empty.
     pub fn new(cbv: &[Option<Arc<dyn ResourceImpl>>], srv: &[Option<Arc<dyn ResourceImpl>>], uav: &[Option<Arc<dyn ResourceImpl>>]) -> Self {
         let mut slots = HashMap::new();
+        let mut holes = Vec::new();
         for (class, list) in [(BindingClass::Cbv, cbv), (BindingClass::Srv, srv), (BindingClass::Uav, uav)] {
             for (i, r) in list.iter().enumerate() {
-                if let Some(r) = r {
-                    slots.insert((class, i as u32), r.clone());
+                match r {
+                    Some(r) => {
+                        slots.insert((class, i as u32), r.clone());
+                    }
+                    None => holes.push((class, i as u32)),
                 }
             }
         }
-        Self { slots: Arc::new(slots) }
+        Self { slots: Arc::new(slots), holes: Arc::new(holes) }
     }
 
     pub fn set(&mut self, class: BindingClass, slot: u32, r: Arc<dyn ResourceImpl>) {
@@ -79,6 +85,15 @@ impl Bindings {
     /// Bind `r` with `backend` (the backend's own bind) under the table lock, and change the stamp.
     pub fn bind(&self, class: BindingClass, index: u32, r: &Arc<dyn ResourceImpl>, backend: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
         let mut table = self.table.lock().unwrap();
+        if table.holes.contains(&(class, index)) {
+            let letter = match class {
+                BindingClass::Cbv => 'b',
+                BindingClass::Srv => 't',
+                BindingClass::Uav => 'u',
+                BindingClass::Sampler => 's',
+            };
+            return Err(crate::Error::Value(format!("{letter}{index} is a hole: no resource of the shader is there (the compiler dropped an unused one), nothing can be bound to it")));
+        }
         let result = backend();
         if result.is_ok() {
             table.set(class, index, r.clone());
