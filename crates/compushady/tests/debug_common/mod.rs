@@ -101,7 +101,7 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 /// Backends whose dispatch_rays_indirect is not built yet: their tests skip.
-pub const RAYS_INDIRECT_NOT_YET: &[BackendKind] = &[BackendKind::D3D12, BackendKind::Metal];
+pub const RAYS_INDIRECT_NOT_YET: &[BackendKind] = &[BackendKind::Metal];
 
 /// dispatch_rays_indirect's ray generation (spec 2026-12-02 §8): every ray writes 1 + its linear
 /// index into `cover`; ray (0, 0, 0) writes DispatchRaysDimensions() into `dims`.

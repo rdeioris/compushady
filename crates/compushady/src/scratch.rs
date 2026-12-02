@@ -172,6 +172,51 @@ impl<C> ListScratch<C> {
     }
 }
 
+// Only the D3D12 backend uses patch slots so far (review M-1): no dead-code warnings elsewhere.
+// The same pattern as `backend/mod.rs`; the `impl` needs its own attribute (rustc reports an
+// impl's unused methods apart from its struct).
+/// The chunk size of dispatch_rays_indirect's patch slots (spec 2026-12-02 §4.1, §4.3).
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+pub(crate) const PATCH_CHUNK: u64 = 64 << 10;
+/// The label of patch chunks, in captures and device-lost reports (spec 2026-12-02 §4.5).
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+pub(crate) const PATCH_LABEL: &str = "compushady dispatch_rays_indirect patch";
+
+/// A list's patch slots: `slot`-byte slots cut in order from chunks of `PATCH_CHUNK` bytes, a
+/// new chunk when the last one is full. The chunks go back to the device's pool with the list.
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+pub(crate) struct PatchSlots<C> {
+    slot: u64,
+    chunks: Vec<(u64, C)>,
+    /// Bytes used in the last chunk (`PATCH_CHUNK` before the first: full).
+    used: u64,
+}
+
+#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+impl<C> PatchSlots<C> {
+    pub(crate) fn new(slot: u64) -> Self {
+        Self { slot, chunks: Vec::new(), used: PATCH_CHUNK }
+    }
+
+    /// The next slot: its chunk's index, the chunk and the byte offset. `take(size)` obtains a
+    /// chunk; when it fails nothing changes.
+    pub(crate) fn next(&mut self, take: impl FnOnce(u64) -> Result<C>) -> Result<(usize, &C, u64)> {
+        if self.used + self.slot > PATCH_CHUNK {
+            let chunk = take(PATCH_CHUNK)?;
+            self.chunks.push((PATCH_CHUNK, chunk));
+            self.used = 0;
+        }
+        let offset = self.used;
+        self.used += self.slot;
+        let i = self.chunks.len() - 1;
+        Ok((i, &self.chunks[i].1, offset))
+    }
+
+    pub(crate) fn into_chunks(self) -> Vec<(u64, C)> {
+        self.chunks
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +314,30 @@ mod tests {
         assert_eq!(taken, vec![2048]);
         assert_eq!(s.held(), 2048);
         assert_eq!(s.into_chunks(), vec![(2048, 2048)]);
+    }
+    #[test]
+    fn patch_slots_fill_a_chunk_then_take_another() {
+        let mut slots: PatchSlots<u32> = PatchSlots::new(104);
+        let mut taken = 0;
+        let per_chunk = PATCH_CHUNK / 104;
+        for n in 0..per_chunk {
+            let (i, &c, offset) = slots.next(|size| {
+                assert_eq!(size, PATCH_CHUNK);
+                taken += 1;
+                Ok(taken)
+            }).unwrap();
+            assert_eq!((i, c, offset), (0, 1, n * 104));
+        }
+        let (i, &c, offset) = slots.next(|_| Ok(7)).unwrap();
+        assert_eq!((i, c, offset), (1, 7, 0));
+        assert_eq!(slots.into_chunks(), vec![(PATCH_CHUNK, 1), (PATCH_CHUNK, 7)]);
+    }
+
+    #[test]
+    fn a_failed_patch_chunk_leaves_the_slots_unchanged() {
+        let mut slots: PatchSlots<u32> = PatchSlots::new(256);
+        assert!(slots.next(|_| Err(Error::Backend("no memory".into()))).is_err());
+        let (i, &c, offset) = slots.next(|_| Ok(3)).unwrap();
+        assert_eq!((i, c, offset), (0, 3, 0));
     }
 }
