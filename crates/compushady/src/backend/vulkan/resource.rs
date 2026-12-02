@@ -110,6 +110,9 @@ impl HeapImpl for VulkanHeap {
     fn size(&self) -> u64 {
         self.size
     }
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.memory, label);
+    }
 }
 
 pub(crate) enum Kind {
@@ -691,6 +694,24 @@ impl Drop for VulkanResource {
 impl ResourceImpl for VulkanResource {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn set_label(&self, label: &str) {
+        let l = &self.logical;
+        match self.kind {
+            Kind::Buffer { buffer, view } => {
+                l.name(buffer, label);
+                l.name(view, label);
+            }
+            Kind::Image { image, view, .. } => {
+                // A view shares its texture's image: naming it would rename the texture.
+                if self.view_of.is_none() {
+                    l.name(image, label);
+                }
+                l.name(view, label);
+                l.name(self.level0, label);
+            }
+        }
+        l.name(self.owned_memory, label);
     }
     fn info(&self) -> &ResourceInfo {
         &self.info

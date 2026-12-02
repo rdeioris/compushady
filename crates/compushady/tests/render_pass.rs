@@ -9,7 +9,7 @@ fn list_devices() -> Vec<Device> {
     BackendKind::available()
         .into_iter()
         .filter(|b| only.is_none_or(|o| o == *b))
-        .filter_map(|b| if debug { Device::pick_best(Device::discover_with(b, BackendOptions { debug: true }).ok()?).ok() } else { Device::best(b).ok() })
+        .filter_map(|b| if debug { Device::pick_best(Device::discover_with(b, BackendOptions { debug: true, ..Default::default() }).ok()?).ok() } else { Device::best(b).ok() })
         .filter(|d| d.create_command_list().is_ok())
         .collect()
 }

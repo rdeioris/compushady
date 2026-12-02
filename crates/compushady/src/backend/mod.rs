@@ -100,6 +100,12 @@ impl BackendKind {
 pub struct BackendOptions {
     /// Enable validation layers / debug messages.
     pub debug: bool,
+    /// Record breadcrumbs for device-lost reports (spec §6). Off by default;
+    /// `COMPUSHADY_BREADCRUMBS=1` also enables it. On D3D12 it turns DRED on for the process,
+    /// for devices whose logical device opens afterwards. D3D12 devices are singletons per
+    /// adapter: while another device on the same adapter is alive in the process, a new one is
+    /// that device, without DRED.
+    pub breadcrumbs: bool,
 }
 
 pub trait DeviceImpl: Send + Sync {
@@ -170,6 +176,19 @@ pub trait DeviceImpl: Send + Sync {
     }
     /// A command list recording work to submit as one unit.
     fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>>;
+    /// `count` timestamp slots (the core checks `count > 0` and `Capabilities::timestamps`).
+    fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
+        Err(crate::Error::Unsupported(format!("timestamps on the {} backend", self.backend().name())))
+    }
+    /// `resolve_timestamps` writes its destination only after the list's work (Metal): the core
+    /// refuses the destination later in the same list.
+    fn resolves_at_submit(&self) -> bool {
+        false
+    }
+    /// Nanoseconds per timestamp tick (0 without timestamps).
+    fn timestamp_period_ns(&self) -> f64 {
+        0.0
+    }
     /// New textures need GPU work (an `Op::InitTexture` in a command list) before first use.
     fn needs_texture_init(&self) -> bool {
         false
@@ -192,6 +211,47 @@ pub trait DeviceImpl: Send + Sync {
     fn framebuffer_count(&self) -> usize {
         0
     }
+    /// A Vulkan portability implementation (VK_KHR_portability_subset, as MoltenVK) (tests;
+    /// false elsewhere).
+    fn portability(&self) -> bool {
+        false
+    }
+    /// Why the device is lost, if a cheap query can tell (readbacks ask it): D3D12's removed
+    /// reason, a failing Vulkan timeline query, wgpu's lost callback.
+    fn lost_reason(&self) -> Option<String> {
+        None
+    }
+    /// Read the backend's breadcrumbs and fault information (called at the first detection of a
+    /// loss, with breadcrumbs on, and by `Device::debug_breadcrumb_report`). It runs while the
+    /// loss is being set: it must not call into the core.
+    fn lost_info(&self) -> LostInfo {
+        LostInfo::default()
+    }
+    /// Which breadcrumbs the device records: "dred", "amd-buffer-marker", "nv-checkpoints",
+    /// "metal-encoder-status" or "none" (tests).
+    fn breadcrumb_kind(&self) -> &'static str {
+        "none"
+    }
+}
+
+/// What a backend can tell about a loss, with breadcrumbs (spec §6.2).
+#[derive(Debug, Default, Clone)]
+pub struct LostInfo {
+    /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal).
+    pub list: Option<u64>,
+    /// The backend read the groups itself (D3D12 DRED): list label, open groups, last completed.
+    pub groups: Option<(String, Vec<String>, Option<String>)>,
+    /// Group event numbers the GPU reached: the stack is read at the one belonging to the
+    /// faulting list (Vulkan markers, Metal's faulted encoder).
+    pub open_at: Vec<u32>,
+    /// Group event numbers known completed (the same as `open_at` on Vulkan).
+    pub completed_at: Vec<u32>,
+    /// A faulting GPU virtual address.
+    pub fault_address: Option<u64>,
+    /// Names of resources at or near `fault_address`.
+    pub fault_resources: Vec<String>,
+    /// Backend-specific text for `DeviceLostReport::details`.
+    pub details: String,
 }
 
 /// A frozen set of bindings of one pipeline (a descriptor set / table / argument list version).
@@ -353,6 +413,66 @@ pub trait CommandListImpl: Send {
     fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: crate::tracker::Sub, _from: crate::tracker::State) -> Result<()> {
         Ok(())
     }
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&mut self, _label: &str) {}
+    /// The core's id of this list, for `LostInfo::list` (Metal keeps it; others ignore it).
+    fn set_list_id(&mut self, _id: u64) {}
+    /// The name the backend's current list has, where the API can read it back (tests; `None`
+    /// elsewhere).
+    fn debug_native_label(&self) -> Option<String> {
+        None
+    }
+    /// Record a deliberate validation error on `r` (tests; Vulkan only): the list is never
+    /// submitted afterwards.
+    fn debug_validation_error(&mut self, _r: &dyn ResourceImpl) -> Result<()> {
+        Err(crate::Error::Unsupported("debug_validation_error on this backend".into()))
+    }
+    /// Open or close a debug group, or insert a marker (no-op where the API has none). The
+    /// core checks the nesting; `seq` is the event's device-wide number.
+    fn debug_group(&mut self, _cmd: GroupCmd<'_>) -> Result<()> {
+        Ok(())
+    }
+    /// Checks before `write_timestamp` that record nothing (Metal: room in its sample pool): an
+    /// error leaves the list usable.
+    fn prepare_timestamp(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Write a timestamp into slot `index` of `q` (outside a render pass; the core checks the
+    /// index).
+    fn write_timestamp(&mut self, _q: &dyn TimestampsImpl, _index: u32) -> Result<()> {
+        Err(crate::Error::Unsupported("timestamps on this backend".into()))
+    }
+    /// Write each run's slots of `q` into buffer `dst` at the run's offset, 8 bytes per slot:
+    /// the resolved ticks for written runs, zeros for the others (Q2). `dst` is in the copy
+    /// destination state; the core checked the range and the buffer.
+    fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
+        Err(crate::Error::Unsupported("timestamps on this backend".into()))
+    }
+    /// Metal encoders opened so far (tests); 0 elsewhere.
+    fn debug_encoder_count(&self) -> usize {
+        0
+    }
+}
+
+/// A backend's timestamp slots.
+pub trait TimestampsImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Slots of one resolve that are all written or all not, and where they go in the destination
+/// buffer (8 bytes per slot from `offset`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimestampRun {
+    pub slots: std::ops::Range<u32>,
+    pub written: bool,
+    pub offset: u64,
+}
+
+/// A debug group event for the backend (names already cut to 64 bytes).
+pub enum GroupCmd<'a> {
+    Push { name: &'a str, seq: u32 },
+    Pop { seq: u32 },
+    Marker { name: &'a str, seq: u32 },
 }
 
 /// Geometry of a bottom level acceleration structure build (buffers in GPU memory). Formats and
@@ -542,16 +662,26 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn can_be_target(&self) -> bool {
         false
     }
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
+    /// The name the backend stored, where the API can read it back (tests; `None` elsewhere).
+    fn debug_native_label(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait HeapImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn heap_type(&self) -> HeapType;
     fn size(&self) -> u64;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub trait SamplerImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub struct ComputeDescImpl<'a> {
@@ -575,6 +705,8 @@ pub trait DescriptorHeapImpl: Any + Send + Sync {
     fn write(&self, index: u32, class: BindingClass, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
     /// Write `sampler` at sampler index `index`.
     fn write_sampler(&self, index: u32, sampler: &Arc<dyn SamplerImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub struct RayTracerDescImpl<'a> {
@@ -592,12 +724,16 @@ pub trait RayTracerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 pub trait ComputeImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 /// Targets and state of a graphics pipeline (validated by the core: same-size 2D textures,
@@ -638,6 +774,8 @@ pub trait RasterizerImpl: Any + Send + Sync {
     /// Freeze the current bindings: later `bind` calls copy them first (copy on write).
     fn snapshot(&self) -> RecordedBindings;
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 /// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.

@@ -91,25 +91,34 @@ pub struct DescriptorHeap {
     pub(crate) inner: Arc<dyn DescriptorHeapImpl>,
     state: Arc<Mutex<State>>,
     desc: DescriptorHeapDesc,
+    /// The device's lost state: writes fail once it is lost.
+    lost: Arc<crate::lost::Lost>,
 }
 
 impl Device {
     /// A descriptor heap for bindless pipelines (D3D12 and Vulkan; Shader Model 6.6 HLSL).
     pub fn create_descriptor_heap(&self, desc: DescriptorHeapDesc) -> Result<DescriptorHeap> {
+        self.alive()?;
         if desc.resources == 0 {
             return Err(Error::Value("a DescriptorHeap needs at least one resource descriptor".into()));
         }
-        let inner = self.inner.create_descriptor_heap(desc.resources, desc.samplers)?;
-        Ok(DescriptorHeap { inner, state: Arc::default(), desc })
+        let inner = self.observe(self.inner.create_descriptor_heap(desc.resources, desc.samplers))?;
+        Ok(DescriptorHeap { inner, state: Arc::default(), desc, lost: self.lost.clone() })
     }
 }
 
 impl DescriptorHeap {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     pub fn desc(&self) -> DescriptorHeapDesc {
         self.desc
     }
 
     fn add(&self, class: BindingClass, r: &Resource) -> Result<u32> {
+        self.lost.check()?;
         crate::view::check_bindable(class, r)?;
         let mut state = self.state.lock().unwrap();
         let index = state.resources.allocate(self.desc.resources, "resource")?;
@@ -136,6 +145,7 @@ impl DescriptorHeap {
 
     /// Register a sampler: its index for `SamplerDescriptorHeap[index]`.
     pub fn add_sampler(&self, s: &Sampler) -> Result<u32> {
+        self.lost.check()?;
         let mut state = self.state.lock().unwrap();
         let index = state.samplers.allocate(self.desc.samplers, "sampler")?;
         if let Err(e) = self.inner.write_sampler(index, &s.inner) {
@@ -150,12 +160,13 @@ impl DescriptorHeap {
     fn quiesce(&self) -> Result<()> {
         let last = self.state.lock().unwrap().last.clone();
         match last {
-            Some(f) if !f.is_done() => f.wait(),
+            Some(f) if !f.is_done() => self.lost.observe(f.wait()),
             _ => Ok(()),
         }
     }
 
     fn set(&self, index: u32, class: BindingClass, r: &Resource) -> Result<()> {
+        self.lost.check()?;
         crate::view::check_bindable(class, r)?;
         if !self.state.lock().unwrap().resources.held.contains_key(&index) {
             return Err(Error::Value(format!("resource index {index} is not in use in this DescriptorHeap")));
@@ -179,6 +190,7 @@ impl DescriptorHeap {
 
     /// Replace the sampler at `index` (waits for queued work using the heap first).
     pub fn set_sampler(&self, index: u32, s: &Sampler) -> Result<()> {
+        self.lost.check()?;
         if !self.state.lock().unwrap().samplers.held.contains_key(&index) {
             return Err(Error::Value(format!("sampler index {index} is not in use in this DescriptorHeap")));
         }
@@ -191,6 +203,7 @@ impl DescriptorHeap {
     /// Release resource `index`: it (and the resource) stay reserved until the work queued so
     /// far with the heap has completed, then the index is reused by later `add_*` calls.
     pub fn remove(&self, index: u32) -> Result<()> {
+        self.lost.check()?;
         let mut state = self.state.lock().unwrap();
         let held = state.resources.held.remove(&index).ok_or_else(|| Error::Value(format!("resource index {index} is not in use")))?;
         let last = state.last.clone();
@@ -200,6 +213,7 @@ impl DescriptorHeap {
 
     /// Release sampler `index` (deferred like [`remove`](Self::remove)).
     pub fn remove_sampler(&self, index: u32) -> Result<()> {
+        self.lost.check()?;
         let mut state = self.state.lock().unwrap();
         let held = state.samplers.held.remove(&index).ok_or_else(|| Error::Value(format!("sampler index {index} is not in use")))?;
         let last = state.last.clone();

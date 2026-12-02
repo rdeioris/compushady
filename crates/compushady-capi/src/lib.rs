@@ -41,6 +41,7 @@ pub const COMPUSHADY_ERROR_BACKEND: i32 = 9;
 pub const COMPUSHADY_ERROR_UNKNOWN_BACKEND: i32 = 10;
 pub const COMPUSHADY_ERROR_COMPILER: i32 = 11;
 pub const COMPUSHADY_ERROR_SHADER: i32 = 12;
+pub const COMPUSHADY_ERROR_DEVICE_LOST: i32 = 13;
 
 pub const COMPUSHADY_SEVERITY_ERROR: u32 = 0;
 pub const COMPUSHADY_SEVERITY_WARNING: u32 = 1;
@@ -84,6 +85,7 @@ fn fail(e: cs::Error) -> i32 {
         cs::Error::UnknownBackend(_) => COMPUSHADY_ERROR_UNKNOWN_BACKEND,
         cs::Error::Compiler(_) => COMPUSHADY_ERROR_COMPILER,
         cs::Error::Shader { .. } => COMPUSHADY_ERROR_SHADER,
+        cs::Error::DeviceLost { .. } => COMPUSHADY_ERROR_DEVICE_LOST,
     };
     let code = set_error(code, e.to_string());
     if let cs::Error::Shader { diagnostics, .. } = &e {
@@ -277,7 +279,7 @@ pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, d
         let kind = BackendKind::from_name(name)
             .filter(|k| BackendKind::available().contains(k))
             .ok_or_else(|| set_error(COMPUSHADY_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
-        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0 }).check()?;
+        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0, ..Default::default() }).check()?;
         unsafe { out(list, CompushadyDeviceList(devices)) }
     })
 }

@@ -1,0 +1,173 @@
+//! Labels (spec 2026-11-28-timestamps-debugging-design §4, §8 test 4).
+mod debug_common;
+
+use compushady::*;
+use debug_common::*;
+
+#[test]
+fn label_returns_what_set_label_stored() {
+    for device in devices() {
+        let b = device.create_buffer(BufferDesc { size: 64, ..Default::default() }).unwrap();
+        assert_eq!(b.label(), None);
+        b.set_label("shadow cascades");
+        assert_eq!(b.label().as_deref(), Some("shadow cascades"), "{:?}", device.backend());
+        // Clones share the label; a later call replaces it.
+        let clone = b.clone();
+        clone.set_label("cascades v2");
+        assert_eq!(b.label().as_deref(), Some("cascades v2"));
+        let t = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        t.set_label("albedo");
+        assert_eq!(t.label().as_deref(), Some("albedo"));
+        // The backend's own name, where it can be read back (D3D12 private data, Metal `label`).
+        if matches!(device.backend(), BackendKind::D3D12 | BackendKind::Metal) {
+            assert_eq!(b.debug_native_label().as_deref(), Some("cascades v2"), "{:?}", device.backend());
+            assert_eq!(t.debug_native_label().as_deref(), Some("albedo"));
+        }
+        // Pipelines, samplers, heaps and lists take labels on every backend.
+        device.create_sampler(SamplerDesc::default()).unwrap().set_label("linear clamp");
+        let mut list = device.create_command_list().unwrap();
+        list.set_label("frame 1");
+        assert_eq!(list.label(), "frame 1");
+        device.submit(list).unwrap().wait().unwrap();
+        clean(&device);
+    }
+}
+
+/// The native naming paths of the other objects run cleanly (validation layers check the
+/// handles and their types): a view, a pipeline, a heap and a descriptor heap.
+#[test]
+fn every_object_takes_a_label() {
+    for device in devices() {
+        let t = device.create_texture(TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM)).unwrap();
+        t.set_label("albedo");
+        let view = t.mip_view(0).unwrap();
+        assert_eq!(view.label(), None, "{:?}: a view has its own label", device.backend());
+        view.set_label("albedo mip 0");
+        assert_eq!(view.label().as_deref(), Some("albedo mip 0"));
+        assert_eq!(t.label().as_deref(), Some("albedo"));
+        // Naming a view leaves its texture's native name alone (D3D12 views share the resource,
+        // so they have no name of their own; Metal views are textures of their own).
+        match device.backend() {
+            BackendKind::D3D12 => {
+                assert_eq!(t.debug_native_label().as_deref(), Some("albedo"));
+                assert_eq!(view.debug_native_label(), None);
+            }
+            BackendKind::Metal => {
+                assert_eq!(t.debug_native_label().as_deref(), Some("albedo"));
+                assert_eq!(view.debug_native_label().as_deref(), Some("albedo mip 0"));
+            }
+            _ => {}
+        }
+        if device.capabilities().heaps {
+            device.create_heap(HeapType::Default, 1 << 16).unwrap().set_label("placed resources");
+        }
+        match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 1 }) {
+            Ok(heap) => heap.set_label("bindless table"),
+            Err(e) => println!("skipped: {:?}: descriptor heap ({e})", device.backend()),
+        }
+        if let Some((c, _data)) = long_compute(&device, 1) {
+            c.set_label("long loop");
+            let mut list = device.create_command_list().unwrap();
+            list.set_label("one dispatch");
+            list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn vulkan_validation_messages_name_the_label() {
+    for device in devices() {
+        if device.backend() != BackendKind::Vulkan || std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() != Ok("1") {
+            println!("skipped: {:?} (Vulkan with COMPUSHADY_TEST_DEBUG=1 only)", device.backend());
+            continue;
+        }
+        let b = device.create_buffer(BufferDesc { size: 64, ..Default::default() }).unwrap();
+        b.set_label("deliberately misused");
+        let _ = device.debug_messages();
+        let mut list = device.create_command_list().unwrap();
+        list.debug_validation_error(&b).unwrap();
+        let messages = device.debug_messages();
+        if messages.is_empty() {
+            println!("skipped: Vulkan: no validation layer reported the misuse (is one installed?)");
+            continue;
+        }
+        assert!(
+            messages.iter().any(|m| m.contains("VUID-vkCmdFillBuffer-dstOffset-00025") && m.contains("deliberately misused")),
+            "{messages:#?}"
+        );
+    }
+}
+
+/// A list from the pool keeps no name of an earlier labelled list (review I-1): D3D12 reads the
+/// recycled list's name back, Vulkan checks that a validation message on it does not name it.
+#[test]
+fn recycled_lists_lose_their_label() {
+    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() == Ok("1");
+    for device in devices() {
+        let mut list = device.create_command_list().unwrap();
+        list.set_label("stale frame");
+        device.submit(list).unwrap().wait().unwrap();
+        match device.backend() {
+            BackendKind::D3D12 => {
+                let list = device.create_command_list().unwrap();
+                assert_eq!(list.debug_native_label().unwrap_or_default(), "", "the recycled list kept its name");
+            }
+            BackendKind::Vulkan if debug => {
+                let b = device.create_buffer(BufferDesc { size: 64, ..Default::default() }).unwrap();
+                let _ = device.debug_messages();
+                let mut list = device.create_command_list().unwrap();
+                list.debug_validation_error(&b).unwrap();
+                let messages = device.debug_messages();
+                if messages.is_empty() {
+                    println!("skipped: Vulkan: no validation layer reported the misuse (is one installed?)");
+                    continue;
+                }
+                assert!(messages.iter().any(|m| m.contains("VUID-vkCmdFillBuffer-dstOffset-00025")), "{messages:#?}");
+                assert!(!messages.iter().any(|m| m.contains("stale frame")), "the recycled list kept its name: {messages:#?}");
+            }
+            b => println!("skipped: {b:?} (D3D12, or Vulkan with COMPUSHADY_TEST_DEBUG=1, only)"),
+        }
+    }
+}
+
+const RT_LIBRARY: &str = r#"
+RWStructuredBuffer<uint> result : register(u0);
+struct Payload { float value; };
+[shader("raygeneration")] void raygen() { result[DispatchRaysIndex().x] = 1; }
+[shader("miss")] void miss(inout Payload p) { p.value = 0; }
+"#;
+
+/// Acceleration structures and ray tracing pipelines take labels cleanly (review M-4): their
+/// own native objects are named (the AS handle and storage, the state object or pipeline and
+/// its shader table).
+#[test]
+fn ray_tracing_objects_take_a_label() {
+    if !shaders::dxc::available() {
+        println!("skipped: DXC not available");
+        return;
+    }
+    for device in devices() {
+        let caps = device.capabilities();
+        if !caps.raytracing {
+            println!("skipped: {:?} has no ray tracing", device.backend());
+            continue;
+        }
+        let tri = gpu_buffer(&device, &bytes(&[0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]), 0);
+        let blas = device.create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }]).unwrap();
+        blas.set_label("unit triangle");
+        let tlas = device.create_tlas(1).unwrap();
+        tlas.resource().set_label("scene");
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        if caps.raytracing_pipeline {
+            let out = device.create_buffer(BufferDesc { size: 4, stride: 4, ..Default::default() }).unwrap();
+            let rt = device.create_raytracer(&shaders::hlsl(RT_LIBRARY, "", "lib_6_3"), RayTracerDesc { miss: &["miss"], uav: &[&out], ..Default::default() }).unwrap();
+            rt.set_label("primary rays");
+            rt.dispatch_rays(1, 1, 1, &[]).unwrap();
+        } else {
+            println!("skipped: {:?} has no ray tracing pipelines", device.backend());
+        }
+        clean(&device);
+    }
+}

@@ -32,6 +32,8 @@ pub(crate) struct Instance {
     debug: bool,
     /// VK_KHR_surface and at least one platform surface extension are enabled.
     pub surfaces: bool,
+    /// VK_EXT_debug_utils is enabled (whenever the loader offers it): objects get names.
+    pub debug_utils: bool,
 }
 
 static DEBUG_MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -53,6 +55,22 @@ unsafe extern "system" fn debug_callback(
                 if !msg.contains(&*id) {
                     msg = format!("[ {id} ] {msg}");
                 }
+            }
+            // The names of the objects and the command buffer labels the layer passes (Q13).
+            let names = |count: u32, objects: *const vk::DebugUtilsObjectNameInfoEXT<'_>| -> Vec<String> {
+                if objects.is_null() {
+                    return Vec::new();
+                }
+                std::slice::from_raw_parts(objects, count as usize).iter().filter(|o| !o.p_object_name.is_null()).map(|o| CStr::from_ptr(o.p_object_name).to_string_lossy().into_owned()).collect()
+            };
+            let objects: Vec<String> = names((*data).object_count, (*data).p_objects).into_iter().filter(|n| !msg.contains(n.as_str())).collect();
+            if !objects.is_empty() {
+                msg = format!("{msg} [objects: {}]", objects.join(", "));
+            }
+            if (*data).cmd_buf_label_count > 0 && !(*data).p_cmd_buf_labels.is_null() {
+                let labels: Vec<String> = std::slice::from_raw_parts((*data).p_cmd_buf_labels, (*data).cmd_buf_label_count as usize).iter().filter(|l| !l.p_label_name.is_null()).map(|l| CStr::from_ptr(l.p_label_name).to_string_lossy().into_owned()).collect();
+                // The layer lists the innermost label first.
+                msg = format!("{msg} [groups: {}]", labels.into_iter().rev().collect::<Vec<_>>().join(" > "));
             }
             DEBUG_MESSAGES.lock().unwrap().push(msg);
         }
@@ -109,10 +127,10 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
         let available_ext = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
         let has = |name: &CStr| available_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
         let mut extensions = Vec::new();
-        let mut debug_utils = false;
-        if debug && has(ash::ext::debug_utils::NAME) {
+        // Object names work without validation too (capture tools read them).
+        let debug_utils = has(ash::ext::debug_utils::NAME);
+        if debug_utils {
             extensions.push(ash::ext::debug_utils::NAME.as_ptr());
-            debug_utils = true;
         }
         let mut flags = vk::InstanceCreateFlags::empty();
         if has(ash::khr::portability_enumeration::NAME) {
@@ -155,7 +173,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             .enabled_extension_names(&extensions)
             .flags(flags);
         let instance = entry.create_instance(&info, None).map_err(|e| format!("unable to create vulkan instance: {e}"))?;
-        if debug_utils {
+        if debug && debug_utils {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
             let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
@@ -168,7 +186,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             // Failure only means no messages are collected.
             let _ = loader.create_debug_utils_messenger(&info, None);
         }
-        Ok(Instance { entry, instance, debug, surfaces })
+        Ok(Instance { entry, instance, debug, surfaces, debug_utils })
     }
 }
 
@@ -266,12 +284,25 @@ pub(crate) struct Logical {
     /// without them (`shaders::check_spirv_16bit_features`).
     pub push_constant16: bool,
     pub input_output16: bool,
+    /// Timestamps on the queue (timestampComputeAndGraphics and timestampValidBits > 0, not on
+    /// portability implementations).
+    pub timestamps: bool,
+    /// A portability implementation (VK_KHR_portability_subset, as MoltenVK).
+    pub portability: bool,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
     /// Without dynamic rendering: render passes (they live as long as the device) and
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
     pub(crate) framebuffers: Mutex<HashMap<render_pass::FramebufferKey, vk::Framebuffer>>,
+    /// Object names (VK_EXT_debug_utils, when the instance has it).
+    pub debug_utils: Option<ash::ext::debug_utils::Device>,
+    /// Held by every `name` call: vkSetDebugUtilsObjectNameEXT needs the named handle
+    /// externally synchronized, and labels may be set from several threads (review M-8).
+    name_lock: Mutex<()>,
+    /// A command list was labelled: recycled lists get their names cleared (programs that
+    /// never label pay nothing).
+    pub(crate) names_used: std::sync::atomic::AtomicBool,
 }
 
 pub struct VulkanDevice {
@@ -487,6 +518,10 @@ impl VulkanDevice {
                 .or_else(|| families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
                 .ok_or("no compute queue")? as u32;
             let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+            // Not on portability implementations: MoltenVK's timestamps on Apple GPUs are not GPU
+            // times (a ~2 ms dispatch measured 0.0016 ms, and slots written earlier in a list
+            // resolved to 0). Mac users get real timestamps from the Metal backend.
+            let timestamps = !portability && i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
 
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -673,6 +708,7 @@ impl VulkanDevice {
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             let dynamic_rendering = dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
+            let debug_utils = self.instance.debug_utils.then(|| ash::ext::debug_utils::Device::new(i, &device));
             Ok(Logical {
                 device,
                 instance: self.instance.clone(),
@@ -704,11 +740,16 @@ impl VulkanDevice {
                 mesh,
                 dynamic_rendering,
                 shader_16bit,
+                timestamps,
+                portability,
                 push_constant16,
                 input_output16,
                 name: self.info.name.clone(),
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
+                debug_utils,
+                name_lock: Mutex::new(()),
+                names_used: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -718,6 +759,30 @@ impl VulkanDevice {
 pub(crate) type Prefix<'a> = &'a mut dyn FnMut(&ash::Device, vk::CommandBuffer);
 
 impl Logical {
+    /// vkSetDebugUtilsObjectNameEXT (no-op without VK_EXT_debug_utils).
+    pub(crate) fn name<H: vk::Handle + Copy>(&self, handle: H, label: &str) {
+        let Some(du) = self.debug_utils.as_ref() else { return };
+        if handle.as_raw() == 0 {
+            return;
+        }
+        let name = std::ffi::CString::new(label.replace('\0', " ")).unwrap_or_default();
+        self.set_name(du, handle, vk::DebugUtilsObjectNameInfoEXT::default().object_name(&name));
+    }
+
+    /// Remove the name of `handle` (a null name; no-op without VK_EXT_debug_utils).
+    pub(crate) fn clear_name<H: vk::Handle + Copy>(&self, handle: H) {
+        let Some(du) = self.debug_utils.as_ref() else { return };
+        if handle.as_raw() == 0 {
+            return;
+        }
+        self.set_name(du, handle, vk::DebugUtilsObjectNameInfoEXT::default());
+    }
+
+    fn set_name<H: vk::Handle>(&self, du: &ash::ext::debug_utils::Device, handle: H, info: vk::DebugUtilsObjectNameInfoEXT<'_>) {
+        let _guard = self.name_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = unsafe { du.set_debug_utils_object_name(&info.object_handle(handle)) };
+    }
+
     /// Record with `f`, submit and wait (the KMS present path; everything else goes through
     /// command lists).
     #[cfg_attr(not(all(feature = "kms", target_os = "linux")), allow(dead_code))]
@@ -733,7 +798,7 @@ impl Logical {
             Self::record(d, *cmd, f)?;
             let cmds = [*cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            d.queue_submit(self.queue, &submit, self.fence).map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))?;
+            d.queue_submit(self.queue, &submit, self.fence).map_err(submit_err)?;
             d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
             d.reset_fences(&[self.fence]).map_err(vkerr)?;
         }
@@ -850,7 +915,7 @@ impl Logical {
             .push_next(&mut timeline_info)];
         if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
             inflight.free.push(cmd);
-            return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
+            return Err(submit_err(e));
         }
         inflight.value = value;
         inflight.sparse_wait = None;
@@ -887,6 +952,11 @@ impl Logical {
                 if let Err(e) = unsafe { d.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) } {
                     self.release_list(p);
                     return Err(vkerr(e));
+                }
+                // A labelled list may have used the pool: its names would mislabel this one.
+                if self.names_used.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.clear_name(p.cmd);
+                    self.clear_name(p.prefix);
                 }
                 p
             }
@@ -946,7 +1016,7 @@ impl Logical {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let r = unsafe {
                 d.queue_submit(self.queue, &submit, self.fence)
-                    .map_err(|e| Error::Backend(format!("unable to submit to Queue: {e}")))
+                    .map_err(submit_err)
                     .and_then(|_| d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr))
                     .and_then(|_| d.reset_fences(&[self.fence]).map_err(vkerr))
             };
@@ -968,7 +1038,7 @@ impl Logical {
             .push_next(&mut timeline_info)];
         if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
             inflight.lists_free.push(list);
-            return Err(Error::Backend(format!("unable to submit to Queue: {e}")));
+            return Err(submit_err(e));
         }
         inflight.value = value;
         inflight.sparse_wait = None;
@@ -1051,7 +1121,7 @@ impl Logical {
         let semaphores = [t];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(|e| Error::Backend(format!("waiting for the GPU: {e}")))
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(lost_or("waiting for the GPU"))
     }
 
     /// vkQueueWaitIdle with the queue's external synchronization.
@@ -1090,6 +1160,25 @@ impl Logical {
             }
         }
         out
+    }
+}
+
+/// A timestamp query pool.
+pub(crate) struct VulkanTimestamps {
+    logical: Arc<Logical>,
+    pub(crate) pool: vk::QueryPool,
+}
+
+impl Drop for VulkanTimestamps {
+    fn drop(&mut self) {
+        // Lists and fences keep this object alive until their work is done.
+        unsafe { self.logical.device.destroy_query_pool(self.pool, None) };
+    }
+}
+
+impl super::TimestampsImpl for VulkanTimestamps {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
@@ -1155,7 +1244,20 @@ unsafe fn host_barrier(d: &ash::Device, cmd: vk::CommandBuffer) {
 }
 
 pub(crate) fn vkerr(e: vk::Result) -> Error {
+    if e == vk::Result::ERROR_DEVICE_LOST {
+        return Error::DeviceLost { reason: "VK_ERROR_DEVICE_LOST".into(), report: None };
+    }
     Error::Backend(format!("vulkan error: {e}"))
+}
+
+/// A failed call: the loss on `ERROR_DEVICE_LOST`, else a backend error naming what failed.
+pub(crate) fn lost_or(what: &str) -> impl FnOnce(vk::Result) -> Error + '_ {
+    move |e| if e == vk::Result::ERROR_DEVICE_LOST { vkerr(e) } else { Error::Backend(format!("{what}: {e}")) }
+}
+
+/// A failed vkQueueSubmit: the loss, or a backend error.
+fn submit_err(e: vk::Result) -> Error {
+    lost_or("unable to submit to Queue")(e)
 }
 
 impl Drop for Logical {
@@ -1213,6 +1315,7 @@ impl DeviceImpl for VulkanDevice {
             // Every supported feature is enabled at device creation, dualSrcBlend included.
             dual_source_blending: l.as_ref().is_some_and(|l| l.features.dual_src_blend != 0),
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
+            timestamps: l.as_ref().is_some_and(|l| l.timestamps),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -1236,6 +1339,19 @@ impl DeviceImpl for VulkanDevice {
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?)?))
     }
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
+        let logical = self.logical()?;
+        let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(count);
+        let pool = unsafe { logical.device.create_query_pool(&info, None) }.map_err(lost_or("unable to create a timestamp query pool"))?;
+        Ok(Arc::new(VulkanTimestamps { logical, pool }))
+    }
+    /// Read fresh on every call: MoltenVK updates `timestampPeriod` at run time.
+    fn timestamp_period_ns(&self) -> f64 {
+        if !self.logical().is_ok_and(|l| l.timestamps) {
+            return 0.0;
+        }
+        unsafe { self.instance.instance.get_physical_device_properties(self.physical) }.limits.timestamp_period as f64
+    }
     /// Images start UNDEFINED and live in GENERAL.
     fn needs_texture_init(&self) -> bool {
         true
@@ -1252,10 +1368,21 @@ impl DeviceImpl for VulkanDevice {
     fn render_pass_fallback(&self) -> Option<Arc<dyn super::DeviceImpl>> {
         Some(Arc::new(VulkanDevice { instance: self.instance.clone(), physical: self.physical, info: self.info.clone(), logical: OnceLock::new(), no_dynamic_rendering: true }))
     }
+    fn portability(&self) -> bool {
+        self.logical().is_ok_and(|l| l.portability)
+    }
     fn framebuffer_count(&self) -> usize {
         match self.logical.get() {
             Some(Ok(l)) => l.framebuffers.lock().unwrap().len(),
             _ => 0,
+        }
+    }
+    fn lost_reason(&self) -> Option<String> {
+        let Some(Ok(l)) = self.logical.get() else { return None };
+        let t = l.timeline?;
+        match unsafe { l.device.get_semaphore_counter_value(t) } {
+            Err(vk::Result::ERROR_DEVICE_LOST) => Some("VK_ERROR_DEVICE_LOST".into()),
+            _ => None,
         }
     }
     fn create_compute(&self, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
@@ -1360,5 +1487,31 @@ impl DeviceImpl for VulkanDevice {
             return Vec::new();
         }
         std::mem::take(&mut *DEBUG_MESSAGES.lock().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The callback appends the object names the layer passed but did not print, and the
+    /// command buffer labels outermost first (Q13, review M-2).
+    #[test]
+    fn the_callback_appends_names_and_groups() {
+        let objects = [
+            vk::DebugUtilsObjectNameInfoEXT::default().object_name(c"shadow cascades"),
+            vk::DebugUtilsObjectNameInfoEXT::default().object_name(c"printed"),
+            vk::DebugUtilsObjectNameInfoEXT::default(),
+        ];
+        let labels = [vk::DebugUtilsLabelEXT::default().label_name(c"shadows"), vk::DebugUtilsLabelEXT::default().label_name(c"frame")];
+        let data = vk::DebugUtilsMessengerCallbackDataEXT::default().message(c"callback unit test: printed").objects(&objects).cmd_buf_labels(&labels);
+        let severity = vk::DebugUtilsMessageSeverityFlagsEXT::ERROR;
+        unsafe { debug_callback(severity, vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION, &data, std::ptr::null_mut()) };
+        let message = {
+            let mut messages = DEBUG_MESSAGES.lock().unwrap();
+            let i = messages.iter().position(|m| m.starts_with("callback unit test")).expect("the callback stored the message");
+            messages.remove(i)
+        };
+        assert_eq!(message, "callback unit test: printed [objects: shadow cascades] [groups: frame > shadows]");
     }
 }

@@ -110,6 +110,8 @@ pub(crate) enum PassCommand {
     DrawIndexedIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
     DispatchMesh { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, groups: [u32; 3], push: Vec<u8> },
     DispatchMeshIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+    /// A debug group event, with its device-wide number.
+    Group { seq: u32, event: crate::groups::GroupEvent },
 }
 
 impl PassCommand {
@@ -143,6 +145,7 @@ impl PassCommand {
             Self::DispatchMeshIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
                 Op::DispatchMeshIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
             }
+            Self::Group { .. } => unreachable!("flush_pass sends groups to debug_group"),
         }
     }
 }

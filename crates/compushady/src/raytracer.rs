@@ -100,6 +100,7 @@ impl Device {
     /// A ray tracing pipeline from a shader library (HLSL `lib_6_3` or later; a
     /// [`Shader`](crate::Shader) compiled for this device, or a precompiled blob).
     pub fn create_raytracer(&self, library: &impl ShaderSource, desc: RayTracerDesc<'_>) -> Result<RayTracer> {
+        self.alive()?;
         if !self.capabilities().raytracing_pipeline {
             return Err(Error::Unsupported(format!("ray tracing pipelines on {}", self.info().name)));
         }
@@ -141,7 +142,7 @@ impl Device {
         } else {
             self.pipeline_blob(library)?
         };
-        let inner = self.inner.create_raytracer(&library, &desc_impl)?;
+        let inner = self.observe(self.inner.create_raytracer(&library, &desc_impl))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
         Ok(RayTracer { inner, push_size: desc.push_size, bindings: Bindings::new(bindings), _samplers: samplers, reflection: lists.reflection, heap: desc.heap.cloned(), device: self.clone() })
     }
@@ -162,6 +163,11 @@ impl Device {
 }
 
 impl RayTracer {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     pub(crate) fn check_push(&self, push: &[u8]) -> Result<()> {
         if push.len() as u32 > self.push_size || push.len() % 4 != 0 {
             return Err(Error::Value(format!("Invalid push buffer size ({}): must be a multiple of 4 and no more than {}", push.len(), self.push_size)));
@@ -206,6 +212,7 @@ impl RayTracer {
     }
 
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
+        self.device.alive()?;
         crate::view::check_bindable(class, r)?;
         if self.heap.is_some() {
             return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));

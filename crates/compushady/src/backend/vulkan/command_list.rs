@@ -12,7 +12,7 @@ use super::raytracing::{PendingBlases, PreparedBuild, RawBuffer, ScratchChunk, V
 use super::resource::{VulkanResource, aspect};
 use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, Stages, State, Sub, split};
 use crate::{Error, Result};
@@ -121,6 +121,10 @@ impl Drop for VulkanCommandList {
 
 fn pipeline(p: &dyn Any) -> Result<&VulkanCompute> {
     p.downcast_ref::<VulkanCompute>().ok_or_else(|| Error::Value("Expected a vulkan pipeline".into()))
+}
+
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<vk::QueryPool> {
+    Ok(q.as_any().downcast_ref::<super::VulkanTimestamps>().ok_or_else(|| Error::Value("Expected vulkan timestamps".into()))?.pool)
 }
 
 fn resource(r: &dyn ResourceImpl) -> Result<&VulkanResource> {
@@ -499,6 +503,74 @@ impl CommandListImpl for VulkanCommandList {
 
     fn debug_scratch_bytes(&self) -> u64 {
         self.accel_scratch.held()
+    }
+
+    fn set_label(&mut self, label: &str) {
+        if let Some(list) = &self.list {
+            self.logical.name(list.cmd, label);
+            self.logical.name(list.prefix, &format!("{label} (fix-ups)"));
+        }
+        self.logical.names_used.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn debug_validation_error(&mut self, r: &dyn ResourceImpl) -> Result<()> {
+        let buffer = resource(r)?.buffer().ok_or_else(|| Error::Value("debug_validation_error needs a buffer".into()))?;
+        let cmd = self.cmd()?;
+        // VUID-vkCmdFillBuffer-dstOffset-00025: the offset must be a multiple of 4. Never submitted.
+        unsafe { self.logical.device.cmd_fill_buffer(cmd, buffer, 1, 4, 0) };
+        Ok(())
+    }
+
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // After the builds recorded before it.
+        self.flush_builds()?;
+        let logical = self.logical.clone();
+        let Some(du) = logical.debug_utils.as_ref() else { return Ok(()) };
+        let cmdbuf = self.cmd()?;
+        let label = |name: &str| std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
+        unsafe {
+            match cmd {
+                GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+                GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
+                GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        self.flush_builds()?;
+        let pool = timestamps(q)?;
+        let cmd = self.cmd()?;
+        let d = &self.logical.device;
+        // Reset right before every write (Q3): the caller never resets, and the slot is
+        // available again for any later copy of the same queue (query commands run in
+        // submission order).
+        unsafe {
+            d.cmd_reset_query_pool(cmd, pool, index, 1);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, index);
+        }
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        self.flush_builds()?;
+        let pool = timestamps(q)?;
+        let buffer = resource(dst)?.buffer().ok_or_else(|| Error::Value("resolve_timestamps writes into a Buffer".into()))?;
+        let cmd = self.cmd()?;
+        let d = &self.logical.device;
+        for run in runs {
+            let n = run.slots.end - run.slots.start;
+            unsafe {
+                if run.written {
+                    d.cmd_copy_query_pool_results(cmd, pool, run.slots.start, n, buffer, run.offset, 8, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT);
+                } else {
+                    // Never a copy of a slot that may never become available (Q2).
+                    d.cmd_fill_buffer(cmd, buffer, run.offset, 8 * n as u64, 0);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(private_interfaces)]

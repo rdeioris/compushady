@@ -254,7 +254,7 @@ fn no_validation_messages() {
     }
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
     for kind in BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)) {
-        let Ok(found) = Device::discover_with(kind, BackendOptions { debug: true }) else { continue };
+        let Ok(found) = Device::discover_with(kind, BackendOptions { debug: true, ..Default::default() }) else { continue };
         let Some(device) = found.into_iter().find(|d| d.capabilities().mesh_shader) else { continue };
         let target = device.create_texture(TextureDesc::d2(32, 8, Format::R8G8B8A8_UNORM)).unwrap();
         let depth = device.create_texture(TextureDesc::d2(32, 8, Format::D32_FLOAT)).unwrap();

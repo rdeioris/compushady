@@ -46,9 +46,9 @@ use windows::core::{IUnknown, Interface};
 use super::compute::{Bound, D3d12BindingVersion, D3d12Compute};
 use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
-use super::{D3d12Fence, ListPair, Logical};
+use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, State, Sub, subresource};
@@ -180,6 +180,10 @@ pub(crate) struct D3d12CommandList {
     discards: Vec<(ID3D12Resource, u32)>,
     rtvs: TargetHeap,
     dsvs: TargetHeap,
+    /// What `set_label` stored: each new segment's list is named with it.
+    label: Option<String>,
+    /// The open debug groups, outermost first: each new segment's list begins them again.
+    groups: Vec<String>,
 }
 
 unsafe impl Send for D3d12CommandList {}
@@ -205,6 +209,8 @@ impl D3d12CommandList {
             discards: Vec::new(),
             rtvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16),
+            label: None,
+            groups: Vec::new(),
         })
     }
 
@@ -264,6 +270,13 @@ impl D3d12CommandList {
     /// Close the current segment and start another.
     fn split(&mut self) -> Result<()> {
         let next = self.logical.begin_list()?;
+        if let Some(label) = &self.label {
+            set_name(&next.1, label);
+        }
+        // Groups don't span lists (Q7): the closing segment ends the open ones, the next begins
+        // them again. A segment never ends inside a pass.
+        let closing = self.list()?;
+        carry_groups(&self.groups, || unsafe { closing.EndEvent() }, |name| begin_event(&next.1, name));
         let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         self.content = false;
@@ -484,6 +497,28 @@ impl D3d12CommandList {
     }
 }
 
+/// PIX-readable event text: metadata 0 is a plain UTF-16 string (WINPIX_EVENT_UNICODE_VERSION).
+/// An interior NUL becomes a space, as on Vulkan.
+fn wide(name: &str) -> Vec<u16> {
+    name.encode_utf16().map(|c| if c == 0 { u16::from(b' ') } else { c }).chain([0]).collect()
+}
+
+/// Carry the open `groups` (outermost first) across a segment boundary: `end` once per group on
+/// the closing list, then `begin` for each on the new one, outermost first.
+fn carry_groups(groups: &[String], mut end: impl FnMut(), mut begin: impl FnMut(&str)) {
+    for _ in groups {
+        end();
+    }
+    for name in groups {
+        begin(name);
+    }
+}
+
+fn begin_event(list: &ID3D12GraphicsCommandList, name: &str) {
+    let w = wide(name);
+    unsafe { list.BeginEvent(0, Some(w.as_ptr() as *const std::ffi::c_void), (w.len() * 2) as u32) };
+}
+
 impl Drop for D3d12CommandList {
     fn drop(&mut self) {
         // Dropped unsubmitted: nothing ran, the lists and the scratch go back to the pools (a
@@ -491,6 +526,10 @@ impl Drop for D3d12CommandList {
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.logical.give_back_scratch(chunks, 0);
         if let Some(list) = self.list.take() {
+            // Groups left open (the core refused the submit): closed before the list is reused.
+            for _ in &self.groups {
+                unsafe { list.1.EndEvent() };
+            }
             self.logical.release_list(list);
         }
         for segment in self.done.drain(..) {
@@ -624,6 +663,10 @@ fn discard(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource, sub: u32
 
 fn compute(p: &dyn Any) -> Result<&D3d12Compute> {
     p.downcast_ref::<D3d12Compute>().ok_or_else(|| Error::Value("Expected a d3d12 pipeline".into()))
+}
+
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::D3d12Timestamps> {
+    q.as_any().downcast_ref::<super::D3d12Timestamps>().ok_or_else(|| Error::Value("Expected d3d12 timestamps".into()))
 }
 
 fn resource(r: &dyn ResourceImpl) -> Result<&D3d12Resource> {
@@ -872,7 +915,7 @@ impl CommandListImpl for D3d12CommandList {
             batches.push((prefix, segment.list));
         }
         let mut executed = 0;
-        let submitted = self.logical.submit_segments(batches, &mut executed);
+        let submitted = self.logical.submit_segments(batches, self.label.as_deref(), &mut executed);
         // Stamped even if the signal failed after executing: the GPU may read the tables.
         if executed != 0 {
             for v in self.versions.drain(..) {
@@ -907,6 +950,68 @@ impl CommandListImpl for D3d12CommandList {
         self.accel_scratch.held()
     }
 
+    fn debug_native_label(&self) -> Option<String> {
+        self.list.as_ref().and_then(|(_, list)| get_name(list))
+    }
+
+    fn set_label(&mut self, label: &str) {
+        // Every segment so far, and (in `split`) the ones to come.
+        for (_, list) in self.done.iter().map(|s| &s.list).chain(self.list.as_ref()) {
+            set_name(list, label);
+        }
+        self.label = Some(label.to_string());
+        self.logical.names_used.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // Group commands leave `content` alone: a segment holding only them is still empty.
+        let list = self.list()?;
+        match cmd {
+            GroupCmd::Push { name, .. } => {
+                begin_event(&list, name);
+                self.groups.push(name.to_string());
+            }
+            GroupCmd::Pop { .. } => {
+                unsafe { list.EndEvent() };
+                self.groups.pop();
+            }
+            GroupCmd::Marker { name, .. } => {
+                let w = wide(name);
+                unsafe { list.SetMarker(0, Some(w.as_ptr() as *const std::ffi::c_void), (w.len() * 2) as u32) };
+            }
+        }
+        Ok(())
+    }
+
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        let heap = &timestamps(q)?.heap;
+        unsafe { self.list()?.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+        self.content = true;
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let heap = &timestamps(q)?.heap;
+        let dst = resource(dst)?;
+        let list = self.list()?;
+        // WriteBufferImmediate zeroes the slots nothing wrote (Q2); cast once, only when needed.
+        let list2 = if runs.iter().any(|r| !r.written) { Some(list.cast::<ID3D12GraphicsCommandList2>().map_err(|_| Error::Unsupported("WriteBufferImmediate (ID3D12GraphicsCommandList2)".into()))?) } else { None };
+        for run in runs {
+            let n = run.slots.end - run.slots.start;
+            if run.written {
+                unsafe { list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, run.slots.start, n, &dst.resource, run.offset) };
+            } else {
+                // The destination is in COPY_DEST, as the tracker left it (Q2).
+                let list2 = list2.as_ref().expect("cast above");
+                let base = unsafe { dst.resource.GetGPUVirtualAddress() } + run.offset;
+                let words: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..2 * n as u64).map(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: base + 4 * k, Value: 0 }).collect();
+                unsafe { list2.WriteBufferImmediate(words.len() as u32, words.as_ptr(), None) };
+            }
+        }
+        self.content = true;
+        Ok(())
+    }
+
     fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State) -> Result<()> {
         // Only persistent states need it: decaying resources are COMMON after any list.
         let Class::Persistent(r) = class(resource) else { return Ok(()) };
@@ -918,5 +1023,31 @@ impl CommandListImpl for D3d12CommandList {
             self.emit(&list, &out);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The calls `split` makes for `open` groups, in order.
+    fn carried(open: &[&str]) -> Vec<String> {
+        let groups: Vec<String> = open.iter().map(|s| s.to_string()).collect();
+        let calls = std::cell::RefCell::new(Vec::new());
+        carry_groups(&groups, || calls.borrow_mut().push("end".to_string()), |name| calls.borrow_mut().push(format!("begin {name}")));
+        calls.into_inner()
+    }
+
+    #[test]
+    fn a_split_ends_the_open_groups_and_begins_them_again_outermost_first() {
+        assert!(carried(&[]).is_empty());
+        assert_eq!(carried(&["frame"]), ["end", "begin frame"]);
+        assert_eq!(carried(&["frame", "shadows"]), ["end", "end", "begin frame", "begin shadows"]);
+    }
+
+    #[test]
+    fn event_text_is_nul_terminated_utf16_without_interior_nuls() {
+        assert_eq!(wide("a\0b"), [u16::from(b'a'), u16::from(b' '), u16::from(b'b'), 0]);
+        assert_eq!(wide("é"), [0xe9, 0]);
     }
 }

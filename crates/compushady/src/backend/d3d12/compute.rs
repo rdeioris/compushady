@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT, 
 
 use super::raytracing::D3d12AccelerationStructure;
 use super::resource::D3d12Resource;
-use super::{Logical, hr};
+use super::{Logical, hr, set_name};
 use crate::backend::{ComputeDescImpl, ComputeImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Error, IndexFormat, Result, Topology};
@@ -1348,12 +1348,30 @@ fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<De
     }
 }
 
+impl D3d12Compute {
+    /// Name the root signature and the pipeline objects (the state, or the state object and
+    /// its shader table).
+    fn name_all(&self, label: &str) {
+        set_name(&self.root_signature, label);
+        match &self.pipeline {
+            Pipeline::State(s) => set_name(s, label),
+            Pipeline::RayTracing { state, table, .. } => {
+                set_name(state, label);
+                set_name(table, label);
+            }
+        }
+    }
+}
+
 impl ComputeImpl for D3d12Compute {
     fn snapshot(&self) -> crate::backend::RecordedBindings {
         self.snapshot_bindings()
     }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.write_any(class, index, resource)
+    }
+    fn set_label(&self, label: &str) {
+        self.name_all(label)
     }
 }
 
@@ -1364,6 +1382,9 @@ impl RayTracerImpl for D3d12Compute {
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.write_any(class, index, resource)
     }
+    fn set_label(&self, label: &str) {
+        self.name_all(label)
+    }
 }
 
 impl RasterizerImpl for D3d12Compute {
@@ -1372,6 +1393,9 @@ impl RasterizerImpl for D3d12Compute {
     }
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         self.write_any(class, index, resource)
+    }
+    fn set_label(&self, label: &str) {
+        self.name_all(label)
     }
 }
 

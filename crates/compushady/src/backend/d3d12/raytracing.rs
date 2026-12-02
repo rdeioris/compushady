@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::resource::D3d12Resource;
-use super::{Logical, hr};
+use super::{Logical, hr, set_name};
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
 use crate::types::{BufferDesc, HeapType};
 use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
@@ -377,6 +377,9 @@ impl ResourceImpl for D3d12AccelerationStructure {
     }
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
+    }
+    fn set_label(&self, label: &str) {
+        set_name(&self.result, label);
     }
 }
 

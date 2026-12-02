@@ -1,0 +1,111 @@
+//! Device loss through the test hook (spec 2026-11-28-timestamps-debugging-design §8 test 6).
+mod debug_common;
+
+use compushady::*;
+use debug_common::*;
+
+/// The hook's loss. The report is not checked here: `COMPUSHADY_BREADCRUMBS=1` in the
+/// environment gives every device one (review M-18).
+fn is_hook(e: &Error) -> bool {
+    matches!(e, Error::DeviceLost { reason, report: _ } if reason == "test hook")
+}
+
+#[test]
+fn the_hook_fails_every_later_call() {
+    for device in devices() {
+        let readback = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let src = device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&src, &readback, &CopyRegion::default()).unwrap();
+        let unsubmitted = device.create_command_list().unwrap();
+        let fence = device.submit(device.create_command_list().unwrap()).unwrap();
+        device.debug_lose("test hook");
+        let b = device.backend();
+        assert!(device.is_lost(), "{b:?}");
+        assert!(is_hook(&fence.wait().unwrap_err()), "{b:?} wait");
+        assert!(is_hook(&device.submit(list).unwrap_err()), "{b:?} submit");
+        assert!(is_hook(&device.create_buffer(BufferDesc { size: 16, ..Default::default() }).err().unwrap()), "{b:?} creation");
+        assert!(is_hook(&device.create_command_list().err().unwrap()), "{b:?} list");
+        assert!(is_hook(&readback.readback(0, 0).unwrap_err()), "{b:?} readback");
+        assert!(is_hook(&src.copy_to(&readback, &CopyRegion::default()).unwrap_err()), "{b:?} one-shot copy");
+        // Dropping objects of a lost device is safe.
+        drop((unsubmitted, readback, src, fence));
+        println!("{b:?}: lost as expected");
+    }
+}
+
+/// A wait in progress when the device is lost returns the loss (review M-4): about 200 ms of
+/// work, and the hook fires once the waiter has been waiting for 20 ms. The waiter returns
+/// whether the work was done when its wait ended: a wait that started after the hook returns
+/// at once, before the work is done, so `true` proves it blocked across the loss. A waiter
+/// that was late (the loss, but not done) is skipped; an `Ok` still fails.
+#[test]
+fn a_blocked_wait_returns_the_loss() {
+    for device in devices() {
+        let Some((c, _data)) = long_compute(&device, 1 << 22) else { continue };
+        let mut list = device.create_command_list().unwrap();
+        for _ in 0..20 {
+            list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+        }
+        let fence = device.submit(list).unwrap();
+        let watched = fence.clone();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let go = started.clone();
+        let waiter = std::thread::spawn(move || {
+            go.wait();
+            let r = fence.wait();
+            (r, fence.is_done())
+        });
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if watched.is_done() {
+            println!("skipped: {:?}: the work finished before the hook", device.backend());
+            waiter.join().unwrap().0.unwrap();
+            continue;
+        }
+        device.debug_lose("test hook");
+        let (r, done) = waiter.join().unwrap();
+        let b = device.backend();
+        assert!(is_hook(&r.unwrap_err()), "{b:?}");
+        if !done {
+            println!("skipped: {b:?}: the waiter was late (its wait started after the hook)");
+            continue;
+        }
+    }
+}
+
+/// Spec §6.1 "GpuFuture completion" (review I-2): awaiting a fence that is already done
+/// returns the loss.
+#[test]
+fn a_future_returns_the_loss() {
+    for device in devices() {
+        let fence = device.submit(device.create_command_list().unwrap()).unwrap();
+        fence.wait().unwrap();
+        device.debug_lose("test hook");
+        let r = block_on(fence.into_future());
+        assert!(is_hook(&r.unwrap_err()), "{:?}", device.backend());
+    }
+}
+
+#[test]
+fn with_breadcrumbs_the_hook_carries_a_report() {
+    for device in breadcrumb_devices() {
+        let mut list = device.create_command_list().unwrap();
+        list.set_label("frame 1");
+        list.push_group("frame");
+        list.pop_group().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        device.debug_lose("test hook");
+        let e = device.create_command_list().err().unwrap();
+        let Error::DeviceLost { reason, report } = e else { panic!("{e:?}") };
+        assert_eq!(reason, "test hook");
+        let report = report.unwrap_or_else(|| panic!("{:?}: no report with breadcrumbs", device.backend()));
+        println!("{:?} ({}): {report:?}", device.backend(), device.debug_breadcrumb_kind());
+        // The hook reaches no breadcrumb: the list comes from compushady's own table (the only
+        // list, done, so the last one).
+        assert_eq!(report.list, "frame 1", "{:?}", device.backend());
+        // Tasks 8 and 9 give Vulkan and Metal their own kinds.
+        let kind = if device.backend() == BackendKind::D3D12 { "dred" } else { "none" };
+        assert_eq!(device.debug_breadcrumb_kind(), kind, "{:?}", device.backend());
+    }
+}

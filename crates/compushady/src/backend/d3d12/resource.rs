@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-use super::{Logical, dsv_format, dxgi_format, hr, plane_srv_format, typeless};
+use super::{Logical, dsv_format, dxgi_format, get_name, hr, plane_srv_format, set_name, typeless};
 use crate::backend::{FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, TileInfo, TileMappingImpl};
 use crate::copy::ResolvedCopy;
 use crate::view::{ResolvedView, ViewDesc};
@@ -57,6 +57,9 @@ impl HeapImpl for D3d12Heap {
     }
     fn size(&self) -> u64 {
         self.size
+    }
+    fn set_label(&self, label: &str) {
+        set_name(&self.heap, label);
     }
 }
 
@@ -619,6 +622,21 @@ impl ResourceImpl for D3d12Resource {
 
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
         self.view.as_ref().map(|(v, texture)| (texture, v))
+    }
+
+    fn set_label(&self, label: &str) {
+        // A view shares its texture's ID3D12Resource: naming it would rename the texture.
+        if self.view.is_none() {
+            set_name(&self.resource, label);
+        }
+    }
+
+    fn debug_native_label(&self) -> Option<String> {
+        // A view has no object of its own (see `set_label`).
+        if self.view.is_some() {
+            return None;
+        }
+        get_name(&self.resource)
     }
 
     fn view(&self, this: &Arc<dyn ResourceImpl>, v: &ResolvedView) -> Result<Arc<dyn ResourceImpl>> {

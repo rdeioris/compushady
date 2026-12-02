@@ -8,7 +8,7 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use super::format::vk_format;
 use super::resource::{Kind, VulkanResource, color_range};
-use super::{Instance, Logical, vkerr};
+use super::{Instance, Logical, lost_or, vkerr};
 use crate::backend::{ResourceImpl, SwapchainImpl};
 use crate::types::SwapchainDesc;
 use crate::{Error, Result};
@@ -232,7 +232,7 @@ impl SwapchainImpl for VulkanSwapchain {
             match unsafe { self.loader.acquire_next_image(state.swapchain, u64::MAX, self.acquired, vk::Fence::null()) } {
                 Ok((index, _suboptimal)) => break index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => unsafe { self.recreate(&mut state)? },
-                Err(e) => return Err(Error::Backend(format!("unable to acquire next image from Swapchain: {e}"))),
+                Err(e) => return Err(lost_or("unable to acquire next image from Swapchain")(e)),
             }
         };
         let dst = state.images[index as usize];
@@ -290,7 +290,7 @@ impl SwapchainImpl for VulkanSwapchain {
             let cmds = [*cmd];
             let signals = [self.rendered];
             let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
-            d.queue_submit(self.logical.queue, &submit, self.logical.fence).map_err(|e| Error::Backend(format!("unable to copy image to Swapchain: {e}")))?;
+            d.queue_submit(self.logical.queue, &submit, self.logical.fence).map_err(lost_or("unable to copy image to Swapchain"))?;
 
             let swapchains = [state.swapchain];
             let indices = [index];
@@ -315,7 +315,7 @@ impl SwapchainImpl for VulkanSwapchain {
                     Ok(())
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.recreate(&mut state),
-                Err(e) => Err(Error::Backend(format!("unable to present Swapchain: {e}"))),
+                Err(e) => Err(lost_or("unable to present Swapchain")(e)),
             }
         }
     }

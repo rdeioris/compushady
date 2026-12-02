@@ -397,6 +397,11 @@ pub struct Blas {
 }
 
 impl Blas {
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
     /// Build (or update) in a one-operation list, and wait.
     pub fn build(&self, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
         Device::finish(self.device.one_shot(|l| l.build_blas(self, geometry, mode))?)
@@ -503,17 +508,19 @@ impl Device {
     /// An unbuilt BLAS sized for `desc`; [`CommandList::build_blas`](crate::CommandList::build_blas)
     /// builds it.
     pub fn create_blas_with(&self, desc: &BlasDesc<'_>) -> Result<Blas> {
+        self.alive()?;
         check_blas_desc(desc.geometry)?;
         if !self.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
-        let inner = self.inner.create_blas(desc)?;
+        let inner = self.observe(self.inner.create_blas(desc))?;
         let tracked = self.track(&inner);
         Ok(Blas { inner, device: self.clone(), state: Arc::new(AccelState::new(AccelKind::Blas(desc.geometry.to_vec()), desc.flags)), _tracked: tracked })
     }
 
     /// An unbuilt TLAS for up to `desc.max_instances` instances.
     pub fn create_tlas_with(&self, desc: &TlasDesc) -> Result<Tlas> {
+        self.alive()?;
         if desc.max_instances == 0 {
             return Err(Error::Value("a TLAS needs room for at least one instance".into()));
         }
@@ -521,7 +528,7 @@ impl Device {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
         Ok(Tlas {
-            resource: self.new_resource(self.inner.create_tlas(desc)?, None),
+            resource: self.new_resource(self.observe(self.inner.create_tlas(desc))?, None),
             state: Arc::new(AccelState::new(AccelKind::Tlas { max_instances: desc.max_instances }, desc.flags)),
         })
     }

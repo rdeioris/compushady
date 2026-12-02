@@ -114,6 +114,11 @@ impl DescriptorHeapImpl for VulkanDescriptorHeap {
         self
     }
 
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.pool, label);
+        self.logical.name(self.set, label);
+    }
+
     fn write(&self, index: u32, class: BindingClass, resource: &Arc<dyn ResourceImpl>) -> Result<()> {
         if index >= self.resources {
             return Err(Error::Value(format!("resource index {index} out of the heap ({} descriptors)", self.resources)));

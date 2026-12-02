@@ -108,6 +108,8 @@ pub struct Capabilities {
     /// `storageBuffer16BitAccess` and `uniformAndStorageBuffer16BitAccess`, enabled at device
     /// creation; Metal: always; wgpu: `SHADER_F16`).
     pub shader_16bit: bool,
+    /// GPU timestamps ([`Device::create_timestamps`](crate::Device::create_timestamps)).
+    pub timestamps: bool,
 }
 
 /// Sizes and counts a renderer needs to plan around ([`Device::limits`](crate::Device::limits)).

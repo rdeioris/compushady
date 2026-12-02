@@ -16,6 +16,7 @@ mod rasterizer;
 mod raytracing;
 mod resource;
 mod swapchain;
+mod timestamps;
 
 pub use swapchain::create_metal_layer;
 
@@ -31,6 +32,9 @@ use crate::types::*;
 use crate::{CompareOp, Error, Format, Result};
 
 pub(crate) type MtlDevice = ProtocolObject<dyn MTLDevice>;
+
+/// Command buffers a device's queue holds before `commandBuffer` blocks.
+const MAX_COMMAND_BUFFERS: usize = 512;
 
 pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
     use MTLPixelFormat as P;
@@ -234,6 +238,18 @@ pub(crate) struct Gpu {
     /// Free acceleration structure scratch chunks, with the command buffer of their last list
     /// (`None`: never committed).
     pub scratch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
+    /// The first command buffer failure, also of command buffers nobody waits on (review M-6).
+    pub lost: Mutex<Option<String>>,
+    /// The timestamp counter set, when the device samples at stage boundaries.
+    pub timestamp_set: Option<Retained<ProtocolObject<dyn MTLCounterSet>>>,
+    /// CPU/GPU timestamp pairs for the tick period (Q18).
+    pub correlation: Mutex<timestamps::Correlation>,
+    /// 16 private bytes the encoders that only carry timestamps fill: Apple GPUs take no
+    /// samples on an empty blit encoder. Untracked: nothing reads it, so the carriers of
+    /// different lists need no order.
+    pub scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// The counter sample buffers lists take their timestamp samples from.
+    pub sample_pool: Mutex<timestamps::SamplePool>,
 }
 
 unsafe impl Send for Gpu {}
@@ -283,13 +299,17 @@ impl Gpu {
             let _guard = self.lock.lock().unwrap();
             cb.commit();
         }
-        MetalFence { cb }.wait()
+        MetalFence { cb, first: None }.wait()
     }
 }
 
-/// Completion of a committed Metal command buffer.
+/// Completion of a committed Metal command buffer: a list's last one, and its first when the
+/// list has a trailing command buffer (timestamps, see `timestamps`).
 pub(crate) struct MetalFence {
     pub(crate) cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// The list's own command buffer when `cb` is its trailing one: its failure is the list's
+    /// loss, reported first (the trailing one only runs blits and usually succeeds, review I-1).
+    pub(crate) first: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 unsafe impl Send for MetalFence {}
@@ -300,12 +320,34 @@ impl super::FenceImpl for MetalFence {
         matches!(self.cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
     }
     fn wait(&self) -> Result<()> {
+        // The trailing command buffer runs after the first one completed (also on failure).
         self.cb.waitUntilCompleted();
-        if let Some(e) = self.cb.error() {
-            return Err(Error::Backend(format!("Metal command buffer failed: {}", e.localizedDescription())));
+        for cb in self.first.iter().chain(std::iter::once(&self.cb)) {
+            if let Some(e) = cb.error() {
+                return Err(Error::DeviceLost { reason: command_buffer_error(&e), report: None });
+            }
         }
         Ok(())
     }
+}
+
+/// "MTLCommandBufferError <name> (<code>): <description>" (Q8).
+pub(crate) fn command_buffer_error(e: &objc2_foundation::NSError) -> String {
+    let code = e.code();
+    let name = match code {
+        1 => "Internal",
+        2 => "Timeout",
+        3 => "PageFault",
+        4 => "AccessRevoked",
+        7 => "NotPermitted",
+        8 => "OutOfMemory",
+        9 => "InvalidResource",
+        10 => "Memoryless",
+        11 => "DeviceRemoved",
+        12 => "StackOverflow",
+        _ => "Unknown",
+    };
+    format!("MTLCommandBufferError {name} ({code}): {}", e.localizedDescription())
 }
 
 pub struct MetalDevice {
@@ -335,13 +377,35 @@ impl MetalDevice {
             // Apple silicon is integrated but compushady always preferred it: report what Metal says.
             is_discrete: !unified && !low_power || removable,
         };
-        let queue = device.newCommandQueue().expect("Metal command queue");
+        // Room for many live lists: a list takes one command buffer when it is created, and a
+        // list with timestamps a second one at its first timestamp or resolve (Metal's default
+        // is 64, and `commandBuffer` blocks past it).
+        let queue = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
         let fence = device.newFence().expect("Metal fence");
-        Self { gpu: Arc::new(Gpu { device, queue, lock: Mutex::new(()), fence, depth_states: Mutex::new(HashMap::new()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) }), info }
+        let timestamp_set = timestamps::timestamp_set(&device);
+        let correlation = Mutex::new(timestamps::Correlation::new(&device));
+        let scratch = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked).expect("Metal timestamp scratch buffer");
+        let gpu = Gpu {
+            device,
+            queue,
+            lock: Mutex::new(()),
+            fence,
+            depth_states: Mutex::new(HashMap::new()),
+            scratch_pool: Mutex::new(crate::scratch::Pool::new()),
+            lost: Mutex::new(None),
+            timestamp_set,
+            correlation,
+            scratch,
+            sample_pool: Mutex::new(timestamps::SamplePool::default()),
+        };
+        Self { gpu: Arc::new(gpu), info }
     }
 }
 
 impl DeviceImpl for MetalDevice {
+    fn lost_reason(&self) -> Option<String> {
+        self.gpu.lost.lock().unwrap().clone()
+    }
     /// A texture-to-texture blit has no plane options: it would copy both planes of a
     /// depth-stencil texture. Buffer copies take one plane (`DepthFromDepthStencil`,
     /// `StencilFromDepthStencil`).
@@ -360,7 +424,20 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some() }
+    }
+    fn timestamp_period_ns(&self) -> f64 {
+        if self.gpu.timestamp_set.is_none() {
+            return 0.0;
+        }
+        self.gpu.correlation.lock().unwrap().period(&self.gpu.device)
+    }
+    fn resolves_at_submit(&self) -> bool {
+        true
+    }
+    fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
+        let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;
+        Ok(Arc::new(timestamps::MetalTimestamps { store }))
     }
     fn limits(&self) -> crate::Limits {
         // Apple7+ and Mac2 feature set tables, and the device's buffer and thread group sizes.

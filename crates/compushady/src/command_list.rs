@@ -6,10 +6,11 @@ use std::any::Any;
 use std::sync::Arc;
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, GroupCmd, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
+use crate::groups::{GroupEvent, GroupLog, stored_name};
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
@@ -59,6 +60,8 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 /// unknown after it.
 pub struct CommandList {
     device: Device,
+    /// The device's number for this list (from 1), for device-lost reports.
+    id: u64,
     inner: Box<dyn CommandListImpl>,
     tracker: ListTracker,
     /// Every resource (the texture, for mip views) the list touched, by tracker key.
@@ -89,6 +92,21 @@ pub struct CommandList {
     pass: Option<OpenPass>,
     /// The acceleration structure builds recorded, and their submit-time checks.
     accel: AccelList,
+    /// What `set_label` stored ("" without one).
+    label: String,
+    /// The open debug groups and their nesting rules.
+    groups: GroupLog,
+    /// The timestamp slots each `TimestampQueries` was written in this list.
+    timestamps: Vec<ListTimestamps>,
+    /// Resolve destinations the backend writes only after the list's work (Metal,
+    /// `DeviceImpl::resolves_at_submit`): refused later in the list.
+    resolved_late: KeySet<ResourceKey>,
+}
+
+/// The slots one `TimestampQueries` was written in this list (committed at submit, Q2).
+struct ListTimestamps {
+    written: Arc<std::sync::Mutex<Vec<bool>>>,
+    local: Vec<bool>,
 }
 
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
@@ -112,8 +130,11 @@ const _: () = {
 impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
-        let inner = self.inner.create_command_list()?;
-        Ok(CommandList { device: self.clone(), inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default() })
+        self.alive()?;
+        let mut inner = self.observe(self.inner.create_command_list())?;
+        let id = self.lost.next_list_id();
+        inner.set_list_id(id);
+        Ok(CommandList { device: self.clone(), id, inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::new(self.lost.breadcrumbs), timestamps: Vec::new(), resolved_late: KeySet::default() })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -129,21 +150,34 @@ impl Device {
         if !list.device.same(self) {
             return Err(Error::Value("the command list was created by another device".into()));
         }
+        self.alive()?;
         list.usable()?;
         if list.pass.is_some() {
             return Err(Error::Value("submit of a command list with an open render pass: call end_render first".into()));
         }
+        list.groups.check_closed()?;
         // Held across the backend submit: submissions and state updates happen in one order.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
         list.accel.check_submit()?;
-        let CommandList { inner, tracker, resources, heaps, keep: mut kept, accel, .. } = list;
+        let CommandList { id, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
         let fence = {
             let fix = state.fixups(&tracker);
             let resolved = resolve(&resources, &fix.barriers)?;
-            let fence = inner.submit(&resolved, fix.full)?;
+            // Only a failure goes through the lost state: a fence the backend returned keeps what its
+            // work uses, and a later wait reports a loss.
+            let fence = match inner.submit(&resolved, fix.full) {
+                Ok(fence) => fence,
+                Err(e) => return self.lost.observe(Err(e)),
+            };
             state.commit(&tracker, fix.full);
             accel.commit();
+            for t in &timestamps {
+                let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
+                for (slot, local) in w.iter_mut().zip(&t.local) {
+                    *slot |= *local;
+                }
+            }
             finish(&mut state);
             drop(state);
             fence
@@ -151,9 +185,10 @@ impl Device {
         for h in &heaps {
             h.track(&fence);
         }
+        self.lost.record(id, label, groups.into_events(), &fence);
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
-        Ok(Fence::new(fence, kept, &self.waits))
+        Ok(Fence::new(fence, kept, &self.waits, &self.lost))
     }
 
     /// `submit` as a future.
@@ -172,6 +207,15 @@ impl Device {
     /// (the queue runs it in order before any later readback).
     pub(crate) fn finish(fence: Fence) -> Result<()> {
         if cfg!(target_arch = "wasm32") { Ok(()) } else { fence.wait() }
+    }
+}
+
+/// The backend command of a group event.
+fn group_cmd(seq: u32, e: &GroupEvent) -> GroupCmd<'_> {
+    match e {
+        GroupEvent::Push(name) => GroupCmd::Push { name, seq },
+        GroupEvent::Pop => GroupCmd::Pop { seq },
+        GroupEvent::Marker(name) => GroupCmd::Marker { name, seq },
     }
 }
 
@@ -227,6 +271,82 @@ fn copy_sub(r: &Arc<dyn ResourceImpl>, mip: u32, slice: u32, plane: Plane) -> Re
 }
 
 impl CommandList {
+    /// Name the list (capture tools, DRED, device-lost reports).
+    pub fn set_label(&mut self, label: &str) {
+        self.label = label.to_string();
+        self.inner.set_label(label);
+    }
+
+    /// The list's label ("" without one).
+    #[doc(hidden)]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The name the backend's list has (tests: D3D12 private data; `None` elsewhere).
+    #[doc(hidden)]
+    pub fn debug_native_label(&self) -> Option<String> {
+        self.inner.debug_native_label()
+    }
+
+    /// Record a deliberate validation error on `r` (tests, Vulkan only): the list cannot be
+    /// submitted afterwards.
+    #[doc(hidden)]
+    pub fn debug_validation_error(&mut self, r: &Resource) -> Result<()> {
+        self.usable()?;
+        self.check_device(&r.device)?;
+        self.inner.debug_validation_error(r.inner.as_ref())?;
+        self.poisoned = true;
+        Ok(())
+    }
+
+    /// Open a debug group (capture tools, validation messages, device-lost reports). Groups
+    /// nest and a list must close every group it opens; inside a render pass, a group opened
+    /// there must close there. On a lost device or an unusable list, nothing is recorded (the
+    /// next fallible call reports it).
+    pub fn push_group(&mut self, name: &str) {
+        if self.usable().is_err() {
+            return;
+        }
+        let seq = self.device.lost.next_seq();
+        let name = stored_name(name);
+        self.groups.push(seq, name.clone());
+        self.group_cmd(seq, GroupEvent::Push(name));
+    }
+
+    /// Close the innermost debug group.
+    pub fn pop_group(&mut self) -> Result<()> {
+        self.usable()?;
+        let lost = &self.device.lost;
+        let seq = self.groups.pop(|| lost.next_seq())?;
+        self.group_cmd(seq, GroupEvent::Pop);
+        Ok(())
+    }
+
+    /// A point marker (same rules as `push_group` on a lost device or an unusable list).
+    pub fn marker(&mut self, name: &str) {
+        if self.usable().is_err() {
+            return;
+        }
+        let seq = self.device.lost.next_seq();
+        let name = stored_name(name);
+        self.groups.marker(seq, &name);
+        self.group_cmd(seq, GroupEvent::Marker(name));
+    }
+
+    /// To the open pass's commands, or to the backend now (a failure poisons the list).
+    fn group_cmd(&mut self, seq: u32, event: GroupEvent) {
+        if let Some(pass) = self.pass.as_mut() {
+            pass.commands.push(PassCommand::Group { seq, event });
+            return;
+        }
+        if let Err(e) = self.inner.debug_group(group_cmd(seq, &event)) {
+            self.poisoned = true;
+            // The next fallible call reports the error; a loss becomes sticky now.
+            let _ = self.device.observe::<()>(Err(e));
+        }
+    }
+
     /// The uses scratch vector, empty (give it back with `self.uses = uses`).
     fn take_uses(&mut self) -> Vec<Use> {
         let mut uses = std::mem::take(&mut self.uses);
@@ -236,6 +356,7 @@ impl CommandList {
 
     /// Fails once a backend error poisoned the list.
     fn usable(&self) -> Result<()> {
+        self.device.lost.check()?;
         if self.poisoned {
             return Err(Error::Backend(POISONED.into()));
         }
@@ -369,20 +490,35 @@ impl CommandList {
     /// The tracker moves on before the backend calls, so any error from here on poisons the
     /// list (validation errors happen before and leave it usable).
     fn run(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
-        let result = self.run_unchecked(uses, fenced, op);
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        self.run_with(uses, fenced, |inner| inner.record(op))
     }
 
-    fn run_unchecked(&mut self, uses: &[Use], fenced: bool, op: Op<'_>) -> Result<()> {
-        self.barriers_before(uses, fenced)?;
-        self.inner.record(op)?;
-        if fenced {
-            self.tracker.mark_unknown_after();
+    /// A validation error when `uses` reach a resolve destination that is written only after
+    /// the list's work (`resolved_late`).
+    fn not_resolved_late(&self, uses: &[Use]) -> Result<()> {
+        if uses.iter().any(|u| self.resolved_late.contains(&u.key)) {
+            return Err(Error::Value("this backend writes a resolve_timestamps destination when the list completes: it cannot be used later in the same list".into()));
         }
         Ok(())
+    }
+
+    /// `run` with a backend call in place of an operation.
+    fn run_with(&mut self, uses: &[Use], fenced: bool, call: impl FnOnce(&mut dyn CommandListImpl) -> Result<()>) -> Result<()> {
+        self.not_resolved_late(uses)?;
+        let result = self.barriers_before(uses, fenced).and_then(|_| call(self.inner.as_mut()));
+        match result {
+            Ok(()) => {
+                if fenced {
+                    self.tracker.mark_unknown_after();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                // A loss the backend reports while recording becomes sticky.
+                self.device.observe(Err(e))
+            }
+        }
     }
 
     /// The tracker records `uses` as one operation, and the backend gets the barriers it needs
@@ -411,6 +547,87 @@ impl CommandList {
         }
         self.resolved = recycle(resolved);
         self.barriers = barriers;
+        Ok(())
+    }
+
+    /// This list's record of the slots of `q`, created (and `q` kept alive) on first use.
+    fn list_timestamps(&mut self, q: &crate::TimestampQueries) -> &mut ListTimestamps {
+        let i = match self.timestamps.iter().position(|t| Arc::ptr_eq(&t.written, &q.written)) {
+            Some(i) => i,
+            None => {
+                self.timestamps.push(ListTimestamps { written: q.written.clone(), local: vec![false; q.count() as usize] });
+                if self.kept.insert(Arc::as_ptr(&q.inner) as *const () as usize) {
+                    self.keep.push(keep(q.inner.clone()));
+                }
+                self.timestamps.len() - 1
+            }
+        };
+        &mut self.timestamps[i]
+    }
+
+    /// Metal encoders opened so far (tests); 0 elsewhere.
+    #[doc(hidden)]
+    pub fn debug_encoder_count(&self) -> usize {
+        self.inner.debug_encoder_count()
+    }
+
+    /// Record a timestamp in slot `index`: when the work recorded before it has finished (and
+    /// the work after it may start). Not inside a render pass. compushady adds no barrier for
+    /// it; use them in pairs around passes (spec §3.1 "Precision"). On Metal, a list's first
+    /// timestamp follows only the encoder open when it is written, so write it before the work
+    /// you measure. On Metal it is an `Error::Value` (the list stays usable) when the device's
+    /// timestamp sample pool is exhausted.
+    pub fn write_timestamp(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("write_timestamp")?;
+        self.check_device(&queries.device)?;
+        if index >= queries.count() {
+            return Err(Error::Value(format!("timestamp slot {index} is outside the {} slots", queries.count())));
+        }
+        // Validation in the backend: it records nothing, so an error leaves the list usable.
+        self.inner.prepare_timestamp()?;
+        self.list_timestamps(queries);
+        if let Err(e) = self.inner.write_timestamp(queries.inner.as_ref(), index) {
+            self.poisoned = true;
+            return self.device.observe(Err(e));
+        }
+        self.list_timestamps(queries).local[index as usize] = true;
+        Ok(())
+    }
+
+    /// Write slots `range` as consecutive little-endian u64 ticks into `buffer` at `offset` (a
+    /// multiple of 8). A slot counts as written only when an earlier operation of this list wrote
+    /// it, or a list that wrote it was submitted before this call was recorded; any other slot
+    /// resolves to 0, including one written by a list submitted after this call. `buffer` is a
+    /// Default or Readback buffer: the GPU cannot write Upload buffers on every backend (Q21).
+    /// Later operations reading `buffer` get a barrier, as after a copy into it. On Metal the
+    /// ticks are written when the list completes (its fence): there, any later use of `buffer`
+    /// in the same list is an `Error::Value`. Uses the list cannot see are not refused: a
+    /// resource aliasing `buffer` in a heap, or `buffer` reached through a descriptor heap or
+    /// bindless slots, reads its old contents there.
+    pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("resolve_timestamps")?;
+        self.check_device(&queries.device)?;
+        self.check_device(&buffer.device)?;
+        if !buffer.info().is_buffer() || buffer.inner.is_view() || buffer.inner.is_acceleration_structure() {
+            return Err(Error::Value("resolve_timestamps writes into a Buffer".into()));
+        }
+        if buffer.info().heap_type == HeapType::Upload {
+            return Err(Error::Value("resolve_timestamps cannot write an Upload buffer: use a Default or Readback one".into()));
+        }
+        crate::timestamps::check_range(queries.count(), &range, offset, buffer.size())?;
+        let committed = queries.written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let local = self.list_timestamps(queries).local.clone();
+        let runs = crate::timestamps::placed_runs(range, offset, |i| committed[i as usize] || local[i as usize]);
+        let mut uses = self.take_uses();
+        self.resource_use(&mut uses, buffer, Access::CopyDst, Stages::TRANSFER)?;
+        let q = queries.inner.clone();
+        self.run_with(&uses, false, |inner| inner.resolve_timestamps(q.as_ref(), &runs, buffer.inner.as_ref()))?;
+        self.uses = uses;
+        if self.device.inner.resolves_at_submit() {
+            self.resolved_late.insert(resource_key(&buffer.inner));
+        }
         Ok(())
     }
 
@@ -511,6 +728,7 @@ impl CommandList {
         if let Some((args, count)) = indirect {
             self.indirect_uses(&mut uses, args, count)?;
         }
+        self.not_resolved_late(&uses)?;
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
         pass.untracked |= r.heap.is_some() || r.bindless > 0;
@@ -762,19 +980,25 @@ impl CommandList {
             size.unwrap_or((0, 0)),
             target_uses,
         ));
+        self.groups.enter_pass();
         Ok(())
     }
 
     /// End the open render pass: its barriers, then the pass and every command recorded in it.
     pub fn end_render(&mut self) -> Result<()> {
         self.usable()?;
-        let pass = self.pass.take().ok_or_else(|| Error::Value("end_render without begin_render".into()))?;
-        // The tracker moves on before the backend calls: any error from here on poisons the list.
-        let result = self.flush_pass(&pass);
-        if result.is_err() {
-            self.poisoned = true;
+        if self.pass.is_none() {
+            return Err(Error::Value("end_render without begin_render".into()));
         }
-        result
+        // On an open group the pass stays open: the caller can still pop it.
+        self.groups.leave_pass()?;
+        let pass = self.pass.take().expect("checked above");
+        // The tracker moves on before the backend calls: any error from here on poisons the list.
+        if let Err(e) = self.flush_pass(&pass) {
+            self.poisoned = true;
+            return self.device.observe(Err(e));
+        }
+        Ok(())
     }
 
     /// `run` for a whole pass: one operation for the tracker (the merged uses of every command),
@@ -786,7 +1010,10 @@ impl CommandList {
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
-            self.inner.record(c.op())?;
+            match c {
+                PassCommand::Group { seq, event } => self.inner.debug_group(group_cmd(*seq, event))?,
+                c => self.inner.record(c.op())?,
+            }
         }
         self.inner.record(Op::EndRender)?;
         if pass.untracked {
@@ -846,6 +1073,7 @@ impl CommandList {
         }
         let mut uses = Vec::new();
         self.touch(&mut uses, &buffer.inner, Access::Index, Stages::INDEX);
+        self.not_resolved_late(&uses)?;
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
         pass.index = Some((format, offset, buffer.size()));
@@ -1080,7 +1308,7 @@ impl CommandList {
             && let Err(e) = self.inner.full_barrier()
         {
             self.poisoned = true;
-            return Err(e);
+            return self.device.observe(Err(e));
         }
         Ok(())
     }
@@ -1096,10 +1324,11 @@ impl CommandList {
         };
         let result = self.inner.settle(target.as_ref(), sub, from);
         self.resources.entry(resource_key(&target)).or_insert(target);
-        if result.is_err() {
+        if let Err(e) = result {
             self.poisoned = true;
+            return self.device.observe(Err(e));
         }
-        result
+        Ok(())
     }
 
     /// Initial layout and zero fill of a new texture. Takes the core handle, which exists only
@@ -1136,6 +1365,10 @@ mod tests {
         submits: Vec<bool>,
         /// Fail the record call with this index.
         fail_record: Option<usize>,
+        /// Submits fail with a device loss.
+        lose_on_submit: bool,
+        /// Group commands, as "push <name> <seq>", "pop <seq>", "marker <name> <seq>".
+        groups: Vec<String>,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1174,7 +1407,21 @@ mod tests {
             }
             Ok(())
         }
+        fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+            let mut log = self.0.lock().unwrap();
+            let (op, text) = match cmd {
+                GroupCmd::Push { name, seq } => ("Push", format!("push {name} {seq}")),
+                GroupCmd::Pop { seq } => ("Pop", format!("pop {seq}")),
+                GroupCmd::Marker { name, seq } => ("Marker", format!("marker {name} {seq}")),
+            };
+            log.ops.push(op);
+            log.groups.push(text);
+            Ok(())
+        }
         fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+            if self.0.lock().unwrap().lose_on_submit {
+                return Err(Error::DeviceLost { reason: "fake removal".into(), report: None });
+            }
             self.0.lock().unwrap().submits.push(full);
             Ok(Arc::new(SignaledFence))
         }
@@ -1286,7 +1533,7 @@ mod tests {
 
     fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
         let log = Arc::new(Mutex::new(Log { fail_record, ..Default::default() }));
-        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() })), log)
+        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() }), false), log)
     }
 
     fn buffer(device: &Device) -> Resource {
@@ -1650,5 +1897,80 @@ mod tests {
         assert_eq!(keys, [resource_key(t.backend_impl())]);
         list.end_render().unwrap();
         device.submit(list).unwrap();
+    }
+
+    fn lost_with(r: Result<()>, why: &str) -> bool {
+        matches!(r, Err(Error::DeviceLost { reason, report: None }) if reason == why)
+    }
+
+    #[test]
+    fn a_lost_device_refuses_every_later_call() {
+        let (device, _) = fake(None);
+        let b = buffer(&device);
+        let mut list = device.create_command_list().unwrap();
+        let fence = device.submit(device.create_command_list().unwrap()).unwrap();
+        assert!(!device.is_lost());
+        device.debug_lose("test hook");
+        assert!(device.is_lost());
+        assert!(lost_with(fence.wait(), "test hook"));
+        assert!(lost_with(list.barrier(&[&b]), "test hook"));
+        assert!(lost_with(device.create_command_list().map(|_| ()), "test hook"));
+        assert!(lost_with(device.create_buffer(BufferDesc { size: 16, ..Default::default() }).map(|_| ()), "test hook"));
+        assert!(lost_with(device.submit(list).map(|_| ()), "test hook"));
+        // The first reason stays.
+        device.debug_lose("another");
+        assert!(lost_with(device.create_command_list().map(|_| ()), "test hook"));
+    }
+
+    #[test]
+    fn a_loss_the_backend_reports_is_sticky() {
+        let (device, log) = fake(None);
+        log.lock().unwrap().lose_on_submit = true;
+        assert!(lost_with(device.submit(device.create_command_list().unwrap()).map(|_| ()), "fake removal"));
+        assert!(device.is_lost());
+        log.lock().unwrap().lose_on_submit = false;
+        assert!(lost_with(device.create_command_list().map(|_| ()), "fake removal"));
+    }
+
+    #[test]
+    fn groups_in_a_pass_reach_the_backend_in_order_at_end_render() {
+        let (device, log) = fake(None);
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 0);
+        let mut list = device.create_command_list().unwrap();
+        list.push_group("frame");
+        begin(&mut list, &t);
+        list.push_group("draws");
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.marker("first draw");
+        list.pop_group().unwrap();
+        assert_eq!(log.lock().unwrap().groups, ["push frame 1"], "the pass's groups wait for end_render");
+        list.end_render().unwrap();
+        list.pop_group().unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        let ops: Vec<&str> = log.ops.iter().copied().filter(|o| *o != "barriers").collect();
+        assert_eq!(ops, ["Push", "BeginRender", "Push", "Draw", "Marker", "Pop", "EndRender", "Pop"]);
+        assert_eq!(log.groups, ["push frame 1", "push draws 2", "marker first draw 3", "pop 4", "pop 5"]);
+    }
+
+    #[test]
+    fn refused_group_calls_record_nothing() {
+        let (device, log) = fake(None);
+        let mut list = device.create_command_list().unwrap();
+        assert_eq!(list.pop_group(), Err(Error::Value("pop_group with no open debug group".into())));
+        list.push_group(&"x".repeat(100));
+        // R13: without a pass, end_render says so, whatever groups are open.
+        assert_eq!(list.end_render(), Err(Error::Value("end_render without begin_render".into())));
+        assert!(matches!(device.submit(list).err().unwrap(), Error::Value(m) if m.contains(&"x".repeat(64)) && !m.contains(&"x".repeat(65))));
+        assert!(log.lock().unwrap().submits.is_empty());
+        // A refused pop takes no number: the push above was 1.
+        let mut list = device.create_command_list().unwrap();
+        list.marker("m");
+        device.debug_lose("test hook");
+        list.push_group("after the loss");
+        list.marker("after the loss");
+        assert!(lost_with(list.pop_group(), "test hook"));
+        assert_eq!(log.lock().unwrap().groups, [format!("push {} 1", "x".repeat(64)), "marker m 2".into()]);
     }
 }

@@ -12,7 +12,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use super::{Gpu, Kind, WgpuBindingVersion, WgpuCompute, WgpuRasterizer, as_wgpu};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl};
 use crate::render_pass::{IndexFormat, Load};
 use crate::{Error, Result};
 
@@ -155,7 +155,57 @@ fn indirect(r: &dyn ResourceImpl) -> Result<&wgpu::Buffer> {
     as_wgpu(r)?.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))
 }
 
+fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::WgpuTimestamps> {
+    q.as_any().downcast_ref::<super::WgpuTimestamps>().ok_or_else(|| Error::Value("Expected wgpu timestamps".into()))
+}
+
 impl CommandListImpl for WgpuCommandList {
+    fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
+        let t = timestamps(q)?;
+        self.encoder()?.write_timestamp(&t.set, index);
+        Ok(())
+    }
+
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let t = timestamps(q)?;
+        let dst = as_wgpu(dst)?.buffer().ok_or_else(|| Error::Value("resolve_timestamps writes into a Buffer".into()))?.clone();
+        let enc = self.encoder()?;
+        for run in runs {
+            let size = 8 * (run.slots.end - run.slots.start) as u64;
+            if run.written {
+                enc.resolve_query_set(&t.set, run.slots.clone(), &t.resolve, 0);
+                enc.copy_buffer_to_buffer(&t.resolve, 0, &dst, run.offset, size);
+            } else {
+                enc.clear_buffer(&dst, run.offset, Some(size));
+            }
+        }
+        Ok(())
+    }
+
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        // In a render pass, on the pass; a marker on the open compute pass; else on the encoder
+        // (ending the compute pass: a group cannot span a pass edge).
+        if let Some(r) = self.render.as_mut() {
+            match cmd {
+                GroupCmd::Push { name, .. } => r.push_debug_group(name),
+                GroupCmd::Pop { .. } => r.pop_debug_group(),
+                GroupCmd::Marker { name, .. } => r.insert_debug_marker(name),
+            }
+            return Ok(());
+        }
+        if let (GroupCmd::Marker { name, .. }, Some(p)) = (&cmd, self.pass.as_mut()) {
+            p.insert_debug_marker(name);
+            return Ok(());
+        }
+        let enc = self.encoder()?;
+        match cmd {
+            GroupCmd::Push { name, .. } => enc.push_debug_group(name),
+            GroupCmd::Pop { .. } => enc.pop_debug_group(),
+            GroupCmd::Marker { name, .. } => enc.insert_debug_marker(name),
+        }
+        Ok(())
+    }
+
     fn barriers(&mut self, _barriers: &[BarrierImpl<'_>]) -> Result<()> {
         Ok(())
     }
