@@ -253,8 +253,9 @@ pub(crate) struct Gpu {
     /// `BackendOptions::breadcrumbs`: lists' command buffers report their encoders' execution
     /// status, and a failure keeps what it tells (spec §6.2).
     pub breadcrumbs: bool,
-    /// What the first failed command buffer told (with breadcrumbs), for `lost_info`.
-    pub failure: Mutex<Option<super::LostInfo>>,
+    /// What the most telling failed command buffer told (with breadcrumbs), for `lost_info`
+    /// (`keep_failure`).
+    pub failure: Mutex<Option<Failure>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -296,6 +297,7 @@ impl Gpu {
 
     /// A command buffer, recorded by `f`, committed and waited for: work outside command lists
     /// (presenting, the empty build of a new TLAS).
+    ///
     /// A plain command buffer (no encoder status): this work carries no groups.
     pub fn submit(self: &Arc<Self>, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
         use super::FenceImpl;
@@ -367,8 +369,9 @@ pub(crate) fn reached(states: &[EncoderState], seqs: &[(u32, u32)]) -> (Option<u
 
 /// What a failed command buffer tells (spec §6.2): its encoders' execution status (with
 /// breadcrumbs its error carries them), mapped to the group event numbers of `seqs` (one entry
-/// per encoder compushady opened), and the list it belongs to.
-pub(crate) fn failure_info(e: &objc2_foundation::NSError, seqs: &[(u32, u32)], list_id: u64) -> super::LostInfo {
+/// per encoder compushady opened), and the list it belongs to; and whether an encoder faulted.
+/// A fault inside an encoder is attributed to the groups open at that encoder's start.
+pub(crate) fn failure_info(e: &objc2_foundation::NSError, seqs: &[(u32, u32)], list_id: u64) -> (super::LostInfo, bool) {
     use objc2_foundation::NSArray;
     let mut states = Vec::new();
     let mut details = String::new();
@@ -393,25 +396,49 @@ pub(crate) fn failure_info(e: &objc2_foundation::NSError, seqs: &[(u32, u32)], l
         details.push_str(&format!("{} encoders reported, {} noted\n", states.len(), seqs.len()));
     }
     let (open, completed) = reached(&states, seqs);
+    let faulted = states.contains(&EncoderState::Faulted);
     // The failed command buffer's list: the report picks it, not fence state (review I-3).
-    super::LostInfo { list: (list_id != 0).then_some(list_id), open_at: open.into_iter().collect(), completed_at: completed.into_iter().collect(), details, ..Default::default() }
+    (super::LostInfo { list: (list_id != 0).then_some(list_id), open_at: open.into_iter().collect(), completed_at: completed.into_iter().collect(), details, ..Default::default() }, faulted)
 }
 
-/// Keep the first failure's report (with breadcrumbs): `MetalFence::wait` and the completed
-/// handler both call it, whichever comes first. A `trailing` command buffer (timestamp resolves)
-/// runs no encoder compushady numbered: the list is named, with no event reached.
+/// A failed command buffer's report, and what ranks it against another one (`replaces`).
+#[derive(Clone, Debug)]
+pub(crate) struct Failure {
+    pub info: super::LostInfo,
+    /// One of its encoders faulted: its list caused the loss (other command buffers in flight
+    /// fail too, with affected or pending encoders only).
+    pub faulted: bool,
+    /// It is a list's trailing command buffer (timestamp resolves): it names the list only.
+    pub trailing: bool,
+}
+
+/// Whether a new failure report (`faulted`, `trailing`) replaces the kept one. A list's own
+/// command buffer beats a trailing one, then a faulted encoder beats none; otherwise the first
+/// report stays. Completed handlers of different command buffers run in no defined order.
+pub(crate) fn replaces(kept: Option<&Failure>, faulted: bool, trailing: bool) -> bool {
+    match kept {
+        None => true,
+        Some(k) if k.trailing != trailing => k.trailing,
+        Some(k) => faulted && !k.faulted,
+    }
+}
+
+/// Keep a failure's report (with breadcrumbs) when it tells more than the kept one (`replaces`):
+/// `MetalFence::wait` and the completed handlers call it, in any order. A `trailing` command
+/// buffer runs no encoder compushady numbered: the list is named, with no event reached.
 pub(crate) fn keep_failure(gpu: &Gpu, e: &objc2_foundation::NSError, seqs: &[(u32, u32)], list_id: u64, trailing: bool) {
     if !gpu.breadcrumbs {
         return;
     }
-    gpu.failure.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| {
-        if !trailing {
-            return failure_info(e, seqs, list_id);
-        }
-        let mut info = failure_info(e, &[], list_id);
+    let (mut info, faulted) = failure_info(e, if trailing { &[] } else { seqs }, list_id);
+    if trailing {
         info.details.push_str("the list's trailing command buffer (timestamp resolves) failed: its encoders carry no groups\n");
-        info
-    });
+    }
+    // Compared and stored under one lock.
+    let mut kept = gpu.failure.lock().unwrap_or_else(|p| p.into_inner());
+    if replaces(kept.as_ref(), faulted, trailing) {
+        *kept = Some(Failure { info, faulted, trailing });
+    }
 }
 
 /// "MTLCommandBufferError <name> (<code>): <description>" (Q8).
@@ -491,10 +518,10 @@ impl DeviceImpl for MetalDevice {
     fn lost_reason(&self) -> Option<String> {
         self.gpu.lost.lock().unwrap().clone()
     }
-    /// The first failed command buffer's report (`MetalFence::wait` or the completed handler kept
-    /// it before the loss reached the core); nothing after the test hook.
+    /// The kept failure report (`keep_failure`: `MetalFence::wait` or a completed handler kept it
+    /// before the loss reached the core); nothing after the test hook.
     fn lost_info(&self) -> super::LostInfo {
-        self.gpu.failure.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+        self.gpu.failure.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.info.clone()).unwrap_or_default()
     }
     fn breadcrumb_kind(&self) -> &'static str {
         if self.gpu.breadcrumbs { "metal-encoder-status" } else { "none" }
@@ -660,5 +687,32 @@ mod tests {
         assert_eq!(reached(&[Completed, Completed, Faulted], &seqs), (Some(3), Some(3)));
         // More states than entries (an encoder compushady failed to note) maps nothing past the end.
         assert_eq!(reached(&[Completed, Completed, Completed, Faulted], &seqs), (None, Some(5)));
+    }
+
+    /// Apply `replaces` to `(list, faulted, trailing)` reports in arrival order: the kept list.
+    fn keep(reports: &[(u64, bool, bool)]) -> u64 {
+        let mut kept: Option<Failure> = None;
+        for &(list, faulted, trailing) in reports {
+            if replaces(kept.as_ref(), faulted, trailing) {
+                kept = Some(Failure { info: crate::backend::LostInfo { list: Some(list), ..Default::default() }, faulted, trailing });
+            }
+        }
+        kept.and_then(|k| k.info.list).unwrap()
+    }
+
+    #[test]
+    fn the_faulting_list_main_buffer_wins_whatever_the_order() {
+        // (list, faulted, trailing). A victim (affected or pending encoders only), then the
+        // faulter, and the other way round.
+        assert_eq!(keep(&[(1, false, false), (2, true, false)]), 2);
+        assert_eq!(keep(&[(2, true, false), (1, false, false)]), 2);
+        // A list's trailing command buffer, then its own (or another list's), and the reverse.
+        assert_eq!(keep(&[(1, false, true), (2, false, false)]), 2);
+        assert_eq!(keep(&[(2, false, false), (1, false, true)]), 2);
+        // A trailing buffer never displaces a main one, even a victim's.
+        assert_eq!(keep(&[(1, false, false), (2, false, true), (3, false, true)]), 1);
+        // Two victims (or two faulters): the first stays.
+        assert_eq!(keep(&[(1, false, false), (2, false, false)]), 1);
+        assert_eq!(keep(&[(1, true, false), (2, true, false)]), 1);
     }
 }
