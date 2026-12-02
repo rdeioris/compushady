@@ -488,6 +488,17 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
     result.map(|code| (code, loaded))
 }
 
+/// The text of `source` after DXC's preprocessor (`-P`), with the same defines, includes and
+/// SPIR-V predefines as a SPIR-V compile for `target`: includes are inlined and macros
+/// expanded, comments are gone.
+pub(crate) fn preprocess(source: &str, entry_point: &str, target: &str, options: &CompileOptions) -> Result<String> {
+    // Debug info and -WX change nothing the preprocessor writes.
+    let options = CompileOptions { debug_info: false, warnings_as_errors: false, ..options.clone() };
+    let tail = tail_args(&options, DxcOutput::Spirv, &[], None);
+    let (result, _) = compile_retrying(source, entry_point, target, DxcOutput::Spirv, &["-P"], &mut Vec::new(), &options, &tail);
+    result.map(|text| String::from_utf8_lossy(&text).trim_end_matches('\0').to_string())
+}
+
 /// HLSL text using inline ray tracing, which needs SPIR-V 1.4+ (Vulkan 1.2).
 fn uses_ray_queries(text: &str) -> bool {
     text.contains("RayQuery") || text.contains("RaytracingAccelerationStructure")

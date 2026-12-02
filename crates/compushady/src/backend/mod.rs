@@ -112,6 +112,11 @@ pub trait DeviceImpl: Send + Sync {
     fn backend(&self) -> BackendKind;
     fn info(&self) -> &DeviceInfo;
     fn capabilities(&self) -> Capabilities;
+    /// D3D12 `Int64ShaderOps`: DXIL flagged INT64_OPS is refused without it. Other backends
+    /// take no DXIL.
+    fn int64_ops(&self) -> bool {
+        false
+    }
     fn limits(&self) -> crate::Limits;
     fn shader_binary_type(&self) -> ShaderBinaryType;
     /// What the device can do with `format` (spec §5).

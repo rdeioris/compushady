@@ -680,12 +680,14 @@ pub fn compile_msl(source: &str, profile: &str, options: &CompileOptions, desc: 
     let hlsl = emulation_hlsl(source, desc)?;
     // Inline ray queries need SM 6.5; keep a newer model the library asked for.
     let minor = profile.rsplit('_').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(5).max(5);
-    let spirv = super::dxc::compile_with_options(&hlsl, ENTRY, &format!("cs_6_{minor}"), super::dxc::DxcOutput::SpirvInferredFormats, &[], options).map_err(|e| match e {
+    let profile = format!("cs_6_{minor}");
+    let (spirv, includes) = super::dxc::compile_recording(&hlsl, ENTRY, &profile, super::dxc::DxcOutput::SpirvInferredFormats, &[], options).map_err(|e| match e {
         Error::Shader { message, .. } if message.contains("recursi") => Error::Unsupported(format!(
             "recursive TraceRay (a shader tracing rays with its own payload type) on Metal, where ray tracing pipelines are emulated: {message}"
         )),
         e => e,
     })?;
+    super::refuse_byte_address_int64(&hlsl, &includes, ENTRY, &profile, options)?;
     let (msl, entry, workgroup_size) = super::spirv_cross_compile::to_msl_with(&spirv, true)?;
     Ok(ShaderBlob { binary_type: ShaderBinaryType::Msl, code: msl.into_bytes(), entry_point: Some(entry), workgroup_size })
 }

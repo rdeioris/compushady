@@ -40,7 +40,12 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
 
 /// `to_msl`; `raw_user_ids` keeps the hit group offset that Metal TLAS user IDs carry in their
 /// top 8 bits (the emulated RayTracer reads it), otherwise `InstanceID()` masks it away.
+///
+/// SPIR-V with 64-bit atomics is refused (`Error::Unsupported` naming the capability): this
+/// SPIRV-Cross can't translate them, and Metal has neither `Capabilities::int64_atomics` nor
+/// `int64_atomics_shared`.
 pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u32; 3])> {
+    crate::shaders::check_int64_need(crate::shaders::spirv_int64_atomics(spirv)?, &crate::Capabilities::default(), "Metal")?;
     let words = words(spirv)?;
     let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
     let resources = compiler.shader_resources().map_err(err)?;

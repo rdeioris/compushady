@@ -1770,6 +1770,8 @@ impl DeviceImpl for VulkanDevice {
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.as_ref().is_some_and(|l| l.timestamps),
             reusable_lists: true,
+            int64_atomics: false,
+            int64_atomics_shared: false,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

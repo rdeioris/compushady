@@ -286,11 +286,11 @@ impl Device {
     pub fn shader_binary_type(&self) -> ShaderBinaryType {
         self.inner.shader_binary_type()
     }
-    /// The blob of `shader` for this device. A shader built with 16-bit types is refused on a
-    /// device without them (spec §3.4).
+    /// The blob of `shader` for this device. A shader built with 16-bit types, or using 64-bit
+    /// atomics, is refused on a device without them (`shaders::check_features`).
     pub(crate) fn pipeline_blob(&self, shader: &(impl ShaderSource + ?Sized)) -> Result<Arc<ShaderBlob>> {
         let blob = shader.blob_for(self.shader_binary_type())?;
-        crate::shaders::check_16bit(&blob, &self.capabilities(), &self.info().name)?;
+        crate::shaders::check_features(&blob, &self.capabilities(), self.inner.int64_ops(), &self.info().name)?;
         Ok(blob)
     }
     pub fn debug_messages(&self) -> Vec<String> {

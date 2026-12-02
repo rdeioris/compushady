@@ -115,6 +115,14 @@ pub struct Capabilities {
     /// [`Device::submit_recorded`](crate::Device::submit_recorded). Every backend has them;
     /// [`RecordedList`](crate::RecordedList) says how each one submits a recorded list.
     pub reusable_lists: bool,
+    /// Atomic operations on 64-bit integers in storage buffers. Byte-address buffers only on
+    /// D3D12 (DXC can't compile them correctly to SPIR-V). D3D12: shader model 6.6,
+    /// Int64ShaderOps and 64-bit atomics on descriptor-heap resources. Vulkan: shaderInt64 and
+    /// shaderBufferInt64Atomics. wgpu: SHADER_INT64_ATOMIC_ALL_OPS. Never on Metal or MoltenVK.
+    /// A shader that needs it is refused with `Error::Unsupported` where it is missing.
+    pub int64_atomics: bool,
+    /// `int64_atomics`, and on group-shared memory too.
+    pub int64_atomics_shared: bool,
 }
 
 /// Sizes and counts a renderer needs to plan around ([`Device::limits`](crate::Device::limits)).
