@@ -14,6 +14,10 @@
 //!   `CompushadyCompileOptions` (NULL or a zeroed struct: the plain compile).
 //! - Shader compile failures return `COMPUSHADY_ERROR_SHADER` (12); their diagnostics are read with
 //!   `compushady_last_diagnostic_count()` and `compushady_last_diagnostic()`.
+//! - `COMPUSHADY_ERROR_DEVICE_LOST` (13) means the device was lost; every later fallible call on it
+//!   or its objects returns it too. `compushady_last_device_lost_report()` gives the reason and,
+//!   with breadcrumbs on (`compushady_set_breadcrumbs()` before the device is discovered), what
+//!   the GPU was doing.
 //! - Strings are UTF-8, NUL terminated.
 
 #![allow(clippy::missing_safety_doc)]
@@ -23,6 +27,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use compushady as cs;
 use compushady::shaders::IncludeResolver;
@@ -55,8 +60,48 @@ struct StoredDiagnostic {
     message: CString,
 }
 
+/// The last device loss on this thread, as C strings (the pointers in `CompushadyDeviceLostReport`
+/// point into it).
+struct StoredLost {
+    reason: CString,
+    report: Option<StoredReport>,
+}
+
+struct StoredReport {
+    list: CString,
+    // Owners of the strings the `*_ptrs` vectors point at.
+    #[allow(dead_code)]
+    open_groups: Vec<CString>,
+    open_group_ptrs: Vec<*const c_char>,
+    last_completed: Option<CString>,
+    fault_address: Option<u64>,
+    #[allow(dead_code)]
+    fault_resources: Vec<CString>,
+    fault_resource_ptrs: Vec<*const c_char>,
+    details: CString,
+}
+
+impl StoredReport {
+    fn new(r: &cs::DeviceLostReport) -> StoredReport {
+        let open_groups: Vec<CString> = r.open_groups.iter().map(|g| c_string(g)).collect();
+        let fault_resources: Vec<CString> = r.fault_resources.iter().map(|g| c_string(g)).collect();
+        // The CString heap buffers do not move when the vectors do.
+        StoredReport {
+            list: c_string(&r.list),
+            open_group_ptrs: open_groups.iter().map(|c| c.as_ptr()).collect(),
+            open_groups,
+            last_completed: r.last_completed.as_deref().map(c_string),
+            fault_address: r.fault_address,
+            fault_resource_ptrs: fault_resources.iter().map(|c| c.as_ptr()).collect(),
+            fault_resources,
+            details: c_string(&r.details),
+        }
+    }
+}
+
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_LOST: RefCell<Option<StoredLost>> = const { RefCell::new(None) };
     static LAST_DIAGNOSTICS: RefCell<Vec<StoredDiagnostic>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -68,6 +113,7 @@ fn set_error(code: i32, msg: String) -> i32 {
     let msg = c_string(&msg);
     LAST_ERROR.with(|e| *e.borrow_mut() = msg);
     LAST_DIAGNOSTICS.with(|d| d.borrow_mut().clear());
+    LAST_LOST.with(|l| *l.borrow_mut() = None);
     code
 }
 
@@ -104,6 +150,11 @@ fn fail(e: cs::Error) -> i32 {
             })
             .collect();
         LAST_DIAGNOSTICS.with(|d| *d.borrow_mut() = stored);
+    }
+    // After set_error, which clears the previous loss.
+    if let cs::Error::DeviceLost { reason, report } = &e {
+        let stored = StoredLost { reason: c_string(reason), report: report.as_deref().map(StoredReport::new) };
+        LAST_LOST.with(|l| *l.borrow_mut() = Some(stored));
     }
     code
 }
@@ -187,6 +238,78 @@ pub extern "C" fn compushady_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn compushady_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// What the GPU was doing when the device was lost (`compushady_last_device_lost_report`).
+/// Every pointer is valid until the next failing call on this thread.
+#[repr(C)]
+pub struct CompushadyDeviceLostReport {
+    pub reason: *const c_char,
+    /// 0 when breadcrumbs were off: every pointer below is then NULL and the counts 0.
+    pub has_report: u32,
+    /// Label of the command list that was executing ("" when unknown).
+    pub list: *const c_char,
+    /// The debug groups open in that list, outermost first.
+    pub open_groups: *const *const c_char,
+    pub open_group_count: u32,
+    /// The last group or marker completed in that list; NULL for none.
+    pub last_completed: *const c_char,
+    pub has_fault_address: u32,
+    pub fault_address: u64,
+    /// Labels of resources at or near the fault address.
+    pub fault_resources: *const *const c_char,
+    pub fault_resource_count: u32,
+    /// Backend-specific text.
+    pub details: *const c_char,
+}
+
+/// The last device loss (`COMPUSHADY_ERROR_DEVICE_LOST`) raised on this thread; any other failure
+/// clears it. Returns `COMPUSHADY_ERROR_VALUE` when there is none, or `out` is NULL, without
+/// touching the thread's error state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_last_device_lost_report(out: *mut CompushadyDeviceLostReport) -> i32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return COMPUSHADY_ERROR_VALUE };
+    LAST_LOST.with(|l| match l.borrow().as_ref() {
+        Some(s) => {
+            let mut r = CompushadyDeviceLostReport {
+                reason: s.reason.as_ptr(),
+                has_report: 0,
+                list: ptr::null(),
+                open_groups: ptr::null(),
+                open_group_count: 0,
+                last_completed: ptr::null(),
+                has_fault_address: 0,
+                fault_address: 0,
+                fault_resources: ptr::null(),
+                fault_resource_count: 0,
+                details: ptr::null(),
+            };
+            if let Some(d) = &s.report {
+                r.has_report = 1;
+                r.list = d.list.as_ptr();
+                r.open_groups = d.open_group_ptrs.as_ptr();
+                r.open_group_count = d.open_group_ptrs.len() as u32;
+                r.last_completed = d.last_completed.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+                r.has_fault_address = d.fault_address.is_some() as u32;
+                r.fault_address = d.fault_address.unwrap_or(0);
+                r.fault_resources = d.fault_resource_ptrs.as_ptr();
+                r.fault_resource_count = d.fault_resource_ptrs.len() as u32;
+                r.details = d.details.as_ptr();
+            }
+            *out = r;
+            COMPUSHADY_OK
+        }
+        None => COMPUSHADY_ERROR_VALUE,
+    })
+}
+
+static BREADCRUMBS: AtomicBool = AtomicBool::new(false);
+
+/// Record breadcrumbs for device-lost reports on devices discovered afterwards (process wide; off
+/// by default, `COMPUSHADY_BREADCRUMBS=1` also turns it on).
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_set_breadcrumbs(enable: u32) {
+    BREADCRUMBS.store(enable != 0, Ordering::Relaxed);
 }
 
 #[repr(C)]
@@ -279,7 +402,7 @@ pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, d
         let kind = BackendKind::from_name(name)
             .filter(|k| BackendKind::available().contains(k))
             .ok_or_else(|| set_error(COMPUSHADY_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
-        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0, ..Default::default() }).check()?;
+        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0, breadcrumbs: BREADCRUMBS.load(Ordering::Relaxed), ..Default::default() }).check()?;
         unsafe { out(list, CompushadyDeviceList(devices)) }
     })
 }
@@ -392,6 +515,54 @@ pub unsafe extern "C" fn compushady_heap_info(heap: *const CompushadyHeap, heap_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_heap_free(heap: *mut CompushadyHeap) {
     unsafe { free(heap) }
+}
+
+/// 1 once the device is lost (`COMPUSHADY_ERROR_DEVICE_LOST` from every fallible call).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_is_lost(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.is_lost()) as u32
+}
+
+/// Mark the device lost with `reason`, as a backend would (tests).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_debug_lose(device: *const CompushadyDevice, reason: *const c_char) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        d.0.debug_lose(unsafe { str_arg(reason)? });
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timestamps
+
+pub struct CompushadyTimestamps(cs::TimestampQueries);
+
+/// `count` timestamp slots; `COMPUSHADY_ERROR_UNSUPPORTED` where the device has none
+/// (`compushady_device_has_timestamps`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_timestamps(device: *const CompushadyDevice, count: u32, out_queries: *mut *mut CompushadyTimestamps) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(device)? }.0.create_timestamps(count).check()?;
+        unsafe { out(out_queries, CompushadyTimestamps(q)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_timestamps_free(queries: *mut CompushadyTimestamps) {
+    unsafe { free(queries) }
+}
+
+/// Nanoseconds per tick of resolved timestamps (0 for a NULL device).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_timestamp_period_ns(device: *const CompushadyDevice) -> f64 {
+    unsafe { device.as_ref() }.map_or(0.0, |d| d.0.timestamp_period_ns())
+}
+
+/// 1 when the device can write timestamps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_timestamps(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().timestamps) as u32
 }
 
 /// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
@@ -2992,6 +3163,65 @@ pub unsafe extern "C" fn compushady_command_list_draw_indexed_indirect(
     })
 }
 
+/// Name the list (capture tools, device-lost reports).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_label(list: *mut CompushadyCommandList, label: *const c_char) -> i32 {
+    guard(|| {
+        let label = unsafe { str_arg(label)? };
+        unsafe { with_list(list, |l| Ok(l.set_label(label))) }
+    })
+}
+
+/// Open a debug group; a list must close every group it opens.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_push_group(list: *mut CompushadyCommandList, name: *const c_char) -> i32 {
+    guard(|| {
+        let name = unsafe { str_arg(name)? };
+        unsafe { with_list(list, |l| Ok(l.push_group(name))) }
+    })
+}
+
+/// Close the innermost debug group.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_pop_group(list: *mut CompushadyCommandList) -> i32 {
+    guard(|| unsafe { with_list(list, |l| l.pop_group().check()) })
+}
+
+/// A point marker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_marker(list: *mut CompushadyCommandList, name: *const c_char) -> i32 {
+    guard(|| {
+        let name = unsafe { str_arg(name)? };
+        unsafe { with_list(list, |l| Ok(l.marker(name))) }
+    })
+}
+
+/// Record a timestamp in slot `index`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_write_timestamp(list: *mut CompushadyCommandList, queries: *const CompushadyTimestamps, index: u32) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(queries)? };
+        unsafe { with_list(list, |l| l.write_timestamp(&q.0, index).check()) }
+    })
+}
+
+/// Write slots `start..end` as little-endian u64 ticks into `buffer` at `offset`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_resolve_timestamps(
+    list: *mut CompushadyCommandList,
+    queries: *const CompushadyTimestamps,
+    start: u32,
+    end: u32,
+    buffer: *const CompushadyResource,
+    offset: u64,
+) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(queries)? };
+        let b = unsafe { obj(buffer)? };
+        unsafe { with_list(list, |l| l.resolve_timestamps(&q.0, start..end, &b.0, offset).check()) }
+    })
+}
+
 /// Submit `list` (consumed even on error: later calls on the handle fail, free it as usual);
 /// `fence` receives the completion.
 #[unsafe(no_mangle)]
@@ -3005,6 +3235,37 @@ pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevic
         let f = d.0.submit(l).check()?;
         unsafe { out(fence, CompushadyFence(f)) }
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Labels
+
+macro_rules! set_label_fn {
+    ($name:ident, $ty:ty) => {
+        /// Name the object for capture tools and validation messages.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(object: *const $ty, label: *const c_char) -> i32 {
+            guard(|| {
+                let o = unsafe { obj(object)? };
+                o.0.set_label(unsafe { str_arg(label)? });
+                Ok(())
+            })
+        }
+    };
+}
+
+set_label_fn!(compushady_resource_set_label, CompushadyResource);
+set_label_fn!(compushady_compute_set_label, CompushadyCompute);
+set_label_fn!(compushady_rasterizer_set_label, CompushadyRasterizer);
+set_label_fn!(compushady_raytracer_set_label, CompushadyRayTracer);
+set_label_fn!(compushady_sampler_set_label, CompushadySampler);
+set_label_fn!(compushady_heap_set_label, CompushadyHeap);
+set_label_fn!(compushady_descriptor_heap_set_label, CompushadyDescriptorHeap);
+
+/// What `compushady_resource_set_label` stored; NULL for none (free with `compushady_string_free`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_label(resource: *const CompushadyResource) -> *mut c_char {
+    unsafe { resource.as_ref() }.and_then(|r| r.0.label()).map_or(ptr::null_mut(), owned_string)
 }
 
 #[cfg(test)]
@@ -3135,5 +3396,111 @@ mod tests {
         assert_eq!(calls.asked, ["both.hlsl", "callback.hlsl", "dir.hlsl", "nowhere.hlsl", "latin1.hlsl"]);
         assert_eq!(calls.freed, ["from the callback", "from the callback", "// caf\u{fffd}"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn first_device() -> *mut CompushadyDevice {
+        let name = compushady_default_backend();
+        let backend = unsafe { CStr::from_ptr(name) }.to_owned();
+        unsafe { compushady_string_free(name) };
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_list_create(backend.as_ptr(), 0, &mut list) }, COMPUSHADY_OK);
+        let mut device = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_list_get(list, 0, &mut device) }, COMPUSHADY_OK);
+        unsafe { compushady_device_list_free(list) };
+        device
+    }
+
+    #[test]
+    fn groups_labels_and_a_lost_device() {
+        let device = first_device();
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_command_list(device, &mut list) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_set_label(list, c"frame".as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_push_group(list, c"shadows".as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_marker(list, c"cascade 0".as_ptr()) }, COMPUSHADY_OK);
+        let mut fence = ptr::null_mut();
+        // Unbalanced: refused at submit.
+        assert_eq!(unsafe { compushady_device_submit(device, list, &mut fence) }, COMPUSHADY_ERROR_VALUE);
+        unsafe { compushady_command_list_free(list) };
+        assert_eq!(unsafe { compushady_device_debug_lose(device, c"test hook".as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_device_is_lost(device) }, 1);
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_command_list(device, &mut list) }, COMPUSHADY_ERROR_DEVICE_LOST);
+        let mut report: CompushadyDeviceLostReport = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { compushady_last_device_lost_report(&mut report) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { CStr::from_ptr(report.reason) }.to_str().unwrap(), "test hook");
+        assert_eq!(report.has_report, 0);
+        // Any other failure clears it.
+        assert_eq!(unsafe { compushady_device_debug_lose(device, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_last_device_lost_report(&mut report) }, COMPUSHADY_ERROR_VALUE);
+        unsafe { compushady_device_free(device) };
+    }
+
+    #[test]
+    fn timestamps_resolve_into_a_readback_buffer() {
+        let device = first_device();
+        if unsafe { compushady_device_has_timestamps(device) } == 0 {
+            let mut ts = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_timestamps(device, 2, &mut ts) }, COMPUSHADY_ERROR_UNSUPPORTED);
+            println!("skipped: no timestamps");
+            unsafe { compushady_device_free(device) };
+            return;
+        }
+        assert!(unsafe { compushady_device_timestamp_period_ns(device) } > 0.0);
+        let mut ts = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_timestamps(device, 2, &mut ts) }, COMPUSHADY_OK);
+        let mut rb = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_buffer(device, 2, 16, 0, 0, ptr::null(), 0, 0, &mut rb) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_resource_set_label(rb, c"ticks".as_ptr()) }, COMPUSHADY_OK);
+        let label = unsafe { compushady_resource_label(rb) };
+        assert_eq!(unsafe { CStr::from_ptr(label) }, c"ticks");
+        unsafe { compushady_string_free(label) };
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_command_list(device, &mut list) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_write_timestamp(list, ts, 0) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_write_timestamp(list, ts, 1) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_resolve_timestamps(list, ts, 0, 2, rb, 0) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_resolve_timestamps(list, ts, 0, 3, rb, 0) }, COMPUSHADY_ERROR_VALUE);
+        let mut fence = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_submit(device, list, &mut fence) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_fence_wait(fence) }, COMPUSHADY_OK);
+        let mut out = [0u8; 16];
+        let mut written = 0usize;
+        assert_eq!(unsafe { compushady_resource_readback(rb, 0, 0, out.as_mut_ptr(), 16, &mut written) }, COMPUSHADY_OK);
+        let (a, b) = (u64::from_le_bytes(out[..8].try_into().unwrap()), u64::from_le_bytes(out[8..].try_into().unwrap()));
+        assert!(a != 0 && a <= b, "{a} {b}");
+        unsafe {
+            compushady_fence_free(fence);
+            compushady_command_list_free(list);
+            compushady_resource_free(rb);
+            compushady_timestamps_free(ts);
+            compushady_device_free(device);
+        }
+    }
+
+    #[test]
+    fn a_report_reaches_the_c_struct() {
+        let report = cs::DeviceLostReport {
+            list: "frame".into(),
+            open_groups: vec!["shadows".into(), "cascade".into()],
+            last_completed: None,
+            fault_address: Some(0x1234),
+            fault_resources: vec!["albedo".into()],
+            details: "ring reset".into(),
+        };
+        assert_eq!(fail(cs::Error::DeviceLost { reason: "hang".into(), report: Some(Box::new(report)) }), COMPUSHADY_ERROR_DEVICE_LOST);
+        let mut r: CompushadyDeviceLostReport = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { compushady_last_device_lost_report(&mut r) }, COMPUSHADY_OK);
+        let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string();
+        assert_eq!((text(r.reason), r.has_report, text(r.list), text(r.details)), ("hang".into(), 1, "frame".into(), "ring reset".into()));
+        assert_eq!(r.open_group_count, 2);
+        let groups = unsafe { slice::from_raw_parts(r.open_groups, 2) };
+        assert_eq!((text(groups[0]), text(groups[1])), ("shadows".into(), "cascade".into()));
+        assert!(r.last_completed.is_null());
+        assert_eq!((r.has_fault_address, r.fault_address, r.fault_resource_count), (1, 0x1234, 1));
+        assert_eq!(text(unsafe { *r.fault_resources }), "albedo");
+        // A later failure replaces it.
+        fail(cs::Error::Value("x".into()));
+        assert_eq!(unsafe { compushady_last_device_lost_report(&mut r) }, COMPUSHADY_ERROR_VALUE);
     }
 }
