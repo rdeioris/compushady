@@ -70,13 +70,11 @@ struct StoredLost {
 struct StoredReport {
     list: CString,
     // Owners of the strings the `*_ptrs` vectors point at.
-    #[allow(dead_code)]
-    open_groups: Vec<CString>,
+    _open_groups: Vec<CString>,
     open_group_ptrs: Vec<*const c_char>,
     last_completed: Option<CString>,
     fault_address: Option<u64>,
-    #[allow(dead_code)]
-    fault_resources: Vec<CString>,
+    _fault_resources: Vec<CString>,
     fault_resource_ptrs: Vec<*const c_char>,
     details: CString,
 }
@@ -89,11 +87,11 @@ impl StoredReport {
         StoredReport {
             list: c_string(&r.list),
             open_group_ptrs: open_groups.iter().map(|c| c.as_ptr()).collect(),
-            open_groups,
+            _open_groups: open_groups,
             last_completed: r.last_completed.as_deref().map(c_string),
             fault_address: r.fault_address,
             fault_resource_ptrs: fault_resources.iter().map(|c| c.as_ptr()).collect(),
-            fault_resources,
+            _fault_resources: fault_resources,
             details: c_string(&r.details),
         }
     }
@@ -249,14 +247,14 @@ pub struct CompushadyDeviceLostReport {
     pub has_report: u32,
     /// Label of the command list that was executing ("" when unknown).
     pub list: *const c_char,
-    /// The debug groups open in that list, outermost first.
+    /// The debug groups open in that list, outermost first; NULL when the count is 0.
     pub open_groups: *const *const c_char,
     pub open_group_count: u32,
     /// The last group or marker completed in that list; NULL for none.
     pub last_completed: *const c_char,
     pub has_fault_address: u32,
     pub fault_address: u64,
-    /// Labels of resources at or near the fault address.
+    /// Labels of resources at or near the fault address; NULL when the count is 0.
     pub fault_resources: *const *const c_char,
     pub fault_resource_count: u32,
     /// Backend-specific text.
@@ -287,12 +285,12 @@ pub unsafe extern "C" fn compushady_last_device_lost_report(out: *mut Compushady
             if let Some(d) = &s.report {
                 r.has_report = 1;
                 r.list = d.list.as_ptr();
-                r.open_groups = d.open_group_ptrs.as_ptr();
+                r.open_groups = if d.open_group_ptrs.is_empty() { ptr::null() } else { d.open_group_ptrs.as_ptr() };
                 r.open_group_count = d.open_group_ptrs.len() as u32;
                 r.last_completed = d.last_completed.as_ref().map_or(ptr::null(), |c| c.as_ptr());
                 r.has_fault_address = d.fault_address.is_some() as u32;
                 r.fault_address = d.fault_address.unwrap_or(0);
-                r.fault_resources = d.fault_resource_ptrs.as_ptr();
+                r.fault_resources = if d.fault_resource_ptrs.is_empty() { ptr::null() } else { d.fault_resource_ptrs.as_ptr() };
                 r.fault_resource_count = d.fault_resource_ptrs.len() as u32;
                 r.details = d.details.as_ptr();
             }
@@ -3163,7 +3161,8 @@ pub unsafe extern "C" fn compushady_command_list_draw_indexed_indirect(
     })
 }
 
-/// Name the list (capture tools, device-lost reports).
+/// Name the list (capture tools, device-lost reports). A NULL label is refused
+/// (`COMPUSHADY_ERROR_VALUE`); there is no way to clear a label.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_command_list_set_label(list: *mut CompushadyCommandList, label: *const c_char) -> i32 {
     guard(|| {
@@ -3242,7 +3241,8 @@ pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevic
 
 macro_rules! set_label_fn {
     ($name:ident, $ty:ty) => {
-        /// Name the object for capture tools and validation messages.
+        /// Name the object for capture tools and validation messages. A NULL label is refused
+        /// (`COMPUSHADY_ERROR_VALUE`); there is no way to clear a label.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(object: *const $ty, label: *const c_char) -> i32 {
             guard(|| {
@@ -3418,10 +3418,28 @@ mod tests {
         assert_eq!(unsafe { compushady_command_list_set_label(list, c"frame".as_ptr()) }, COMPUSHADY_OK);
         assert_eq!(unsafe { compushady_command_list_push_group(list, c"shadows".as_ptr()) }, COMPUSHADY_OK);
         assert_eq!(unsafe { compushady_command_list_marker(list, c"cascade 0".as_ptr()) }, COMPUSHADY_OK);
+        // NULL arguments are refused, not crashed on.
+        assert_eq!(unsafe { compushady_command_list_set_label(list, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_command_list_push_group(ptr::null_mut(), c"x".as_ptr()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_command_list_marker(list, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_device_create_timestamps(device, 1, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         let mut fence = ptr::null_mut();
         // Unbalanced: refused at submit.
         assert_eq!(unsafe { compushady_device_submit(device, list, &mut fence) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_command_list_free(list) };
+        // A balanced group submits; a pop with nothing open is refused.
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_command_list(device, &mut list) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_pop_group(list) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_command_list_push_group(list, c"g".as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_command_list_pop_group(list) }, COMPUSHADY_OK);
+        let mut fence = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_submit(device, list, &mut fence) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_fence_wait(fence) }, COMPUSHADY_OK);
+        unsafe {
+            compushady_fence_free(fence);
+            compushady_command_list_free(list);
+        }
         assert_eq!(unsafe { compushady_device_debug_lose(device, c"test hook".as_ptr()) }, COMPUSHADY_OK);
         assert_eq!(unsafe { compushady_device_is_lost(device) }, 1);
         let mut list = ptr::null_mut();
@@ -3429,7 +3447,9 @@ mod tests {
         let mut report: CompushadyDeviceLostReport = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { compushady_last_device_lost_report(&mut report) }, COMPUSHADY_OK);
         assert_eq!(unsafe { CStr::from_ptr(report.reason) }.to_str().unwrap(), "test hook");
-        assert_eq!(report.has_report, 0);
+        if std::env::var_os("COMPUSHADY_BREADCRUMBS").is_none() {
+            assert_eq!(report.has_report, 0);
+        }
         // Any other failure clears it.
         assert_eq!(unsafe { compushady_device_debug_lose(device, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_last_device_lost_report(&mut report) }, COMPUSHADY_ERROR_VALUE);
@@ -3499,6 +3519,11 @@ mod tests {
         assert!(r.last_completed.is_null());
         assert_eq!((r.has_fault_address, r.fault_address, r.fault_resource_count), (1, 0x1234, 1));
         assert_eq!(text(unsafe { *r.fault_resources }), "albedo");
+        // Empty lists are NULL, not dangling.
+        let empty = cs::DeviceLostReport { list: "l".into(), ..Default::default() };
+        fail(cs::Error::DeviceLost { reason: "hang".into(), report: Some(Box::new(empty)) });
+        assert_eq!(unsafe { compushady_last_device_lost_report(&mut r) }, COMPUSHADY_OK);
+        assert!(r.open_groups.is_null() && r.fault_resources.is_null());
         // A later failure replaces it.
         fail(cs::Error::Value("x".into()));
         assert_eq!(unsafe { compushady_last_device_lost_report(&mut r) }, COMPUSHADY_ERROR_VALUE);
