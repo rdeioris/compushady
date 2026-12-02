@@ -496,12 +496,15 @@ _sig(
 _sig("compushady_raytracer_free", [_vp], None)
 _sig("compushady_raytracer_dispatch_rays", [_vp, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_raytracer_dispatch_rays_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
+_sig("compushady_raytracer_dispatch_rays_indirect", [_vp, _vp, _u64, _vp, _usize])
+_sig("compushady_raytracer_dispatch_rays_indirect_submit", [_vp, _vp, _u64, _vp, _usize, _out])
 _sig("compushady_raytracer_bind", [_vp, _u32, _u32, _vp])
 _sig("compushady_device_create_command_list", [_vp, _out])
 _sig("compushady_command_list_free", [_vp], None)
 _sig("compushady_command_list_dispatch", [_vp, _vp, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_command_list_dispatch_indirect", [_vp, _vp, _vp, _u64, _vp, _usize])
 _sig("compushady_command_list_dispatch_rays", [_vp, _vp, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_command_list_dispatch_rays_indirect", [_vp, _vp, _vp, _u64, _vp, _usize])
 _sig("compushady_command_list_draw", [_vp, _vp, _u32, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_command_list_draw_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
 _sig("compushady_command_list_dispatch_mesh", [_vp, _vp, _u32, _u32, _u32, _vp, _usize])
@@ -1508,6 +1511,14 @@ class RayTracer(_Labelled):
         ptr, length, keep = _readable(push if push is not None else b"")
         return Fence(_create(_lib.compushady_raytracer_dispatch_rays_submit, self, x, y, z, ptr, length))
 
+    def dispatch_rays_indirect(self, indirect_buffer, offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_raytracer_dispatch_rays_indirect(self, indirect_buffer, offset, ptr, length))
+
+    def dispatch_rays_indirect_submit(self, indirect_buffer, offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        return Fence(_create(_lib.compushady_raytracer_dispatch_rays_indirect_submit, self, indirect_buffer, offset, ptr, length))
+
     def _bind(self, cls, index, resource):
         _check(_lib.compushady_raytracer_bind(self, cls, index, resource))
         self._keep.append([resource])
@@ -1576,6 +1587,10 @@ class CommandList(_Handle):
     def dispatch_rays(self, raytracer, x, y, z, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")
         _check(_lib.compushady_command_list_dispatch_rays(self, raytracer, x, y, z, ptr, length))
+
+    def dispatch_rays_indirect(self, raytracer, args, offset=0, push=None):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        _check(_lib.compushady_command_list_dispatch_rays_indirect(self, raytracer, args, offset, ptr, length))
 
     def draw(self, rasterizer, vertices, instances=1, first_vertex=0, first_instance=0, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")

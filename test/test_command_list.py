@@ -2,7 +2,7 @@ import struct
 import unittest
 
 import compushady.config
-from compushady import Buffer, Compute, CommandList, HEAP_UPLOAD, HEAP_READBACK, Rasterizer, Texture2D
+from compushady import Buffer, Compute, CommandList, HEAP_UPLOAD, HEAP_READBACK, Rasterizer, RayTracer, SHADER_TARGET_TYPE_LIB, Texture2D
 from compushady.formats import R8G8B8A8_UNORM
 from compushady.shaders import hlsl
 
@@ -168,6 +168,66 @@ class CommandListBarrierTests(unittest.TestCase):
         cl.dispatch(inc, 1, 1, 1)
         cl.submit().wait()
         self.assertEqual(read_u32(buf), [2] * 64)
+
+
+COVER_LIBRARY = """
+RWStructuredBuffer<uint> cover : register(u0);
+RWStructuredBuffer<uint> dims : register(u1);
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint3 i = DispatchRaysIndex();
+    uint3 n = DispatchRaysDimensions();
+    uint index = (i.z * n.y + i.y) * n.x + i.x;
+    cover[index] = 1 + index;
+    if (i.x == 0 && i.y == 0 && i.z == 0)
+    {
+        dims[0] = n.x;
+        dims[1] = n.y;
+        dims[2] = n.z;
+    }
+}
+"""
+
+
+def args_writer(index, x, y, z):
+    # Slow on purpose, as tests/command_list.rs's args_writer (plan Q13): a dependent chain of
+    # 1 << 18 multiply-adds, and stored values that depend on it.
+    return (
+        "RWStructuredBuffer<uint> args : register(u0);\n"
+        "[numthreads(1, 1, 1)]\n"
+        "void main()\n"
+        "{\n"
+        "uint v = args[%d];\n"
+        "for (uint i = 0; i < (1u << 18); i++)\n"
+        "v = v * 1664525u + 1013904223u;\n"
+        "uint k = v == 0x9e3779b9u ? 0x80000000u : 0u;\n"
+        "args[%d] = %du ^ k; args[%d] = %du ^ k; args[%d] = %du ^ k;\n"
+        "}\n" % (index, index, x, index + 1, y, index + 2, z)
+    )
+
+
+class CommandListRaysIndirectTests(unittest.TestCase):
+    def setUp(self):
+        if compushady.get_backend().name not in ("d3d12", "vulkan", "metal"):
+            self.skipTest("ray tracing pipelines need the d3d12, vulkan or metal backend")
+
+    def test_args_written_by_a_dispatch(self):
+        args = gpu_u32([0] * 8)
+        writer = Compute(hlsl.compile(args_writer(4, 13, 7, 2)), uav=[args])
+        cover = gpu_u32([0xFFFFFFFF] * 256)
+        dims = gpu_u32([0xFFFFFFFF] * 4)
+        try:
+            raytracer = RayTracer(hlsl.compile(COVER_LIBRARY, target_type=SHADER_TARGET_TYPE_LIB), uav=[cover, dims], raygen="raygen")
+        except NotImplementedError as e:
+            self.skipTest(str(e))
+        cl = CommandList()
+        cl.dispatch(writer, 1, 1, 1)
+        cl.dispatch_rays_indirect(raytracer, args, 16)
+        cl.submit().wait()
+        self.assertEqual(read_u32(cover), [i + 1 if i < 182 else 0xFFFFFFFF for i in range(256)])
+        self.assertEqual(read_u32(dims), [13, 7, 2, 0xFFFFFFFF])
 
 
 if __name__ == "__main__":
