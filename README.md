@@ -762,10 +762,11 @@ commands.submit().wait()
 ```
 
 * The buffer holds 3 uint32 (width, height, depth) at `offset`, a multiple of 4. It is a default
-  or upload buffer, not readback and not sparse. A size of 0 launches nothing. Anything else is a
-  `ValueError`.
+  or upload buffer, not readback and not sparse. A size of 0 launches nothing. Any other offset or
+  buffer is a `ValueError`.
 * `raytracer.dispatch_rays_indirect(args, offset=0)`, `_submit` and `_async` are the one-shot forms.
 * Sizes are not checked against the device's limits (2^30 rays on D3D12): the GPU writes them.
+  Metal's emulation has no such limit; stay within 2^30 rays for portable code.
 * Rust has `CommandList::dispatch_rays_indirect` and `RayTracer::dispatch_rays_indirect*`, and C
   has `compushady_command_list_dispatch_rays_indirect`,
   `compushady_raytracer_dispatch_rays_indirect` and

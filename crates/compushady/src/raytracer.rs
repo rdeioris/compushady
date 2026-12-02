@@ -216,7 +216,8 @@ impl RayTracer {
     /// Default or Upload buffer, not sparse; `offset` is a multiple of 4. A size of 0 launches
     /// nothing. Sizes past the device's limits (2^30 rays on D3D12, Vulkan's
     /// `maxRayDispatchInvocationCount` and per-dimension limits) are the caller's to avoid: the
-    /// GPU writes them, and compushady neither checks nor clamps them.
+    /// GPU writes them, and compushady neither checks nor clamps them. Metal's emulation has no
+    /// such limit; stay within 2^30 rays for portable code.
     pub fn dispatch_rays_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         Device::finish(self.dispatch_rays_indirect_submit(args, offset, push)?)
     }
