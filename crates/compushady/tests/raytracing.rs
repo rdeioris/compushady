@@ -1,6 +1,8 @@
 //! Inline ray tracing (BLAS/TLAS + RayQuery) on every backend that supports it.
 use compushady::*;
 
+mod debug_common;
+
 fn floats(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
@@ -11,6 +13,97 @@ fn gpu_buffer(device: &Device, data: &[u8]) -> Buffer {
     let buffer = device.create_buffer(BufferDesc { size: data.len() as u64, ..Default::default() }).unwrap();
     staging.copy_to(&buffer, &CopyRegion::default()).unwrap();
     buffer
+}
+
+/// Backends whose dispatch_rays_indirect is not built yet: their tests skip.
+const RAYS_INDIRECT_NOT_YET: &[BackendKind] = &[BackendKind::D3D12, BackendKind::Metal];
+
+/// A structured buffer of `values` (u32).
+fn gpu_words(device: &Device, values: &[u32]) -> Buffer {
+    debug_common::gpu_buffer(device, &debug_common::bytes(values), 4)
+}
+
+fn read_bytes(device: &Device, buffer: &Buffer) -> Vec<u8> {
+    let rb = device.create_buffer(BufferDesc { size: buffer.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    buffer.copy_to(&rb, &CopyRegion::default()).unwrap();
+    rb.readback(0, 0).unwrap()
+}
+
+fn read_words(device: &Device, buffer: &Buffer) -> Vec<u32> {
+    read_bytes(device, buffer).chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// An Upload buffer holding `values` (u32).
+fn upload_words(device: &Device, values: &[u32]) -> Buffer {
+    let b = device.create_buffer(BufferDesc { size: (values.len() * 4) as u64, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+    b.upload(&debug_common::bytes(values), 0).unwrap();
+    b
+}
+
+/// dispatch_rays_indirect's ray generation (spec 2026-12-02 §8): every ray writes 1 + its linear
+/// index into `cover`; ray (0, 0, 0) writes DispatchRaysDimensions() into `dims`.
+const COVER_LIBRARY: &str = r#"
+RWStructuredBuffer<uint> cover : register(u0);
+RWStructuredBuffer<uint> dims : register(u1);
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint3 i = DispatchRaysIndex();
+    uint3 n = DispatchRaysDimensions();
+    uint index = (i.z * n.y + i.y) * n.x + i.x;
+    cover[index] = 1 + index;
+    if (i.x == 0 && i.y == 0 && i.z == 0)
+    {
+        dims[0] = n.x;
+        dims[1] = n.y;
+        dims[2] = n.z;
+    }
+}
+"#;
+
+/// A compute shader writing `(x, y, z)` at u32 `index` of `args` (a structured buffer of uints,
+/// zeros before), after a dependent multiply-add chain of 1 << 18 steps (about 1 ms on one
+/// thread, plan Q13). The stored values depend on the chain (`k` is 0 unless the chain lands on
+/// one constant), so the compiler keeps it, and a read of `args` that doesn't wait for this
+/// write sees zeros: test 1 then fails.
+fn args_writer(index: u32, [x, y, z]: [u32; 3]) -> String {
+    format!(
+        "RWStructuredBuffer<uint> args : register(u0);\n\
+         [numthreads(1, 1, 1)]\n\
+         void main()\n\
+         {{\n\
+         uint v = args[{index}];\n\
+         for (uint i = 0; i < (1u << 18); i++)\n\
+         v = v * 1664525u + 1013904223u;\n\
+         uint k = v == 0x9e3779b9u ? 0x80000000u : 0u;\n\
+         args[{index}] = {x}u ^ k; args[{i1}] = {y}u ^ k; args[{i2}] = {z}u ^ k;\n\
+         }}\n",
+        i1 = index + 1,
+        i2 = index + 2
+    )
+}
+
+fn cover_raytracer(device: &Device, cover: &Buffer, dims: &Buffer) -> RayTracer {
+    device.create_raytracer(&shaders::hlsl(COVER_LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "raygen", uav: &[cover, dims], ..Default::default() }).unwrap()
+}
+
+/// `len` words: `1 + i` for the first `count`, the 0xFFFFFFFF prefill after.
+fn expected_cover(count: u32, len: u32) -> Vec<u32> {
+    (0..len).map(|i| if i < count { i + 1 } else { u32::MAX }).collect()
+}
+
+/// Devices that run dispatch_rays_indirect (with DXC), or why not.
+fn rays_indirect_ready(device: &Device) -> bool {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return false;
+    }
+    if !device.capabilities().raytracing_pipeline || RAYS_INDIRECT_NOT_YET.contains(&device.backend()) {
+        println!("skipped: {:?} has no dispatch_rays_indirect", device.backend());
+        return false;
+    }
+    true
 }
 
 // A ray straight down onto a triangle at y = 0 (instance 7); a procedural box far away
@@ -365,6 +458,211 @@ fn library_compile_options() {
             let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             assert_eq!(r, vec![0.0, 10.0, 20.0], "{}", backend.name());
         }
+        clean(&device);
+    }
+}
+
+// dispatch_rays_indirect against dispatch_rays: a 16 x 8 image over two triangles (instance 3,
+// hit group 0, at the origin; instance 4, hit group 1, at x = 50) and misses, with a push
+// constant added to every value. Ray origins avoid the triangles' edges (x + z is never 1).
+const IMAGE_LIBRARY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+struct Push { float bias; float3 pad; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+
+struct Payload { float value; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint2 i = DispatchRaysIndex().xy;
+    uint2 n = DispatchRaysDimensions().xy;
+    float x = (i.x % 8) / 8.0 + 0.0625 + (i.x >= 8 ? 50.0 : 0.0);
+    float z = i.y / 8.0 + 0.03125;
+    RayDesc ray;
+    ray.Origin = float3(x, 5, z);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload payload;
+    payload.value = 0;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, payload);
+    result[i.y * n.x + i.x] = payload.value + push.bias;
+}
+
+[shader("miss")]
+void miss(inout Payload payload) { payload.value = -1; }
+
+[shader("closesthit")]
+void first(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { payload.value = 100 + InstanceID() + RayTCurrent() / 10; }
+
+[shader("closesthit")]
+void second(inout Payload payload, BuiltInTriangleIntersectionAttributes a) { payload.value = 200 + InstanceID() + RayTCurrent() / 10; }
+"#;
+
+/// Spec 2026-12-02 §8 test 2: the image dispatch_rays_indirect makes with (16, 8, 1) in an
+/// Upload buffer is byte for byte the one dispatch_rays(16, 8, 1) makes, with miss shaders, two
+/// hit groups, a TLAS and push constants (on D3D12: the template's shader-table ranges).
+#[test]
+fn rays_indirect_matches_dispatch_rays() {
+    for device in debug_common::devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let tri = gpu_buffer(&device, &floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
+        let blas = device
+            .create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }])
+            .unwrap();
+        let tlas = device.create_tlas(2).unwrap();
+        let far = [[1.0, 0.0, 0.0, 50.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 3), TlasInstance { hit_group: 1, ..TlasInstance::new(&blas, far, 4) }]).unwrap();
+        let indirect_out = gpu_words(&device, &[u32::MAX; 128]);
+        let direct_out = gpu_words(&device, &[u32::MAX; 128]);
+        let rt = device
+            .create_raytracer(
+                &shaders::hlsl(IMAGE_LIBRARY, "", "lib_6_3"),
+                RayTracerDesc {
+                    raygen: "raygen",
+                    miss: &["miss"],
+                    hit_groups: &[HitGroup::closest_hit("first"), HitGroup::closest_hit("second")],
+                    srv: &[tlas.resource()],
+                    uav: &[&indirect_out],
+                    push_size: 16,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let push = floats(&[0.25, 0.0, 0.0, 0.0]);
+        let args = upload_words(&device, &[16, 8, 1]);
+        rt.dispatch_rays_indirect(&args, 0, &push).unwrap();
+        rt.bind_uav(0, &direct_out).unwrap();
+        rt.dispatch_rays(16, 8, 1, &push).unwrap();
+        let (indirect, direct) = (read_bytes(&device, &indirect_out), read_bytes(&device, &direct_out));
+        // The direct image alone first (review M-8): no ray tracing test used push constants
+        // before this one. Not a trivial image either: every ray wrote one of the three
+        // outcomes, and each occurs.
+        let values: Vec<f32> = direct.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let outcomes = [103.75f32, 204.75, -0.75];
+        assert!(values.iter().all(|v| outcomes.contains(v)), "{backend:?}: direct dispatch_rays with push constants: {values:?}");
+        for o in outcomes {
+            assert!(values.contains(&o), "{backend:?}: direct dispatch_rays with push constants: no {o} in {values:?}");
+        }
+        assert_eq!(indirect, direct, "{backend:?}: indirect against direct");
+        clean(&device);
+    }
+}
+
+/// Spec 2026-12-02 §8 test 4: (0, 5, 1), (5, 0, 1) and (5, 5, 0) launch no rays and are not
+/// errors; a direct dispatch recorded after them in the same list still runs.
+#[test]
+fn rays_indirect_zero_sizes_launch_nothing() {
+    for device in debug_common::devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = upload_words(&device, &[0, 5, 1, 5, 0, 1, 5, 5, 0]);
+        let (cover, dims) = (gpu_words(&device, &[u32::MAX; 64]), gpu_words(&device, &[u32::MAX; 4]));
+        let (cover2, dims2) = (gpu_words(&device, &[u32::MAX; 64]), gpu_words(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let mut list = device.create_command_list().unwrap();
+        for offset in [0, 12, 24] {
+            list.dispatch_rays_indirect(&rt, &args, offset, &[]).unwrap();
+        }
+        rt.bind_uav(0, &cover2).unwrap();
+        rt.bind_uav(1, &dims2).unwrap();
+        list.dispatch_rays(&rt, 2, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_words(&device, &cover), vec![u32::MAX; 64], "{backend:?}: zero sizes wrote");
+        assert_eq!(read_words(&device, &dims), vec![u32::MAX; 4], "{backend:?}: zero sizes wrote");
+        assert_eq!(read_words(&device, &cover2), expected_cover(2, 64), "{backend:?}: the direct dispatch after them");
+        assert_eq!(read_words(&device, &dims2), vec![2, 1, 1, u32::MAX], "{backend:?}");
+        clean(&device);
+    }
+}
+
+/// Spec 2026-12-02 §8 test 5: RayTracer::dispatch_rays_indirect, _submit then wait, and _async
+/// each give test 1's coverage from GPU-written arguments.
+#[test]
+fn rays_indirect_one_shot_forms() {
+    for device in debug_common::devices() {
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let backend = device.backend();
+        let args = gpu_words(&device, &[0; 8]);
+        device.create_compute(&shaders::hlsl(args_writer(4, [13, 7, 2]), "main", "cs_6_0"), ComputeDesc { uav: &[&args], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
+        let (cover, dims) = (gpu_words(&device, &[u32::MAX; 256]), gpu_words(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover, &dims);
+        for form in ["wait", "submit", "async"] {
+            let (cover, dims) = (gpu_words(&device, &[u32::MAX; 256]), gpu_words(&device, &[u32::MAX; 4]));
+            rt.bind_uav(0, &cover).unwrap();
+            rt.bind_uav(1, &dims).unwrap();
+            match form {
+                "wait" => rt.dispatch_rays_indirect(&args, 16, &[]).unwrap(),
+                "submit" => rt.dispatch_rays_indirect_submit(&args, 16, &[]).unwrap().wait().unwrap(),
+                _ => pollster::block_on(rt.dispatch_rays_indirect_async(&args, 16, &[])).unwrap(),
+            }
+            assert_eq!(read_words(&device, &cover), expected_cover(13 * 7 * 2, 256), "{backend:?}: {form}");
+            assert_eq!(read_words(&device, &dims), vec![13, 7, 2, u32::MAX], "{backend:?}: {form}");
+        }
+        clean(&device);
+    }
+}
+
+/// Spec 2026-12-02 §8 test 6: each refusal is an Error::Value before the list changes, and a
+/// valid dispatch_rays_indirect on the same list then gives the right result. Without ray
+/// tracing pipelines (wgpu) no RayTracer exists: creating one is the Error::Unsupported (Q4).
+/// Rule 6 both ways: arguments in a Readback buffer are refused, in an Upload buffer accepted.
+#[test]
+fn rays_indirect_refusals_leave_the_list_usable() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    for device in debug_common::devices() {
+        let backend = device.backend();
+        if !device.capabilities().raytracing_pipeline {
+            assert!(matches!(device.create_raytracer(&shaders::hlsl(COVER_LIBRARY, "", "lib_6_3"), RayTracerDesc::default()), Err(Error::Unsupported(_))), "{backend:?}");
+            continue;
+        }
+        if !rays_indirect_ready(&device) {
+            continue;
+        }
+        let args = gpu_words(&device, &[2, 1, 1, 0, 0, 0, 0, 0]);
+        let (cover, dims) = (gpu_words(&device, &[u32::MAX; 64]), gpu_words(&device, &[u32::MAX; 4]));
+        let rt = cover_raytracer(&device, &cover, &dims);
+        let readback = device.create_buffer(BufferDesc { size: 32, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let texture = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let other = Device::best(backend).unwrap();
+        let foreign = gpu_words(&other, &[2, 1, 1]);
+        let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 2, &[])), "{backend:?}: unaligned");
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 32 - 8, &[])), "{backend:?}: too small");
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, u64::MAX - 3, &[])), "{backend:?}: overflow");
+        assert!(value(list.dispatch_rays_indirect(&rt, &texture, 0, &[])), "{backend:?}: texture");
+        assert!(value(list.dispatch_rays_indirect(&rt, &readback, 0, &[])), "{backend:?}: readback");
+        assert!(value(list.dispatch_rays_indirect(&rt, &foreign, 0, &[])), "{backend:?}: another device");
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[0; 4])), "{backend:?}: push larger than push_size");
+        if device.capabilities().sparse {
+            let sparse = device.create_buffer(BufferDesc { size: 64 * 1024, sparse: true, ..Default::default() }).unwrap();
+            assert!(value(list.dispatch_rays_indirect(&rt, &sparse, 0, &[])), "{backend:?}: sparse");
+        }
+        if device.capabilities().rasterizer {
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &texture, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[])), "{backend:?}: in a pass");
+            list.end_render().unwrap();
+        }
+        // Upload arguments are accepted (and launch the same 2 rays; the Default ones follow).
+        let upload = upload_words(&device, &[2, 1, 1]);
+        list.dispatch_rays_indirect(&rt, &upload, 0, &[]).unwrap();
+        list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_eq!(read_words(&device, &cover), expected_cover(2, 64), "{backend:?}");
+        assert_eq!(read_words(&device, &dims), vec![2, 1, 1, u32::MAX], "{backend:?}");
         clean(&device);
     }
 }
