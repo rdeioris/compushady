@@ -95,6 +95,12 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         list.push_group("frame");
         list.pop_group().unwrap();
         device.submit(list).unwrap().wait().unwrap();
+        // Before any loss: on Metal no command buffer failed, so the report has only the table.
+        if device.backend() == BackendKind::Metal {
+            let now = device.debug_breadcrumb_report().unwrap();
+            assert_eq!(now.list, "frame 1", "{now:?}");
+            assert!(now.open_groups.is_empty() && now.last_completed.is_none() && now.details.is_empty(), "{now:?}");
+        }
         device.debug_lose("test hook");
         let e = device.create_command_list().err().unwrap();
         let Error::DeviceLost { reason, report } = e else { panic!("{e:?}") };
@@ -104,8 +110,146 @@ fn with_breadcrumbs_the_hook_carries_a_report() {
         // The hook reaches no breadcrumb: the list comes from compushady's own table (the only
         // list, done, so the last one).
         assert_eq!(report.list, "frame 1", "{:?}", device.backend());
-        // Tasks 8 and 9 give Vulkan and Metal their own kinds.
-        let kind = if device.backend() == BackendKind::D3D12 { "dred" } else { "none" };
-        assert_eq!(device.debug_breadcrumb_kind(), kind, "{:?}", device.backend());
+        // Metal reads its encoder statuses from a failed command buffer. Vulkan's depends on the
+        // driver: AMD markers first (RADV, and NVIDIA too), checkpoints with
+        // COMPUSHADY_VULKAN_NV_CHECKPOINTS=1.
+        let kind = device.debug_breadcrumb_kind();
+        match device.backend() {
+            BackendKind::D3D12 => assert_eq!(kind, "dred"),
+            BackendKind::Vulkan => {
+                assert!(["amd-buffer-marker", "nv-checkpoints", "none"].contains(&kind), "{kind}");
+                // Checkpoints are read only after the driver reports a loss, and the hook is not one.
+                assert!(!report.details.is_empty(), "{report:?}");
+                if kind == "amd-buffer-marker" {
+                    assert_eq!(report.last_completed.as_deref(), Some("frame"), "{report:?}");
+                }
+            }
+            BackendKind::Metal => {
+                assert_eq!(kind, "metal-encoder-status");
+                // No command buffer failed: no encoder status, no group reached.
+                assert!(report.open_groups.is_empty() && report.last_completed.is_none() && report.details.is_empty(), "{report:?}");
+            }
+            b => assert_eq!(kind, "none", "{b:?}"),
+        }
+    }
+}
+
+/// Metal records the group event numbers at each encoder's open and close, one entry per encoder
+/// (review I-4): a carrier encoder of two timestamps has its own entry inside a group, a marker
+/// between encoders goes to the next one, and one inside an encoder to its close.
+#[test]
+fn metal_numbers_every_encoder() {
+    for device in breadcrumb_devices() {
+        if device.backend() != BackendKind::Metal {
+            println!("skipped: {:?} (Metal only)", device.backend());
+            continue;
+        }
+        let Some((c, _data)) = long_compute(&device, 4) else { return };
+        let q = device.create_timestamps(4).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.push_group("outer");
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        // Nothing between the two timestamps: a carrier blit takes them.
+        list.write_timestamp(&q, 0).unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        list.marker("between");
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.marker("inside");
+        list.pop_group().unwrap();
+        let n = list.debug_encoder_numbers();
+        assert_eq!(n.len(), list.debug_encoder_count(), "{n:?}");
+        assert_eq!(n.len(), 3, "{n:?}");
+        // Numbers are device-wide: relative to the push.
+        let a = n[0].0;
+        assert!(a > 0, "{n:?}");
+        assert_eq!(n, [(a, a), (a, a), (a + 1, a + 2)]);
+        device.submit(list).unwrap().wait().unwrap();
+        clean(&device);
+    }
+}
+
+/// With VK_AMD_buffer_marker the marker buffer can be read on a live device (Q20): after a list
+/// completes, its last event is reached.
+#[test]
+fn amd_markers_reach_the_last_event() {
+    for device in breadcrumb_devices() {
+        if device.debug_breadcrumb_kind() != "amd-buffer-marker" {
+            println!("skipped: {:?} records {}", device.backend(), device.debug_breadcrumb_kind());
+            continue;
+        }
+        let mut list = device.create_command_list().unwrap();
+        list.set_label("markers");
+        list.push_group("frame");
+        list.push_group("shadows");
+        list.pop_group().unwrap();
+        list.marker("end of frame");
+        list.pop_group().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let r = device.debug_breadcrumb_report().unwrap();
+        assert_eq!(r.list, "markers");
+        assert!(r.open_groups.is_empty(), "{r:?}");
+        assert_eq!(r.last_completed.as_deref(), Some("frame"), "{r:?}");
+        clean(&device);
+    }
+}
+
+/// The AMD end markers (which catch a reset the driver does not report) never fail a list that
+/// ran: also when more lists than the marker slots are in flight, and waited for late.
+#[test]
+fn amd_end_markers_pass_lists_that_ran() {
+    for device in breadcrumb_devices() {
+        if device.debug_breadcrumb_kind() != "amd-buffer-marker" {
+            println!("skipped: {:?} records {}", device.backend(), device.debug_breadcrumb_kind());
+            continue;
+        }
+        // More than the 256 slots: the first lists' slots are reused before they are waited for.
+        let fences: Vec<Fence> = (0..600)
+            .map(|i| {
+                let mut list = device.create_command_list().unwrap();
+                if i % 2 == 0 {
+                    list.push_group("frame");
+                    list.pop_group().unwrap();
+                }
+                device.submit(list).unwrap()
+            })
+            .collect();
+        for f in fences.iter().rev() {
+            f.wait().unwrap();
+        }
+        // Waited for at once, while their slots are theirs.
+        for _ in 0..4 {
+            device.submit(device.create_command_list().unwrap()).unwrap().wait().unwrap();
+        }
+        assert!(!device.is_lost());
+        clean(&device);
+    }
+}
+
+/// A list held while 256 later lists are created shares its AMD marker slot with the last of
+/// them, and runs after it: neither fence may then read as lost (review of Task 8, Important 1).
+#[test]
+fn amd_end_markers_pass_a_held_list() {
+    for device in breadcrumb_devices() {
+        if device.debug_breadcrumb_kind() != "amd-buffer-marker" {
+            println!("skipped: {:?} records {}", device.backend(), device.debug_breadcrumb_kind());
+            continue;
+        }
+        let mut held = device.create_command_list().unwrap();
+        held.push_group("held");
+        held.pop_group().unwrap();
+        // The 256th of these takes the held list's slot; the others are dropped unsubmitted.
+        let mut later: Vec<CommandList> = (0..256).map(|_| device.create_command_list().unwrap()).collect();
+        let mut sharing = later.pop().unwrap();
+        drop(later);
+        sharing.push_group("sharing");
+        sharing.pop_group().unwrap();
+        let sharing = device.submit(sharing).unwrap();
+        sharing.wait().unwrap();
+        let held = device.submit(held).unwrap();
+        held.wait().unwrap();
+        sharing.wait().unwrap();
+        assert!(!device.is_lost());
+        device.submit(device.create_command_list().unwrap()).unwrap().wait().unwrap();
+        clean(&device);
     }
 }

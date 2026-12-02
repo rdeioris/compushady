@@ -12,7 +12,9 @@ const profile = debug ? 'dev' : 'wasm-release';
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' });
 
 run('cargo', ['build', '--profile', profile, '--target', 'wasm32-unknown-unknown', '-p', 'compushady-wasm']);
-const wasm = path.join(root, 'target', 'wasm32-unknown-unknown', debug ? 'debug' : profile, 'compushady_wasm.wasm');
+// Cargo's target directory: CARGO_TARGET_DIR or `build.target-dir` move it from <root>/target.
+const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20 }));
+const wasm = path.join(metadata.target_directory, 'wasm32-unknown-unknown', debug ? 'debug' : profile, 'compushady_wasm.wasm');
 const dist = path.join(here, 'dist');
 run('wasm-bindgen', ['--target', 'web', '--out-dir', dist, '--out-name', 'compushady_wasm', ...(debug ? ['--debug', '--keep-debug'] : []), wasm]);
 

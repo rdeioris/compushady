@@ -237,7 +237,8 @@ pub trait DeviceImpl: Send + Sync {
 /// What a backend can tell about a loss, with breadcrumbs (spec §6.2).
 #[derive(Debug, Default, Clone)]
 pub struct LostInfo {
-    /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal).
+    /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal's
+    /// failed command buffer, Vulkan's earliest submitted list short of its AMD end marker).
     pub list: Option<u64>,
     /// The backend read the groups itself (D3D12 DRED): list label, open groups, last completed.
     pub groups: Option<(String, Vec<String>, Option<String>)>,
@@ -451,6 +452,11 @@ pub trait CommandListImpl: Send {
     /// Metal encoders opened so far (tests); 0 elsewhere.
     fn debug_encoder_count(&self) -> usize {
         0
+    }
+    /// The group event numbers recorded at each Metal encoder's open and close so far (tests,
+    /// with breadcrumbs); empty elsewhere.
+    fn debug_encoder_numbers(&self) -> Vec<(u32, u32)> {
+        Vec::new()
     }
 }
 

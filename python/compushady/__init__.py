@@ -106,6 +106,24 @@ class HeapException(Exception):
     pass
 
 
+class DeviceLost(Exception):
+    """The GPU device was lost (removed, hung, reset): every later call on it fails the same way.
+    ``reason`` is the backend's reason; ``report`` is a dict (``list``, ``open_groups``,
+    ``last_completed``, ``fault_address``, ``fault_resources``, ``details``) when breadcrumbs
+    were on (``compushady.config.set_breadcrumbs(True)`` or ``COMPUSHADY_BREADCRUMBS=1``), else
+    None."""
+
+    def __init__(self, message, reason, report=None):
+        # Every argument in ``args``: the exception pickles and copies (multiprocessing).
+        super().__init__(message, reason, report)
+        self.message = message
+        self.reason = reason
+        self.report = report
+
+    def __str__(self):
+        return self.message
+
+
 Diagnostic = collections.namedtuple("Diagnostic", ["file", "line", "column", "severity", "message"])
 Diagnostic.__doc__ = """One message of a failed compile: ``severity`` is "error", "warning" or "note"; ``file`` is
 None and ``line``/``column`` are 0 when the compiler gave no location."""
@@ -151,6 +169,8 @@ def get_backend():
                     config.wanted_backend, ", ".join(available_backends())
                 )
             )
+        if config.breadcrumbs:
+            _backend.enable_breadcrumbs()
         if config.debug:
             _backend.enable_debug()
             atexit.register(debug_callback)
@@ -215,13 +235,27 @@ def _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane):
 def get_best_device():
     if "COMPUSHADY_DEVICE" in os.environ:
         return get_discovered_devices()[int(os.environ["COMPUSHADY_DEVICE"])]
-    return sorted(
-        get_discovered_devices(),
-        key=lambda x: (x.is_hardware, x.is_discrete, x.dedicated_video_memory),
-    )[-1]
+    return _best_of(get_discovered_devices())
 
 
-class Resource:
+def _best_of(devices):
+    """The most capable of ``devices``: hardware before software, discrete before integrated,
+    then the most video memory."""
+    return sorted(devices, key=lambda x: (x.is_hardware, x.is_discrete, x.dedicated_video_memory))[-1]
+
+
+class _Labelled:
+    def set_label(self, label):
+        """Name the object for capture tools, validation messages and device-lost reports."""
+        self.handle.set_label(label)
+
+
+class Resource(_Labelled):
+    @property
+    def label(self):
+        """What ``set_label`` stored, or None."""
+        return self.handle.label
+
     def copy_to(
         self,
         destination,
@@ -577,7 +611,7 @@ class Swapchain:
         self.handle.present(resource.handle, x, y)
 
 
-class Sampler:
+class Sampler(_Labelled):
     def __init__(
         self,
         address_mode_u=SAMPLER_ADDRESS_MODE_WRAP,
@@ -612,7 +646,7 @@ class Sampler:
         )
 
 
-class Heap:
+class Heap(_Labelled):
     def __init__(self, heap_type, size, device=None):
         self.device = device if device else get_current_device()
         self.handle = self.device.create_heap(heap_type, size)
@@ -682,7 +716,7 @@ def _resolve_bindings(shaders, bindings, cbv, srv, uav, samplers):
     return lists["cbv"], lists["srv"], lists["uav"], lists["sampler"], names
 
 
-class _NamedBind:
+class _NamedBind(_Labelled):
     """``bind(name, resource)`` for pipelines created with named ``bindings``."""
 
     _names = None
@@ -698,7 +732,7 @@ class _NamedBind:
         getattr(self, "bind_" + cls)(slot, resource)
 
 
-class DescriptorHeap:
+class DescriptorHeap(_Labelled):
     """An application-owned descriptor heap (modern bindless): resources and samplers are
     registered once and get a stable index; every pipeline created with ``heap=`` reads them
     from HLSL (Shader Model 6.6) with ``ResourceDescriptorHeap[i]`` / ``SamplerDescriptorHeap[i]``,
@@ -1171,7 +1205,7 @@ class AabbGeometry:
         return (GEOMETRY_AABBS, self.aabbs.handle, self.offset, self.stride, self.count, None, 0, 0)
 
 
-class BLAS:
+class BLAS(_Labelled):
     """Bottom level acceleration structure: triangles from a vertex buffer (3 floats at the
     start of every ``vertex_stride`` bytes) and an optional uint32 index buffer, or, with
     ``aabbs``, procedural boxes (6 floats: min xyz, max xyz)."""
@@ -1366,6 +1400,51 @@ class CommandList:
     def __init__(self, device=None):
         self.device = device if device else get_current_device()
         self.handle = self.device.create_command_list()
+
+    def set_label(self, label):
+        """Name the list for capture tools and device-lost reports."""
+        self.handle.set_label(label)
+
+    def push_group(self, name):
+        """Open a debug group (shown by capture tools, named in device-lost reports); close it
+        with ``pop_group`` before ``submit``."""
+        self.handle.push_group(name)
+
+    def pop_group(self):
+        """Close the innermost debug group."""
+        self.handle.pop_group()
+
+    def marker(self, name):
+        """A point marker in the list."""
+        self.handle.marker(name)
+
+    def write_timestamp(self, queries, index):
+        """Record the GPU time in slot ``index`` of ``queries`` (``Device.create_timestamps``)."""
+        self.handle.write_timestamp(queries, index)
+
+    def resolve_timestamps(self, queries, range, buffer, offset=0):
+        """Write the slots in ``range`` (a ``range`` or ``(start, stop)``) of ``queries`` as
+        little-endian uint64 ticks into ``buffer`` at ``offset``; ``timestamp_period_ns`` converts
+        ticks to nanoseconds."""
+        import builtins
+
+        if isinstance(range, builtins.range):
+            if range.step != 1:
+                raise ValueError("a timestamp range must have a step of 1")
+            start, stop = range.start, range.stop
+        else:
+            try:
+                start, stop = range
+            except TypeError:
+                raise TypeError("a timestamp range is a range or a (start, stop) pair, not {0}".format(type(range).__name__)) from None
+            except ValueError:
+                raise ValueError("a timestamp range is a range or a (start, stop) pair, not {0!r}".format(range)) from None
+        # ctypes would wrap a negative number to a huge unsigned one.
+        if start < 0 or stop < 0:
+            raise ValueError("timestamp range {0}..{1} is negative".format(start, stop))
+        if offset < 0:
+            raise ValueError("resolve offset {0} is negative".format(offset))
+        self.handle.resolve_timestamps(queries, start, stop, buffer.handle, offset)
 
     def dispatch(self, compute, x, y, z, push=None):
         self.handle.dispatch(compute.handle, x, y, z, push if push is not None else b"")

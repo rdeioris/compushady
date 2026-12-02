@@ -40,12 +40,19 @@ pub(crate) struct VulkanCommandList {
     bound: Bound,
     /// Between `BeginRender` and `EndRender`: draws record into the open pass.
     in_pass: bool,
+    /// The list's ticket in the AMD marker buffer (with VK_AMD_buffer_marker): its slot is the
+    /// ticket modulo `MARKER_SLOTS`, and its end marker's value comes from it.
+    marker_ticket: Option<u32>,
+    /// The core's id of the list (`set_list_id`): its marker slot keeps it, so a loss names it.
+    list_id: u64,
 }
 
 impl VulkanCommandList {
     pub fn new(logical: Arc<Logical>) -> Result<Self> {
         let list = logical.begin_list()?;
         let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
+        // A fresh slot, zeroed when the list starts: what it holds later is this list's.
+        let marker_ticket = logical.markers.as_ref().and_then(|m| unsafe { m.begin(list.cmd) });
         Ok(Self {
             logical,
             list: Some(list),
@@ -58,6 +65,8 @@ impl VulkanCommandList {
             pending: Vec::new(),
             bound: Bound::default(),
             in_pass: false,
+            marker_ticket,
+            list_id: 0,
         })
     }
 
@@ -472,9 +481,15 @@ impl CommandListImpl for VulkanCommandList {
         // A failed `vkQueueSubmit` (device lost) may leave work running and gives no value to
         // wait on: the chunks stay in the pool, never reused, until the device drops.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
+        if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
+            unsafe { m.end(list.cmd, ticket, self.list_id) };
+        }
         let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
             Ok(value) => value,
             Err(e) => {
+                if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
+                    m.abandon(ticket);
+                }
                 self.logical.give_back_scratch(chunks, crate::scratch::NEVER);
                 return Err(e);
             }
@@ -490,7 +505,7 @@ impl CommandListImpl for VulkanCommandList {
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep) }))
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep), marker: self.marker_ticket }))
     }
 
     fn debug_barrier_count(&self) -> usize {
@@ -503,6 +518,10 @@ impl CommandListImpl for VulkanCommandList {
 
     fn debug_scratch_bytes(&self) -> u64 {
         self.accel_scratch.held()
+    }
+
+    fn set_list_id(&mut self, id: u64) {
+        self.list_id = id;
     }
 
     fn set_label(&mut self, label: &str) {
@@ -522,18 +541,35 @@ impl CommandListImpl for VulkanCommandList {
     }
 
     fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
-        // After the builds recorded before it.
-        self.flush_builds()?;
         let logical = self.logical.clone();
-        let Some(du) = logical.debug_utils.as_ref() else { return Ok(()) };
+        // Nothing to record: no labels and no breadcrumbs (review M-8 of Task 3).
+        if logical.debug_utils.is_none() && logical.markers.is_none() {
+            return Ok(());
+        }
+        // After the builds recorded before it: a label must cover them, and a marker must not
+        // be reached before them.
+        self.flush_builds()?;
         let cmdbuf = self.cmd()?;
-        let label = |name: &str| std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
-        unsafe {
-            match cmd {
-                GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
-                GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
-                GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+        if let Some(du) = logical.debug_utils.as_ref() {
+            let label = |name: &str| std::ffi::CString::new(name.replace('\0', " ")).unwrap_or_default();
+            unsafe {
+                match cmd {
+                    GroupCmd::Push { name, .. } => du.cmd_begin_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+                    GroupCmd::Pop { .. } => du.cmd_end_debug_utils_label(cmdbuf),
+                    GroupCmd::Marker { name, .. } => du.cmd_insert_debug_utils_label(cmdbuf, &vk::DebugUtilsLabelEXT::default().label_name(&label(name))),
+                }
             }
+        }
+        let seq = match cmd {
+            GroupCmd::Push { seq, .. } | GroupCmd::Pop { seq } | GroupCmd::Marker { seq, .. } => seq,
+        };
+        // The number, once the work recorded before it is done.
+        match (&logical.markers, self.marker_ticket) {
+            (Some(super::Markers::Amd { loader, buffer, .. }), Some(ticket)) => unsafe {
+                loader.cmd_write_buffer_marker(cmdbuf, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *buffer, 4 * (ticket % super::MARKER_SLOTS) as u64, seq)
+            },
+            (Some(super::Markers::Nv { loader }), _) => unsafe { loader.cmd_set_checkpoint(cmdbuf, seq as usize as *const std::ffi::c_void) },
+            _ => {}
         }
         Ok(())
     }

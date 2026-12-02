@@ -7,3 +7,4 @@ name = _backend.name
 get_discovered_devices = _backend.get_discovered_devices
 get_shader_binary_type = _backend.get_shader_binary_type
 enable_debug = _backend.enable_debug
+enable_breadcrumbs = _backend.enable_breadcrumbs

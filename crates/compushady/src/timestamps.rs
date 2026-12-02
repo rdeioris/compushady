@@ -53,9 +53,13 @@ pub(crate) fn check_range(count: u32, range: &Range<u32>, offset: u64, buffer_si
     if offset % 8 != 0 {
         return Err(Error::Value(format!("resolve offset {offset} is not a multiple of 8")));
     }
-    let end = offset + 8 * (range.end - range.start) as u64;
+    let n = range.end - range.start;
+    // Checked: C, Python and JS callers pass any offset, and a wrapped sum would pass.
+    let Some(end) = offset.checked_add(8 * n as u64) else {
+        return Err(Error::Value(format!("resolving {n} slots at offset {offset} overflows")));
+    };
     if end > buffer_size {
-        return Err(Error::Value(format!("resolving {} slots at offset {offset} needs {end} bytes, the buffer has {buffer_size}", range.end - range.start)));
+        return Err(Error::Value(format!("resolving {n} slots at offset {offset} needs {end} bytes, the buffer has {buffer_size}")));
     }
     Ok(())
 }
@@ -91,6 +95,9 @@ mod tests {
         assert!(check_range(4, &(2..2), 0, 64).is_err(), "empty");
         assert!(check_range(4, &(0..2), 4, 64).is_err(), "offset not a multiple of 8");
         assert!(check_range(4, &(0..4), 8, 32).is_err(), "past the buffer");
+        // An offset near u64::MAX: an error, no panic and no wrap.
+        let e = check_range(4, &(0..4), u64::MAX - 7, u64::MAX).unwrap_err();
+        assert!(matches!(&e, Error::Value(m) if m.contains("overflows")), "{e:?}");
     }
 
     #[test]

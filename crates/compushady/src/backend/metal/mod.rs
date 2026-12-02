@@ -207,18 +207,18 @@ pub(crate) fn storage_options(heap_type: HeapType) -> MTLResourceOptions {
     }
 }
 
-pub fn discover(_options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
+pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
     #[cfg(target_os = "macos")]
     {
         let all = MTLCopyAllDevices();
         for d in all.iter() {
-            devices.push(Arc::new(MetalDevice::new(d)));
+            devices.push(Arc::new(MetalDevice::new(d, options.breadcrumbs)));
         }
     }
     if devices.is_empty() {
         if let Some(d) = MTLCreateSystemDefaultDevice() {
-            devices.push(Arc::new(MetalDevice::new(d)));
+            devices.push(Arc::new(MetalDevice::new(d, options.breadcrumbs)));
         }
     }
     Ok(devices)
@@ -250,6 +250,45 @@ pub(crate) struct Gpu {
     pub scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// The counter sample buffers lists take their timestamp samples from.
     pub sample_pool: Mutex<timestamps::SamplePool>,
+    /// `BackendOptions::breadcrumbs`: lists' command buffers report their encoders' execution
+    /// status, and a failure keeps what it tells (spec §6.2).
+    pub breadcrumbs: bool,
+    /// What the most telling failed command buffer told (with breadcrumbs), for `lost_info`
+    /// (`keep_failure`).
+    pub failure: Mutex<Option<Failure>>,
+    /// The lists' command buffers committed lately (with breadcrumbs, `note_committed`): a
+    /// failure sweeps them (`sweep_failures`), so every failed one is kept before the loss
+    /// reaches the core, also when its completed handler has not run yet (final review, I-2).
+    pub recent: Mutex<std::collections::VecDeque<Committed>>,
+}
+
+/// A list's command buffer, as its completed handler reports it (`keep_failure`).
+pub(crate) struct Committed {
+    pub cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    pub seqs: Arc<Vec<(u32, u32)>>,
+    pub list_id: u64,
+    pub trailing: bool,
+}
+
+/// Command buffers `Gpu::recent` keeps at most.
+const MAX_RECENT: usize = 64;
+
+/// Add `item` to `ring`, oldest first: the oldest entries go once they succeeded (command
+/// buffers complete in commit order), and past `MAX_RECENT`.
+pub(crate) fn push_recent<T>(ring: &mut std::collections::VecDeque<T>, item: T, succeeded: impl Fn(&T) -> bool) {
+    while ring.front().is_some_and(&succeeded) {
+        ring.pop_front();
+    }
+    while ring.len() >= MAX_RECENT {
+        ring.pop_front();
+    }
+    ring.push_back(item);
+}
+
+/// The no-encoder numbers of command buffers without breadcrumbs (no allocation per list).
+pub(crate) fn no_seqs() -> Arc<Vec<(u32, u32)>> {
+    static EMPTY: std::sync::OnceLock<Arc<Vec<(u32, u32)>>> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(Arc::default).clone()
 }
 
 unsafe impl Send for Gpu {}
@@ -291,7 +330,9 @@ impl Gpu {
 
     /// A command buffer, recorded by `f`, committed and waited for: work outside command lists
     /// (presenting, the empty build of a new TLAS).
-    pub fn submit(&self, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
+    ///
+    /// A plain command buffer (no encoder status): this work carries no groups.
+    pub fn submit(self: &Arc<Self>, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
         use super::FenceImpl;
         let cb = self.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
         f(&cb)?;
@@ -299,7 +340,34 @@ impl Gpu {
             let _guard = self.lock.lock().unwrap();
             cb.commit();
         }
-        MetalFence { cb, first: None }.wait()
+        MetalFence { cb, first: None, seqs: no_seqs(), list_id: 0, gpu: self.clone() }.wait()
+    }
+
+    /// A list's command buffers, about to be committed (with breadcrumbs: `recent`).
+    pub(crate) fn note_committed(&self, committed: impl IntoIterator<Item = Committed>) {
+        if !self.breadcrumbs {
+            return;
+        }
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        for c in committed {
+            push_recent(&mut recent, c, |c| c.cb.status() == MTLCommandBufferStatus::Completed);
+        }
+    }
+
+    /// Keep the report of every failed command buffer in `recent`, oldest first (with
+    /// breadcrumbs): a completed command buffer's status is final before its completed handler
+    /// runs. A failed one not completed yet, or older than `MAX_RECENT` lists, is not seen.
+    pub(crate) fn sweep_failures(&self) {
+        if !self.breadcrumbs {
+            return;
+        }
+        let failed: Vec<_> = {
+            let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            recent.iter().filter(|c| c.cb.status() == MTLCommandBufferStatus::Error).filter_map(|c| Some((c.cb.error()?, c.seqs.clone(), c.list_id, c.trailing))).collect()
+        };
+        for (e, seqs, list_id, trailing) in failed {
+            keep_failure(self, &e, &seqs, list_id, trailing);
+        }
     }
 }
 
@@ -310,6 +378,12 @@ pub(crate) struct MetalFence {
     /// The list's own command buffer when `cb` is its trailing one: its failure is the list's
     /// loss, reported first (the trailing one only runs blits and usually succeeds, review I-1).
     pub(crate) first: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// The last group event number at each encoder's open and close, in encoder order (the
+    /// list's own command buffer's encoders).
+    pub(crate) seqs: Arc<Vec<(u32, u32)>>,
+    /// The core's id of the list (0: not a list).
+    pub(crate) list_id: u64,
+    pub(crate) gpu: Arc<Gpu>,
 }
 
 unsafe impl Send for MetalFence {}
@@ -322,12 +396,111 @@ impl super::FenceImpl for MetalFence {
     fn wait(&self) -> Result<()> {
         // The trailing command buffer runs after the first one completed (also on failure).
         self.cb.waitUntilCompleted();
-        for cb in self.first.iter().chain(std::iter::once(&self.cb)) {
+        for (i, cb) in self.first.iter().chain(std::iter::once(&self.cb)).enumerate() {
             if let Some(e) = cb.error() {
+                // The completed handlers may not have run yet: the reports must be there when
+                // the core reads them, right after this returns. Every failed command buffer
+                // first (an earlier list's may have faulted), then this one (the second one is
+                // the trailing one).
+                self.gpu.sweep_failures();
+                let trailing = i == 1;
+                keep_failure(&self.gpu, &e, &self.seqs, self.list_id, trailing);
                 return Err(Error::DeviceLost { reason: command_buffer_error(&e), report: None });
             }
         }
         Ok(())
+    }
+}
+
+/// Encoder states of a failed command buffer (MTLCommandEncoderErrorState).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EncoderState {
+    Unknown,
+    Completed,
+    Affected,
+    Pending,
+    Faulted,
+}
+
+/// The group event numbers a failed command buffer reached: the faulted (or first affected)
+/// encoder's open number, the last completed encoder's close number.
+pub(crate) fn reached(states: &[EncoderState], seqs: &[(u32, u32)]) -> (Option<u32>, Option<u32>) {
+    let faulted = states.iter().position(|s| *s == EncoderState::Faulted).or_else(|| states.iter().position(|s| *s == EncoderState::Affected));
+    let completed = states.iter().rposition(|s| *s == EncoderState::Completed);
+    (faulted.and_then(|i| seqs.get(i)).map(|s| s.0), completed.and_then(|i| seqs.get(i)).map(|s| s.1))
+}
+
+/// What a failed command buffer tells (spec §6.2): its encoders' execution status (with
+/// breadcrumbs its error carries them), mapped to the group event numbers of `seqs` (one entry
+/// per encoder compushady opened), and the list it belongs to; and whether an encoder faulted.
+/// A fault inside an encoder is attributed to the groups open at that encoder's start.
+pub(crate) fn failure_info(e: &objc2_foundation::NSError, seqs: &[(u32, u32)], list_id: u64) -> (super::LostInfo, bool) {
+    use objc2_foundation::NSArray;
+    let mut states = Vec::new();
+    let mut details = String::new();
+    if let Some(list) = e.userInfo().objectForKey(unsafe { MTLCommandBufferEncoderInfoErrorKey }) {
+        // An NSArray of id<MTLCommandBufferEncoderInfo>, in recorded order.
+        let list: Retained<NSArray<ProtocolObject<dyn MTLCommandBufferEncoderInfo>>> = unsafe { Retained::cast_unchecked(list) };
+        for (i, info) in list.iter().enumerate() {
+            let state = match info.errorState() {
+                MTLCommandEncoderErrorState::Completed => EncoderState::Completed,
+                MTLCommandEncoderErrorState::Affected => EncoderState::Affected,
+                MTLCommandEncoderErrorState::Pending => EncoderState::Pending,
+                MTLCommandEncoderErrorState::Faulted => EncoderState::Faulted,
+                _ => EncoderState::Unknown,
+            };
+            let signposts: Vec<String> = info.debugSignposts().iter().map(|s| s.to_string()).collect();
+            details.push_str(&format!("encoder {i} '{}': {state:?} {signposts:?}\n", info.label()));
+            states.push(state);
+        }
+    }
+    // A missed `note_encoder` shows in any report.
+    if states.len() != seqs.len() {
+        details.push_str(&format!("{} encoders reported, {} noted\n", states.len(), seqs.len()));
+    }
+    let (open, completed) = reached(&states, seqs);
+    let faulted = states.contains(&EncoderState::Faulted);
+    // The failed command buffer's list: the report picks it, not fence state (review I-3).
+    (super::LostInfo { list: (list_id != 0).then_some(list_id), open_at: open.into_iter().collect(), completed_at: completed.into_iter().collect(), details, ..Default::default() }, faulted)
+}
+
+/// A failed command buffer's report, and what ranks it against another one (`replaces`).
+#[derive(Clone, Debug)]
+pub(crate) struct Failure {
+    pub info: super::LostInfo,
+    /// One of its encoders faulted: its list caused the loss (other command buffers in flight
+    /// fail too, with affected or pending encoders only).
+    pub faulted: bool,
+    /// It is a list's trailing command buffer (timestamp resolves): it names the list only.
+    pub trailing: bool,
+}
+
+/// Whether a new failure report (`faulted`, `trailing`) replaces the kept one. A list's own
+/// command buffer beats a trailing one, then a faulted encoder beats none; otherwise the first
+/// report stays. Completed handlers of different command buffers run in no defined order.
+pub(crate) fn replaces(kept: Option<&Failure>, faulted: bool, trailing: bool) -> bool {
+    match kept {
+        None => true,
+        Some(k) if k.trailing != trailing => k.trailing,
+        Some(k) => faulted && !k.faulted,
+    }
+}
+
+/// Keep a failure's report (with breadcrumbs) when it tells more than the kept one (`replaces`):
+/// `MetalFence::wait` and the completed handlers call it, in any order. A `trailing` command
+/// buffer runs no encoder compushady numbered: the list is named, with no event reached.
+pub(crate) fn keep_failure(gpu: &Gpu, e: &objc2_foundation::NSError, seqs: &[(u32, u32)], list_id: u64, trailing: bool) {
+    if !gpu.breadcrumbs {
+        return;
+    }
+    let (mut info, faulted) = failure_info(e, if trailing { &[] } else { seqs }, list_id);
+    if trailing {
+        info.details.push_str("the list's trailing command buffer (timestamp resolves) failed: its encoders carry no groups\n");
+    }
+    // Compared and stored under one lock.
+    let mut kept = gpu.failure.lock().unwrap_or_else(|p| p.into_inner());
+    if replaces(kept.as_ref(), faulted, trailing) {
+        *kept = Some(Failure { info, faulted, trailing });
     }
 }
 
@@ -359,7 +532,7 @@ unsafe impl Send for MetalDevice {}
 unsafe impl Sync for MetalDevice {}
 
 impl MetalDevice {
-    fn new(device: Retained<MtlDevice>) -> Self {
+    fn new(device: Retained<MtlDevice>, breadcrumbs: bool) -> Self {
         let unified = device.hasUnifiedMemory();
         let working_set = device.recommendedMaxWorkingSetSize();
         #[cfg(target_os = "macos")]
@@ -397,6 +570,9 @@ impl MetalDevice {
             correlation,
             scratch,
             sample_pool: Mutex::new(timestamps::SamplePool::default()),
+            breadcrumbs,
+            failure: Mutex::new(None),
+            recent: Mutex::default(),
         };
         Self { gpu: Arc::new(gpu), info }
     }
@@ -405,6 +581,14 @@ impl MetalDevice {
 impl DeviceImpl for MetalDevice {
     fn lost_reason(&self) -> Option<String> {
         self.gpu.lost.lock().unwrap().clone()
+    }
+    /// The kept failure report (`keep_failure`: `MetalFence::wait` or a completed handler kept it
+    /// before the loss reached the core); nothing after the test hook.
+    fn lost_info(&self) -> super::LostInfo {
+        self.gpu.failure.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.info.clone()).unwrap_or_default()
+    }
+    fn breadcrumb_kind(&self) -> &'static str {
+        if self.gpu.breadcrumbs { "metal-encoder-status" } else { "none" }
     }
     /// A texture-to-texture blit has no plane options: it would copy both planes of a
     /// depth-stencil texture. Buffer copies take one plane (`DepthFromDepthStencil`,
@@ -547,5 +731,80 @@ impl DeviceImpl for MetalDevice {
     }
     fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::MetalCommandList::new(self.gpu.clone())?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_faulted_encoder_gives_the_stack_and_the_last_completed_its_end() {
+        use EncoderState::*;
+        let seqs = [(2, 2), (3, 5), (6, 6)];
+        assert_eq!(reached(&[Completed, Faulted, Affected], &seqs), (Some(3), Some(2)));
+        assert_eq!(reached(&[Completed, Completed, Affected], &seqs), (Some(6), Some(5)));
+        assert_eq!(reached(&[Pending, Pending, Pending], &seqs), (None, None));
+        // A flush blit in the middle (review I-4): it has its own entry, so the encoder after it
+        // still lines up with its state.
+        let seqs = [(2, 2), (3, 3), (3, 5)];
+        assert_eq!(reached(&[Completed, Completed, Faulted], &seqs), (Some(3), Some(3)));
+        // More states than entries (an encoder compushady failed to note) maps nothing past the end.
+        assert_eq!(reached(&[Completed, Completed, Completed, Faulted], &seqs), (None, Some(5)));
+    }
+
+    /// Apply `replaces` to `(list, faulted, trailing)` reports in arrival order: the kept list.
+    fn keep(reports: &[(u64, bool, bool)]) -> u64 {
+        let mut kept: Option<Failure> = None;
+        for &(list, faulted, trailing) in reports {
+            if replaces(kept.as_ref(), faulted, trailing) {
+                kept = Some(Failure { info: crate::backend::LostInfo { list: Some(list), ..Default::default() }, faulted, trailing });
+            }
+        }
+        kept.and_then(|k| k.info.list).unwrap()
+    }
+
+    #[test]
+    fn the_faulting_list_main_buffer_wins_whatever_the_order() {
+        // (list, faulted, trailing). A victim (affected or pending encoders only), then the
+        // faulter, and the other way round.
+        assert_eq!(keep(&[(1, false, false), (2, true, false)]), 2);
+        assert_eq!(keep(&[(2, true, false), (1, false, false)]), 2);
+        // A list's trailing command buffer, then its own (or another list's), and the reverse.
+        assert_eq!(keep(&[(1, false, true), (2, false, false)]), 2);
+        assert_eq!(keep(&[(2, false, false), (1, false, true)]), 2);
+        // A trailing buffer never displaces a main one, even a victim's.
+        assert_eq!(keep(&[(1, false, false), (2, false, true), (3, false, true)]), 1);
+        // Two victims (or two faulters): the first stays.
+        assert_eq!(keep(&[(1, false, false), (2, false, false)]), 1);
+        assert_eq!(keep(&[(1, true, false), (2, true, false)]), 1);
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_faulter_before_the_victim_report_freezes() {
+        // Frame 1 faulted, frame 2 failed as a victim. The wait on frame 2 sweeps the recent
+        // command buffers (frame 1 then frame 2) before its own report: frame 1 is kept although
+        // its completed handler has not run, and also when frame 2's handler came first.
+        assert_eq!(keep(&[(1, true, false), (2, false, false), (2, false, false)]), 1);
+        assert_eq!(keep(&[(2, false, false), (1, true, false), (2, false, false)]), 1);
+        // Two victims (a timeout): the earliest committed one.
+        assert_eq!(keep(&[(1, false, false), (2, false, false), (2, false, false)]), 1);
+    }
+
+    #[test]
+    fn the_recent_ring_drops_succeeded_and_old_entries() {
+        // (id, succeeded)
+        let mut ring = std::collections::VecDeque::new();
+        let ok = |e: &(u32, bool)| e.1;
+        push_recent(&mut ring, (1, true), ok);
+        push_recent(&mut ring, (2, false), ok);
+        // 1 succeeded: it goes; 2 (failed, or still running) stays, and so does what follows it.
+        push_recent(&mut ring, (3, true), ok);
+        assert_eq!(ring.iter().map(|e| e.0).collect::<Vec<_>>(), [2, 3]);
+        for id in 4..4 + MAX_RECENT as u32 {
+            push_recent(&mut ring, (id, false), ok);
+        }
+        assert_eq!(ring.len(), MAX_RECENT);
+        assert_eq!(ring.front().unwrap().0, 4);
     }
 }

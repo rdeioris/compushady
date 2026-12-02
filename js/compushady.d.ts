@@ -61,10 +61,50 @@ export type BytesLike = ArrayBufferView | ArrayBuffer | ArrayLike<number> | stri
 export interface InitOptions {
   /** URL, Response or bytes of `compushady_wasm_bg.wasm` (default: `dist/` next to the module). */
   wasm?: string | URL | Response | BufferSource | WebAssembly.Module;
+  /** Fill `DeviceLost.report` when the current device is lost (default false; the first
+   * `init` only). */
+  breadcrumbs?: boolean;
 }
 
 /** Load the WebAssembly module and open the GPU; await it once before anything else. */
 export declare function init(options?: InitOptions): Promise<Device>;
+
+export interface RequestDeviceOptions {
+  /** As in `init`, when the module is not loaded yet. */
+  wasm?: InitOptions['wasm'];
+  /** Fill `DeviceLost.report` when the device is lost (default false). */
+  breadcrumbs?: boolean;
+}
+
+/** What the GPU was doing when the device was lost, with breadcrumbs (see `requestDevice`). */
+export interface DeviceLostReport {
+  /** Label of the command list that was executing ("" when unknown). */
+  list: string;
+  /** Debug groups entered and not left, outermost first. */
+  openGroups: string[];
+  lastCompleted: string | null;
+  /** Always null on WebGPU. */
+  faultAddress: bigint | null;
+  faultResources: string[];
+  details: string;
+}
+
+/** The GPU device was lost (removed, hung, reset): every later call on it throws this. */
+export declare class DeviceLost extends Error {
+  constructor(message: string, reason: string, report: DeviceLostReport | null);
+  readonly reason: string;
+  /** Null unless the device was made with `init({breadcrumbs: true})` or
+   * `requestDevice({breadcrumbs: true})`. */
+  readonly report: DeviceLostReport | null;
+}
+
+/** A new device on the WebGPU adapter (not made current). */
+export declare function requestDevice(options?: RequestDeviceOptions): Promise<Device>;
+
+/** Timestamp slots made by `Device.createTimestamps`. */
+export declare class Timestamps {
+  private constructor();
+}
 export declare function getCurrentDevice(): Device;
 export declare function setCurrentDevice(device: Device): void;
 export declare function getDiscoveredDevices(): Device[];
@@ -77,6 +117,15 @@ export declare class Device {
   debugMessages(): string[];
   /** A new, empty command list. */
   createCommandList(): CommandList;
+  /** `count` timestamp slots for `CommandList.writeTimestamp`; throws Unsupported without `hasTimestamps` (browsers have none inside encoders). */
+  createTimestamps(count: number): Timestamps;
+  /** Nanoseconds per tick of resolved timestamps (0 without timestamps). */
+  readonly timestampPeriodNs: number;
+  readonly hasTimestamps: boolean;
+  /** The device was lost: every later call on it throws `DeviceLost`. */
+  readonly isLost: boolean;
+  /** Mark the device lost, as the GPU would (tests). */
+  _debugLose(reason: string): void;
 }
 
 /** Completion of queued GPU work; `await fence` works too. */
@@ -111,6 +160,10 @@ export interface CopyRegion {
 
 export declare abstract class Resource {
   readonly device: Device;
+  /** Name the resource (capture tools, validation messages, device-lost reports). */
+  setLabel(label: string): void;
+  /** What `setLabel` set, or null. */
+  readonly label: string | null;
   readonly size: number;
   readonly heapSize: number;
   readonly heapType: HeapType;
@@ -196,6 +249,7 @@ export interface SamplerOptions {
 }
 
 export declare class Sampler {
+  setLabel(label: string): void;
   constructor(addressModeU?: number, addressModeV?: number, addressModeW?: number, filterMin?: number, filterMag?: number, device?: Device);
   constructor(options: SamplerOptions);
 }
@@ -229,6 +283,7 @@ export interface ComputeOptions {
 }
 
 export declare class Compute {
+  setLabel(label: string): void;
   constructor(shader: Shader, options?: ComputeOptions);
   readonly device: Device;
   /** Queue a dispatch of `x * y * z` thread groups (runs before any later readback). */
@@ -325,12 +380,24 @@ export declare class CommandList {
   copy(source: Resource, destination: Resource, region?: CopyRegion): void;
   /** Make the next use of each resource wait for everything recorded before it. */
   barrier(...resources: Resource[]): void;
+  /** Record a timestamp in slot `index` of `queries` (not inside a render pass). */
+  writeTimestamp(queries: Timestamps, index: number): void;
+  /** Write slots `start` up to, not including, `stop` of `queries` as u64 ticks into `buffer` at
+   * `offset` (a multiple of 8). */
+  resolveTimestamps(queries: Timestamps, range: [start: number, stop: number], buffer: Buffer, offset?: number): void;
+  /** Open a named debug group; close it with `popGroup`. */
+  pushGroup(name: string): void;
+  popGroup(): void;
+  /** A named point in the list. */
+  marker(name: string): void;
+  setLabel(label: string): void;
   /** Submit the list; resolves when its work is done. */
   submit(): Promise<void>;
 }
 
 /** A graphics pipeline: no vertex buffers, y-up clip space. Triangle lists with back faces culled unless `topology`, `cull` and the other raster state options say otherwise. */
 export declare class Rasterizer {
+  setLabel(label: string): void;
   constructor(vs: Shader, ps: Shader, options?: RasterizerOptions);
   readonly device: Device;
   /** Queue a draw (runs before any later readback or present). */

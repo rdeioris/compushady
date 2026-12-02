@@ -275,6 +275,22 @@ class _RenderPassDesc(ctypes.Structure):
     _fields_ = [("color", ctypes.POINTER(_ColorTarget)), ("color_count", ctypes.c_uint32), ("depth", ctypes.POINTER(_DepthTarget))]
 
 
+class _DeviceLostReport(ctypes.Structure):
+    _fields_ = [
+        ("reason", ctypes.c_char_p),
+        ("has_report", ctypes.c_uint32),
+        ("list", ctypes.c_char_p),
+        ("open_groups", ctypes.POINTER(ctypes.c_char_p)),
+        ("open_group_count", ctypes.c_uint32),
+        ("last_completed", ctypes.c_char_p),
+        ("has_fault_address", ctypes.c_uint32),
+        ("fault_address", ctypes.c_uint64),
+        ("fault_resources", ctypes.POINTER(ctypes.c_char_p)),
+        ("fault_resource_count", ctypes.c_uint32),
+        ("details", ctypes.c_char_p),
+    ]
+
+
 def _sig(name, argtypes, restype=ctypes.c_int32):
     f = getattr(_lib, name)
     f.argtypes = argtypes
@@ -508,6 +524,23 @@ _sig("compushady_command_list_set_index_buffer", [_vp, _vp, _u64, _u32])
 _sig("compushady_command_list_draw_indexed", [_vp, _vp, _u32, _u32, _u32, ctypes.c_int32, _u32, _vp, _usize])
 _sig("compushady_command_list_draw_indexed_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
 _sig("compushady_device_submit", [_vp, _vp, _out])
+_sig("compushady_last_device_lost_report", [ctypes.POINTER(_DeviceLostReport)])
+_sig("compushady_set_breadcrumbs", [_u32], None)
+_sig("compushady_device_is_lost", [_vp], _u32)
+_sig("compushady_device_debug_lose", [_vp, _cstr])
+_sig("compushady_device_create_timestamps", [_vp, _u32, _out])
+_sig("compushady_timestamps_free", [_vp], None)
+_sig("compushady_device_timestamp_period_ns", [_vp], ctypes.c_double)
+_sig("compushady_device_has_timestamps", [_vp], _u32)
+_sig("compushady_command_list_set_label", [_vp, _cstr])
+_sig("compushady_command_list_push_group", [_vp, _cstr])
+_sig("compushady_command_list_pop_group", [_vp])
+_sig("compushady_command_list_marker", [_vp, _cstr])
+_sig("compushady_command_list_write_timestamp", [_vp, _vp, _u32])
+_sig("compushady_command_list_resolve_timestamps", [_vp, _vp, _u32, _u32, _vp, _u64])
+for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas"):
+    _sig("compushady_{0}_set_label".format(_kind), [_vp, _cstr])
+_sig("compushady_resource_label", [_vp], _vp)
 if hasattr(_lib, "compushady_metal_create_layer"):
     _sig("compushady_metal_create_layer", [_vp], _vp)
 
@@ -548,8 +581,35 @@ def _last_diagnostics():
     return diagnostics
 
 
+def _last_device_lost(message):
+    """(reason, report) of this thread's last device loss: the report is a dict, or None when
+    breadcrumbs were off."""
+    report = _DeviceLostReport()
+    if _lib.compushady_last_device_lost_report(ctypes.byref(report)) != 0:
+        return message, None
+
+    def text(pointer):
+        return pointer.decode("utf8", "replace") if pointer else None
+
+    reason = text(report.reason) or message
+    if not report.has_report:
+        return reason, None
+    return reason, {
+        "list": text(report.list) or "",
+        "open_groups": [text(report.open_groups[i]) for i in range(report.open_group_count)],
+        "last_completed": text(report.last_completed),
+        "fault_address": report.fault_address if report.has_fault_address else None,
+        "fault_resources": [text(report.fault_resources[i]) for i in range(report.fault_resource_count)],
+        "details": text(report.details) or "",
+    }
+
+
 def _raise(code):
     message = (_lib.compushady_last_error() or b"").decode("utf8", "replace")
+    if code == 13:
+        import compushady
+
+        raise compushady.DeviceLost(message, *_last_device_lost(message))
     if code == 12:
         # read the diagnostics while they are still this thread's
         import compushady
@@ -620,6 +680,30 @@ class _Handle(object):
             self._as_parameter_ = None
 
 
+class _Labelled(_Handle):
+    """A handle whose C API has ``compushady_<_label_kind>_set_label``."""
+
+    _label_kind = None
+
+    def set_label(self, label):
+        _check(getattr(_lib, "compushady_{0}_set_label".format(self._label_kind))(self, _label_arg(label)))
+
+
+def _label_arg(label):
+    """``label`` as a C string: a str without NUL (C would cut the label there)."""
+    if not isinstance(label, str):
+        raise TypeError("a label must be a str, not {0}".format(type(label).__name__))
+    if "\0" in label:
+        raise ValueError("a label cannot contain a NUL character")
+    return label.encode("utf8")
+
+
+class Timestamps(_Handle):
+    """Timestamp query slots (``Device.create_timestamps``)."""
+
+    _free = _lib.compushady_timestamps_free
+
+
 def _create(fn, *args):
     out = _vp()
     _check(fn(*(args + (ctypes.byref(out),))))
@@ -651,14 +735,24 @@ class Backend(object):
     def __init__(self, name):
         self.name = name
         self._debug = False
+        self._breadcrumbs = False
         self._devices = None
 
     def enable_debug(self):
         self._debug = True
 
+    def enable_breadcrumbs(self):
+        """Record breadcrumbs (for ``DeviceLost.report``) on the devices this backend discovers."""
+        self._breadcrumbs = True
+
     def get_discovered_devices(self):
         if self._devices is None:
-            handle = _create(_lib.compushady_device_list_create, self.name.encode("utf8"), 1 if self._debug else 0)
+            # the setting is process wide: apply it just for this discovery
+            _lib.compushady_set_breadcrumbs(1 if self._breadcrumbs else 0)
+            try:
+                handle = _create(_lib.compushady_device_list_create, self.name.encode("utf8"), 1 if self._debug else 0)
+            finally:
+                _lib.compushady_set_breadcrumbs(0)
             try:
                 count = _lib.compushady_device_list_len(handle)
                 self._devices = [
@@ -926,6 +1020,25 @@ class Device(_Handle):
         blas._keep = [aabbs]
         return blas
 
+    def create_timestamps(self, count):
+        return Timestamps(_create(_lib.compushady_device_create_timestamps, self, count))
+
+    @property
+    def timestamp_period_ns(self):
+        return _lib.compushady_device_timestamp_period_ns(self)
+
+    @property
+    def has_timestamps(self):
+        return bool(_lib.compushady_device_has_timestamps(self))
+
+    @property
+    def is_lost(self):
+        return bool(_lib.compushady_device_is_lost(self))
+
+    def debug_lose(self, reason):
+        """Mark the device lost, as a backend would (tests)."""
+        _check(_lib.compushady_device_debug_lose(self, reason.encode("utf8")))
+
     def create_command_list(self):
         return CommandList(_create(_lib.compushady_device_create_command_list, self))
 
@@ -1036,7 +1149,8 @@ class Device(_Handle):
         return Swapchain(handle)
 
 
-class Heap(_Handle):
+class Heap(_Labelled):
+    _label_kind = "heap"
     _free = _lib.compushady_heap_free
 
     @property
@@ -1052,11 +1166,13 @@ class Heap(_Handle):
         return heap_type.value
 
 
-class Sampler(_Handle):
+class Sampler(_Labelled):
+    _label_kind = "sampler"
     _free = _lib.compushady_sampler_free
 
 
-class Resource(_Handle):
+class Resource(_Labelled):
+    _label_kind = "resource"
     _free = _lib.compushady_resource_free
 
     def __init__(self, handle, heap=None):
@@ -1066,6 +1182,12 @@ class Resource(_Handle):
         _check(_lib.compushady_resource_info(self, ctypes.byref(self._info)))
         for field, _ in _ResourceInfo._fields_:
             setattr(self, field, getattr(self._info, field))
+
+    @property
+    def label(self):
+        """What ``set_label`` stored, or None."""
+        pointer = _lib.compushady_resource_label(self)
+        return _take_string(pointer) if pointer else None
 
     def upload(self, data, offset=0):
         ptr, length, keep = _readable(data)
@@ -1191,7 +1313,8 @@ class Resource(_Handle):
         return {name: getattr(layout, name) for name, _ in _SubresourceLayout._fields_}
 
 
-class Compute(_Handle):
+class Compute(_Labelled):
+    _label_kind = "compute"
     _free = _lib.compushady_compute_free
 
     def dispatch(self, x, y, z, push=None):
@@ -1250,7 +1373,8 @@ MeshShaderLimits = collections.namedtuple(
 )
 
 
-class DescriptorHeap(_Handle):
+class DescriptorHeap(_Labelled):
+    _label_kind = "descriptor_heap"
     _free = _lib.compushady_descriptor_heap_free
 
     def add(self, cls, resource):
@@ -1278,7 +1402,8 @@ class DescriptorHeap(_Handle):
         return tuple(v.value for v in values)
 
 
-class Rasterizer(_Handle):
+class Rasterizer(_Labelled):
+    _label_kind = "rasterizer"
     _free = _lib.compushady_rasterizer_free
 
     def dispatch_mesh(self, x=1, y=1, z=1, push=None, submit=False):
@@ -1345,8 +1470,9 @@ class Rasterizer(_Handle):
         self._bind(2, index, resource)
 
 
-class Blas(_Handle):
+class Blas(_Labelled):
     _free = _lib.compushady_blas_free
+    _label_kind = "blas"
 
 
 class Tlas(_Handle):
@@ -1370,7 +1496,8 @@ class Tlas(_Handle):
         self._blases = [i[0] for i in instances]
 
 
-class RayTracer(_Handle):
+class RayTracer(_Labelled):
+    _label_kind = "raytracer"
     _free = _lib.compushady_raytracer_free
 
     def dispatch_rays(self, x, y, z, push=None):
@@ -1419,6 +1546,24 @@ class CommandList(_Handle):
     """Operations recorded to be submitted at once with ``Device.submit``."""
 
     _free = _lib.compushady_command_list_free
+
+    def set_label(self, label):
+        _check(_lib.compushady_command_list_set_label(self, _label_arg(label)))
+
+    def push_group(self, name):
+        _check(_lib.compushady_command_list_push_group(self, name.encode("utf8")))
+
+    def pop_group(self):
+        _check(_lib.compushady_command_list_pop_group(self))
+
+    def marker(self, name):
+        _check(_lib.compushady_command_list_marker(self, name.encode("utf8")))
+
+    def write_timestamp(self, queries, index):
+        _check(_lib.compushady_command_list_write_timestamp(self, queries, index))
+
+    def resolve_timestamps(self, queries, start, stop, buffer, offset=0):
+        _check(_lib.compushady_command_list_resolve_timestamps(self, queries, start, stop, buffer, offset))
 
     def dispatch(self, compute, x, y, z, push=None):
         ptr, length, keep = _readable(push if push is not None else b"")

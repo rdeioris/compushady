@@ -179,13 +179,15 @@ impl Device {
                 }
             }
             finish(&mut state);
+            // Under the state lock (then the table's, the order `observe` takes them): the
+            // table is in submission order, also with several submitting threads.
+            self.lost.record(id, label, groups.into_events(), &fence);
             drop(state);
             fence
         };
         for h in &heaps {
             h.track(&fence);
         }
-        self.lost.record(id, label, groups.into_events(), &fence);
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
         Ok(Fence::new(fence, kept, &self.waits, &self.lost))
@@ -309,9 +311,9 @@ impl CommandList {
             return;
         }
         let seq = self.device.lost.next_seq();
-        let name = stored_name(name);
-        self.groups.push(seq, name.clone());
-        self.group_cmd(seq, GroupEvent::Push(name));
+        // Reports keep `MAX_GROUP_NAME` bytes; capture tools get the whole name (spec §5).
+        self.groups.push(seq, stored_name(name));
+        self.group_cmd(seq, GroupEvent::Push(name.to_string()));
     }
 
     /// Close the innermost debug group.
@@ -329,9 +331,8 @@ impl CommandList {
             return;
         }
         let seq = self.device.lost.next_seq();
-        let name = stored_name(name);
-        self.groups.marker(seq, &name);
-        self.group_cmd(seq, GroupEvent::Marker(name));
+        self.groups.marker(seq, name);
+        self.group_cmd(seq, GroupEvent::Marker(name.to_string()));
     }
 
     /// To the open pass's commands, or to the backend now (a failure poisons the list).
@@ -496,7 +497,8 @@ impl CommandList {
     /// A validation error when `uses` reach a resolve destination that is written only after
     /// the list's work (`resolved_late`).
     fn not_resolved_late(&self, uses: &[Use]) -> Result<()> {
-        if uses.iter().any(|u| self.resolved_late.contains(&u.key)) {
+        // Empty on every backend but Metal: no hashing then.
+        if !self.resolved_late.is_empty() && uses.iter().any(|u| self.resolved_late.contains(&u.key)) {
             return Err(Error::Value("this backend writes a resolve_timestamps destination when the list completes: it cannot be used later in the same list".into()));
         }
         Ok(())
@@ -569,6 +571,13 @@ impl CommandList {
     #[doc(hidden)]
     pub fn debug_encoder_count(&self) -> usize {
         self.inner.debug_encoder_count()
+    }
+
+    /// The last group event number at each Metal encoder's open and close so far, one entry per
+    /// encoder (tests); empty elsewhere.
+    #[doc(hidden)]
+    pub fn debug_encoder_numbers(&self) -> Vec<(u32, u32)> {
+        self.inner.debug_encoder_numbers()
     }
 
     /// Record a timestamp in slot `index`: when the work recorded before it has finished (and
@@ -1278,6 +1287,7 @@ impl CommandList {
 
     /// Barriers the backend emitted so far (tests: D3D12 and Vulkan count barriers, Metal
     /// counts encoder boundaries and memory barriers, other backends return 0).
+    /// [`debug_encoder_count`](Self::debug_encoder_count) counts the Metal encoders themselves.
     #[doc(hidden)]
     pub fn barrier_count(&self) -> usize {
         self.inner.debug_barrier_count()
@@ -1971,6 +1981,7 @@ mod tests {
         list.push_group("after the loss");
         list.marker("after the loss");
         assert!(lost_with(list.pop_group(), "test hook"));
-        assert_eq!(log.lock().unwrap().groups, [format!("push {} 1", "x".repeat(64)), "marker m 2".into()]);
+        // The backend (capture tools) got the whole name; the stored one above is cut to 64 bytes.
+        assert_eq!(log.lock().unwrap().groups, [format!("push {} 1", "x".repeat(100)), "marker m 2".into()]);
     }
 }

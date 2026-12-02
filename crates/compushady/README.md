@@ -268,6 +268,116 @@ device.submit(list)?.wait()?;
 * Ray tracing needs the D3D12, Vulkan or Metal backend. Rasterizers can trace rays (`RayQuery`)
   in vertex and pixel shaders on all three; on Metal, mesh pipelines cannot.
 
+## Profiling and debugging
+
+GPU timestamps, labels, debug groups and device-lost reports, recorded in command lists:
+
+```rust,no_run
+use compushady::*;
+let device = Device::best(BackendKind::platform_default())?;
+let queries = device.create_timestamps(2)?;
+let ticks = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() })?;
+let mut list = device.create_command_list()?;
+list.set_label("frame 1");
+list.push_group("shadows");
+list.write_timestamp(&queries, 0)?;
+// ... the pass ...
+list.write_timestamp(&queries, 1)?;
+list.pop_group()?;
+list.resolve_timestamps(&queries, 0..2, &ticks, 0)?;
+device.submit(list)?.wait()?;
+let t: Vec<u64> = ticks.readback(0, 0)?.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+println!("shadows: {} ms", (t[1] - t[0]) as f64 * device.timestamp_period_ns() / 1e6);
+# Ok::<(), compushady::Error>(())
+```
+
+**Timestamps.**
+* `Device::create_timestamps(count)` makes a `TimestampQueries` of `count` slots. Without
+  `Capabilities::timestamps` it returns `Error::Unsupported`. D3D12 always has them; Vulkan when
+  the queue has valid timestamp bits (not on MoltenVK, whose values are wrong on Apple GPUs: use
+  the metal backend there); Metal on GPUs that sample at stage boundaries (Apple silicon); wgpu
+  when the adapter has timestamps inside encoders (not over Metal, not in browsers).
+* `write_timestamp` records the time when the work recorded before it has finished.
+  `resolve_timestamps` writes slots as little-endian `u64` ticks into a Default or Readback
+  buffer, at an offset that is a multiple of 8; `timestamp_period_ns()` converts ticks to
+  nanoseconds. A slot never written by this list or by a list submitted before the resolve was
+  recorded resolves to 0.
+* Both go between passes: inside `begin_render`/`end_render` they are an `Error::Value`.
+  compushady adds no barrier for a timestamp, so use them in start/end pairs around passes: the
+  difference measures the pass.
+* Apple silicon samples only at encoder boundaries, so on Metal a `write_timestamp` ends the
+  current encoder. A list's first timestamp follows only the encoder open when it is written:
+  write it before the work you measure. Resolved ticks arrive when the list completes, so on
+  Metal the destination can't be used again later in the same list (`Error::Value`). A Metal
+  device has 16384 samples, handed to lists 64 at a time; when they run out, `write_timestamp`
+  returns `Error::Value` and the list stays usable. The ticks are resolved by a second command
+  buffer that starts once the list's own has completed: on Metal a profiled list idles the GPU
+  for one CPU round trip after it.
+* wgpu caps a `TimestampQueries` at 4096 slots.
+
+**Labels.** `set_label` names resources, `Compute`, `Rasterizer`, `RayTracer`, `Blas`, `Sampler`,
+`Heap`, `DescriptorHeap` and `CommandList` for capture tools (PIX, RenderDoc, Xcode), validation
+messages and device-lost reports. `Resource::label()` returns what was set, on every backend.
+wgpu takes labels only at creation, and Metal pipeline states, samplers and descriptor heaps
+have no settable label, so there the label is only stored.
+
+**Debug groups.** `push_group(name)`, `pop_group()` and `marker(name)` show up in capture tools
+and in Vulkan validation messages (`[groups: frame > shadows]`). Groups nest and must close in the
+list that opens them: `submit` returns `Error::Value` naming the groups left open, and
+`pop_group` with none open is an `Error::Value`. Capture tools get the whole name; reports keep
+its first 64 bytes. Groups may open inside a render pass, and must
+then close inside it. One-shot calls (`dispatch`, `draw`, ...) record no groups. On Metal, a
+group boundary outside a render pass ends the current encoder.
+
+**Device loss.** A lost device (a GPU hang, a reset, a removed adapter) returns
+`Error::DeviceLost { reason, report }` from `submit`, waits, futures, readbacks, presents and
+creations. It is sticky: once found, every later fallible call on the device or its objects
+returns the same error, and `Device::is_lost()` is true. Dropping objects stays safe; recovery
+means a new `Device`. `Fence::wait` on a lost device returns at once, before the GPU is idle.
+
+**Breadcrumbs.** With `BackendOptions { breadcrumbs: true, ..Default::default() }`, or
+`COMPUSHADY_BREADCRUMBS=1` in the environment, `report` is a `DeviceLostReport`: the label of the
+list the GPU was running, the groups it had entered and not left, the last group or marker it
+completed, and where the backend can tell, the faulting address and the resources at it. They are
+off by default and cost a few percent of GPU time on group-heavy frames.
+
+| Backend | What the report has |
+|---|---|
+| D3D12 | DRED: the list, groups and operation history, the faulting address and the labels of resources at it. DRED is turned on for the whole process, for devices opened afterwards; a device on an adapter that already has a live device in the process has no DRED |
+| Vulkan | groups from `VK_AMD_buffer_marker` or `VK_NV_device_diagnostic_checkpoints`, and the address and vendor text of `VK_EXT_device_fault`, where the driver has them |
+| Metal | groups from each encoder's execution status (a fault is attributed to the groups open at its encoder's start); no address |
+| wgpu | the list's label only |
+
+D3D12 (DRED), Metal (the failed command buffer) and Vulkan with `VK_AMD_buffer_marker` (the
+earliest submitted list short of its end marker) name the list itself. Elsewhere it is picked
+from the group numbers the GPU reached, which compushady takes as lists are recorded: it is exact
+when lists are recorded in the order they are submitted. On Linux RADV
+without breadcrumbs, a GPU hang may show up only at the next submit, and host-visible results
+read in between are invalid; with breadcrumbs the hung list's own wait reports it.
+
+**Source breaks.** `Error` has the new `DeviceLost` variant: exhaustive matches need an arm for
+it, and code that caught device losses as `Error::Backend` must match it. `BackendOptions` has the
+new `breadcrumbs` field, so full literals such as `BackendOptions { debug: true }` need
+`..Default::default()`.
+
+The other front ends have the same features:
+* **Python:** `Device.create_timestamps(count)`, `Device.timestamp_period_ns`,
+  `Device.has_timestamps`, `CommandList.write_timestamp`, `resolve_timestamps`, `push_group`,
+  `pop_group`, `marker`, `set_label` on resources, pipelines, `BLAS`, samplers, heaps,
+  descriptor heaps and command lists, `Resource.label`, `compushady.DeviceLost` (`.reason`,
+  `.report` as a dict) and `compushady.config.set_breadcrumbs(True)`.
+* **C:** `compushady_device_create_timestamps`, `compushady_device_has_timestamps`,
+  `compushady_device_timestamp_period_ns`, `compushady_command_list_write_timestamp`,
+  `compushady_command_list_resolve_timestamps`, `compushady_command_list_push_group`, `_pop_group`
+  and `_marker`, `compushady_{resource,compute,rasterizer,raytracer,blas,sampler,heap,descriptor_heap,command_list}_set_label`,
+  `compushady_resource_label`, `compushady_device_is_lost`, the error code
+  `COMPUSHADY_ERROR_DEVICE_LOST` (13), `compushady_last_device_lost_report` and
+  `compushady_set_breadcrumbs`.
+* **JavaScript:** `device.createTimestamps(count)`, `timestampPeriodNs`, `hasTimestamps`,
+  `isLost`, `writeTimestamp`, `resolveTimestamps`, `pushGroup`, `popGroup`, `marker`, `setLabel`
+  (resources, pipelines, samplers, command lists), `DeviceLost`, `init({ breadcrumbs: true })` and
+  `requestDevice({ breadcrumbs: true })`.
+
 ## Shaders
 
 `shaders::hlsl`, `shaders::wgsl` and `shaders::glsl` only describe a shader. Creating a pipeline
@@ -363,6 +473,7 @@ compushady = { version = "1.0.0-alpha.3", default-features = false, features = [
 | `COMPUSHADY_DXC_PATH` | DXC library (or folder) to load |
 | `COMPUSHADY_LIB_DIR` | folder searched first for DXC |
 | `COMPUSHADY_DXC_DOWNLOAD` | `0` skips the `dxc-download` feature's download |
+| `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device |
 
 ## Examples
 

@@ -849,7 +849,7 @@ impl ResourceImpl for VulkanResource {
                 self.logical.bind_sparse_async(&[], if image_binds.is_empty() { &[] } else { &infos })?
             }
         };
-        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value, keep: Vec::new() }))
+        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value, keep: Vec::new(), marker: None }))
     }
 
     fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Arc<dyn HeapImpl>, u64)>, slice: u32) -> Result<()> {
