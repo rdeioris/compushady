@@ -471,8 +471,9 @@ fn three_deep_replays() {
 /// Breadcrumbs on (Vulkan with VK_AMD_buffer_marker: every submission of the recorded body
 /// writes the same marker slot, zeroed when it begins and given the end value when it ends):
 /// submissions of one recorded list in flight together, with a one-shot list between them,
-/// each fence waited in order. An earlier submission whose fence signals after a later one
-/// began is not taken for a reset queue, and every submission counts once.
+/// each fence waited in order, and every submission counts once. Then a submission is waited
+/// for only once the next one, about 50 ms long, has begun and zeroed the slot: it is not taken
+/// for a queue reset.
 #[test]
 fn resubmissions_with_breadcrumbs() {
     if !shaders::dxc::available() {
@@ -506,6 +507,29 @@ fn resubmissions_with_breadcrumbs() {
         }
         assert_eq!(u32s(&device, &data), [9], "{backend:?}");
         assert_eq!(recorded.debug_replays(), 9 - recorded.debug_submit_count(), "{backend:?}");
+        // The length of each submission comes from its indirect arguments: none, then 64 groups
+        // of about 50 ms.
+        let (long, _long_data) = long_on_zeros(&device, 25 << 20);
+        let upload = device.create_buffer(BufferDesc { size: 12, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let args = device.create_buffer(BufferDesc { size: 12, ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.push_group("indirect");
+        list.copy(&upload, &args, &CopyRegion::default()).unwrap();
+        list.dispatch_indirect(&long, &args, 0, &[]).unwrap();
+        list.pop_group().unwrap();
+        let recorded = list.finish().unwrap();
+        upload.upload(&bytes(&[0u32, 1, 1]), 0).unwrap();
+        let short = device.submit_recorded(&recorded).unwrap();
+        let start = std::time::Instant::now();
+        while !short.is_done() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{backend:?}: the empty submission never completed");
+            std::thread::yield_now();
+        }
+        upload.upload(&bytes(&[64u32, 1, 1]), 0).unwrap();
+        let long_fence = device.submit_recorded(&recorded).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        short.wait().unwrap_or_else(|e| panic!("{backend:?} ({}): the earlier submission: {e}", device.debug_breadcrumb_kind()));
+        long_fence.wait().unwrap_or_else(|e| panic!("{backend:?}: the later submission: {e}"));
         assert!(!device.is_lost(), "{backend:?}");
         clean(&device);
     }
