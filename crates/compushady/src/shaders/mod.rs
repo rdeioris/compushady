@@ -40,6 +40,7 @@ pub(crate) use diagnostics::naga_diagnostic;
 mod options;
 pub use options::{CompileOptions, IncludeDir, IncludeMap, IncludeResolver, Optimization, SpirvEnv};
 pub use reflect::{Reflection, ResolvedBindings, ShaderBinding, reflect_spirv};
+#[cfg(feature = "dxc")]
 pub(crate) use reflect::spirv_push_constant;
 #[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;

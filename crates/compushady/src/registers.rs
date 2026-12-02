@@ -11,8 +11,11 @@ use std::sync::Arc;
 
 use crate::backend::StageRegisters;
 use crate::shaders::ShaderSource;
-use crate::{BindingClass, Error, Result, ShaderBlob};
+#[cfg(feature = "dxc")]
+use crate::{BindingClass, Error};
+use crate::{Result, ShaderBlob};
 
+#[cfg(feature = "dxc")]
 fn letter(class: BindingClass) -> char {
     match class {
         BindingClass::Cbv => 'b',
@@ -95,6 +98,7 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
 }
 
 /// Where the stages of a D3D12 pipeline read their slots.
+#[cfg_attr(not(feature = "dxc"), allow(dead_code))]
 pub(crate) enum Registers {
     /// Register `n` is slot `n` in every stage.
     SlotIsRegister,

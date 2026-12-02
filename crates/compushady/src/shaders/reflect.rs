@@ -235,6 +235,7 @@ pub fn reflect_spirv(code: &[u8]) -> Result<Reflection> {
 }
 
 /// The name of the push constants of SPIR-V (its `PushConstant` variable), when it has them.
+#[cfg(feature = "dxc")]
 pub(crate) fn spirv_push_constant(code: &[u8]) -> Option<String> {
     let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     if words.len() < 5 || words[0] != 0x0723_0203 {
