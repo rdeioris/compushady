@@ -13,12 +13,48 @@ use compushady as cs;
 use js_sys::{Promise, Uint8Array};
 use wasm_bindgen::prelude::*;
 
-fn js_err(e: impl std::fmt::Display) -> JsError {
-    JsError::new(&e.to_string())
+fn js_error(s: &str) -> JsValue {
+    js_sys::Error::new(s).into()
 }
 
-fn to_value(e: JsError) -> JsValue {
-    e.into()
+thread_local! {
+    /// `DeviceLost` of js/compushady.js (registered at `init`).
+    static DEVICE_LOST: std::cell::RefCell<Option<js_sys::Function>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Register the `DeviceLost` class that lost-device errors are built from.
+#[wasm_bindgen(js_name = setDeviceLostClass)]
+pub fn set_device_lost_class(class: js_sys::Function) {
+    DEVICE_LOST.with(|c| *c.borrow_mut() = Some(class));
+}
+
+/// An error for JS: `DeviceLost` (with `reason` and `report`) for a lost device.
+fn js_err<E: std::fmt::Display + 'static>(e: E) -> JsValue {
+    if let Some(cs::Error::DeviceLost { reason, report }) = (&e as &dyn std::any::Any).downcast_ref::<cs::Error>() {
+        let report = match report {
+            None => JsValue::NULL,
+            Some(r) => {
+                let o = js_sys::Object::new();
+                let set = |k: &str, v: JsValue| {
+                    let _ = js_sys::Reflect::set(&o, &k.into(), &v);
+                };
+                set("list", r.list.clone().into());
+                set("openGroups", r.open_groups.iter().map(JsValue::from).collect::<js_sys::Array>().into());
+                set("lastCompleted", r.last_completed.clone().map_or(JsValue::NULL, JsValue::from));
+                set("faultAddress", r.fault_address.map_or(JsValue::NULL, |a| js_sys::BigInt::from(a).into()));
+                set("faultResources", r.fault_resources.iter().map(JsValue::from).collect::<js_sys::Array>().into());
+                set("details", r.details.clone().into());
+                o.into()
+            }
+        };
+        if let Some(class) = DEVICE_LOST.with(|c| c.borrow().clone()) {
+            let args = js_sys::Array::of3(&e.to_string().into(), &reason.into(), &report);
+            if let Ok(v) = js_sys::Reflect::construct(&class, &args) {
+                return v;
+            }
+        }
+    }
+    js_error(&e.to_string())
 }
 
 #[wasm_bindgen(start)]
@@ -27,25 +63,27 @@ pub fn start() {
 }
 
 /// Validation errors reported by WebGPU since the last check, as an `Err`.
-fn check(device: &cs::Device) -> Result<(), JsError> {
+fn check(device: &cs::Device) -> Result<(), JsValue> {
     let messages = device.debug_messages();
-    if messages.is_empty() { Ok(()) } else { Err(JsError::new(&messages.join("\n"))) }
+    if messages.is_empty() { Ok(()) } else { Err(js_error(&messages.join("\n"))) }
 }
 
 /// Run `fut` as a promise, rejecting with pending WebGPU validation errors.
 fn promise<T: Into<JsValue>>(device: &cs::Device, fut: impl Future<Output = cs::Result<T>> + 'static) -> Promise {
     let device = device.clone();
     wasm_bindgen_futures::future_to_promise(async move {
-        let value = fut.await.map_err(js_err).map_err(to_value)?;
-        check(&device).map_err(to_value)?;
+        let value = fut.await.map_err(js_err)?;
+        check(&device)?;
         Ok(value.into())
     })
 }
 
-/// Open the GPU (the high performance WebGPU adapter).
+/// Open the GPU (the high performance WebGPU adapter). `breadcrumbs` turns on the device-lost
+/// report (there is no environment in a browser to ask for it).
 #[wasm_bindgen(js_name = requestDevice)]
-pub async fn request_device() -> Result<Device, JsError> {
-    let inner = cs::Device::request_async(cs::BackendKind::Wgpu).await.map_err(js_err)?;
+pub async fn request_device(breadcrumbs: Option<bool>) -> Result<Device, JsValue> {
+    let options = cs::BackendOptions { breadcrumbs: breadcrumbs.unwrap_or(false), ..Default::default() };
+    let inner = cs::Device::request_async_with(cs::BackendKind::Wgpu, options).await.map_err(js_err)?;
     Ok(Device { inner })
 }
 
@@ -72,28 +110,56 @@ impl Device {
         self.inner.debug_messages()
     }
 
+    /// `count` timestamp slots (`Unsupported` where the device has no timestamps).
+    #[wasm_bindgen(js_name = createTimestamps)]
+    pub fn create_timestamps(&self, count: u32) -> Result<Timestamps, JsValue> {
+        Ok(Timestamps { inner: self.inner.create_timestamps(count).map_err(js_err)? })
+    }
+
+    /// Nanoseconds per tick of resolved timestamps (0 without timestamps).
+    #[wasm_bindgen(getter, js_name = timestampPeriodNs)]
+    pub fn timestamp_period_ns(&self) -> f64 {
+        self.inner.timestamp_period_ns()
+    }
+
+    #[wasm_bindgen(getter, js_name = hasTimestamps)]
+    pub fn has_timestamps(&self) -> bool {
+        self.inner.capabilities().timestamps
+    }
+
+    #[wasm_bindgen(getter, js_name = isLost)]
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
+    }
+
+    /// Mark the device lost, as a backend would (tests).
+    #[wasm_bindgen(js_name = _debugLose)]
+    pub fn debug_lose(&self, reason: &str) {
+        self.inner.debug_lose(reason);
+    }
+
     /// A new, empty command list.
     #[wasm_bindgen(js_name = createCommandList)]
-    pub fn create_command_list(&self) -> Result<CommandList, JsError> {
+    pub fn create_command_list(&self) -> Result<CommandList, JsValue> {
         Ok(CommandList { inner: Some(self.inner.create_command_list().map_err(js_err)?), device: self.inner.clone() })
     }
 
     #[wasm_bindgen(js_name = createBuffer)]
-    pub fn create_buffer(&self, size: f64, heap_type: u32, stride: u32, format: u32) -> Result<Resource, JsError> {
-        let heap_type = cs::HeapType::from_u32(heap_type).ok_or_else(|| JsError::new("invalid heap type"))?;
+    pub fn create_buffer(&self, size: f64, heap_type: u32, stride: u32, format: u32) -> Result<Resource, JsValue> {
+        let heap_type = cs::HeapType::from_u32(heap_type).ok_or_else(|| js_error("invalid heap type"))?;
         let desc = cs::BufferDesc { size: size as u64, heap_type, stride, format: (format != 0).then_some(cs::Format(format)), sparse: false };
         Ok(Resource { inner: self.inner.create_buffer(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
     /// `dimension`: 1, 2 or 3; `mips` 0 is the full chain, as in Rust and Python.
     #[wasm_bindgen(js_name = createTexture)]
-    pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32, mips: u32, mutable_format: bool) -> Result<Resource, JsError> {
+    pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32, mips: u32, mutable_format: bool) -> Result<Resource, JsValue> {
         let format = cs::Format(format);
         let desc = match dimension {
             1 => cs::TextureDesc::d1(width, format),
             2 => cs::TextureDesc::d2(width, height, format),
             3 => cs::TextureDesc::d3(width, height, depth, format),
-            _ => return Err(JsError::new("invalid texture dimension")),
+            _ => return Err(js_error("invalid texture dimension")),
         }
         .with_slices(slices.max(1))
         .with_mutable_format(mutable_format)
@@ -105,19 +171,19 @@ impl Device {
     /// (0 point, 1 linear), anisotropy, compare (a compare-op index, -1 none), lod min, lod max,
     /// border (0 transparent black, 1 opaque black, 2 opaque white). Missing values are defaults.
     #[wasm_bindgen(js_name = createSampler)]
-    pub fn create_sampler(&self, desc: &[f64]) -> Result<Sampler, JsError> {
+    pub fn create_sampler(&self, desc: &[f64]) -> Result<Sampler, JsValue> {
         let v = |i: usize, default: f64| desc.get(i).copied().unwrap_or(default);
         let address = |x: f64| match uint(x, "sampler address mode")? {
             0 => Ok(cs::AddressMode::Wrap),
             1 => Ok(cs::AddressMode::Mirror),
             2 => Ok(cs::AddressMode::Clamp),
             3 => Ok(cs::AddressMode::Border),
-            _ => Err(JsError::new("invalid sampler address mode")),
+            _ => Err(js_error("invalid sampler address mode")),
         };
         let filter = |x: f64| match uint(x, "sampler filter")? {
             0 => Ok(cs::Filter::Point),
             1 => Ok(cs::Filter::Linear),
-            _ => Err(JsError::new("invalid sampler filter")),
+            _ => Err(js_error("invalid sampler filter")),
         };
         let compare = match v(7, -1.0) {
             c if c < 0.0 => None,
@@ -127,7 +193,7 @@ impl Device {
             0 => cs::BorderColor::TransparentBlack,
             1 => cs::BorderColor::OpaqueBlack,
             2 => cs::BorderColor::OpaqueWhite,
-            _ => return Err(JsError::new("invalid sampler border colour")),
+            _ => return Err(js_error("invalid sampler border colour")),
         };
         let desc = cs::SamplerDesc {
             address_mode_u: address(v(0, 0.0))?,
@@ -154,7 +220,7 @@ impl Device {
     }
 
     #[wasm_bindgen(js_name = createCompute)]
-    pub fn create_compute(&self, shader: &Shader, bindings: &Bindings, push_size: u32, bindless: u32) -> Result<Compute, JsError> {
+    pub fn create_compute(&self, shader: &Shader, bindings: &Bindings, push_size: u32, bindless: u32) -> Result<Compute, JsValue> {
         let cbv: Vec<_> = bindings.cbv.iter().collect();
         let srv: Vec<_> = bindings.srv.iter().collect();
         let uav: Vec<_> = bindings.uav.iter().collect();
@@ -166,7 +232,7 @@ impl Device {
 
     /// A graphics pipeline drawing into the `rtv`/`dsv` targets of `bindings`.
     #[wasm_bindgen(js_name = createRasterizer)]
-    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool) -> Result<Rasterizer, JsError> {
+    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool) -> Result<Rasterizer, JsValue> {
         let rtv: Vec<_> = bindings.rtv.iter().collect();
         let cbv: Vec<_> = bindings.cbv.iter().collect();
         let srv: Vec<_> = bindings.srv.iter().collect();
@@ -196,7 +262,7 @@ impl Device {
 
     /// A swapchain presenting to an `HTMLCanvasElement` (or `OffscreenCanvas`) of `width` x `height`.
     #[wasm_bindgen(js_name = createSwapchain)]
-    pub fn create_swapchain(&self, canvas: JsValue, format: u32, num_buffers: u32, width: u32, height: u32) -> Result<Swapchain, JsError> {
+    pub fn create_swapchain(&self, canvas: JsValue, format: u32, num_buffers: u32, width: u32, height: u32) -> Result<Swapchain, JsValue> {
         // The handle points at the JsValue: box it so it stays put for the surface's lifetime.
         let canvas = Box::new(canvas);
         let ptr = std::ptr::NonNull::from(&*canvas).cast();
@@ -205,7 +271,7 @@ impl Device {
         } else if canvas.is_instance_of::<web_sys::HtmlCanvasElement>() {
             raw_window_handle::RawWindowHandle::WebCanvas(raw_window_handle::WebCanvasWindowHandle::new(ptr))
         } else {
-            return Err(JsError::new("expected an HTMLCanvasElement or OffscreenCanvas"));
+            return Err(js_error("expected an HTMLCanvasElement or OffscreenCanvas"));
         };
         let display = raw_window_handle::RawDisplayHandle::Web(raw_window_handle::WebDisplayHandle::new());
         let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers: num_buffers.max(2), width, height };
@@ -215,16 +281,22 @@ impl Device {
     }
 
     #[wasm_bindgen(js_name = compileWgsl)]
-    pub fn compile_wgsl(&self, source: &str, entry_point: &str) -> Result<Shader, JsError> {
+    pub fn compile_wgsl(&self, source: &str, entry_point: &str) -> Result<Shader, JsValue> {
         let blob = cs::shaders::compile_wgsl(source, entry_point, self.inner.shader_binary_type()).map_err(js_err)?;
         Ok(Shader { blob })
     }
 
     #[wasm_bindgen(js_name = compileGlsl)]
-    pub fn compile_glsl(&self, source: &str, entry_point: &str) -> Result<Shader, JsError> {
+    pub fn compile_glsl(&self, source: &str, entry_point: &str) -> Result<Shader, JsValue> {
         let blob = cs::shaders::compile_glsl(source, entry_point, self.inner.shader_binary_type()).map_err(js_err)?;
         Ok(Shader { blob })
     }
+}
+
+/// Timestamp slots written by `CommandList.writeTimestamp`.
+#[wasm_bindgen]
+pub struct Timestamps {
+    inner: cs::TimestampQueries,
 }
 
 /// A compiled shader.
@@ -306,29 +378,29 @@ const TOPOLOGIES: [cs::Topology; 5] =
     [cs::Topology::TriangleList, cs::Topology::TriangleStrip, cs::Topology::LineList, cs::Topology::LineStrip, cs::Topology::PointList];
 
 /// The `index`th of `table` (the numbers are the order of the arrays in `js/compushady.js`).
-fn pick<T: Copy>(table: &[T], index: u32, what: &str) -> Result<T, JsError> {
-    table.get(index as usize).copied().ok_or_else(|| JsError::new(&format!("invalid {what}")))
+fn pick<T: Copy>(table: &[T], index: u32, what: &str) -> Result<T, JsValue> {
+    table.get(index as usize).copied().ok_or_else(|| js_error(&format!("invalid {what}")))
 }
 
-fn blend_component(src: u32, dst: u32, op: u32) -> Result<cs::BlendComponent, JsError> {
+fn blend_component(src: u32, dst: u32, op: u32) -> Result<cs::BlendComponent, JsValue> {
     Ok(cs::BlendComponent { src: pick(&BLEND_FACTORS, src, "blend factor")?, dst: pick(&BLEND_FACTORS, dst, "blend factor")?, op: pick(&BLEND_OPS, op, "blend op")? })
 }
 
-fn index_format(format: u32) -> Result<cs::IndexFormat, JsError> {
+fn index_format(format: u32) -> Result<cs::IndexFormat, JsValue> {
     match format {
         0 => Ok(cs::IndexFormat::U16),
         1 => Ok(cs::IndexFormat::U32),
-        _ => Err(JsError::new("invalid index format")),
+        _ => Err(js_error("invalid index format")),
     }
 }
 
 /// 0 = load, 1 = clear to the given value, 2 = don't care.
-fn load<T>(mode: u32, value: T) -> Result<cs::Load<T>, JsError> {
+fn load<T>(mode: u32, value: T) -> Result<cs::Load<T>, JsValue> {
     match mode {
         0 => Ok(cs::Load::Load),
         1 => Ok(cs::Load::Clear(value)),
         2 => Ok(cs::Load::DontCare),
-        _ => Err(JsError::new("invalid load operation")),
+        _ => Err(js_error("invalid load operation")),
     }
 }
 
@@ -367,9 +439,9 @@ impl Bindings {
     }
     /// Blend state of the next colour target (factors, ops and the write mask as numbers).
     #[allow(clippy::too_many_arguments)]
-    pub fn blend(&mut self, color_src: u32, color_dst: u32, color_op: u32, alpha_src: u32, alpha_dst: u32, alpha_op: u32, write_mask: u32) -> Result<(), JsError> {
+    pub fn blend(&mut self, color_src: u32, color_dst: u32, color_op: u32, alpha_src: u32, alpha_dst: u32, alpha_op: u32, write_mask: u32) -> Result<(), JsValue> {
         if write_mask > 15 {
-            return Err(JsError::new("blend writeMask must be 0 to 15"));
+            return Err(js_error("blend writeMask must be 0 to 15"));
         }
         self.blend.push(cs::BlendState {
             color: blend_component(color_src, color_dst, color_op)?,
@@ -378,7 +450,7 @@ impl Bindings {
         });
         Ok(())
     }
-    pub fn depth(&mut self, compare: u32, write: bool, bias_constant: i32, bias_slope: f32, bias_clamp: f32) -> Result<(), JsError> {
+    pub fn depth(&mut self, compare: u32, write: bool, bias_constant: i32, bias_slope: f32, bias_clamp: f32) -> Result<(), JsValue> {
         self.depth = Some(cs::DepthState {
             compare: pick(&COMPARE_OPS, compare, "compare op")?,
             write,
@@ -386,11 +458,11 @@ impl Bindings {
         });
         Ok(())
     }
-    pub fn cull(&mut self, mode: u32) -> Result<(), JsError> {
+    pub fn cull(&mut self, mode: u32) -> Result<(), JsValue> {
         self.cull = Some(pick(&CULL_MODES, mode, "cull mode")?);
         Ok(())
     }
-    pub fn topology(&mut self, topology: u32) -> Result<(), JsError> {
+    pub fn topology(&mut self, topology: u32) -> Result<(), JsValue> {
         self.topology = Some(pick(&TOPOLOGIES, topology, "topology")?);
         Ok(())
     }
@@ -411,15 +483,15 @@ impl RenderTargets {
         Self::default()
     }
     /// Add a colour target; `load_op`: 0 = load, 1 = clear to `color`, 2 = don't care.
-    pub fn color(&mut self, view: &Resource, load_op: u32, color: &[f32], store: bool) -> Result<(), JsError> {
+    pub fn color(&mut self, view: &Resource, load_op: u32, color: &[f32], store: bool) -> Result<(), JsValue> {
         self.colors.push((view.inner.clone(), load(load_op, rgba(color))?, store));
         Ok(())
     }
     /// Set the depth target; `load_op`: 0 = load, 1 = clear to `value`, 2 = don't care; the
     /// stencil the same with `stencil_value` (depth-stencil formats; others take 2).
-    pub fn depth(&mut self, view: &Resource, load_op: u32, value: f32, store: bool, stencil_op: u32, stencil_value: f64) -> Result<(), JsError> {
+    pub fn depth(&mut self, view: &Resource, load_op: u32, value: f32, store: bool, stencil_op: u32, stencil_value: f64) -> Result<(), JsValue> {
         if stencil_op == 1 && !(stencil_value.fract() == 0.0 && (0.0..=255.0).contains(&stencil_value)) {
-            return Err(JsError::new("stencil clear value must be an integer from 0 to 255"));
+            return Err(js_error("stencil clear value must be an integer from 0 to 255"));
         }
         self.depth_target = Some((view.inner.clone(), load(load_op, value)?, store, load(stencil_op, stencil_value as u8)?));
         Ok(())
@@ -468,16 +540,27 @@ impl Resource {
         self.inner.info().slices()
     }
 
-    pub fn upload(&self, data: &[u8], offset: f64) -> Result<(), JsError> {
+    /// Name the resource (capture tools, validation messages, device-lost reports).
+    #[wasm_bindgen(js_name = setLabel)]
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label);
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn label(&self) -> Option<String> {
+        self.inner.label()
+    }
+
+    pub fn upload(&self, data: &[u8], offset: f64) -> Result<(), JsValue> {
         self.inner.upload(data, offset_u64(offset)?).map_err(js_err)
     }
 
-    pub fn upload2d(&self, data: &[u8], pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<(), JsError> {
+    pub fn upload2d(&self, data: &[u8], pitch: u32, width: u32, height: u32, bytes_per_pixel: u32) -> Result<(), JsValue> {
         self.inner.upload2d(data, pitch, width, height, bytes_per_pixel).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = uploadChunked)]
-    pub fn upload_chunked(&self, data: &[u8], stride: u32, filler: &[u8]) -> Result<(), JsError> {
+    pub fn upload_chunked(&self, data: &[u8], stride: u32, filler: &[u8]) -> Result<(), JsValue> {
         self.inner.upload_chunked(data, stride, filler).map_err(js_err)
     }
 
@@ -494,12 +577,12 @@ impl Resource {
     /// `desc`: mip start, mip count (0: to the end), slice start, slice count (0: to the end),
     /// format (0: the texture's), plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv), array (0 auto,
     /// 1 array, 2 not an array).
-    pub fn view(&self, desc: &[f64]) -> Result<Resource, JsError> {
+    pub fn view(&self, desc: &[f64]) -> Result<Resource, JsValue> {
         let v = |i: usize, what: &str| uint(desc.get(i).copied().unwrap_or(0.0), what);
         let (mip_start, mip_count) = (v(0, "view mip start")?, v(1, "view mip count")?);
         let (slice_start, slice_count) = (v(2, "view slice start")?, v(3, "view slice count")?);
         let (format, plane_id, array) = (v(4, "view format")?, v(5, "view plane")?, v(6, "view array")?);
-        let end = |start: u32, count: u32, what: &str| if count == 0 { Ok(u32::MAX) } else { start.checked_add(count).ok_or_else(|| JsError::new(&format!("view {what} range overflows ({start} + {count})"))) };
+        let end = |start: u32, count: u32, what: &str| if count == 0 { Ok(u32::MAX) } else { start.checked_add(count).ok_or_else(|| js_error(&format!("view {what} range overflows ({start} + {count})"))) };
         let mut d = cs::ViewDesc::new().with_mips(mip_start..end(mip_start, mip_count, "mip")?).with_slices(slice_start..end(slice_start, slice_count, "slice")?).with_plane(plane(plane_id)?);
         if format != 0 {
             d = d.with_format(cs::Format(format));
@@ -508,14 +591,14 @@ impl Resource {
             0 => {}
             1 => d = d.with_array(true),
             2 => d = d.with_array(false),
-            _ => return Err(JsError::new("invalid view array (0 auto, 1 array, 2 not an array)")),
+            _ => return Err(js_error("invalid view array (0 auto, 1 array, 2 not an array)")),
         }
         Ok(Resource { inner: self.inner.view(&d).map_err(js_err)?, device: self.device.clone() })
     }
 
     /// width, height, blocks wide, blocks high, block size, row pitch, size.
     #[wasm_bindgen(js_name = planeLayout)]
-    pub fn plane_layout(&self, mip: f64, plane_id: f64) -> Result<Vec<f64>, JsError> {
+    pub fn plane_layout(&self, mip: f64, plane_id: f64) -> Result<Vec<f64>, JsValue> {
         let l = self.inner.plane_layout(uint(mip, "plane layout mip")?, plane(uint(plane_id, "plane layout plane")?)?).map_err(js_err)?;
         Ok(vec![l.width as f64, l.height as f64, l.blocks_wide as f64, l.blocks_high as f64, l.block_size as f64, l.row_pitch as f64, l.size as f64])
     }
@@ -524,39 +607,39 @@ impl Resource {
     /// dst_x, dst_y, dst_z, src_slice, dst_slice, src_mip, dst_mip, src_plane, dst_plane
     /// (missing values are 0).
     #[wasm_bindgen(js_name = copyTo)]
-    pub fn copy_to(&self, dst: &Resource, region: &[f64]) -> Result<(), JsError> {
+    pub fn copy_to(&self, dst: &Resource, region: &[f64]) -> Result<(), JsValue> {
         self.inner.copy_to(&dst.inner, &copy_region(region)?).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = copyToSubmit)]
-    pub fn copy_to_submit(&self, dst: &Resource, region: &[f64]) -> Result<Fence, JsError> {
+    pub fn copy_to_submit(&self, dst: &Resource, region: &[f64]) -> Result<Fence, JsValue> {
         let inner = self.inner.copy_to_submit(&dst.inner, &copy_region(region)?).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 }
 
 /// A whole number from a JS number: NaN, infinities, fractions and negatives are errors.
-fn uint(x: f64, what: &str) -> Result<u32, JsError> {
+fn uint(x: f64, what: &str) -> Result<u32, JsValue> {
     if x.is_finite() && x.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&x) {
         Ok(x as u32)
     } else {
-        Err(JsError::new(&format!("{what} must be a non-negative integer (got {x})")))
+        Err(js_error(&format!("{what} must be a non-negative integer (got {x})")))
     }
 }
 
-fn uint64(x: f64, what: &str) -> Result<u64, JsError> {
+fn uint64(x: f64, what: &str) -> Result<u64, JsValue> {
     if x.is_finite() && x.fract() == 0.0 && (0.0..=9007199254740991.0).contains(&x) {
         Ok(x as u64)
     } else {
-        Err(JsError::new(&format!("{what} must be a non-negative integer (got {x})")))
+        Err(js_error(&format!("{what} must be a non-negative integer (got {x})")))
     }
 }
 
-fn plane(v: u32) -> Result<cs::Plane, JsError> {
-    cs::Plane::from_u32(v).ok_or_else(|| JsError::new("invalid plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv)"))
+fn plane(v: u32) -> Result<cs::Plane, JsValue> {
+    cs::Plane::from_u32(v).ok_or_else(|| js_error("invalid plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv)"))
 }
 
-fn copy_region(r: &[f64]) -> Result<cs::CopyRegion, JsError> {
+fn copy_region(r: &[f64]) -> Result<cs::CopyRegion, JsValue> {
     const NAMES: [&str; 18] = ["size", "src_offset", "dst_offset", "width", "height", "depth", "src_x", "src_y", "src_z", "dst_x", "dst_y", "dst_z", "src_slice", "dst_slice", "src_mip", "dst_mip", "src_plane", "dst_plane"];
     let v = |i: usize| uint(r.get(i).copied().unwrap_or(0.0), NAMES[i]);
     let w = |i: usize| uint64(r.get(i).copied().unwrap_or(0.0), NAMES[i]);
@@ -588,6 +671,14 @@ pub struct Sampler {
 }
 
 #[wasm_bindgen]
+impl Sampler {
+    #[wasm_bindgen(js_name = setLabel)]
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label);
+    }
+}
+
+#[wasm_bindgen]
 pub struct Compute {
     inner: cs::Compute,
     device: cs::Device,
@@ -595,38 +686,43 @@ pub struct Compute {
 
 #[wasm_bindgen]
 impl Compute {
+    #[wasm_bindgen(js_name = setLabel)]
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label);
+    }
+
     /// Queue a dispatch (it runs before any later readback).
-    pub fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn dispatch(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<(), JsValue> {
         self.inner.dispatch(x, y, z, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = dispatchSubmit)]
-    pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence, JsError> {
+    pub fn dispatch_submit(&self, x: u32, y: u32, z: u32, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.dispatch_submit(x, y, z, push).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 
     #[wasm_bindgen(js_name = dispatchIndirect)]
-    pub fn dispatch_indirect(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsError> {
+    pub fn dispatch_indirect(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsValue> {
         self.inner.dispatch_indirect(&args.inner, offset_u64(offset)?, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = dispatchIndirectSubmit)]
-    pub fn dispatch_indirect_submit(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<Fence, JsError> {
+    pub fn dispatch_indirect_submit(&self, args: &Resource, offset: f64, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.dispatch_indirect_submit(&args.inner, offset_u64(offset)?, push).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 
     #[wasm_bindgen(js_name = bindCbv)]
-    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<(), JsValue> {
         self.inner.bind_cbv(index, &r.inner).map_err(js_err)
     }
     #[wasm_bindgen(js_name = bindSrv)]
-    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<(), JsValue> {
         self.inner.bind_srv(index, &r.inner).map_err(js_err)
     }
     #[wasm_bindgen(js_name = bindUav)]
-    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsValue> {
         self.inner.bind_uav(index, &r.inner).map_err(js_err)
     }
 }
@@ -639,13 +735,18 @@ pub struct Rasterizer {
 
 #[wasm_bindgen]
 impl Rasterizer {
+    #[wasm_bindgen(js_name = setLabel)]
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label);
+    }
+
     /// Queue a draw of `vertex_count` vertices (a triangle list) `instance_count` times.
-    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn draw(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsValue> {
         self.inner.draw(vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawSubmit)]
-    pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence, JsError> {
+    pub fn draw_submit(&self, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.draw_submit(vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
@@ -653,48 +754,48 @@ impl Rasterizer {
     /// Queue an indexed draw (`format`: 0 = u16, 1 = u32; `offset` in bytes).
     #[wasm_bindgen(js_name = drawIndexed)]
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_indexed(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn draw_indexed(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsValue> {
         self.inner.draw_indexed(&index_buffer.inner, offset_u64(offset)?, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndexedSubmit)]
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_indexed_submit(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence, JsError> {
+    pub fn draw_indexed_submit(&self, index_buffer: &Resource, offset: f64, format: u32, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence, JsValue> {
         let inner = self.inner.draw_indexed_submit(&index_buffer.inner, offset_u64(offset)?, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 
     /// Queue a clear of the render targets to `color` (r, g, b, a) and of the depth target to 1.
-    pub fn clear(&self, color: &[f32]) -> Result<(), JsError> {
+    pub fn clear(&self, color: &[f32]) -> Result<(), JsValue> {
         self.inner.clear(rgba(color)).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = clearSubmit)]
-    pub fn clear_submit(&self, color: &[f32]) -> Result<Fence, JsError> {
+    pub fn clear_submit(&self, color: &[f32]) -> Result<Fence, JsValue> {
         let inner = self.inner.clear_submit(rgba(color)).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 
     #[wasm_bindgen(js_name = bindCbv)]
-    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+    pub fn bind_cbv(&self, index: u32, r: &Resource) -> Result<(), JsValue> {
         self.inner.bind_cbv(index, &r.inner).map_err(js_err)
     }
     #[wasm_bindgen(js_name = bindSrv)]
-    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+    pub fn bind_srv(&self, index: u32, r: &Resource) -> Result<(), JsValue> {
         self.inner.bind_srv(index, &r.inner).map_err(js_err)
     }
     #[wasm_bindgen(js_name = bindUav)]
-    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsError> {
+    pub fn bind_uav(&self, index: u32, r: &Resource) -> Result<(), JsValue> {
         self.inner.bind_uav(index, &r.inner).map_err(js_err)
     }
 }
 
 /// A byte offset: a non-negative integer (not saturated through `as`).
-fn offset_u64(v: f64) -> Result<u64, JsError> {
+fn offset_u64(v: f64) -> Result<u64, JsValue> {
     if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 9007199254740991.0 {
         Ok(v as u64)
     } else {
-        Err(JsError::new("offset must be a non-negative integer"))
+        Err(js_error("offset must be a non-negative integer"))
     }
 }
 
@@ -711,96 +812,130 @@ pub struct CommandList {
 }
 
 impl CommandList {
-    fn list(&mut self) -> Result<&mut cs::CommandList, JsError> {
-        self.inner.as_mut().ok_or_else(|| JsError::new("the command list was already submitted"))
+    fn list(&mut self) -> Result<&mut cs::CommandList, JsValue> {
+        self.inner.as_mut().ok_or_else(|| js_error("the command list was already submitted"))
     }
 }
 
 #[wasm_bindgen]
 impl CommandList {
-    pub fn dispatch(&mut self, compute: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn dispatch(&mut self, compute: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<(), JsValue> {
         self.list()?.dispatch(&compute.inner, x, y, z, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = dispatchIndirect)]
-    pub fn dispatch_indirect(&mut self, compute: &Compute, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsError> {
+    pub fn dispatch_indirect(&mut self, compute: &Compute, args: &Resource, offset: f64, push: &[u8]) -> Result<(), JsValue> {
         self.list()?.dispatch_indirect(&compute.inner, &args.inner, offset_u64(offset)?, push).map_err(js_err)
     }
 
-    pub fn draw(&mut self, r: &Rasterizer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn draw(&mut self, r: &Rasterizer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<(), JsValue> {
         self.list()?.draw(&r.inner, vertex_count, instance_count, first_vertex, first_instance, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndirect)]
-    pub fn draw_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn draw_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsValue> {
         let indirect = cs::DrawIndirect::multi(&args.inner, offset_u64(offset)?, draw_count, stride);
         self.list()?.draw_indirect(&r.inner, indirect, push).map_err(js_err)
     }
 
-    pub fn clear(&mut self, r: &Rasterizer, color: &[f32]) -> Result<(), JsError> {
+    pub fn clear(&mut self, r: &Rasterizer, color: &[f32]) -> Result<(), JsValue> {
         self.list()?.clear(&r.inner, rgba(color)).map_err(js_err)
     }
 
     /// Open a render pass on `targets`.
     #[wasm_bindgen(js_name = beginRender)]
-    pub fn begin_render(&mut self, targets: &RenderTargets) -> Result<(), JsError> {
+    pub fn begin_render(&mut self, targets: &RenderTargets) -> Result<(), JsValue> {
         let color: Vec<cs::ColorTarget<'_>> = targets.colors.iter().map(|(view, load, store)| cs::ColorTarget { view, load: *load, store: *store }).collect();
         let depth = targets.depth_target.as_ref().map(|(view, load, store, stencil)| cs::DepthTarget { view, load: *load, store: *store, stencil: *stencil });
         self.list()?.begin_render(&cs::RenderPassDesc { color: &color, depth }).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = endRender)]
-    pub fn end_render(&mut self) -> Result<(), JsError> {
+    pub fn end_render(&mut self) -> Result<(), JsValue> {
         self.list()?.end_render().map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = setViewport)]
-    pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) -> Result<(), JsError> {
+    pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) -> Result<(), JsValue> {
         self.list()?.set_viewport(cs::Viewport { x, y, width, height, min_depth, max_depth }).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = setScissor)]
-    pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), JsError> {
+    pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), JsValue> {
         self.list()?.set_scissor(cs::Rect { x, y, width, height }).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = setBlendConstant)]
-    pub fn set_blend_constant(&mut self, color: &[f32]) -> Result<(), JsError> {
-        let color: [f32; 4] = color.try_into().map_err(|_| JsError::new("a blend constant is 4 numbers"))?;
+    pub fn set_blend_constant(&mut self, color: &[f32]) -> Result<(), JsValue> {
+        let color: [f32; 4] = color.try_into().map_err(|_| js_error("a blend constant is 4 numbers"))?;
         self.list()?.set_blend_constant(color).map_err(js_err)
     }
 
     /// `format`: 0 = u16, 1 = u32.
     #[wasm_bindgen(js_name = setIndexBuffer)]
-    pub fn set_index_buffer(&mut self, buffer: &Resource, offset: f64, format: u32) -> Result<(), JsError> {
+    pub fn set_index_buffer(&mut self, buffer: &Resource, offset: f64, format: u32) -> Result<(), JsValue> {
         self.list()?.set_index_buffer(&buffer.inner, offset_u64(offset)?, index_format(format)?).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndexed)]
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_indexed(&mut self, r: &Rasterizer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn draw_indexed(&mut self, r: &Rasterizer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<(), JsValue> {
         self.list()?.draw_indexed(&r.inner, indices, instances, first_index, base_vertex, first_instance, push).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = drawIndexedIndirect)]
-    pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsError> {
+    pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsValue> {
         let indirect = cs::DrawIndirect::multi(&args.inner, offset_u64(offset)?, draw_count, stride);
         self.list()?.draw_indexed_indirect(&r.inner, indirect, push).map_err(js_err)
     }
 
     /// `region` as in `Resource.copyTo`.
-    pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &[f64]) -> Result<(), JsError> {
+    pub fn copy(&mut self, src: &Resource, dst: &Resource, region: &[f64]) -> Result<(), JsValue> {
         self.list()?.copy(&src.inner, &dst.inner, &copy_region(region)?).map_err(js_err)
     }
 
     /// Mark one resource (call once per resource): its next use waits for everything before it.
-    pub fn barrier(&mut self, resource: &Resource) -> Result<(), JsError> {
+    pub fn barrier(&mut self, resource: &Resource) -> Result<(), JsValue> {
         self.list()?.barrier(&[&resource.inner]).map_err(js_err)
     }
 
+    /// Record a timestamp in slot `index`.
+    #[wasm_bindgen(js_name = writeTimestamp)]
+    pub fn write_timestamp(&mut self, queries: &Timestamps, index: u32) -> Result<(), JsValue> {
+        self.list()?.write_timestamp(&queries.inner, index).map_err(js_err)
+    }
+
+    /// Write slots `start..end` as little-endian u64 ticks into `buffer` at `offset`.
+    #[wasm_bindgen(js_name = resolveTimestamps)]
+    pub fn resolve_timestamps(&mut self, queries: &Timestamps, start: u32, end: u32, buffer: &Resource, offset: f64) -> Result<(), JsValue> {
+        self.list()?.resolve_timestamps(&queries.inner, start..end, &buffer.inner, offset_u64(offset)?).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = pushGroup)]
+    pub fn push_group(&mut self, name: &str) -> Result<(), JsValue> {
+        self.list()?.push_group(name);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = popGroup)]
+    pub fn pop_group(&mut self) -> Result<(), JsValue> {
+        self.list()?.pop_group().map_err(js_err)
+    }
+
+    pub fn marker(&mut self, name: &str) -> Result<(), JsValue> {
+        self.list()?.marker(name);
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = setLabel)]
+    pub fn set_label(&mut self, label: &str) -> Result<(), JsValue> {
+        self.list()?.set_label(label);
+        Ok(())
+    }
+
     /// Submit the list (it cannot be used afterwards); the fence completes with its work.
-    pub fn submit(&mut self) -> Result<Fence, JsError> {
-        let list = self.inner.take().ok_or_else(|| JsError::new("the command list was already submitted"))?;
+    pub fn submit(&mut self) -> Result<Fence, JsValue> {
+        let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted"))?;
         let inner = self.device.submit(list).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
@@ -844,7 +979,7 @@ impl Swapchain {
         self.inner.height()
     }
     /// Copy (or convert) `texture` to the canvas at `(x, y)` and present it.
-    pub fn present(&self, texture: &Resource, x: u32, y: u32) -> Result<(), JsError> {
+    pub fn present(&self, texture: &Resource, x: u32, y: u32) -> Result<(), JsValue> {
         self.inner.present(&texture.inner, x, y).map_err(js_err)
     }
 }

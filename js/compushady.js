@@ -38,19 +38,40 @@ export const PLANE_UV = 4;
 let currentDevice = null;
 let loaded = null;
 
+/** The GPU device was lost (removed, hung, reset): every later call on it throws this. `report` is
+ * null, or `{list, openGroups, lastCompleted, faultAddress, faultResources, details}` with breadcrumbs. */
+export class DeviceLost extends Error {
+  constructor(message, reason, report) {
+    super(message);
+    this.name = 'DeviceLost';
+    this.reason = reason;
+    this.report = report;
+  }
+}
+
 /**
  * Load the WebAssembly module and open the GPU. Await it once before using anything else.
  * `options.wasm`: URL, Response or bytes of `compushady_wasm_bg.wasm` (default: next to the module).
  */
 export async function init(options = {}) {
   if (!loaded) {
-    loaded = initWasm(options.wasm !== undefined ? { module_or_path: options.wasm } : undefined);
+    loaded = initWasm(options.wasm !== undefined ? { module_or_path: options.wasm } : undefined)
+      .then(() => native.setDeviceLostClass(DeviceLost));
   }
   await loaded;
   if (!currentDevice) {
     currentDevice = new Device(await native.requestDevice());
   }
   return currentDevice;
+}
+
+/**
+ * A new device on the WebGPU adapter (not made current). `options.breadcrumbs` makes a lost
+ * device's `DeviceLost.report` available (there is no `COMPUSHADY_BREADCRUMBS` in a browser).
+ */
+export async function requestDevice(options = {}) {
+  await init(options);
+  return new Device(await native.requestDevice(options.breadcrumbs ?? undefined));
 }
 
 export function getCurrentDevice() {
@@ -98,6 +119,25 @@ export class Device {
   /** A new, empty `CommandList`. */
   createCommandList() {
     return new CommandList(this);
+  }
+  /** `count` timestamp slots for `CommandList.writeTimestamp` (throws Unsupported without `hasTimestamps`). */
+  createTimestamps(count) {
+    return this.handle.createTimestamps(count);
+  }
+  /** Nanoseconds per tick of resolved timestamps (0 without timestamps). */
+  get timestampPeriodNs() {
+    return this.handle.timestampPeriodNs;
+  }
+  get hasTimestamps() {
+    return this.handle.hasTimestamps;
+  }
+  /** The device was lost: every later call on it throws `DeviceLost`. */
+  get isLost() {
+    return this.handle.isLost;
+  }
+  /** Mark the device lost, as the GPU would (tests). */
+  _debugLose(reason) {
+    this.handle._debugLose(reason);
   }
 }
 
@@ -168,6 +208,14 @@ export class Fence {
 }
 
 export class Resource {
+  /** Name the resource (capture tools, validation messages, device-lost reports). */
+  setLabel(label) {
+    this.handle.setLabel(label);
+  }
+  /** What `setLabel` set, or null. */
+  get label() {
+    return this.handle.label ?? null;
+  }
   get size() {
     return this.handle.size;
   }
@@ -311,6 +359,9 @@ export class Texture3D extends Resource {
 }
 
 export class Sampler {
+  setLabel(label) {
+    this.handle.setLabel(label);
+  }
   /** `new Sampler(addressU, addressV, addressW, filterMin, filterMag)` or `new Sampler({address_mode_u, ..., filter_min, filter_mag})`. */
   constructor(addressModeU = SAMPLER_ADDRESS_MODE_WRAP, addressModeV = SAMPLER_ADDRESS_MODE_WRAP,
     addressModeW = SAMPLER_ADDRESS_MODE_WRAP, filterMin = SAMPLER_FILTER_POINT, filterMag = SAMPLER_FILTER_POINT, device = undefined) {
@@ -336,6 +387,9 @@ export class Sampler {
 }
 
 export class Compute {
+  setLabel(label) {
+    this.handle.setLabel(label);
+  }
   /** `new Compute(shader, {cbv, srv, uav, samplers, push_size, bindless, max_bindless, device})`. */
   constructor(shader, options = {}) {
     this.device = options.device || getCurrentDevice();
@@ -382,6 +436,9 @@ export class Compute {
 }
 
 export class Rasterizer {
+  setLabel(label) {
+    this.handle.setLabel(label);
+  }
   /**
    * `new Rasterizer(vs, ps, {rtv, dsv, cbv, srv, uav, samplers, push_size, wireframe, ccw, device})`:
    * a vertex and a pixel shader (no vertex buffers: vertex shaders use the vertex/instance index)
@@ -590,6 +647,28 @@ export class CommandList {
   /** Make the next use of each resource wait for everything recorded before it. */
   barrier(...resources) {
     for (const r of resources) this.handle.barrier(r.handle);
+  }
+  /** Record a timestamp in slot `index` of `queries` (not inside a render pass). */
+  writeTimestamp(queries, index) {
+    this.handle.writeTimestamp(queries, index);
+  }
+  /** Write slots `[start, stop]` of `queries` as u64 ticks into `buffer` at `offset` (a multiple of 8). */
+  resolveTimestamps(queries, [start, stop], buffer, offset = 0) {
+    this.handle.resolveTimestamps(queries, start, stop, buffer.handle, offset);
+  }
+  /** Open a named debug group (capture tools, device-lost reports); close it with `popGroup`. */
+  pushGroup(name) {
+    this.handle.pushGroup(name);
+  }
+  popGroup() {
+    this.handle.popGroup();
+  }
+  /** A named point in the list. */
+  marker(name) {
+    this.handle.marker(name);
+  }
+  setLabel(label) {
+    this.handle.setLabel(label);
   }
   /** Submit the list; resolves when its work is done. The list cannot be used afterwards. */
   async submit() {

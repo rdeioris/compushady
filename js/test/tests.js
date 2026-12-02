@@ -731,6 +731,64 @@ test('mips: 0 is the full chain', async () => {
   assert(refused, 'an 8x8 texture has 4 mips');
 });
 
+test('timestamps (or Unsupported in browsers)', async () => {
+  const device = cs.getCurrentDevice();
+  if (!device.hasTimestamps) {
+    let refused = false;
+    try { device.createTimestamps(2); } catch (e) { refused = /unsupported/i.test(String(e.message || e)); }
+    assert(refused, 'createTimestamps without timestamps is Unsupported');
+    return;
+  }
+  const q = device.createTimestamps(2);
+  const rb = new cs.Buffer(16, cs.HEAP_READBACK);
+  const cl = device.createCommandList();
+  cl.writeTimestamp(q, 0);
+  cl.writeTimestamp(q, 1);
+  cl.resolveTimestamps(q, [0, 2], rb);
+  await cl.submit();
+  const t = new BigUint64Array((await rb.readback()).buffer);
+  assert(t[0] !== 0n && t[0] <= t[1], `${t}`);
+});
+
+test('labels and debug groups', async () => {
+  const b = new cs.Buffer(16);
+  assert(b.label === null, 'no label yet');
+  b.setLabel('shadow cascades');
+  assert(b.label === 'shadow cascades');
+  const cl = cs.getCurrentDevice().createCommandList();
+  cl.setLabel('frame');
+  cl.pushGroup('frame');
+  cl.marker('start');
+  cl.popGroup();
+  await cl.submit();
+  const open = cs.getCurrentDevice().createCommandList();
+  open.pushGroup('frame');
+  await assertRejects(() => open.submit(), /open debug groups: frame/);
+  let refused = false;
+  try { cs.getCurrentDevice().createCommandList().popGroup(); } catch (e) { refused = true; }
+  assert(refused, 'popGroup with no open group');
+});
+
+test('a lost device throws DeviceLost', async () => {
+  const device = await cs.requestDevice();
+  device._debugLose('test hook');
+  assert(device.isLost);
+  let error = null;
+  try { device.createCommandList(); } catch (e) { error = e; }
+  assert(error instanceof cs.DeviceLost, `got ${error}`);
+  assert(error.reason === 'test hook' && error.report === null, JSON.stringify({ reason: error.reason, report: error.report }));
+});
+
+test('a lost device with breadcrumbs carries a report', async () => {
+  const device = await cs.requestDevice({ breadcrumbs: true });
+  device._debugLose('test hook');
+  let error = null;
+  try { device.createCommandList(); } catch (e) { error = e; }
+  assert(error instanceof cs.DeviceLost, `got ${error}`);
+  const r = error.report;
+  assert(r !== null && typeof r.list === 'string' && Array.isArray(r.openGroups) && r.faultAddress === null, JSON.stringify(r));
+});
+
 export async function run(log) {
   const started = performance.now();
   await cs.init();
