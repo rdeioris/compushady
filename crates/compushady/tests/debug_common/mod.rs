@@ -17,7 +17,10 @@ pub fn devices() -> Vec<Device> {
 pub fn clean(device: &Device) {
     let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
     let hazard = |m: &str| !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    // Validation layer 1.3.280 reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs),
+    // and a false VUID-vkCmd*-None-08608 when begin_render's viewport, scissor and blend constants
+    // precede a compute or ray tracing bind (it forgets them on a graphics bind only).
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") || (m.contains("VUID-vkCmd") && m.contains("-None-08608"));
     let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
     assert!(reports.is_empty(), "{:?} validation reports:\n{reports:#?}", device.backend());
 }

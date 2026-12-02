@@ -298,7 +298,8 @@ impl D3d12CommandList {
         let list = self.list.replace(next).ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         self.done.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         self.content = false;
-        // Buffers decay to COMMON between segments: so do the patch chunks.
+        // Buffers decay to COMMON between segments: so do the patch chunks. This holds because
+        // each segment is its own ExecuteCommandLists (see `submit_segments`).
         self.patch_indirect.iter_mut().for_each(|s| *s = false);
         // A new list starts with nothing set.
         self.bound = Bound::default();
