@@ -59,7 +59,7 @@ pub use lost::DeviceLostReport;
 pub use format::{Format, Plane, PlaneInfo};
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
-pub use raytracer::{HitGroup, RayTracer, RayTracerDesc};
+pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
 pub use timestamps::TimestampQueries;

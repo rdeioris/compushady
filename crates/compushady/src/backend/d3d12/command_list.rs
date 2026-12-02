@@ -734,6 +734,7 @@ impl CommandListImpl for D3d12CommandList {
                 let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
                 c.record_into(&list, &v, &mut self.bound, push, false, |_| unsafe { list4.DispatchRays(&desc) })?;
             }
+            Op::DispatchRaysIndirect { .. } => return Err(Error::Unsupported("dispatch_rays_indirect on d3d12: not implemented yet".into())),
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;

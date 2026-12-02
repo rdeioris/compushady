@@ -397,6 +397,7 @@ impl CommandListImpl for VulkanCommandList {
                 self.bind(c, cmd, bindings)?;
                 c.record_dispatch_rays(d, cmd, size, push)?;
             }
+            Op::DispatchRaysIndirect { .. } => return Err(Error::Unsupported("dispatch_rays_indirect on vulkan: not implemented yet".into())),
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings)?;

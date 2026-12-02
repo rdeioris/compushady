@@ -711,6 +711,7 @@ impl MetalCommandList {
                 let v = version(bindings)?;
                 self.compute_op(rt.compute().is_bindless() || v.untracked().0, |enc, residency| rt.encode_rays(enc, residency, v, size, push))
             }
+            Op::DispatchRaysIndirect { .. } => Err(Error::Unsupported("dispatch_rays_indirect on metal: not implemented yet".into())),
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;

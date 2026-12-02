@@ -37,7 +37,7 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 /// pass (spec docs/superpowers/specs/2026-11-28-render-passes-design.md, §3.2 and §4):
 /// 1. Inside a pass only `draw*`, `dispatch_mesh*`, `set_viewport`, `set_scissor`,
 ///    `set_blend_constant` and `set_index_buffer` are allowed. Anything else (`dispatch`,
-///    `dispatch_rays`, `copy`, `build_tlas`, `clear`, `barrier`, a nested `begin_render`) is an
+///    `dispatch_rays`, `dispatch_rays_indirect`, `copy`, `build_tlas`, `clear`, `barrier`, a nested `begin_render`) is an
 ///    `Error::Value`, and so is submitting a list with an open pass.
 /// 2. A pass has up to 8 colour targets and an optional depth target (a depth format), all 2D
 ///    textures or views of one mip and one slice, of one size.
@@ -685,6 +685,32 @@ impl CommandList {
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, || rt.snapshot(), &mut uses);
         self.run(&uses, rt.heap.is_some(), Op::DispatchRays { pipeline: &rt.inner, bindings: &bindings, size: [x, y, z], push })?;
+        self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
+        self.uses = uses;
+        Ok(())
+    }
+
+    /// Like `dispatch_rays`, but width, height and depth are read (3 x u32,
+    /// [`DISPATCH_RAYS_ARGS_SIZE`](crate::DISPATCH_RAYS_ARGS_SIZE) bytes) from `args` at
+    /// `offset` when the GPU runs the dispatch. `args` is a Default or Upload buffer, not sparse,
+    /// and `offset` a multiple of 4. A GPU write of `args` earlier in the list is ordered before
+    /// the dispatch. Sizes are not checked against the device's limits (see
+    /// [`RayTracer::dispatch_rays_indirect`]).
+    pub fn dispatch_rays_indirect(&mut self, rt: &RayTracer, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("dispatch_rays_indirect")?;
+        self.check_device(&rt.device)?;
+        self.check_device(&args.device)?;
+        // Feature checks before the tracker moves: a backend refusal would poison the list.
+        if !self.device.capabilities().raytracing_pipeline {
+            return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
+        }
+        rt.check_indirect(args, offset, push)?;
+        let mut uses = self.take_uses();
+        let bindings = self.bindings_of(rt.bindings.stamp(), Stages::RAY_TRACING, || rt.snapshot(), &mut uses);
+        let (access, stages) = self.device.inner.rays_indirect_args_access();
+        self.resource_use(&mut uses, args, access, stages)?;
+        self.run(&uses, rt.heap.is_some(), Op::DispatchRaysIndirect { pipeline: &rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
         self.hold(&rt.inner, Some(bindings), &rt._samplers, rt.heap.as_ref());
         self.uses = uses;
         Ok(())
@@ -1357,7 +1383,8 @@ impl CommandList {
 mod tests {
     //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
     use super::*;
-    use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, ResourceInfo, SignaledFence};
+    use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RayTracerDescImpl, RayTracerImpl, ResourceInfo, SignaledFence};
+    use crate::RayTracerDesc;
     use crate::{BackendKind, BufferDesc, Capabilities, ColorTarget, ComputeDesc, DepthTarget, DeviceInfo, Format, FormatCaps, HeapType, Load, RasterizerDesc, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
     use std::sync::Mutex;
 
@@ -1380,13 +1407,21 @@ mod tests {
         lose_on_submit: bool,
         /// Group commands, as "push <name> <seq>", "pop <seq>", "marker <name> <seq>".
         groups: Vec<String>,
+        /// The device reports no ray tracing pipelines.
+        no_rt_pipeline: bool,
+        /// What `rays_indirect_args_access` returns (`None`: the trait's default).
+        rays_access: Option<(Access, Stages)>,
+        /// The `after` access of every barrier the backend got, in order.
+        barrier_after: Vec<Access>,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
 
     impl CommandListImpl for FakeList {
-        fn barriers(&mut self, _barriers: &[BarrierImpl<'_>]) -> Result<()> {
-            self.0.lock().unwrap().ops.push("barriers");
+        fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
+            let mut log = self.0.lock().unwrap();
+            log.ops.push("barriers");
+            log.barrier_after.extend(barriers.iter().map(|b| b.after.access));
             Ok(())
         }
         fn full_barrier(&mut self) -> Result<()> {
@@ -1411,6 +1446,7 @@ mod tests {
                 Op::Copy { .. } => "Copy",
                 Op::Dispatch { .. } => "Dispatch",
                 Op::DispatchIndirect { .. } => "DispatchIndirect",
+                Op::DispatchRaysIndirect { .. } => "DispatchRaysIndirect",
                 _ => "other",
             };
             log.ops.push(name);
@@ -1481,6 +1517,17 @@ mod tests {
         }
     }
 
+    struct FakeRayTracer;
+
+    impl RayTracerImpl for FakeRayTracer {
+        fn snapshot(&self) -> RecordedBindings {
+            Arc::new(())
+        }
+        fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+            Ok(())
+        }
+    }
+
     struct FakeDevice {
         info: DeviceInfo,
         log: Arc<Mutex<Log>>,
@@ -1494,7 +1541,8 @@ mod tests {
             &self.info
         }
         fn capabilities(&self) -> Capabilities {
-            Capabilities { rasterizer: !self.log.lock().unwrap().no_rasterizer, bindless: true, ..Default::default() }
+            let log = self.log.lock().unwrap();
+            Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing_pipeline: !log.no_rt_pipeline, ..Default::default() }
         }
         fn limits(&self) -> crate::Limits {
             crate::Limits {
@@ -1537,6 +1585,13 @@ mod tests {
         }
         fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
             Ok(Arc::new(FakeRasterizer))
+        }
+        fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
+            Ok(Arc::new(FakeRayTracer))
+        }
+        #[allow(private_interfaces)]
+        fn rays_indirect_args_access(&self) -> (Access, Stages) {
+            self.log.lock().unwrap().rays_access.unwrap_or((Access::Indirect, Stages::INDIRECT))
         }
         fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
             Ok(Box::new(FakeList(self.log.clone())))
@@ -2004,5 +2059,58 @@ mod tests {
         list.dispatch_indirect(&c, &args, 244, &[]).unwrap();
         device.submit(list).unwrap();
         assert_eq!(log.lock().unwrap().ops.iter().filter(|o| **o == "DispatchIndirect").count(), 1);
+    }
+
+    /// Spec 2026-12-02 §5: the argument buffer is tracked with the access the backend reads it
+    /// with (D3D12 copies it, Metal reads it in a shader, Vulkan fetches it as arguments).
+    #[test]
+    fn dispatch_rays_indirect_tracks_args_with_the_backend_access() {
+        for (access, stages) in [(Access::Indirect, Stages::INDIRECT), (Access::CopySrc, Stages::TRANSFER), (Access::ShaderRead, Stages::COMPUTE)] {
+            let (device, log) = fake(None);
+            log.lock().unwrap().rays_access = Some((access, stages));
+            let (src, args) = (buffer(&device), buffer(&device));
+            let rt = device.create_raytracer(&blob(), RayTracerDesc::default()).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            list.copy(&src, &args, &CopyRegion::default()).unwrap();
+            list.dispatch_rays_indirect(&rt, &args, 16, &[]).unwrap();
+            device.submit(list).unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(log.ops, vec!["Copy", "barriers", "DispatchRaysIndirect"], "{access:?}");
+            assert_eq!(log.barrier_after, vec![access]);
+        }
+    }
+
+    /// Spec 2026-12-02 §6: every refusal comes before the tracker moves, so the list stays
+    /// usable; the capability check is the list call's own (Q4).
+    #[test]
+    fn dispatch_rays_indirect_refusals_leave_the_list_usable() {
+        let (device, log) = fake(None);
+        let (other, _) = fake(None);
+        let rt = device.create_raytracer(&blob(), RayTracerDesc { push_size: 4, ..Default::default() }).unwrap();
+        let args = buffer(&device);
+        let readback = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let sparse = device.create_buffer(BufferDesc { size: 256, sparse: true, ..Default::default() }).unwrap();
+        let foreign = buffer(&other);
+        let t = texture(&device);
+        let mut list = device.create_command_list().unwrap();
+        let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 2, &[])), "unaligned");
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 248, &[])), "past the end");
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, u64::MAX - 3, &[])), "overflow");
+        assert!(value(list.dispatch_rays_indirect(&rt, &t, 0, &[])), "texture");
+        assert!(value(list.dispatch_rays_indirect(&rt, &readback, 0, &[])), "readback");
+        assert!(value(list.dispatch_rays_indirect(&rt, &sparse, 0, &[])), "sparse");
+        assert!(value(list.dispatch_rays_indirect(&rt, &foreign, 0, &[])), "another device");
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[0; 8])), "push");
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[])), "in a pass");
+        list.end_render().unwrap();
+        log.lock().unwrap().no_rt_pipeline = true;
+        assert!(matches!(list.dispatch_rays_indirect(&rt, &args, 0, &[]), Err(Error::Unsupported(_))), "capability");
+        log.lock().unwrap().no_rt_pipeline = false;
+        // The last 12 bytes at an aligned offset, with push constants: accepted.
+        list.dispatch_rays_indirect(&rt, &args, 244, &[1, 2, 3, 4]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().ops.iter().filter(|o| **o == "DispatchRaysIndirect").count(), 1);
     }
 }
