@@ -997,6 +997,28 @@ pub(crate) fn named_slot(reflection: &Option<Arc<shaders::Reflection>>, name: &s
     Ok((class, slot))
 }
 
+/// The checks every indirect dispatch makes on its argument buffer (spec
+/// 2026-12-02-dispatch-rays-indirect-design §6 rules 5, 6, 8 and 9): `size` bytes at `offset` of
+/// a buffer that is not a Readback one, with `offset` a multiple of 4. All are `Error::Value`
+/// before the list's tracker moves.
+pub(crate) fn check_indirect_args(args: &Resource, offset: u64, size: u64, what: &str) -> Result<()> {
+    let info = args.info();
+    if !info.is_buffer() {
+        return Err(Error::Value(format!("{what}: the arguments must be in a Buffer")));
+    }
+    // D3D12 keeps Readback buffers in COPY_DEST: neither indirect arguments nor a copy source.
+    if info.heap_type == HeapType::Readback {
+        return Err(Error::Value(format!("{what}: the arguments cannot be in a Readback buffer: use a Default or Upload one")));
+    }
+    if offset % 4 != 0 {
+        return Err(Error::Value(format!("{what}: offset {offset} is not a multiple of 4")));
+    }
+    match offset.checked_add(size) {
+        Some(end) if end <= args.size() => Ok(()),
+        _ => Err(Error::Value(format!("{what}: {size} bytes at offset {offset} do not fit in the {} bytes of the buffer", args.size()))),
+    }
+}
+
 /// A compute pipeline with its bound resources.
 pub struct Compute {
     inner: Arc<dyn ComputeImpl>,
@@ -1035,10 +1057,7 @@ impl Compute {
 
     fn check_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         self.check_push(push)?;
-        if !args.info().is_buffer() || offset + 12 > args.size() {
-            return Err(Error::Value("invalid indirect buffer or offset".into()));
-        }
-        Ok(())
+        check_indirect_args(args, offset, 12, "dispatch_indirect")
     }
 
     /// The bindings as they are now: frozen in the backend, and as seen by the tracker.
@@ -1046,7 +1065,8 @@ impl Compute {
         self.bindings.snapshot(|| self.inner.snapshot())
     }
 
-    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
+    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`: a
+    /// Default or Upload buffer, `offset` a multiple of 4 (others are `Error::Value`).
     pub fn dispatch_indirect(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         Device::finish(self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))?)
     }
@@ -1061,12 +1081,12 @@ impl Compute {
         GpuFuture::from_result(self.dispatch_submit(x, y, z, push))
     }
 
-    /// Queue an indirect dispatch without waiting.
+    /// Queue an indirect dispatch without waiting; `args` and `offset` as for `dispatch_indirect`.
     pub fn dispatch_indirect_submit(&self, args: &Resource, offset: u64, push: &[u8]) -> Result<Fence> {
         self.device.one_shot(|l| l.dispatch_indirect(self, args, offset, push))
     }
 
-    /// `dispatch_indirect` as a future.
+    /// `dispatch_indirect` as a future (same argument rules).
     pub fn dispatch_indirect_async(&self, args: &Resource, offset: u64, push: &[u8]) -> GpuFuture {
         GpuFuture::from_result(self.dispatch_indirect_submit(args, offset, push))
     }

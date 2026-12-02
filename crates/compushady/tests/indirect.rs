@@ -104,3 +104,42 @@ fn draw_indirect() {
         assert!(matches!(r.draw_indirect(DrawIndirect::new(&target, 0), &[]), Err(Error::Value(_))));
     }
 }
+
+/// `buf[i] += 1` for the 64 threads of each group.
+const INCREMENT: &str = r#"
+RWStructuredBuffer<uint> buf : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { buf[id.x] += 1; }
+"#;
+
+/// dispatch_indirect refuses an unaligned offset, a Readback buffer and an offset whose end
+/// overflows (spec 2026-12-02 §10 Q6, the user's ruling), in a list (which stays usable) and as
+/// a one-shot call.
+#[test]
+fn dispatch_indirect_refusals() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[0, 3, 1, 1]);
+        let readback = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let buf = gpu_u32(&device, &[0; 256]);
+        let c = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.dispatch_indirect(&c, &args, 2, &[])), "{backend:?}: unaligned");
+        assert!(value(list.dispatch_indirect(&c, &readback, 0, &[])), "{backend:?}: readback");
+        assert!(value(list.dispatch_indirect(&c, &args, u64::MAX - 3, &[])), "{backend:?}: overflow");
+        assert!(value(c.dispatch_indirect(&args, 2, &[])), "{backend:?}: one-shot unaligned");
+        // (3, 1, 1) groups at offset 4: threads 0..192.
+        list.dispatch_indirect(&c, &args, 4, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let rb = device.create_buffer(BufferDesc { size: buf.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        buf.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let got: Vec<u32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let want: Vec<u32> = (0..256).map(|i| u32::from(i < 192)).collect();
+        assert_eq!(got, want, "{backend:?}");
+    }
+}

@@ -655,7 +655,8 @@ impl CommandList {
         Ok(())
     }
 
-    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`.
+    /// Like `dispatch` but the group counts are read (3 x u32) from `args` at `offset`: a
+    /// Default or Upload buffer, `offset` a multiple of 4 (others are `Error::Value`).
     pub fn dispatch_indirect(&mut self, c: &Compute, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("dispatch_indirect")?;
@@ -1409,6 +1410,7 @@ mod tests {
                 Op::SetViewport(_) => "SetViewport",
                 Op::Copy { .. } => "Copy",
                 Op::Dispatch { .. } => "Dispatch",
+                Op::DispatchIndirect { .. } => "DispatchIndirect",
                 _ => "other",
             };
             log.ops.push(name);
@@ -1983,5 +1985,24 @@ mod tests {
         assert!(lost_with(list.pop_group(), "test hook"));
         // The backend (capture tools) got the whole name; the stored one above is cut to 64 bytes.
         assert_eq!(log.lock().unwrap().groups, [format!("push {} 1", "x".repeat(100)), "marker m 2".into()]);
+    }
+
+    /// Spec 2026-12-02 §6 rules 5, 6, 8 and 9 (Q6): refused before the tracker moves, so the
+    /// list stays usable.
+    #[test]
+    fn dispatch_indirect_checks_its_arguments() {
+        let (device, log) = fake(None);
+        let c = device.create_compute(&blob(), ComputeDesc::default()).unwrap();
+        let args = buffer(&device);
+        let readback = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let t = texture(&device);
+        let mut list = device.create_command_list().unwrap();
+        for (r, offset, why) in [(&args, 2, "unaligned"), (&args, 248, "past the end"), (&args, u64::MAX - 3, "overflow"), (&readback, 0, "readback"), (&t, 0, "texture")] {
+            assert!(matches!(list.dispatch_indirect(&c, r, offset, &[]), Err(Error::Value(_))), "{why}");
+        }
+        // The last 12 bytes, at an aligned offset: accepted.
+        list.dispatch_indirect(&c, &args, 244, &[]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().ops.iter().filter(|o| **o == "DispatchIndirect").count(), 1);
     }
 }
