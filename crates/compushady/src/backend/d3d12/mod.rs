@@ -208,6 +208,8 @@ pub(crate) struct Logical {
     pub unrestricted_copy_offsets: bool,
     /// Shader model 6.2 and OPTIONS4 Native16BitShaderOpsSupported (`enable_16bit_types`).
     pub shader_16bit: bool,
+    /// OPTIONS1 Int64ShaderOps: 64-bit integers in shaders (DXIL flagged INT64_OPS).
+    pub int64_ops: bool,
     /// Free acceleration structure scratch chunks, with the fence value of their last list.
     pub(crate) scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
     /// Free dispatch_rays_indirect patch chunks, with the fence value of their last list.
@@ -660,6 +662,11 @@ impl D3d12Device {
                     .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &mut options4 as *mut _ as *mut _, std::mem::size_of_val(&options4) as u32)
                     .is_ok()
                 && options4.Native16BitShaderOpsSupported.as_bool();
+            let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let int64_ops = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &mut options1 as *mut _ as *mut _, std::mem::size_of_val(&options1) as u32)
+                .is_ok()
+                && options1.Int64ShaderOps.as_bool();
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -673,6 +680,7 @@ impl D3d12Device {
                 mesh_shader,
                 unrestricted_copy_offsets,
                 shader_16bit,
+                int64_ops,
                 info_queue,
                 device,
                 queue,
@@ -717,6 +725,9 @@ impl DeviceImpl for D3d12Device {
             int64_atomics: false,
             int64_atomics_shared: false,
         }
+    }
+    fn int64_ops(&self) -> bool {
+        self.logical().is_ok_and(|l| l.int64_ops)
     }
     fn limits(&self) -> crate::Limits {
         // The D3D12 hardware constants of the device's resource binding tier. Tier 1 devices cap
