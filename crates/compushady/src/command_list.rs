@@ -3,14 +3,15 @@
 //! docs/superpowers/specs/2026-11-28-command-lists-design.md, §3 to §6).
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, DepthTargetImpl, GroupCmd, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, DepthTargetImpl, FenceImpl, GroupCmd, Op, RasterizerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::groups::{GroupEvent, GroupLog, stored_name};
+use crate::recorded::RecordedList;
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
 };
 
-type Keep = Arc<dyn Any + Send + Sync>;
+pub(crate) type Keep = Arc<dyn Any + Send + Sync>;
 
 fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
     Arc::new(a)
@@ -101,6 +102,26 @@ pub struct CommandList {
     /// Resolve destinations the backend writes only after the list's work (Metal,
     /// `DeviceImpl::resolves_at_submit`): refused later in the list.
     resolved_late: KeySet<ResourceKey>,
+    /// From `Device::create_reusable_command_list`: `finish` may close it for reuse.
+    reusable: bool,
+}
+
+/// What a submission of a list needs once its recording is over: the device-state dependent
+/// part of `submit` runs on it, once for a one-shot list and at every submission of a
+/// recorded one.
+pub(crate) struct SubmitParts {
+    tracker: ListTracker,
+    resources: KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
+    heaps: Vec<DescriptorHeap>,
+    accel: AccelList,
+    timestamps: Vec<ListTimestamps>,
+}
+
+impl SubmitParts {
+    /// The list builds or updates an acceleration structure.
+    pub(crate) fn has_builds(&self) -> bool {
+        self.accel.has_builds()
+    }
 }
 
 /// The slots one `TimestampQueries` was written in this list (committed at submit, Q2).
@@ -130,11 +151,39 @@ const _: () = {
 impl Device {
     /// A new, empty command list.
     pub fn create_command_list(&self) -> Result<CommandList> {
+        self.new_command_list(false)
+    }
+
+    /// A new, empty command list, reusable (`CommandList::finish`) or not.
+    pub(crate) fn new_command_list(&self, reusable: bool) -> Result<CommandList> {
         self.alive()?;
-        let mut inner = self.observe(self.inner.create_command_list())?;
+        let mut inner = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable }))?;
         let id = self.lost.next_list_id();
         inner.set_list_id(id);
-        Ok(CommandList { device: self.clone(), id, inner, tracker: ListTracker::new(), resources: KeyMap::default(), heaps: Vec::new(), keep: Vec::new(), kept: KeySet::default(), poisoned: false, last_pipeline: 0, last_bindings: 0, snap: None, uses: Vec::new(), barriers: Vec::new(), resolved: Vec::new(), pass: None, accel: AccelList::default(), label: String::new(), groups: GroupLog::new(self.lost.breadcrumbs), timestamps: Vec::new(), resolved_late: KeySet::default() })
+        Ok(CommandList {
+            device: self.clone(),
+            id,
+            inner,
+            tracker: ListTracker::new(),
+            resources: KeyMap::default(),
+            heaps: Vec::new(),
+            keep: Vec::new(),
+            kept: KeySet::default(),
+            poisoned: false,
+            last_pipeline: 0,
+            last_bindings: 0,
+            snap: None,
+            uses: Vec::new(),
+            barriers: Vec::new(),
+            resolved: Vec::new(),
+            pass: None,
+            accel: AccelList::default(),
+            label: String::new(),
+            groups: GroupLog::new(self.lost.breadcrumbs),
+            timestamps: Vec::new(),
+            resolved_late: KeySet::default(),
+            reusable,
+        })
     }
 
     /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
@@ -155,42 +204,62 @@ impl Device {
         if list.pass.is_some() {
             return Err(Error::Value("submit of a command list with an open render pass: call end_render first".into()));
         }
-        list.groups.check_closed()?;
+        list.groups.check_closed("submit")?;
         // Held across the backend submit: submissions and state updates happen in one order.
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
-        list.accel.check_submit()?;
         let CommandList { id, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
-        let fence = {
-            let fix = state.fixups(&tracker);
-            let resolved = resolve(&resources, &fix.barriers)?;
-            // Only a failure goes through the lost state: a fence the backend returned keeps what its
-            // work uses, and a later wait reports a loss.
-            let fence = match inner.submit(&resolved, fix.full) {
-                Ok(fence) => fence,
-                Err(e) => return self.lost.observe(Err(e)),
-            };
-            state.commit(&tracker, fix.full);
-            accel.commit();
-            for t in &timestamps {
-                let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
-                for (slot, local) in w.iter_mut().zip(&t.local) {
-                    *slot |= *local;
-                }
-            }
-            finish(&mut state);
-            // Under the state lock (then the table's, the order `observe` takes them): the
-            // table is in submission order, also with several submitting threads.
-            self.lost.record(id, label, groups.into_events(), &fence);
-            drop(state);
-            fence
-        };
-        for h in &heaps {
-            h.track(&fence);
-        }
+        let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
+        let events = groups.into_events();
+        let fence = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| {
+            self.lost.record(id, submission, label, events, fence)
+        })?;
+        let SubmitParts { resources, heaps, .. } = parts;
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
         Ok(Fence::new(fence, kept, &self.waits, &self.lost))
+    }
+
+    /// The part of a submission that depends on the device state, under its lock `state`
+    /// (released on return): the submit-time acceleration structure checks, the fix-ups from
+    /// the device state to the list's entry states, `backend` (with the resolved fix-ups and
+    /// whether a full barrier goes first), then the state, build and timestamp commits,
+    /// `finish`, `record` (with the fence and the submission's number, for device-lost
+    /// reports), and the descriptor heaps' tracking. Returns the backend's fence.
+    pub(crate) fn submit_parts(
+        &self,
+        mut state: MutexGuard<'_, DeviceState>,
+        parts: &SubmitParts,
+        finish: impl FnOnce(&mut DeviceState),
+        backend: impl FnOnce(&[BarrierImpl<'_>], bool) -> Result<Arc<dyn FenceImpl>>,
+        record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
+    ) -> Result<Arc<dyn FenceImpl>> {
+        parts.accel.check_submit()?;
+        let fix = state.fixups(&parts.tracker);
+        let resolved = resolve(&parts.resources, &fix.barriers)?;
+        // Only a failure goes through the lost state: a fence the backend returned keeps what its
+        // work uses, and a later wait reports a loss.
+        let fence = match backend(&resolved, fix.full) {
+            Ok(fence) => fence,
+            Err(e) => return self.lost.observe(Err(e)),
+        };
+        state.commit(&parts.tracker, fix.full);
+        parts.accel.commit();
+        for t in &parts.timestamps {
+            let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
+            for (slot, local) in w.iter_mut().zip(&t.local) {
+                *slot |= *local;
+            }
+        }
+        finish(&mut state);
+        // Under the state lock (then the table's, the order `observe` takes them): the
+        // in-flight table is in submission order, also with several submitting threads.
+        record(&fence, self.lost.next_submission());
+        drop(state);
+        for h in &parts.heaps {
+            h.track(&fence);
+        }
+        Ok(fence)
     }
 
     /// `submit` as a future.
@@ -1333,6 +1402,29 @@ impl CommandList {
     }
 }
 
+impl CommandList {
+    /// Close a list from [`Device::create_reusable_command_list`] for reuse:
+    /// [`Device::submit_recorded`] then submits it as often as needed. The list is consumed
+    /// whether it succeeds or not.
+    ///
+    /// `Error::Value` for a list from [`Device::create_command_list`], with a render pass or a
+    /// debug group open; the recorded error on a list a backend error made unusable.
+    pub fn finish(self) -> Result<RecordedList> {
+        if !self.reusable {
+            return Err(Error::Value("finish of a command list from create_command_list: create it with create_reusable_command_list".into()));
+        }
+        self.usable()?;
+        if self.pass.is_some() {
+            return Err(Error::Value("finish of a command list with an open render pass: call end_render first".into()));
+        }
+        self.groups.check_closed("finish")?;
+        let CommandList { device, id, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, .. } = self;
+        let body = device.observe(inner.finish())?;
+        let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
+        Ok(RecordedList::new(device, id, parts, keep, groups.into_events().into(), label, Some(body)))
+    }
+}
+
 // Creation-time and present-time work, recorded by the core.
 impl CommandList {
     /// A full barrier before the next operation (before anything else in an empty list, as the
@@ -1383,7 +1475,8 @@ impl CommandList {
 mod tests {
     //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
     use super::*;
-    use crate::backend::{ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RayTracerDescImpl, RayTracerImpl, ResourceInfo, SignaledFence};
+    use crate::accel::{AccelKind, AccelState};
+    use crate::backend::{CommandListImplDesc, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RayTracerDescImpl, RayTracerImpl, RecordedImpl, ResourceInfo, SignaledFence};
     use crate::RayTracerDesc;
     use crate::{BackendKind, BufferDesc, Capabilities, ColorTarget, ComputeDesc, DepthTarget, DeviceInfo, Format, FormatCaps, HeapType, Load, RasterizerDesc, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
     use std::sync::Mutex;
@@ -1413,6 +1506,14 @@ mod tests {
         rays_access: Option<(Access, Stages)>,
         /// The `after` access of every barrier the backend got, in order.
         barrier_after: Vec<Access>,
+        /// `CommandListImplDesc::reusable` of each list created.
+        created: Vec<bool>,
+        /// `FakeRecorded::ready` returns false.
+        recorded_busy: bool,
+        /// Each `FakeRecorded::submit`: the fixups' accesses (before, after), and `full`.
+        recorded_submits: Vec<(Vec<(Access, Access)>, bool)>,
+        /// `FakeRecorded`s dropped.
+        recorded_drops: usize,
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1472,6 +1573,29 @@ mod tests {
             }
             self.0.lock().unwrap().submits.push(full);
             Ok(Arc::new(SignaledFence))
+        }
+        fn finish(self: Box<Self>) -> Result<Box<dyn RecordedImpl>> {
+            Ok(Box::new(FakeRecorded(self.0.clone())))
+        }
+    }
+
+    /// A finished reusable list of the fake backend.
+    struct FakeRecorded(Arc<Mutex<Log>>);
+
+    impl RecordedImpl for FakeRecorded {
+        fn ready(&self) -> bool {
+            !self.0.lock().unwrap().recorded_busy
+        }
+        fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+            let accesses = fixups.iter().map(|b| (b.before.access, b.after.access)).collect();
+            self.0.lock().unwrap().recorded_submits.push((accesses, full));
+            Ok(Arc::new(SignaledFence))
+        }
+    }
+
+    impl Drop for FakeRecorded {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().recorded_drops += 1;
         }
     }
 
@@ -1542,7 +1666,7 @@ mod tests {
         }
         fn capabilities(&self) -> Capabilities {
             let log = self.log.lock().unwrap();
-            Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing_pipeline: !log.no_rt_pipeline, ..Default::default() }
+            Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing_pipeline: !log.no_rt_pipeline, reusable_lists: true, ..Default::default() }
         }
         fn limits(&self) -> crate::Limits {
             crate::Limits {
@@ -1593,7 +1717,8 @@ mod tests {
         fn rays_indirect_args_access(&self) -> (Access, Stages) {
             self.log.lock().unwrap().rays_access.unwrap_or((Access::Indirect, Stages::INDIRECT))
         }
-        fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>> {
+        fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>> {
+            self.log.lock().unwrap().created.push(desc.reusable);
             Ok(Box::new(FakeList(self.log.clone())))
         }
     }
@@ -2112,5 +2237,195 @@ mod tests {
         list.dispatch_rays_indirect(&rt, &args, 244, &[1, 2, 3, 4]).unwrap();
         device.submit(list).unwrap();
         assert_eq!(log.lock().unwrap().ops.iter().filter(|o| **o == "DispatchRaysIndirect").count(), 1);
+    }
+
+    // Reusable lists (spec 2026-12-02-reusable-command-lists §3.1, §4.2 to §4.5).
+
+    /// A reusable list copying `a` into `b`, finished.
+    fn recorded_copy(device: &Device, a: &Resource, b: &Resource) -> RecordedList {
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.copy(a, b, &CopyRegion::default()).unwrap();
+        list.finish().unwrap()
+    }
+
+    fn recorded_fulls(log: &Arc<Mutex<Log>>) -> Vec<bool> {
+        log.lock().unwrap().recorded_submits.iter().map(|(_, full)| *full).collect()
+    }
+
+    #[test]
+    fn finish_needs_a_reusable_list() {
+        let (device, log) = fake(None);
+        let list = device.create_command_list().unwrap();
+        assert!(value(list.finish().map(|_| ())));
+        device.create_reusable_command_list().unwrap().finish().unwrap();
+        assert_eq!(log.lock().unwrap().created, [false, true], "the backend is told which lists are reusable");
+    }
+
+    #[test]
+    fn finish_refuses_an_open_group() {
+        let (device, _) = fake(None);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.push_group("frame");
+        assert!(value(list.finish().map(|_| ())));
+    }
+
+    #[test]
+    fn finish_refuses_an_open_pass() {
+        let (device, _) = fake(None);
+        let t = texture(&device);
+        let mut list = device.create_reusable_command_list().unwrap();
+        begin(&mut list, &t);
+        assert!(value(list.finish().map(|_| ())));
+    }
+
+    #[test]
+    fn finish_refuses_a_poisoned_list() {
+        let (device, _) = fake(Some(0));
+        let (a, b) = (buffer(&device), buffer(&device));
+        let mut list = device.create_reusable_command_list().unwrap();
+        assert!(list.copy(&a, &b, &CopyRegion::default()).is_err());
+        assert_eq!(list.finish().err(), Some(Error::Backend(POISONED.into())));
+    }
+
+    #[test]
+    fn a_recorded_list_submits_many_times() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let recorded = recorded_copy(&device, &a, &b);
+        let fences: Vec<Fence> = (0..3).map(|_| device.submit_recorded(&recorded).unwrap()).collect();
+        for f in &fences {
+            f.wait().unwrap();
+        }
+        assert_eq!(recorded.debug_submit_count(), 3);
+        let log = log.lock().unwrap();
+        assert_eq!(log.recorded_submits.len(), 3);
+        assert!(log.submits.is_empty(), "no one-shot submission");
+    }
+
+    #[test]
+    fn resubmits_need_no_transitions() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let recorded = recorded_copy(&device, &a, &b);
+        device.submit_recorded(&recorded).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let log = log.lock().unwrap();
+        let (first, second) = (&log.recorded_submits[0].0, &log.recorded_submits[1].0);
+        assert!(first.iter().any(|(before, after)| before != after), "new resources transition: {first:?}");
+        // The list's exit states are its entry states: only the write after the earlier
+        // submission's write remains (a hazard, not a transition).
+        assert_eq!(second, &[(Access::CopyDst, Access::CopyDst)]);
+    }
+
+    #[test]
+    fn fixups_follow_the_device_state() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&b], ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let mut copy = device.create_command_list().unwrap();
+        copy.copy(&b, &a, &CopyRegion::default()).unwrap();
+        device.submit(copy).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let log = log.lock().unwrap();
+        assert!(log.recorded_submits[1].0.contains(&(Access::CopySrc, Access::Storage)), "{:?}", log.recorded_submits[1].0);
+    }
+
+    #[test]
+    fn builds_submit_full_after_the_first() {
+        let (device, log) = fake(None);
+        // The fake has no ray tracing: a build record without a backend build.
+        let blas = Arc::new(AccelState::new(AccelKind::Blas(Vec::new()), crate::AccelFlags::default()));
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.accel.record(&blas, Built::Blas(Vec::new()));
+        let recorded = list.finish().unwrap();
+        for _ in 0..3 {
+            device.submit_recorded(&recorded).unwrap();
+        }
+        assert_eq!(recorded_fulls(&log), [false, true, true]);
+        // Without builds, resubmissions need no full barrier.
+        let (a, b) = (buffer(&device), buffer(&device));
+        let plain = recorded_copy(&device, &a, &b);
+        for _ in 0..2 {
+            device.submit_recorded(&plain).unwrap();
+        }
+        assert_eq!(recorded_fulls(&log)[3..], [false, false]);
+    }
+
+    #[test]
+    fn the_fence_keeps_the_recorded_list() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let recorded = recorded_copy(&device, &a, &b);
+        let fence = device.submit_recorded(&recorded).unwrap();
+        drop(recorded);
+        assert_eq!(log.lock().unwrap().recorded_drops, 0);
+        drop(fence);
+        assert_eq!(log.lock().unwrap().recorded_drops, 1);
+    }
+
+    #[test]
+    fn a_lost_device_refuses_submit_recorded() {
+        let (device, log) = fake(None);
+        let recorded = device.create_reusable_command_list().unwrap().finish().unwrap();
+        device.debug_lose("test hook");
+        assert!(lost_with(device.submit_recorded(&recorded).map(|_| ()), "test hook"));
+        assert!(log.lock().unwrap().recorded_submits.is_empty());
+    }
+
+    #[test]
+    fn submit_takes_a_reusable_list_once() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!((log.submits.as_slice(), log.recorded_submits.len()), (&[false][..], 0));
+    }
+
+    #[test]
+    fn a_busy_body_has_no_replay_yet() {
+        // The operation log comes in Task 3 of the plan: until then a body that cannot execute
+        // now is refused, and the list stays usable.
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let recorded = recorded_copy(&device, &a, &b);
+        log.lock().unwrap().recorded_busy = true;
+        assert!(matches!(device.submit_recorded(&recorded), Err(Error::Unsupported(_))));
+        log.lock().unwrap().recorded_busy = false;
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!(log.lock().unwrap().recorded_submits.len(), 1);
+    }
+
+    #[test]
+    fn recorded_lists_keep_their_label() {
+        let (device, _) = fake(None);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.set_label("frame");
+        let recorded = list.finish().unwrap();
+        assert_eq!(recorded.label(), "frame");
+        recorded.set_label("tick");
+        assert_eq!(recorded.label(), "tick");
+    }
+
+    #[test]
+    fn each_submission_has_its_own_number() {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let device = Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log }), true);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.set_label("tick");
+        list.push_group("frame");
+        list.pop_group().unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit(device.create_command_list().unwrap()).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        // Every fence reads done: the report names the last submission.
+        let report = device.lost.current_report().unwrap();
+        assert_eq!((report.list.as_str(), report.submission), ("tick", 3));
     }
 }

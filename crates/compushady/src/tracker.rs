@@ -895,6 +895,24 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_list_needs_no_transition_to_itself() {
+        // Reusable lists (spec 2026-12-02-reusable-command-lists §4.2): a list whose first and
+        // last uses of each resource agree, submitted again, gets hazard barriers only.
+        let mut t = ListTracker::new();
+        t.record(&[u(1, Access::Storage, Stages::COMPUTE)]);
+        t.record(&[u(1, Access::Storage, Stages::COMPUTE), u(2, Access::ShaderRead, Stages::COMPUTE)]);
+        t.record(&[u(3, Access::CopySrc, Stages::TRANSFER), u(4, Access::CopyDst, Stages::TRANSFER)]);
+        let mut dev = DeviceState::new();
+        assert!(dev.fixups(&t).barriers.iter().any(|b| b.is_transition()), "new resources transition");
+        dev.commit(&t, false);
+        let r = dev.fixups(&t);
+        assert!(r.barriers.iter().all(|b| !b.is_transition()), "{:?}", r.barriers);
+        // The writes still wait for the previous submission's.
+        assert!(r.barriers.iter().any(|b| b.key == 1 && b.hazard()), "{:?}", r.barriers);
+        assert!(r.barriers.iter().any(|b| b.key == 4 && b.hazard()), "{:?}", r.barriers);
+    }
+
+    #[test]
     fn fixups_compare_first_use_with_the_last_list() {
         let mut dev = DeviceState::new();
         let mut a = ListTracker::new();

@@ -1950,6 +1950,7 @@ impl DeviceImpl for WgpuDevice {
             shader_16bit: self.adapter.features().contains(wgpu::Features::SHADER_F16),
             // Both are requested at device creation (`wanted`); browsers lack the second (Q16).
             timestamps: self.adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            reusable_lists: false,
             ..Default::default()
         }
     }
@@ -2061,7 +2062,7 @@ impl DeviceImpl for WgpuDevice {
     fn lost_reason(&self) -> Option<String> {
         self.gpu.get()?.as_ref().ok()?.lost.lock().unwrap().clone()
     }
-    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+    fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::WgpuCommandList::new(self.gpu()?)))
     }
 

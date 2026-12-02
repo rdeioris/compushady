@@ -86,12 +86,12 @@ impl GroupLog {
         Ok(())
     }
 
-    /// At submit: groups don't span lists.
-    pub(crate) fn check_closed(&self) -> Result<()> {
+    /// At submit (or `finish`, `what`): groups don't span lists.
+    pub(crate) fn check_closed(&self, what: &str) -> Result<()> {
         if self.open.is_empty() {
             return Ok(());
         }
-        Err(Error::Value(format!("submit of a command list with open debug groups: {}", self.open.join(" > "))))
+        Err(Error::Value(format!("{what} of a command list with open debug groups: {}", self.open.join(" > "))))
     }
 
     /// The events, in recording order (kept for reports once the list is submitted; empty
@@ -159,11 +159,11 @@ mod tests {
     #[test]
     fn groups_nest_and_must_close() {
         let mut g = frame();
-        let e = g.check_closed().unwrap_err();
+        let e = g.check_closed("submit").unwrap_err();
         assert!(e.to_string().contains("frame > lighting"), "{e}");
         g.pop(|| 6).unwrap();
         g.pop(|| 7).unwrap();
-        g.check_closed().unwrap();
+        g.check_closed("submit").unwrap();
         assert!(g.pop(|| panic!("a refused pop takes no number")).is_err());
     }
 
@@ -188,7 +188,7 @@ mod tests {
         g.push(1, "frame".into());
         g.marker(2, "m");
         g.pop(|| 3).unwrap();
-        g.check_closed().unwrap();
+        g.check_closed("submit").unwrap();
         assert!(g.into_events().is_empty());
     }
 

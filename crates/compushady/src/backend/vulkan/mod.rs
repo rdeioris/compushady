@@ -1592,6 +1592,7 @@ impl DeviceImpl for VulkanDevice {
             dual_source_blending: l.as_ref().is_some_and(|l| l.features.dual_src_blend != 0),
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.as_ref().is_some_and(|l| l.timestamps),
+            reusable_lists: false,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -1612,7 +1613,7 @@ impl DeviceImpl for VulkanDevice {
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
-    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+    fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?)?))
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
@@ -1852,7 +1853,7 @@ mod tests {
     }
 
     fn in_flight(id: u64, label: &str, events: &[(u32, GroupEvent)]) -> InFlight {
-        InFlight { id, label: label.into(), events: events.to_vec(), done: std::sync::Arc::new(|| true) }
+        InFlight { id, submission: id, label: label.into(), events: events.into(), done: std::sync::Arc::new(|| true) }
     }
 
     /// A group with a dispatch after it, outside any group.

@@ -683,6 +683,7 @@ impl DeviceImpl for D3d12Device {
             dual_source_blending: true,
             shader_16bit: l.as_ref().is_some_and(|l| l.shader_16bit),
             timestamps: l.is_some(),
+            reusable_lists: false,
         }
     }
     fn limits(&self) -> crate::Limits {
@@ -802,7 +803,7 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(swapchain::D3d12Swapchain::new(self.logical()?, window, desc)?))
     }
 
-    fn create_command_list(&self) -> Result<Box<dyn super::CommandListImpl>> {
+    fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?)?))
     }
 

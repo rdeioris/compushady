@@ -174,8 +174,9 @@ pub trait DeviceImpl: Send + Sync {
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
     }
-    /// A command list recording work to submit as one unit.
-    fn create_command_list(&self) -> Result<Box<dyn CommandListImpl>>;
+    /// A command list recording work to submit as one unit (`desc.reusable`: from
+    /// `Device::create_reusable_command_list`, so `CommandListImpl::finish` may follow).
+    fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>>;
     /// `count` timestamp slots (the core checks `count > 0` and `Capabilities::timestamps`).
     fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
         Err(crate::Error::Unsupported(format!("timestamps on the {} backend", self.backend().name())))
@@ -405,6 +406,12 @@ pub trait CommandListImpl: Send {
     fn record(&mut self, op: Op<'_>) -> Result<()>;
     /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility barrier, submit.
     fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
+    /// Close a reusable list (created with `CommandListImplDesc::reusable`) into a body that
+    /// `RecordedImpl::submit` executes again at every submission. Backends whose lists can run
+    /// only once return `Unsupported`.
+    fn finish(self: Box<Self>) -> Result<Box<dyn RecordedImpl>> {
+        Err(crate::Error::Unsupported("reusable command lists on this backend".into()))
+    }
     /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
     fn debug_barrier_count(&self) -> usize {
         0
@@ -468,6 +475,27 @@ pub trait CommandListImpl: Send {
     fn debug_encoder_numbers(&self) -> Vec<(u32, u32)> {
         Vec::new()
     }
+}
+
+/// How the core wants a command list created.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommandListImplDesc {
+    /// The list may be closed by `CommandListImpl::finish` and submitted many times.
+    pub reusable: bool,
+}
+
+/// A finished reusable list's native body (spec 2026-12-02-reusable-command-lists §5): it
+/// stays recorded, and keeps what it uses, until it is dropped.
+pub trait RecordedImpl: Send + Sync {
+    /// Whether the body can execute now. `false` makes the core replay the list's operation
+    /// log for this submission.
+    fn ready(&self) -> bool {
+        true
+    }
+    /// Execute the body again behind a fresh prefix built from `fixups` (and a full barrier
+    /// when `full`), and re-ticket what the body holds with the new fence value. Called under
+    /// the device state lock, possibly while earlier submissions of the body are in flight.
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
 }
 
 /// A backend's timestamp slots.

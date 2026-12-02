@@ -48,6 +48,11 @@ pub struct DeviceLostReport {
     /// Backend-specific text (DRED operation history, VK_EXT_device_fault vendor info, Metal
     /// encoder statuses).
     pub details: String,
+    /// The device's number (from 1) of the submission named by `list`, 0 when no submitted list
+    /// is named. A recorded list submitted several times shares its group numbers between its
+    /// submissions: the earliest of them whose fence is not done is named (the queue runs them
+    /// in order), else the last.
+    pub submission: u64,
 }
 
 /// The lost state of a device: set once, at the first detection, and returned by every later
@@ -65,14 +70,19 @@ pub(crate) struct Lost {
     table: Mutex<VecDeque<InFlight>>,
     /// Numbers of the device's command lists, from 1.
     list_ids: AtomicU64,
+    /// Numbers of the device's submissions, from 1.
+    submissions: AtomicU64,
 }
 
 /// A submitted list, kept for reports.
 #[derive(Clone)]
 pub(crate) struct InFlight {
     pub id: u64,
+    /// The submission's number: a recorded list keeps its `id` across its submissions.
+    pub submission: u64,
     pub label: String,
-    pub events: Vec<(u32, GroupEvent)>,
+    /// Shared by the submissions of a recorded list.
+    pub events: Arc<[(u32, GroupEvent)]>,
     /// The fence is done, or dropped; latched (review I-3, M-11).
     pub done: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -98,6 +108,7 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         if !lists.is_empty() && !lists.iter().any(|l| l.label == list) {
             note(&mut r.details, format!("DRED's list '{list}' is not among the last {} lists submitted", lists.len()));
         }
+        r.submission = earliest_unfinished(lists, |l| l.label == list).map_or(0, |l| l.submission);
         r.list = list;
         // DRED holds the full names the backend was given: reports keep `MAX_GROUP_NAME` bytes.
         r.open_groups = open.iter().map(|n| crate::groups::stored_name(n)).collect();
@@ -112,7 +123,7 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
     let faulting = match (info.list, reached) {
         // The list the backend names, else (no longer kept) only what the numbers tell: never a
         // list known to be the wrong one (review of Task 7, Minor 1).
-        (Some(id), _) => lists.iter().find(|l| l.id == id).or_else(|| {
+        (Some(id), _) => earliest_unfinished(lists, |l| l.id == id).or_else(|| {
             note(&mut r.details, format!("the failed list (#{id}) is not among the last {} lists submitted", lists.len()));
             reached.and_then(by_number)
         }),
@@ -120,7 +131,11 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         (None, None) => lists.iter().find(|l| !(l.done)()).or(lists.last()),
     };
     let Some(faulting) = faulting else { return r };
+    // The submissions of a recorded list share its id and its events: the numbers cannot tell
+    // them apart.
+    let faulting = earliest_unfinished(lists, |l| l.id == faulting.id).unwrap_or(faulting);
     r.list = faulting.label.clone();
+    r.submission = faulting.submission;
     let mine = |seqs: &[u32]| seqs.iter().copied().filter(|s| faulting.events.iter().any(|(e, _)| e == s)).max();
     if let Some(open) = mine(&info.open_at) {
         r.open_groups = crate::groups::stack_at(&faulting.events, open);
@@ -129,6 +144,12 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         r.last_completed = crate::groups::completed_at(&faulting.events, done);
     }
     r
+}
+
+/// Among the lists `pick` selects, the earliest whose fence is not done (the queue runs them in
+/// order), else the last.
+fn earliest_unfinished(lists: &[InFlight], pick: impl Fn(&InFlight) -> bool) -> Option<&InFlight> {
+    lists.iter().filter(|l| pick(l)).find(|l| !(l.done)()).or_else(|| lists.iter().rfind(|l| pick(l)))
 }
 
 /// Append a line to a report's `details`.
@@ -141,13 +162,13 @@ pub(crate) fn note(details: &mut String, line: String) {
 
 impl Lost {
     pub(crate) fn new(device: &Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Arc<Self> {
-        Arc::new(Self { state: OnceLock::new(), device: Some(Arc::downgrade(device)), breadcrumbs, seq: AtomicU32::new(0), table: Mutex::default(), list_ids: AtomicU64::new(0) })
+        Arc::new(Self { state: OnceLock::new(), device: Some(Arc::downgrade(device)), breadcrumbs, seq: AtomicU32::new(0), table: Mutex::default(), list_ids: AtomicU64::new(0), submissions: AtomicU64::new(0) })
     }
 
     /// Without a backend (unit tests).
     #[cfg(test)]
     pub(crate) fn detached(breadcrumbs: bool) -> Arc<Self> {
-        Arc::new(Self { state: OnceLock::new(), device: None, breadcrumbs, seq: AtomicU32::new(0), table: Mutex::default(), list_ids: AtomicU64::new(0) })
+        Arc::new(Self { state: OnceLock::new(), device: None, breadcrumbs, seq: AtomicU32::new(0), table: Mutex::default(), list_ids: AtomicU64::new(0), submissions: AtomicU64::new(0) })
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -192,14 +213,21 @@ impl Lost {
         self.list_ids.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// The next submission number (from 1); taken under the device state lock, so numbers follow
+    /// the queue order.
+    pub(crate) fn next_submission(&self) -> u64 {
+        self.submissions.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// A submitted list, when breadcrumbs are on: the table keeps the last `MAX_IN_FLIGHT`, done
     /// or not. Keeps only a `Weak` of the fence (review M-11), so nothing stays alive for it: a
     /// dropped fence reads done, and "done" latches (review I-3: after a loss, Vulkan's query
     /// fails and would read "not done" again). Done-ness matters only without reached numbers.
-    pub(crate) fn record(&self, id: u64, label: String, events: Vec<(u32, GroupEvent)>, fence: &Arc<dyn FenceImpl>) {
+    pub(crate) fn record(&self, id: u64, submission: u64, label: String, events: impl Into<Arc<[(u32, GroupEvent)]>>, fence: &Arc<dyn FenceImpl>) {
         if !self.breadcrumbs {
             return;
         }
+        let events = events.into();
         let weak = Arc::downgrade(fence);
         let latched = AtomicBool::new(false);
         let done = move || {
@@ -216,7 +244,7 @@ impl Lost {
         while t.len() >= MAX_IN_FLIGHT {
             t.pop_front();
         }
-        t.push_back(InFlight { id, label, events, done: Arc::new(done) });
+        t.push_back(InFlight { id, submission, label, events, done: Arc::new(done) });
     }
 
     /// The result of a backend call: a loss it reports becomes sticky, and once the device is
@@ -269,10 +297,44 @@ mod tests {
         assert_eq!(lost.next_seq(), 2);
         assert_eq!(lost.next_list_id(), 1);
         assert_eq!(lost.next_list_id(), 2);
+        assert_eq!(lost.next_submission(), 1);
+        assert_eq!(lost.next_submission(), 2);
+    }
+
+    /// Submissions 1 and 2 of one recorded list (they share its events), done or not.
+    fn repeated(done: [bool; 2]) -> Vec<InFlight> {
+        let events: Arc<[(u32, GroupEvent)]> = frame(0).into();
+        (0..2).map(|i| InFlight { id: 7, submission: i as u64 + 1, label: "tick".into(), events: events.clone(), done: Arc::new(move || done[i]) }).collect()
+    }
+
+    #[test]
+    fn repeated_submissions_name_the_earliest_unfinished() {
+        let inside = || LostInfo { open_at: vec![3], completed_at: vec![2], ..Default::default() };
+        // The first is done: the second.
+        let r = assemble(&repeated([true, false]), inside());
+        assert_eq!((r.list.as_str(), r.submission), ("tick", 2));
+        assert_eq!(r.open_groups, ["frame", "shadows", "cascade 2"]);
+        // Neither is done: the first (the queue runs them in order).
+        assert_eq!(assemble(&repeated([false, false]), inside()).submission, 1);
+        // Both are done: the last.
+        assert_eq!(assemble(&repeated([true, true]), inside()).submission, 2);
+        // The last event reached is the list's last: the same rule.
+        let end = LostInfo { open_at: vec![7], completed_at: vec![7], ..Default::default() };
+        assert_eq!(assemble(&repeated([true, false]), end).submission, 2);
+        // Nothing reached: the earliest unfinished.
+        assert_eq!(assemble(&repeated([true, false]), LostInfo::default()).submission, 2);
+    }
+
+    #[test]
+    fn a_named_list_submitted_twice_names_the_earliest_unfinished() {
+        let r = assemble(&repeated([true, false]), LostInfo { list: Some(7), ..Default::default() });
+        assert_eq!(r.submission, 2);
+        let r = assemble(&repeated([true, false]), LostInfo { groups: Some(("tick".into(), Vec::new(), None)), ..Default::default() });
+        assert_eq!((r.list.as_str(), r.submission), ("tick", 2));
     }
 
     fn list(id: u64, label: &str, done: bool, events: &[(u32, GroupEvent)]) -> InFlight {
-        InFlight { id, label: label.into(), events: events.to_vec(), done: Arc::new(move || done) }
+        InFlight { id, submission: id, label: label.into(), events: events.to_vec().into(), done: Arc::new(move || done) }
     }
 
     fn frame(base: u32) -> Vec<(u32, GroupEvent)> {
@@ -341,12 +403,12 @@ mod tests {
         // forgets the list.
         let fence: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
         let weak = Arc::downgrade(&fence);
-        lost.record(1, "a".into(), Vec::new(), &fence);
+        lost.record(1, 1, "a".into(), Vec::new(), &fence);
         drop(fence);
         assert!(weak.upgrade().is_none(), "the table keeps no fence alive");
         let flip = Arc::new(FlipFence(AtomicBool::new(false)));
         let flip_dyn: Arc<dyn FenceImpl> = flip.clone();
-        lost.record(2, "b".into(), Vec::new(), &flip_dyn);
+        lost.record(2, 2, "b".into(), Vec::new(), &flip_dyn);
         let t = lost.table.lock().unwrap();
         assert_eq!(t.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2]);
         assert!((t[0].done)(), "a dropped fence reads done");
@@ -363,10 +425,10 @@ mod tests {
         // submitted, then the loss is found with markers reached in the hung list.
         let lost = Lost::detached(true);
         let hung: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
-        lost.record(1, "frame 1".into(), frame(0), &hung);
+        lost.record(1, 1, "frame 1".into(), frame(0), &hung);
         drop(hung);
         let next: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
-        lost.record(2, "frame 2".into(), frame(10), &next);
+        lost.record(2, 2, "frame 2".into(), frame(10), &next);
         let lists: Vec<InFlight> = lost.table.lock().unwrap().iter().cloned().collect();
         let r = assemble(&lists, LostInfo { open_at: vec![3], completed_at: vec![3], ..Default::default() });
         assert_eq!(r.list, "frame 1");
@@ -378,7 +440,7 @@ mod tests {
         let lost = Lost::detached(true);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
         for id in 1..=MAX_IN_FLIGHT as u64 + 1 {
-            lost.record(id, format!("list {id}"), Vec::new(), &fence);
+            lost.record(id, id, format!("list {id}"), Vec::new(), &fence);
         }
         let t = lost.table.lock().unwrap();
         assert_eq!(t.len(), MAX_IN_FLIGHT);
@@ -402,7 +464,7 @@ mod tests {
     fn without_breadcrumbs_nothing_is_recorded() {
         let lost = Lost::detached(false);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
-        lost.record(1, "a".into(), Vec::new(), &fence);
+        lost.record(1, 1, "a".into(), Vec::new(), &fence);
         assert!(lost.table.lock().unwrap().is_empty());
         assert_eq!(lost.current_report(), None);
     }

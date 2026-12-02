@@ -110,6 +110,10 @@ pub struct Capabilities {
     pub shader_16bit: bool,
     /// GPU timestamps ([`Device::create_timestamps`](crate::Device::create_timestamps)).
     pub timestamps: bool,
+    /// Reusable command lists: [`Device::create_reusable_command_list`](crate::Device::create_reusable_command_list),
+    /// [`CommandList::finish`](crate::CommandList::finish) and
+    /// [`Device::submit_recorded`](crate::Device::submit_recorded).
+    pub reusable_lists: bool,
 }
 
 /// Sizes and counts a renderer needs to plan around ([`Device::limits`](crate::Device::limits)).

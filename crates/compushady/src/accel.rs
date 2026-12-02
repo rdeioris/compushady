@@ -181,11 +181,22 @@ pub(crate) enum SubmitCheck {
     Same(Arc<AccelState>, Built),
 }
 
+/// One step of a list's builds, in record order.
+enum Step {
+    /// A build or update of the structure (its record is the last one in `built`).
+    Build,
+    /// A check against the submitted builds.
+    Check(SubmitCheck),
+}
+
 /// The builds a command list recorded, and its submit-time checks.
 #[derive(Default)]
 pub(crate) struct AccelList {
     built: KeyMap<usize, (Arc<AccelState>, Built)>,
-    checks: Vec<SubmitCheck>,
+    /// The builds and the checks in record order: the checks are walked in it at submit, so a
+    /// check sees exactly the builds recorded before it (reusable lists, spec
+    /// 2026-12-02-reusable-command-lists §3.2).
+    steps: Vec<Step>,
 }
 
 impl AccelList {
@@ -199,6 +210,12 @@ impl AccelList {
 
     pub(crate) fn record(&mut self, state: &Arc<AccelState>, built: Built) {
         self.built.insert(state.key(), (state.clone(), built));
+        self.steps.push(Step::Build);
+    }
+
+    /// The list builds or updates at least one structure.
+    pub(crate) fn has_builds(&self) -> bool {
+        !self.built.is_empty()
     }
 
     /// An update of `state` to `built` (spec §3.2): the structure allows updates, and its last
@@ -223,7 +240,7 @@ impl AccelList {
             }));
         }
         if submitted {
-            self.checks.push(SubmitCheck::Same(state.clone(), last));
+            self.steps.push(Step::Check(SubmitCheck::Same(state.clone(), last)));
         }
         Ok(())
     }
@@ -232,14 +249,19 @@ impl AccelList {
     /// list submitted before this one).
     pub(crate) fn require_built(&mut self, blas: &Arc<AccelState>) {
         if self.last_build(blas).is_none() {
-            self.checks.push(SubmitCheck::Built(blas.clone()));
+            self.steps.push(Step::Check(SubmitCheck::Built(blas.clone())));
         }
     }
 
-    /// Run at submit under the device state lock, before the backend submit. A pending `Built`
-    /// check is met only by a submitted build: a build later in this list comes too late.
+    /// Run at submit under the device state lock, before the backend submit, walking the builds
+    /// and checks in record order. A pending `Built` check is met only by a submitted build: a
+    /// build later in this list comes too late.
     pub(crate) fn check_submit(&self) -> Result<()> {
-        for c in &self.checks {
+        for step in &self.steps {
+            let c = match step {
+                Step::Build => continue,
+                Step::Check(c) => c,
+            };
             match c {
                 SubmitCheck::Built(s) => {
                     if s.submitted().is_none() {
@@ -256,10 +278,11 @@ impl AccelList {
         Ok(())
     }
 
-    /// Run at submit, once the backend accepted the list.
-    pub(crate) fn commit(self) {
-        for (_, (state, built)) in self.built {
-            *state.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(built);
+    /// Run at submit, once the backend accepted the list (at every submission of a reusable
+    /// list).
+    pub(crate) fn commit(&self) {
+        for (state, built) in self.built.values() {
+            *state.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(built.clone());
         }
     }
 }
