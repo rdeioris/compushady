@@ -1285,6 +1285,7 @@ impl CommandList {
 
     /// Barriers the backend emitted so far (tests: D3D12 and Vulkan count barriers, Metal
     /// counts encoder boundaries and memory barriers, other backends return 0).
+    /// [`debug_encoder_count`](Self::debug_encoder_count) counts the Metal encoders themselves.
     #[doc(hidden)]
     pub fn barrier_count(&self) -> usize {
         self.inner.debug_barrier_count()

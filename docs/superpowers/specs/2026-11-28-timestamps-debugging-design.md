@@ -279,3 +279,72 @@ Everything else runs on Windows (D3D12, Vulkan), Linux (Vulkan) and Mac (Metal, 
   - timestamps inside a render pass between draws;
   - GPU crash dumps (Nsight Aftermath, Radeon GPU Detective);
   - recovering a lost device in place.
+
+## Errata (2026-12-02)
+
+Planning and building step 6 (`docs/superpowers/plans/2026-12-01-timestamps-debugging.md`, questions Q1–Q21, and the rulings recorded while it was built) found places where this spec does not match the code or the APIs. These amend the sections above; where they disagree, the errata win.
+
+### Timestamps
+
+- **§3.2, §6.2 Vulkan entry points (Q3).** compushady enables neither Vulkan 1.3 nor `VK_KHR_synchronization2`, so it uses the version-1 entry points: `vkCmdWriteTimestamp(BOTTOM_OF_PIPE)`, `vkCmdWriteBufferMarkerAMD(BOTTOM_OF_PIPE)` and `vkGetQueueCheckpointDataNV`.
+- **§3.2 Vulkan resets (Q3).** A slot is reset with `vkCmdResetQueryPool` right before each write, in the same command buffer, instead of tracking which slots a list writes first. The query commands of one slot run in submission order, so the slot is available again before any later copy waits on it. The caller never resets.
+- **§3.2 no masking (Q4).** Values are not masked to `timestampValidBits`: the copy goes from the query pool straight into the caller's buffer, and masking would need a shader pass. The capability needs `timestampValidBits > 0`; with the Vulkan minimum of 36 bits, a wrap is over a minute away at 1 ns per tick.
+- **§3.1 "never written" (Q2).** Whether a slot was written is decided when the resolve is recorded: by an earlier operation of the same list, or by a list submitted before then. A list submitted later does not count, even if it runs first; the slot resolves to 0.
+- **§3.1 "any heap type" (Q21).** Any heap type except Upload is a resolve destination: Default and Readback buffers are accepted, and Upload buffers are refused with `Error::Value` on every backend, because D3D12 Upload buffers cannot be written by the GPU. Textures, views and acceleration structures are refused too: the destination is a buffer.
+- **§8, §2 Vulkan portability devices (MoltenVK) report no timestamps.** On Apple GPUs MoltenVK's values are host-side (a 2 ms dispatch measured 0.0016 ms, and earlier slots resolved to 0), so §8's "MoltenVK, which reports timestamps when Metal does" does not hold. Any device with `VK_KHR_portability_subset` has `timestamps` false (and `timestamp_period_ns()` 0); Mac timestamps come from the Metal backend. The gate is broader than MoltenVK: a future portability layer loses timestamps too.
+- **§2, §3.2 wgpu (Q16).** The capability needs `TIMESTAMP_QUERY` and `TIMESTAMP_QUERY_INSIDE_ENCODERS`. wgpu over Metal and wgpu in browsers have no timestamps inside encoders, so they report `timestamps` false, against §2's "every backend". `timestamp_period_ns()` is 0 without the capability, on every backend.
+- **§3.1 wgpu query count.** wgpu caps a query set at 4096 slots: `create_timestamps` with a larger count returns `Error::Value` there, while D3D12 and Vulkan accept it.
+
+### Timestamps on Metal
+
+- **§3.2, §3.3 storage (Q5).** `TimestampQueries` on Metal is a private buffer of resolved ticks, not a counter sample buffer. Samples go to a device-wide pool of counter sample buffers: at most 4 buffers of 4096 samples, handed to lists in chunks of 64 samples. When the pool is exhausted, `write_timestamp` returns `Error::Value` and the list stays usable. Once a list has written a timestamp, every encoder it opens carries a speculative end sample.
+- **§3.2 deferred resolve.** `resolveCounters` inside the list's own command buffer missed the samples of the last encoders on Apple silicon. Resolves are therefore recorded into one trailing command buffer, which runs after the list's command buffer completes (it waits on an `MTLSharedEvent` signalled from the list's completed handler). The ticks are written when the list completes, and the list's fence is the trailing buffer's. The Metal command queue is created with a limit of 512 command buffers (Metal's default is 64), so lists with a trailing buffer don't exhaust it.
+- **§3.1 a resolve destination can't be used again later in the same list on Metal.** Its ticks arrive only after the list completes, so a later operation of the list that uses the buffer is an `Error::Value`. Uses the list can't see are not refused: a resource aliasing the buffer in a heap, or the buffer reached through a descriptor heap or bindless slots, reads its old contents.
+- **§3.3 ordering.** Metal overlaps encoders that share no resource, so from a list's first timestamp on, its encoders are chained on the device fence, and a timestamp follows the work recorded before it. A list's first timestamp follows only the encoder open when it is written: encoders already ended don't join the chain. Write the first timestamp before the work you measure. Lists that never write a timestamp pay nothing.
+- **§3.3 empty encoders.** On Apple silicon an empty blit encoder does not sample, so the blit encoder that carries timestamps alone does one 4-byte fill into a private scratch buffer. Clear-only render passes do sample.
+- **§3.3 tick period (Q18).** One `sampleTimestamps:gpuTimestamp:` pair is taken at device creation; the first `timestamp_period_ns()` waits until 1 ms has passed and takes a second pair, and later reads take a new pair when the last is over 1 s old. The CPU stamps may be nanoseconds or mach ticks, so the unit is detected at run time against `Instant`.
+
+### Labels
+
+- **§4 where labels live (Q12).** Metal pipeline states and samplers have read-only labels, so on Metal they are stored only, as on wgpu. `DescriptorHeap` is named on D3D12 (both of its heaps) and Vulkan (its pool and set), and stored only on Metal and wgpu.
+- **§4 the naming lock.** The plan's per-object `name_lock` is struck: one lock per Vulkan device serialises the debug-utils naming calls.
+- **§4 `Blas::set_label`.** `Blas` gains a public `set_label` (no getter), since a BLAS is otherwise unreachable for naming. `Tlas` has none.
+- **§4 recycled lists.** D3D12 and Vulkan reuse native command lists; a reused one gets its name cleared once any list of the device is labelled, so a stale name never shows. On D3D12 the list compushady puts before a labelled list for its barriers is named `"<label> (barriers)"`.
+
+### Debug groups
+
+- **§5 groups and render passes (Q6, Q7).** Groups and markers may be used inside a render pass; a group opened inside a pass must close inside it, and `end_render` with such a group still open is an `Error::Value`. On Metal, a group boundary outside a pass ends the open encoder, and every encoder is labelled with the innermost open group. D3D12 lists are split into several native lists around heap and bindless operations; each split closes the open groups and opens them again, so every native list is balanced.
+
+### Device-lost reports
+
+- **§6.1 calls on a lost device (Q9).** Infallible getters (`info`, `size`, `capabilities`, `label`, `is_done`) keep answering. `set_label`, `push_group` and `marker` return `()` and do nothing.
+- **§6.1 `Fence::wait` on a lost device** returns `Error::DeviceLost` at once, before the GPU is idle.
+- **§6.1 Metal (Q8).** Any failed command buffer (out of memory, not permitted, page fault, timeout) loses the whole device for good, although Metal itself keeps running later command buffers. The reason reads `MTLCommandBufferError <name> (<code>): <description>`.
+- **§6.2 the faulting list (Q11, R21, and M-11 as amended).**
+  - The list is chosen from the breadcrumb numbers the GPU reached, not from fence state, which is unreliable after a loss. Metal names the failed command buffer's list itself.
+  - The numbers are taken when groups and markers are recorded, so the choice is exact only when lists are recorded in the order they are submitted. Lists recorded on several threads, or submitted out of order, can be misnamed.
+  - The table keeps the last 64 submitted lists, whether or not they are done; it keeps no command buffers or resources alive. A list whose fence was dropped reads as done, so with nothing reached a hung fire-and-forget list can be misnamed.
+- **§6.2 wgpu (R8).** With breadcrumbs, wgpu gets a report built from compushady's own table: the list's label, empty groups, no fault address and empty details. Without breadcrumbs `report` is `None`, as on every backend.
+- **§6.2 D3D12.** DRED settings are process-wide and apply to logical devices opened afterwards. D3D12 devices are singletons per adapter: a breadcrumb device opened while another device on the same adapter is alive in the process is that device, without DRED, although `debug_breadcrumb_kind()` still says `"dred"` (Q19). A DRED node named `"<label> (barriers)"` is reported under `"<label>"`, and `details` says the failure was in the barriers.
+- **§6.2 Vulkan.**
+  - With `VK_AMD_buffer_marker`, each list also writes an end marker into one of 256 slots, and a wait that returns without an error checks it: an end marker not reached means a loss. On RADV a GPU hang resets the ring and the hung list's wait returns success, so the end marker is what catches the loss on the list's own wait. When 256 more lists were submitted before the wait, the slot has been reused and the check gives no answer.
+  - Without breadcrumbs there is no end marker: on RADV the loss shows up one submission late, as `VK_ERROR_DEVICE_LOST` from the next submit, and host-visible results read in between are invalid.
+  - `COMPUSHADY_VULKAN_NV_CHECKPOINTS=1` prefers `VK_NV_device_diagnostic_checkpoints` over `VK_AMD_buffer_marker` where the driver has both. It is a test knob, not a supported option.
+- **§6.2 Metal.** The GPU reports encoders, not groups: a fault inside an encoder is attributed to the groups open at that encoder's start, and a group pushed inside a render pass's encoder is not seen. When several command buffers fail, a faulted one's report beats an innocent victim's, and a list's own command buffer beats its trailing resolve buffer.
+- **§7 C report lifetime (Q17).** The report from `compushady_last_device_lost_report` lives until the next failing call on the thread, not the next call. Arrays are NULL when empty.
+- **§7 Python.** `compushady.config.set_breadcrumbs(True)` works only before the first use of the backend, and `COMPUSHADY_BREADCRUMBS=1` wins over it.
+- **§7 JS.** A browser has no environment variables, so breadcrumbs come from `requestDevice({breadcrumbs: true})`, a new export that makes a device on the WebGPU adapter.
+- **§9 compatibility (Q10).** Full `BackendOptions` literals such as `BackendOptions { debug: true }` no longer compile; they need `..Default::default()`.
+
+### Testing
+
+- **§8 hidden hooks (Q20).** `Device::debug_lose`, `Device::debug_breadcrumb_kind`, `Device::debug_breadcrumb_report`, `Device::debug_portability`, `CommandList::debug_encoder_count`, `CommandList::debug_encoder_numbers`, `CommandList::debug_validation_error`, `CommandList::label` and `Resource::debug_native_label`, all `#[doc(hidden)]`.
+- **§8 test 7 (Q15, user ruling 2026-12-01).** The real device-loss test stays `#[ignore]` and runs only on the Linux test box, explicitly with `--ignored`, one test at a time, never on Windows or the Mac. The GPU slot lock it names no longer exists. D3D12 and Metal rely on the hook tests and on pure unit tests of DRED's node choice and replay and of Metal's encoder mapping.
+- **Coverage gaps.** These paths have no test on real hardware:
+  - the read of NV checkpoints after a real loss;
+  - real `VK_EXT_device_fault` content (RADV returned an empty one);
+  - DRED parsing on a real D3D12 removal;
+  - real Metal fault behaviour: the order of the encoder array, what counts as an encoder, and innocent victims;
+  - the Vulkan end marker relies on amdgpu skipping the rest of a hung job; other drivers are untested;
+  - the D3D12 "empty pair" ordering of `timestamps_measure_a_long_dispatch_and_an_empty_pass` on AMD and Intel adapters (D3D12 doesn't promise that a timestamp waits for the dispatch before it; it held on NVIDIA by a wide margin);
+  - Metal resolves at 8-byte destination offsets on GPU families other than the M2 Pro.

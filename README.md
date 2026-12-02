@@ -852,6 +852,96 @@ Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
 (`compushady_device_create_command_list`, `compushady_command_list_*` and
 `compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
 
+### Profiling and debugging
+
+Command lists record GPU timestamps, debug groups and markers, and every object can carry a
+label:
+
+```py
+import struct
+import compushady
+from compushady import Buffer, CommandList, HEAP_READBACK
+
+device = compushady.get_current_device()
+queries = device.create_timestamps(2)
+ticks = Buffer(16, HEAP_READBACK)
+
+commands = CommandList()
+commands.set_label("frame 1")
+commands.push_group("shadows")
+commands.write_timestamp(queries, 0)
+commands.dispatch(compute, 64, 64, 1)
+commands.write_timestamp(queries, 1)
+commands.pop_group()
+commands.resolve_timestamps(queries, range(0, 2), ticks)
+commands.submit().wait()
+
+t = struct.unpack("<2Q", ticks.readback(16))
+print("shadows:", (t[1] - t[0]) * device.timestamp_period_ns / 1e6, "ms")
+```
+
+**Timestamps.**
+* `Device.create_timestamps(count)` makes `count` slots. It raises `NotImplementedError` when
+  `Device.has_timestamps` is False. D3D12 always has them; Vulkan when the queue has valid
+  timestamp bits (not on MoltenVK, whose values are wrong on Apple GPUs: use the metal backend
+  there); Metal on GPUs that sample at stage boundaries (Apple silicon); wgpu when the adapter
+  has timestamps inside encoders (not over Metal).
+* `CommandList.write_timestamp(queries, index)` records the time when the work recorded before
+  it has finished. `resolve_timestamps(queries, range, buffer, offset=0)` writes the slots in
+  `range` (a `range` or a `(start, stop)` tuple) as little-endian uint64 ticks into a
+  `HEAP_DEFAULT` or `HEAP_READBACK` buffer, at an offset that is a multiple of 8.
+  `Device.timestamp_period_ns` converts ticks to nanoseconds. A slot that was never written
+  resolves to 0.
+* Both go between render passes, never inside one. compushady adds no barrier for a timestamp,
+  so write them in start/end pairs around passes: the difference measures the pass.
+* Apple silicon samples only at encoder boundaries, so on Metal a `write_timestamp` ends the
+  current encoder, and a list's first timestamp follows only the encoder open when it is
+  written: write it before the work you measure. On Metal the ticks arrive when the list
+  completes, so the destination buffer can't be used again later in the same list.
+* wgpu caps `create_timestamps` at 4096 slots.
+
+**Labels.** `set_label(name)` names buffers, textures, pipelines (`Compute`, `Rasterizer`,
+`RayTracer`), samplers, heaps, descriptor heaps and command lists for capture tools (PIX,
+RenderDoc, Xcode), validation messages and device-lost reports. `Resource.label` returns what
+was set (or None) on every backend. wgpu, and Metal pipelines and samplers, only store the
+label.
+
+**Debug groups.** `push_group(name)`, `pop_group()` and `marker(name)` show up in capture tools.
+Groups nest and must close in the list that opens them: `submit()` raises `ValueError` naming the
+groups left open, and `pop_group()` with none open raises `ValueError`. A group opened inside a
+render pass must close inside it.
+
+**Device loss.** A lost device (a GPU hang, a reset, a removed adapter) raises
+`compushady.DeviceLost`, with `.reason` (the backend's reason) and `.report`. Once lost, every
+later call on the device or its objects raises it again, and `Device.is_lost` is True; discover a
+new device to carry on. `DeviceLost` replaces the plain `Exception` raised on device loss before;
+it subclasses `Exception`, so broad handlers still catch it.
+
+**Breadcrumbs.** `compushady.config.set_breadcrumbs(True)`, called before the first device or
+resource is created, or `COMPUSHADY_BREADCRUMBS=1` in the environment (which wins), makes
+`DeviceLost.report` a dict:
+
+* `list`: the label of the command list the GPU was running ("" when unknown)
+* `open_groups`: the debug groups it had entered and not left, outermost first
+* `last_completed`: the last group or marker it completed, or None
+* `fault_address`: the faulting GPU address, or None
+* `fault_resources`: labels of the resources at that address (D3D12)
+* `details`: backend text (the DRED history, `VK_EXT_device_fault` data, Metal encoder statuses)
+
+Without breadcrumbs `report` is None. They are off by default and cost a few percent of GPU time
+on group-heavy frames. D3D12 reports through DRED, Vulkan through `VK_AMD_buffer_marker` or
+`VK_NV_device_diagnostic_checkpoints` (plus `VK_EXT_device_fault`), Metal through each encoder's
+execution status, and wgpu gives only the list's label. On Linux RADV without breadcrumbs, a GPU
+hang may only show up at the next submit, and results read in between are invalid.
+
+Rust (`Device::create_timestamps`, `CommandList::write_timestamp`, `push_group`, `set_label`,
+`Error::DeviceLost`, `BackendOptions::breadcrumbs`), C (`compushady_device_create_timestamps`,
+`compushady_command_list_write_timestamp`, `compushady_command_list_push_group`,
+`compushady_*_set_label`, `COMPUSHADY_ERROR_DEVICE_LOST`, `compushady_last_device_lost_report`,
+`compushady_set_breadcrumbs`) and JavaScript (`createTimestamps`, `writeTimestamp`, `pushGroup`,
+`setLabel`, `DeviceLost`, `requestDevice({ breadcrumbs: true })`) have the same features. In
+browsers WebGPU has no timestamps inside encoders, so `hasTimestamps` is false there.
+
 ### compushady.Swapchain
 
 compushady most probably runs in a headless environment for you, but it also exposes a Swapchain
@@ -1000,6 +1090,28 @@ target formats: a struct literal without `..Default::default()` no longer compil
 documentation of `rasterizer` lists how the backends differ (vertex IDs and base vertex, strip
 restart, point size).
 
+Timestamps, debug groups and device-lost reports in Rust:
+
+```rust
+let queries = device.create_timestamps(2)?;
+let mut list = device.create_command_list()?;
+list.set_label("frame 1");
+list.push_group("shadows");
+list.write_timestamp(&queries, 0)?;
+list.dispatch(&compute, 64, 64, 1, &[])?;
+list.write_timestamp(&queries, 1)?;
+list.pop_group()?;
+list.resolve_timestamps(&queries, 0..2, &ticks, 0)?;
+match device.submit(list)?.wait() {
+    Err(Error::DeviceLost { reason, report }) => eprintln!("lost: {reason}, {report:?}"),
+    r => r?,
+}
+```
+
+`Error::DeviceLost` is a new variant: exhaustive matches need an arm for it, and losses that came
+back as `Error::Backend` now come back as `DeviceLost`. `BackendOptions` has a new `breadcrumbs`
+field, so full literals such as `BackendOptions { debug: true }` need `..Default::default()`.
+
 Cargo features select the backends (`vulkan`, `d3d12`, `metal`, `wgpu`, `kms`) and the shader
 compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default, as is `dxc-download`. Swapchains take any
 `raw-window-handle` window: winit (`cargo run -p compushady --example red_screen`), glfw or SDL3
@@ -1083,6 +1195,7 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 | `COMPUSHADY_DXC_DIR` | (building) folder with the DXC libraries to bundle in the wheel |
 | `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists |
 | `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). For Vulkan synchronization validation, set the layer's `VK_LAYER_VALIDATE_SYNC=1` |
+| `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device (see [Profiling and debugging](#profiling-and-debugging)) |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers |
 
 ## Building from source
