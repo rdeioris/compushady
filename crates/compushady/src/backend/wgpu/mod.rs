@@ -1448,10 +1448,23 @@ impl Bindings {
 
         let mut slots: Vec<Vec<Slot>> = (0..4).map(|_| Vec::new()).collect();
         for (module, stage) in modules.iter_mut() {
+            // Only what an entry point uses needs a slot: an unoptimized compile also declares
+            // resources it never reads (holes, as on the other backends). Everything when the
+            // module does not validate (pipeline creation reports why). wgpu validates the
+            // module again itself: its analysis is not shared.
+            let used = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(module).ok().map(|info| {
+                let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
+                handles.into_iter().filter(|h| (0..module.entry_points.len()).any(|e| !info.get_entry_point(e)[*h].is_empty())).collect::<Vec<_>>()
+            });
             let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
             for h in handles {
                 let Some(binding) = module.global_variables[h].binding.clone() else { continue };
                 let (class, index) = split_binding(binding.binding);
+                // Unused: remapped like the others, left out of the layout.
+                if used.as_ref().is_some_and(|u| !u.contains(&h)) {
+                    module.global_variables.get_mut(h).binding = Some(naga::ResourceBinding { group: group_of(class) as u32, binding: index });
+                    continue;
+                }
                 let resource = match class {
                     BindingClass::Sampler => None,
                     c => resources[group_of(c)].get(index as usize).and_then(|r| r.as_ref()).and_then(|r| r.as_any().downcast_ref::<WgpuResource>()),

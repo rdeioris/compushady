@@ -37,7 +37,7 @@ pub struct ResolvedBindings<'a> {
     pub samplers: Vec<&'a Sampler>,
 }
 
-fn class_letter(class: BindingClass) -> char {
+pub(crate) fn class_letter(class: BindingClass) -> char {
     match class {
         BindingClass::Cbv => 'b',
         BindingClass::Srv => 't',
@@ -52,6 +52,35 @@ fn class_of_binding(binding: u32) -> Option<(BindingClass, u32)> {
         .find(|c| binding >= c.spirv_base())
         .filter(|c| binding - c.spirv_base() < 1024)
         .map(|c| (c, binding - c.spirv_base()))
+}
+
+impl ResolvedSlots<'_> {
+    fn has(&self, class: BindingClass, slot: u32) -> bool {
+        let slot = slot as usize;
+        match class {
+            BindingClass::Cbv => self.cbv.get(slot).is_some_and(Option::is_some),
+            BindingClass::Srv => self.srv.get(slot).is_some_and(Option::is_some),
+            BindingClass::Uav => self.uav.get(slot).is_some_and(Option::is_some),
+            BindingClass::Sampler => self.samplers.get(slot).is_some_and(Option::is_some),
+        }
+    }
+}
+
+/// A resource of the shader nothing is bound to, for [`unbound_error`]: `t1 ('name')`, with the
+/// stages reading it when known (`t1 ('name', stage 1)`).
+pub(crate) fn unbound_item(b: &ShaderBinding, stages: &[usize]) -> String {
+    let stages = match stages {
+        [] => String::new(),
+        [s] => format!(", stage {s}"),
+        many => format!(", stages {}", many.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" and ")),
+    };
+    format!("{}{} ('{}'{stages})", class_letter(b.class), b.slot, b.name)
+}
+
+/// The error for resources the shader reads and nothing is bound to, on every backend.
+pub(crate) fn unbound_error(items: &[String]) -> Error {
+    let (it, is) = if items.len() == 1 { ("it", "is") } else { ("them", "are") };
+    Error::Value(format!("no resource for {}: the shader reads {it} but none {is} bound", items.join(", ")))
 }
 
 impl Reflection {
@@ -84,12 +113,16 @@ impl Reflection {
     }
 
     /// Resources and samplers ordered by slot from `(name, resource)` and `(name, sampler)`
-    /// pairs. Every name must be a resource of the shader (of the right kind), and every slot
-    /// up to the highest one bound in a class must be named. A slot no resource of the shader
+    /// pairs. Every name must be a resource of the shader (of the right kind), and every
+    /// resource of the shader must be named, wherever its slot is. A slot no resource of the shader
     /// has (the compiler dropped an unused one, leaving a hole) cannot be given here: pipelines
     /// take such holes ([`ComputeDesc::named`](crate::ComputeDesc::named)), these lists cannot.
     pub fn resolve<'a>(&self, resources: &[(&str, &'a Resource)], samplers: &[(&str, &'a Sampler)]) -> Result<ResolvedBindings<'a>> {
         let slots = self.resolve_slots(resources, samplers)?;
+        let missing: Vec<String> = self.bindings.iter().filter(|b| !slots.has(b.class, b.slot)).map(|b| unbound_item(b, &[])).collect();
+        if !missing.is_empty() {
+            return Err(unbound_error(&missing));
+        }
         let holes = |letter: char, n: Vec<bool>| n.into_iter().enumerate().filter(|(_, bound)| !bound).map(move |(s, _)| format!("{letter}{s}"));
         let bound = |l: &[Option<&Resource>]| l.iter().map(Option::is_some).collect::<Vec<_>>();
         let holes: Vec<String> = holes('b', bound(&slots.cbv))
@@ -98,7 +131,7 @@ impl Reflection {
             .chain(holes('s', slots.samplers.iter().map(Option::is_some).collect()))
             .collect();
         if !holes.is_empty() {
-            return Err(Error::Value(format!("no resource for {} (no resource of the shader is there: unused ones are removed by the compiler)", holes.join(", "))));
+            return Err(Error::Value(format!("holes at {}: no resource of the shader is there (unused ones are removed by the compiler), and these lists cannot leave one", holes.join(", "))));
         }
         Ok(ResolvedBindings {
             cbv: slots.cbv.into_iter().flatten().collect(),
@@ -108,9 +141,9 @@ impl Reflection {
         })
     }
 
-    /// As [`resolve`](Self::resolve), but a slot below the highest bound one that no resource
-    /// of the shader has (a hole left by a resource the compiler dropped) is `None`. A slot a
-    /// resource of the shader has must still be named.
+    /// The named resources by slot, a slot below the highest bound one that no name took
+    /// `None` (a hole, or a resource of the shader left unbound: pipelines check the stages
+    /// for those, [`resolve`](Self::resolve) the whole reflection).
     pub(crate) fn resolve_slots<'a>(&self, resources: &[(&str, &'a Resource)], samplers: &[(&str, &'a Sampler)]) -> Result<ResolvedSlots<'a>> {
         let lookup = |name: &str| {
             self.get(name).ok_or_else(|| {
@@ -143,19 +176,6 @@ impl Reflection {
                 return Err(Error::Value(format!("'{name}' is bound twice")));
             }
         }
-        // Every slot up to the highest bound one that a resource of the shader has needs that
-        // resource (pipelines bind them in order); the others are holes.
-        for (class, map) in [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav, BindingClass::Sampler].into_iter().zip(&slots) {
-            if let Some((&last, _)) = map.iter().next_back() {
-                let missing: Vec<String> = (0..=last)
-                    .filter(|s| !map.contains_key(s))
-                    .filter_map(|s| self.bindings.iter().find(|b| b.class == class && b.slot == s).map(|b| format!("{}{s} ('{}')", class_letter(class), b.name)))
-                    .collect();
-                if !missing.is_empty() {
-                    return Err(Error::Value(format!("no resource for {}", missing.join(", "))));
-                }
-            }
-        }
         let list = |map: &BTreeMap<u32, (&str, usize)>| -> Vec<Option<usize>> {
             let len = map.keys().next_back().map_or(0, |last| last + 1);
             (0..len).map(|s| map.get(&s).map(|&(_, i)| i)).collect()
@@ -181,9 +201,164 @@ impl Reflection {
     }
 }
 
-/// Reflect SPIR-V in compushady's binding model (set 0, CBV 0+, SRV 1024+, UAV 2048+,
-/// samplers 3072+): the bindings that have a debug name.
+/// Declared view: reflect SPIR-V in compushady's binding model (set 0, CBV 0+, SRV 1024+, UAV
+/// 2048+, samplers 3072+), every binding that has a debug name, used or only declared.
 pub fn reflect_spirv(code: &[u8]) -> Result<Reflection> {
+    reflect_spirv_with(code, false)
+}
+
+/// Used view: as [`reflect_spirv`], but only the bindings the module's functions use: a variable only
+/// declared (an unused resource kept by an unoptimized compile, or by glslang) is left out, as
+/// an optimizing compile would drop it, and its slot is a hole. What pipelines check.
+pub fn reflect_spirv_used(code: &[u8]) -> Result<Reflection> {
+    reflect_spirv_with(code, true)
+}
+
+/// The words of an instruction inside a function that may be ids (a global variable among
+/// them): every operand but the literals of the instructions that have some.
+fn id_operands(opcode: u32, op: &[u32]) -> &[u32] {
+    let upto = |n: usize| &op[1..op.len().min(n)];
+    match opcode {
+        // OpLine (file id, line, column): the file is a string; OpNoLine has nothing.
+        8 | 317 => &[],
+        // OpExtInst: type, result, set, instruction number (literal), operands.
+        12 if op.len() > 4 => &op[5..],
+        // OpLoad: type, result, pointer, memory operands.
+        61 => upto(4),
+        // OpStore and OpCopyMemory: two pointers, memory operands.
+        62 | 63 => upto(3),
+        // OpCopyMemorySized: two pointers and a size, memory operands.
+        64 => upto(4),
+        // OpArrayLength: type, result, structure pointer, member (literal).
+        68 => upto(4),
+        // OpVectorShuffle: type, result, two vectors, components (literals).
+        79 => upto(5),
+        // OpCompositeExtract: type, result, composite, indices (literals).
+        81 => upto(4),
+        // OpCompositeInsert: type, result, object, composite, indices (literals).
+        82 => upto(5),
+        // Image instructions take loaded images, never a variable; their operand masks are
+        // literals.
+        87..=99 | 305..=315 => &[],
+        // OpLoopMerge (merge, continue, control...), OpSelectionMerge (merge, control):
+        // blocks, not variables.
+        246 | 247 => &[],
+        // OpBranchConditional: condition, two blocks, weights (literals).
+        250 => upto(2),
+        // OpSwitch: selector, default, (literal, block) pairs.
+        251 => upto(2),
+        // Group operations with a GroupOperation (literal) after the scope.
+        342 | 349..=364 if op.len() > 4 => &op[5..],
+        _ => &op[1..],
+    }
+}
+
+/// The global variables the entry points of SPIR-V 1.4+ list (every one they use), or `None`
+/// before 1.4, where only inputs and outputs are listed.
+fn entry_point_interfaces(words: &[u32]) -> Option<std::collections::HashSet<u32>> {
+    if words[1] < 0x0001_0400 {
+        return None;
+    }
+    let mut out = std::collections::HashSet::new();
+    let mut offset = 5;
+    while offset < words.len() {
+        let (opcode, size) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        if size == 0 || offset + size > words.len() {
+            break;
+        }
+        let op = &words[offset..offset + size];
+        // OpEntryPoint: model, function, name (a nul-terminated string), interface ids.
+        if opcode == 15 && size > 3 {
+            let name_words = op[3..].iter().position(|w| w.to_le_bytes().contains(&0)).map_or(op.len(), |i| i + 1);
+            out.extend(op.iter().skip(3 + name_words));
+        }
+        offset += size;
+    }
+    Some(out)
+}
+
+/// What a resource takes in Metal compute MSL: a buffer index, a texture index or a sampler
+/// index (SPIRV-Cross numbers each kind on its own).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MslKind {
+    Buffer,
+    Texture,
+    Sampler,
+}
+
+/// A slot the compute MSL numbers: its binding (an unnamed one is called by its slot) and kind.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct MslSlot {
+    pub binding: ShaderBinding,
+    pub kind: MslKind,
+}
+
+/// Every binding SPIR-V declares in set 0, named or not, with its Metal kind: what SPIRV-Cross
+/// numbers when it makes compute MSL.
+pub(crate) fn spirv_msl_slots(code: &[u8]) -> Result<Vec<MslSlot>> {
+    let declared = reflect_spirv_inner(code, false, true)?;
+    let words: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    // Variables by id (pointer type, storage class), pointers (pointee), arrays (element), and
+    // the image and sampler types (anything else, acceleration structures too, takes a buffer).
+    let (mut vars, mut pointers, mut arrays) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut bindings, mut images, mut samplers) = (BTreeMap::new(), Vec::new(), Vec::new());
+    let mut offset = 5;
+    while offset < words.len() {
+        let (opcode, size) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
+        if size == 0 || offset + size > words.len() {
+            break;
+        }
+        let op = &words[offset..offset + size];
+        match opcode {
+            59 if size > 3 => {
+                vars.insert(op[2], (op[1], op[3]));
+            }
+            32 if size > 3 => {
+                pointers.insert(op[1], op[3]);
+            }
+            28 | 29 if size > 2 => {
+                arrays.insert(op[1], op[2]);
+            }
+            25 | 27 if size > 1 => images.push(op[1]),
+            26 if size > 1 => samplers.push(op[1]),
+            71 if size > 3 && op[2] == 33 => {
+                bindings.insert(op[3], op[1]);
+            }
+            _ => {}
+        }
+        offset += size;
+    }
+    let kind = |b: &ShaderBinding| -> MslKind {
+        if b.class == BindingClass::Sampler {
+            return MslKind::Sampler;
+        }
+        let Some(&(pointer, storage)) = bindings.get(&(b.class.spirv_base() + b.slot)).and_then(|id| vars.get(id)) else { return MslKind::Buffer };
+        // Uniform and StorageBuffer: buffers. UniformConstant: by the type behind arrays.
+        if storage != 0 {
+            return MslKind::Buffer;
+        }
+        let mut ty = pointers.get(&pointer).copied().unwrap_or(0);
+        while let Some(&element) = arrays.get(&ty) {
+            ty = element;
+        }
+        if images.contains(&ty) {
+            MslKind::Texture
+        } else if samplers.contains(&ty) {
+            MslKind::Sampler
+        } else {
+            MslKind::Buffer
+        }
+    };
+    Ok(declared.bindings.into_iter().map(|b| MslSlot { kind: kind(&b), binding: b }).collect())
+}
+
+fn reflect_spirv_with(code: &[u8], used_only: bool) -> Result<Reflection> {
+    reflect_spirv_inner(code, used_only, false)
+}
+
+fn reflect_spirv_inner(code: &[u8], used_only: bool, unnamed: bool) -> Result<Reflection> {
     if code.len() % 4 != 0 || code.len() < 20 {
         return Err(Error::Value("invalid SPIR-V".into()));
     }
@@ -194,6 +369,9 @@ pub fn reflect_spirv(code: &[u8]) -> Result<Reflection> {
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
     let mut sets: BTreeMap<u32, u32> = BTreeMap::new();
+    // Every id an instruction inside a function refers to (SPIR-V before 1.4).
+    let mut referenced: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut in_functions = false;
     let mut offset = 5;
     while offset < words.len() {
         let (opcode, size) = (words[offset] & 0xffff, (words[offset] >> 16) as usize);
@@ -201,6 +379,11 @@ pub fn reflect_spirv(code: &[u8]) -> Result<Reflection> {
             break;
         }
         let op = &words[offset..offset + size];
+        // OpFunction: the functions start here, after every global declaration.
+        in_functions |= opcode == 54;
+        if in_functions {
+            referenced.extend(id_operands(opcode, op));
+        }
         match opcode {
             // OpName %id "name"
             5 if size > 2 => {
@@ -219,16 +402,19 @@ pub fn reflect_spirv(code: &[u8]) -> Result<Reflection> {
         }
         offset += size;
     }
+    let referenced = entry_point_interfaces(&words).unwrap_or(referenced);
     let mut out = Reflection::default();
     for (id, binding) in bindings {
-        if sets.get(&id).copied().unwrap_or(0) != 0 {
+        if sets.get(&id).copied().unwrap_or(0) != 0 || (used_only && !referenced.contains(&id)) {
             continue;
         }
-        let (Some(name), Some((class, slot))) = (names.get(&id), class_of_binding(binding)) else { continue };
-        if name.is_empty() {
-            continue;
-        }
-        out.bindings.push(ShaderBinding { name: name.clone(), class, slot });
+        let Some((class, slot)) = class_of_binding(binding) else { continue };
+        let name = match names.get(&id).filter(|n| !n.is_empty()) {
+            Some(name) => name.clone(),
+            None if unnamed => format!("{}{slot}", class_letter(class)),
+            None => continue,
+        };
+        out.bindings.push(ShaderBinding { name, class, slot });
     }
     out.bindings.sort_by_key(|b| (b.class as u32, b.slot));
     Ok(out)
@@ -266,11 +452,15 @@ pub(crate) fn spirv_push_constant(code: &[u8]) -> Option<String> {
     push.and_then(|id| names.remove(&id))
 }
 
-/// Reflect a naga module already remapped to compushady's model.
+/// Reflect a naga module already remapped to compushady's model: every resource it declares,
+/// or with `used` only those it says an entry point uses.
 #[cfg(feature = "naga")]
-pub(crate) fn reflect_naga(module: &naga::Module) -> Reflection {
+pub(crate) fn reflect_naga(module: &naga::Module, used: Option<&dyn Fn(naga::Handle<naga::GlobalVariable>) -> bool>) -> Reflection {
     let mut out = Reflection::default();
-    for (_, var) in module.global_variables.iter() {
+    for (handle, var) in module.global_variables.iter() {
+        if used.is_some_and(|used| !used(handle)) {
+            continue;
+        }
         let (Some(name), Some(binding)) = (&var.name, &var.binding) else { continue };
         if binding.group != 0 {
             continue;

@@ -344,6 +344,11 @@ impl ComputeImpl for MetalCompute {
         if index as usize >= list.len() {
             return Err(Error::Value(format!("Invalid bind index {index} (max: {})", list.len() as i64 - 1)));
         }
+        // A slot the MSL does not number (the core left it out, see `Device::metal_lists`): no
+        // index to bind (the core refuses real holes before this).
+        if self.bindless == 0 && list[index as usize].is_none() {
+            return Ok(());
+        }
         list[index as usize] = Some(r);
         Ok(())
     }

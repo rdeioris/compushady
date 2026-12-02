@@ -409,7 +409,7 @@ impl Device {
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
         self.alive()?;
         heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
-        let lists = binding_lists(|| shader.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        let lists = binding_lists(|| shader.reflection(), || shader.declared_reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         let blob = self.pipeline_blob(shader)?;
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
@@ -424,15 +424,23 @@ impl Device {
                 }
             }
         }
+        lists.check_reads(self, &[shader as &dyn ShaderSource], desc.bindless > 0 || desc.heap.is_some(), true)?;
         let (cbv, srv, uav, samplers) = lists.backend_lists();
         let registers = self.stage_registers(&[shader as &dyn ShaderSource], std::slice::from_ref(&blob), &lists, desc.push_size, desc.bindless, desc.heap.is_some())?;
+        let (mut b_cbv, mut b_srv, mut b_uav, mut b_samplers) = (cbv.clone(), srv.clone(), uav.clone(), samplers.clone());
+        if self.backend() == BackendKind::Metal && desc.bindless == 0 && desc.heap.is_none() {
+            if let Some(numbered) = shader.msl_numbered() {
+                let ignored = lists.reflection.as_ref().map_or(&[][..], |n| &n.ignored[..]);
+                metal_lists(self, &numbered, ignored, desc.named, desc.named_samplers, [&mut b_cbv, &mut b_srv, &mut b_uav], &mut b_samplers)?;
+            }
+        }
         let inner = self.observe(self.inner.create_compute(
             &blob,
             &backend::ComputeDescImpl {
-                cbv: &cbv,
-                srv: &srv,
-                uav: &uav,
-                samplers: &samplers,
+                cbv: &b_cbv,
+                srv: &b_srv,
+                uav: &b_uav,
+                samplers: &b_samplers,
                 registers: registers.as_deref(),
                 push_size: desc.push_size,
                 bindless: desc.bindless,
@@ -936,6 +944,12 @@ impl Sampler {
 }
 
 /// Resources and options of a compute pipeline.
+///
+/// Every resource the shader reads (its reflection: what its entry point uses) must be bound,
+/// by name or by slot, or creation is refused naming each one. By slot this is checked where
+/// the reflection is known: [`Shader`]s and SPIR-V blobs; on D3D12 from the DXIL of HLSL
+/// sources. Precompiled MSL and DXIL blobs carry no reflection and are not checked. Bindless
+/// and descriptor heap pipelines are not checked.
 #[derive(Default, Clone, Copy)]
 pub struct ComputeDesc<'a> {
     /// Read every resource and sampler from this heap (`ResourceDescriptorHeap[i]`,
@@ -965,12 +979,22 @@ pub(crate) struct BindingLists<'a> {
     pub uav: Vec<Option<&'a Resource>>,
     pub samplers: Vec<Option<&'a Sampler>>,
     /// Set when bindings were given by name (rebinding by name needs it).
-    pub reflection: Option<Arc<shaders::Reflection>>,
+    pub reflection: Option<Arc<Names>>,
+}
+
+/// What a pipeline created with named bindings knows of its names.
+pub(crate) struct Names {
+    /// The resources the stages use, by name.
+    pub used: Arc<shaders::Reflection>,
+    /// Names given for resources the shader declares but its entry points do not use: accepted
+    /// and ignored (rebinding them too), as they were before the stages' use was reflected.
+    pub ignored: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn binding_lists<'a>(
     reflection: impl FnOnce() -> Result<Arc<shaders::Reflection>>,
+    declared: impl FnOnce() -> Result<Arc<shaders::Reflection>>,
     cbv: &'a [&'a Resource],
     srv: &'a [&'a Resource],
     uav: &'a [&'a Resource],
@@ -982,7 +1006,7 @@ pub(crate) fn binding_lists<'a>(
         let some = |l: &'a [&'a Resource]| l.iter().map(|r| Some(*r)).collect();
         BindingLists { cbv: some(cbv), srv: some(srv), uav: some(uav), samplers: samplers.iter().map(|s| Some(*s)).collect(), reflection: None }
     } else {
-        named_lists(reflection, cbv, srv, uav, samplers, named, named_samplers)?
+        named_lists(reflection, declared, cbv, srv, uav, samplers, named, named_samplers)?
     };
     for r in lists.srv.iter().flatten() {
         view::check_bindable(BindingClass::Srv, r)?;
@@ -993,8 +1017,10 @@ pub(crate) fn binding_lists<'a>(
     Ok(lists)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn named_lists<'a>(
     reflection: impl FnOnce() -> Result<Arc<shaders::Reflection>>,
+    declared: impl FnOnce() -> Result<Arc<shaders::Reflection>>,
     cbv: &'a [&'a Resource],
     srv: &'a [&'a Resource],
     uav: &'a [&'a Resource],
@@ -1006,11 +1032,65 @@ fn named_lists<'a>(
         return Err(Error::Value("give resources either by name (named, named_samplers) or by slot (cbv, srv, uav, samplers), not both".into()));
     }
     let reflection = reflection()?;
-    let r = reflection.resolve_slots(named, named_samplers)?;
-    Ok(BindingLists { cbv: r.cbv, srv: r.srv, uav: r.uav, samplers: r.samplers, reflection: Some(reflection) })
+    // A name the stages do not use but the shader declares is ignored; one it does not
+    // declare is refused by `resolve_slots`.
+    let unused = |name: &str| reflection.get(name).is_none();
+    let mut ignored = Vec::new();
+    if named.iter().map(|(n, _)| *n).chain(named_samplers.iter().map(|(n, _)| *n)).any(unused) {
+        let declared = declared()?;
+        ignored = named.iter().map(|(n, _)| *n).chain(named_samplers.iter().map(|(n, _)| *n)).filter(|n| unused(n) && declared.get(n).is_some()).map(str::to_string).collect();
+    }
+    let keep = |n: &str| !ignored.iter().any(|i| i == n);
+    let named: Vec<(&str, &'a Resource)> = named.iter().filter(|(n, _)| keep(n)).copied().collect();
+    let named_samplers: Vec<(&str, &'a Sampler)> = named_samplers.iter().filter(|(n, _)| keep(n)).copied().collect();
+    let r = reflection.resolve_slots(&named, &named_samplers)?;
+    Ok(BindingLists { cbv: r.cbv, srv: r.srv, uav: r.uav, samplers: r.samplers, reflection: Some(Arc::new(Names { used: reflection, ignored })) })
 }
 
 impl BindingLists<'_> {
+    /// Every resource a stage reads must be bound, wherever its slot is, or the pipeline is
+    /// refused naming each one with the stages reading it. Not for bindless or descriptor heap
+    /// pipelines (`unchecked`). By name, the stages' reflections are at hand. By slot, D3D12
+    /// checks from the DXIL of each stage (`registers`); elsewhere a stage is checked when it
+    /// has a reflection (any `Shader` source, SPIR-V blobs) and `by_slot` allows it.
+    pub(crate) fn check_reads(&self, device: &Device, stages: &[&dyn ShaderSource], unchecked: bool, by_slot: bool) -> Result<()> {
+        let named = self.reflection.is_some();
+        if unchecked || (!named && (!by_slot || device.shader_binary_type() == ShaderBinaryType::Dxil)) {
+            return Ok(());
+        }
+        let bound = |class: BindingClass, slot: u32| {
+            let slot = slot as usize;
+            match class {
+                BindingClass::Cbv => self.cbv.get(slot).is_some_and(Option::is_some),
+                BindingClass::Srv => self.srv.get(slot).is_some_and(Option::is_some),
+                BindingClass::Uav => self.uav.get(slot).is_some_and(Option::is_some),
+                BindingClass::Sampler => self.samplers.get(slot).is_some_and(Option::is_some),
+            }
+        };
+        // Each unbound resource once, with the stages reading it.
+        let mut missing: Vec<(shaders::ShaderBinding, Vec<usize>)> = Vec::new();
+        for (i, stage) in stages.iter().enumerate() {
+            // By slot a stage without a reflection (MSL or DXIL blobs) is not known: the
+            // backend reports what it finds. By name, the reflection was made already.
+            let reflection = match stage.reflection() {
+                Ok(r) => r,
+                Err(_) if !named => continue,
+                Err(e) => return Err(e),
+            };
+            for b in reflection.bindings.iter().filter(|b| !bound(b.class, b.slot)) {
+                match missing.iter_mut().find(|(m, _)| *m == *b) {
+                    Some((_, stages)) => stages.push(i),
+                    None => missing.push((b.clone(), vec![i])),
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let items: Vec<String> = missing.iter().map(|(b, stages)| shaders::unbound_item(b, stages)).collect();
+        Err(shaders::unbound_error(&items))
+    }
+
     /// Refuse the holes (`why` D3D12 cannot place them), naming each slot.
     pub(crate) fn refuse_holes(&self, why: &str) -> Result<()> {
         let holes = |letter: char, bound: Vec<bool>| bound.into_iter().enumerate().filter(|(_, b)| !b).map(move |(s, _)| format!("{letter}{s}"));
@@ -1024,7 +1104,7 @@ impl BindingLists<'_> {
             return Ok(());
         }
         Err(Error::Value(format!(
-            "no resource for {} (no resource of the shader is there: the compiler dropped an unused one); on D3D12 such a hole is refused here because {why}, so the registers of the shader cannot be matched to its slots",
+            "holes at {}: no resource of the shader is there (the compiler dropped an unused one); on D3D12 such a hole is refused here because {why}, so the registers of the shader cannot be matched to its slots",
             holes.join(", ")
         )))
     }
@@ -1037,14 +1117,107 @@ impl BindingLists<'_> {
     }
 }
 
-/// Rebind by name: the slot of `name` from the reflection the pipeline was created with.
-pub(crate) fn named_slot(reflection: &Option<Arc<shaders::Reflection>>, name: &str) -> Result<(BindingClass, u32)> {
-    let reflection = reflection.as_ref().ok_or_else(|| Error::Value("rebinding by name needs a pipeline created with named bindings".into()))?;
-    let (class, slot) = reflection.slot(name, None)?;
+/// Metal compute: the MSL numbers its buffers, textures and samplers, each kind on its own, in
+/// order over every resource the SPIR-V it was made from declares (`numbered`), and puts the
+/// push constants after the last buffer; the backend numbers what it is given. So give it
+/// exactly the numbered slots. A slot bound that the MSL does not number (its resource was
+/// dropped) is left out, and rebinding it does nothing there. A numbered slot left empty (a
+/// resource declared and not used) takes the resource named for it and ignored, or else a small
+/// placeholder of its kind: the shader never reads it, it only keeps the indices after it, the
+/// push constants' too, where the MSL has them.
+///
+/// Not covered (Metal does not take them anyway): resources in a space other than 0, which
+/// SPIRV-Cross numbers too but `numbered` leaves out, and resource arrays outside bindless
+/// pipelines, which take one index per element but a single slot here.
+#[allow(clippy::type_complexity)]
+fn metal_lists(
+    device: &Device,
+    numbered: &[shaders::MslSlot],
+    ignored: &[String],
+    named: &[(&str, &Resource)],
+    named_samplers: &[(&str, &Sampler)],
+    resources: [&mut Vec<Option<Arc<dyn ResourceImpl>>>; 3],
+    samplers: &mut Vec<Option<Arc<dyn SamplerImpl>>>,
+) -> Result<()> {
+    let ignored_named = |name: &str| ignored.iter().any(|n| n == name);
+    let (mut buffer, mut texture): (Option<Arc<dyn ResourceImpl>>, Option<Arc<dyn ResourceImpl>>) = (None, None);
+    for (class, list) in [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav].into_iter().zip(resources) {
+        let n: Vec<&shaders::MslSlot> = numbered.iter().filter(|s| s.binding.class == class).collect();
+        for (i, r) in list.iter_mut().enumerate() {
+            if !n.iter().any(|s| s.binding.slot as usize == i) {
+                *r = None;
+            }
+        }
+        for s in n {
+            let slot = s.binding.slot as usize;
+            if list.get(slot).is_some_and(Option::is_some) {
+                continue;
+            }
+            // The named resource only when Metal takes it as the same kind (a buffer or a
+            // texture), else it would take another kind's index and shift the ones after it.
+            let kind_of = |r: &Resource| if r.info().is_buffer() { shaders::MslKind::Buffer } else { shaders::MslKind::Texture };
+            let fill = match named.iter().find(|(name, r)| ignored_named(name) && *name == s.binding.name && kind_of(r) == s.kind) {
+                Some((_, r)) => r.inner.clone(),
+                None if s.kind == shaders::MslKind::Texture => {
+                    if texture.is_none() {
+                        texture = Some(device.create_texture(TextureDesc::d2(1, 1, Format::R8G8B8A8_UNORM))?.inner.clone());
+                    }
+                    texture.clone().unwrap()
+                }
+                None => {
+                    if buffer.is_none() {
+                        buffer = Some(device.create_buffer(BufferDesc { size: 256, ..Default::default() })?.inner.clone());
+                    }
+                    buffer.clone().unwrap()
+                }
+            };
+            if list.len() <= slot {
+                list.resize(slot + 1, None);
+            }
+            list[slot] = Some(fill);
+        }
+    }
+    let n: Vec<&shaders::MslSlot> = numbered.iter().filter(|s| s.binding.class == BindingClass::Sampler).collect();
+    for (i, s) in samplers.iter_mut().enumerate() {
+        if !n.iter().any(|b| b.binding.slot as usize == i) {
+            *s = None;
+        }
+    }
+    let mut placeholder: Option<Arc<dyn SamplerImpl>> = None;
+    for s in n {
+        let slot = s.binding.slot as usize;
+        if samplers.get(slot).is_some_and(Option::is_some) {
+            continue;
+        }
+        let fill = match named_samplers.iter().find(|(name, _)| ignored_named(name) && *name == s.binding.name) {
+            Some((_, sampler)) => sampler.inner.clone(),
+            None => {
+                if placeholder.is_none() {
+                    placeholder = Some(device.create_sampler(SamplerDesc::default())?.inner.clone());
+                }
+                placeholder.clone().unwrap()
+            }
+        };
+        if samplers.len() <= slot {
+            samplers.resize(slot + 1, None);
+        }
+        samplers[slot] = Some(fill);
+    }
+    Ok(())
+}
+
+/// Rebind by name: the slot of `name` from the reflection the pipeline was created with,
+/// `None` for a name it was given and ignores (the stages do not use that resource).
+pub(crate) fn named_slot(names: &Option<Arc<Names>>, name: &str) -> Result<Option<(BindingClass, u32)>> {
+    let names = names.as_ref().ok_or_else(|| Error::Value("rebinding by name needs a pipeline created with named bindings".into()))?;
+    if names.ignored.iter().any(|n| n == name) {
+        return Ok(None);
+    }
+    let (class, slot) = names.used.slot(name, None)?;
     if class == BindingClass::Sampler {
         return Err(Error::Value(format!("'{name}' is a sampler: samplers cannot be rebound")));
     }
-    Ok((class, slot))
+    Ok(Some((class, slot)))
 }
 
 /// The checks every indirect dispatch makes on its argument buffer (spec
@@ -1077,7 +1250,7 @@ pub struct Compute {
     bindless: u32,
     bindings: Bindings,
     _samplers: Vec<Arc<dyn SamplerImpl>>,
-    reflection: Option<Arc<shaders::Reflection>>,
+    reflection: Option<Arc<Names>>,
     /// The descriptor heap the pipeline reads from (kept alive, told about submitted work).
     heap: Option<DescriptorHeap>,
     device: Device,
@@ -1153,7 +1326,7 @@ impl Compute {
 
     /// Rebind the resource called `name` (pipelines created with named bindings).
     pub fn bind_named(&self, name: &str, r: &Resource) -> Result<()> {
-        let (class, slot) = named_slot(&self.reflection, name)?;
+        let Some((class, slot)) = named_slot(&self.reflection, name)? else { return Ok(()) };
         self.bind(class, slot, r)
     }
 

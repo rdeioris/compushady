@@ -15,21 +15,16 @@ use crate::shaders::ShaderSource;
 use crate::{BindingClass, Error};
 use crate::{Result, ShaderBlob};
 
-#[cfg(feature = "dxc")]
-fn letter(class: BindingClass) -> char {
-    match class {
-        BindingClass::Cbv => 'b',
-        BindingClass::Srv => 't',
-        BindingClass::Uav => 'u',
-        BindingClass::Sampler => 's',
-    }
-}
 
 /// The slots each stage reads, for the D3D12 pipeline of `stages` compiled to `blobs` (DXIL)
 /// with `bound` slots per class (CBV, SRV, UAV, sampler; `false` for a hole) and `push_size`
 /// bytes of push constants.
 #[cfg_attr(not(feature = "dxc"), allow(unused_variables))]
 pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderBlob>], bound: [&[bool]; 4], push_size: u32) -> Result<Registers> {
+    // naga writes every resource at the register of its slot: holes stay holes.
+    if stages.iter().all(|s| s.registers_are_slots()) {
+        return Ok(Registers::SlotIsRegister);
+    }
     #[cfg(feature = "dxc")]
     {
         let class_index = |c: BindingClass| match c {
@@ -70,8 +65,11 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
             return Ok(Registers::SlotIsRegister);
         }
         let mut out = Vec::new();
+        // Slots read and not bound, each once with the stages reading it.
+        let mut unbound: Vec<(crate::shaders::ShaderBinding, Vec<usize>)> = Vec::new();
         for (stage, (source, resources)) in stages.iter().zip(&reflected).enumerate() {
             let Some(Ok(spirv)) = source.hlsl_spirv() else { return Ok(Registers::Unknown("the shader is not HLSL source compiling to SPIR-V too")) };
+            // Declared bindings too: DXIL may keep a resource SPIR-V only declares (unoptimized).
             let reflection = crate::shaders::reflect_spirv(&spirv.code)?;
             let push = crate::shaders::spirv_push_constant(&spirv.code);
             let mut registers = StageRegisters::default();
@@ -80,16 +78,24 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
                     registers.push = Some(r.register);
                     continue;
                 }
-                let at = format!("{}{} ('{}')", letter(r.class), r.register, r.name);
+                let at = format!("{}{} ('{}')", crate::shaders::class_letter(r.class), r.register, r.name);
                 let b = reflection.get(&r.name).filter(|b| b.class == r.class).ok_or_else(|| {
                     Error::Value(format!("stage {stage} reads {at} in its DXIL, which its SPIR-V does not have: compushady cannot tell which slot that is on D3D12"))
                 })?;
                 if !bound[class_index(b.class)].get(b.slot as usize).copied().unwrap_or(false) {
-                    return Err(Error::Value(format!("stage {stage} reads {}{} ('{}') but no resource is bound there", letter(b.class), b.slot, b.name)));
+                    match unbound.iter_mut().find(|(m, _)| *m == *b) {
+                        Some((_, stages)) => stages.push(stage),
+                        None => unbound.push((b.clone(), vec![stage])),
+                    }
+                    continue;
                 }
                 registers.slots.push((b.class, r.register, b.slot));
             }
             out.push(registers);
+        }
+        if !unbound.is_empty() {
+            let items: Vec<String> = unbound.iter().map(|(b, stages)| crate::shaders::unbound_item(b, stages)).collect();
+            return Err(crate::shaders::unbound_error(&items));
         }
         Ok(Registers::PerStage(out))
     }

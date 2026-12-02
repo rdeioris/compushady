@@ -97,7 +97,7 @@ pub struct RayTracer {
     push_size: u32,
     pub(crate) bindings: Bindings,
     pub(crate) _samplers: Vec<Arc<dyn SamplerImpl>>,
-    reflection: Option<Arc<crate::shaders::Reflection>>,
+    reflection: Option<Arc<crate::Names>>,
     pub(crate) heap: Option<crate::DescriptorHeap>,
     pub(crate) device: Device,
 }
@@ -125,11 +125,14 @@ impl Device {
             }
         }
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), 0)?;
-        let lists = crate::binding_lists(|| library.reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        let lists = crate::binding_lists(|| library.reflection(), || library.declared_reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         // D3D12 libraries number their registers as DXIL does: holes cannot be placed.
         if self.shader_binary_type() == crate::ShaderBinaryType::Dxil {
             lists.refuse_holes("ray tracing libraries are not matched by name")?;
         }
+        // A library's reflection is every export's. By slot only where it is the pipeline's own
+        // SPIR-V (Vulkan): on Metal it would compile the library once more.
+        lists.check_reads(self, &[library as &dyn ShaderSource], desc.heap.is_some(), self.shader_binary_type() == crate::ShaderBinaryType::Spirv)?;
         let (cbv, srv, uav, samplers) = lists.backend_lists();
         let desc_impl = backend::RayTracerDescImpl {
             raygen: desc.raygen,
@@ -246,7 +249,7 @@ impl RayTracer {
 
     /// Rebind the resource called `name` (pipelines created with named bindings).
     pub fn bind_named(&self, name: &str, r: &Resource) -> Result<()> {
-        let (class, slot) = crate::named_slot(&self.reflection, name)?;
+        let Some((class, slot)) = crate::named_slot(&self.reflection, name)? else { return Ok(()) };
         self.bind(class, slot, r)
     }
 
