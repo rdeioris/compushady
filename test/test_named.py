@@ -1,6 +1,8 @@
 import struct
 import unittest
 
+import compushady
+
 from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, Compute, Rasterizer, Texture2D
 from compushady.formats import R8G8B8A8_UNORM
 from compushady.shaders import hlsl, wgsl
@@ -87,8 +89,11 @@ class NamedBindingsTests(unittest.TestCase):
         a = upload([0] * 4)
         with self.assertRaisesRegex(ValueError, "no resource called 'frist'"):
             Compute(shader, bindings={"frist": a})
-        with self.assertRaisesRegex(ValueError, r"t0 \('first'\)"):
+        with self.assertRaisesRegex(ValueError, r"t0 \('first', stage 0\)"):
             Compute(shader, bindings={"second": a})
+        # Above the highest slot bound too (u1 is the last UAV), as in Rust.
+        with self.assertRaisesRegex(ValueError, r"^no resource for u1 \('sum', stage 0\): the shader reads it but none is bound$"):
+            Compute(shader, bindings={"first": a, "second": a, "difference": a})
         with self.assertRaises(ValueError):
             Compute(shader, srv=[a], bindings={"second": a})
         with self.assertRaises(ValueError):
@@ -112,3 +117,48 @@ class NamedBindingsTests(unittest.TestCase):
         readback = Buffer(target.size, HEAP_READBACK)
         target.copy_to(readback)
         self.assertEqual(readback.readback2d(target.row_pitch, 8, 8, 4)[:4], b"\x00\xff\x00\xff")
+
+
+# `clear` uses `out` only, `fill` uses `src` too.
+TWO_ENTRIES = """
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn clear() { out[0] = 5u; }
+@compute @workgroup_size(1) fn fill() { out[0] = src[0]; }
+"""
+
+# `two` uses `b` (u1) only, below it `a` (u0) is declared and unused.
+HOLE_BELOW = """
+@group(0) @binding(2) var<storage, read_write> a: array<u32>;
+@group(0) @binding(3) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(1) fn one() { a[0] = 1u; }
+@compute @workgroup_size(1) fn two() { b[0] = 2u; }
+"""
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_reflection_per_entry_point(self):
+        self.assertEqual(wgsl.compile(TWO_ENTRIES, "clear").reflection, {"out": ("uav", 0)})
+        self.assertEqual(wgsl.compile(TWO_ENTRIES, "clear").declared, {"src": ("srv", 0), "out": ("uav", 0)})
+
+    def test_only_what_the_entry_point_uses(self):
+        out = upload([0])
+        Compute(wgsl.compile(TWO_ENTRIES, "clear"), bindings={"out": out}).dispatch(1, 1, 1)
+        self.assertEqual(read(out), [5])
+        with self.assertRaisesRegex(ValueError, r"^no resource for t0 \('src', stage 0\)"):
+            Compute(wgsl.compile(TWO_ENTRIES, "fill"), bindings={"out": out})
+
+    def test_declared_but_unused_names_are_accepted(self):
+        a = upload([0])
+        b = upload([0])
+        shader = wgsl.compile(HOLE_BELOW, "two")
+        # `a` fills u0 as before: the lists given to the native API are dense.
+        Compute(shader, bindings={"a": a, "b": b}).dispatch(1, 1, 1)
+        # Metal compute numbers the MSL's buffers over what the shader declares, which an MSL
+        # blob does not say: `a` (not in the MSL) shifts `b` there, as it always did.
+        if compushady.get_backend().name != "metal":
+            self.assertEqual((read(a), read(b)), ([0], [2]))
+        with self.assertRaisesRegex(ValueError, r"^holes at u0:"):
+            Compute(shader, bindings={"b": b})
+        with self.assertRaisesRegex(ValueError, "no resource called 'c'"):
+            Compute(shader, bindings={"b": b, "c": a})

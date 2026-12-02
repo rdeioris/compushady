@@ -665,10 +665,19 @@ _CLASS_LETTERS = {"cbv": "b", "srv": "t", "uav": "u", "sampler": "s"}
 
 
 def _reflection(shader):
+    """The resources ``shader`` uses (what a pipeline must be given)."""
     from compushady._native import reflect
 
     reflection = getattr(shader, "reflection", None)
-    return dict(reflection) if reflection is not None else reflect(shader)
+    return dict(reflection) if reflection is not None else reflect(shader, used=True)
+
+
+def _declared(shader):
+    """Every resource ``shader`` declares, used or not."""
+    from compushady._native import reflect
+
+    declared = getattr(shader, "declared", None)
+    return dict(declared) if declared is not None else reflect(shader)
 
 
 def _resolve_bindings(shaders, bindings, cbv, srv, uav, samplers):
@@ -681,8 +690,11 @@ def _resolve_bindings(shaders, bindings, cbv, srv, uav, samplers):
     if cbv or srv or uav or samplers:
         raise ValueError("give resources either by name (bindings) or by slot (cbv, srv, uav, samplers), not both")
     names = {}
-    for shader in shaders:
+    # The stages reading each name.
+    readers = {}
+    for stage, shader in enumerate(shaders):
         for name, binding in _reflection(shader).items():
+            readers.setdefault(name, []).append(stage)
             if name in names and names[name] != binding:
                 raise ValueError(
                     "'{0}' is {1}{2} in one stage and {3}{4} in another".format(
@@ -690,6 +702,18 @@ def _resolve_bindings(shaders, bindings, cbv, srv, uav, samplers):
                     )
                 )
             names[name] = binding
+    # A name the shaders declare but do not use goes to its slot, as before the use was
+    # reflected (the lists are dense: it may fill what would be a hole); one they do not
+    # declare is refused.
+    unused = [name for name in bindings if name not in names]
+    if unused:
+        declared = {}
+        for shader in shaders:
+            declared.update(_declared(shader))
+        used = dict(names)
+        for name in unused:
+            if name in declared and declared[name] not in used.values():
+                names[name] = declared[name]
     slots = {"cbv": {}, "srv": {}, "uav": {}, "sampler": {}}
     for name, item in bindings.items():
         if name not in names:
@@ -704,15 +728,28 @@ def _resolve_bindings(shaders, bindings, cbv, srv, uav, samplers):
                 "'{0}' is {1}{2}: pass a {3}".format(name, _CLASS_LETTERS[cls], slot, "Sampler" if cls == "sampler" else "resource")
             )
         slots[cls][slot] = item
+    # Every resource the shaders read must be named, wherever its slot is (as in Rust).
+    order = {"cbv": 0, "srv": 1, "uav": 2, "sampler": 3}
+    unbound = sorted((b for n, b in names.items() if n in readers and b[1] not in slots[b[0]]), key=lambda b: (order[b[0]], b[1]))
+    if unbound:
+        labels = []
+        for cls, s in unbound:
+            name = [n for n, b in names.items() if b == (cls, s) and n in readers][0]
+            stages = readers[name]
+            where = "stage {0}".format(stages[0]) if len(stages) == 1 else "stages " + " and ".join(str(x) for x in stages)
+            labels.append("{0}{1} ('{2}', {3})".format(_CLASS_LETTERS[cls], s, name, where))
+        raise ValueError(
+            "no resource for {0}: the shader reads {1} but none {2} bound".format(", ".join(labels), *(("it", "is") if len(labels) == 1 else ("them", "are")))
+        )
+    # Slots no resource of the shader has (dropped by the compiler): the lists given to the
+    # native API are dense, so these cannot be left.
+    holes = []
+    for cls, by_slot in slots.items():
+        holes += ["{0}{1}".format(_CLASS_LETTERS[cls], s) for s in range(max(by_slot) + 1) if s not in by_slot] if by_slot else []
+    if holes:
+        raise ValueError("holes at {0}: no resource of the shader is there (unused ones are removed by the compiler), and these lists cannot leave one".format(", ".join(holes)))
     lists = {}
     for cls, by_slot in slots.items():
-        missing = [s for s in range(max(by_slot) + 1) if s not in by_slot] if by_slot else []
-        if missing:
-            labels = []
-            for s in missing:
-                owner = [n for n, b in names.items() if b == (cls, s)]
-                labels.append("{0}{1}{2}".format(_CLASS_LETTERS[cls], s, " ('{0}')".format(owner[0]) if owner else ""))
-            raise ValueError("no resource for " + ", ".join(labels))
         lists[cls] = [by_slot[s] for s in sorted(by_slot)]
     return lists["cbv"], lists["srv"], lists["uav"], lists["sampler"], names
 

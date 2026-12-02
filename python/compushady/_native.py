@@ -473,6 +473,11 @@ _sig("compushady_reflect_hlsl_with", [_cstr, _cstr, _cstr, ctypes.POINTER(_Compi
 _sig("compushady_reflect_wgsl", [_cstr, _out])
 _sig("compushady_reflect_glsl", [_cstr, _out])
 _sig("compushady_reflect_spirv", [_vp, _usize, _out])
+_sig("compushady_reflect_hlsl_used", [_cstr, _cstr, _cstr, _out])
+_sig("compushady_reflect_hlsl_used_with", [_cstr, _cstr, _cstr, ctypes.POINTER(_CompileOptions), _out])
+_sig("compushady_reflect_wgsl_used", [_cstr, _cstr, _out])
+_sig("compushady_reflect_glsl_used", [_cstr, _cstr, _out])
+_sig("compushady_reflect_spirv_used", [_vp, _usize, _out])
 _sig("compushady_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
 _sig("compushady_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("compushady_blas_free", [_vp], None)
@@ -1738,19 +1743,27 @@ class Shader(bytes):
     """A compiled shader (``bytes``) with ``entry_point``, ``workgroup_size`` and ``binary_type``.
 
     ``reflection`` maps the name of every resource the shader uses to its ``(class, slot)``,
-    class being "cbv", "srv", "uav" or "sampler" (computed on first use)."""
+    class being "cbv", "srv", "uav" or "sampler" (computed on first use); ``declared`` also
+    has the resources it declares and does not use."""
 
     entry_point = None
     workgroup_size = (0, 0, 0)
     binary_type = None
     _source = None
     _reflection = None
+    _declared = None
 
     @property
     def reflection(self):
         if self._reflection is None:
-            self._reflection = reflect(self)
+            self._reflection = reflect(self, used=True)
         return self._reflection
+
+    @property
+    def declared(self):
+        if self._declared is None:
+            self._declared = reflect(self)
+        return self._declared
 
 
 _SPIRV = 1
@@ -1765,8 +1778,10 @@ def _parse_reflection(text):
     return reflection
 
 
-def reflect(shader):
-    """``{name: (class, slot)}`` of a shader compiled by ``compushady.shaders`` or of SPIR-V.
+def reflect(shader, used=False):
+    """``{name: (class, slot)}`` of a shader compiled by ``compushady.shaders`` or of SPIR-V:
+    every resource it declares, or with ``used`` only those its entry point uses (what a
+    pipeline must be given).
 
     An HLSL shader is compiled again for its reflection, with the options it was compiled
     with: an ``includes`` callable is called again."""
@@ -1776,10 +1791,17 @@ def reflect(shader):
         if kind == "hlsl":
             args = [s.encode("utf8") for s in source[1:4]]
             struct, keep = _options_struct(**((source[4] if len(source) > 4 else None) or {}))
-            if struct is None:
+            if used and struct is None:
+                ptr = _create(_lib.compushady_reflect_hlsl_used, *args)
+            elif used:
+                ptr = _create(_lib.compushady_reflect_hlsl_used_with, *(args + [ctypes.byref(struct)]))
+            elif struct is None:
                 ptr = _create(_lib.compushady_reflect_hlsl, *args)
             else:
                 ptr = _create(_lib.compushady_reflect_hlsl_with, *(args + [ctypes.byref(struct)]))
+        elif used and len(source) > 2:
+            fn = _lib.compushady_reflect_wgsl_used if kind == "wgsl" else _lib.compushady_reflect_glsl_used
+            ptr = _create(fn, source[1].encode("utf8"), source[2].encode("utf8"))
         elif kind == "wgsl":
             ptr = _create(_lib.compushady_reflect_wgsl, source[1].encode("utf8"))
         else:
@@ -1787,7 +1809,8 @@ def reflect(shader):
         return _parse_reflection(_take_string(ptr))
     if getattr(shader, "binary_type", None) == _SPIRV or bytes(shader[:4]) == b"\x03\x02\x23\x07":
         code, length, keep = _readable(shader)
-        return _parse_reflection(_take_string(_create(_lib.compushady_reflect_spirv, code, length)))
+        fn = _lib.compushady_reflect_spirv_used if used else _lib.compushady_reflect_spirv
+        return _parse_reflection(_take_string(_create(fn, code, length)))
     raise ValueError("resource names need a shader compiled by compushady.shaders (or SPIR-V)")
 
 
@@ -1899,13 +1922,13 @@ def compile_hlsl(source, entry_point, binary_type, target="cs_6_0", options=None
 
 def compile_wgsl(source, entry_point, binary_type):
     shader = _shader(_create(_lib.compushady_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
-    shader._source = ("wgsl", source)
+    shader._source = ("wgsl", source, entry_point)
     return shader
 
 
 def compile_glsl(source, entry_point, binary_type):
     shader = _shader(_create(_lib.compushady_compile_glsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
-    shader._source = ("glsl", source)
+    shader._source = ("glsl", source, entry_point)
     return shader
 
 
