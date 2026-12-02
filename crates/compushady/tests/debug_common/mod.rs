@@ -1,4 +1,4 @@
-//! Helpers of the timestamp, label, group and device-loss tests.
+//! Helpers of the timestamp, label, group, device-loss and indirect ray tests.
 #![allow(dead_code)]
 use compushady::*;
 
@@ -98,4 +98,73 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
         }
         std::thread::park();
     }
+}
+
+/// Backends whose dispatch_rays_indirect is not built yet: their tests skip.
+pub const RAYS_INDIRECT_NOT_YET: &[BackendKind] = &[BackendKind::D3D12, BackendKind::Metal];
+
+/// dispatch_rays_indirect's ray generation (spec 2026-12-02 §8): every ray writes 1 + its linear
+/// index into `cover`; ray (0, 0, 0) writes DispatchRaysDimensions() into `dims`.
+pub const COVER_LIBRARY: &str = r#"
+RWStructuredBuffer<uint> cover : register(u0);
+RWStructuredBuffer<uint> dims : register(u1);
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint3 i = DispatchRaysIndex();
+    uint3 n = DispatchRaysDimensions();
+    uint index = (i.z * n.y + i.y) * n.x + i.x;
+    cover[index] = 1 + index;
+    if (i.x == 0 && i.y == 0 && i.z == 0)
+    {
+        dims[0] = n.x;
+        dims[1] = n.y;
+        dims[2] = n.z;
+    }
+}
+"#;
+
+/// A compute shader writing `(x, y, z)` at u32 `index` of `args` (a structured buffer of uints,
+/// zeros before), after a dependent multiply-add chain of 1 << 18 steps (about 1 ms on one
+/// thread, plan Q13). The stored values depend on the chain (`k` is 0 unless the chain lands on
+/// one constant), so the compiler keeps it, and a read of `args` that doesn't wait for this
+/// write sees zeros: test 1 then fails.
+pub fn args_writer(index: u32, [x, y, z]: [u32; 3]) -> String {
+    format!(
+        "RWStructuredBuffer<uint> args : register(u0);\n\
+         [numthreads(1, 1, 1)]\n\
+         void main()\n\
+         {{\n\
+         uint v = args[{index}];\n\
+         for (uint i = 0; i < (1u << 18); i++)\n\
+         v = v * 1664525u + 1013904223u;\n\
+         uint k = v == 0x9e3779b9u ? 0x80000000u : 0u;\n\
+         args[{index}] = {x}u ^ k; args[{i1}] = {y}u ^ k; args[{i2}] = {z}u ^ k;\n\
+         }}\n",
+        i1 = index + 1,
+        i2 = index + 2
+    )
+}
+
+pub fn cover_raytracer(device: &Device, cover: &Buffer, dims: &Buffer) -> RayTracer {
+    device.create_raytracer(&shaders::hlsl(COVER_LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "raygen", uav: &[cover, dims], ..Default::default() }).unwrap()
+}
+
+/// `len` words: `1 + i` for the first `count`, the 0xFFFFFFFF prefill after.
+pub fn expected_cover(count: u32, len: u32) -> Vec<u32> {
+    (0..len).map(|i| if i < count { i + 1 } else { u32::MAX }).collect()
+}
+
+/// Devices that run dispatch_rays_indirect (with DXC), or why not.
+pub fn rays_indirect_ready(device: &Device) -> bool {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return false;
+    }
+    if !device.capabilities().raytracing_pipeline || RAYS_INDIRECT_NOT_YET.contains(&device.backend()) {
+        println!("skipped: {:?} has no dispatch_rays_indirect", device.backend());
+        return false;
+    }
+    true
 }

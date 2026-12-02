@@ -2,6 +2,7 @@
 use compushady::*;
 
 mod debug_common;
+use debug_common::{args_writer, cover_raytracer, expected_cover, rays_indirect_ready, COVER_LIBRARY};
 
 fn floats(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
@@ -14,9 +15,6 @@ fn gpu_buffer(device: &Device, data: &[u8]) -> Buffer {
     staging.copy_to(&buffer, &CopyRegion::default()).unwrap();
     buffer
 }
-
-/// Backends whose dispatch_rays_indirect is not built yet: their tests skip.
-const RAYS_INDIRECT_NOT_YET: &[BackendKind] = &[BackendKind::D3D12, BackendKind::Metal];
 
 /// A structured buffer of `values` (u32).
 fn gpu_words(device: &Device, values: &[u32]) -> Buffer {
@@ -38,72 +36,6 @@ fn upload_words(device: &Device, values: &[u32]) -> Buffer {
     let b = device.create_buffer(BufferDesc { size: (values.len() * 4) as u64, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
     b.upload(&debug_common::bytes(values), 0).unwrap();
     b
-}
-
-/// dispatch_rays_indirect's ray generation (spec 2026-12-02 §8): every ray writes 1 + its linear
-/// index into `cover`; ray (0, 0, 0) writes DispatchRaysDimensions() into `dims`.
-const COVER_LIBRARY: &str = r#"
-RWStructuredBuffer<uint> cover : register(u0);
-RWStructuredBuffer<uint> dims : register(u1);
-
-[shader("raygeneration")]
-void raygen()
-{
-    uint3 i = DispatchRaysIndex();
-    uint3 n = DispatchRaysDimensions();
-    uint index = (i.z * n.y + i.y) * n.x + i.x;
-    cover[index] = 1 + index;
-    if (i.x == 0 && i.y == 0 && i.z == 0)
-    {
-        dims[0] = n.x;
-        dims[1] = n.y;
-        dims[2] = n.z;
-    }
-}
-"#;
-
-/// A compute shader writing `(x, y, z)` at u32 `index` of `args` (a structured buffer of uints,
-/// zeros before), after a dependent multiply-add chain of 1 << 18 steps (about 1 ms on one
-/// thread, plan Q13). The stored values depend on the chain (`k` is 0 unless the chain lands on
-/// one constant), so the compiler keeps it, and a read of `args` that doesn't wait for this
-/// write sees zeros: test 1 then fails.
-fn args_writer(index: u32, [x, y, z]: [u32; 3]) -> String {
-    format!(
-        "RWStructuredBuffer<uint> args : register(u0);\n\
-         [numthreads(1, 1, 1)]\n\
-         void main()\n\
-         {{\n\
-         uint v = args[{index}];\n\
-         for (uint i = 0; i < (1u << 18); i++)\n\
-         v = v * 1664525u + 1013904223u;\n\
-         uint k = v == 0x9e3779b9u ? 0x80000000u : 0u;\n\
-         args[{index}] = {x}u ^ k; args[{i1}] = {y}u ^ k; args[{i2}] = {z}u ^ k;\n\
-         }}\n",
-        i1 = index + 1,
-        i2 = index + 2
-    )
-}
-
-fn cover_raytracer(device: &Device, cover: &Buffer, dims: &Buffer) -> RayTracer {
-    device.create_raytracer(&shaders::hlsl(COVER_LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "raygen", uav: &[cover, dims], ..Default::default() }).unwrap()
-}
-
-/// `len` words: `1 + i` for the first `count`, the 0xFFFFFFFF prefill after.
-fn expected_cover(count: u32, len: u32) -> Vec<u32> {
-    (0..len).map(|i| if i < count { i + 1 } else { u32::MAX }).collect()
-}
-
-/// Devices that run dispatch_rays_indirect (with DXC), or why not.
-fn rays_indirect_ready(device: &Device) -> bool {
-    if !shaders::dxc::available() {
-        println!("skipped: no dxc");
-        return false;
-    }
-    if !device.capabilities().raytracing_pipeline || RAYS_INDIRECT_NOT_YET.contains(&device.backend()) {
-        println!("skipped: {:?} has no dispatch_rays_indirect", device.backend());
-        return false;
-    }
-    true
 }
 
 // A ray straight down onto a triangle at y = 0 (instance 7); a procedural box far away
@@ -396,18 +328,6 @@ fn procedural_hit_groups() {
     }
 }
 
-/// Fails on validation reports since the last call (VUIDs, hazards, D3D12 errors), with the
-/// filters of tests/render_pass.rs validation_is_clean. Silent without COMPUSHADY_TEST_DEBUG=1.
-fn clean(device: &Device) {
-    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
-    let hazard = |m: &str| !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
-    // Validation layer 1.3.280 reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
-    let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
-    assert!(reports.is_empty(), "{:?} validation reports:
-{reports:#?}", device.backend());
-}
-
 // Spec §3.2: a library with a define and an include, on every device with ray tracing
 // pipelines (Metal goes through the emulation, which must see the same options).
 const OPTIONS_LIBRARY: &str = r#"#include "params.hlsl"
@@ -458,7 +378,7 @@ fn library_compile_options() {
             let r: Vec<f32> = rb.readback(0, 0).unwrap().chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             assert_eq!(r, vec![0.0, 10.0, 20.0], "{}", backend.name());
         }
-        clean(&device);
+        debug_common::clean(&device);
     }
 }
 
@@ -550,7 +470,7 @@ fn rays_indirect_matches_dispatch_rays() {
             assert!(values.contains(&o), "{backend:?}: direct dispatch_rays with push constants: no {o} in {values:?}");
         }
         assert_eq!(indirect, direct, "{backend:?}: indirect against direct");
-        clean(&device);
+        debug_common::clean(&device);
     }
 }
 
@@ -579,7 +499,7 @@ fn rays_indirect_zero_sizes_launch_nothing() {
         assert_eq!(read_words(&device, &dims), vec![u32::MAX; 4], "{backend:?}: zero sizes wrote");
         assert_eq!(read_words(&device, &cover2), expected_cover(2, 64), "{backend:?}: the direct dispatch after them");
         assert_eq!(read_words(&device, &dims2), vec![2, 1, 1, u32::MAX], "{backend:?}");
-        clean(&device);
+        debug_common::clean(&device);
     }
 }
 
@@ -608,7 +528,7 @@ fn rays_indirect_one_shot_forms() {
             assert_eq!(read_words(&device, &cover), expected_cover(13 * 7 * 2, 256), "{backend:?}: {form}");
             assert_eq!(read_words(&device, &dims), vec![13, 7, 2, u32::MAX], "{backend:?}: {form}");
         }
-        clean(&device);
+        debug_common::clean(&device);
     }
 }
 
@@ -656,13 +576,14 @@ fn rays_indirect_refusals_leave_the_list_usable() {
             assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[])), "{backend:?}: in a pass");
             list.end_render().unwrap();
         }
-        // Upload arguments are accepted (and launch the same 2 rays; the Default ones follow).
-        let upload = upload_words(&device, &[2, 1, 1]);
+        // Upload arguments are accepted: 3 rays (cover 1..=3), then the Default ones' 2 rays
+        // (dims 2, 1, 1), so the two dispatches leave different marks.
+        let upload = upload_words(&device, &[3, 1, 1]);
         list.dispatch_rays_indirect(&rt, &upload, 0, &[]).unwrap();
         list.dispatch_rays_indirect(&rt, &args, 0, &[]).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        assert_eq!(read_words(&device, &cover), expected_cover(2, 64), "{backend:?}");
-        assert_eq!(read_words(&device, &dims), vec![2, 1, 1, u32::MAX], "{backend:?}");
-        clean(&device);
+        assert_eq!(read_words(&device, &cover), expected_cover(3, 64), "{backend:?}: the Upload dispatch");
+        assert_eq!(read_words(&device, &dims), vec![2, 1, 1, u32::MAX], "{backend:?}: the Default dispatch");
+        debug_common::clean(&device);
     }
 }
