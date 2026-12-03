@@ -360,19 +360,24 @@ fn refit_ping_pong() {
 }
 
 /// Builds from TLAS instances are tracked, not fenced (spec 2026-12-03-gpu-tlas-transforms,
-/// Errata "Tracked, not fenced"): frame f's compute-queue list moves the triangle to y = f + 1,
-/// refits the BLAS and writes the instance's transform (a lift of `lift(f)`); the main queue then
+/// Errata "Tracked, not fenced"): frame f's compute-queue list moves the triangle to
+/// y = `height(f)`, refits the BLAS and writes the instance's transform (a lift of `lift(f)`); the
+/// main queue then
 /// updates the TLAS from the instances and traces, with no host wait in between. The main build
 /// waits for the refit and the transform write only through the BLAS and the instances' buffer
 /// it reads, and the next frame's refit and write wait for the main build and trace that read
-/// them. Every frame sees its own refit and transform: t = 10 - (f + 1) - lift(f). `recorded`:
-/// the main queue's update and trace are one recorded list, submitted every frame.
-fn instances_ping_pong(recorded: bool) {
+/// them. Every frame sees its own refit and transform: t = 10 - height(f) - lift(f). `recorded`:
+/// the main queue's update and trace are one recorded list, submitted every frame. `transforms`:
+/// false leaves the transforms alone (lift 0), so only the BLAS orders the main build after the
+/// refit.
+fn instances_ping_pong(recorded: bool, transforms: bool) {
     if no_dxc() {
         return;
     }
     const FRAMES: usize = 48;
-    let lift = |f: usize| (f % 4) as f32 * 0.25;
+    // Consecutive frames differ in both, and the triangle stays below the ray's origin.
+    let height = |f: usize| 1.0 + (f % 8) as f32 * 0.5;
+    let lift = |f: usize| if transforms { (f % 4) as f32 * 0.125 } else { 0.0 };
     for device in devices() {
         if !device.capabilities().raytracing {
             println!("skipped: {:?} has no ray tracing", device.backend());
@@ -391,8 +396,8 @@ fn instances_ping_pong(recorded: bool) {
         list.build_blas(&blas, &[geometry(&vertices)], BuildMode::Build).unwrap();
         list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
         device.submit(list).unwrap().wait().unwrap();
-        let staging: Vec<Buffer> = (0..FRAMES).map(|f| upload_buffer(&device, &tri_at(f as f32 + 1.0))).collect();
-        let transforms: Vec<Buffer> = (0..FRAMES).map(|f| upload_buffer(&device, &bytes(&[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, lift(f), 0.0, 0.0, 1.0, 0.0]))).collect();
+        let staging: Vec<Buffer> = (0..FRAMES).map(|f| upload_buffer(&device, &tri_at(height(f)))).collect();
+        let lifts: Vec<Buffer> = (0..FRAMES).map(|f| upload_buffer(&device, &bytes(&[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, lift(f), 0.0, 0.0, 1.0, 0.0]))).collect();
         let out = device.create_buffer(BufferDesc { size: 4, stride: 4, ..Default::default() }).unwrap();
         let results = device.create_buffer(BufferDesc { size: 4 * FRAMES as u64, ..Default::default() }).unwrap();
         let trace = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
@@ -410,7 +415,9 @@ fn instances_ping_pong(recorded: bool) {
             let mut moving = device.create_command_list_for(QueueKind::Compute).unwrap();
             moving.copy(&staging[f], &vertices, &CopyRegion::default()).unwrap();
             moving.build_blas(&blas, &[geometry(&vertices)], BuildMode::Update).unwrap();
-            moving.write_tlas_transforms(&instances, &transforms[f], 0, 0, 1).unwrap();
+            if transforms {
+                moving.write_tlas_transforms(&instances, &lifts[f], 0, 0, 1).unwrap();
+            }
             compute.submit(moving).unwrap();
             match &body {
                 Some(body) => {
@@ -430,8 +437,8 @@ fn instances_ping_pong(recorded: bool) {
         let got = read_u32(&device, &results);
         for (f, bits) in got.iter().enumerate() {
             let t = f32::from_bits(*bits);
-            let want = 10.0 - (f as f32 + 1.0) - lift(f);
-            assert!((t - want).abs() < 1e-4, "{:?}: frame {f} traced t = {t}, want {want} (recorded {recorded})", device.backend());
+            let want = 10.0 - height(f) - lift(f);
+            assert!((t - want).abs() < 1e-4, "{:?}: frame {f} traced t = {t}, want {want} (recorded {recorded}, transforms {transforms})", device.backend());
         }
         clean(&device);
     }
@@ -439,12 +446,18 @@ fn instances_ping_pong(recorded: bool) {
 
 #[test]
 fn instances_ping_pong_one_shot() {
-    instances_ping_pong(false);
+    instances_ping_pong(false, true);
 }
 
 #[test]
 fn instances_ping_pong_recorded() {
-    instances_ping_pong(true);
+    instances_ping_pong(true, true);
+}
+
+#[test]
+fn instances_ping_pong_refit_only() {
+    instances_ping_pong(false, false);
+    instances_ping_pong(true, false);
 }
 
 /// A long compute-queue dispatch writes a buffer; its fence, the pipeline and the buffer are
