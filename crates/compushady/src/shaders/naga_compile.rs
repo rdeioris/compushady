@@ -134,9 +134,20 @@ pub fn to_wgsl(module: &Module) -> Result<String> {
     naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| shader_error(format!("{e}"), Vec::new()))
 }
 
-/// The DXC profile of an entry point (`cs_6_0`, `vs_6_0` or `ps_6_0`).
+/// Whether a module has 64-bit atomics (`atomic<u64>` or `atomic<i64>`), which DXC compiles to
+/// DXIL only at shader model 6.6.
+fn uses_int64_atomics(module: &Module) -> bool {
+    module.types.iter().any(|(_, ty)| matches!(ty.inner, TypeInner::Atomic(naga::Scalar { width: 8, .. })))
+}
+
+/// The DXC profile of an entry point (`cs_6_0`, `vs_6_0` or `ps_6_0`; the 6.6 ones for modules
+/// with 64-bit atomics).
 pub fn hlsl_profile(module: &Module, entry_point: &str) -> Result<&'static str> {
+    let sm66 = uses_int64_atomics(module);
     Ok(match any_entry(module, entry_point)?.stage {
+        ShaderStage::Vertex if sm66 => "vs_6_6",
+        ShaderStage::Fragment if sm66 => "ps_6_6",
+        ShaderStage::Compute if sm66 => "cs_6_6",
         ShaderStage::Vertex => "vs_6_0",
         ShaderStage::Fragment => "ps_6_0",
         ShaderStage::Compute => "cs_6_0",
@@ -165,7 +176,9 @@ pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u
     // Push constants: compushady's D3D12 root constants live right after the CBVs.
     let cbv_count = module.global_variables.iter().filter(|(_, v)| v.space == AddressSpace::Uniform).count() as u32;
     let options = hlsl::Options {
-        shader_model: hlsl::ShaderModel::V6_0,
+        // naga writes the same text for 64-bit atomics at 6.0 and 6.6; the profile is what DXC
+        // checks (`hlsl_profile`).
+        shader_model: if uses_int64_atomics(module) { hlsl::ShaderModel::V6_6 } else { hlsl::ShaderModel::V6_0 },
         binding_map,
         immediates_target: Some(hlsl::BindTarget { space: 0, register: cbv_count, ..Default::default() }),
         ..Default::default()
@@ -181,7 +194,34 @@ pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u
         .next()
         .ok_or_else(|| shader_error("no entry point written", Vec::new()))?
         .map_err(|e| shader_error(format!("{e}"), Vec::new()))?;
-    Ok((direct_samplers(&out), name, ep.workgroup_size))
+    Ok((wide_literals(&direct_samplers(&out)), name, ep.workgroup_size))
+}
+
+/// naga writes 64-bit integer literals with the suffixes `uL` and `L`, which DXC reads as 32-bit
+/// (`4294967296uL` is 0). Write them as `ull` and `ll`, which DXC reads as 64-bit. Float literals
+/// (`1.5L`, `1e20L`) are left alone: only a token of decimal digits takes the new suffix.
+fn wide_literals(hlsl: &str) -> String {
+    let bytes = hlsl.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(hlsl.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() || (i > 0 && (ident(bytes[i - 1]) || bytes[i - 1] == b'.')) {
+            i += 1;
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let rest = &bytes[end..];
+        let (suffix, new) = if rest.starts_with(b"uL") { (2, "ull") } else if rest.starts_with(b"L") { (1, "ll") } else { (0, "") };
+        if suffix > 0 && rest.get(suffix).is_none_or(|&b| !ident(b) && b != b'.') {
+            out.push_str(&hlsl[copied..end]);
+            out.push_str(new);
+            copied = end + suffix;
+        }
+        i = end + suffix;
+    }
+    out.push_str(&hlsl[copied..]);
+    out
 }
 
 /// naga declares samplers as entries of a 2048-wide sampler heap indexed through a per-group
@@ -222,4 +262,47 @@ fn rewrite_sampler_alias(line: &str) -> Option<String> {
         return None;
     }
     Some(format!("{ty} {name} : register(s{index});"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STORAGE: &str = "@group(0) @binding(0) var<storage, read_write> slots: array<atomic<u64>>;
+@compute @workgroup_size(1) fn main() { atomicMin(&slots[0], 1lu); }";
+    const WORKGROUP: &str = "@group(0) @binding(0) var<storage, read_write> out: array<u64>;
+var<workgroup> shared_min: atomic<i64>;
+@compute @workgroup_size(1) fn main() { atomicMin(&shared_min, 1li); out[0] = u64(atomicLoad(&shared_min)); }";
+    const PLAIN: &str = "@group(0) @binding(0) var<storage, read_write> out: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> wide: array<u64>;
+@compute @workgroup_size(1) fn main() { atomicMin(&out[0], 1u); wide[0] = 1lu << 40u; }";
+
+    #[test]
+    fn int64_atomics_raise_the_profile_to_6_6() {
+        for source in [STORAGE, WORKGROUP] {
+            let module = parse_wgsl(source).unwrap();
+            assert!(uses_int64_atomics(&module), "{source}");
+            assert_eq!(hlsl_profile(&module, "main").unwrap(), "cs_6_6");
+        }
+        // 32-bit atomics and plain 64-bit integers stay at 6.0.
+        let module = parse_wgsl(PLAIN).unwrap();
+        assert!(!uses_int64_atomics(&module));
+        assert_eq!(hlsl_profile(&module, "main").unwrap(), "cs_6_0");
+    }
+
+    #[test]
+    fn wide_literals_are_64_bit_for_dxc() {
+        assert_eq!(
+            wide_literals("x = 4294967296uL + 1L - (-9223372036854775807L - 1L); y = 1.5L + 2.0e20L + 1e20L; uint64_t _e12 = 3uL; z = 7u + int(5);"),
+            "x = 4294967296ull + 1ll - (-9223372036854775807ll - 1ll); y = 1.5L + 2.0e20L + 1e20L; uint64_t _e12 = 3ull; z = 7u + int(5);"
+        );
+        let (hlsl, _, _) = to_hlsl(&parse_wgsl(STORAGE.replace("1lu", "0x100000000lu").as_str()).unwrap(), "main").unwrap();
+        assert!(hlsl.contains("4294967296ull") && !hlsl.contains("uL"), "{hlsl}");
+    }
+
+    #[test]
+    fn int64_atomics_in_hlsl() {
+        let (hlsl, _, _) = to_hlsl(&parse_wgsl(STORAGE).unwrap(), "main").unwrap();
+        assert!(hlsl.contains("InterlockedMin64"), "{hlsl}");
+    }
 }

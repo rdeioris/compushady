@@ -132,6 +132,7 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | wgpu::Features::SHADER_F16
         | wgpu::Features::SHADER_INT64
+        | wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
         | wgpu::Features::POLYGON_MODE_LINE
         | wgpu::Features::DUAL_SOURCE_BLENDING
@@ -1361,6 +1362,29 @@ fn pair_blend_src(module: &mut naga::Module) {
 
 /// Parse a SPIR-V or WGSL blob into a naga module (typed buffers are rewritten after the
 /// formats of the buffers in `desc`).
+/// naga's HLSL writes 64-bit integer literals with the suffixes `uL` and `L`, which DXC reads
+/// as 32-bit: a literal beyond 32 bits silently loses its high word. compushady's own HLSL is
+/// fixed (`naga_compile::to_hlsl`), but wgpu over DX12 writes its own, so such modules are refused
+/// there.
+fn refuse_wide_literals(gpu: &Gpu, module: &naga::Module) -> Result<()> {
+    if gpu.adapter.get_info().backend != wgpu::Backend::Dx12 {
+        return Ok(());
+    }
+    let wide = |e: &naga::Expression| match *e {
+        naga::Expression::Literal(naga::Literal::U64(v)) if v > u32::MAX as u64 => Some(v.to_string()),
+        naga::Expression::Literal(naga::Literal::I64(v)) if i32::try_from(v).is_err() => Some(v.to_string()),
+        _ => None,
+    };
+    let functions = module.functions.iter().map(|(_, f)| f).chain(module.entry_points.iter().map(|e| &e.function));
+    let mut expressions = module.global_expressions.iter().chain(functions.flat_map(|f| f.expressions.iter()));
+    match expressions.find_map(|(_, e)| wide(e)) {
+        Some(value) => Err(Error::Unsupported(format!(
+            "the 64-bit literal {value} on wgpu over DX12 (wgpu's HLSL would truncate it to 32 bits); use the d3d12 backend, or compute the value at run time"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn parse_module(shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga::Module> {
     // (checked first: naga cannot read the descriptor heap SPIR-V of bindless shaders)
     if desc.bindless > 0 {
@@ -1589,6 +1613,7 @@ pub struct WgpuCompute {
 impl WgpuCompute {
     fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
         let mut module = parse_module(shader, desc)?;
+        refuse_wide_literals(&gpu, &module)?;
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut module, wgpu::ShaderStages::COMPUTE)], desc)?;
         let pipeline = gpu.checked_internal(|| {
             let sm = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Naga(Cow::Owned(module)) });
@@ -1726,6 +1751,8 @@ impl WgpuRasterizer {
 
         let mut vm = parse_module(vs, &desc.bindings)?;
         let mut pm = parse_module(ps, &desc.bindings)?;
+        refuse_wide_literals(&gpu, &vm)?;
+        refuse_wide_literals(&gpu, &pm)?;
         pair_blend_src(&mut pm);
         let (bindings, layout) =
             Bindings::new(gpu.clone(), &mut [(&mut vm, wgpu::ShaderStages::VERTEX), (&mut pm, wgpu::ShaderStages::FRAGMENT)], &desc.bindings)?;
@@ -1951,6 +1978,11 @@ impl DeviceImpl for WgpuDevice {
             // Both are requested at device creation (`wanted`); browsers lack the second (Q16).
             timestamps: self.adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             reusable_lists: true,
+            // Requested whenever the adapter has it (`wanted`). wgpu-hal sets it only on devices
+            // with group-shared 64-bit atomics too, so it gives both. Over DX12 it needs DXC; over
+            // Metal and in browsers it is never there.
+            int64_atomics: self.adapter.features().contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
+            int64_atomics_shared: self.adapter.features().contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
             ..Default::default()
         }
     }

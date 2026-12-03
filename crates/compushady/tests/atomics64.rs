@@ -35,6 +35,11 @@ fn no_dxc() -> bool {
 /// Run `shader` over `groups` thread groups with one UAV at u0 holding `init` (structured, 8-byte
 /// elements, or a byte-address buffer with `stride` 0), and return the UAV's contents.
 fn run(device: &Device, shader: &Shader, init: &[u64], stride: u32, groups: u32) -> Vec<u64> {
+    try_run(device, shader, init, stride, groups).unwrap_or_else(|e| panic!("{:?}: {e}", device.backend()))
+}
+
+/// `run`, returning the pipeline's error instead of panicking.
+fn try_run(device: &Device, shader: &Shader, init: &[u64], stride: u32, groups: u32) -> Result<Vec<u64>> {
     let size = (init.len() * 8) as u64;
     let bytes: Vec<u8> = init.iter().flat_map(|v| v.to_le_bytes()).collect();
     let up = device.create_buffer(BufferDesc { size, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
@@ -42,10 +47,22 @@ fn run(device: &Device, shader: &Shader, init: &[u64], stride: u32, groups: u32)
     let rb = device.create_buffer(BufferDesc { size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
     up.upload(&bytes, 0).unwrap();
     up.copy_to(&out, &CopyRegion::default()).unwrap();
-    let compute = device.create_compute(shader, ComputeDesc { uav: &[&out], ..Default::default() }).unwrap_or_else(|e| panic!("{:?}: {e}", device.backend()));
+    let compute = device.create_compute(shader, ComputeDesc { uav: &[&out], ..Default::default() })?;
     compute.dispatch(groups, 1, 1, &[]).unwrap();
     out.copy_to(&rb, &CopyRegion::default()).unwrap();
-    rb.readback(0, 0).unwrap().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    Ok(rb.readback(0, 0).unwrap().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+/// Whether `result` is wgpu over DX12 refusing a 64-bit literal beyond 32 bits, which wgpu's HLSL
+/// would truncate (the shaders below have one); says so.
+fn wide_literal_refused(device: &Device, result: &Result<Vec<u64>>) -> bool {
+    match result {
+        Err(Error::Unsupported(m)) if device.backend() == BackendKind::Wgpu && m.contains("64-bit literal") && m.contains("wgpu over DX12") => {
+            println!("skipped: {m}");
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Plain 64-bit integer arithmetic, without atomics: DXIL flagged INT64_OPS runs on D3D12 devices
@@ -269,7 +286,54 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index :
         *s = (*s).min(value_of(i));
     }
     for device in atomic_devices(true) {
-        assert_eq!(run(&device, &shader, &[0; 256], 8, 64), want, "{:?}", device.backend());
+        // 0xFFFFFFFFFFFFFFFF is refused on wgpu over DX12.
+        let result = try_run(&device, &shader, &[0; 256], 8, 64);
+        if wide_literal_refused(&device, &result) {
+            continue;
+        }
+        assert_eq!(result.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())), want, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// WGSL `atomicMin` and `atomicAdd` on `array<atomic<u64>>`: threads below 1,024 min
+/// `value_of(i)` into slot `i % 16`, as `min_over_many_threads`, and all 4,096 add
+/// 2^32 / 4096 + 1 into slot 16, as `add_carries_into_the_high_word`.
+#[test]
+fn wgsl_min_and_add() {
+    let shader = shaders::wgsl(
+        "@group(0) @binding(0) var<storage, read_write> slots: array<atomic<u64>>;
+fn value_of(i: u32) -> u64 {
+    var h = i * 2654435761u;
+    h ^= h >> 13u;
+    return (u64(h & 0xffffu) << 32u) | u64(i);
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < 1024u) {
+        atomicMin(&slots[id.x % 16u], value_of(id.x));
+    }
+    atomicAdd(&slots[16], 0x100000000lu / 4096lu + 1lu);
+}
+",
+        "main",
+    );
+    let mut want = expected(1024, 16, u64::MAX, u64::min);
+    want.push(0x1_0000_1000);
+    let mut init = vec![u64::MAX; 16];
+    init.push(0);
+    for device in atomic_devices(false) {
+        // WGSL reaches D3D12 as HLSL compiled by DXC.
+        if device.backend() == BackendKind::D3D12 && no_dxc() {
+            continue;
+        }
+        // naga leaves 0x100000000lu / 4096lu to run time: on D3D12 this checks that its HLSL keeps
+        // the literal 64-bit; wgpu over DX12 refuses it.
+        let result = try_run(&device, &shader, &init, 8, 64);
+        if wide_literal_refused(&device, &result) {
+            continue;
+        }
+        assert_eq!(result.unwrap_or_else(|e| panic!("{:?}: {e}", device.backend())), want, "{:?}", device.backend());
         clean(&device);
     }
 }
