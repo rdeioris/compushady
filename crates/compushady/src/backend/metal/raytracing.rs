@@ -7,8 +7,9 @@
 //!
 //! Builds are recorded in command lists. A BLAS is allocated at creation, sized for its
 //! description, and built by `build_blas`; a TLAS is allocated for its maximum instance count
-//! and every build writes its instances to a buffer of its own. Scratch memory is a region the
-//! list gives each build (`crate::scratch`). The BLASes a TLAS references (kept alive
+//! and every `build_tlas` writes its instances to a buffer of its own, while `build_tlas_from`
+//! builds from the persistent descriptor buffer of a `MetalTlasInstances`. Scratch memory is a
+//! region the list gives each build (`crate::scratch`). The BLASes a TLAS references (kept alive
 //! and made resident when it is bound) change when the list holding the build is submitted, in
 //! submission order; work recorded later in the same list already sees them.
 
@@ -24,7 +25,7 @@ use objc2_metal::*;
 use super::Gpu;
 use super::command_list::Residency;
 use super::resource::MetalResource;
-use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
+use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
 use crate::types::*;
 use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
@@ -195,13 +196,136 @@ fn tlas_descriptor(instances: &Buffer, count: usize, blases: &[Accel], flags: Ac
     desc.setInstanceDescriptorBuffer(Some(instances));
     unsafe {
         desc.setInstanceDescriptorBufferOffset(0);
-        desc.setInstanceDescriptorStride(std::mem::size_of::<MTLAccelerationStructureUserIDInstanceDescriptor>());
+        desc.setInstanceDescriptorStride(DESCRIPTOR_BYTES);
     }
     desc.setInstanceCount(count);
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(blases)));
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
     desc.setUsage(usage(flags));
     desc
+}
+
+/// The size of a UserID instance descriptor: 68 bytes, 4-byte aligned (spec
+/// 2026-12-03-gpu-tlas-transforms §5.4). The stride of the descriptor buffers and of
+/// `cs_tlas_transforms`.
+pub(super) const DESCRIPTOR_BYTES: usize = std::mem::size_of::<MTLAccelerationStructureUserIDInstanceDescriptor>();
+
+/// `instances` as UserID descriptors (column-major transforms). Each instance's BLAS is looked up
+/// in `blases` (appended to it and to `accels` when new): its place there is the descriptor's
+/// `accelerationStructureIndex`. `Error::Value` for a BLAS of another backend, `Unsupported` for a
+/// hit group offset over 255 (it shares the user ID with the instance id).
+fn descriptors(
+    instances: &[TlasInstanceImpl<'_>],
+    blases: &mut Vec<Arc<dyn ResourceImpl>>,
+    accels: &mut Vec<Accel>,
+) -> Result<Vec<MTLAccelerationStructureUserIDInstanceDescriptor>> {
+    let mut descs = Vec::with_capacity(instances.len());
+    for inst in instances {
+        let blas = inst
+            .blas
+            .as_any()
+            .downcast_ref::<MetalAccel>()
+            .filter(|b| b.tlas.is_none())
+            .ok_or_else(|| Error::Value("TLAS instances need a metal BLAS".into()))?;
+        if inst.hit_group > 0xff {
+            return Err(Error::Unsupported(format!("hit group offset {} on Metal (at most 255)", inst.hit_group)));
+        }
+        let index = match blases.iter().position(|b| Arc::ptr_eq(b, inst.blas)) {
+            Some(i) => i,
+            None => {
+                blases.push(inst.blas.clone());
+                accels.push(blas.accel.clone());
+                blases.len() - 1
+            }
+        };
+        let m = inst.transform;
+        let column = |j: usize| MTLPackedFloat3 { x: m[0][j], y: m[1][j], z: m[2][j] };
+        descs.push(MTLAccelerationStructureUserIDInstanceDescriptor {
+            transformationMatrix: MTLPackedFloat4x3 { columns: [column(0), column(1), column(2), column(3)] },
+            options: instance_options(inst.flags),
+            mask: inst.mask as u32,
+            intersectionFunctionTableOffset: 0,
+            accelerationStructureIndex: index as u32,
+            userID: (inst.id & 0x00ff_ffff) | (inst.hit_group << 24),
+        });
+    }
+    Ok(descs)
+}
+
+/// Native TLAS instances (spec 2026-12-03-gpu-tlas-transforms §5.4): a persistent shared buffer
+/// of `max` UserID descriptors, written by the CPU (`write`, `write_range`) and by
+/// `cs_tlas_transforms` (`write_tlas_transforms`), and the table of the BLASes their
+/// `accelerationStructureIndex` refers to. Builds from them are encoded when they are recorded,
+/// with the written count and the table as they are then (the core pins the generation), and
+/// read the descriptors when the GPU runs them, so they see the transforms written on the GPU
+/// before them. The buffer is tracked: Metal orders the encoders that write and read it.
+pub struct MetalTlasInstances {
+    buffer: Buffer,
+    table: Mutex<InstanceTable>,
+}
+
+/// What the CPU wrote last, besides the descriptors.
+#[derive(Default)]
+struct InstanceTable {
+    /// The written count: builds read descriptors `0..count`.
+    count: usize,
+    blases: Vec<Arc<dyn ResourceImpl>>,
+    accels: Vec<Accel>,
+}
+
+unsafe impl Send for MetalTlasInstances {}
+unsafe impl Sync for MetalTlasInstances {}
+unsafe impl Send for InstanceTable {}
+
+impl MetalTlasInstances {
+    pub fn new(gpu: &Gpu, max: u32) -> Result<Self> {
+        let buffer = gpu
+            .device
+            .newBufferWithLength_options(DESCRIPTOR_BYTES * max.max(1) as usize, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| Error::Backend("unable to create the TLAS instances buffer".into()))?;
+        debug_assert_eq!(buffer.hazardTrackingMode(), MTLHazardTrackingMode::Tracked);
+        Ok(Self { buffer, table: Mutex::new(InstanceTable::default()) })
+    }
+
+    /// The descriptor buffer (`cs_tlas_transforms` writes it).
+    pub(super) fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Copy `descs` to descriptors `first..` (inside the buffer: the core checked the range).
+    fn store(&self, first: usize, descs: &[MTLAccelerationStructureUserIDInstanceDescriptor]) {
+        // The core calls `write` only while no submitted list reads or writes the buffer.
+        let base = self.buffer.contents().as_ptr() as *mut MTLAccelerationStructureUserIDInstanceDescriptor;
+        unsafe { std::ptr::copy_nonoverlapping(descs.as_ptr(), base.add(first), descs.len()) };
+    }
+}
+
+impl TlasInstancesImpl for MetalTlasInstances {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn write(&self, instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        let mut table = InstanceTable::default();
+        let descs = descriptors(instances, &mut table.blases, &mut table.accels)?;
+        self.store(0, &descs);
+        table.count = descs.len();
+        *self.table.lock().unwrap_or_else(|e| e.into_inner()) = table;
+        Ok(())
+    }
+    fn write_range(&self, first: u32, instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        // The table only grows here: the instances outside the range keep their indexes.
+        let (mut blases, mut accels) = (table.blases.clone(), table.accels.clone());
+        let descs = descriptors(instances, &mut blases, &mut accels)?;
+        self.store(first as usize, &descs);
+        table.blases = blases;
+        table.accels = accels;
+        table.count = table.count.max(first as usize + descs.len());
+        Ok(())
+    }
+    fn encodes_at_record(&self) -> bool {
+        true
+    }
 }
 
 impl MetalAccel {
@@ -219,10 +343,9 @@ impl MetalAccel {
     pub fn new_tlas(gpu: Arc<Gpu>, desc: &TlasDesc) -> Result<Self> {
         let max_instances = desc.max_instances;
         // Build sizes depend on the instance count only; Metal wants an instance buffer anyway.
-        let stride = std::mem::size_of::<MTLAccelerationStructureUserIDInstanceDescriptor>();
         let instances = gpu
             .device
-            .newBufferWithLength_options(stride, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(DESCRIPTOR_BYTES, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| Error::Backend("unable to create the TLAS instance buffer".into()))?;
         let sizing = tlas_descriptor(&instances, max_instances.max(1) as usize, &[], desc.flags);
         let sizes = gpu.device.accelerationStructureSizesWithDescriptor(&sizing);
@@ -300,43 +423,14 @@ impl MetalAccel {
         if instances.len() as u32 > state.max_instances {
             return Err(Error::Value(format!("{} instances, the TLAS holds at most {}", instances.len(), state.max_instances)));
         }
+        drop(state);
         let mut blases: Vec<Arc<dyn ResourceImpl>> = Vec::new();
         let mut list: Vec<Accel> = Vec::new();
-        let mut descs = Vec::with_capacity(instances.len());
-        for inst in instances {
-            let blas = inst
-                .blas
-                .as_any()
-                .downcast_ref::<MetalAccel>()
-                .filter(|b| b.tlas.is_none())
-                .ok_or_else(|| Error::Value("TLAS instances need a metal BLAS".into()))?;
-            if inst.hit_group > 0xff {
-                return Err(Error::Unsupported(format!("hit group offset {} on Metal (at most 255)", inst.hit_group)));
-            }
-            let index = match blases.iter().position(|b| Arc::ptr_eq(b, inst.blas)) {
-                Some(i) => i,
-                None => {
-                    blases.push(inst.blas.clone());
-                    list.push(blas.accel.clone());
-                    blases.len() - 1
-                }
-            };
-            let m = inst.transform;
-            let column = |j: usize| MTLPackedFloat3 { x: m[0][j], y: m[1][j], z: m[2][j] };
-            descs.push(MTLAccelerationStructureUserIDInstanceDescriptor {
-                transformationMatrix: MTLPackedFloat4x3 { columns: [column(0), column(1), column(2), column(3)] },
-                options: instance_options(inst.flags),
-                mask: inst.mask as u32,
-                intersectionFunctionTableOffset: 0,
-                accelerationStructureIndex: index as u32,
-                userID: (inst.id & 0x00ff_ffff) | (inst.hit_group << 24),
-            });
-        }
-        let stride = std::mem::size_of::<MTLAccelerationStructureUserIDInstanceDescriptor>();
+        let descs = descriptors(instances, &mut blases, &mut list)?;
         let upload = self
             .gpu
             .device
-            .newBufferWithLength_options(stride * descs.len().max(1), MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(DESCRIPTOR_BYTES * descs.len().max(1), MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| Error::Backend("unable to create the TLAS instance buffer".into()))?;
         let ptr = upload.contents().as_ptr() as *mut MTLAccelerationStructureUserIDInstanceDescriptor;
         unsafe { std::ptr::copy_nonoverlapping(descs.as_ptr(), ptr, descs.len()) };
@@ -346,6 +440,30 @@ impl MetalAccel {
         let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*upload);
         residency.keep.push(r.retain());
         Ok(PendingTlas { state: shared.clone(), blases, resident: list })
+    }
+
+    /// Record a rebuild (or in-place refit) of this TLAS from the descriptor buffer of
+    /// `instances`, with the count and BLAS table written so far (the core refuses a submit
+    /// after another CPU write), and its scratch memory at `offset` of `scratch`. The build
+    /// reads the descriptors when the GPU runs it, after the transform writes recorded or
+    /// submitted before it. The BLASes to hand to the TLAS at submit are returned.
+    pub(crate) fn record_build_tlas_from(
+        &self,
+        enc: &ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>,
+        instances: &MetalTlasInstances,
+        residency: &mut Residency<'_>,
+        scratch: &Buffer,
+        offset: usize,
+        mode: BuildMode,
+    ) -> Result<PendingTlas> {
+        let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
+        let table = instances.table.lock().unwrap_or_else(|e| e.into_inner());
+        let desc = tlas_descriptor(&instances.buffer, table.count, &table.accels, self.flags);
+        self.check_sizes(&desc, mode, "TLAS")?;
+        self.encode(enc, &desc, scratch, offset, mode);
+        let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*instances.buffer);
+        residency.keep.push(r.retain());
+        Ok(PendingTlas { state: shared.clone(), blases: table.blases.clone(), resident: table.accels.clone() })
     }
 
     pub(super) fn is_tlas(&self) -> bool {

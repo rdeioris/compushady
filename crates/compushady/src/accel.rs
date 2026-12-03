@@ -742,20 +742,14 @@ fn instance_records<'a>(instances: impl Iterator<Item = (&'a Blas, InstanceFlags
     instances.map(|(b, f)| (Arc::downgrade(&b.state), f)).collect()
 }
 
-/// One instance as [`TlasInstances::write`] stored it (it holds its BLAS).
+/// What the core keeps of an instance [`TlasInstances::write`] stored: its BLAS (held alive),
+/// and with its flags what an update must repeat. The backends hold the rest.
 pub(crate) struct StoredInstance {
     pub(crate) blas: Blas,
-    pub(crate) transform: [[f32; 4]; 3],
-    pub(crate) id: u32,
-    pub(crate) mask: u8,
-    pub(crate) hit_group: u32,
     pub(crate) flags: InstanceFlags,
-}
-
-impl StoredInstance {
-    pub(crate) fn instance(&self) -> TlasInstance<'_> {
-        TlasInstance { blas: &self.blas, transform: self.transform, id: self.id, mask: self.mask, hit_group: self.hit_group, flags: self.flags }
-    }
+    /// Read by the unit tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) id: u32,
 }
 
 /// What the last [`TlasInstances::write`] stored.
@@ -794,8 +788,9 @@ impl InstancesShared {
 /// instances without being recorded again.
 ///
 /// - `write` stores the instances in the backend's native layout (D3D12
-///   `D3D12_RAYTRACING_INSTANCE_DESC`, Vulkan `VkAccelerationStructureInstanceKHR`), and keeps
-///   their BLASes alive until the next `write`.
+///   `D3D12_RAYTRACING_INSTANCE_DESC`, Vulkan `VkAccelerationStructureInstanceKHR`, Metal
+///   `MTLAccelerationStructureUserIDInstanceDescriptor`), and keeps their BLASes alive until the
+///   next `write`. On Metal a hit group offset over 255 is `Error::Unsupported` there.
 /// - D3D12 and Vulkan fix a build's instance count when it is recorded, so a build from instances
 ///   always builds `max_instances` of them; `write` makes the unused ones inactive (no BLAS,
 ///   mask 0). Size `max_instances` close to the real count: inactive instances still cost
@@ -817,8 +812,7 @@ impl InstancesShared {
 ///   recording a one-shot list that reads them.
 #[derive(Clone)]
 pub struct TlasInstances {
-    /// `None`: the backend encodes builds when they are recorded (Metal), from `shared`.
-    pub(crate) inner: Option<Arc<dyn TlasInstancesImpl>>,
+    pub(crate) inner: Arc<dyn TlasInstancesImpl>,
     pub(crate) device: Device,
     pub(crate) max: u32,
     pub(crate) shared: Arc<InstancesShared>,
@@ -872,16 +866,14 @@ impl TlasInstances {
         if w.last_user.as_ref().is_some_and(|f| !f.is_done()) {
             return Err(Error::Value("the TLAS instances are in use by the GPU: wait for the fence of the last submission that reads or writes them, or write another TlasInstances".into()));
         }
-        if let Some(inner) = &self.inner {
-            self.device.observe(match first {
-                None => inner.write(&list),
-                Some(first) => inner.write_range(first, &list),
-            })?;
-        }
+        self.device.observe(match first {
+            None => self.inner.write(&list),
+            Some(first) => self.inner.write_range(first, &list),
+        })?;
         w.last_user = None;
         let stored = instances
             .iter()
-            .map(|i| StoredInstance { blas: i.blas.clone(), transform: i.transform, id: i.id, mask: i.mask, hit_group: i.hit_group, flags: i.flags });
+            .map(|i| StoredInstance { blas: i.blas.clone(), flags: i.flags, id: i.id });
         match first {
             None => w.instances = stored.collect(),
             Some(first) => {

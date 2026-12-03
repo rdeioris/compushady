@@ -31,6 +31,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use block2::RcBlock;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSRange, NSString};
@@ -38,7 +39,7 @@ use objc2_metal::*;
 
 use super::compute::{MetalBindingVersion, MetalCompute, MetalRayTracer};
 use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
-use super::raytracing::{Buffer, MetalAccel, PendingTlas};
+use super::raytracing::{Buffer, MetalAccel, MetalTlasInstances, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
 use super::{Committed, Gpu, MetalFence, command_buffer_error, keep_failure, no_seqs};
@@ -467,6 +468,10 @@ fn accel(r: &dyn ResourceImpl) -> Result<&MetalAccel> {
 }
 
 /// The identity of a resource (the tracker resolves views to their resource, as `args` is).
+fn native_instances(i: &dyn crate::backend::TlasInstancesImpl) -> Result<&MetalTlasInstances> {
+    i.as_any().downcast_ref::<MetalTlasInstances>().ok_or_else(|| Error::Value("Expected metal TLAS instances".into()))
+}
+
 fn address(r: &dyn ResourceImpl) -> usize {
     r as *const dyn ResourceImpl as *const () as usize
 }
@@ -830,10 +835,46 @@ impl MetalCommandList {
                 self.tlas_builds.push(pending);
                 Ok(())
             }
-            // The core records `BuildTlas` of the written instances instead (Metal creates no
-            // `TlasInstancesImpl`).
-            Op::BuildTlasFrom { .. } => Err(Error::Unsupported("TLAS builds from native instances on Metal".into())),
-            Op::WriteTlasTransforms { .. } => Err(Error::Unsupported("TLAS transforms from the GPU on Metal".into())),
+            Op::BuildTlasFrom { tlas, instances, mode } => {
+                let a = accel(tlas)?;
+                let n = native_instances(instances)?;
+                let (chunk, offset) = self.scratch_region(a.scratch_size(mode))?;
+                // BLASes, the TLAS and the descriptor buffer are tracked (see `WriteTlasTransforms`).
+                self.encoder_for(Kind::Accel, false)?;
+                let Some(Open { encoder: Encoder::Accel(e), .. }) = &self.open else { unreachable!() };
+                let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
+                let pending = a.record_build_tlas_from(e, n, &mut residency, &chunk, offset, mode)?;
+                self.tlas_builds.push(pending);
+                Ok(())
+            }
+            Op::WriteTlasTransforms { instances, src, offset, first, count } => {
+                let n = native_instances(instances)?;
+                let src_buffer = resource(src)?.buffer.clone().ok_or_else(|| Error::Value("the source of write_tlas_transforms must be a Buffer".into()))?;
+                let kernel = self.gpu.tlas_transforms()?;
+                // Ordering holds by construction (spec 2026-12-03-gpu-tlas-transforms §5.4): the
+                // descriptor buffer is an ordinary tracked buffer, so Metal orders this compute
+                // encoder after the acceleration structure encoders that read it before (in this
+                // command buffer and earlier ones) and before those that read it after. A placed
+                // (untracked) `src` is handled as compute dispatches handle one: the encoder
+                // waits for the device fence, or gets a memory barrier when it is reused. The M2
+                // Pro runs a command buffer's encoders one after the other, so neither the tests
+                // nor Metal's validation can show a mistake here: keep it right by construction.
+                let touches = is_untracked(src);
+                self.compute_op(touches, |enc, residency| {
+                    enc.setComputePipelineState(&kernel);
+                    let params = [first, count];
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(&src_buffer), offset as usize, 0);
+                        enc.setBuffer_offset_atIndex(Some(n.buffer()), 0, 1);
+                        enc.setBytes_length_atIndex(std::ptr::NonNull::from(&params).cast(), std::mem::size_of_val(&params), 2);
+                    }
+                    let groups = MTLSize { width: count.div_ceil(64) as usize, height: 1, depth: 1 };
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(groups, MTLSize { width: 64, height: 1, depth: 1 });
+                    let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**n.buffer());
+                    residency.keep.push(r.retain());
+                    Ok(())
+                })
+            }
             Op::BuildBlas { blas, geometry, mode } => {
                 let a = accel(blas)?;
                 let touches = geometry.iter().any(|g| match *g {

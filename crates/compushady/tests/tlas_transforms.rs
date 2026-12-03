@@ -128,27 +128,6 @@ fn write_range_moves_one() {
     }
 }
 
-/// Whether `device` writes TLAS transforms on the GPU. Until its task lands, Metal returns
-/// `Error::Unsupported` for the command: exactly that is a skip, anything else fails.
-fn transforms_supported(device: &Device) -> bool {
-    let instances = device.create_tlas_instances(1).unwrap();
-    let src = gpu_buffer(device, &bytes(&[0f32; 12]), 0);
-    let mut list = device.create_command_list().unwrap();
-    match list.write_tlas_transforms(&instances, &src, 0, 0, 1) {
-        Ok(()) => true,
-        Err(Error::Unsupported(m)) if matches!(device.backend(), BackendKind::Metal) => {
-            println!("skipped: {:?}: {m}", device.backend());
-            false
-        }
-        other => panic!("{:?}: write_tlas_transforms: {other:?}", device.backend()),
-    }
-}
-
-/// Devices with ray tracing, reusable lists and GPU-written transforms.
-fn transform_devices() -> Vec<Device> {
-    tlas_devices().into_iter().filter(transforms_supported).collect()
-}
-
 /// The 12 floats of the box moved to (`x`, `y`, 0), row-major.
 fn moved(x: f32, y: f32) -> [f32; 12] {
     [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0]
@@ -199,7 +178,7 @@ impl Three {
 /// Spec §7 tests 1 and 7: a transform copied from a buffer that an Upload buffer refills between
 /// submissions moves the hit, in a recorded list or in one-shot lists.
 fn gpu_move(one_shot: bool) {
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let s = Three::new(&device, &blas);
@@ -272,7 +251,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 /// misses some rays.
 #[test]
 fn gpu_and_cpu_layouts_agree() {
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         // Rotation times scale in the upper 3x3, the translation in the last column.
@@ -319,7 +298,7 @@ fn gpu_and_cpu_layouts_agree() {
 /// moves only id 11.
 #[test]
 fn partial_range() {
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let s = Three::new(&device, &blas);
@@ -339,7 +318,7 @@ fn partial_range() {
 /// native copies take turns).
 #[test]
 fn two_writes_in_one_list() {
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let s = Three::new(&device, &blas);
@@ -418,7 +397,7 @@ void main()
 #[test]
 fn compute_written_ticks() {
     const K: u32 = 4;
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
@@ -449,7 +428,12 @@ fn compute_written_ticks() {
         let got: Vec<f32> = words_of(&device, &out).into_iter().map(f32::from_le_bytes).collect();
         let want: Vec<f32> = (0..12).map(|t| 1.5 + t as f32).collect();
         assert_eq!(got, want, "{backend:?}: the 12 ticks");
-        assert_eq!(recorded.debug_submit_count(), 3, "{backend:?}");
+        if backend == BackendKind::Metal {
+            // Metal replays the log at every submission (reusable-lists §5.4).
+            assert_eq!(recorded.debug_replays(), 3, "{backend:?}");
+        } else {
+            assert_eq!(recorded.debug_submit_count(), 3, "{backend:?}");
+        }
         if backend == BackendKind::D3D12 {
             assert!(recorded.debug_replays() < 3, "{backend:?}: no submission ran natively");
         }
@@ -462,7 +446,7 @@ fn compute_written_ticks() {
 /// writes transforms is in flight.
 #[test]
 fn gpu_writes_persist_and_cpu_wins() {
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let s = Three::new(&device, &blas);
@@ -504,7 +488,7 @@ fn gpu_writes_persist_and_cpu_wins() {
 /// succeeds, and a valid write on the same list then moves the hit.
 #[test]
 fn transform_write_errors() {
-    for device in transform_devices() {
+    for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let s = Three::new(&device, &blas);

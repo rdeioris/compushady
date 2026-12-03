@@ -1617,9 +1617,9 @@ impl CommandList {
     ///
     /// D3D12 and Vulkan read the instances when the GPU runs the build; such a build is fenced
     /// like a heap operation (a full barrier before it, the list's states unknown after it), and
-    /// its submissions begin with a full barrier. Metal encodes the build now from the instances
-    /// written so far: a one-shot list is refused at submit if they were written since (see
-    /// [`TlasInstances`]).
+    /// its submissions begin with a full barrier. Metal encodes the build now, with the count and
+    /// BLASes written so far, and reads the transforms when the GPU runs it: a one-shot list is
+    /// refused at submit if the instances were written by the CPU since (see [`TlasInstances`]).
     pub fn build_tlas_from(&mut self, tlas: &Tlas, instances: &TlasInstances, mode: BuildMode) -> Result<()> {
         let result = self.build_tlas_from_now(tlas, instances, mode);
         self.logged(result, || LoggedOp::BuildTlasFrom { tlas: tlas.clone(), instances: instances.clone(), mode })
@@ -1642,30 +1642,27 @@ impl CommandList {
         let mut uses = Vec::new();
         // An update reads the TLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &tlas.resource.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
-        match instances.inner.as_ref().filter(|n| !n.encodes_at_record()) {
-            Some(native) => {
-                // The BLASes are known at submit only: fenced, as a heap operation is.
-                self.run(&uses, true, Op::BuildTlasFrom { tlas: tlas.resource.inner.as_ref(), instances: native.as_ref(), mode })?;
-                self.keep_instances(native);
-                self.accel.record_from(tlas, instances, mode, None);
+        let native = &instances.inner;
+        let op = Op::BuildTlasFrom { tlas: tlas.resource.inner.as_ref(), instances: native.as_ref(), mode };
+        if native.encodes_at_record() {
+            // Encoded now (Metal), with the count and BLASes written so far: checked at submit
+            // against the instances' generation. The BLASes are known now, so they are tracked.
+            let w = instances.shared.lock();
+            for i in &w.instances {
+                self.touch(&mut uses, &i.blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
             }
-            // No native instances (Metal, until it has its own) count as encoding at record.
-            None => {
-                // Encoded now (Metal): a build of the instances written so far, checked at submit
-                // against the instances' generation.
-                let w = instances.shared.lock();
-                let written: Vec<TlasInstance<'_>> = w.instances.iter().map(|i| i.instance()).collect();
-                for i in &written {
-                    self.touch(&mut uses, &i.blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
-                }
-                let list = tlas.instances_impl(&written)?;
-                let built = w.built(instances.max);
-                self.run(&uses, false, Op::BuildTlas { tlas: tlas.resource.inner.as_ref(), instances: &list, mode })?;
-                let generation = w.generation;
-                drop(written);
-                drop(w);
-                self.accel.record_from(tlas, instances, mode, Some((generation, built)));
-            }
+            let built = w.built(instances.max);
+            let generation = w.generation;
+            // Held while the backend encodes, so it encodes what `generation` wrote.
+            self.run(&uses, false, op)?;
+            drop(w);
+            self.keep_instances(native);
+            self.accel.record_from(tlas, instances, mode, Some((generation, built)));
+        } else {
+            // The BLASes are known at submit only: fenced, as a heap operation is.
+            self.run(&uses, true, op)?;
+            self.keep_instances(native);
+            self.accel.record_from(tlas, instances, mode, None);
         }
         Ok(())
     }
@@ -1694,7 +1691,9 @@ impl CommandList {
     /// - **Hazards:** `src` is tracked as read by a copy, so a dispatch that writes it before
     ///   gets the usual barrier. On D3D12 and Vulkan the command is fenced, as a build from
     ///   instances is: a full barrier before it, the list's states unknown after it, and its
-    ///   submissions begin with a full barrier.
+    ///   submissions begin with a full barrier. On Metal it is a compute dispatch that converts
+    ///   the transforms to column-major, and Metal orders it against the builds (the instances'
+    ///   buffer is hazard-tracked).
     /// - **The CPU:** [`TlasInstances::write`] is refused while a submission holding this
     ///   command is in flight.
     /// - **No checks on the data:** NaN, infinities or degenerate matrices reach the native build
@@ -1703,8 +1702,8 @@ impl CommandList {
     /// `Error::Value` (the list stays usable) inside a render pass, for objects of another
     /// device, a source that is not a buffer or is a Readback buffer, an `offset` that is not a
     /// multiple of 4, a range past the end of `src` or past `instances.max_instances()`.
-    /// `count == 0` records nothing. `Error::Unsupported` without ray tracing, and on backends
-    /// that don't write transforms on the GPU yet.
+    /// `count == 0` records nothing. `Error::Unsupported` without ray tracing (D3D12, Vulkan and
+    /// Metal have it; wgpu doesn't).
     pub fn write_tlas_transforms(&mut self, instances: &TlasInstances, src: &Buffer, offset: u64, first: u32, count: u32) -> Result<()> {
         let result = self.write_tlas_transforms_now(instances, src, offset, first, count);
         self.logged(result, || LoggedOp::WriteTlasTransforms { instances: instances.clone(), src: src.clone(), offset, first, count })
@@ -1735,9 +1734,7 @@ impl CommandList {
         if first as u64 + count as u64 > instances.max as u64 {
             return Err(Error::Value(format!("instances {first}..{}, the TlasInstances holds at most {}", first as u64 + count as u64, instances.max)));
         }
-        let Some(native) = &instances.inner else {
-            return Err(Error::Unsupported(format!("TLAS transforms from the GPU on the {} backend", self.device.backend().name())));
-        };
+        let native = &instances.inner;
         if count == 0 {
             return Ok(());
         }
@@ -2173,8 +2170,8 @@ mod tests {
             let info = ResourceInfo { texture: None, buffer: None, size: 256, heap_size: 256, row_pitch: 0, heap_type: HeapType::Default };
             Ok(Arc::new(FakeResource(info)))
         }
-        fn create_tlas_instances(&self, _max: u32) -> Result<Option<Arc<dyn crate::backend::TlasInstancesImpl>>> {
-            Ok(Some(Arc::new(FakeInstances(self.log.clone()))))
+        fn create_tlas_instances(&self, _max: u32) -> Result<Arc<dyn crate::backend::TlasInstancesImpl>> {
+            Ok(Arc::new(FakeInstances(self.log.clone())))
         }
         fn limits(&self) -> crate::Limits {
             if let Some(l) = self.log.lock().unwrap().limits {

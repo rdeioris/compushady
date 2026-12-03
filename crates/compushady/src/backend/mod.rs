@@ -170,9 +170,8 @@ pub trait DeviceImpl: Send + Sync {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
     /// Room for `max` TLAS instances in the native layout, read by `Op::BuildTlasFrom` when the
-    /// GPU runs the build. `None`: the backend encodes builds when they are recorded (Metal), and
-    /// the core records an `Op::BuildTlas` of the written instances instead.
-    fn create_tlas_instances(&self, _max: u32) -> Result<Option<Arc<dyn TlasInstancesImpl>>> {
+    /// GPU runs the build (Metal encodes the build when it is recorded: `encodes_at_record`).
+    fn create_tlas_instances(&self, _max: u32) -> Result<Arc<dyn TlasInstancesImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
     /// # Safety

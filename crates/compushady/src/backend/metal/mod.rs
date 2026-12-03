@@ -242,6 +242,8 @@ pub(crate) struct Gpu {
     pub patch_pool: Mutex<crate::scratch::Pool<raytracing::Buffer, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>>,
     /// The patch kernel, by threadgroup size (Q10: one entry in practice).
     rays_patch: Mutex<HashMap<[usize; 3], Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+    /// `write_tlas_transforms`' kernel (compiled on first use).
+    tlas_transforms: Mutex<Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
     /// The first command buffer failure, also of command buffers nobody waits on (review M-6).
     pub lost: Mutex<Option<String>>,
     /// The timestamp counter set, when the device samples at stage boundaries.
@@ -349,6 +351,20 @@ impl Gpu {
         let function = library.newFunctionWithName(&objc2_foundation::NSString::from_str("cs_rays_patch")).ok_or_else(|| Error::Backend("dispatch_rays_indirect patch kernel: no cs_rays_patch".into()))?;
         let pipeline = self.device.newComputePipelineStateWithFunction_error(&function).map_err(|e| Error::Backend(format!("dispatch_rays_indirect patch kernel: {}", e.localizedDescription())))?;
         cache.insert(threads, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    /// `write_tlas_transforms`' kernel, `cs_tlas_transforms` (compiled on first use).
+    pub(crate) fn tlas_transforms(&self) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
+        let mut cache = self.tlas_transforms.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = &*cache {
+            return Ok(p.clone());
+        }
+        let source = objc2_foundation::NSString::from_str(TLAS_TRANSFORMS_MSL);
+        let library = self.device.newLibraryWithSource_options_error(&source, None).map_err(|e| Error::Backend(format!("write_tlas_transforms kernel: {}", e.localizedDescription())))?;
+        let function = library.newFunctionWithName(&objc2_foundation::NSString::from_str("cs_tlas_transforms")).ok_or_else(|| Error::Backend("write_tlas_transforms kernel: no cs_tlas_transforms".into()))?;
+        let pipeline = self.device.newComputePipelineStateWithFunction_error(&function).map_err(|e| Error::Backend(format!("write_tlas_transforms kernel: {}", e.localizedDescription())))?;
+        *cache = Some(pipeline.clone());
         Ok(pipeline)
     }
 
@@ -605,6 +621,7 @@ impl MetalDevice {
             scratch_pool: Mutex::new(crate::scratch::Pool::new()),
             patch_pool: Mutex::new(crate::scratch::Pool::new()),
             rays_patch: Mutex::new(HashMap::new()),
+            tlas_transforms: Mutex::new(None),
             lost: Mutex::new(None),
             timestamp_set,
             correlation,
@@ -770,12 +787,11 @@ impl DeviceImpl for MetalDevice {
         }
         Ok(Arc::new(raytracing::MetalAccel::new_tlas(self.gpu.clone(), desc)?))
     }
-    fn create_tlas_instances(&self, _max: u32) -> Result<Option<Arc<dyn super::TlasInstancesImpl>>> {
+    fn create_tlas_instances(&self, max: u32) -> Result<Arc<dyn super::TlasInstancesImpl>> {
         if !self.gpu.device.supportsRaytracing() {
             return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
         }
-        // Metal encodes builds when they are recorded: the core keeps the instances.
-        Ok(None)
+        Ok(Arc::new(raytracing::MetalTlasInstances::new(&self.gpu, max)?))
     }
     unsafe fn create_swapchain(
         &self,
@@ -789,6 +805,27 @@ impl DeviceImpl for MetalDevice {
         Ok(Box::new(command_list::MetalCommandList::new(self.gpu.clone())?))
     }
 }
+
+/// `write_tlas_transforms` on Metal (spec 2026-12-03-gpu-tlas-transforms §5.4): thread `i` reads
+/// the row-major 3x4 transform `i` of `src` (bound at the user's offset) and writes it, as four
+/// packed columns, over the transform of descriptor `first + i` (`Desc` is
+/// `MTLAccelerationStructureUserIDInstanceDescriptor`: 68 bytes). The rest of the descriptor is
+/// left as it is.
+const TLAS_TRANSFORMS_MSL: &str = "#include <metal_stdlib>
+using namespace metal;
+struct Desc { packed_float3 columns[4]; uint options, mask, intersectionFunctionTableOffset, accelerationStructureIndex, userID; };
+struct Params { uint first; uint count; };
+kernel void cs_tlas_transforms(device const float* src [[buffer(0)]], device Desc* descs [[buffer(1)]],
+                               constant Params& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.count) return;
+    device const float* m = src + 12 * i;
+    device Desc& d = descs[p.first + i];
+    d.columns[0] = packed_float3(m[0], m[4], m[8]);
+    d.columns[1] = packed_float3(m[1], m[5], m[9]);
+    d.columns[2] = packed_float3(m[2], m[6], m[10]);
+    d.columns[3] = packed_float3(m[3], m[7], m[11]);
+}
+";
 
 /// dispatch_rays_indirect's patch kernel (spec 2026-12-02 §4.3) for an emulated RayTracer of
 /// `threads` per threadgroup: from the user's 3 x u32, the `b1023` constants (bytes 0..16 of the
@@ -809,6 +846,13 @@ fn rays_patch_source([tx, ty, tz]: [usize; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_descriptors_are_68_bytes() {
+        // The stride of the descriptor buffers and of `TLAS_TRANSFORMS_MSL`'s `Desc`.
+        assert_eq!(raytracing::DESCRIPTOR_BYTES, 68);
+        assert!(TLAS_TRANSFORMS_MSL.contains("struct Desc { packed_float3 columns[4]; uint options, mask, intersectionFunctionTableOffset, accelerationStructureIndex, userID; };"));
+    }
 
     #[test]
     fn rays_patch_divides_by_the_threadgroup_size() {
