@@ -33,8 +33,9 @@ void main()
 }
 "#;
 
+/// `FMT` is the texel format's SPIR-V name: MoltenVK writes no texel buffer of unknown format.
 const TYPED: &str = r#"
-RWBuffer<uint> data : register(u0);
+[[vk::image_format("FMT")]] RWBuffer<uint> data : register(u0);
 [numthreads(1, 1, 1)]
 void main()
 {
@@ -148,10 +149,9 @@ fn typed_views_at_the_limit() {
     }
     for device in devices() {
         let l = device.limits();
-        // R32_UINT, which the drivers write through an unformatted RWBuffer (MoltenVK
-        // has no STORAGE_WRITE_WITHOUT_FORMAT for R8_UINT); R8_UINT on Metal, whose 2^28 texels
-        // then stay a small dense buffer.
-        let format = if device.backend() == BackendKind::Metal { Format::R8_UINT } else { Format::R32_UINT };
+        // R8_UINT on Metal, whose 2^28 texels then stay a small dense buffer; R32_UINT
+        // elsewhere (sparse, or small enough).
+        let (format, fmt) = if device.backend() == BackendKind::Metal { (Format::R8_UINT, "r8ui") } else { (Format::R32_UINT, "r32ui") };
         let px = format.pixel_size().unwrap() as u64;
         let texels = (l.max_texel_buffer_elements as u64).min(l.max_structured_buffer_range / px);
         let limit = if texels == l.max_texel_buffer_elements as u64 { "max_texel_buffer_elements" } else { "max_structured_buffer_range" };
@@ -159,7 +159,7 @@ fn typed_views_at_the_limit() {
             println!("skipped: {:?}: no {format:?} storage", device.backend());
             continue;
         }
-        under_and_over(&device, "typed", TYPED, texels * px, 0, Some(format), px, limit, &[0xA1, 0, 0, 0][..px as usize]);
+        under_and_over(&device, "typed", &TYPED.replace("FMT", fmt), texels * px, 0, Some(format), px, limit, &[0xA1, 0, 0, 0][..px as usize]);
         clean(&device);
     }
 }
