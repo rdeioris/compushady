@@ -148,15 +148,18 @@ fn typed_views_at_the_limit() {
     }
     for device in devices() {
         let l = device.limits();
-        // R8_UINT: the texel count is the byte count, so the dense buffers stay small.
-        let texels = (l.max_texel_buffer_elements as u64).min(l.max_structured_buffer_range);
+        // R32_UINT, which the drivers write through an unformatted RWBuffer (MoltenVK
+        // has no STORAGE_WRITE_WITHOUT_FORMAT for R8_UINT); R8_UINT on Metal, whose 2^28 texels
+        // then stay a small dense buffer.
+        let format = if device.backend() == BackendKind::Metal { Format::R8_UINT } else { Format::R32_UINT };
+        let px = format.pixel_size().unwrap() as u64;
+        let texels = (l.max_texel_buffer_elements as u64).min(l.max_structured_buffer_range / px);
         let limit = if texels == l.max_texel_buffer_elements as u64 { "max_texel_buffer_elements" } else { "max_structured_buffer_range" };
-        let caps = device.format_caps(Format::R8_UINT);
-        if !caps.storage {
-            println!("skipped: {:?}: no R8_UINT storage", device.backend());
+        if !device.format_caps(format).storage {
+            println!("skipped: {:?}: no {format:?} storage", device.backend());
             continue;
         }
-        under_and_over(&device, "typed", TYPED, texels, 0, Some(Format::R8_UINT), 1, limit, &[0xA1]);
+        under_and_over(&device, "typed", TYPED, texels * px, 0, Some(format), px, limit, &[0xA1, 0, 0, 0][..px as usize]);
         clean(&device);
     }
 }
