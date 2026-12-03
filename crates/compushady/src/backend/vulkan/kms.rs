@@ -474,6 +474,9 @@ impl KmsSwapchain {
 
 fn barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) -> vk::ImageMemoryBarrier<'static> {
     vk::ImageMemoryBarrier::default()
+        // No ownership transfer: images used on several queue families are CONCURRENT.
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .old_layout(from)
         .new_layout(to)

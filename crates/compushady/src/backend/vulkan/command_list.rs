@@ -158,7 +158,7 @@ pub(crate) struct VulkanRecorded {
 }
 
 impl RecordedImpl for VulkanRecorded {
-    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         let list = self.list.as_ref().ok_or_else(|| Error::Backend("recorded list already dropped".into()))?;
         let logical = &self.logical;
         // As `VulkanCommandList::submit`: the list's trailing host barrier does not order later
@@ -169,14 +169,14 @@ impl RecordedImpl for VulkanRecorded {
             if full {
                 unsafe { super::full_barrier(d, cmd) };
             }
-            prefix_result = record_barriers(logical, cmd, fixups);
+            prefix_result = record_barriers(logical, self.queue, cmd, fixups);
         };
         // The end marker is in the body; the slot is claimed again by every submission.
         let number = match (&logical.markers, self.marker_ticket) {
             (Some(m), Some(ticket)) => m.claim(ticket, self.list_id, |v| !logical.value_done(self.queue, v)),
             _ => 0,
         };
-        let value = match logical.submit_body(self.queue, list.cmd, if needs_prefix { Some(&mut prefix) } else { None }) {
+        let value = match logical.submit_body(self.queue, list.cmd, if needs_prefix { Some(&mut prefix) } else { None }, waits) {
             Ok(value) => value,
             Err(e) => {
                 if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
@@ -317,11 +317,33 @@ enum VkBarrier {
     Image(vk::ImageMemoryBarrier<'static>),
 }
 
-fn vk_barrier(logical: &Logical, b: &BarrierImpl<'_>) -> (vk::PipelineStageFlags, vk::PipelineStageFlags, VkBarrier) {
-    let (src_stage, src_access) = vk_stage_access(logical, b.before);
+/// `stage` masked to `supported`, the stages of the queue's family (spec
+/// 2026-12-02-async-queues §6.2); ALL_COMMANDS when that empties it. When masking drops stages,
+/// the access becomes MEMORY_READ | MEMORY_WRITE, which every stage supports.
+fn masked(supported: vk::PipelineStageFlags, (stage, access): (vk::PipelineStageFlags, vk::AccessFlags)) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    let kept = stage & supported;
+    if kept == stage {
+        return (stage, access);
+    }
+    let memory = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+    if kept.is_empty() { (vk::PipelineStageFlags::ALL_COMMANDS, memory) } else { (kept, memory) }
+}
+
+/// The barrier `b` on physical queue `queue` (spec 2026-12-02-async-queues §6.2). A `before`
+/// another queue left (a fix-up whose holder is another queue) ran there: the core's semaphore
+/// wait at ALL_COMMANDS orders it and makes its writes visible, so its stages are dropped and
+/// the source becomes ALL_COMMANDS (this queue's own earlier work). Both sides are masked to
+/// the family's stages.
+fn vk_barrier(logical: &Logical, queue: QueueIndex, b: &BarrierImpl<'_>) -> (vk::PipelineStageFlags, vk::PipelineStageFlags, VkBarrier) {
+    let supported = logical.queue(queue).stages;
+    let (src_stage, src_access) = if b.holder != queue {
+        (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::MEMORY_WRITE)
+    } else {
+        masked(supported, vk_stage_access(logical, b.before))
+    };
     // A widening of the same access already reaches `before.stages`: only the new stages.
     let after = if !b.hazard() && b.before.access == b.after.access { State { stages: b.after.stages.minus(b.before.stages), ..b.after } } else { b.after };
-    let (dst_stage, dst_access) = vk_stage_access(logical, after);
+    let (dst_stage, dst_access) = masked(supported, vk_stage_access(logical, after));
     let image = match b.resource.as_any().downcast_ref::<VulkanResource>() {
         Some(r) => r.image(),
         None => None,
@@ -369,13 +391,14 @@ fn range_eq(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> boo
 /// Record the hazards and widenings among `barriers`, one `vkCmdPipelineBarrier` per stage
 /// pair (images stay in GENERAL; state changes alone need nothing). Returns how many barriers
 /// were emitted.
-fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[BarrierImpl<'_>]) -> Result<usize> {
+/// On physical queue `queue`, whose family's stages they are masked to.
+fn record_barriers(logical: &Logical, queue: QueueIndex, cmd: vk::CommandBuffer, barriers: &[BarrierImpl<'_>]) -> Result<usize> {
     let d = &logical.device;
     let relevant = barriers.iter().filter(|b| b.hazard() || b.widens());
     // The common case, one barrier (an operation after another on the same resource): no
     // grouping.
     if let (Some(b), None) = (relevant.clone().next(), relevant.clone().nth(1)) {
-        let (src, dst, barrier) = vk_barrier(logical, b);
+        let (src, dst, barrier) = vk_barrier(logical, queue, b);
         unsafe {
             match &barrier {
                 VkBarrier::Memory(m) => d.cmd_pipeline_barrier(cmd, src, dst, vk::DependencyFlags::empty(), std::slice::from_ref(m), &[], &[]),
@@ -388,7 +411,7 @@ fn record_barriers(logical: &Logical, cmd: vk::CommandBuffer, barriers: &[Barrie
     let mut groups: Vec<Group> = Vec::new();
     let mut emitted = 0;
     for b in relevant {
-        let (src_stage, dst_stage, barrier) = vk_barrier(logical, b);
+        let (src_stage, dst_stage, barrier) = vk_barrier(logical, queue, b);
         let index = match groups.iter().position(|g| g.0 == src_stage && g.1 == dst_stage) {
             Some(i) => i,
             None => {
@@ -451,7 +474,7 @@ impl CommandListImpl for VulkanCommandList {
             self.flush_builds()?;
         }
         let cmd = self.cmd()?;
-        self.barriers_emitted += record_barriers(&self.logical, cmd, barriers)?;
+        self.barriers_emitted += record_barriers(&self.logical, self.queue, cmd, barriers)?;
         Ok(())
     }
 
@@ -578,17 +601,18 @@ impl CommandListImpl for VulkanCommandList {
         Ok(())
     }
 
-    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         self.flush_builds()?;
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let logical = self.logical.clone();
+        let queue = self.queue;
         let needs_prefix = full || fixups.iter().any(|b| b.hazard() || b.widens());
         let mut prefix_result = Ok(0);
         let mut prefix = |d: &ash::Device, cmd: vk::CommandBuffer| {
             if full {
                 unsafe { super::full_barrier(d, cmd) };
             }
-            prefix_result = record_barriers(&logical, cmd, fixups);
+            prefix_result = record_barriers(&logical, queue, cmd, fixups);
         };
         // The scratch leaves the list here: free once the timeline reaches the submission's value.
         // A failed `vkQueueSubmit` (device lost) may leave work running and gives no value to
@@ -598,7 +622,7 @@ impl CommandListImpl for VulkanCommandList {
             (Some(m), Some(ticket)) => unsafe { m.end(list.cmd, ticket, self.list_id) },
             _ => 0,
         };
-        let value = match logical.submit_list(self.queue, list, if needs_prefix { Some(&mut prefix) } else { None }) {
+        let value = match logical.submit_list(self.queue, list, if needs_prefix { Some(&mut prefix) } else { None }, waits) {
             Ok(value) => value,
             Err(e) => {
                 if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {

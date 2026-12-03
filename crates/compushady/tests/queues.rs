@@ -616,3 +616,17 @@ fn copies_in_one_list_stay_in_order() {
         clean(&device);
     }
 }
+
+/// Each device says which queues it runs concurrently (the logs show them per machine), and a
+/// copy queue that writes timestamps needs a device that does.
+#[test]
+fn capabilities_name_the_queues() {
+    for device in devices() {
+        let caps = device.capabilities();
+        println!("{:?} {}: async_compute {} copy_queue {} copy_timestamps {}", device.backend(), device.info().name, caps.async_compute, caps.copy_queue, caps.copy_timestamps);
+        assert!(!caps.copy_timestamps || caps.timestamps, "{:?}: copy timestamps without timestamps", device.backend());
+        for kind in [QueueKind::Main, QueueKind::Compute, QueueKind::Copy] {
+            assert_eq!(device.queue(kind).kind(), kind);
+        }
+    }
+}

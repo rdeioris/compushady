@@ -31,10 +31,8 @@ unsafe impl Sync for RawBuffer {}
 impl RawBuffer {
     pub fn new(logical: &Arc<Logical>, size: u64, usage: vk::BufferUsageFlags, host_visible: bool) -> Result<Self> {
         let d = &logical.device;
-        let info = vk::BufferCreateInfo::default()
-            .size(size.max(256))
-            .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
+        let info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent()).size(size.max(256)).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
         let buffer = unsafe { d.create_buffer(&info, None) }.map_err(vkerr)?;
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
         let index = logical.memory_type(req.memory_type_bits, if host_visible { HeapType::Upload } else { HeapType::Default })?;

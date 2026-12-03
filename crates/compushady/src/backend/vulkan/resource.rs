@@ -77,10 +77,12 @@ impl VulkanHeap {
     pub fn new(logical: Arc<Logical>, heap_type: HeapType, size: u64) -> Result<Self> {
         // Some drivers need more memory than a buffer's size (v3dv: +256 bytes): allocate what a
         // buffer spanning the whole heap requires, so a heap of N bytes holds an N-byte buffer.
-        let probe = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let probe = super::sharing(
+            vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER),
+            logical.concurrent(),
+        );
         let allocated = match unsafe { logical.device.create_buffer(&probe, None) } {
             Ok(buffer) => {
                 let req = unsafe { logical.device.get_buffer_memory_requirements(buffer) };
@@ -193,9 +195,9 @@ impl VulkanResource {
             Some(f) => Some(vk_format(f).ok_or_else(|| Error::Buffer("invalid pixel format".into()))?),
             None => None,
         };
-        let mut info = vk::BufferCreateInfo::default()
+        // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
+        let mut info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent())
             .size(desc.size)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .usage(
                 vk::BufferUsageFlags::TRANSFER_DST
                     | vk::BufferUsageFlags::TRANSFER_SRC
@@ -358,7 +360,8 @@ impl VulkanResource {
         if !supported {
             return Err(Error::Unsupported(format!("{} textures ({image_type:?}, {usage:?}) on this device", desc.format.name().unwrap_or("?"))));
         }
-        let info = vk::ImageCreateInfo::default()
+        // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
+        let info = super::sharing(vk::ImageCreateInfo::default(), logical.concurrent())
             .image_type(image_type)
             .format(format)
             .extent(extent)
@@ -367,7 +370,6 @@ impl VulkanResource {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .flags(flags);
         let err = |m: String| texture_error(desc.dimension, m);
@@ -459,6 +461,9 @@ impl VulkanResource {
             return Err(Error::Value("only textures are initialized".into()));
         };
         let barrier = vk::ImageMemoryBarrier::default()
+            // No ownership transfer: images used on several queue families are CONCURRENT.
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(*image)
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::GENERAL)
@@ -672,6 +677,9 @@ fn layers(format: vk::Format, slice: u32, mip: u32, plane: crate::Plane) -> vk::
 #[allow(clippy::too_many_arguments)]
 fn transition(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, format: vk::Format, slice: u32, mip: u32, from: vk::ImageLayout, to: vk::ImageLayout) {
     let barrier = vk::ImageMemoryBarrier::default()
+        // No ownership transfer: images used on several queue families are CONCURRENT.
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .old_layout(from)
         .new_layout(to)
@@ -909,7 +917,7 @@ impl ResourceImpl for VulkanResource {
         let d = &self.logical.device;
         let main = self.logical.main();
         let fence = main.fence;
-        let _cmd = self.logical.cmd.lock().unwrap();
+        let _cmd = main.cmd.lock().unwrap();
         unsafe {
             match self.kind {
                 Kind::Buffer { buffer, .. } => {

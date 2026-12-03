@@ -277,6 +277,15 @@ pub(crate) struct ListPool {
 pub(crate) struct Queue {
     pub queue: vk::Queue,
     pub family: u32,
+    /// The pipeline stages the family supports (spec 2026-12-02-async-queues §6.2: from its
+    /// queue flags, Vulkan has no query), which barriers on this queue are masked to.
+    pub stages: vk::PipelineStageFlags,
+    /// The family's command pool of synchronous paths and recorded-list prefixes.
+    pool: vk::CommandPool,
+    /// The command buffer of synchronous paths (from `pool`); its mutex also guards `pool` and
+    /// the queue (external synchronization), so every submission to the queue takes it. Lock
+    /// order (spec §4.9): the core's device state, then a queue's mutex, then `inflight`.
+    pub cmd: Mutex<vk::CommandBuffer>,
     /// The fence of synchronous submissions (devices without timeline semaphores).
     pub fence: vk::Fence,
     /// Timeline semaphore of asynchronous submissions (`None`: device without timeline
@@ -299,19 +308,203 @@ impl Queue {
     }
 }
 
+/// One queue family as the queue selection sees it (spec 2026-12-02-async-queues §6.2).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FamilyInfo {
+    pub flags: vk::QueueFlags,
+    pub count: u32,
+    /// `minImageTransferGranularity`.
+    pub granularity: (u32, u32, u32),
+}
+
+impl FamilyInfo {
+    fn of(p: &vk::QueueFamilyProperties) -> Self {
+        let g = p.min_image_transfer_granularity;
+        Self { flags: p.queue_flags, count: p.queue_count, granularity: (g.width, g.height, g.depth) }
+    }
+
+    /// TRANSFER without GRAPHICS, COMPUTE or a video or optical-flow capability (NVIDIA's video
+    /// and optical-flow families also carry TRANSFER).
+    fn transfer_only(&self) -> bool {
+        use vk::QueueFlags as F;
+        self.flags.contains(F::TRANSFER) && !self.flags.intersects(F::GRAPHICS | F::COMPUTE | F::VIDEO_DECODE_KHR | F::VIDEO_ENCODE_KHR | F::OPTICAL_FLOW_NV)
+    }
+
+    /// The pipeline stages a queue of the family supports, from its flags (spec §6.2): every
+    /// family has TOP_OF_PIPE, BOTTOM_OF_PIPE, HOST, ALL_COMMANDS and TRANSFER; COMPUTE adds
+    /// DRAW_INDIRECT, COMPUTE_SHADER, the acceleration structure builds and ray tracing shaders;
+    /// GRAPHICS adds the graphics stages.
+    fn stages(&self) -> vk::PipelineStageFlags {
+        use vk::PipelineStageFlags as S;
+        let mut s = S::TOP_OF_PIPE | S::BOTTOM_OF_PIPE | S::HOST | S::ALL_COMMANDS | S::TRANSFER;
+        if self.flags.contains(vk::QueueFlags::COMPUTE) {
+            s |= S::DRAW_INDIRECT | S::COMPUTE_SHADER | S::ACCELERATION_STRUCTURE_BUILD_KHR | S::RAY_TRACING_SHADER_KHR;
+        }
+        if self.flags.contains(vk::QueueFlags::GRAPHICS) {
+            s |= S::DRAW_INDIRECT
+                | S::VERTEX_INPUT
+                | S::VERTEX_SHADER
+                | S::TESSELLATION_CONTROL_SHADER
+                | S::TESSELLATION_EVALUATION_SHADER
+                | S::GEOMETRY_SHADER
+                | S::FRAGMENT_SHADER
+                | S::EARLY_FRAGMENT_TESTS
+                | S::LATE_FRAGMENT_TESTS
+                | S::COLOR_ATTACHMENT_OUTPUT
+                | S::ALL_GRAPHICS
+                | S::TASK_SHADER_EXT
+                | S::MESH_SHADER_EXT;
+        }
+        s
+    }
+}
+
+/// The device's physical queues (spec 2026-12-02-async-queues §4.1, §6.2): (family, index in
+/// the family) of each, main first, and the physical queue of each extra kind (`MAIN`: it
+/// aliases the main queue).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuePlan {
+    pub queues: Vec<(u32, u32)>,
+    pub compute: QueueIndex,
+    pub copy: QueueIndex,
+}
+
+impl QueuePlan {
+    /// The main queue alone (no timeline semaphores, or no family yet).
+    fn main_only(main: u32) -> Self {
+        Self { queues: vec![(main, 0)], compute: MAIN, copy: MAIN }
+    }
+
+    /// The distinct families in use, in physical queue order.
+    pub fn families(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for (f, _) in &self.queues {
+            if !out.contains(f) {
+                out.push(*f);
+            }
+        }
+        out
+    }
+}
+
+/// The main family: the first with GRAPHICS and COMPUTE, else the first with COMPUTE.
+fn main_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
+    families
+        .iter()
+        .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+        .or_else(|| families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
+        .map(|f| f as u32)
+}
+
+/// Spec 2026-12-02-async-queues §6.2 (with Task 1's amendment A6). The main queue is queue 0 of
+/// `main`. Compute takes a compute-only family, else a second queue of the main family, else a
+/// queue of another family with COMPUTE (MoltenVK's other graphics families), else aliases
+/// main. Copy takes a transfer-only family with a (1,1,1) `minImageTransferGranularity`, else
+/// another queue of the compute family, else another queue of the main family, else a queue of
+/// a family with GRAPHICS or COMPUTE not yet in use, else the compute queue itself, else
+/// aliases main. Without timeline semaphores both alias.
+pub(crate) fn plan_queues(families: &[FamilyInfo], main: u32, timeline: bool) -> QueuePlan {
+    use vk::QueueFlags as F;
+    let mut plan = QueuePlan::main_only(main);
+    if !timeline {
+        return plan;
+    }
+    let all = || (0..families.len() as u32).filter(|&f| families[f as usize].count > 0);
+    let info = |f: u32| &families[f as usize];
+    // The next free queue of family `f`.
+    let next = |plan: &QueuePlan, f: u32| {
+        let used = plan.queues.iter().filter(|q| q.0 == f).count() as u32;
+        (used < info(f).count).then_some((f, used))
+    };
+    let compute = all()
+        .find(|&f| info(f).flags.contains(F::COMPUTE) && !info(f).flags.contains(F::GRAPHICS))
+        .map(|f| (f, 0))
+        .or_else(|| next(&plan, main))
+        .or_else(|| all().find(|&f| f != main && info(f).flags.contains(F::COMPUTE)).map(|f| (f, 0)));
+    if let Some(q) = compute {
+        plan.queues.push(q);
+        plan.compute = plan.queues.len() - 1;
+    }
+    let in_use = |plan: &QueuePlan, f: u32| plan.queues.iter().any(|q| q.0 == f);
+    let copy = all()
+        .find(|&f| info(f).transfer_only() && info(f).granularity == (1, 1, 1))
+        .map(|f| (f, 0))
+        .or_else(|| compute.and_then(|(f, _)| next(&plan, f)))
+        .or_else(|| next(&plan, main))
+        .or_else(|| all().find(|&f| info(f).flags.intersects(F::GRAPHICS | F::COMPUTE) && !in_use(&plan, f)).map(|f| (f, 0)));
+    match copy {
+        Some(q) => {
+            plan.queues.push(q);
+            plan.copy = plan.queues.len() - 1;
+        }
+        // The compute queue itself (MAIN when compute aliases too).
+        None => plan.copy = plan.compute,
+    }
+    plan
+}
+
+/// Timeline semaphores (Vulkan 1.2 core, the feature on).
+unsafe fn timeline_supported(i: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    unsafe {
+        let api = i.get_physical_device_properties(physical).api_version;
+        (vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 2) && {
+            let mut t = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut t);
+            i.get_physical_device_features2(physical, &mut f2);
+            t.timeline_semaphore != 0
+        }
+    }
+}
+
+/// An extra queue as the core sees it (spec 2026-12-02-async-queues §4.1).
+struct VulkanQueue {
+    index: QueueIndex,
+}
+
+impl super::QueueImpl for VulkanQueue {
+    fn index(&self) -> QueueIndex {
+        self.index
+    }
+}
+
+/// Buffers and images (their create-info builders) shared by the queue families in
+/// `concurrent`: `CONCURRENT` across them with more than one family in use, else `EXCLUSIVE`
+/// (spec 2026-12-02-async-queues §6.2: no ownership transfers).
+pub(crate) trait Sharing<'a>: Sized {
+    fn with_sharing(self, mode: vk::SharingMode, families: &'a [u32]) -> Self;
+}
+
+impl<'a> Sharing<'a> for vk::BufferCreateInfo<'a> {
+    fn with_sharing(self, mode: vk::SharingMode, families: &'a [u32]) -> Self {
+        self.sharing_mode(mode).queue_family_indices(families)
+    }
+}
+
+impl<'a> Sharing<'a> for vk::ImageCreateInfo<'a> {
+    fn with_sharing(self, mode: vk::SharingMode, families: &'a [u32]) -> Self {
+        self.sharing_mode(mode).queue_family_indices(families)
+    }
+}
+
+pub(crate) fn sharing<'a, T: Sharing<'a>>(info: T, concurrent: &'a [u32]) -> T {
+    if concurrent.len() > 1 { info.with_sharing(vk::SharingMode::CONCURRENT, concurrent) } else { info.with_sharing(vk::SharingMode::EXCLUSIVE, &[]) }
+}
+
 /// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
 pub(crate) struct Logical {
     pub device: ash::Device,
     pub instance: Arc<Instance>,
     pub physical: vk::PhysicalDevice,
-    /// The physical queues, by index: the main queue only, for now.
+    /// The physical queues, by index (spec 2026-12-02-async-queues §4.1): main, then the
+    /// compute and copy queues that exist (`VulkanDevice::plan`).
     queues: Vec<Queue>,
+    /// With more than one family in use: the families, which buffers and images are shared
+    /// across (`CONCURRENT`, spec §6.2). Empty with one family.
+    concurrent: Vec<u32>,
+    /// Copy lists can write and resolve timestamps (spec §3.3, §6.2): the copy queue has its own
+    /// physical queue on a family with GRAPHICS or COMPUTE and timestamp bits.
+    pub copy_timestamps: bool,
     pub queue_sparse: bool,
-    /// The main queue family's command pool of synchronous paths and recorded-list prefixes.
-    pub pool: vk::CommandPool,
-    /// The command buffer of synchronous paths; its mutex also guards the command pool and the
-    /// main queue (external synchronization), so every recording/submission takes it.
-    pub cmd: Mutex<vk::CommandBuffer>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub features: vk::PhysicalDeviceFeatures,
     /// ASTC HDR textures (VK_EXT_texture_compression_astc_hdr, enabled when the device has it).
@@ -438,10 +631,13 @@ unsafe impl Sync for MarkerMap {}
 
 impl Markers {
     /// The AMD marker buffer, zeroed and mapped; `None` when it cannot be made.
-    unsafe fn amd(i: &ash::Instance, device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Option<Self> {
+    /// Written by every queue: shared across the families in `concurrent` (spec
+    /// 2026-12-02-async-queues §6.2).
+    unsafe fn amd(i: &ash::Instance, device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties, concurrent: &[u32]) -> Option<Self> {
         unsafe {
             let size = 8 * MARKER_SLOTS as u64;
-            let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None).ok()?;
+            let info = sharing(vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), concurrent);
+            let buffer = device.create_buffer(&info, None).ok()?;
             let req = device.get_buffer_memory_requirements(buffer);
             // Coherent explicitly: a cached, non-coherent type would need an invalidate before
             // each read (review M-9). System memory first: VRAM (a resizable BAR) is uncached for
@@ -643,6 +839,9 @@ pub struct VulkanDevice {
     /// `BackendOptions::breadcrumbs`: the logical device records buffer markers or checkpoints
     /// and enables VK_EXT_device_fault where the driver has them.
     breadcrumbs: bool,
+    /// The queues the logical device gets (spec 2026-12-02-async-queues §6.2), known without
+    /// opening it.
+    plan: QueuePlan,
 }
 
 impl VulkanDevice {
@@ -670,7 +869,25 @@ impl VulkanDevice {
             is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
             is_discrete,
         };
-        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs }
+        let families = unsafe { i.get_physical_device_queue_family_properties(physical) };
+        let plan = match main_family(&families) {
+            Some(main) => {
+                let infos: Vec<FamilyInfo> = families.iter().map(FamilyInfo::of).collect();
+                plan_queues(&infos, main, unsafe { timeline_supported(i, physical) })
+            }
+            // `create_logical` refuses the device.
+            None => QueuePlan::main_only(0),
+        };
+        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, plan }
+    }
+
+    /// The physical queue of `kind`.
+    fn queue_index(&self, kind: crate::QueueKind) -> QueueIndex {
+        match kind {
+            crate::QueueKind::Main => MAIN,
+            crate::QueueKind::Compute => self.plan.compute,
+            crate::QueueKind::Copy => self.plan.copy,
+        }
     }
 
     pub(crate) fn logical(&self) -> Result<Arc<Logical>> {
@@ -871,19 +1088,32 @@ impl VulkanDevice {
                 extensions.push(ash::khr::dynamic_rendering::NAME.as_ptr());
             }
             let families = i.get_physical_device_queue_family_properties(self.physical);
-            let family = families
-                .iter()
-                .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
-                .or_else(|| families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE)))
-                .ok_or("no compute queue")? as u32;
+            let family = main_family(&families).ok_or("no compute queue")?;
+            let plan = &self.plan;
+            debug_assert_eq!(plan.queues[0], (family, 0));
             let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
             // Not on portability implementations: MoltenVK's timestamps on Apple GPUs are not GPU
             // times (a ~2 ms dispatch measured 0.0016 ms, and slots written earlier in a list
             // resolved to 0). Mac users get real timestamps from the Metal backend.
             let timestamps = !portability && i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
+            // The copy queue never refuses a texture copy for granularity: the selection only
+            // puts it on a family with a (1,1,1) one (spec 2026-12-02-async-queues §6.2).
+            if plan.copy != MAIN {
+                let g = families[plan.queues[plan.copy].0 as usize].min_image_transfer_granularity;
+                assert!((g.width, g.height, g.depth) == (1, 1, 1), "the copy queue's family has a transfer granularity of {g:?}");
+            }
+            // On a transfer-only family the query reset and copy are refused (spec §6.2).
+            let copy_timestamps = timestamps && plan.copy != MAIN && {
+                let f = FamilyInfo::of(&families[plan.queues[plan.copy].0 as usize]);
+                !f.transfer_only() && families[plan.queues[plan.copy].0 as usize].timestamp_valid_bits > 0
+            };
 
-            let priorities = [1.0f32];
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+            // One create info per family, with as many queues as the plan takes from it.
+            let in_use = plan.families();
+            let counts: Vec<u32> = in_use.iter().map(|f| plan.queues.iter().filter(|q| q.0 == *f).count() as u32).collect();
+            let priorities = vec![1.0f32; counts.iter().copied().max().unwrap_or(1) as usize];
+            let queues: Vec<vk::DeviceQueueCreateInfo> =
+                in_use.iter().zip(&counts).map(|(f, n)| vk::DeviceQueueCreateInfo::default().queue_family_index(*f).queue_priorities(&priorities[..*n as usize])).collect();
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
             // Non-uniform indexing (NonUniformResourceIndex): bindless shaders declare it, and
             // without the features enabled drivers may read the wrong descriptor (RADV does).
@@ -919,13 +1149,7 @@ impl VulkanDevice {
                 .descriptor_binding_storage_texel_buffer_update_after_bind(true);
             // Timeline semaphores (Vulkan 1.2 core) drive asynchronous submissions.
             let api = i.get_physical_device_properties(self.physical).api_version;
-            let timeline = vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 2;
-            let timeline = timeline && {
-                let mut t = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut t);
-                i.get_physical_device_features2(self.physical, &mut f2);
-                t.timeline_semaphore != 0
-            };
+            let timeline = timeline_supported(i, self.physical);
             let mut timeline_features = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
             let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
             let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -1070,25 +1294,74 @@ impl VulkanDevice {
                 info = info.enabled_features(&features);
             }
             let device = i.create_device(self.physical, &info, None).map_err(|e| format!("Unable to create vulkan device: {e}"))?;
-            let queue = device.get_device_queue(family, 0);
-            let pool = device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )
-                .map_err(|e| format!("unable to create vulkan Command Pool: {e}"))?;
-            let cmd = device
-                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
-                .map_err(|e| format!("unable to create vulkan Command Buffer: {e}"))?[0];
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| e.to_string())?;
-            let timeline = if timeline {
-                let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-                device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).ok()
-            } else {
-                None
-            };
+            let mut made: Vec<Queue> = Vec::with_capacity(plan.queues.len());
+            for &(f, index) in &plan.queues {
+                let made_queue = (|| -> std::result::Result<Queue, String> {
+                    let queue = device.get_device_queue(f, index);
+                    let pool = device
+                        .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(f).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                        .map_err(|e| format!("unable to create vulkan Command Pool: {e}"))?;
+                    let cmd = match device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) {
+                        Ok(c) => c[0],
+                        Err(e) => {
+                            device.destroy_command_pool(pool, None);
+                            return Err(format!("unable to create vulkan Command Buffer: {e}"));
+                        }
+                    };
+                    let fence = match device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            device.destroy_command_pool(pool, None);
+                            return Err(e.to_string());
+                        }
+                    };
+                    // The main queue tolerates a failed timeline semaphore (synchronous
+                    // submissions); an extra queue exists only with one.
+                    let timeline = if timeline {
+                        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                        match device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) {
+                            Ok(s) => Some(s),
+                            Err(e) if !made.is_empty() => {
+                                device.destroy_fence(fence, None);
+                                device.destroy_command_pool(pool, None);
+                                return Err(format!("unable to create a vulkan timeline semaphore: {e}"));
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let stages = FamilyInfo::of(&families[f as usize]).stages();
+                    Ok(Queue { queue, family: f, stages, pool, cmd: Mutex::new(cmd), fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) })
+                })();
+                match made_queue {
+                    Ok(q) => made.push(q),
+                    Err(e) => {
+                        for q in made {
+                            device.destroy_fence(q.fence, None);
+                            if let Some(t) = q.timeline {
+                                device.destroy_semaphore(t, None);
+                            }
+                            device.destroy_command_pool(q.pool, None);
+                        }
+                        device.destroy_device(None);
+                        return Err(e);
+                    }
+                }
+            }
+            // An extra queue needs the main queue's timeline too (its waits name it).
+            if made[MAIN].timeline.is_none() && made.len() > 1 {
+                for q in made {
+                    device.destroy_fence(q.fence, None);
+                    if let Some(t) = q.timeline {
+                        device.destroy_semaphore(t, None);
+                    }
+                    device.destroy_command_pool(q.pool, None);
+                }
+                device.destroy_device(None);
+                return Err("unable to create a vulkan timeline semaphore".into());
+            }
+            let concurrent = if in_use.len() > 1 { in_use.clone() } else { Vec::new() };
             let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
             let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
@@ -1099,7 +1372,7 @@ impl VulkanDevice {
             let markers = match markers_ext {
                 // Buffers always have a HOST_VISIBLE | HOST_COHERENT memory type (the spec's
                 // memoryTypeBits guarantee): only a failed allocation or mapping leaves no markers.
-                Some(true) => Markers::amd(i, &device, &mem_props),
+                Some(true) => Markers::amd(i, &device, &mem_props, &concurrent),
                 Some(false) => Some(Markers::Nv { loader: ash::nv::device_diagnostic_checkpoints::Device::new(i, &device) }),
                 None => None,
             };
@@ -1107,10 +1380,10 @@ impl VulkanDevice {
                 device,
                 instance: self.instance.clone(),
                 physical: self.physical,
-                queues: vec![Queue { queue, family, fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) }],
+                queues: made,
+                concurrent,
+                copy_timestamps,
                 queue_sparse,
-                pool,
-                cmd: Mutex::new(cmd),
                 mem_props,
                 features,
                 astc_hdr,
@@ -1188,7 +1461,7 @@ impl Logical {
             let value = self.submit_async(f)?;
             return self.wait_value(MAIN, value);
         }
-        let cmd = self.cmd.lock().unwrap();
+        let cmd = main.cmd.lock().unwrap();
         unsafe {
             let d = &self.device;
             d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
@@ -1288,7 +1561,7 @@ impl Logical {
             self.submit(f)?;
             return Ok(0);
         };
-        let _pool = self.cmd.lock().unwrap();
+        let _pool = main.cmd.lock().unwrap();
         let d = &self.device;
         let completed = unsafe { d.get_semaphore_counter_value(timeline) }.map_err(vkerr)?;
         let mut inflight = main.inflight.lock().unwrap();
@@ -1301,7 +1574,7 @@ impl Logical {
                 unsafe { d.reset_command_buffer(c, vk::CommandBufferResetFlags::empty()) }.map_err(vkerr)?;
                 c
             }
-            None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }
+            None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(main.pool).command_buffer_count(1)) }
                 .map_err(vkerr)?[0],
         };
         if let Err(e) = unsafe { Self::record(d, cmd, f) } {
@@ -1309,20 +1582,7 @@ impl Logical {
             return Err(e);
         }
         let value = inflight.value + 1;
-        let signal_values = [value];
-        let wait_values: Vec<u64> = inflight.sparse_wait.into_iter().collect();
-        let wait_semaphores: Vec<vk::Semaphore> = wait_values.iter().map(|_| timeline).collect();
-        let wait_stages: Vec<vk::PipelineStageFlags> = wait_values.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
-        let semaphores = [timeline];
-        let cmds = [cmd];
-        let submit = [vk::SubmitInfo::default()
-            .command_buffers(&cmds)
-            .signal_semaphores(&semaphores)
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .push_next(&mut timeline_info)];
-        if let Err(e) = unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) } {
+        if let Err(e) = unsafe { self.submit_timeline(main, timeline, &[cmd], value, inflight.sparse_wait, &[]) } {
             inflight.free.push(cmd);
             return Err(submit_err(e));
         }
@@ -1409,7 +1669,9 @@ impl Logical {
     /// command buffer of its own that runs first in the same `vkQueueSubmit`. Returns the
     /// timeline value signaled when the work completes; without timeline semaphores it waits
     /// (value 0). On queue `q`, whose timeline the value is of.
-    pub(crate) fn submit_list(&self, q: QueueIndex, list: ListPool, prefix: Option<Prefix<'_>>) -> Result<u64> {
+    /// It waits on the GPU for `waits` (other queues' timeline values, spec
+    /// 2026-12-02-async-queues §4.2) before it runs.
+    pub(crate) fn submit_list(&self, q: QueueIndex, list: ListPool, prefix: Option<Prefix<'_>>, waits: &[super::Wait]) -> Result<u64> {
         let d = &self.device;
         let queue = self.queue(q);
         let with_prefix = prefix.is_some();
@@ -1430,8 +1692,8 @@ impl Logical {
             return Err(e);
         }
         let cmds: Vec<vk::CommandBuffer> = if with_prefix { vec![list.prefix, list.cmd] } else { vec![list.cmd] };
-        // The `cmd` mutex guards the queue.
-        let _queue = self.cmd.lock().unwrap();
+        // The queue's mutex guards it.
+        let _queue = queue.cmd.lock().unwrap();
         let mut inflight = queue.inflight.lock().unwrap();
         let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
@@ -1445,19 +1707,7 @@ impl Logical {
             return r.map(|_| 0);
         };
         let value = inflight.value + 1;
-        let signal_values = [value];
-        let wait_values: Vec<u64> = inflight.sparse_wait.into_iter().collect();
-        let wait_semaphores: Vec<vk::Semaphore> = wait_values.iter().map(|_| timeline).collect();
-        let wait_stages: Vec<vk::PipelineStageFlags> = wait_values.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
-        let semaphores = [timeline];
-        let submit = [vk::SubmitInfo::default()
-            .command_buffers(&cmds)
-            .signal_semaphores(&semaphores)
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .push_next(&mut timeline_info)];
-        if let Err(e) = unsafe { d.queue_submit(queue.queue, &submit, vk::Fence::null()) } {
+        if let Err(e) = unsafe { self.submit_timeline(queue, timeline, &cmds, value, inflight.sparse_wait, waits) } {
             inflight.lists_free.push(list);
             return Err(submit_err(e));
         }
@@ -1482,13 +1732,13 @@ impl Logical {
     /// the device's resettable pool (`submit_async`'s, recycled once its timeline value is
     /// reached), in one `vkQueueSubmit` that waits for pending sparse bindings and signals the
     /// timeline. Returns the timeline value; without timeline semaphores it waits (value 0). On
-    /// queue `q`, whose timeline the value is of (the prefix comes from the main family's pool:
-    /// the main queue only, for now).
-    pub(crate) fn submit_body(&self, q: QueueIndex, body: vk::CommandBuffer, prefix: Option<Prefix<'_>>) -> Result<u64> {
+    /// queue `q`, whose timeline the value is of (the prefix comes from its family's pool),
+    /// after `waits` (as `submit_list`).
+    pub(crate) fn submit_body(&self, q: QueueIndex, body: vk::CommandBuffer, prefix: Option<Prefix<'_>>, waits: &[super::Wait]) -> Result<u64> {
         let d = &self.device;
         let queue = self.queue(q);
-        // The `cmd` mutex guards the queue and the device's command pool.
-        let _queue = self.cmd.lock().unwrap();
+        // The queue's mutex guards it and its command pool.
+        let _queue = queue.cmd.lock().unwrap();
         let mut inflight = queue.inflight.lock().unwrap();
         let prefix_cmd = match prefix {
             Some(prefix) => {
@@ -1501,7 +1751,7 @@ impl Logical {
                 inflight.free.extend(done.into_iter().map(|(_, c)| c));
                 let cmd = match inflight.free.pop() {
                     Some(c) => c,
-                    None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }
+                    None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(queue.pool).command_buffer_count(1)) }
                         .map_err(vkerr)?[0],
                 };
                 let recorded = unsafe {
@@ -1533,19 +1783,7 @@ impl Logical {
             return r.map(|_| 0);
         };
         let value = inflight.value + 1;
-        let signal_values = [value];
-        let wait_values: Vec<u64> = inflight.sparse_wait.into_iter().collect();
-        let wait_semaphores: Vec<vk::Semaphore> = wait_values.iter().map(|_| timeline).collect();
-        let wait_stages: Vec<vk::PipelineStageFlags> = wait_values.iter().map(|_| vk::PipelineStageFlags::ALL_COMMANDS).collect();
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
-        let semaphores = [timeline];
-        let submit = [vk::SubmitInfo::default()
-            .command_buffers(&cmds)
-            .signal_semaphores(&semaphores)
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .push_next(&mut timeline_info)];
-        if let Err(e) = unsafe { d.queue_submit(queue.queue, &submit, vk::Fence::null()) } {
+        if let Err(e) = unsafe { self.submit_timeline(queue, timeline, &cmds, value, inflight.sparse_wait, waits) } {
             inflight.free.extend(prefix_cmd);
             return Err(submit_err(e));
         }
@@ -1576,9 +1814,9 @@ impl Logical {
     /// later (through the timeline); returns its timeline value. Without timeline semaphores
     /// it runs synchronously (value 0).
     pub fn bind_sparse_async(&self, buffer_binds: &[vk::SparseBufferMemoryBindInfo<'_>], image_binds: &[vk::SparseImageMemoryBindInfo<'_>]) -> Result<u64> {
-        let _pool = self.cmd.lock().unwrap();
-        let d = &self.device;
         let main = self.main();
+        let _pool = main.cmd.lock().unwrap();
+        let d = &self.device;
         let Some(timeline) = main.timeline else {
             let info = [vk::BindSparseInfo::default().buffer_binds(buffer_binds).image_binds(image_binds)];
             unsafe {
@@ -1668,7 +1906,7 @@ impl Logical {
     /// vkQueueWaitIdle on the main queue, with its external synchronization (swapchains and
     /// KMS, which only the main queue uses).
     pub fn wait_idle(&self) {
-        let _queue = self.cmd.lock().unwrap();
+        let _queue = self.main().cmd.lock().unwrap();
         unsafe {
             let _ = self.device.queue_wait_idle(self.main().queue);
         }
@@ -1676,14 +1914,59 @@ impl Logical {
 
     /// vkQueueWaitIdle on every queue, with their external synchronization (spec
     /// 2026-12-02-async-queues §4.4: what destructors wait for, as an object last used on any
-    /// queue may go with its fence). Never under the core's device state lock.
+    /// queue may go with its fence). Never under the core's device state lock. The queues'
+    /// mutexes are taken one at a time, in index order (spec §4.9).
     pub fn wait_idle_all(&self) {
-        let _queue = self.cmd.lock().unwrap();
         for q in &self.queues {
+            let _queue = q.cmd.lock().unwrap();
             unsafe {
                 let _ = self.device.queue_wait_idle(q.queue);
             }
         }
+    }
+
+    /// The families buffers and images are shared across (`sharing`): empty with one family.
+    pub(crate) fn concurrent(&self) -> &[u32] {
+        &self.concurrent
+    }
+
+    /// vkQueueSubmit of `cmds` on `queue` (whose mutex the caller holds), signalling `value` on
+    /// its `timeline`, after the pending sparse binding of its own timeline and after `waits`,
+    /// other queues' timeline values (spec 2026-12-02-async-queues §4.2, §6.2): through
+    /// `TimelineSemaphoreSubmitInfo`, every wait at ALL_COMMANDS.
+    unsafe fn submit_timeline(
+        &self,
+        queue: &Queue,
+        timeline: vk::Semaphore,
+        cmds: &[vk::CommandBuffer],
+        value: u64,
+        sparse_wait: Option<u64>,
+        waits: &[super::Wait],
+    ) -> std::result::Result<(), vk::Result> {
+        let signal_values = [value];
+        let mut wait_values: Vec<u64> = Vec::with_capacity(waits.len() + 1);
+        let mut wait_semaphores: Vec<vk::Semaphore> = Vec::with_capacity(waits.len() + 1);
+        if let Some(v) = sparse_wait {
+            wait_values.push(v);
+            wait_semaphores.push(timeline);
+        }
+        for &(q, v) in waits {
+            // Every queue has a timeline once there are several (`create_logical`).
+            if let Some(t) = self.queues.get(q).and_then(|other| other.timeline) {
+                wait_values.push(v);
+                wait_semaphores.push(t);
+            }
+        }
+        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_values.len()];
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values).wait_semaphore_values(&wait_values);
+        let semaphores = [timeline];
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(cmds)
+            .signal_semaphores(&semaphores)
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .push_next(&mut timeline_info)];
+        unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }
     }
 
     pub fn memory_type(&self, bits: u32, heap_type: HeapType) -> Result<u32> {
@@ -1895,8 +2178,8 @@ impl Drop for Logical {
                 if let Some(t) = q.timeline {
                     self.device.destroy_semaphore(t, None);
                 }
+                self.device.destroy_command_pool(q.pool, None);
             }
-            self.device.destroy_command_pool(self.pool, None);
             if let Some(Markers::Amd { buffer, memory, .. }) = &self.markers {
                 self.device.destroy_buffer(*buffer, None);
                 self.device.free_memory(*memory, None);
@@ -1934,11 +2217,12 @@ impl DeviceImpl for VulkanDevice {
             reusable_lists: true,
             int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
             int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
-            // The extra queues alias the main one until the backend creates them (spec
-            // 2026-12-02-async-queues §3.3); `Device::capabilities` sets `copy_timestamps`.
-            async_compute: false,
-            copy_queue: false,
-            copy_timestamps: false,
+            // Spec 2026-12-02-async-queues §3.3, §6.2: true where the kind has a physical queue
+            // of its own (copy may share the compute queue's). An aliased copy queue's
+            // `copy_timestamps` is set by `Device::capabilities`.
+            async_compute: l.is_some() && self.plan.compute != MAIN,
+            copy_queue: l.is_some() && self.plan.copy != MAIN,
+            copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -1960,7 +2244,7 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
     fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
-        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?, MAIN, desc.reusable)?))
+        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?, self.queue_index(desc.kind), desc.reusable)?))
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let logical = self.logical()?;
@@ -1989,7 +2273,15 @@ impl DeviceImpl for VulkanDevice {
         }
     }
     fn render_pass_fallback(&self) -> Option<Arc<dyn super::DeviceImpl>> {
-        Some(Arc::new(VulkanDevice { instance: self.instance.clone(), physical: self.physical, info: self.info.clone(), logical: OnceLock::new(), no_dynamic_rendering: true, breadcrumbs: self.breadcrumbs }))
+        Some(Arc::new(VulkanDevice {
+            instance: self.instance.clone(),
+            physical: self.physical,
+            info: self.info.clone(),
+            logical: OnceLock::new(),
+            no_dynamic_rendering: true,
+            breadcrumbs: self.breadcrumbs,
+            plan: self.plan.clone(),
+        }))
     }
     fn portability(&self) -> bool {
         self.logical().is_ok_and(|l| l.portability)
@@ -2014,11 +2306,18 @@ impl DeviceImpl for VulkanDevice {
             _ => None,
         }
     }
-    fn completed(&self, queue: QueueIndex) -> u64 {
-        match self.logical.get() {
-            Some(Ok(l)) => l.completed(queue),
-            _ => 0,
-        }
+    /// Known from the physical device (`plan`): the device is not opened for it.
+    fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
+        let index = self.queue_index(kind);
+        (index != MAIN).then(|| Arc::new(VulkanQueue { index }) as Arc<dyn super::QueueImpl>)
+    }
+    /// Never known complete (0): the core then keeps every cross-queue wait, also for work the
+    /// timeline already passed. Reading a timeline value on the host makes nothing visible to
+    /// another queue (only a semaphore wait does, in Vulkan's memory model), and synchronization
+    /// validation reports such a use as a race (SYNC-HAZARD-*-RACING-*). A wait for a value
+    /// already reached costs nothing. The core asks this only for other queues than a list's own.
+    fn completed(&self, _queue: QueueIndex) -> u64 {
+        0
     }
     fn lost_info(&self) -> super::LostInfo {
         let Some(Ok(l)) = self.logical.get() else { return super::LostInfo::default() };
@@ -2038,7 +2337,7 @@ impl DeviceImpl for VulkanDevice {
                 info.completed_at = reached;
             }
             Some(Markers::Nv { loader }) if driver_lost() => {
-                let _queue = l.cmd.lock().unwrap_or_else(|e| e.into_inner());
+                let _queue = l.main().cmd.lock().unwrap_or_else(|e| e.into_inner());
                 let n = unsafe { loader.get_queue_checkpoint_data_len(l.main().queue) };
                 let mut data = vec![vk::CheckpointDataNV::default(); n];
                 unsafe { loader.get_queue_checkpoint_data(l.main().queue, &mut data) };
@@ -2186,6 +2485,86 @@ impl DeviceImpl for VulkanDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn family(flags: vk::QueueFlags, count: u32, granularity: (u32, u32, u32)) -> FamilyInfo {
+        FamilyInfo { flags, count, granularity }
+    }
+
+    const ONE: (u32, u32, u32) = (1, 1, 1);
+
+    fn plan(queues: &[(u32, u32)], compute: QueueIndex, copy: QueueIndex) -> QueuePlan {
+        QueuePlan { queues: queues.to_vec(), compute, copy }
+    }
+
+    /// Spec 2026-12-02-async-queues §6.2 against the families Task 1 recorded (its report §1).
+    #[test]
+    fn queue_selection_on_the_recorded_families() {
+        use vk::QueueFlags as F;
+        let (g, c, t, sb) = (F::GRAPHICS, F::COMPUTE, F::TRANSFER, F::SPARSE_BINDING);
+        // RTX 3070 (Windows): compute = the compute-only family, copy = the transfer-only one
+        // (the video and optical-flow families also carry TRANSFER).
+        let rtx = [
+            family(g | c | t | sb, 16, ONE),
+            family(t | sb, 2, ONE),
+            family(c | t | sb, 8, ONE),
+            family(t | sb | F::VIDEO_DECODE_KHR, 1, ONE),
+            family(t | sb | F::VIDEO_ENCODE_KHR, 1, ONE),
+            family(t | sb | F::OPTICAL_FLOW_NV, 1, ONE),
+        ];
+        assert_eq!(plan_queues(&rtx, 0, true), plan(&[(0, 0), (2, 0), (1, 0)], 1, 2));
+        // RX 6650 XT (RADV): a one-queue graphics family; compute and copy share the compute
+        // family, queues 0 and 1.
+        let radv = [family(g | c | t | sb, 1, ONE), family(c | t | sb, 4, ONE), family(F::VIDEO_DECODE_KHR, 1, ONE), family(F::VIDEO_ENCODE_KHR, 1, ONE), family(sb, 1, ONE)];
+        assert_eq!(plan_queues(&radv, 0, true), plan(&[(0, 0), (1, 0), (1, 1)], 1, 2));
+        // With RADV_PERFTEST=transfer_queue: its SDMA family's granularity is (16,16,8), skipped.
+        let radv_tq = [
+            family(g | c | t | sb, 1, ONE),
+            family(c | t | sb, 4, ONE),
+            family(F::VIDEO_DECODE_KHR, 1, ONE),
+            family(t | sb, 2, (16, 16, 8)),
+            family(F::VIDEO_ENCODE_KHR, 1, ONE),
+            family(sb, 1, ONE),
+        ];
+        assert_eq!(plan_queues(&radv_tq, 0, true), plan(&[(0, 0), (1, 0), (1, 1)], 1, 2));
+        // M2 Pro (MoltenVK): four identical one-queue graphics families.
+        let moltenvk = [family(g | c | t, 1, ONE); 4];
+        assert_eq!(plan_queues(&moltenvk, 0, true), plan(&[(0, 0), (1, 0), (2, 0)], 1, 2));
+        // Without timeline semaphores both alias.
+        assert_eq!(plan_queues(&rtx, 0, false), plan(&[(0, 0)], MAIN, MAIN));
+    }
+
+    /// The fallbacks the recorded families don't reach.
+    #[test]
+    fn queue_selection_fallbacks() {
+        use vk::QueueFlags as F;
+        let gct = F::GRAPHICS | F::COMPUTE | F::TRANSFER;
+        // One family with several queues: compute and copy are its queues 1 and 2.
+        assert_eq!(plan_queues(&[family(gct, 16, ONE)], 0, true), plan(&[(0, 0), (0, 1), (0, 2)], 1, 2));
+        // Nothing left for copy: it shares the compute queue.
+        assert_eq!(plan_queues(&[family(gct, 1, ONE), family(F::COMPUTE | F::TRANSFER, 1, ONE)], 0, true), plan(&[(0, 0), (1, 0)], 1, 1));
+        // One queue in all: both alias.
+        assert_eq!(plan_queues(&[family(gct, 1, ONE)], 0, true), plan(&[(0, 0)], MAIN, MAIN));
+        // Compute aliases, copy has a transfer-only family.
+        assert_eq!(plan_queues(&[family(gct, 1, ONE), family(F::TRANSFER, 1, ONE)], 0, true), plan(&[(0, 0), (1, 0)], MAIN, 1));
+        // A transfer-only family with a coarse granularity and nothing else: copy aliases.
+        assert_eq!(plan_queues(&[family(gct, 1, ONE), family(F::TRANSFER, 1, (16, 16, 8))], 0, true), plan(&[(0, 0)], MAIN, MAIN));
+        // Families with no queues are never taken.
+        assert_eq!(plan_queues(&[family(gct, 1, ONE), family(F::COMPUTE, 0, ONE)], 0, true), plan(&[(0, 0)], MAIN, MAIN));
+    }
+
+    /// Stage masks from queue flags (spec §6.2, Task 1 A7).
+    #[test]
+    fn family_stages_follow_the_flags() {
+        use vk::PipelineStageFlags as S;
+        let transfer = family(vk::QueueFlags::TRANSFER, 1, ONE).stages();
+        assert!(transfer.contains(S::TRANSFER | S::TOP_OF_PIPE | S::BOTTOM_OF_PIPE | S::HOST | S::ALL_COMMANDS));
+        assert!(!transfer.intersects(S::COMPUTE_SHADER | S::DRAW_INDIRECT | S::ACCELERATION_STRUCTURE_BUILD_KHR | S::VERTEX_SHADER));
+        let compute = family(vk::QueueFlags::COMPUTE, 1, ONE).stages();
+        assert!(compute.contains(S::COMPUTE_SHADER | S::DRAW_INDIRECT | S::ACCELERATION_STRUCTURE_BUILD_KHR | S::RAY_TRACING_SHADER_KHR));
+        assert!(!compute.intersects(S::VERTEX_INPUT | S::VERTEX_SHADER | S::FRAGMENT_SHADER | S::COLOR_ATTACHMENT_OUTPUT));
+        let graphics = family(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE, 1, ONE).stages();
+        assert!(graphics.contains(S::VERTEX_INPUT | S::FRAGMENT_SHADER | S::COLOR_ATTACHMENT_OUTPUT | S::COMPUTE_SHADER));
+    }
 
     /// The callback appends the object names the layer passed but did not print, and the
     /// command buffer labels outermost first (Q13, review M-2).

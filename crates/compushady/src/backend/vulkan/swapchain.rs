@@ -207,6 +207,9 @@ impl Drop for VulkanSwapchain {
 
 fn barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) -> vk::ImageMemoryBarrier<'static> {
     vk::ImageMemoryBarrier::default()
+        // No ownership transfer: images used on several queue families are CONCURRENT.
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
         .old_layout(from)
         .new_layout(to)
@@ -245,7 +248,8 @@ impl SwapchainImpl for VulkanSwapchain {
         let height = src_extent.height.min(extent.height - y);
         let same_format = src_format == state.format;
 
-        let cmd = self.logical.cmd.lock().unwrap();
+        // The main queue's mutex: swapchains present from it.
+        let cmd = self.logical.main().cmd.lock().unwrap();
         unsafe {
             d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
             d.begin_command_buffer(*cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
