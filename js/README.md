@@ -52,6 +52,10 @@ Browsers cannot block, so:
   and converts formats when they differ from the canvas'.
 - WebGPU limits apply (as on the wgpu backend): no heaps, sparse resources, bindless or typed
   buffers; texture rows are 256-byte aligned (`rowPitch`); push constants are not available.
+- No 64-bit atomics: WebGPU has none, so `device.hasInt64Atomics` and
+  `device.hasInt64AtomicsShared` are always false in browsers, and a shader using `atomic<u64>`
+  fails to compile. The getters are there for code shared with native compushady (Rust, Python, C), where
+  D3D12, Vulkan and wgpu over them have them.
 
 Pixel formats are the same DXGI numbers as `compushady.formats` and are exported both at the top
 level and as `compushady.formats` (`getPixelSize(format)` included).

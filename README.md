@@ -66,6 +66,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
 | 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
+| [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
@@ -575,6 +576,51 @@ DXC is loaded at run time. The wheels bundle it; otherwise set `COMPUSHADY_DXC_P
 library (or its folder). On Windows, D3D12 also needs `dxil.dll` next to `dxcompiler.dll` to sign
 the shaders: compushady prefers a `dxcompiler.dll` that has one, so the DXC of the Vulkan SDK
 (which has none) is only used when nothing better is found.
+
+#### 64-bit atomics
+
+Shaders can run every atomic operation on 64-bit integers where the device allows it. Two
+`Device` properties say where:
+
+* `has_int64_atomics`: in storage buffers (`RWStructuredBuffer<uint64_t>`, WGSL
+  `array<atomic<u64>>`), and in byte-address buffers on D3D12 only;
+* `has_int64_atomics_shared`: in group-shared memory too. It implies `has_int64_atomics`.
+
+```py
+import compushady
+from compushady.shaders import hlsl
+
+device = compushady.get_current_device()
+if device.has_int64_atomics:
+    # the nearest sample per pixel in one pass: depth (never negative) above the sample index
+    shader = hlsl.compile("""
+    StructuredBuffer<float> depths : register(t0);
+    StructuredBuffer<uint> pixels : register(t1);
+    RWStructuredBuffer<uint64_t> nearest : register(u0);
+    [numthreads(64, 1, 1)]
+    void main(uint3 id : SV_DispatchThreadID) {
+        uint64_t key = ((uint64_t)asuint(depths[id.x]) << 32) | id.x;
+        InterlockedMin(nearest[pixels[id.x]], key);
+    }
+    """, target="cs_6_6")
+```
+
+Use a 6.6 profile (`cs_6_6`): D3D12 refuses 64-bit atomics below it. A shader that needs more
+than the device has raises `NotImplementedError` naming the missing capability. Both are true on
+D3D12 (shader model 6.6 with the 64-bit atomic options), Vulkan (`shaderBufferInt64Atomics`,
+plus `shaderSharedInt64Atomics` for group-shared), and wgpu over Vulkan or over D3D12 with DXC
+configured. They are false on Metal and MoltenVK: compushady translates to Metal with
+SPIRV-Cross, which can't express 64-bit atomics. Also:
+
+* `InterlockedMin64`/`InterlockedMax64` on a `RWByteAddressBuffer` work only on D3D12: DXC
+  compiles them to SPIR-V as 32-bit atomics, so compushady refuses them for the other backends.
+  Use `RWStructuredBuffer<uint64_t>` there.
+* Atomics on textures, typed buffers and 64-bit floats are refused everywhere.
+* wgpu over D3D12 refuses any shader with a 64-bit literal beyond 32 bits, atomics or not:
+  wgpu's HLSL would cut it to 32 bits. Compute the value at run time or use the d3d12 backend.
+
+See the [Rust crate's documentation](https://github.com/rdeioris/compushady/blob/main/crates/compushady/README.md#64-bit-atomics)
+for the details.
 
 ### compushady.Heap
 

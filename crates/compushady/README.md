@@ -59,6 +59,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Bindless, `DescriptorHeap` | ✅ | ✅ | ✅ | ❌ |
 | 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
+| [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan; not in browsers) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
@@ -620,6 +621,126 @@ itself is missing or broken. Code that matched `Error::Compiler(_)` for bad shad
 
 `CompileOptions::enable_16bit_types` needs `Capabilities::shader_16bit`; without it, creating the
 pipeline gives `Error::Unsupported`.
+
+### 64-bit atomics
+
+Shaders can run every atomic operation on 64-bit integers (add, and, or, xor, exchange,
+compare-exchange, min and max, signed and unsigned) where the device allows it. Two capabilities
+say where:
+
+* `Capabilities::int64_atomics`: in storage buffers (`RWStructuredBuffer<uint64_t>`, WGSL
+  `array<atomic<u64>>`), and in byte-address buffers on D3D12 only (see below).
+* `Capabilities::int64_atomics_shared`: in group-shared memory too. It implies `int64_atomics`.
+
+Creating a pipeline whose shader needs more than the device has gives `Error::Unsupported` naming
+the missing capability, for example "64-bit atomic OpAtomicUMin on group-shared memory needs
+Capabilities::int64_atomics_shared, which ... lacks". Shaders without 64-bit atomics are not
+affected, except for 64-bit integer shaders on D3D12 devices without `Int64ShaderOps` and wide
+64-bit literals on wgpu over D3D12 (both below).
+
+The typical use is one atomic over a value wider than 32 bits. To find the nearest of many
+samples per pixel, pack the depth above the sample's index and take the minimum: the winner's
+index is in the low word, in one pass instead of a depth pass and a resolve pass.
+
+```rust,no_run
+use compushady::*;
+
+fn main() -> Result<()> {
+    let device = Device::best(BackendKind::platform_default())?;
+    if !device.capabilities().int64_atomics {
+        return Ok(()); // resolve in two passes instead
+    }
+    let samples: u64 = 4096;
+    // Each sample's depth (never negative, so its bits order like the float) and its pixel,
+    // written by an earlier pass. `nearest` has one u64 per pixel, cleared to u64::MAX.
+    let depths = device.create_buffer(BufferDesc { size: samples * 4, stride: 4, ..Default::default() })?;
+    let pixels = device.create_buffer(BufferDesc { size: samples * 4, stride: 4, ..Default::default() })?;
+    let nearest = device.create_buffer(BufferDesc { size: 256 * 256 * 8, stride: 8, ..Default::default() })?;
+
+    let shader = shaders::hlsl(
+        "StructuredBuffer<float> depths : register(t0);
+         StructuredBuffer<uint> pixels : register(t1);
+         RWStructuredBuffer<uint64_t> nearest : register(u0);
+         [numthreads(64, 1, 1)]
+         void main(uint3 id : SV_DispatchThreadID) {
+             uint64_t key = ((uint64_t)asuint(depths[id.x]) << 32) | id.x;
+             InterlockedMin(nearest[pixels[id.x]], key);
+         }",
+        "main",
+        "cs_6_6", // D3D12 needs a 6.6 profile for 64-bit atomics
+    );
+    let resolve = device.create_compute(&shader, ComputeDesc { srv: &[&depths, &pixels], uav: &[&nearest], ..Default::default() })?;
+    resolve.dispatch((samples / 64) as u32, 1, 1, &[])?;
+    Ok(())
+}
+```
+
+The same in WGSL. compushady compiles WGSL modules that use 64-bit atomics with 6.6 profiles for
+D3D12 by itself:
+
+```wgsl
+@group(0) @binding(0) var<storage, read> depths: array<f32>;
+@group(0) @binding(1) var<storage, read> pixels: array<u32>;
+@group(0) @binding(2) var<storage, read_write> nearest: array<atomic<u64>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let key = (u64(bitcast<u32>(depths[id.x])) << 32u) | u64(id.x);
+    atomicMin(&nearest[pixels[id.x]], key);
+}
+```
+
+Where they are available:
+
+| Backend | `int64_atomics` | `int64_atomics_shared` |
+|---|---|---|
+| d3d12 | shader model 6.6, `Int64ShaderOps` and `AtomicInt64OnDescriptorHeapResourceSupported` | also `AtomicInt64OnGroupSharedSupported` |
+| vulkan | `shaderInt64` and `shaderBufferInt64Atomics` (Vulkan 1.2, or `VK_KHR_shader_atomic_int64`) | also `shaderSharedInt64Atomics` |
+| vulkan on MoltenVK | ❌ (MoltenVK translates to Metal with SPIRV-Cross, as below) | ❌ |
+| metal | ❌: compushady translates shaders to MSL with SPIRV-Cross, which can't express any 64-bit atomic | ❌ |
+| wgpu over D3D12 or Vulkan | `SHADER_INT64_ATOMIC_ALL_OPS` | the same (wgpu has it only with group-shared support) |
+| wgpu over Metal, browsers | ❌ (wgpu has only 64-bit min and max there, which compushady's shaders can't use) | ❌ |
+
+The RTX 3070 (D3D12 and Vulkan), WARP, the Radeon RX 6650 XT (RADV) and llvmpipe have both.
+Notes:
+
+* **wgpu over D3D12** compiles with FXC unless DXC is configured (`COMPUSHADY_DXC_PATH`,
+  `COMPUSHADY_LIB_DIR` or `WGPU_DX12_COMPILER`). With FXC both capabilities are false.
+* **wgpu over D3D12 refuses 64-bit literals beyond 32 bits**, in any shader, with atomics or
+  not. naga writes such literals with suffixes (`uL`, `L`) that DXC reads as 32-bit, which would
+  silently drop the high word (`0xFFFFFFFFFFFFFFFF` becomes `0xFFFFFFFF`). The d3d12 backend
+  fixes naga's HLSL itself; wgpu writes its own, so there compushady refuses the module with
+  `Error::Unsupported`. Compute such values at run time, read them from a buffer, or use the
+  d3d12 backend. The refusal goes once naga writes 64-bit suffixes.
+* **wgpu reports the adapter's features.** If DXC fails at device creation and compushady falls
+  back to FXC, the capabilities still say true, and a 64-bit atomic shader then fails with wgpu's
+  validation error.
+* **Byte-address buffers only on D3D12.** DXC compiles `RWByteAddressBuffer::InterlockedMin64`
+  and `InterlockedMax64` to SPIR-V as *32-bit* atomics, silently. So when HLSL is compiled to
+  SPIR-V (Vulkan, wgpu, and Metal, which translates from it), a source that calls either one,
+  after includes and macros, is refused with `Error::Unsupported`; use `RWStructuredBuffer<uint64_t>`
+  with `InterlockedMin`/`InterlockedMax` instead. DXC doesn't compile the other `*64` byte-address
+  methods to SPIR-V at all. DXIL is right for all of them. Reflection is not affected.
+* **Refused everywhere:** 64-bit atomics on textures and typed buffers, and 64-bit float atomics.
+  GLSL with `uint64_t` fails earlier: naga's GLSL front end doesn't know the type
+  (`Error::Shader`).
+* **A gap on D3D12.** DXIL marks 64-bit atomics on group-shared memory and on descriptor-heap
+  resources, but not on plain buffers: those carry only the 64-bit integer flag, as any
+  `uint64_t` code does. compushady refuses 64-bit integer shaders on a device without
+  `Int64ShaderOps`. But a device with `Int64ShaderOps` and without 64-bit atomics on
+  descriptor-heap resources reports no `int64_atomics`, yet its buffer-atomic shaders can't be
+  told apart: creating the pipeline fails with the driver's error instead. No device we tested
+  is in that case.
+* **HLSL profiles:** DXC refuses 64-bit atomics in DXIL below shader model 6.6, so use `cs_6_6`
+  (or `lib_6_6`, `ms_6_6`, ...). SPIR-V output ignores the profile's shader model.
+
+The front ends have the same two capabilities: `compushady_device_has_int64_atomics` and
+`compushady_device_has_int64_atomics_shared` in C (1 or 0), `Device.has_int64_atomics` and
+`has_int64_atomics_shared` in Python, and `device.hasInt64Atomics` and `hasInt64AtomicsShared`
+in JavaScript (always false in browsers).
+
+**Source break.** `Capabilities` has the two new fields, so full struct literals need them (or
+`..Default::default()`).
 
 ### Bindings across backends
 

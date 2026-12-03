@@ -1,6 +1,6 @@
 # 64-bit atomics
 
-Status: approved by the user 2026-12-02. Written from the plan's open questions as amended by its review (`docs/superpowers/plans/2026-12-02-int64-atomics.review.md`). The plan's Task 1 research findings (`.superpowers/sdd/2026-12-02-int64-atomics/task-1-report.md` in the `compushady-atomics64` worktree) are folded in. The user ruled on §4.4 (byte-address buffers) on 2026-12-02. Plan: `docs/superpowers/plans/2026-12-02-int64-atomics.md`.
+Status: approved by the user 2026-12-02. Written from the plan's open questions as amended by its review (`docs/superpowers/plans/2026-12-02-int64-atomics.review.md`). The plan's Task 1 research findings (`.superpowers/sdd/2026-12-02-int64-atomics/task-1-report.md` in the `compushady-atomics64` worktree) are folded in. The user ruled on §4.4 (byte-address buffers) on 2026-12-02. Plan: `docs/superpowers/plans/2026-12-02-int64-atomics.md`. What the implementation changed is in §9, Errata (2026-12-03).
 
 ## 1. Problem
 
@@ -184,7 +184,7 @@ The wgpu-over-D3D12 leg of the gate sets `COMPUSHADY_DXC_PATH`; otherwise every 
 
 ## 8. Compatibility and scope
 
-- **Nothing that ran correctly before changes.** Shaders without 64-bit atomics never reach a refusal.
+- **Nothing that ran correctly before changes.** Shaders without 64-bit atomics never reach a refusal, except for the cases of §9.1 and §9.2, which ran wrong or failed before.
 - **What is new:**
   - clear refusals for shaders that already couldn't run: Vulkan without the features, Metal, D3D12 devices without the options;
   - a refusal for one that ran wrong (§4.4).
@@ -198,4 +198,64 @@ The wgpu-over-D3D12 leg of the gate sets `COMPUSHADY_DXC_PATH`; otherwise every 
   - naga's SPIR-V front end, which accepts DXC's output with `ALL_OPS`;
   - naga's GLSL front end, which rejects 64-bit types at parse.
 
-  Later departures go into a dated "Errata" section.
+  Later departures are in §9.
+
+## 9. Errata
+
+Departures found while implementing the plan (Tasks 2–6, 2026-12-02 to 2026-12-03). Where they differ from the sections above, these win.
+
+### 9.1 wgpu over D3D12 refuses wide 64-bit literals, atomics or not (ruled by the user, 2026-12-03)
+
+- **The hazard:** naga 30's HLSL writer prints `Literal::U64` as `<v>uL` and `Literal::I64` as `<v>L`. DXC (1.9.2609, at every `-HV`) reads both suffixes as **32-bit**: `4294967296uL` becomes 0 and `18446744073709551615uL` becomes `0xFFFFFFFF`. `ull` and `ll` are 64-bit. naga folds some constant expressions and leaves others to run time (`0x100000000lu / 4096lu` stays `naga_div(4294967296uL, 4096uL)`), so the truncation is silent and shows up in results. It concerns any 64-bit literal beyond 32 bits, not only atomics.
+- **compushady's own HLSL (WGSL and GLSL to D3D12):** `naga_compile::to_hlsl` rewrites integer tokens `<digits>uL` to `ull` and `<digits>L` to `ll` (`wide_literals`). Float literals are untouched. This also fixes plain 64-bit WGSL on the d3d12 backend.
+- **wgpu over D3D12:** wgpu-hal writes its own HLSL, which compushady can't post-process. So at compute and rasterizer creation, when the adapter's backend is DX12, any naga module with a `U64` literal above `u32::MAX` or an `I64` literal outside `i32` is refused with `Error::Unsupported` ("the 64-bit literal N on wgpu over DX12 (wgpu's HLSL would truncate it to 32 bits); use the d3d12 backend, or compute the value at run time"). Smaller literals are printed correctly and pass.
+- **Ruling:** keep this refusal as implemented, atomics or not. It replaces the plan's "shaders without 64-bit atomics never reach a refusal" (Global Constraints, Compatibility). §8's "nothing that ran correctly before changes" still holds: such shaders already ran wrong. Remove the refusal once naga writes `ull`/`ll` upstream; an issue for naga is drafted and posted only on the user's say-so.
+- **Tests:** `groupshared_min` (its `0xFFFFFFFFFFFFFFFF` initializer, through DXC's SPIR-V, naga and wgpu-hal's HLSL) and `wgsl_min_and_add` print `skipped: <message>` on wgpu over DX12 when refused this way. min, max, add and compare-exchange run there and pass.
+
+### 9.2 D3D12: `int64_ops` and 64-bit integer shaders
+
+- §4.2's DXIL rule "`INT64_OPS` needs `Int64ShaderOps`" applies to **every** DXIL blob that uses 64-bit integers, not only to atomics: DXIL can't tell buffer atomics apart from other 64-bit code. A D3D12 device without `Int64ShaderOps` refuses such shaders with `Error::Unsupported` ("64-bit integer operations (D3D_SHADER_REQUIRES_INT64_OPS) need Int64ShaderOps, which … lacks"). They would have failed at pipeline creation anyway.
+- `DeviceImpl::int64_ops()` (default `false`) carries the device's `Int64ShaderOps` to `check_features`, as a `bool`. D3D12 reads it from `D3D12_FEATURE_DATA_D3D12_OPTIONS1` (the plan's Task 3 Step 0; Task 2 left it `false`, which refused every 64-bit integer shader on D3D12 until then). A failed `CheckFeatureSupport` counts as false, for `OPTIONS1`, `OPTIONS9` and `OPTIONS11` alike.
+- **Vulkan doesn't implement `int64_ops()`.** It is read only for DXIL blobs, so a Vulkan override would be dead code. The other backends keep the default.
+- `tests/atomics64.rs` gains `int64_arithmetic_without_atomics` (plain `uint64_t` arithmetic at `cs_6_0`, on D3D12 and Vulkan), so the gate catches a regression of the above.
+- The DXIL rules exist only in builds with `cfg(all(windows, feature = "d3d12"))`.
+
+### 9.3 The SPIR-V scan, in detail
+
+The cases §4.2 doesn't spell out:
+- A pointer of a storage class other than those listed counts as unknown: it needs `int64_atomics_shared`.
+- An `OpAtomicStore` whose pointer can't be resolved counts as 64-bit.
+- The 64-bit float capabilities (6034, 5613) are refused even without `Int64Atomics`.
+- Big-endian modules are byte-swapped and scanned; a blob without the SPIR-V magic needs nothing.
+- The scan doesn't stop at the first group-shared atomic, so an `Image` atomic anywhere is still refused. It reports the first group-shared (or unknown) atomic if any, else the first buffer one.
+- The width comes from the pointer's pointee type, else from the atomic's result type.
+- The need carries the operation and the memory (`Int64Atomic { op, memory }`), so the message names "a storage buffer", "group-shared memory" or "memory of an unknown storage class". For example: "64-bit atomic OpAtomicUMin on group-shared memory needs Capabilities::int64_atomics_shared, which NVIDIA GeForce RTX 3070 lacks". On Metal the device is named "Metal".
+
+### 9.4 The byte-address refusal (§4.4), wider and narrower
+
+- **Wider:** it also covers HLSL compiled to MSL and GLSL (both go through DXC's SPIR-V) and the Metal ray tracing emulation's HLSL, where the 32-bit miscompile would reach too and the Metal scan couldn't see it. It also triggers when a `CompileOptions` define mentions `Interlocked`, since a `-D ATOMIC=InterlockedMin64` is neither the source nor an include.
+- **Narrower:** reflection (`reflect_hlsl`, `reflect_hlsl_with`, `Shader::reflect`) is exempt, so named bindings keep working for a D3D12 shader that uses `InterlockedMin64`. The low-level `shaders::dxc::compile*` functions are not checked.
+- The preprocessor pass runs after the normal compile succeeded, only when the source, an include DXC loaded, or a define contains `Interlocked`. That includes every HLSL with 32-bit `Interlocked*` calls compiled to SPIR-V, MSL or GLSL: one extra DXC preprocess each.
+- The message: "byte-address 64-bit atomics (InterlockedMin64) work only on D3D12: DXC compiles them to SPIR-V as 32-bit atomics. Use RWStructuredBuffer<uint64_t> with InterlockedMin/InterlockedMax".
+
+### 9.5 WGSL on D3D12
+
+Only modules that use 64-bit atomics (any `atomic` type of width 8) get naga's shader model 6.6 and the 6.6 profiles (`cs_6_6`, `vs_6_6`, `ps_6_6`). Every other module stays at 6.0, as before. WGSL group-shared 64-bit atomics on the d3d12 backend are covered by a unit test of the profile only; the WGSL integration test uses storage buffers.
+
+### 9.6 wgpu
+
+- The wgpu backend already requested `SHADER_INT64`; only `SHADER_INT64_ATOMIC_ALL_OPS` was added.
+- **The capabilities come from the adapter** (`adapter.features()`), as `shader_16bit` and `timestamps` do. When DXC is unusable at device creation, compushady opens the adapter's FXC twin instead, which lacks `ALL_OPS`, while the capabilities still say true. A 64-bit atomic shader then fails with wgpu's validation error, not silently. This is shared with the other capabilities and predates this work.
+
+### 9.7 Vulkan
+
+- The feature struct is queried only on non-portability devices with `shaderInt64`.
+- The pre-1.2 path (`VK_KHR_shader_atomic_int64` on a 1.0 or 1.1 device) is not exercised: every test device is 1.2 or later.
+
+### 9.8 Tests
+
+- `groupshared_min` has thread 0 of **every** group write its group's four slots (256 values checked against the CPU), not only group 0's. It is stricter and uses plain stores.
+- `compare_exchange_crosses_2_32` bounds its loop at 4,096 iterations, so a broken atomic gives a wrong sum instead of a hang.
+- No negative integration test on any backend: every D3D12 and Vulkan device available has every option and feature. The refusals are covered by the unit tests with forced capabilities, and the skips on Metal, MoltenVK and wgpu over Metal.
+- The Python test's `setUp` skips without `has_int64_atomics`. The properties live on `_native.Device`, which `compushady.get_current_device()` returns; `__init__.py` didn't change.
+- The JS test asserts both getters are strictly `false`, so a missing getter (`undefined`) fails.
