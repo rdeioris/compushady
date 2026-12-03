@@ -460,9 +460,7 @@ struct Graphics {
     dsv: Option<Target>,
 }
 
-/// Types a bindless SRV/UAV slot can hold. One union list is used for every slot: drivers and
-/// validation layers disagree on whether the lists are indexed by `pBindings` position or by
-/// binding number (the legacy backend padded them for the latter), the union satisfies both.
+/// Types a bindless SRV/UAV slot can hold: the one list of every mutable binding.
 pub(crate) const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
     vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
     vk::DescriptorType::UNIFORM_BUFFER,
@@ -471,6 +469,47 @@ pub(crate) const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
     vk::DescriptorType::STORAGE_BUFFER,
     vk::DescriptorType::STORAGE_IMAGE,
 ];
+
+/// The set layout of a bindless pipeline: `bindless` CBV (uniform buffer), SRV and UAV (mutable)
+/// slots, the ResourceDescriptorHeap array mirroring them and the samplers at `sampler_slots`.
+/// Returns pBindings, sorted by binding number, and its pBindingFlags and
+/// pMutableDescriptorTypeLists: one entry per binding, at the binding's pBindings index.
+///
+/// The spec reads the flags and the lists by pBindings index, and needs the flags count to be
+/// bindingCount (VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-bindingCount-03002). RADV
+/// (Mesa 26 included) reads both by sorted position instead: sorted input makes the two readings
+/// agree (with the samplers, 3072+, after the heap, 4096, the heap got a sampler's empty list).
+/// No list past bindingCount: validation layers from 1.4.335 read pBindings[i] for every list,
+/// past the end of pBindings for the extra ones (the layout used to pass a list per binding
+/// number, 4097 for 13 bindings, and 1.4.341 crashed now and then). Layers up to 1.4.328 (1.3.280
+/// included) look the lists up by binding number when writing descriptors and report a false
+/// VUID-VkWriteDescriptorSet-dstSet-04611, as for DescriptorHeap.
+fn bindless_layout(bindless: u32, sampler_slots: &[u32], stage: vk::ShaderStageFlags) -> (Vec<vk::DescriptorSetLayoutBinding<'static>>, Vec<vk::DescriptorBindingFlags>, Vec<vk::MutableDescriptorTypeListEXT<'static>>) {
+    let binding = |number: u32, count: u32, t: vk::DescriptorType| vk::DescriptorSetLayoutBinding::default().binding(number).descriptor_count(count).descriptor_type(t).stage_flags(stage);
+    let partially = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+    let mut layout = Vec::new();
+    for class in [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav] {
+        let t = if class == BindingClass::Cbv { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::MUTABLE_EXT };
+        for i in 0..bindless {
+            layout.push((binding(class.spirv_base() + i, 1, t), partially));
+        }
+    }
+    // SM 6.6 ResourceDescriptorHeap: one mutable array mirroring every slot.
+    layout.push((binding(SPIRV_RESOURCE_HEAP_BINDING, bindless * 3, vk::DescriptorType::MUTABLE_EXT), partially));
+    for i in sampler_slots {
+        layout.push((binding(BindingClass::Sampler.spirv_base() + i, 1, vk::DescriptorType::SAMPLER), vk::DescriptorBindingFlags::empty()));
+    }
+    layout.sort_by_key(|(b, _)| b.binding);
+    let lists = layout
+        .iter()
+        .map(|(b, _)| match b.descriptor_type {
+            vk::DescriptorType::MUTABLE_EXT => vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES),
+            _ => vk::MutableDescriptorTypeListEXT::default(),
+        })
+        .collect();
+    let (bindings, flags) = layout.into_iter().unzip();
+    (bindings, flags, lists)
+}
 
 impl VulkanCompute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
@@ -806,52 +845,13 @@ impl VulkanCompute {
                 types.insert(binding, t);
                 bindings.push(vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_count(1).descriptor_type(t).stage_flags(stage));
             }
+            for (i, _) in &samplers {
+                let binding = BindingClass::Sampler.spirv_base() + i;
+                bindings.push(vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_count(1).descriptor_type(vk::DescriptorType::SAMPLER).stage_flags(stage));
+            }
         } else {
-            let partially = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
-            for class in [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav] {
-                for i in 0..desc.bindless {
-                    let t = if class == BindingClass::Cbv { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::MUTABLE_EXT };
-                    bindings.push(vk::DescriptorSetLayoutBinding::default().binding(class.spirv_base() + i).descriptor_count(1).descriptor_type(t).stage_flags(stage));
-                    flags.push(partially);
-                }
-            }
-            // SM 6.6 ResourceDescriptorHeap: one mutable array mirroring every slot.
-            bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(SPIRV_RESOURCE_HEAP_BINDING)
-                    .descriptor_count(desc.bindless * 3)
-                    .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
-                    .stage_flags(stage),
-            );
-            flags.push(partially);
-        }
-        for (i, _) in &samplers {
-            let binding = BindingClass::Sampler.spirv_base() + i;
-            bindings.push(vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_count(1).descriptor_type(vk::DescriptorType::SAMPLER).stage_flags(stage));
-            if desc.bindless > 0 {
-                flags.push(vk::DescriptorBindingFlags::empty());
-            }
-        }
-        if desc.bindless > 0 {
-            // Keep pBindings sorted by binding number. RADV (Mesa 26 included) sorts the bindings
-            // and then indexes pMutableDescriptorTypeLists and pBindingFlags by the sorted
-            // position instead of the pBindings one: with the samplers (3072+) after the heap
-            // (4096) the heap got the sampler's empty list, a zero descriptor size, and every
-            // heap element read the same descriptor. Sorted input makes both readings agree.
-            let mut sorted: Vec<_> = bindings.into_iter().zip(flags).collect();
-            sorted.sort_by_key(|(b, _)| b.binding);
-            (bindings, flags) = sorted.into_iter().unzip();
-            let highest = bindings.iter().map(|b| b.binding).max().unwrap_or(0) as usize;
-            mutable_lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES); highest.max(bindings.len()) + 1];
-            // Non-mutable bindings need an empty list at their pBindings position, as long as
-            // that position is not also the number of a mutable binding (bindless < 341).
-            let mutable_numbers: std::collections::HashSet<u32> =
-                bindings.iter().filter(|b| b.descriptor_type == vk::DescriptorType::MUTABLE_EXT).map(|b| b.binding).collect();
-            for (k, b) in bindings.iter().enumerate() {
-                if b.descriptor_type != vk::DescriptorType::MUTABLE_EXT && !mutable_numbers.contains(&(k as u32)) {
-                    mutable_lists[k] = vk::MutableDescriptorTypeListEXT::default();
-                }
-            }
+            let sampler_slots: Vec<u32> = samplers.iter().map(|(i, _)| *i).collect();
+            (bindings, flags, mutable_lists) = bindless_layout(desc.bindless, &sampler_slots, stage);
         }
 
         // Storage images take the format of the texture bound to them, whatever the compiler
@@ -898,6 +898,7 @@ impl VulkanCompute {
             }
         }
 
+        debug_assert!(desc.bindless == 0 || (flags.len() == bindings.len() && mutable_lists.len() == bindings.len()));
         let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         let mut mutable_info = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&mutable_lists);
         let mut layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
@@ -1473,5 +1474,50 @@ mod tests {
         let name = u32::from_le_bytes(*b"main");
         words.extend_from_slice(&[(5 << 16) | 15, 5, 1, name, 0]);
         assert_eq!(spirv_entry_point_of(&words, 5).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn bindless_layout_has_one_list_and_flags_per_binding() {
+        let partially = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+        for (bindless, samplers) in [(1, vec![]), (4, vec![0]), (4, vec![0, 2, 5]), (16, vec![1, 3]), (340, vec![]), (341, vec![0, 1]), (1024, vec![7])] {
+            let (bindings, flags, lists) = bindless_layout(bindless, &samplers, vk::ShaderStageFlags::COMPUTE);
+            let case = format!("bindless {bindless}, samplers {samplers:?}");
+            assert_eq!(bindings.len(), 3 * bindless as usize + 1 + samplers.len(), "{case}");
+            assert_eq!(flags.len(), bindings.len(), "{case}: pBindingFlags");
+            assert_eq!(lists.len(), bindings.len(), "{case}: pMutableDescriptorTypeLists");
+            assert!(bindings.windows(2).all(|w| w[0].binding < w[1].binding), "{case}: pBindings sorted and unique");
+            for (k, ((b, f), l)) in bindings.iter().zip(&flags).zip(&lists).enumerate() {
+                let types: &[vk::DescriptorType] = if l.descriptor_type_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(l.p_descriptor_types, l.descriptor_type_count as usize) } };
+                let (expected_types, expected_flags): (&[vk::DescriptorType], _) = match b.descriptor_type {
+                    vk::DescriptorType::MUTABLE_EXT => (&MUTABLE_TYPES, partially),
+                    vk::DescriptorType::UNIFORM_BUFFER => (&[], partially),
+                    vk::DescriptorType::SAMPLER => (&[], vk::DescriptorBindingFlags::empty()),
+                    t => panic!("{case}: pBindings[{k}] is {t:?}"),
+                };
+                assert_eq!(types, expected_types, "{case}: list {k} (binding {})", b.binding);
+                assert_eq!(*f, expected_flags, "{case}: flags {k} (binding {})", b.binding);
+                let class = match b.binding {
+                    n if n == SPIRV_RESOURCE_HEAP_BINDING => {
+                        assert_eq!((b.descriptor_type, b.descriptor_count), (vk::DescriptorType::MUTABLE_EXT, 3 * bindless), "{case}: heap");
+                        continue;
+                    }
+                    n if n >= BindingClass::Sampler.spirv_base() => BindingClass::Sampler,
+                    n if n >= BindingClass::Uav.spirv_base() => BindingClass::Uav,
+                    n if n >= BindingClass::Srv.spirv_base() => BindingClass::Srv,
+                    _ => BindingClass::Cbv,
+                };
+                let t = match class {
+                    BindingClass::Cbv => vk::DescriptorType::UNIFORM_BUFFER,
+                    BindingClass::Sampler => vk::DescriptorType::SAMPLER,
+                    _ => vk::DescriptorType::MUTABLE_EXT,
+                };
+                assert_eq!((b.descriptor_type, b.descriptor_count), (t, 1), "{case}: binding {}", b.binding);
+            }
+            let numbers: Vec<u32> = bindings.iter().map(|b| b.binding).collect();
+            for class in [BindingClass::Cbv, BindingClass::Srv, BindingClass::Uav] {
+                assert!((0..bindless).all(|i| numbers.contains(&(class.spirv_base() + i))), "{case}: {class:?} slots");
+            }
+            assert!(samplers.iter().all(|i| numbers.contains(&(BindingClass::Sampler.spirv_base() + i))), "{case}: samplers");
+        }
     }
 }
