@@ -225,20 +225,63 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     Ok(devices)
 }
 
-pub(crate) struct Gpu {
-    pub device: Retained<MtlDevice>,
+/// One of the device's command queues (spec 2026-12-02-async-queues §6.3): main, compute, copy.
+pub(crate) struct Queue {
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Serializes commits (command buffers run in commit order).
+    /// Serializes commits (command buffers run in commit order, and list numbers follow it).
     pub lock: Mutex<()>,
     /// The queue's lists, numbered from 1 in commit order (taken under `lock`): a list's fence
     /// value (spec 2026-12-02-async-queues §4.1).
     pub submitted: AtomicU64,
-    /// The highest list number whose last command buffer completed (its completed handler
-    /// sets it; command buffers complete in commit order): the queue's completed value.
-    pub completed: AtomicU64,
+    /// Signalled with each list's number by its last command buffer (`MetalCommandList::submit`),
+    /// in commit order: its value is the queue's completed value, and other queues' lists wait
+    /// for it.
+    pub event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     /// Orders the encoders that touch resources placed in heaps (untracked by Metal), across
-    /// every command list of the device (see `command_list`).
+    /// every command list of this queue (see `command_list`). Fences do not order queues: the
+    /// events do.
     pub fence: Retained<ProtocolObject<dyn MTLFence>>,
+    /// The lists' command buffers committed lately (with breadcrumbs, `note_committed`): a
+    /// failure sweeps them (`sweep_failures`), so every failed one is kept before the loss
+    /// reaches the core, also when its completed handler has not run yet (final review, I-2).
+    pub recent: Mutex<std::collections::VecDeque<Committed>>,
+}
+
+impl Queue {
+    fn new(device: &MtlDevice) -> Self {
+        // Room for many live lists: a list takes one command buffer when it is created, and a
+        // list with timestamps a second one at its first timestamp or resolve (Metal's default
+        // is 64, and `commandBuffer` blocks past it).
+        let queue = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
+        let event = device.newSharedEvent().expect("Metal shared event");
+        let fence = device.newFence().expect("Metal fence");
+        Self { queue, lock: Mutex::new(()), submitted: AtomicU64::new(0), event, fence, recent: Mutex::default() }
+    }
+
+    /// The highest list number whose last command buffer completed, and every list before it.
+    pub fn completed(&self) -> u64 {
+        self.event.signaledValue()
+    }
+}
+
+/// The physical queues: `QueueKind as usize` (main 0, compute 1, copy 2).
+pub(crate) const QUEUES: usize = 3;
+
+/// A list's gate (`Gpu::take_gate`): its first command buffer waits for `value` before any
+/// encoder, and its submit signals it, from the CPU when the list waits for no other queue, else
+/// from a command buffer of `Gpu::sync` that waits for the other queues first.
+pub(crate) type Gate = (Retained<ProtocolObject<dyn MTLSharedEvent>>, u64);
+
+pub(crate) struct Gpu {
+    pub device: Retained<MtlDevice>,
+    /// Main, compute and copy (`QUEUES`).
+    pub queues: [Queue; QUEUES],
+    /// Runs the command buffers that wait for other queues and then open a list's gate: a list's
+    /// waits are known at submit, after its encoders, and a wait in a command buffer only holds
+    /// the commands after it (spec 2026-12-02-async-queues §6.3).
+    pub sync: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// Gates of lists that were submitted or dropped, with the value they last used.
+    gates: Mutex<Vec<Gate>>,
     /// Depth-stencil states shared by the pipelines, by depth compare and write (`Always`,
     /// no write without a depth target).
     depth_states: Mutex<HashMap<(CompareOp, bool), Retained<ProtocolObject<dyn MTLDepthStencilState>>>>,
@@ -269,10 +312,6 @@ pub(crate) struct Gpu {
     /// What the most telling failed command buffer told (with breadcrumbs), for `lost_info`
     /// (`keep_failure`).
     pub failure: Mutex<Option<Failure>>,
-    /// The lists' command buffers committed lately (with breadcrumbs, `note_committed`): a
-    /// failure sweeps them (`sweep_failures`), so every failed one is kept before the loss
-    /// reaches the core, also when its completed handler has not run yet (final review, I-2).
-    pub recent: Mutex<std::collections::VecDeque<Committed>>,
 }
 
 /// A list's command buffer, as its completed handler reports it (`keep_failure`).
@@ -393,39 +432,64 @@ impl Gpu {
     /// (presenting, the empty build of a new TLAS).
     ///
     /// A plain command buffer (no encoder status): this work carries no groups.
+    /// It runs on the main queue after the lists submitted there so far: a main list may wait for
+    /// another queue (its gate), and only the queue's event says it ran (the present after the
+    /// core's present list, spec 2026-12-02-async-queues §4.7).
     pub fn submit(self: &Arc<Self>, f: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>) -> Result<()> {
         use super::FenceImpl;
-        let cb = self.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+        let main = &self.queues[crate::stamps::MAIN];
+        let cb = main.queue.commandBuffer().ok_or_else(|| Error::Backend("unable to create a Metal command buffer".into()))?;
+        let last = main.submitted.load(Ordering::Acquire);
+        if last != 0 {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*main.event), last);
+        }
         f(&cb)?;
         {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = main.lock.lock().unwrap();
             cb.commit();
         }
-        MetalFence { cb, first: None, seqs: no_seqs(), list_id: 0, value: 0, gpu: self.clone() }.wait()
+        MetalFence { cb, first: None, seqs: no_seqs(), list_id: 0, queue: crate::stamps::MAIN, value: 0, gpu: self.clone() }.wait()
     }
 
-    /// A list's command buffers, about to be committed (with breadcrumbs: `recent`).
-    pub(crate) fn note_committed(&self, committed: impl IntoIterator<Item = Committed>) {
+    /// A gate for a new list (see `Gate`): a free one with its next value, else a new event.
+    pub(crate) fn take_gate(&self) -> Result<Gate> {
+        if let Some((event, last)) = self.gates.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Ok((event, last + 1));
+        }
+        let event = self.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
+        Ok((event, 1))
+    }
+
+    /// A gate nothing waits for any more below its value (signalled, or its command buffer never
+    /// committed): the next list takes the value after it, which nothing has signalled yet.
+    pub(crate) fn give_back_gate(&self, gate: Gate) {
+        self.gates.lock().unwrap_or_else(|e| e.into_inner()).push(gate);
+    }
+
+    /// A list's command buffers on `queue`, about to be committed (with breadcrumbs: `recent`).
+    pub(crate) fn note_committed(&self, queue: QueueIndex, committed: impl IntoIterator<Item = Committed>) {
         if !self.breadcrumbs {
             return;
         }
-        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recent = self.queues[queue].recent.lock().unwrap_or_else(|e| e.into_inner());
         for c in committed {
             push_recent(&mut recent, c, |c| c.cb.status() == MTLCommandBufferStatus::Completed);
         }
     }
 
-    /// Keep the report of every failed command buffer in `recent`, oldest first (with
-    /// breadcrumbs): a completed command buffer's status is final before its completed handler
-    /// runs. A failed one not completed yet, or older than `MAX_RECENT` lists, is not seen.
+    /// Keep the report of every failed command buffer in each queue's `recent`, oldest first
+    /// (with breadcrumbs): a completed command buffer's status is final before its completed
+    /// handler runs. A failed one not completed yet, or older than `MAX_RECENT` lists of its
+    /// queue, is not seen.
     pub(crate) fn sweep_failures(&self) {
         if !self.breadcrumbs {
             return;
         }
-        let failed: Vec<_> = {
-            let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-            recent.iter().filter(|c| c.cb.status() == MTLCommandBufferStatus::Error).filter_map(|c| Some((c.cb.error()?, c.seqs.clone(), c.list_id, c.trailing))).collect()
-        };
+        let mut failed = Vec::new();
+        for q in &self.queues {
+            let recent = q.recent.lock().unwrap_or_else(|e| e.into_inner());
+            failed.extend(recent.iter().filter(|c| c.cb.status() == MTLCommandBufferStatus::Error).filter_map(|c| Some((c.cb.error()?, c.seqs.clone(), c.list_id, c.trailing))));
+        }
         for (e, seqs, list_id, trailing) in failed {
             keep_failure(self, &e, &seqs, list_id, trailing);
         }
@@ -444,7 +508,9 @@ pub(crate) struct MetalFence {
     pub(crate) seqs: Arc<Vec<(u32, u32)>>,
     /// The core's id of the list (0: not a list).
     pub(crate) list_id: u64,
-    /// The list's number on the queue (`Gpu::submitted`; 0: not a list).
+    /// The physical queue it ran on.
+    pub(crate) queue: QueueIndex,
+    /// The list's number on the queue (`Queue::submitted`; 0: not a list).
     pub(crate) value: u64,
     pub(crate) gpu: Arc<Gpu>,
 }
@@ -457,7 +523,7 @@ impl super::FenceImpl for MetalFence {
         matches!(self.cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
     }
     fn point(&self) -> Option<(QueueIndex, u64)> {
-        (self.value != 0).then_some((crate::stamps::MAIN, self.value))
+        (self.value != 0).then_some((self.queue, self.value))
     }
     fn wait(&self) -> Result<()> {
         // The trailing command buffer runs after the first one completed (also on failure).
@@ -616,21 +682,17 @@ impl MetalDevice {
             // Apple silicon is integrated but compushady always preferred it: report what Metal says.
             is_discrete: !unified && !low_power || removable,
         };
-        // Room for many live lists: a list takes one command buffer when it is created, and a
-        // list with timestamps a second one at its first timestamp or resolve (Metal's default
-        // is 64, and `commandBuffer` blocks past it).
-        let queue = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
-        let fence = device.newFence().expect("Metal fence");
+        let queues = [Queue::new(&device), Queue::new(&device), Queue::new(&device)];
+        // Its command buffers only wait and signal, and finish as the other queues progress.
+        let sync = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
         let timestamp_set = timestamps::timestamp_set(&device);
         let correlation = Mutex::new(timestamps::Correlation::new(&device));
         let scratch = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked).expect("Metal timestamp scratch buffer");
         let gpu = Gpu {
             device,
-            queue,
-            lock: Mutex::new(()),
-            submitted: AtomicU64::new(0),
-            completed: AtomicU64::new(0),
-            fence,
+            queues,
+            sync,
+            gates: Mutex::default(),
             depth_states: Mutex::new(HashMap::new()),
             scratch_pool: Mutex::new(crate::scratch::Pool::new()),
             patch_pool: Mutex::new(crate::scratch::Pool::new()),
@@ -643,7 +705,6 @@ impl MetalDevice {
             sample_pool: Mutex::new(timestamps::SamplePool::default()),
             breadcrumbs,
             failure: Mutex::new(None),
-            recent: Mutex::default(),
         };
         Self { gpu: Arc::new(gpu), info }
     }
@@ -653,8 +714,14 @@ impl DeviceImpl for MetalDevice {
     fn lost_reason(&self) -> Option<String> {
         self.gpu.lost.lock().unwrap().clone()
     }
+    /// The queue's event: signalled by each list's last command buffer once the list and every
+    /// earlier one on the queue ran.
     fn completed(&self, queue: QueueIndex) -> u64 {
-        if queue == crate::stamps::MAIN { self.gpu.completed.load(Ordering::Acquire) } else { 0 }
+        self.gpu.queues.get(queue).map_or(0, Queue::completed)
+    }
+    /// Compute and copy are queues of their own (spec 2026-12-02-async-queues §6.3).
+    fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
+        (kind != crate::QueueKind::Main).then(|| Arc::new(MetalQueue(kind as usize)) as Arc<dyn super::QueueImpl>)
     }
     /// The kept failure report (`keep_failure`: `MetalFence::wait` or a completed handler kept it
     /// before the loss reached the core); nothing after the test hook.
@@ -682,7 +749,9 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some(), reusable_lists: true, int64_atomics: false, int64_atomics_shared: false, async_compute: false, copy_queue: false, copy_timestamps: false }
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some(), reusable_lists: true, int64_atomics: false, int64_atomics_shared: false, async_compute: true, copy_queue: true,
+            // Copy lists sample at their blit encoders' boundaries, as the others.
+            copy_timestamps: self.gpu.timestamp_set.is_some() }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {
@@ -818,8 +887,17 @@ impl DeviceImpl for MetalDevice {
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Ok(Arc::new(unsafe { swapchain::MetalSwapchain::new(self.gpu.clone(), window, desc)? }))
     }
-    fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
-        Ok(Box::new(command_list::MetalCommandList::new(self.gpu.clone())?))
+    fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
+        Ok(Box::new(command_list::MetalCommandList::new(self.gpu.clone(), desc.kind as usize)?))
+    }
+}
+
+/// The compute or copy queue (`QueueKind as usize`).
+struct MetalQueue(QueueIndex);
+
+impl super::QueueImpl for MetalQueue {
+    fn index(&self) -> QueueIndex {
+        self.0
     }
 }
 

@@ -101,23 +101,56 @@ fn slow_increment(device: &Device, buf: &Buffer) -> Compute {
     device.create_compute(&shader, ComputeDesc { uav: &[buf], ..Default::default() }).unwrap()
 }
 
+/// How `ping_pong` makes its buffer and its writer lists.
+#[derive(Clone, Copy, Default)]
+struct PingPong {
+    /// The buffer is placed in a heap (Metal: untracked, ordered by fences within a queue only).
+    placed: bool,
+    /// Each writer list writes two timestamps around its dispatch (Metal: a trailing command
+    /// buffer, the list's last).
+    timestamps: bool,
+}
+
 /// `writer` lists on `write_kind` increment a 64-word buffer slowly; `reader` lists on
 /// `read_kind` copy it into slot `i` of a readback buffer. 200 iterations back to back with no
 /// host wait: slot `i` holds `i + 1` only if every read waited for its write and every write for
 /// the read before it.
 fn ping_pong(write_kind: QueueKind, read_kind: QueueKind) {
+    ping_pong_with(write_kind, read_kind, PingPong::default());
+}
+
+fn ping_pong_with(write_kind: QueueKind, read_kind: QueueKind, how: PingPong) {
     if no_dxc() {
         return;
     }
     const N: u32 = 200;
     for device in devices() {
-        let buf = gpu_u32(&device, &[0; 64]);
+        if how.timestamps && !device.capabilities().timestamps {
+            println!("skipped: {:?} has no timestamps", device.backend());
+            continue;
+        }
+        let heap = how.placed.then(|| device.create_heap(HeapType::Default, 1 << 16).unwrap());
+        let buf = match &heap {
+            Some(heap) => {
+                let buf = device.create_buffer_placed(BufferDesc { size: 256, stride: 4, ..Default::default() }, Some((heap, 0))).unwrap();
+                upload_buffer(&device, &[0; 256]).copy_to(&buf, &CopyRegion::default()).unwrap();
+                buf
+            }
+            None => gpu_u32(&device, &[0; 64]),
+        };
         let inc = slow_increment(&device, &buf);
+        let queries = how.timestamps.then(|| device.create_timestamps(2).unwrap());
         let rb = device.create_buffer(BufferDesc { size: 256 * N as u64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
         let (writer, reader) = (device.queue(write_kind), device.queue(read_kind));
         for i in 0..N {
             let mut w = device.create_command_list_for(write_kind).unwrap();
+            if let Some(q) = &queries {
+                w.write_timestamp(q, 0).unwrap();
+            }
             w.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+            if let Some(q) = &queries {
+                w.write_timestamp(q, 1).unwrap();
+            }
             writer.submit(w).unwrap();
             let mut r = device.create_command_list_for(read_kind).unwrap();
             r.copy(&buf, &rb, &CopyRegion { size: 256, dst_offset: 256 * i as u64, ..Default::default() }).unwrap();
@@ -140,6 +173,21 @@ fn compute_writes_main_reads() {
 #[test]
 fn main_writes_compute_reads() {
     ping_pong(QueueKind::Main, QueueKind::Compute);
+}
+
+#[test]
+fn compute_writes_copy_reads_placed() {
+    ping_pong_with(QueueKind::Compute, QueueKind::Copy, PingPong { placed: true, ..Default::default() });
+}
+
+#[test]
+fn main_writes_compute_reads_placed() {
+    ping_pong_with(QueueKind::Main, QueueKind::Compute, PingPong { placed: true, ..Default::default() });
+}
+
+#[test]
+fn compute_writes_main_reads_with_timestamps() {
+    ping_pong_with(QueueKind::Compute, QueueKind::Main, PingPong { timestamps: true, ..Default::default() });
 }
 
 /// `out[t]` = the wrapping sum of `data[t + 1024 k]`.

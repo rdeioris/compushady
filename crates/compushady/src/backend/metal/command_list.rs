@@ -7,10 +7,11 @@
 //! - Resources created by the device use Metal's tracked hazard mode: Metal orders their uses
 //!   between encoders and command buffers itself, and compute encoders dispatch serially. Only a
 //!   hazard inside a blit or acceleration structure encoder needs a new encoder.
-//! - Resources placed in a heap are untracked. Every encoder that touches one waits for the
-//!   device's fence (`Gpu::fence`) when it opens and updates it when it ends, so it runs after
-//!   every earlier encoder that touched one, in this list or in a list submitted before. That
-//!   covers the hazards between encoders and between lists (the submit-time fix-ups add nothing).
+//! - Resources placed in a heap are untracked. Every encoder that touches one waits for its
+//!   queue's fence (`Queue::fence`) when it opens and updates it when it ends, so it runs after
+//!   every earlier encoder that touched one, in this list or in a list submitted before on the
+//!   queue. That covers the hazards between encoders and between lists of one queue (the
+//!   submit-time fix-ups add nothing).
 //!   Inside a compute encoder a hazard on such a resource is a `memoryBarrierWithScope`. Operations
 //!   on bindless pipelines may reach any resource: they count as touching untracked ones.
 //! - A render pass's encoder always waits for the fence when it opens (its draws are not known
@@ -25,10 +26,23 @@
 //! encoders are chained on the device fence (each updates it and waits for it): a timestamp
 //! follows the work recorded before it. Resolves run in a trailing command buffer (see
 //! `timestamps`); a list without timestamps has one command buffer and no chain.
+//!
+//! Queues (spec 2026-12-02-async-queues §6.3): fences and Metal's hazard tracking do not order
+//! queues, so a list waits for the other queues' events (`Queue::event`) that the core asks
+//! for. A wait in a command buffer holds only the commands after it, and the list's encoders are
+//! recorded before its submit knows its waits: so a list's first command buffer starts with a
+//! wait for its own gate (`Gate`), which the submit opens from the CPU when there is nothing to
+//! wait for, else from a command buffer on `Gpu::sync` that waits for the other queues first.
+//! The list's last command buffer then signals the list's number on its queue's event. The
+//! value covers every earlier list of the queue, as a fence does, because a queue's command
+//! buffers complete, and signal, in commit order: the completed handlers and `push_recent` rely
+//! on it too. Making each list wait for the previous number before signalling its own made a
+//! stream of small lists about 5 times slower on an M2 Pro (Task 6 report), so it is not done.
 
 use std::any::Any;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
 use objc2::Message;
@@ -42,8 +56,8 @@ use super::rasterizer::{IndexBinding, MetalRasterizer, RenderOp, index_type};
 use super::raytracing::{Buffer, MetalAccel, MetalTlasInstances, PendingTlas};
 use super::resource::{MetalResource, is_untracked};
 use super::timestamps::{self, Attachment, ListSamples, MetalTimestamps, Planned, Sample};
-use super::{Committed, Gpu, MetalFence, command_buffer_error, keep_failure, no_seqs};
-use crate::backend::{BarrierImpl, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
+use super::{Committed, Gate, Gpu, MetalFence, command_buffer_error, keep_failure, no_seqs};
+use crate::backend::{BarrierImpl, QueueIndex, BlasGeometryImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RenderPassImpl, ResourceImpl, TimestampRun, TimestampsImpl};
 use crate::render_pass::Load;
 use crate::scratch::{ListScratch, PatchSlots};
 use crate::{Error, Result};
@@ -136,7 +150,11 @@ impl Open {
 
 pub(crate) struct MetalCommandList {
     gpu: Arc<Gpu>,
+    /// The physical queue the list runs on (`QueueKind as usize`).
+    queue: QueueIndex,
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// The gate `cb` waits for before its first encoder (until submit or drop).
+    gate: Option<Gate>,
     open: Option<Open>,
     /// The next operation follows a hazard (any resource): blit and acceleration structure
     /// encoders do not order their commands, it needs a new one.
@@ -186,21 +204,27 @@ pub(crate) struct MetalCommandList {
 unsafe impl Send for MetalCommandList {}
 
 impl MetalCommandList {
-    pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+    pub fn new(gpu: Arc<Gpu>, queue: QueueIndex) -> Result<Self> {
         // Command buffers run in commit order, not creation order: created here, committed at submit.
         // With breadcrumbs, a failure tells each encoder's execution status.
+        let q = &gpu.queues[queue].queue;
         let cb = new_command_buffer(|| {
             if gpu.breadcrumbs {
                 let d = MTLCommandBufferDescriptor::new();
                 d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
-                gpu.queue.commandBufferWithDescriptor(&d)
+                q.commandBufferWithDescriptor(&d)
             } else {
-                gpu.queue.commandBuffer()
+                q.commandBuffer()
             }
         })?;
+        // Before any encoder: the waits for other queues, once the submit knows them.
+        let gate = gpu.take_gate()?;
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate.0), gate.1);
         Ok(Self {
             gpu,
+            queue,
             cb,
+            gate: Some(gate),
             open: None,
             hazard: false,
             untracked_hazard: false,
@@ -228,7 +252,7 @@ impl MetalCommandList {
     fn ensure_trailing(&mut self) -> Result<()> {
         if self.trailing.is_none() {
             let event = self.gpu.device.newSharedEvent().ok_or_else(|| Error::Backend("unable to create a Metal shared event".into()))?;
-            let cb = new_command_buffer(|| self.gpu.queue.commandBuffer())?;
+            let cb = new_command_buffer(|| self.gpu.queues[self.queue].queue.commandBuffer())?;
             self.trailing = Some((cb, event));
         }
         Ok(())
@@ -249,7 +273,7 @@ impl MetalCommandList {
     fn close(&mut self) {
         if let Some(open) = self.open.take() {
             self.last_end = open.end_sample;
-            open.end(&self.gpu.fence);
+            open.end(&self.gpu.queues[self.queue].fence);
             if let Some(s) = self.seqs.last_mut() {
                 s.1 = self.last_seq;
             }
@@ -262,7 +286,7 @@ impl MetalCommandList {
         if kind == Kind::Render {
             return Err(Error::Backend("render encoders open with a render pass".into()));
         }
-        let fence = &*self.gpu.fence;
+        let fence = &*self.gpu.queues[self.queue].fence;
         let planned = self.samples.plan(&self.gpu);
         // After a timestamp, encoders are chained on the fence (module docs).
         let chained = self.samples.seen;
@@ -331,7 +355,7 @@ impl MetalCommandList {
         let Encoder::Blit(e) = &open.encoder else { unreachable!() };
         e.fillBuffer_range_value(&self.gpu.scratch, NSRange::new(0, 4), 0);
         let end = open.end_sample.take();
-        open.end(&self.gpu.fence);
+        open.end(&self.gpu.queues[self.queue].fence);
         Ok(end)
     }
 
@@ -404,6 +428,10 @@ impl Drop for MetalCommandList {
         if !samples.is_empty() {
             self.gpu.sample_pool.lock().unwrap().give_back(samples);
         }
+        // Never committed: nothing waits for the gate.
+        if let Some(gate) = self.gate.take() {
+            self.gpu.give_back_gate(gate);
+        }
     }
 }
 
@@ -427,19 +455,38 @@ fn resource(r: &dyn ResourceImpl) -> Result<&MetalResource> {
 /// waits, review M-6), keeping its report first (with breadcrumbs: the encoders of `seqs`, the
 /// list `list_id`, `trailing` for the list's trailing command buffer), then `then` runs. A
 /// `Weak`, so the handler keeps no device alive.
-fn on_completed(cb: &ProtocolObject<dyn MTLCommandBuffer>, gpu: &Arc<Gpu>, seqs: Arc<Vec<(u32, u32)>>, list_id: u64, trailing: bool, then: impl Fn() + 'static) {
+///
+/// `signal`: the event this command buffer signals and the value (set at commit). A failed
+/// command buffer may not run its signal: the handler sets it, so that the lists waiting for it
+/// (the queue's next list, other queues) still run, on a lost device.
+fn on_completed(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    gpu: &Arc<Gpu>,
+    seqs: Arc<Vec<(u32, u32)>>,
+    list_id: u64,
+    trailing: bool,
+    signal: Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, Arc<AtomicU64>)>,
+    then: impl Fn() + 'static,
+) {
     let gpu = Arc::downgrade(gpu);
     let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
         let cb = unsafe { cb.as_ref() };
-        if cb.status() == MTLCommandBufferStatus::Error
-            && let (Some(g), Some(e)) = (gpu.upgrade(), cb.error())
-        {
-            // The reports before the loss: whoever sees the loss finds them. Every failed command
-            // buffer first (one committed earlier may have faulted, its handler still to run),
-            // then this one.
-            g.sweep_failures();
-            keep_failure(&g, &e, &seqs, list_id, trailing);
-            g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
+        if cb.status() == MTLCommandBufferStatus::Error {
+            if let (Some(g), Some(e)) = (gpu.upgrade(), cb.error()) {
+                // The reports before the loss: whoever sees the loss finds them. Every failed
+                // command buffer first (one committed earlier may have faulted, its handler still
+                // to run), then this one.
+                g.sweep_failures();
+                keep_failure(&g, &e, &seqs, list_id, trailing);
+                g.lost.lock().unwrap().get_or_insert_with(|| command_buffer_error(&e));
+            }
+            // A later list of the queue may have signalled a higher value already: only raised.
+            if let Some((event, value)) = &signal {
+                let value = value.load(Ordering::Acquire);
+                if event.signaledValue() < value {
+                    event.setSignaledValue(value);
+                }
+            }
         }
         then();
     });
@@ -568,7 +615,7 @@ impl CommandListImpl for MetalCommandList {
         result
     }
 
-    fn submit(mut self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(mut self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool, waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         // A failure nobody waited on (the completed handler recorded it): the device is lost.
         if let Some(reason) = self.gpu.lost.lock().unwrap().clone() {
             return Err(Error::DeviceLost { reason, report: None });
@@ -587,26 +634,55 @@ impl CommandListImpl for MetalCommandList {
             let (cb, event) = self.trailing.take().ok_or_else(|| Error::Backend("a Metal list with timestamps has no trailing command buffer".into()))?;
             cb.setLabel(self.cb.label().as_deref());
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
-            self.samples.encode_trailing(&cb, &self.gpu.fence)?;
+            self.samples.encode_trailing(&cb, &self.gpu.queues[self.queue].fence)?;
             Some((cb, event))
         } else {
             None
         };
+        // The waits for other queues (spec 2026-12-02-async-queues §6.3): a command buffer on
+        // `sync` waits for each, then opens the gate. Made before anything is taken from the list,
+        // so a failure leaves it to `Drop`.
+        let events = waits.iter().map(|&(q, value)| Ok((&self.gpu.queues.get(q).ok_or_else(|| Error::Backend(format!("no Metal queue {q}")))?.event, value))).collect::<Result<Vec<_>>>()?;
+        let head = if waits.is_empty() { None } else { Some(new_command_buffer(|| self.gpu.sync.commandBuffer())?) };
+        let gate = self.gate.take().ok_or_else(|| Error::Backend("a Metal list submitted twice".into()))?;
+        match &head {
+            None => {
+                gate.0.setSignaledValue(gate.1);
+                self.gpu.give_back_gate(gate);
+            }
+            Some(head) => {
+                for (event, value) in events {
+                    head.encodeWaitForEvent_value(ProtocolObject::from_ref(&**event), value);
+                }
+                head.encodeSignalEvent_value(ProtocolObject::from_ref(&*gate.0), gate.1);
+                // Back once signalled; a failed wait opens the gate (the device is lost).
+                let pool = Arc::downgrade(&self.gpu);
+                let block = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    let cb = unsafe { cb.as_ref() };
+                    if cb.status() == MTLCommandBufferStatus::Error && gate.0.signaledValue() < gate.1 {
+                        gate.0.setSignaledValue(gate.1);
+                    }
+                    if let Some(g) = pool.upgrade() {
+                        g.give_back_gate(gate.clone());
+                    }
+                });
+                unsafe { head.addCompletedHandler(RcBlock::as_ptr(&block)) };
+            }
+        }
         // Kept until the last command buffer completes; then the samples go back to the pool.
         let keep = std::mem::take(&mut self.keep);
         let samples = std::sync::Mutex::new(self.samples.take_chunks());
         let pool = Arc::downgrade(&self.gpu);
-        // The list's number, taken at its commit: the queue completed it with this handler.
-        let number = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let completed = number.clone();
+        // The list's number, taken at its commit: its last command buffer signals it.
+        let number = Arc::new(AtomicU64::new(0));
+        let signal = Some((self.gpu.queues[self.queue].event.clone(), number.clone()));
         let release = move || {
             let _ = &keep;
             let samples = std::mem::take(&mut *samples.lock().unwrap());
-            if let Some(g) = pool.upgrade() {
-                g.completed.fetch_max(completed.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::AcqRel);
-                if !samples.is_empty() {
-                    g.sample_pool.lock().unwrap().give_back(samples);
-                }
+            if let Some(g) = pool.upgrade()
+                && !samples.is_empty()
+            {
+                g.sample_pool.lock().unwrap().give_back(samples);
             }
         };
         // The numbers of the list's encoders, for a failure's report (the trailing command
@@ -617,21 +693,28 @@ impl CommandListImpl for MetalCommandList {
         match &trailing {
             Some((cb, event)) => {
                 let event = event.clone();
-                on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, move || event.setSignaledValue(1));
-                on_completed(cb, &self.gpu, no_seqs(), list_id, true, release);
+                on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, None, move || event.setSignaledValue(1));
+                on_completed(cb, &self.gpu, no_seqs(), list_id, true, signal, release);
             }
-            None => on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, release),
+            None => on_completed(&self.cb, &self.gpu, seqs.clone(), list_id, false, signal, release),
         }
         // A failure sweeps them (breadcrumbs only), in commit order.
         if self.gpu.breadcrumbs {
             let main = Committed { cb: self.cb.clone(), seqs: seqs.clone(), list_id, trailing: false };
             let after = trailing.as_ref().map(|(cb, _)| Committed { cb: cb.clone(), seqs: no_seqs(), list_id, trailing: true });
-            self.gpu.note_committed(std::iter::once(main).chain(after));
+            self.gpu.note_committed(self.queue, std::iter::once(main).chain(after));
         }
         let value = {
-            let _guard = self.gpu.lock.lock().unwrap();
-            let value = self.gpu.submitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            number.store(value, std::sync::atomic::Ordering::Release);
+            let queue = &self.gpu.queues[self.queue];
+            let _guard = queue.lock.lock().unwrap();
+            let value = queue.submitted.fetch_add(1, Ordering::Relaxed) + 1;
+            number.store(value, Ordering::Release);
+            // No encoder is open: after the list's work (module docs).
+            let last = trailing.as_ref().map_or(&self.cb, |(cb, _)| cb);
+            last.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.event), value);
+            if let Some(head) = &head {
+                head.commit();
+            }
             self.cb.commit();
             if let Some((cb, _)) = &trailing {
                 cb.commit();
@@ -652,8 +735,8 @@ impl CommandListImpl for MetalCommandList {
         // The list is done when its trailing command buffer is; its own reports its loss.
         let gpu = self.gpu.clone();
         Ok(Arc::new(match trailing {
-            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()), seqs, list_id, value, gpu },
-            None => MetalFence { cb: self.cb.clone(), first: None, seqs, list_id, value, gpu },
+            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()), seqs, list_id, queue: self.queue, value, gpu },
+            None => MetalFence { cb: self.cb.clone(), first: None, seqs, list_id, queue: self.queue, value, gpu },
         }))
     }
 
@@ -1003,7 +1086,7 @@ impl MetalCommandList {
         if self.gpu.device.supportsFamily(MTLGPUFamily::Metal3) {
             stages |= MTLRenderStages::Object | MTLRenderStages::Mesh;
         }
-        enc.waitForFence_beforeStages(&self.gpu.fence, stages);
+        enc.waitForFence_beforeStages(&self.gpu.queues[self.queue].fence, stages);
         enc.setLabel(self.encoder_label().as_deref());
         let (w, h) = (pass.width, pass.height);
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
@@ -1068,7 +1151,7 @@ impl MetalCommandList {
         self.close();
         let planned = self.samples.plan(&self.gpu);
         // After a timestamp, the pass is chained on the fence (module docs).
-        let fence = if touches || self.samples.seen { Some(&*self.gpu.fence) } else { None };
+        let fence = if touches || self.samples.seen { Some(&*self.gpu.queues[self.queue].fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
         r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), planned.as_ref().map(|p| &p.attachment))?;
         // The pass exists: count it, and let it carry the pending timestamp (review m-5). Its
