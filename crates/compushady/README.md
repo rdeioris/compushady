@@ -560,14 +560,12 @@ Metal shared event) when they conflict:
   `build_tlas_from` on D3D12 and Vulkan), a list that starts with a full barrier, a present, and
   the first use of a resource such work may have touched, wait for everything submitted on the
   other queues;
-* waits for work already done are dropped, and several waits on one queue become one.
+* waits for work already done are dropped on D3D12 and Metal, and several waits on one queue
+  become one.
 
-On Vulkan "already done" means the other queue's timeline semaphore has reached the value, read
-on the host when the list is submitted, as D3D12 and Metal read their fences and events. Read
-strictly, Vulkan's memory model makes another queue's writes visible only through a GPU-side
-semaphore wait; completed submissions' writes are visible in practice, and a wait the GPU has
-passed would only give the driver a reason to order the list behind the other queue's running
-work. `COMPUSHADY_STRICT_QUEUE_WAITS=1` keeps every wait instead.
+On Vulkan every cross-queue wait is kept, also for a value the other queue's timeline semaphore
+has already reached: Vulkan's memory model makes another queue's writes visible only through a
+GPU-side semaphore wait, and synchronization validation reports a dropped wait as a race.
 
 `Queue::wait(&fence)` adds a wait for what compushady can't see, such as data written through a
 mapped buffer that another queue's list reads; it applies to the next list submitted on that
@@ -651,16 +649,13 @@ upload gives 0.95–1.00x / 1.02–1.07x (Task 1: 1.20x) and the two dispatches 
 (overlap 1.00), except where noted below the table: the queues do run together, and the GPU
 shares itself between them.
 
-* On Vulkan on the RTX 3070 (Windows), B ran after A in workloads 1 and 3 (overlap 0.00). In
-  workload 1 it waited for a main-queue value that had already completed (its TLAS was last
-  built on the main queue, in the one-queue run, and the Vulkan backend then never treated a
-  value as known complete): with `--no-one-queue` B ran inside A as on D3D12. In workload 3 the
-  driver ran the two dispatches one after the other even with no wait. The Vulkan backend now
-  drops waits the GPU has passed (see "Automatic waits"), so these lists carry no wait at all,
-  yet workload 1 still shows overlap 0.00 on that driver: a TLAS build on the compute queue
-  runs after the main queue's dispatch whenever the main queue built a TLAS just before (any
-  TLAS: with `--no-one-queue`, where it doesn't, overlap is 1.00). That is the driver's own
-  ordering, not a compushady wait; RADV, D3D12 and Metal overlap there.
+* On Vulkan on the RTX 3070 (Windows, driver 610.88), B ran after A in workloads 1 and 3
+  (overlap 0.00), with or without waits. In workload 1 a TLAS build on the compute queue runs
+  after the main queue's work whenever the main queue built a TLAS just before (any TLAS: a
+  build with every cross-queue wait dropped still gave 0.00; with `--no-one-queue`, where main
+  builds none, overlap is 1.00). In workload 3 the driver ran the two dispatches one after the
+  other with no wait. So on that driver async compute gains nothing for acceleration-structure
+  builds; D3D12 on the same GPU, RADV and Metal overlap.
 * On the RX 6650 XT the upload doesn't hide the dispatch as it did natively (1.28x): the two
   queues share the GPU and the dispatch stretches over the whole upload.
 * Clocks during the runs: the RTX 3070 at 1815–1965 MHz (P0); the RX 6650 XT's aren't readable

@@ -311,13 +311,6 @@ impl Queue {
     }
 }
 
-/// `COMPUSHADY_STRICT_QUEUE_WAITS=1`: keep every cross-queue wait, also for timeline values the
-/// other queue already reached (spec 2026-12-02-async-queues §12). Read once.
-pub(crate) fn strict_queue_waits() -> bool {
-    static STRICT: OnceLock<bool> = OnceLock::new();
-    *STRICT.get_or_init(|| std::env::var("COMPUSHADY_STRICT_QUEUE_WAITS").is_ok_and(|v| v == "1"))
-}
-
 /// One queue family as the queue selection sees it (spec 2026-12-02-async-queues §6.2).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FamilyInfo {
@@ -1992,16 +1985,9 @@ impl Logical {
             wait_values.push(v);
             wait_semaphores.push(timeline);
         }
-        let strict = strict_queue_waits();
         for &(q, v) in waits {
             // Every queue has a timeline once there are several (`create_logical`).
             if let Some(t) = self.queues.get(q).and_then(|other| other.timeline) {
-                // A value the other queue's timeline already reached is not waited for (unless
-                // `COMPUSHADY_STRICT_QUEUE_WAITS=1`): see `DeviceImpl::completed`. A failed query
-                // (a lost device) keeps the wait.
-                if !strict && unsafe { self.device.get_semaphore_counter_value(t) }.is_ok_and(|reached| reached >= v) {
-                    continue;
-                }
                 wait_values.push(v);
                 wait_semaphores.push(t);
             }
@@ -2365,21 +2351,13 @@ impl DeviceImpl for VulkanDevice {
         let index = self.queue_index(kind);
         (index != MAIN).then(|| Arc::new(VulkanQueue { index }) as Arc<dyn super::QueueImpl>)
     }
-    /// The queue's timeline value, as on D3D12 and Metal, so the core drops waits for work the
-    /// GPU already finished (spec 2026-12-02-async-queues §12, user ruling of 2026-12-03): a
-    /// submission carrying a wait, even a satisfied one, gives the driver a reason to hold it
-    /// behind the other queue's running work. Vulkan's memory model makes writes visible to
-    /// another queue only through a semaphore wait; completed submissions' writes are visible in
-    /// practice. `COMPUSHADY_STRICT_QUEUE_WAITS=1` reports 0 instead (never known complete), so
-    /// every cross-queue wait is kept. The core asks this only for other queues than a list's own.
-    fn completed(&self, queue: QueueIndex) -> u64 {
-        if strict_queue_waits() {
-            return 0;
-        }
-        match self.logical.get() {
-            Some(Ok(l)) => l.completed(queue),
-            _ => 0,
-        }
+    /// Never known complete (0): the core then keeps every cross-queue wait, also for work the
+    /// timeline already passed. Reading a timeline value on the host makes nothing visible to
+    /// another queue (only a semaphore wait does, in Vulkan's memory model), and synchronization
+    /// validation reports such a use as a race (SYNC-HAZARD-*-RACING-*). A wait for a value
+    /// already reached costs nothing. The core asks this only for other queues than a list's own.
+    fn completed(&self, _queue: QueueIndex) -> u64 {
+        0
     }
     fn lost_info(&self) -> super::LostInfo {
         let Some(Ok(l)) = self.logical.get() else { return super::LostInfo::default() };
