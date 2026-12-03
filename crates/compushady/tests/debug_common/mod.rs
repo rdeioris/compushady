@@ -23,7 +23,12 @@ pub fn clean(device: &Device) {
     // Only the compute and ray tracing bind points' commands are filtered: on draws, 08608 is a
     // real check.
     const FALSE_08608: &[&str] = &["VUID-vkCmdTraceRaysKHR-None-08608", "VUID-vkCmdTraceRaysIndirectKHR-None-08608", "VUID-vkCmdDispatch-None-08608", "VUID-vkCmdDispatchIndirect-None-08608", "VUID-vkCmdDispatchBase-None-08608"];
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") || FALSE_08608.iter().any(|v| m.contains(v));
+    // Layer 1.3.280's synchronization validation also reports a write-after-write between two
+    // VK_AMD_buffer_marker writes (the breadcrumbs). VK_AMD_buffer_marker orders a marker write
+    // after the earlier ones at the same or an earlier stage, which compushady's are; layer
+    // 1.4.341 doesn't report them.
+    let amd_markers = |m: &str| m.contains("SYNC-HAZARD-WRITE-AFTER-WRITE") && m.contains("vkCmdWriteBufferMarkerAMD():") && m.contains("command: vkCmdWriteBufferMarkerAMD,");
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") || FALSE_08608.iter().any(|v| m.contains(v)) || amd_markers(m);
     let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
     assert!(reports.is_empty(), "{:?} validation reports:\n{reports:#?}", device.backend());
 }
