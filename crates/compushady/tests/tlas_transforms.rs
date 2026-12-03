@@ -127,3 +127,415 @@ fn write_range_moves_one() {
         clean(&device);
     }
 }
+
+/// Whether `device` writes TLAS transforms on the GPU. Until their tasks land, Vulkan and Metal
+/// return `Error::Unsupported` for the command: exactly that is a skip, anything else fails.
+fn transforms_supported(device: &Device) -> bool {
+    let instances = device.create_tlas_instances(1).unwrap();
+    let src = gpu_buffer(device, &bytes(&[0f32; 12]), 0);
+    let mut list = device.create_command_list().unwrap();
+    match list.write_tlas_transforms(&instances, &src, 0, 0, 1) {
+        Ok(()) => true,
+        Err(Error::Unsupported(m)) if matches!(device.backend(), BackendKind::Vulkan | BackendKind::Metal) => {
+            println!("skipped: {:?}: {m}", device.backend());
+            false
+        }
+        other => panic!("{:?}: write_tlas_transforms: {other:?}", device.backend()),
+    }
+}
+
+/// Devices with ray tracing, reusable lists and GPU-written transforms.
+fn transform_devices() -> Vec<Device> {
+    tlas_devices().into_iter().filter(transforms_supported).collect()
+}
+
+/// The 12 floats of the box moved to (`x`, `y`, 0), row-major.
+fn moved(x: f32, y: f32) -> [f32; 12] {
+    [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0]
+}
+
+/// Three boxes with ids 10, 11 and 12, one on each ray of `RAYS_X`, in a TLAS that allows
+/// updates, built from them.
+struct Three {
+    tlas: Tlas,
+    instances: TlasInstances,
+    out: Buffer,
+    rays: Compute,
+}
+
+/// The hits of `Three::place`.
+const PLACED: [(f32, u32); 3] = [(1.5, 10), (2.5, 11), (3.5, 12)];
+
+impl Three {
+    fn new(device: &Device, blas: &Blas) -> Three {
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: 3, flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        let instances = device.create_tlas_instances(3).unwrap();
+        let out = gpu_buffer(device, &bytes(&[0f32; 6]), 4);
+        let rays = Self::rays_into(device, &tlas, &out);
+        let three = Three { tlas, instances, out, rays };
+        three.place(blas);
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas_from(&three.tlas, &three.instances, BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        three
+    }
+
+    fn rays_into(device: &Device, tlas: &Tlas, out: &Buffer) -> Compute {
+        device.create_compute(&shaders::hlsl(RAYS_X, "main", "cs_6_5"), ComputeDesc { srv: &[tlas.resource()], uav: &[out], ..Default::default() }).unwrap()
+    }
+
+    /// The CPU writes the boxes at x = 2, 3 and 4 (hits `PLACED`).
+    fn place(&self, blas: &Blas) {
+        self.instances.write(&[at(blas, 2.0, 0.0, 10), at(blas, 3.0, 3.0, 11), at(blas, 4.0, 6.0, 12)]).unwrap();
+    }
+
+    /// Update the TLAS from the instances and cast the rays.
+    fn update_and_trace(&self, list: &mut CommandList) {
+        list.build_tlas_from(&self.tlas, &self.instances, BuildMode::Update).unwrap();
+        list.dispatch(&self.rays, 1, 1, 1, &[]).unwrap();
+    }
+}
+
+/// Spec §7 tests 1 and 7: a transform copied from a buffer that an Upload buffer refills between
+/// submissions moves the hit, in a recorded list or in one-shot lists.
+fn gpu_move(one_shot: bool) {
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        let upload = device.create_buffer(BufferDesc { size: 48, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let src = device.create_buffer(BufferDesc { size: 48, ..Default::default() }).unwrap();
+        let record = |list: &mut CommandList| {
+            list.copy(&upload, &src, &CopyRegion::default()).unwrap();
+            list.write_tlas_transforms(&s.instances, &src, 0, 0, 1).unwrap();
+            s.update_and_trace(list);
+        };
+        let recorded = (!one_shot).then(|| {
+            let mut list = device.create_reusable_command_list().unwrap();
+            record(&mut list);
+            list.finish().unwrap()
+        });
+        for x in [3.0f32, 7.0, 4.0] {
+            upload.upload(&bytes(&moved(x, 0.0)), 0).unwrap();
+            let fence = match &recorded {
+                Some(r) => device.submit_recorded(r).unwrap(),
+                None => {
+                    let mut list = device.create_command_list().unwrap();
+                    record(&mut list);
+                    device.submit(list).unwrap()
+                }
+            };
+            fence.wait().unwrap();
+            assert_hits(backend, &hits(&device, &s.out), &[(x - 0.5, 10), PLACED[1], PLACED[2]], &format!("x = {x}"));
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn gpu_transform_moves_hit() {
+    gpu_move(false);
+}
+
+#[test]
+fn one_shot_transform_write() {
+    gpu_move(true);
+}
+
+/// Five rays from a buffer of (origin, direction) pairs: `result[2 * i]` gets ray i's hit
+/// distance and `result[2 * i + 1]` the instance id, or -1.
+const RAYS_FROM: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+StructuredBuffer<float4> rays : register(t1);
+RWStructuredBuffer<float> result : register(u0);
+[numthreads(5, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    RayDesc ray;
+    ray.Origin = rays[2 * tid.x].xyz;
+    ray.Direction = rays[2 * tid.x + 1].xyz;
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    result[2 * tid.x] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1;
+    result[2 * tid.x + 1] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? (float)q.CommittedInstanceID() : -1;
+}
+"#;
+
+/// Spec §7 test 2: a rotation of 90 degrees about z, a scale of (2, 1, 0.5) and a translation of
+/// (4, 1, 0), written by the CPU and by the GPU, give the same hits on five rays. The box lands on
+/// x in [3.5, 4.5], y in [0, 2], z in [-0.25, 0.25]: a transposed, offset or wrongly strided copy
+/// misses some rays.
+#[test]
+fn gpu_and_cpu_layouts_agree() {
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        // Rotation times scale in the upper 3x3, the translation in the last column.
+        let m = [0.0f32, -1.0, 0.0, 4.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0];
+        let transform = [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]], [m[8], m[9], m[10], m[11]]];
+        let rays: [[f32; 4]; 10] = [
+            [0.0, 0.5, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.9, 0.2, 0.0], [1.0, 0.0, 0.0, 0.0],
+            [4.2, 5.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0],
+            [3.8, 5.0, 0.1, 0.0], [0.0, -1.0, 0.0, 0.0],
+            [4.0, 1.0, -5.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+        ];
+        let want = [(3.5, 20), (3.5, 20), (3.0, 20), (3.0, 20), (4.75, 20)];
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        let instances = device.create_tlas_instances(1).unwrap();
+        let ray_buffer = gpu_buffer(&device, &bytes(&rays), 16);
+        let out = gpu_buffer(&device, &bytes(&[0f32; 10]), 4);
+        let trace = device.create_compute(&shaders::hlsl(RAYS_FROM, "main", "cs_6_5"), ComputeDesc { srv: &[tlas.resource(), &ray_buffer], uav: &[&out], ..Default::default() }).unwrap();
+        let src = gpu_buffer(&device, &bytes(&m), 0);
+        // The CPU's.
+        instances.write(&[TlasInstance::new(&blas, transform, 20)]).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        list.dispatch(&trace, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let cpu: Vec<f32> = words_of(&device, &out).into_iter().map(f32::from_le_bytes).collect();
+        let cpu_hits: Vec<(f32, f32)> = cpu.chunks(2).map(|c| (c[0], c[1])).collect();
+        assert_hits(backend, &cpu_hits, &want, "CPU-written");
+        // The GPU's, over an instance the CPU put elsewhere (all rays miss it).
+        instances.write(&[at(&blas, 50.0, 50.0, 20)]).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Update).unwrap();
+        list.dispatch(&trace, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap().wait().unwrap();
+        let gpu: Vec<f32> = words_of(&device, &out).into_iter().map(f32::from_le_bytes).collect();
+        assert_eq!(gpu, cpu, "{backend:?}: GPU-written against CPU-written hits");
+        clean(&device);
+    }
+}
+
+/// Spec §7 test 3: `first = 1, count = 1`, from the second of three transforms in the source,
+/// moves only id 11.
+#[test]
+fn partial_range() {
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        let src = gpu_buffer(&device, &bytes(&[moved(9.0, 0.0), moved(5.0, 3.0), moved(9.0, 6.0)]), 0);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&s.instances, &src, 48, 1, 1).unwrap();
+        s.update_and_trace(&mut list);
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &[PLACED[0], (4.5, 11), PLACED[2]], "instance 1 moved");
+        clean(&device);
+    }
+}
+
+/// Spec §7 test 4: write A, update, trace into one buffer; write B, update, trace into another,
+/// in one list. The first trace sees A and the second B, at every submission (D3D12's two
+/// native copies take turns).
+#[test]
+fn two_writes_in_one_list() {
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        let second = gpu_buffer(&device, &bytes(&[0f32; 6]), 4);
+        let rays2 = Three::rays_into(&device, &s.tlas, &second);
+        let src = gpu_buffer(&device, &bytes(&[moved(5.0, 0.0), moved(8.0, 0.0)]), 0);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&s.instances, &src, 0, 0, 1).unwrap();
+        s.update_and_trace(&mut list);
+        list.write_tlas_transforms(&s.instances, &src, 48, 0, 1).unwrap();
+        list.build_tlas_from(&s.tlas, &s.instances, BuildMode::Update).unwrap();
+        list.dispatch(&rays2, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        for n in 0..3 {
+            s.place(&blas);
+            device.submit_recorded(&recorded).unwrap().wait().unwrap();
+            assert_hits(backend, &hits(&device, &s.out), &[(4.5, 10), PLACED[1], PLACED[2]], &format!("submission {n}: A"));
+            assert_hits(backend, &hits(&device, &second), &[(7.5, 10), PLACED[1], PLACED[2]], &format!("submission {n}: B"));
+        }
+        clean(&device);
+    }
+}
+
+/// Writes tick `base + k`'s transform of instance 0: the box at x = 2 + base + k.
+const TICK: &str = r#"
+struct Push { uint k; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+StructuredBuffer<uint> base : register(t0);
+RWStructuredBuffer<float> transforms : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    float x = 2.0 + (float)(base[0] + push.k);
+    float m[12] = { 1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0 };
+    for (uint i = 0; i < 12; i++)
+        transforms[i] = m[i];
+}
+"#;
+
+/// Casts ray 0 of `RAYS_X` and writes its hit distance into slot `base + k`.
+const TICK_RAY: &str = r#"
+struct Push { uint k; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+RaytracingAccelerationStructure scene : register(t0);
+StructuredBuffer<uint> base : register(t1);
+RWStructuredBuffer<float> result : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    RayDesc ray;
+    ray.Origin = float3(0, 0, 0);
+    ray.Direction = float3(1, 0, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    result[base[0] + push.k] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1;
+}
+"#;
+
+const ADD_K: &str = r#"
+RWStructuredBuffer<uint> base : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    base[0] += 4;
+}
+"#;
+
+/// Spec §7 test 5: K = 4 ticks per recorded list, each a dispatch computing the transform of
+/// tick `base + k`, the transform write, an update and a ray; the list ends by adding K to `base`
+/// on the GPU. Three submissions without waiting give the 12 ticks in order.
+#[test]
+fn compute_written_ticks() {
+    const K: u32 = 4;
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        let instances = device.create_tlas_instances(1).unwrap();
+        instances.write(&[at(&blas, 2.0, 0.0, 10)]).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let base = gpu_buffer(&device, &bytes(&[0u32]), 4);
+        let src = gpu_buffer(&device, &bytes(&[0f32; 12]), 4);
+        let out = gpu_buffer(&device, &bytes(&[0f32; 12]), 4);
+        let tick = device.create_compute(&shaders::hlsl(TICK, "main", "cs_6_0"), ComputeDesc { srv: &[&base], uav: &[&src], push_size: 4, ..Default::default() }).unwrap();
+        let ray = device.create_compute(&shaders::hlsl(TICK_RAY, "main", "cs_6_5"), ComputeDesc { srv: &[tlas.resource(), &base], uav: &[&out], push_size: 4, ..Default::default() }).unwrap();
+        let add = device.create_compute(&shaders::hlsl(ADD_K, "main", "cs_6_0"), ComputeDesc { uav: &[&base], ..Default::default() }).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        for k in 0..K {
+            list.dispatch(&tick, 1, 1, 1, &k.to_le_bytes()).unwrap();
+            list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+            list.build_tlas_from(&tlas, &instances, BuildMode::Update).unwrap();
+            list.dispatch(&ray, 1, 1, 1, &k.to_le_bytes()).unwrap();
+        }
+        list.dispatch(&add, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        let fences: Vec<Fence> = (0..3).map(|_| device.submit_recorded(&recorded).unwrap()).collect();
+        for f in fences {
+            f.wait().unwrap();
+        }
+        let got: Vec<f32> = words_of(&device, &out).into_iter().map(f32::from_le_bytes).collect();
+        let want: Vec<f32> = (0..12).map(|t| 1.5 + t as f32).collect();
+        assert_eq!(got, want, "{backend:?}: the 12 ticks");
+        assert_eq!(recorded.debug_submit_count(), 3, "{backend:?}");
+        if backend == BackendKind::D3D12 {
+            assert!(recorded.debug_replays() < 3, "{backend:?}: no submission ran natively");
+        }
+        clean(&device);
+    }
+}
+
+/// Spec §7 test 6: a GPU-written transform persists into a later list that only builds; a CPU
+/// `write` replaces it; `write` and `write_range` are refused while a submission that only
+/// writes transforms is in flight.
+#[test]
+fn gpu_writes_persist_and_cpu_wins() {
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        let src = gpu_buffer(&device, &bytes(&moved(5.0, 0.0)), 0);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&s.instances, &src, 0, 0, 1).unwrap();
+        s.update_and_trace(&mut list);
+        let write = list.finish().unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        s.update_and_trace(&mut list);
+        let build = list.finish().unwrap();
+        device.submit_recorded(&write).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &[(4.5, 10), PLACED[1], PLACED[2]], "written");
+        device.submit_recorded(&build).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &[(4.5, 10), PLACED[1], PLACED[2]], "persisted");
+        s.place(&blas);
+        device.submit_recorded(&build).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &PLACED, "the CPU's write");
+        // About 50 ms on a desktop GPU, before a list that only writes transforms.
+        let (long, _data) = long_compute(&device, 25 << 20).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.dispatch(&long, 64, 1, 1, &[]).unwrap();
+        list.write_tlas_transforms(&s.instances, &src, 0, 0, 1).unwrap();
+        let only_writes = list.finish().unwrap();
+        let fence = device.submit_recorded(&only_writes).unwrap();
+        assert!(matches!(s.instances.write(&[at(&blas, 2.0, 0.0, 10)]), Err(Error::Value(_))), "{backend:?}: write while a transform write is in flight");
+        assert!(matches!(s.instances.write_range(0, &[at(&blas, 2.0, 0.0, 10)]), Err(Error::Value(_))), "{backend:?}: write_range while a transform write is in flight");
+        fence.wait().unwrap();
+        device.submit_recorded(&build).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &[(4.5, 10), PLACED[1], PLACED[2]], "after the transform-only submission");
+        s.place(&blas);
+        device.submit_recorded(&build).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &PLACED, "the CPU's write after it");
+        clean(&device);
+    }
+}
+
+/// Spec §7 test 8: each refusal is an `Error::Value` that leaves the list usable, `count == 0`
+/// succeeds, and a valid write on the same list then moves the hit.
+#[test]
+fn transform_write_errors() {
+    for device in transform_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        let src = gpu_buffer(&device, &bytes(&[moved(9.0, 0.0), moved(6.0, 0.0)]), 0);
+        let readback = device.create_buffer(BufferDesc { size: 96, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let texture = device.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let other = Device::best(backend).unwrap();
+        let foreign = gpu_buffer(&other, &bytes(&[0f32; 24]), 0);
+        let foreign_instances = other.create_tlas_instances(3).unwrap();
+        let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.write_tlas_transforms(&s.instances, &src, 0, 2, 2)), "{backend:?}: past max_instances");
+        assert!(value(list.write_tlas_transforms(&s.instances, &src, 2, 0, 1)), "{backend:?}: unaligned offset");
+        assert!(value(list.write_tlas_transforms(&s.instances, &src, 52, 0, 1)), "{backend:?}: past the end of the source");
+        assert!(value(list.write_tlas_transforms(&s.instances, &src, 0, 0, 3)), "{backend:?}: more transforms than the source holds");
+        assert!(value(list.write_tlas_transforms(&s.instances, &src, u64::MAX - 3, 0, 1)), "{backend:?}: overflowing range");
+        assert!(value(list.write_tlas_transforms(&s.instances, &texture, 0, 0, 1)), "{backend:?}: texture");
+        assert!(value(list.write_tlas_transforms(&s.instances, s.tlas.resource(), 0, 0, 1)), "{backend:?}: TLAS");
+        assert!(value(list.write_tlas_transforms(&s.instances, &readback, 0, 0, 1)), "{backend:?}: readback");
+        assert!(value(list.write_tlas_transforms(&s.instances, &foreign, 0, 0, 1)), "{backend:?}: another device's buffer");
+        assert!(value(list.write_tlas_transforms(&foreign_instances, &src, 0, 0, 1)), "{backend:?}: another device's instances");
+        if device.capabilities().rasterizer {
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &texture, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            assert!(value(list.write_tlas_transforms(&s.instances, &src, 0, 0, 1)), "{backend:?}: in a pass");
+            list.end_render().unwrap();
+        }
+        list.write_tlas_transforms(&s.instances, &src, 0, 3, 0).unwrap();
+        list.write_tlas_transforms(&s.instances, &src, 48, 0, 1).unwrap();
+        s.update_and_trace(&mut list);
+        device.submit(list).unwrap().wait().unwrap();
+        assert_hits(backend, &hits(&device, &s.out), &[(5.5, 10), PLACED[1], PLACED[2]], "the valid write after the refusals");
+        clean(&device);
+    }
+}

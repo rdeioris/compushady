@@ -19,7 +19,10 @@
 //!   fix-ups start from is their real state;
 //! - Upload (GENERIC_READ) and Readback (COPY_DEST) resources and acceleration structures
 //!   (RAYTRACING_ACCELERATION_STRUCTURE) never change state; acceleration structures get UAV
-//!   barriers between builds and their uses.
+//!   barriers between builds and their uses;
+//! - TLAS instance buffers (a custom heap, outside the tracker) are COMMON at the start of each
+//!   segment; the segment tracks them itself around builds and transform writes
+//!   (`instance_states`).
 //!
 //! Heap and bindless pipelines reach resources the list cannot see, which D3D12 promotes from
 //! COMMON as they are used: the list is cut into segments around each such operation, each
@@ -170,6 +173,11 @@ pub(crate) struct D3d12CommandList {
     /// Per patch chunk: the current segment left it in INDIRECT_ARGUMENT (else it is in COMMON,
     /// promoted to COPY_DEST by the next copy: every segment starts with it decayed, Q7).
     patch_indirect: Vec<bool>,
+    /// The state of each TLAS instance buffer the current segment used, by the address of its
+    /// `D3d12TlasInstances` (spec 2026-12-03-gpu-tlas-transforms §5.2). Absent: COMMON, as every
+    /// segment starts (buffers decay between segments). A build from instances promotes it to
+    /// NON_PIXEL_SHADER_RESOURCE; a transform write goes through COPY_DEST back to it.
+    instance_states: HashMap<usize, D3D12_RESOURCE_STATES>,
     /// Buffers and simultaneous-access textures the current segment's barriers touched, by
     /// resource.
     decaying: HashMap<usize, Decaying>,
@@ -209,6 +217,7 @@ impl D3d12CommandList {
             accel_scratch: ListScratch::new(crate::scratch::cap(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64),
             patches: PatchSlots::new(RAYS_DESC_BYTES),
             patch_indirect: Vec::new(),
+            instance_states: HashMap::new(),
             decaying: HashMap::new(),
             bound: Bound::default(),
             scratch: Vec::new(),
@@ -302,6 +311,10 @@ impl D3d12CommandList {
         // Buffers decay to COMMON between segments: so do the patch chunks. This holds because
         // each segment is its own ExecuteCommandLists (see `submit_segments`).
         self.patch_indirect.iter_mut().for_each(|s| *s = false);
+        // And the TLAS instance buffers. Validation can't check this: the debug layer and
+        // GPU-based validation take a buffer's first "before" state in a list on trust (spec
+        // 2026-12-03-gpu-tlas-transforms §5.2); it rests on the decay rules, as the line above.
+        self.instance_states.clear();
         // A new list starts with nothing set.
         self.bound = Bound::default();
         Ok(())
@@ -756,6 +769,11 @@ fn key(r: &dyn ResourceImpl) -> usize {
     r as *const dyn ResourceImpl as *const () as usize
 }
 
+/// The key of a TLAS instance buffer in `instance_states`.
+fn instances_key(i: &super::raytracing::D3d12TlasInstances) -> usize {
+    i as *const _ as usize
+}
+
 /// Resources created with ALLOW_UNORDERED_ACCESS (UAV barriers apply to them).
 fn uav_capable(r: &D3d12Resource) -> bool {
     r.uav
@@ -1028,8 +1046,32 @@ impl CommandListImpl for D3d12CommandList {
                 let i = instances.as_any().downcast_ref::<super::raytracing::D3d12TlasInstances>().ok_or_else(|| Error::Value("expected d3d12 TLAS instances".into()))?;
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
                 a.record_build_tlas_from(&self.list()?, i, scratch, mode)?;
+                // No transition: the build promotes the buffer from COMMON implicitly, and the
+                // debug layer assumes NON_PIXEL_SHADER_RESOURCE from then on (a later barrier
+                // from COMMON is error 527). After a transform write it is in that state already.
+                self.instance_states.insert(instances_key(i), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            Op::WriteTlasTransforms { .. } => return Err(Error::Unsupported("TLAS transforms from the GPU on D3D12".into())),
+            Op::WriteTlasTransforms { instances, src, offset, first, count } => {
+                // Fenced by the core (a full barrier before): the copies are ordered after
+                // earlier builds that read the buffer, and later builds after them.
+                self.bound = Bound::default();
+                let i = instances.as_any().downcast_ref::<super::raytracing::D3d12TlasInstances>().ok_or_else(|| Error::Value("expected d3d12 TLAS instances".into()))?;
+                let src = buffer(src)?;
+                let list = self.list()?;
+                // First use in the segment (COMMON): the first copy promotes it to COPY_DEST.
+                // Else it is in NON_PIXEL_SHADER_RESOURCE (after a build or a write).
+                if let Some(&s) = self.instance_states.get(&instances_key(i)) {
+                    self.emit(&list, &[transition(&i.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, s, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                // The transform is the first 48 bytes of each 64-byte descriptor.
+                let desc = std::mem::size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() as u64;
+                for k in 0..count as u64 {
+                    unsafe { list.CopyBufferRegion(&i.buffer, desc * (first as u64 + k), &src, offset + 48 * k, 48) };
+                }
+                // Required: a build reading a buffer in COPY_DEST is a debug-layer error.
+                self.emit(&list, &[transition(&i.buffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                self.instance_states.insert(instances_key(i), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
             Op::BuildBlas { blas, geometry, mode } => {
                 self.bound = Bound::default();
                 let a = acceleration_structure(blas)?;

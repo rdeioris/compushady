@@ -39,6 +39,35 @@ pub(crate) fn buffer(logical: &Logical, size: u64, heap: D3D12_HEAP_TYPE, flags:
     Ok(resource.unwrap())
 }
 
+/// A buffer of `size` bytes in a custom heap of system memory the CPU writes through a
+/// write-combined mapping (`WRITE_COMBINE`, `L0`), created in COMMON: the memory of an upload
+/// heap without its fixed GENERIC_READ state, so the GPU can copy into it too (spec
+/// 2026-12-03-gpu-tlas-transforms §5.2).
+pub(crate) fn custom_buffer(logical: &Logical, size: u64) -> Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size.max(256).next_multiple_of(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe { logical.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }
+        .map_err(hr("Unable to create the TLAS instance buffer"))?;
+    Ok(resource.unwrap())
+}
+
 pub(crate) fn device5(logical: &Logical) -> Result<ID3D12Device5> {
     logical.device.cast::<ID3D12Device5>().map_err(|_| Error::Unsupported("ray tracing (ID3D12Device5)".into()))
 }
@@ -384,11 +413,15 @@ fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<D3D12_RAYTRACING_INSTANC
 }
 
 /// TLAS instances read when the GPU runs a build (spec 2026-12-02-reusable-command-lists §3.2):
-/// `max` descriptors in an upload buffer, mapped for the object's life. Unused descriptors are
-/// inactive: a null BLAS address and mask 0, which DXR skips.
+/// `max` descriptors in a custom heap buffer (`custom_buffer`), mapped for the object's life,
+/// which transform writes copy into (spec 2026-12-03-gpu-tlas-transforms §5.2). Unused
+/// descriptors are inactive: a null BLAS address and mask 0, which DXR skips.
+///
+/// The buffer is in COMMON at the start of every ExecuteCommandLists (buffers decay): each
+/// command list segment tracks its state itself (`D3d12CommandList::instance_states`).
 pub struct D3d12TlasInstances {
     logical: Arc<Logical>,
-    buffer: ID3D12Resource,
+    pub(crate) buffer: ID3D12Resource,
     mapped: *mut D3D12_RAYTRACING_INSTANCE_DESC,
     max: u32,
 }
@@ -400,7 +433,7 @@ unsafe impl Sync for D3d12TlasInstances {}
 impl D3d12TlasInstances {
     pub fn new(logical: Arc<Logical>, max: u32) -> Result<Self> {
         let size = std::mem::size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() as u64 * max as u64;
-        let buffer = buffer(&logical, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let buffer = custom_buffer(&logical, size)?;
         let mut mapped = std::ptr::null_mut();
         unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }.map_err(hr("Unable to map the instance buffer"))?;
         let out = Self { logical, buffer, mapped: mapped as *mut D3D12_RAYTRACING_INSTANCE_DESC, max };

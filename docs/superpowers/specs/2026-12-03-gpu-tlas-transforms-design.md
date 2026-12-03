@@ -262,3 +262,8 @@ A new `tests/tlas_transforms.rs`, on every backend with ray tracing and reusable
 - **Rust:** a new method on `CommandList` and one on `TlasInstances` (`write_range`). `TlasInstancesImpl::encodes_at_record`, `TlasInstancesImpl::write_range` and `Op::WriteTlasTransforms` are internal. No source break.
 - **The C API and Python only grow.** JS doesn't change.
 - **Departures** found while implementing go into a dated "Errata" section below, as for the earlier specs.
+
+## Errata (2026-12-03)
+
+- **§3.1, refused calls:** a refused `write_tlas_transforms` (`Error::Value`) leaves the list usable; it is not poisoned. That is the codebase's rule for every validation error, `build_tlas_from`'s included: only backend errors poison a list. Test 8 records valid commands on the list after its refusals.
+- **§5.2, D3D12:** as written. The custom heap neither helps nor hurts the GPU time of builds: the slow builds a renderer saw in recorded lists come from the command allocators the native copies record into, not from where the descriptors live (plan Task 3, Step 0).
