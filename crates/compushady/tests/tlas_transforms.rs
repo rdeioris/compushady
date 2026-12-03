@@ -128,15 +128,15 @@ fn write_range_moves_one() {
     }
 }
 
-/// Whether `device` writes TLAS transforms on the GPU. Until their tasks land, Vulkan and Metal
-/// return `Error::Unsupported` for the command: exactly that is a skip, anything else fails.
+/// Whether `device` writes TLAS transforms on the GPU. Until its task lands, Metal returns
+/// `Error::Unsupported` for the command: exactly that is a skip, anything else fails.
 fn transforms_supported(device: &Device) -> bool {
     let instances = device.create_tlas_instances(1).unwrap();
     let src = gpu_buffer(device, &bytes(&[0f32; 12]), 0);
     let mut list = device.create_command_list().unwrap();
     match list.write_tlas_transforms(&instances, &src, 0, 0, 1) {
         Ok(()) => true,
-        Err(Error::Unsupported(m)) if matches!(device.backend(), BackendKind::Vulkan | BackendKind::Metal) => {
+        Err(Error::Unsupported(m)) if matches!(device.backend(), BackendKind::Metal) => {
             println!("skipped: {:?}: {m}", device.backend());
             false
         }

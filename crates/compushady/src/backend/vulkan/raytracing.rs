@@ -486,9 +486,16 @@ pub struct VulkanTlasInstances {
 }
 
 impl VulkanTlasInstances {
+    /// The instance buffer, the destination of `write_tlas_transforms`' copies.
+    pub(crate) fn buffer(&self) -> vk::Buffer {
+        self.buffer.buffer
+    }
+
     pub fn new(logical: Arc<Logical>, max: u32) -> Result<Self> {
         let size = std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64 * max as u64;
-        let buffer = RawBuffer::new(&logical, size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        // TRANSFER_DST: `write_tlas_transforms` copies transforms into it on the GPU.
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
+        let buffer = RawBuffer::new(&logical, size, usage, true)?;
         let out = Self { logical, buffer, max };
         out.write(&[])?;
         Ok(out)

@@ -523,7 +523,18 @@ impl CommandListImpl for VulkanCommandList {
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
                 self.pending.push(a.prepare_build_tlas_from(i, scratch, mode)?);
             }
-            Op::WriteTlasTransforms { .. } => return Err(Error::Unsupported("TLAS transforms from the GPU on Vulkan".into())),
+            Op::WriteTlasTransforms { instances, src, offset, first, count } => {
+                // Fenced by the core (a full barrier before and after): the copy is ordered after
+                // earlier builds that read the buffer, and later builds after it. Pending builds
+                // were flushed above, as for any command that isn't a build.
+                let i = instances.as_any().downcast_ref::<super::raytracing::VulkanTlasInstances>().ok_or_else(|| Error::Value("expected vulkan TLAS instances".into()))?;
+                let src = resource(src)?.buffer().ok_or_else(|| Error::Value("write_tlas_transforms: expected a Buffer".into()))?;
+                // The transform is the first 48 bytes of each 64-byte instance.
+                let stride = std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
+                let regions: Vec<vk::BufferCopy> =
+                    (0..count as u64).map(|k| vk::BufferCopy { src_offset: offset + 48 * k, dst_offset: stride * (first as u64 + k), size: 48 }).collect();
+                unsafe { d.cmd_copy_buffer(cmd, src, i.buffer(), &regions) };
+            }
             Op::BuildBlas { blas, geometry, mode } => {
                 let a = acceleration_structure(blas)?;
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
