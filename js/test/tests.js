@@ -731,6 +731,12 @@ test('mips: 0 is the full chain', async () => {
   assert(refused, 'an 8x8 texture has 4 mips');
 });
 
+test('64-bit atomics: none in browsers', async () => {
+  const device = cs.getCurrentDevice();
+  assert(device.hasInt64Atomics === false, `hasInt64Atomics ${device.hasInt64Atomics}`);
+  assert(device.hasInt64AtomicsShared === false, `hasInt64AtomicsShared ${device.hasInt64AtomicsShared}`);
+});
+
 test('timestamps (or Unsupported in browsers)', async () => {
   const device = cs.getCurrentDevice();
   if (!device.hasTimestamps) {

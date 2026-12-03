@@ -555,6 +555,8 @@ _sig("compushady_device_create_timestamps", [_vp, _u32, _out])
 _sig("compushady_timestamps_free", [_vp], None)
 _sig("compushady_device_timestamp_period_ns", [_vp], ctypes.c_double)
 _sig("compushady_device_has_timestamps", [_vp], _u32)
+_sig("compushady_device_has_int64_atomics", [_vp], _u32)
+_sig("compushady_device_has_int64_atomics_shared", [_vp], _u32)
 _sig("compushady_command_list_set_label", [_vp, _cstr])
 _sig("compushady_command_list_push_group", [_vp, _cstr])
 _sig("compushady_command_list_pop_group", [_vp])
@@ -1054,6 +1056,16 @@ class Device(_Handle):
     @property
     def has_timestamps(self):
         return bool(_lib.compushady_device_has_timestamps(self))
+
+    @property
+    def has_int64_atomics(self):
+        """64-bit integer atomics on storage buffers (``Capabilities::int64_atomics``)."""
+        return bool(_lib.compushady_device_has_int64_atomics(self))
+
+    @property
+    def has_int64_atomics_shared(self):
+        """64-bit integer atomics on group-shared memory too (``Capabilities::int64_atomics_shared``)."""
+        return bool(_lib.compushady_device_has_int64_atomics_shared(self))
 
     @property
     def is_lost(self):

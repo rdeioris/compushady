@@ -134,6 +134,18 @@ impl Device {
         self.inner.capabilities().timestamps
     }
 
+    /// 64-bit integer atomics on storage buffers (always false in browsers).
+    #[wasm_bindgen(getter, js_name = hasInt64Atomics)]
+    pub fn has_int64_atomics(&self) -> bool {
+        self.inner.capabilities().int64_atomics
+    }
+
+    /// 64-bit integer atomics on group-shared memory too (always false in browsers).
+    #[wasm_bindgen(getter, js_name = hasInt64AtomicsShared)]
+    pub fn has_int64_atomics_shared(&self) -> bool {
+        self.inner.capabilities().int64_atomics_shared
+    }
+
     #[wasm_bindgen(getter, js_name = isLost)]
     pub fn is_lost(&self) -> bool {
         self.inner.is_lost()

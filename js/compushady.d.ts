@@ -125,6 +125,10 @@ export declare class Device {
   /** Nanoseconds per tick of resolved timestamps (0 without timestamps). */
   readonly timestampPeriodNs: number;
   readonly hasTimestamps: boolean;
+  /** 64-bit integer atomics on storage buffers (always false in browsers). */
+  readonly hasInt64Atomics: boolean;
+  /** 64-bit integer atomics on group-shared memory too (always false in browsers). */
+  readonly hasInt64AtomicsShared: boolean;
   /** The device was lost: every later call on it throws `DeviceLost`. */
   readonly isLost: boolean;
   /** Mark the device lost, as the GPU would (tests). */

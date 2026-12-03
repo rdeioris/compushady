@@ -138,6 +138,14 @@ export class Device {
   get hasTimestamps() {
     return this.handle.hasTimestamps;
   }
+  /** 64-bit integer atomics on storage buffers (always false in browsers). */
+  get hasInt64Atomics() {
+    return this.handle.hasInt64Atomics;
+  }
+  /** 64-bit integer atomics on group-shared memory too (always false in browsers). */
+  get hasInt64AtomicsShared() {
+    return this.handle.hasInt64AtomicsShared;
+  }
   /** The device was lost: every later call on it throws `DeviceLost`. */
   get isLost() {
     return this.handle.isLost;

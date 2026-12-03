@@ -570,6 +570,19 @@ pub unsafe extern "C" fn compushady_device_has_timestamps(device: *const Compush
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().timestamps) as u32
 }
 
+/// 1 when shaders can use 64-bit integer atomics on storage buffers (`Capabilities::int64_atomics`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_int64_atomics(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().int64_atomics) as u32
+}
+
+/// 1 when shaders can use 64-bit integer atomics on group-shared memory too
+/// (`Capabilities::int64_atomics_shared`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_int64_atomics_shared(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().int64_atomics_shared) as u32
+}
+
 /// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_buffer(
@@ -3732,6 +3745,17 @@ mod tests {
             compushady_timestamps_free(ts);
             compushady_device_free(device);
         }
+    }
+
+    #[test]
+    fn int64_atomics_match_rust() {
+        let device = first_device();
+        let caps = unsafe { &*device }.0.capabilities();
+        assert_eq!(unsafe { compushady_device_has_int64_atomics(device) }, caps.int64_atomics as u32);
+        assert_eq!(unsafe { compushady_device_has_int64_atomics_shared(device) }, caps.int64_atomics_shared as u32);
+        assert_eq!(unsafe { compushady_device_has_int64_atomics(ptr::null()) }, 0);
+        assert_eq!(unsafe { compushady_device_has_int64_atomics_shared(ptr::null()) }, 0);
+        unsafe { compushady_device_free(device) };
     }
 
     #[test]
