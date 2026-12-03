@@ -110,7 +110,8 @@ class HeapException(Exception):
 class DeviceLost(Exception):
     """The GPU device was lost (removed, hung, reset): every later call on it fails the same way.
     ``reason`` is the backend's reason; ``report`` is a dict (``list``, ``open_groups``,
-    ``last_completed``, ``fault_address``, ``fault_resources``, ``details``) when breadcrumbs
+    ``last_completed``, ``fault_address``, ``fault_resources``, ``details``, and ``submission``,
+    the device-wide number of the submission that was executing) when breadcrumbs
     were on (``compushady.config.set_breadcrumbs(True)`` or ``COMPUSHADY_BREADCRUMBS=1``), else
     None."""
 
@@ -1349,6 +1350,26 @@ class TLAS(Resource):
         self._blases = [i.blas for i in instances]
 
 
+class TlasInstances:
+    """Room for ``max_instances`` TLAS instances, read by ``CommandList.build_tlas_from`` when
+    the list is submitted: write them between the submissions of a ``RecordedList`` to move a
+    scene. ``write`` raises ValueError while a submitted build that reads them runs. On Metal a
+    one-shot list encodes the build when it is recorded, so write the instances before
+    recording a one-shot list that reads them."""
+
+    def __init__(self, max_instances, device=None):
+        self.device = device if device else get_current_device()
+        self.handle = self.device.create_tlas_instances(max_instances)
+
+    @property
+    def max_instances(self):
+        return self.handle.max_instances
+
+    def write(self, instances):
+        """Replace the instances: a BLAS, or a list of BLAS / TLASInstance (as ``TLAS.build``)."""
+        self.handle.write([(i.blas.handle, i.transform, i.id, i.mask, i.hit_group, i.flags) for i in TLAS._instances(instances)])
+
+
 class HitGroup:
     """Shaders run when a ray hits: a closest hit and/or any hit shader, plus an intersection
     shader for procedural (AABB) geometry."""
@@ -1446,11 +1467,14 @@ class CommandList:
     """Many operations recorded, then submitted as one unit with ``submit()``. compushady
     inserts the barriers between them from what each one binds. Each command uses the
     resources its pipeline is bound to when it is recorded (a later ``bind_*`` only affects
-    later commands). The list cannot be used after ``submit``."""
+    later commands). The list cannot be used after ``submit``.
 
-    def __init__(self, device=None):
+    A ``reusable`` list (where ``device.has_reusable_lists``) can instead be closed with
+    ``finish()``, which returns a ``RecordedList`` to submit as often as needed."""
+
+    def __init__(self, device=None, reusable=False):
         self.device = device if device else get_current_device()
-        self.handle = self.device.create_command_list()
+        self.handle = self.device.create_command_list(reusable)
 
     def set_label(self, label):
         """Name the list for capture tools and device-lost reports."""
@@ -1603,6 +1627,12 @@ class CommandList:
             tlas.tlas, [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group, i.flags) for i in TLAS._instances(instances)], mode
         )
 
+    def build_tlas_from(self, tlas, instances, mode=BUILD):
+        """Build (or update, ``mode=UPDATE``) ``tlas`` from what ``instances`` (a
+        ``TlasInstances``) holds when the list is submitted. A build always covers
+        ``instances.max_instances`` entries; the unwritten ones are inactive."""
+        self.handle.build_tlas_from(tlas.tlas, instances.handle, mode)
+
     def barrier(self, *resources):
         """Make the next use of each resource wait for everything recorded before it."""
         self.handle.barrier([r.handle for r in resources])
@@ -1669,6 +1699,43 @@ class CommandList:
         """Submit the list; returns a ``Fence`` (``wait()``, ``done``, ``await``). The list
         cannot be used afterwards."""
         return self.device.submit(self.handle)
+
+    async def submit_async(self):
+        """``submit`` as an asyncio coroutine."""
+        await self.submit()
+
+    def finish(self):
+        """Close a ``reusable`` list for reuse: returns a ``RecordedList``. Raises ValueError
+        for a list that is not reusable, or with a render pass or a debug group open. The list
+        cannot be used afterwards, whether it succeeds or not."""
+        return RecordedList(self.device, self.handle.finish())
+
+
+class RecordedList:
+    """A list recorded once (``CommandList(reusable=True)`` then ``finish()``) and submitted as
+    often as needed with ``submit()``, also while earlier submissions run. Each submission runs
+    the commands as recorded: push constants, copy regions, the arguments of TLAS and BLAS
+    builds and the pipelines' bindings are those of the recording. What changes between
+    submissions goes through the contents of buffers and textures, and TLAS instances through
+    a ``TlasInstances``. On D3D12 and Vulkan the recorded native lists run again; on Metal and
+    wgpu the list is recorded again from its log at each submission."""
+
+    def __init__(self, device, handle):
+        self.device = device
+        self.handle = handle
+
+    @property
+    def label(self):
+        """The list's label at ``finish``, or the last ``set_label``."""
+        return self.handle.label
+
+    def set_label(self, label):
+        """Name the later submissions in device-lost reports."""
+        self.handle.set_label(label)
+
+    def submit(self):
+        """Submit the list once more; returns this submission's ``Fence``."""
+        return self.device.submit_recorded(self.handle)
 
     async def submit_async(self):
         """``submit`` as an asyncio coroutine."""

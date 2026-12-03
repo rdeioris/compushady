@@ -533,6 +533,20 @@ _sig("compushady_command_list_set_index_buffer", [_vp, _vp, _u64, _u32])
 _sig("compushady_command_list_draw_indexed", [_vp, _vp, _u32, _u32, _u32, ctypes.c_int32, _u32, _vp, _usize])
 _sig("compushady_command_list_draw_indexed_indirect", [_vp, _vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize])
 _sig("compushady_device_submit", [_vp, _vp, _out])
+_sig("compushady_device_has_reusable_lists", [_vp], _u32)
+_sig("compushady_device_create_reusable_command_list", [_vp, _out])
+_sig("compushady_command_list_finish", [_vp, _out])
+_sig("compushady_device_submit_recorded", [_vp, _vp, _out])
+_sig("compushady_recorded_list_label", [_vp], _vp)
+_sig("compushady_recorded_list_free", [_vp], None)
+_sig("compushady_device_create_tlas_instances", [_vp, _u32, _out])
+_sig("compushady_tlas_instances_max", [_vp], _u32)
+_sig(
+    "compushady_tlas_instances_write",
+    [_vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), ctypes.POINTER(_u32), _usize],
+)
+_sig("compushady_tlas_instances_free", [_vp], None)
+_sig("compushady_command_list_build_tlas_from", [_vp, _vp, _vp, _u32])
 _sig("compushady_last_device_lost_report", [ctypes.POINTER(_DeviceLostReport)])
 _sig("compushady_set_breadcrumbs", [_u32], None)
 _sig("compushady_device_is_lost", [_vp], _u32)
@@ -547,7 +561,7 @@ _sig("compushady_command_list_pop_group", [_vp])
 _sig("compushady_command_list_marker", [_vp, _cstr])
 _sig("compushady_command_list_write_timestamp", [_vp, _vp, _u32])
 _sig("compushady_command_list_resolve_timestamps", [_vp, _vp, _u32, _u32, _vp, _u64])
-for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas"):
+for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas", "recorded_list"):
     _sig("compushady_{0}_set_label".format(_kind), [_vp, _cstr])
 _sig("compushady_resource_label", [_vp], _vp)
 if hasattr(_lib, "compushady_metal_create_layer"):
@@ -610,6 +624,7 @@ def _last_device_lost(message):
         "fault_address": report.fault_address if report.has_fault_address else None,
         "fault_resources": [text(report.fault_resources[i]) for i in range(report.fault_resource_count)],
         "details": text(report.details) or "",
+        "submission": report.submission,
     }
 
 
@@ -1048,12 +1063,28 @@ class Device(_Handle):
         """Mark the device lost, as a backend would (tests)."""
         _check(_lib.compushady_device_debug_lose(self, reason.encode("utf8")))
 
-    def create_command_list(self):
+    @property
+    def has_reusable_lists(self):
+        """Whether ``create_command_list(reusable=True)`` works on this device."""
+        return bool(_lib.compushady_device_has_reusable_lists(self))
+
+    def create_command_list(self, reusable=False):
+        """A new list; a ``reusable`` one can also be closed for reuse with ``finish``."""
+        if reusable:
+            return CommandList(_create(_lib.compushady_device_create_reusable_command_list, self))
         return CommandList(_create(_lib.compushady_device_create_command_list, self))
 
     def submit(self, command_list):
         """Submit a ``CommandList``: returns a ``Fence``. The list cannot be used afterwards."""
         return Fence(_create(_lib.compushady_device_submit, self, command_list))
+
+    def submit_recorded(self, recorded):
+        """Submit a ``RecordedList`` once more: returns this submission's ``Fence``."""
+        return Fence(_create(_lib.compushady_device_submit_recorded, self, recorded))
+
+    def create_tlas_instances(self, max_instances):
+        """Room for ``max_instances`` TLAS instances (``CommandList.build_tlas_from``)."""
+        return TlasInstances(_create(_lib.compushady_device_create_tlas_instances, self, max_instances))
 
     def create_blas_with(self, geometry, prefer=PREFER_FAST_TRACE, allow_update=False):
         """An unbuilt BLAS for ``geometry`` (``GeometryDesc`` list)."""
@@ -1484,6 +1515,44 @@ class Blas(_Labelled):
     _label_kind = "blas"
 
 
+def _instance_arrays(instances):
+    """The C arrays of TLAS instances: (blases, transforms, ids, masks, hit_groups, flags, count)
+    from (blas, transform (12 floats, row-major 3x4), id, mask, hit_group[, flags]) tuples."""
+    count = len(instances)
+    blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
+    transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
+    ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
+    masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
+    hit_groups = (_u32 * max(count, 1))(*[i[4] for i in instances])
+    flags = (_u32 * max(count, 1))(*[i[5] if len(i) > 5 else 0 for i in instances])
+    return ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, flags, count
+
+
+class TlasInstances(_Handle):
+    """TLAS instances that ``CommandList.build_tlas_from`` reads when the list is submitted."""
+
+    _free = _lib.compushady_tlas_instances_free
+
+    @property
+    def max_instances(self):
+        return _lib.compushady_tlas_instances_max(self)
+
+    def write(self, instances):
+        """Replace the instances: (blas, transform, id, mask, hit_group[, flags]) tuples."""
+        _check(_lib.compushady_tlas_instances_write(self, *_instance_arrays(instances)))
+
+
+class RecordedList(_Labelled):
+    """A list closed for reuse (``CommandList.finish``), submitted with ``Device.submit_recorded``."""
+
+    _free = _lib.compushady_recorded_list_free
+    _label_kind = "recorded_list"
+
+    @property
+    def label(self):
+        return _take_string(_lib.compushady_recorded_list_label(self))
+
+
 class Tlas(_Handle):
     _free = _lib.compushady_tlas_free
 
@@ -1656,18 +1725,16 @@ class CommandList(_Handle):
 
     def build_tlas(self, tlas, instances, mode=BUILD):
         """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group[, flags]) tuples."""
-        count = len(instances)
-        blases = (_vp * max(count, 1))(*[i[0]._as_parameter_ for i in instances])
-        transforms = (ctypes.c_float * max(count * 12, 1))(*[v for i in instances for v in i[1]])
-        ids = (_u32 * max(count, 1))(*[i[2] for i in instances])
-        masks = (ctypes.c_uint8 * max(count, 1))(*[i[3] for i in instances])
-        hit_groups = (_u32 * max(count, 1))(*[i[4] for i in instances])
-        flags = (_u32 * max(count, 1))(*[i[5] if len(i) > 5 else 0 for i in instances])
-        _check(
-            _lib.compushady_command_list_build_tlas(
-                self, tlas, ctypes.cast(blases, ctypes.POINTER(_vp)), transforms, ids, masks, hit_groups, flags, count, mode
-            )
-        )
+        _check(_lib.compushady_command_list_build_tlas(self, tlas, *(_instance_arrays(instances) + (mode,))))
+
+    def build_tlas_from(self, tlas, instances, mode=BUILD):
+        """Build (or update) ``tlas`` from what the ``TlasInstances`` hold when the list is submitted."""
+        _check(_lib.compushady_command_list_build_tlas_from(self, tlas, instances, mode))
+
+    def finish(self):
+        """Close a reusable list for reuse: returns a ``RecordedList``. The list cannot be used
+        afterwards, whether it succeeds or not."""
+        return RecordedList(_create(_lib.compushady_command_list_finish, self))
 
     def barrier(self, resources):
         count = len(resources)
