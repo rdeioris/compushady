@@ -1642,15 +1642,14 @@ impl CommandList {
         let mut uses = Vec::new();
         // An update reads the TLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &tlas.resource.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
-        match &instances.inner {
+        match instances.inner.as_ref().filter(|n| !n.encodes_at_record()) {
             Some(native) => {
                 // The BLASes are known at submit only: fenced, as a heap operation is.
                 self.run(&uses, true, Op::BuildTlasFrom { tlas: tlas.resource.inner.as_ref(), instances: native.as_ref(), mode })?;
-                if self.kept.insert(Arc::as_ptr(native) as *const () as usize) {
-                    self.keep.push(keep(native.clone()));
-                }
+                self.keep_instances(native);
                 self.accel.record_from(tlas, instances, mode, None);
             }
+            // No native instances (Metal, until it has its own) count as encoding at record.
             None => {
                 // Encoded now (Metal): a build of the instances written so far, checked at submit
                 // against the instances' generation.
@@ -1668,6 +1667,88 @@ impl CommandList {
                 self.accel.record_from(tlas, instances, mode, Some((generation, built)));
             }
         }
+        Ok(())
+    }
+
+    /// Keep `native` alive with the list (once).
+    fn keep_instances(&mut self, native: &Arc<dyn crate::backend::TlasInstancesImpl>) {
+        if self.kept.insert(Arc::as_ptr(native) as *const () as usize) {
+            self.keep.push(keep(native.clone()));
+        }
+    }
+
+    /// When the GPU runs this command, copy `count` transforms from `src` at `offset` into
+    /// instances `first..first + count` of `instances` (spec 2026-12-03-gpu-tlas-transforms).
+    /// Each transform is 12 `f32` (48 bytes, tightly packed): the row-major 3x4 object-to-world
+    /// matrix of [`TlasInstance::transform`]. The rest of each instance (BLAS, id, mask, hit
+    /// group, flags) is unchanged.
+    ///
+    /// - **Order:** commands recorded before it, and earlier submissions, see the old
+    ///   transforms; commands recorded after it (a [`build_tlas_from`](Self::build_tlas_from) of
+    ///   the same instances in particular), and later submissions, see the new ones. A recorded
+    ///   list may hold any number of writes and builds of the same instances, each build seeing
+    ///   the writes recorded before it.
+    /// - **Persistence:** the transforms stay until a later GPU write or a CPU
+    ///   [`TlasInstances::write`]. Writes to entries at or past the written count are allowed and
+    ///   have no effect (those entries are inactive).
+    /// - **Hazards:** `src` is tracked as read by a copy, so a dispatch that writes it before
+    ///   gets the usual barrier. On D3D12 and Vulkan the command is fenced, as a build from
+    ///   instances is: a full barrier before it, the list's states unknown after it, and its
+    ///   submissions begin with a full barrier.
+    /// - **The CPU:** [`TlasInstances::write`] is refused while a submission holding this
+    ///   command is in flight.
+    /// - **No checks on the data:** NaN, infinities or degenerate matrices reach the native build
+    ///   as written, and its result is then undefined.
+    ///
+    /// `Error::Value` (the list stays usable) inside a render pass, for objects of another
+    /// device, a source that is not a buffer or is a Readback buffer, an `offset` that is not a
+    /// multiple of 4, a range past the end of `src` or past `instances.max_instances()`.
+    /// `count == 0` records nothing. `Error::Unsupported` without ray tracing, and on backends
+    /// that don't write transforms on the GPU yet.
+    pub fn write_tlas_transforms(&mut self, instances: &TlasInstances, src: &Buffer, offset: u64, first: u32, count: u32) -> Result<()> {
+        let result = self.write_tlas_transforms_now(instances, src, offset, first, count);
+        self.logged(result, || LoggedOp::WriteTlasTransforms { instances: instances.clone(), src: src.clone(), offset, first, count })
+    }
+
+    fn write_tlas_transforms_now(&mut self, instances: &TlasInstances, src: &Buffer, offset: u64, first: u32, count: u32) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("write_tlas_transforms")?;
+        self.check_device(&instances.device)?;
+        self.check_device(&src.device)?;
+        if !self.device.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
+        let info = src.info();
+        if !info.is_buffer() || src.inner.is_acceleration_structure() {
+            return Err(Error::Value("the source of write_tlas_transforms must be a Buffer".into()));
+        }
+        if info.heap_type == HeapType::Readback {
+            return Err(Error::Value("a READBACK buffer cannot be the source of write_tlas_transforms".into()));
+        }
+        if offset % 4 != 0 {
+            return Err(Error::Value(format!("write_tlas_transforms offset {offset} is not a multiple of 4")));
+        }
+        match offset.checked_add(48 * count as u64) {
+            Some(end) if end <= src.size() => {}
+            _ => return Err(Error::Value(format!("{count} transforms of 48 bytes at offset {offset} are past the {} bytes of the source", src.size()))),
+        }
+        if first as u64 + count as u64 > instances.max as u64 {
+            return Err(Error::Value(format!("instances {first}..{}, the TlasInstances holds at most {}", first as u64 + count as u64, instances.max)));
+        }
+        let Some(native) = &instances.inner else {
+            return Err(Error::Unsupported(format!("TLAS transforms from the GPU on the {} backend", self.device.backend().name())));
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        // The instances' buffer is not a resource the tracker knows: fenced where the backend
+        // reads it at execution, as builds from it are.
+        let fenced = !native.encodes_at_record();
+        let mut uses = Vec::new();
+        self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
+        self.run(&uses, fenced, Op::WriteTlasTransforms { instances: native.as_ref(), src: src.inner.as_ref(), offset, first, count })?;
+        self.keep_instances(native);
+        self.accel.record_write(instances, fenced);
         Ok(())
     }
 
@@ -1853,6 +1934,55 @@ mod tests {
         second_copy: bool,
         /// `finish_with_second` calls.
         second_copies: usize,
+        /// The device reports ray tracing (BLAS, TLAS and native TLAS instances).
+        raytracing: bool,
+        /// Each `WriteTlasTransforms`: (offset, first, count).
+        transform_writes: Vec<(u64, u32, u32)>,
+        /// Each `TlasInstancesImpl::write` (`None`) or `write_range` (`Some(first)`), with the
+        /// instance count.
+        instance_writes: Vec<(Option<u32>, usize)>,
+        /// Submits return this fence (completed by hand) instead of a signaled one.
+        fence: Option<Arc<ManualFence>>,
+    }
+
+    /// A fence a test completes by hand.
+    #[derive(Default)]
+    struct ManualFence(std::sync::atomic::AtomicBool);
+
+    impl FenceImpl for ManualFence {
+        fn is_done(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn wait(&self) -> Result<()> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn fence(&self) -> Arc<dyn FenceImpl> {
+            match &self.fence {
+                Some(f) => f.clone(),
+                None => Arc::new(SignaledFence),
+            }
+        }
+    }
+
+    /// Native TLAS instances of the fake backend (read at execution, as on D3D12 and Vulkan).
+    struct FakeInstances(Arc<Mutex<Log>>);
+
+    impl crate::backend::TlasInstancesImpl for FakeInstances {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn write(&self, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
+            self.0.lock().unwrap().instance_writes.push((None, instances.len()));
+            Ok(())
+        }
+        fn write_range(&self, first: u32, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
+            self.0.lock().unwrap().instance_writes.push((Some(first), instances.len()));
+            Ok(())
+        }
     }
 
     struct FakeList(Arc<Mutex<Log>>);
@@ -1893,6 +2023,12 @@ mod tests {
                 }
                 Op::DispatchIndirect { .. } => "DispatchIndirect",
                 Op::DispatchRaysIndirect { .. } => "DispatchRaysIndirect",
+                Op::BuildTlasFrom { .. } => "BuildTlasFrom",
+                Op::BuildBlas { .. } => "BuildBlas",
+                Op::WriteTlasTransforms { offset, first, count, .. } => {
+                    log.transform_writes.push((offset, first, count));
+                    "WriteTlasTransforms"
+                }
                 _ => "other",
             };
             log.ops.push(name);
@@ -1919,7 +2055,7 @@ mod tests {
             let mut log = self.0.lock().unwrap();
             log.submits.push(full);
             log.fixups.push(fixups.iter().map(|b| (b.resource.info().size, b.before.access, b.after.access)).collect());
-            Ok(Arc::new(SignaledFence))
+            Ok(log.fence())
         }
         fn set_label(&mut self, label: &str) {
             self.0.lock().unwrap().labels.push(label.to_string());
@@ -1948,8 +2084,9 @@ mod tests {
         }
         fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
             let accesses = fixups.iter().map(|b| (b.before.access, b.after.access)).collect();
-            self.0.lock().unwrap().recorded_submits.push((accesses, full));
-            Ok(Arc::new(SignaledFence))
+            let mut log = self.0.lock().unwrap();
+            log.recorded_submits.push((accesses, full));
+            Ok(log.fence())
         }
     }
 
@@ -2026,7 +2163,18 @@ mod tests {
         }
         fn capabilities(&self) -> Capabilities {
             let log = self.log.lock().unwrap();
-            Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing_pipeline: !log.no_rt_pipeline, reusable_lists: true, ..Default::default() }
+            Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing: log.raytracing, raytracing_pipeline: !log.no_rt_pipeline, reusable_lists: true, ..Default::default() }
+        }
+        fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
+            let info = ResourceInfo { texture: None, buffer: None, size: 256, heap_size: 256, row_pitch: 0, heap_type: HeapType::Default };
+            Ok(Arc::new(FakeResource(info)))
+        }
+        fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
+            let info = ResourceInfo { texture: None, buffer: None, size: 256, heap_size: 256, row_pitch: 0, heap_type: HeapType::Default };
+            Ok(Arc::new(FakeResource(info)))
+        }
+        fn create_tlas_instances(&self, _max: u32) -> Result<Option<Arc<dyn crate::backend::TlasInstancesImpl>>> {
+            Ok(Some(Arc::new(FakeInstances(self.log.clone()))))
         }
         fn limits(&self) -> crate::Limits {
             if let Some(l) = self.log.lock().unwrap().limits {
@@ -3014,5 +3162,200 @@ mod tests {
             assert!(device.create_compute(&blob(), ComputeDesc { cbv: &[r], ..Default::default() }).is_ok(), "CBVs are clamped, not refused");
         }
         c.bind_uav(0, &typed_fits).unwrap();
+    }
+
+    // TLAS transforms written by the GPU (spec 2026-12-03-gpu-tlas-transforms §3.1, §4, §7 test
+    // 10), on a fake backend whose instances are read at execution (as on D3D12 and Vulkan).
+
+    /// A fake device with ray tracing, and TLAS instances of room for 4.
+    fn rt_fake() -> (Device, Arc<Mutex<Log>>, TlasInstances) {
+        let (device, log) = fake(None);
+        log.lock().unwrap().raytracing = true;
+        let instances = device.create_tlas_instances(4).unwrap();
+        (device, log, instances)
+    }
+
+    fn fake_blas(device: &Device) -> Blas {
+        let geometry = [crate::GeometryDesc::Aabbs { max_count: 1, flags: crate::GeometryFlags::default() }];
+        device.create_blas_with(&crate::BlasDesc { geometry: &geometry, flags: crate::AccelFlags::default() }).unwrap()
+    }
+
+    /// Spec §3.1: every refusal is `Error::Value` before the tracker moves (the list stays
+    /// usable, as for the other recording checks); `count == 0` records nothing.
+    #[test]
+    fn transform_write_checks() {
+        let (device, log, instances) = rt_fake();
+        let (other, other_log) = fake(None);
+        other_log.lock().unwrap().raytracing = true;
+        let foreign_instances = other.create_tlas_instances(4).unwrap();
+        let foreign = buffer(&other);
+        let src = buffer(&device);
+        let readback = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let t = texture(&device);
+        let tlas = device.create_tlas(4).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.write_tlas_transforms(&instances, &src, 0, 3, 2)), "past max_instances");
+        assert!(value(list.write_tlas_transforms(&instances, &src, 0, u32::MAX, 1)), "first + count overflows");
+        assert!(value(list.write_tlas_transforms(&instances, &src, 2, 0, 1)), "unaligned");
+        assert!(value(list.write_tlas_transforms(&instances, &src, 68, 0, 4)), "past the end of the source");
+        assert!(value(list.write_tlas_transforms(&instances, &src, u64::MAX - 3, 0, 1)), "overflow");
+        assert!(value(list.write_tlas_transforms(&instances, &t, 0, 0, 1)), "texture");
+        assert!(value(list.write_tlas_transforms(&instances, tlas.resource(), 0, 0, 1)), "TLAS");
+        assert!(value(list.write_tlas_transforms(&instances, &readback, 0, 0, 1)), "readback");
+        assert!(value(list.write_tlas_transforms(&instances, &foreign, 0, 0, 1)), "another device's buffer");
+        assert!(value(list.write_tlas_transforms(&foreign_instances, &src, 0, 0, 1)), "another device's instances");
+        begin(&mut list, &t);
+        assert!(value(list.write_tlas_transforms(&instances, &src, 0, 0, 1)), "in a pass");
+        list.end_render().unwrap();
+        log.lock().unwrap().raytracing = false;
+        assert!(matches!(list.write_tlas_transforms(&instances, &src, 0, 0, 1), Err(Error::Unsupported(_))), "no ray tracing");
+        log.lock().unwrap().raytracing = true;
+        let before = ops(&log).len();
+        list.write_tlas_transforms(&instances, &src, 0, 4, 0).unwrap();
+        assert_eq!(ops(&log).len(), before, "count 0 records nothing");
+        // The last 4 transforms of the source, and a range ending at max_instances: accepted.
+        list.write_tlas_transforms(&instances, &src, 64, 0, 4).unwrap();
+        list.write_tlas_transforms(&instances, &src, 4, 2, 2).unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.ops.iter().filter(|o| **o == "WriteTlasTransforms").count(), 2);
+        assert_eq!(log.transform_writes, [(64, 0, 4), (4, 2, 2)]);
+    }
+
+    /// Spec §4.1: fenced, as a build from instances read at execution, and the list's
+    /// submissions begin with a full barrier, also when it builds nothing.
+    #[test]
+    fn transform_write_is_fenced() {
+        let (device, log, instances) = rt_fake();
+        let (a, b, c, d, src) = (buffer(&device), buffer(&device), buffer(&device), buffer(&device), buffer(&device));
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        list.copy(&c, &d, &CopyRegion::default()).unwrap();
+        assert_eq!(ops(&log), ["Copy", "full_barrier", "WriteTlasTransforms", "full_barrier", "Copy"]);
+        device.submit(list).unwrap();
+        // A list that only copies submits without a leading full barrier; one that writes
+        // transforms (and builds nothing) with one, one-shot or recorded.
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits, [true, false]);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!(recorded_fulls(&log), [true, true]);
+    }
+
+    /// Spec §5.1: the log replays the write with the same arguments, and D3D12's second copy
+    /// (`wants_second_copy`) records it too.
+    #[test]
+    fn transform_write_is_logged() {
+        let (device, log, instances) = rt_fake();
+        log.lock().unwrap().second_copy = true;
+        let src = buffer(&device);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&instances, &src, 8, 1, 3).unwrap();
+        let recorded_ops = take_ops(&log);
+        let recorded = list.finish().unwrap();
+        assert_eq!(take_ops(&log), recorded_ops, "the second copy records the same calls");
+        assert_eq!(log.lock().unwrap().transform_writes, [(8, 1, 3), (8, 1, 3)]);
+        device.submit_recorded(&recorded).unwrap();
+        // Without a native body every submission replays the log.
+        let (device, log) = replaying(false);
+        log.lock().unwrap().raytracing = true;
+        let instances = device.create_tlas_instances(4).unwrap();
+        let src = buffer(&device);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&instances, &src, 8, 1, 3).unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!(recorded.debug_replays(), 2);
+        let log = log.lock().unwrap();
+        assert_eq!(log.transform_writes, [(8, 1, 3), (8, 1, 3), (8, 1, 3)]);
+        assert_eq!(log.submits, [true, true], "a replay begins with a full barrier too");
+    }
+
+    /// Spec §4.2: a submission that only writes transforms is the instances' last user: `write`
+    /// and `write_range` are refused until its fence completes.
+    #[test]
+    fn transform_write_makes_last_user() {
+        let (device, log, instances) = rt_fake();
+        let blas = fake_blas(&device);
+        let one = [TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)];
+        instances.write(&one).unwrap();
+        let src = buffer(&device);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        let recorded = list.finish().unwrap();
+        for one_shot in [false, true] {
+            let fence = Arc::new(ManualFence::default());
+            log.lock().unwrap().fence = Some(fence.clone());
+            let _fence = if one_shot {
+                let mut list = device.create_command_list().unwrap();
+                list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+                device.submit(list).unwrap()
+            } else {
+                device.submit_recorded(&recorded).unwrap()
+            };
+            assert!(value(instances.write(&one)), "write in flight (one-shot {one_shot})");
+            assert!(value(instances.write_range(0, &one)), "write_range in flight (one-shot {one_shot})");
+            fence.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            instances.write(&one).unwrap();
+            instances.write_range(0, &one).unwrap();
+        }
+    }
+
+    /// Spec §4.1: the source is read by a copy, so a dispatch writing it just before gets a
+    /// transition to `CopySrc`.
+    #[test]
+    fn transform_write_tracks_source() {
+        let (device, log, instances) = rt_fake();
+        let src = buffer(&device);
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&src], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        assert_eq!(ops(&log), ["Dispatch", "full_barrier", "barriers", "WriteTlasTransforms"]);
+        assert_eq!(log.lock().unwrap().barrier_after, [Access::CopySrc]);
+        device.submit(list).unwrap();
+    }
+
+    /// Spec §3.2 (Q12): `write_range` replaces a range without holes, keeps the rest, and stores
+    /// what the update checks read; the backend writes only the range.
+    #[test]
+    fn write_range_checks() {
+        let (device, log, instances) = rt_fake();
+        let (b1, b2) = (fake_blas(&device), fake_blas(&device));
+        let at = |blas, id| TlasInstance::new(blas, TlasInstance::IDENTITY, id);
+        instances.write(&[at(&b1, 0), at(&b1, 1)]).unwrap();
+        assert!(value(instances.write_range(3, &[at(&b1, 3)])), "a hole after the 2 written");
+        assert!(value(instances.write_range(2, &[at(&b1, 2), at(&b1, 3), at(&b1, 4)])), "past max_instances");
+        assert!(value(instances.write_range(u32::MAX, &[at(&b1, 2)])), "overflow");
+        let (other, other_log) = fake(None);
+        other_log.lock().unwrap().raytracing = true;
+        let foreign = fake_blas(&other);
+        assert!(value(instances.write_range(0, &[at(&foreign, 0)])), "another device's BLAS");
+        let generation = instances.shared.lock().generation;
+        instances.write_range(2, &[]).unwrap();
+        assert_eq!(instances.shared.lock().generation, generation, "an empty range changes nothing");
+        assert_eq!(log.lock().unwrap().instance_writes, [(None, 2)], "only the whole write reached the backend");
+        // Inside and past the count: instance 1 replaced, instance 2 appended.
+        instances.write_range(1, &[at(&b2, 11), at(&b2, 12)]).unwrap();
+        // At the count: appended.
+        instances.write_range(3, &[at(&b1, 13)]).unwrap();
+        assert_eq!(log.lock().unwrap().instance_writes[1..], [(Some(1), 2), (Some(3), 1)]);
+        let w = instances.shared.lock();
+        assert_eq!(w.generation, generation + 2);
+        assert_eq!(w.instances.iter().map(|i| i.id).collect::<Vec<_>>(), [0, 11, 12, 13]);
+        // The update checks see the BLASes and flags of every instance, as a whole write stores them.
+        let whole = device.create_tlas_instances(4).unwrap();
+        whole.write(&[at(&b1, 0), at(&b2, 11), at(&b2, 12), at(&b1, 13)]).unwrap();
+        assert!(w.built(4) == whole.shared.lock().built(4));
+        let mixed = device.create_tlas_instances(4).unwrap();
+        mixed.write(&[at(&b1, 0), at(&b1, 11), at(&b2, 12), at(&b1, 13)]).unwrap();
+        assert!(w.built(4) != mixed.shared.lock().built(4));
     }
 }

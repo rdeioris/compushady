@@ -300,7 +300,9 @@ impl CommandListImpl for WgpuCommandList {
             Op::Clear { pipeline, color, depth } => rasterizer(pipeline.as_ref() as &dyn Any)?.record_clear(self.encoder()?, color, depth),
             Op::Copy { src, dst, copy } => as_wgpu(src)?.record_copy(self.encoder()?, as_wgpu(dst)?, copy)?,
             Op::DispatchMesh { .. } | Op::DispatchMeshIndirect { .. } => return Err(Error::Unsupported("mesh shaders on wgpu".into())),
-            Op::DispatchRays { .. } | Op::DispatchRaysIndirect { .. } | Op::BuildTlas { .. } | Op::BuildTlasFrom { .. } | Op::BuildBlas { .. } => return Err(Error::Unsupported("ray tracing on wgpu".into())),
+            Op::DispatchRays { .. } | Op::DispatchRaysIndirect { .. } | Op::BuildTlas { .. } | Op::BuildTlasFrom { .. } | Op::WriteTlasTransforms { .. } | Op::BuildBlas { .. } => {
+                return Err(Error::Unsupported("ray tracing on wgpu".into()));
+            }
             // Never issued: wgpu zero-fills new textures itself (`needs_texture_init` is false).
             Op::InitTexture { .. } => return Err(Error::Unsupported("texture initialisation in a wgpu command list".into())),
         }

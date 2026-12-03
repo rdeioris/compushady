@@ -517,6 +517,17 @@ impl TlasInstancesImpl for VulkanTlasInstances {
         }
         Ok(())
     }
+    fn write_range(&self, first: u32, instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        if first as u64 + instances.len() as u64 > self.max as u64 {
+            return Err(Error::Value(format!("instances {first}..{}, room for {}", first as u64 + instances.len() as u64, self.max)));
+        }
+        let descs = instances.iter().map(instance_desc).collect::<Result<Vec<_>>>()?;
+        let out = self.buffer.mapped as *mut vk::AccelerationStructureInstanceKHR;
+        for (i, desc) in descs.into_iter().enumerate() {
+            unsafe { std::ptr::write_unaligned(out.add(first as usize + i), desc) };
+        }
+        Ok(())
+    }
 }
 
 impl Drop for VulkanTlasInstances {

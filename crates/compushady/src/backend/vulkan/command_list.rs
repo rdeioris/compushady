@@ -523,6 +523,7 @@ impl CommandListImpl for VulkanCommandList {
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
                 self.pending.push(a.prepare_build_tlas_from(i, scratch, mode)?);
             }
+            Op::WriteTlasTransforms { .. } => return Err(Error::Unsupported("TLAS transforms from the GPU on Vulkan".into())),
             Op::BuildBlas { blas, geometry, mode } => {
                 let a = acceleration_structure(blas)?;
                 let scratch = self.scratch_region(a.scratch_size(mode))?;

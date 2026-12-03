@@ -424,6 +424,16 @@ impl TlasInstancesImpl for D3d12TlasInstances {
         }
         Ok(())
     }
+    fn write_range(&self, first: u32, instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        if first as u64 + instances.len() as u64 > self.max as u64 {
+            return Err(Error::Value(format!("instances {first}..{}, room for {}", first as u64 + instances.len() as u64, self.max)));
+        }
+        let descs = instances.iter().map(instance_desc).collect::<Result<Vec<_>>>()?;
+        for (i, desc) in descs.into_iter().enumerate() {
+            unsafe { std::ptr::write_unaligned(self.mapped.add(first as usize + i), desc) };
+        }
+        Ok(())
+    }
 }
 
 impl Drop for D3d12TlasInstances {

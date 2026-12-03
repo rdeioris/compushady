@@ -1029,6 +1029,7 @@ impl CommandListImpl for D3d12CommandList {
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
                 a.record_build_tlas_from(&self.list()?, i, scratch, mode)?;
             }
+            Op::WriteTlasTransforms { .. } => return Err(Error::Unsupported("TLAS transforms from the GPU on D3D12".into())),
             Op::BuildBlas { blas, geometry, mode } => {
                 self.bound = Bound::default();
                 let a = acceleration_structure(blas)?;

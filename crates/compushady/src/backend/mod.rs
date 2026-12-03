@@ -319,6 +319,12 @@ pub enum Op<'a> {
     /// buffer, as it is when the GPU runs the build. The core keeps `instances` alive, holds the
     /// BLASes they reference and hands them to the TLAS (`ResourceImpl::hold_blases`) at submit.
     BuildTlasFrom { tlas: &'a dyn ResourceImpl, instances: &'a dyn TlasInstancesImpl, mode: crate::BuildMode },
+    /// When the GPU runs it, copy `count` row-major 3x4 transforms (48 bytes each, tightly
+    /// packed) from `src` at `offset` into instances `first..first + count` of `instances`,
+    /// leaving the rest of each instance as it is (spec 2026-12-03-gpu-tlas-transforms §5). The
+    /// core checked the range, fences it when the backend reads instances at execution, and
+    /// keeps `instances` alive.
+    WriteTlasTransforms { instances: &'a dyn TlasInstancesImpl, src: &'a dyn ResourceImpl, offset: u64, first: u32, count: u32 },
     BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>], mode: crate::BuildMode },
     InitTexture { texture: &'a dyn ResourceImpl },
     /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
@@ -591,6 +597,15 @@ pub trait TlasInstancesImpl: Any + Send + Sync {
     /// Store `instances` (at most the room; the core checked) first, and make the rest of the
     /// room inactive. The core calls it only while no submitted build reads the instances.
     fn write(&self, instances: &[TlasInstanceImpl<'_>]) -> Result<()>;
+    /// Store `instances` at `first..first + instances.len()` (inside the room; the core checked)
+    /// and leave the other entries as they are. Same calling rule as `write`.
+    fn write_range(&self, first: u32, instances: &[TlasInstanceImpl<'_>]) -> Result<()>;
+    /// The backend encodes builds from these instances when they are recorded (Metal), so the
+    /// core pins the instances' generation and touches their BLASes then. `false`: builds read
+    /// the instances when the GPU runs them (D3D12, Vulkan).
+    fn encodes_at_record(&self) -> bool {
+        false
+    }
 }
 
 pub trait SwapchainImpl: Send + Sync {

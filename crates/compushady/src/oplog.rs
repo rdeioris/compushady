@@ -225,6 +225,7 @@ pub(crate) enum LoggedOp {
     BuildTlas { tlas: Tlas, instances: Vec<LoggedInstance>, mode: BuildMode },
     /// The instances object, not what it holds: a replay builds from what it holds then.
     BuildTlasFrom { tlas: Tlas, instances: TlasInstances, mode: BuildMode },
+    WriteTlasTransforms { instances: TlasInstances, src: Buffer, offset: u64, first: u32, count: u32 },
     Barrier(Vec<Resource>),
     /// Group events keep the number they were recorded with: a replay reports the same events.
     PushGroup { seq: u32, name: String },
@@ -337,6 +338,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
                 list.build_tlas(tlas, &instances, *mode)?
             }
             LoggedOp::BuildTlasFrom { tlas, instances, mode } => list.build_tlas_from(tlas, instances, *mode)?,
+            LoggedOp::WriteTlasTransforms { instances, src, offset, first, count } => list.write_tlas_transforms(instances, src, *offset, *first, *count)?,
             LoggedOp::Barrier(resources) => {
                 let resources: Vec<&Resource> = resources.iter().collect();
                 list.barrier(&resources)?

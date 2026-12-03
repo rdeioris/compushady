@@ -227,6 +227,9 @@ enum Step {
     From(FromBuild),
     /// A check against the submitted builds.
     Check(SubmitCheck),
+    /// A write of transforms into instances (spec 2026-12-03-gpu-tlas-transforms §4.2): the
+    /// submission locks them and becomes their last user.
+    Write(TlasInstances),
 }
 
 /// The builds a command list recorded, and its submit-time checks.
@@ -241,20 +244,36 @@ pub(crate) struct AccelList {
     /// `steps` holds a build from instances: the submit walks every step (review I-5).
     from: bool,
     /// One of them is executed by the backend from the instances' buffer (D3D12, Vulkan): it
-    /// reads BLASes the list's tracker does not know.
+    /// reads BLASes the list's tracker does not know. Also set by a transform write the backend
+    /// runs on that buffer: the list's submissions then begin with a full barrier.
     native_from: bool,
 }
 
 /// What a list's submit-time checks resolved, held from the checks to the end of the backend
-/// submit: the instances read stay locked (a `write` waits), and each one's builds.
+/// submit: the instances read or written stay locked (a `write` waits), and each one's builds.
 #[derive(Default)]
 pub(crate) struct Resolved<'a> {
     /// Each structure's last build in the list, when the list builds from instances (the
     /// builds from instances resolved), and for a TLAS whose last build is from instances read
     /// at execution, the BLASes it references then.
     last: Option<KeyMap<usize, (Arc<AccelState>, Built, Option<(&'a Tlas, Vec<Arc<dyn ResourceImpl>>)>)>>,
-    /// The instances read, locked: by the address of their shared part.
+    /// The instances read or written, locked: by the address of their shared part.
     locked: Vec<(usize, MutexGuard<'a, Written>)>,
+}
+
+impl<'a> Resolved<'a> {
+    /// Lock `source` for the rest of the submit, once; its lock.
+    fn lock(&mut self, source: &'a TlasInstances) -> &MutexGuard<'a, Written> {
+        let key = Arc::as_ptr(&source.shared) as usize;
+        let i = match self.locked.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                self.locked.push((key, source.shared.lock()));
+                self.locked.len() - 1
+            }
+        };
+        &self.locked[i].1
+    }
 }
 
 impl AccelList {
@@ -263,7 +282,7 @@ impl AccelList {
         match &self.steps[i] {
             Step::Build(_, b) => Some(b),
             Step::From(_) => None,
-            Step::Check(_) => unreachable!("built indexes builds"),
+            Step::Check(_) | Step::Write(_) => unreachable!("built indexes builds"),
         }
     }
 
@@ -290,13 +309,21 @@ impl AccelList {
         self.steps.push(Step::From(FromBuild { tlas: tlas.clone(), source: source.clone(), mode, pinned }));
     }
 
+    /// A write of transforms into `instances`. `native`: the backend runs it on the instances'
+    /// buffer when the GPU runs the list (D3D12, Vulkan).
+    pub(crate) fn record_write(&mut self, instances: &TlasInstances, native: bool) {
+        self.native_from |= native;
+        self.steps.push(Step::Write(instances.clone()));
+    }
+
     /// The list builds or updates at least one structure.
     pub(crate) fn has_builds(&self) -> bool {
         !self.built.is_empty()
     }
 
-    /// The backend builds from instances it reads at execution (D3D12, Vulkan): the BLASes they
-    /// reference are not in the list's tracker, so its submissions begin with a full barrier.
+    /// The backend builds from instances it reads at execution, or writes transforms into them
+    /// (D3D12, Vulkan): neither the BLASes they reference nor the instances' buffer are in the
+    /// list's tracker, so its submissions begin with a full barrier.
     pub(crate) fn reads_instances(&self) -> bool {
         self.native_from
     }
@@ -339,8 +366,8 @@ impl AccelList {
     /// Run at submit under the device state lock, before the backend submit, walking the builds
     /// and checks in record order. A pending `Built` check is met only by a submitted build: a
     /// build later in this list comes too late. Builds from instances are resolved at their
-    /// position from what the instances hold now (review I-5); the instances stay locked until
-    /// `Resolved::submitted`.
+    /// position from what the instances hold now (review I-5); the instances read or written
+    /// stay locked until `Resolved::submitted`.
     pub(crate) fn check_submit(&self) -> Result<Resolved<'_>> {
         let mut out = Resolved::default();
         let mut last: Option<KeyMap<usize, _>> = self.from.then(KeyMap::default);
@@ -368,13 +395,12 @@ impl AccelList {
                         return Err(Error::Value(format!("{}: {}", t.name(), b.mismatch(l))));
                     }
                 }
+                Step::Write(source) => {
+                    out.lock(source);
+                }
                 Step::From(f) => {
                     let last = last.as_mut().expect("the list builds from instances");
-                    let key = Arc::as_ptr(&f.source.shared) as usize;
-                    if !out.locked.iter().any(|(k, _)| *k == key) {
-                        out.locked.push((key, f.source.shared.lock()));
-                    }
-                    let w = &out.locked.iter().find(|(k, _)| *k == key).expect("locked above").1;
+                    let w = out.lock(&f.source);
                     let built = match &f.pinned {
                         Some((generation, built)) => {
                             if *generation != w.generation {
@@ -435,8 +461,8 @@ impl AccelList {
 }
 
 impl Resolved<'_> {
-    /// The backend submitted the list with `fence`: each instances read records it as its last
-    /// reader (a `write` waits for it, review I-3), the TLASes built from instances read at
+    /// The backend submitted the list with `fence`: each instances read or written records it as
+    /// its last user (a `write` waits for it, review I-3), the TLASes built from instances read at
     /// execution reference their BLASes (in submission order: the device state lock is held),
     /// and the returned keep holds the BLASes read until the work completes (review I-4).
     pub(crate) fn submitted(self, fence: &Arc<dyn FenceImpl>) -> Option<Keep> {
@@ -452,7 +478,7 @@ impl Resolved<'_> {
         }
         let mut blases: Vec<Blas> = Vec::new();
         for (_, mut w) in self.locked {
-            w.last_reader = Some(fence.clone());
+            w.last_user = Some(fence.clone());
             blases.extend(w.instances.iter().map(|i| i.blas.clone()));
         }
         Some(Arc::new(blases) as Keep)
@@ -738,8 +764,9 @@ pub(crate) struct Written {
     pub(crate) instances: Vec<StoredInstance>,
     /// Counts the writes: a Metal one-shot list compares it at submit (review I-6).
     pub(crate) generation: u64,
-    /// The last submission that reads the instances: `write` waits for it to be done (I-3).
-    last_reader: Option<Arc<dyn FenceImpl>>,
+    /// The last submission that reads or writes the instances: `write` waits for it to be done
+    /// (I-3; spec 2026-12-03-gpu-tlas-transforms §4.2).
+    last_user: Option<Arc<dyn FenceImpl>>,
 }
 
 impl Written {
@@ -775,8 +802,15 @@ impl InstancesShared {
 ///   build time.
 /// - A `BuildMode::Update` must keep the BLASes, the instance flags and the count of the build it
 ///   refits (checked at submit), and refits only a build from instances.
-/// - `write` is refused while a submitted build that reads the instances runs: wait for its
-///   fence, or use one `TlasInstances` (and one recorded list) per frame in flight.
+/// - What the instances hold is the last write in time: by the CPU (`write`, `write_range`, when
+///   called) or by the GPU
+///   ([`CommandList::write_tlas_transforms`](crate::CommandList::write_tlas_transforms), when
+///   its command runs). GPU writes change transforms only, and stay until a later write.
+/// - `write` and `write_range` are refused while a submission that reads or writes the
+///   instances runs: wait for its fence, or use one `TlasInstances` (and one recorded list) per
+///   frame in flight.
+/// - Neither the CPU nor the GPU writes are checked for NaN, infinities or degenerate
+///   transforms: they reach the native build as written, and its result is then undefined.
 /// - Metal encodes a one-shot list's builds when they are recorded: there a one-shot list that
 ///   recorded a `build_tlas_from` and is submitted after another `write` is refused. Recorded
 ///   lists always see the current instances. Portable code writes the instances before
@@ -796,27 +830,66 @@ impl TlasInstances {
     }
 
     /// Replace the instances. `Error::Value` with more than `max_instances`, or while a
-    /// submitted build that reads them has not completed.
+    /// submission that reads or writes them (a build from them, or
+    /// [`write_tlas_transforms`](crate::CommandList::write_tlas_transforms)) has not completed.
+    /// Transforms are not checked (see [`TlasInstances`]).
     pub fn write(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
+        self.store(None, instances)
+    }
+
+    /// Replace instances `first..first + instances.len()` and keep the others (spec
+    /// 2026-12-03-gpu-tlas-transforms §3.2): moving a few instances costs a few. `first` is at most
+    /// the count written so far (no holes) and the range fits `max_instances`; the count becomes
+    /// `max(count, first + instances.len())`. Refused as [`write`](Self::write) is, with
+    /// `Error::Value`. An empty slice changes nothing.
+    pub fn write_range(&self, first: u32, instances: &[TlasInstance<'_>]) -> Result<()> {
+        self.store(Some(first), instances)
+    }
+
+    /// `write` (`first` `None`) or `write_range`.
+    fn store(&self, first: Option<u32>, instances: &[TlasInstance<'_>]) -> Result<()> {
         self.device.alive()?;
         for i in instances {
             if !i.blas.device.same(&self.device) {
                 return Err(Error::Value("a TLAS instance references a BLAS of another device".into()));
             }
         }
+        if let Some(first) = first
+            && first as u64 + instances.len() as u64 > self.max as u64
+        {
+            return Err(Error::Value(format!("instances {first}..{}, the TlasInstances holds at most {}", first as u64 + instances.len() as u64, self.max)));
+        }
         let list = instances_impl(instances, self.max, "the TlasInstances")?;
         let mut w = self.shared.lock();
-        if w.last_reader.as_ref().is_some_and(|f| !f.is_done()) {
-            return Err(Error::Value("the TLAS instances are in use by the GPU: wait for the fence of the last submission that reads them, or write another TlasInstances".into()));
+        if let Some(first) = first {
+            if first as usize > w.instances.len() {
+                return Err(Error::Value(format!("write_range from instance {first}, past the {} written: ranges leave no holes", w.instances.len())));
+            }
+            if instances.is_empty() {
+                return Ok(());
+            }
+        }
+        if w.last_user.as_ref().is_some_and(|f| !f.is_done()) {
+            return Err(Error::Value("the TLAS instances are in use by the GPU: wait for the fence of the last submission that reads or writes them, or write another TlasInstances".into()));
         }
         if let Some(inner) = &self.inner {
-            self.device.observe(inner.write(&list))?;
+            self.device.observe(match first {
+                None => inner.write(&list),
+                Some(first) => inner.write_range(first, &list),
+            })?;
         }
-        w.last_reader = None;
-        w.instances = instances
+        w.last_user = None;
+        let stored = instances
             .iter()
-            .map(|i| StoredInstance { blas: i.blas.clone(), transform: i.transform, id: i.id, mask: i.mask, hit_group: i.hit_group, flags: i.flags })
-            .collect();
+            .map(|i| StoredInstance { blas: i.blas.clone(), transform: i.transform, id: i.id, mask: i.mask, hit_group: i.hit_group, flags: i.flags });
+        match first {
+            None => w.instances = stored.collect(),
+            Some(first) => {
+                let first = first as usize;
+                let end = (first + instances.len()).min(w.instances.len());
+                w.instances.splice(first..end, stored);
+            }
+        }
         w.generation += 1;
         Ok(())
     }
