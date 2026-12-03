@@ -31,6 +31,9 @@ pub(crate) struct Instance {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     debug: bool,
+    /// Synchronization validation is on (debug instances with the validation layer and
+    /// VK_EXT_validation_features, unless `COMPUSHADY_SYNC_VALIDATION=0`).
+    pub sync_validation: bool,
     /// VK_KHR_surface and at least one platform surface extension are enabled.
     pub surfaces: bool,
     /// VK_EXT_debug_utils is enabled (whenever the loader offers it): objects get names.
@@ -122,12 +125,24 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
         let available_layers = entry.enumerate_instance_layer_properties().unwrap_or_default();
         let validation = c"VK_LAYER_KHRONOS_validation";
         let mut layers = Vec::new();
+        let mut extensions = Vec::new();
+        let mut sync_validation = false;
         if debug && available_layers.iter().any(|l| l.layer_name_as_c_str() == Ok(validation)) {
             layers.push(validation.as_ptr());
+            // Synchronization validation (missing or insufficient barriers) is off in the layer by
+            // default, and the layer's environment variables don't turn it on everywhere (SDK
+            // 1.3.280 on Windows ignores VK_LAYER_ENABLES): ask for it in code, on top of the
+            // layer's defaults. COMPUSHADY_SYNC_VALIDATION=0 leaves it off.
+            let layer_ext = entry.enumerate_instance_extension_properties(Some(validation)).unwrap_or_default();
+            if std::env::var("COMPUSHADY_SYNC_VALIDATION").as_deref() != Ok("0")
+                && layer_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::validation_features::NAME))
+            {
+                extensions.push(ash::ext::validation_features::NAME.as_ptr());
+                sync_validation = true;
+            }
         }
         let available_ext = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
         let has = |name: &CStr| available_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-        let mut extensions = Vec::new();
         // Object names work without validation too (capture tools read them).
         let debug_utils = has(ash::ext::debug_utils::NAME);
         if debug_utils {
@@ -168,11 +183,16 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             .application_name(c"compushady")
             .engine_name(c"compushady")
             .api_version(vk::API_VERSION_1_2);
-        let info = vk::InstanceCreateInfo::default()
+        let enables = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+        let mut features = vk::ValidationFeaturesEXT::default().enabled_validation_features(&enables);
+        let mut info = vk::InstanceCreateInfo::default()
             .application_info(&app)
             .enabled_layer_names(&layers)
             .enabled_extension_names(&extensions)
             .flags(flags);
+        if sync_validation {
+            info = info.push_next(&mut features);
+        }
         let instance = entry.create_instance(&info, None).map_err(|e| format!("unable to create vulkan instance: {e}"))?;
         if debug && debug_utils {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
@@ -187,7 +207,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             // Failure only means no messages are collected.
             let _ = loader.create_debug_utils_messenger(&info, None);
         }
-        Ok(Instance { entry, instance, debug, surfaces, debug_utils })
+        Ok(Instance { entry, instance, debug, sync_validation, surfaces, debug_utils })
     }
 }
 
@@ -1855,6 +1875,9 @@ impl DeviceImpl for VulkanDevice {
     }
     fn portability(&self) -> bool {
         self.logical().is_ok_and(|l| l.portability)
+    }
+    fn sync_validation(&self) -> bool {
+        self.instance.sync_validation
     }
     fn framebuffer_count(&self) -> usize {
         match self.logical.get() {

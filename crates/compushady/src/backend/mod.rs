@@ -235,6 +235,10 @@ pub trait DeviceImpl: Send + Sync {
     fn portability(&self) -> bool {
         false
     }
+    /// Vulkan synchronization validation is on (debug devices; tests: false elsewhere).
+    fn sync_validation(&self) -> bool {
+        false
+    }
     /// Why the device is lost, if a cheap query can tell (readbacks ask it): D3D12's removed
     /// reason, a failing Vulkan timeline query, wgpu's lost callback.
     fn lost_reason(&self) -> Option<String> {
@@ -477,6 +481,12 @@ pub trait CommandListImpl: Send {
     /// submitted afterwards.
     fn debug_validation_error(&mut self, _r: &dyn ResourceImpl) -> Result<()> {
         Err(crate::Error::Unsupported("debug_validation_error on this backend".into()))
+    }
+    /// Record two writes to `r` with no barrier between them (tests; Vulkan only): a
+    /// write-after-write hazard for synchronization validation. The list is never submitted
+    /// afterwards.
+    fn debug_sync_hazard(&mut self, _r: &dyn ResourceImpl) -> Result<()> {
+        Err(crate::Error::Unsupported("debug_sync_hazard on this backend".into()))
     }
     /// Open or close a debug group, or insert a marker (no-op where the API has none). The
     /// core checks the nesting; `seq` is the event's device-wide number.

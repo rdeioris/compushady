@@ -318,6 +318,12 @@ impl Device {
     pub fn debug_portability(&self) -> bool {
         self.inner.portability()
     }
+    /// Vulkan synchronization validation is on for this device (tests: debug devices with the
+    /// validation layer and VK_EXT_validation_features; false elsewhere).
+    #[doc(hidden)]
+    pub fn debug_sync_validation(&self) -> bool {
+        self.inner.sync_validation()
+    }
 
     pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {
         self.alive()?;

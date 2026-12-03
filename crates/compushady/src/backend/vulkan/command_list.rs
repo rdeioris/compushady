@@ -668,6 +668,18 @@ impl CommandListImpl for VulkanCommandList {
         Ok(())
     }
 
+    fn debug_sync_hazard(&mut self, r: &dyn ResourceImpl) -> Result<()> {
+        let buffer = resource(r)?.buffer().ok_or_else(|| Error::Value("debug_sync_hazard needs a buffer".into()))?;
+        let cmd = self.cmd()?;
+        // SYNC-HAZARD-WRITE-AFTER-WRITE: the same 4 bytes filled twice with no barrier. Never
+        // submitted.
+        unsafe {
+            self.logical.device.cmd_fill_buffer(cmd, buffer, 0, 4, 0);
+            self.logical.device.cmd_fill_buffer(cmd, buffer, 0, 4, 1);
+        }
+        Ok(())
+    }
+
     fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
         let logical = self.logical.clone();
         // Nothing to record: no labels and no breadcrumbs (review M-8 of Task 3).

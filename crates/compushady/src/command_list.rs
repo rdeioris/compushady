@@ -410,6 +410,18 @@ impl CommandList {
         Ok(())
     }
 
+    /// Record two writes to `r` with no barrier between them (tests, Vulkan only): a
+    /// synchronization hazard for the validation layer. The list cannot be submitted
+    /// afterwards.
+    #[doc(hidden)]
+    pub fn debug_sync_hazard(&mut self, r: &Resource) -> Result<()> {
+        self.usable()?;
+        self.check_device(&r.device)?;
+        self.inner.debug_sync_hazard(r.inner.as_ref())?;
+        self.poisoned = true;
+        Ok(())
+    }
+
     /// Open a debug group (capture tools, validation messages, device-lost reports). Groups
     /// nest and a list must close every group it opens; inside a render pass, a group opened
     /// there must close there. On a lost device or an unusable list, nothing is recorded (the
