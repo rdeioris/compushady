@@ -359,6 +359,94 @@ fn refit_ping_pong() {
     }
 }
 
+/// Builds from TLAS instances are tracked, not fenced (spec 2026-12-03-gpu-tlas-transforms,
+/// Errata "Tracked, not fenced"): frame f's compute-queue list moves the triangle to y = f + 1,
+/// refits the BLAS and writes the instance's transform (a lift of `lift(f)`); the main queue then
+/// updates the TLAS from the instances and traces, with no host wait in between. The main build
+/// waits for the refit and the transform write only through the BLAS and the instances' buffer
+/// it reads, and the next frame's refit and write wait for the main build and trace that read
+/// them. Every frame sees its own refit and transform: t = 10 - (f + 1) - lift(f). `recorded`:
+/// the main queue's update and trace are one recorded list, submitted every frame.
+fn instances_ping_pong(recorded: bool) {
+    if no_dxc() {
+        return;
+    }
+    const FRAMES: usize = 48;
+    let lift = |f: usize| (f % 4) as f32 * 0.25;
+    for device in devices() {
+        if !device.capabilities().raytracing {
+            println!("skipped: {:?} has no ray tracing", device.backend());
+            continue;
+        }
+        let updatable = AccelFlags { allow_update: true, ..Default::default() };
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let shader = shaders::hlsl(TRACE, "main", "cs_6_5");
+        let vertices = device.create_buffer(BufferDesc { size: 36, ..Default::default() }).unwrap();
+        upload_buffer(&device, &tri_at(0.0)).copy_to(&vertices, &CopyRegion::default()).unwrap();
+        let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: updatable }).unwrap();
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: updatable }).unwrap();
+        let instances = device.create_tlas_instances(1).unwrap();
+        instances.write(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_blas(&blas, &[geometry(&vertices)], BuildMode::Build).unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let staging: Vec<Buffer> = (0..FRAMES).map(|f| upload_buffer(&device, &tri_at(f as f32 + 1.0))).collect();
+        let transforms: Vec<Buffer> = (0..FRAMES).map(|f| upload_buffer(&device, &bytes(&[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, lift(f), 0.0, 0.0, 1.0, 0.0]))).collect();
+        let out = device.create_buffer(BufferDesc { size: 4, stride: 4, ..Default::default() }).unwrap();
+        let results = device.create_buffer(BufferDesc { size: 4 * FRAMES as u64, ..Default::default() }).unwrap();
+        let trace = device.create_compute(&shader, ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
+        let record = |list: &mut CommandList| {
+            list.build_tlas_from(&tlas, &instances, BuildMode::Update).unwrap();
+            list.dispatch(&trace, 1, 1, 1, &[]).unwrap();
+        };
+        let body = recorded.then(|| {
+            let mut list = device.create_reusable_command_list().unwrap();
+            record(&mut list);
+            list.finish().unwrap()
+        });
+        let compute = device.queue(QueueKind::Compute);
+        for f in 0..FRAMES {
+            let mut moving = device.create_command_list_for(QueueKind::Compute).unwrap();
+            moving.copy(&staging[f], &vertices, &CopyRegion::default()).unwrap();
+            moving.build_blas(&blas, &[geometry(&vertices)], BuildMode::Update).unwrap();
+            moving.write_tlas_transforms(&instances, &transforms[f], 0, 0, 1).unwrap();
+            compute.submit(moving).unwrap();
+            match &body {
+                Some(body) => {
+                    device.submit_recorded(body).unwrap();
+                }
+                None => {
+                    let mut list = device.create_command_list().unwrap();
+                    record(&mut list);
+                    device.submit(list).unwrap();
+                }
+            }
+            let mut keep = device.create_command_list().unwrap();
+            keep.copy(&out, &results, &CopyRegion { size: 4, dst_offset: 4 * f as u64, ..Default::default() }).unwrap();
+            device.submit(keep).unwrap();
+        }
+        device.wait_idle().unwrap();
+        let got = read_u32(&device, &results);
+        for (f, bits) in got.iter().enumerate() {
+            let t = f32::from_bits(*bits);
+            let want = 10.0 - (f as f32 + 1.0) - lift(f);
+            assert!((t - want).abs() < 1e-4, "{:?}: frame {f} traced t = {t}, want {want} (recorded {recorded})", device.backend());
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn instances_ping_pong_one_shot() {
+    instances_ping_pong(false);
+}
+
+#[test]
+fn instances_ping_pong_recorded() {
+    instances_ping_pong(true);
+}
+
 /// A long compute-queue dispatch writes a buffer; its fence, the pipeline and the buffer are
 /// dropped at once, then the main queue runs: no device loss, nothing reported.
 #[test]
