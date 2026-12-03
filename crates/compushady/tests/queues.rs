@@ -129,6 +129,10 @@ fn ping_pong_with(write_kind: QueueKind, read_kind: QueueKind, how: PingPong) {
             println!("skipped: {:?} has no timestamps", device.backend());
             continue;
         }
+        if how.placed && !device.capabilities().heaps {
+            println!("skipped: {:?} has no heaps", device.backend());
+            continue;
+        }
         let heap = how.placed.then(|| device.create_heap(HeapType::Default, 1 << 16).unwrap());
         let buf = match &heap {
             Some(heap) => {
