@@ -17,7 +17,11 @@
 //! intersection of A's and B's GPU intervals in the two-queue run divided by the shorter one (1.0:
 //! the shorter ran entirely inside the other). The tables give medians over the reps of a round.
 //!
-//!     cargo run --release -p compushady --example queue_overlap -- [--backend d3d12|vulkan|metal|wgpu] [--rounds N] [--reps N] [--workloads 1,2,3] [--upload-mb N]
+//!     cargo run --release -p compushady --example queue_overlap -- [--backend d3d12|vulkan|metal|wgpu] [--rounds N] [--reps N] [--workloads 1,2,3] [--upload-mb N] [--no-one-queue] [--no-timestamps]
+//!
+//! `--no-one-queue` leaves out B in the one-queue runs, so B never runs on the main queue and
+//! its lists never wait for it (the one-queue column is then A alone). `--no-timestamps` leaves
+//! the timestamps out of every list.
 //!
 //! The sizes are calibrated after a 3 s warm-up, so a GPU that was idle doesn't calibrate at its
 //! idle clock. GPU clocks are not pinned. Needs DXC (`python scripts/fetch_dxc.py`, or
@@ -103,7 +107,8 @@ struct Job<'a> {
 impl<'a> Job<'a> {
     fn new(device: &Device, op: Op<'a>, kind: QueueKind) -> Result<Self> {
         let caps = device.capabilities();
-        let queries = if caps.timestamps { Some(device.create_timestamps(2)?) } else { None };
+        let timed = caps.timestamps && !std::env::args().any(|a| a == "--no-timestamps");
+        let queries = if timed { Some(device.create_timestamps(2)?) } else { None };
         let readback = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() })?;
         Ok(Self { op, kind, queries, readback })
     }
@@ -255,7 +260,7 @@ fn measure(device: &Device, w: &Workload, rounds: u32, reps: u32) -> Result<()> 
         for rep in 0..reps + 2 {
             let ra = run(device, &[(&w.a, QueueKind::Main)])?;
             let rb = run(device, &[(&w.b, bk)])?;
-            let rs = run(device, &[(&w.a, QueueKind::Main), (&w.b, QueueKind::Main)])?;
+            let rs = if std::env::args().any(|a| a == "--no-one-queue") { run(device, &[(&w.a, QueueKind::Main)])? } else { run(device, &[(&w.a, QueueKind::Main), (&w.b, QueueKind::Main)])? };
             let rp = run(device, &[(&w.a, QueueKind::Main), (&w.b, bk)])?;
             if rep < 2 {
                 continue; // warm-up
@@ -268,7 +273,7 @@ fn measure(device: &Device, w: &Workload, rounds: u32, reps: u32) -> Result<()> 
                 aa.push(x);
                 ab.push(y);
             }
-            if let (Some(x), Some(y)) = (gpu_ms(&rs, 0), gpu_ms(&rs, 1)) {
+            if let (Some(x), Some(y)) = (gpu_ms(&rs, 0), rs.intervals.get(1).and_then(|_| gpu_ms(&rs, 1))) {
                 sa.push(x);
                 sb.push(y);
             }
