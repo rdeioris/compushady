@@ -5,29 +5,10 @@
 //! `COMPUSHADY_TEST_DEBUG=1` every test fails on a validation report; on D3D12 the CPU-side
 //! debug layer reports the cross-queue errors (1047, 1334, 537), and `COMPUSHADY_SYNC_VALIDATION=1`
 //! adds GPU-based validation (resource states; it serialises the queues).
+mod debug_common;
+
 use compushady::*;
-
-fn devices() -> Vec<Device> {
-    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
-    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
-    BackendKind::available()
-        .into_iter()
-        .filter(|b| only.is_none_or(|o| o == *b))
-        .filter_map(|b| if debug { Device::pick_best(Device::discover_with(b, BackendOptions { debug: true, ..Default::default() }).ok()?).ok() } else { Device::best(b).ok() })
-        .filter(|d| d.create_command_list().is_ok())
-        .collect()
-}
-
-/// Fails on validation reports since the last call (VUIDs, hazards, D3D12 errors), with the
-/// filters of tests/render_pass.rs validation_is_clean. Silent without COMPUSHADY_TEST_DEBUG=1.
-fn clean(device: &Device) {
-    let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
-    let hazard = |m: &str| !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
-    // Validation layer 1.3.280 reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
-    let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
-    assert!(reports.is_empty(), "{:?} validation reports:\n{reports:#?}", device.backend());
-}
+use debug_common::{clean, devices};
 
 /// Without DXC the shader tests cannot run: say so and return true.
 fn no_dxc() -> bool {

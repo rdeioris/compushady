@@ -695,7 +695,8 @@ In short:
 
 **Validation.** The Vulkan validation layers of the Windows Vulkan SDK 1.3.280 report false
 synchronization hazards between queues that are ordered by timeline semaphore waits (layers
-1.4.341 don't). D3D12 GPU-based validation (`COMPUSHADY_SYNC_VALIDATION=1`) runs the queues one
+1.4.341 don't); the tests' validation check skips exactly those (`*-RACING-*` hazards against
+another queue, with a layer of 1.3.280 or older). D3D12 GPU-based validation (`COMPUSHADY_SYNC_VALIDATION=1`) runs the queues one
 after the other, so it checks states but can't show races between queues; the CPU-side debug
 layer reports the cross-queue errors with or without it. The Metal validation layer says nothing
 about ordering between queues.

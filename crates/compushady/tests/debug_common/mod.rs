@@ -29,9 +29,49 @@ pub fn clean(device: &Device) {
     // after the earlier ones at the same or an earlier stage, which compushady's are; layer
     // 1.4.341 doesn't report them.
     let amd_markers = |m: &str| m.contains("SYNC-HAZARD-WRITE-AFTER-WRITE") && m.contains("vkCmdWriteBufferMarkerAMD():") && m.contains("command: vkCmdWriteBufferMarkerAMD,");
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") || FALSE_08608.iter().any(|v| m.contains(v)) || amd_markers(m);
+    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") || FALSE_08608.iter().any(|v| m.contains(v)) || amd_markers(m) || old_layer_cross_queue(m);
     let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
     assert!(reports.is_empty(), "{:?} validation reports:\n{reports:#?}", device.backend());
+}
+
+/// The `specVersion` of the validation layer the Vulkan loader offers (`None`: no loader or no
+/// layer; read once).
+#[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+fn validation_layer_version() -> Option<u32> {
+    static VERSION: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| unsafe {
+        let entry = ash::Entry::load().ok()?;
+        let layers = entry.enumerate_instance_layer_properties().ok()?;
+        layers.iter().find(|l| l.layer_name_as_c_str() == Ok(c"VK_LAYER_KHRONOS_validation")).map(|l| l.spec_version)
+    })
+}
+
+#[cfg(not(all(feature = "vulkan", not(target_arch = "wasm32"))))]
+fn validation_layer_version() -> Option<u32> {
+    None
+}
+
+/// A cross-queue hazard that validation layer 1.3.280 (the Windows SDK's) reports although a
+/// timeline semaphore wait orders the two accesses (spec 2026-12-02-async-queues §12,
+/// "Validation"): its synchronization validation ignores the wait (traced on
+/// queues::depth_to_compute: the compute read is reported as racing the render pass the same
+/// submission waits for), and reports concurrent_reads, copy_list_uploads and depth_to_compute.
+/// Only for a layer of 1.3.280 or older, and only a `*-RACING-*` hazard (the cross-queue kind)
+/// whose prior access is on another queue than the submission's. Whether a wait really sits
+/// between them the message can't tell: the core inserts one for every such hazard, the queue
+/// tests check the data each iteration, and layer 1.4.341 (Linux), which honours the waits,
+/// stays unfiltered and is the proof.
+fn old_layer_cross_queue(m: &str) -> bool {
+    const LAST_FALSE: u32 = (1 << 22) | (3 << 12) | 280; // VK_MAKE_API_VERSION(0, 1, 3, 280)
+    if !validation_layer_version().is_some_and(|v| v <= LAST_FALSE) || !m.contains("SYNC-HAZARD-") || !m.contains("-RACING-") {
+        return false;
+    }
+    // "Object 0: handle = 0x…, type = VK_OBJECT_TYPE_QUEUE" is the submitting queue; the prior
+    // access names its own after "Access info (… queue: VkQueue 0x…".
+    let hex_after = |s: &str, key: &str| s.find(key).map(|i| s[i + key.len()..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == 'x').collect::<String>());
+    let submitting = m.find("type = VK_OBJECT_TYPE_QUEUE").and_then(|end| hex_after(&m[..end], "Object 0: handle = "));
+    let prior = m.find("Access info (prior_usage:").and_then(|i| hex_after(&m[i..], "queue: VkQueue "));
+    matches!((submitting, prior), (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b)
 }
 
 pub fn bytes<T: Copy>(v: &[T]) -> Vec<u8> {
