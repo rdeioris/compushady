@@ -1281,8 +1281,8 @@ fn depth_bias_on_lines_and_points() {
 }
 
 /// Spec §7.12: on debug devices (`COMPUSHADY_TEST_DEBUG=1`) a pass-heavy list leaves no
-/// validation reports. D3D12 GPU-based validation runs with `COMPUSHADY_SYNC_VALIDATION=1`, Vulkan
-/// synchronization validation with the layer's `VK_LAYER_VALIDATE_SYNC=1`. Vulkan messages are
+/// validation reports. D3D12 GPU-based validation runs with `COMPUSHADY_SYNC_VALIDATION=1`; Vulkan
+/// synchronization validation is on with every debug device. Vulkan messages are
 /// process-wide, so this also sees what the tests before it reported (all of them with
 /// `--test-threads=1`; `assert_clean` checks and drains them earlier in some tests).
 #[test]

@@ -1,10 +1,11 @@
 //! Command lists with automatic barriers (spec docs/superpowers/specs/2026-11-28-command-lists-design.md §8).
 //!
 //! With `COMPUSHADY_TEST_DEBUG=1` devices are created with validation, and every test fails on
-//! a reported synchronization hazard. On Vulkan, enable synchronization validation with
-//! `VK_LAYER_VALIDATE_SYNC=1`, and add `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` or the
-//! layer does not check accesses made through descriptors. On D3D12, `COMPUSHADY_SYNC_VALIDATION=1`
-//! adds GPU-based validation (resource states as shaders use them). The validation messages are
+//! a reported synchronization hazard. On Vulkan a debug device turns on the layer's
+//! synchronization validation, with `syncval_shader_accesses_heuristic` so recent layers check
+//! accesses made through descriptors too (`COMPUSHADY_SYNC_VALIDATION=0` turns both off;
+//! tests/sync_validation.rs checks it is on). On D3D12, `COMPUSHADY_SYNC_VALIDATION=1` adds
+//! GPU-based validation (resource states as shaders use them). The validation messages are
 //! collected process-wide: run with `--test-threads=1` to attribute a hazard to its test.
 //!
 //! On Vulkan, `two_lists_from_two_threads` does not exercise the submit-time fix-ups (every

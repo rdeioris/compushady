@@ -204,7 +204,8 @@ COMPUSHADY_BACKEND=wgpu python3 your_gpu_app.py
 * `compushady.available_backends()`: the backends compiled into this build
 * `compushady.get_backend()`: the backend module in use (`.name`)
 * `compushady.config.set_debug(True)`: enables the validation layers and prints their messages
-  at exit
+  at exit. On Vulkan this includes synchronization validation (`COMPUSHADY_SYNC_VALIDATION=0`
+  turns it off)
 
 ### compushady.Device
 
@@ -1337,9 +1338,9 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
 | `COMPUSHADY_NATIVE_LIB` | native library to load instead of the bundled one (also used by `setup.py` to skip cargo) |
 | `COMPUSHADY_DXC_DIR` | (building) folder with the DXC libraries to bundle in the wheel |
 | `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists |
-| `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). For Vulkan synchronization validation, set the layer's `VK_LAYER_VALIDATE_SYNC=1` |
+| `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). Vulkan debug devices run the layer's synchronization validation (missing barriers, reported as `SYNC-HAZARD-*`) whenever the layer offers `VK_EXT_validation_features`; `0` turns it off |
 | `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device (see [Profiling and debugging](#profiling-and-debugging)) |
-| `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers |
+| `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |
 
 ## Building from source
 
