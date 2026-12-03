@@ -201,6 +201,9 @@ pub(crate) struct Logical {
     pub bindless: bool,
     /// `D3D12_FEATURE_DATA_D3D12_OPTIONS::ResourceBindingTier` (1, 2 or 3).
     pub binding_tier: i32,
+    /// `D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT::MaxGPUVirtualAddressBitsPerResource`
+    /// (31 when the query fails).
+    pub resource_address_bits: u32,
     /// DXR tier 1.1 (inline ray queries).
     pub raytracing: bool,
     /// OPTIONS13 UnrestrictedBufferTextureCopyPitchSupported: buffer-texture copies may start at
@@ -685,6 +688,11 @@ impl D3d12Device {
                     .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &mut options9 as *mut _ as *mut _, std::mem::size_of_val(&options9) as u32)
                     .is_ok()
                 && options9.AtomicInt64OnGroupSharedSupported.as_bool();
+            let mut va = D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT::default();
+            let resource_address_bits = match device.CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &mut va as *mut _ as *mut _, std::mem::size_of_val(&va) as u32) {
+                Ok(()) if va.MaxGPUVirtualAddressBitsPerResource >= 31 => va.MaxGPUVirtualAddressBitsPerResource.min(63),
+                _ => 31,
+            };
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -693,6 +701,7 @@ impl D3d12Device {
                 raytracing,
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 binding_tier: options.ResourceBindingTier.0,
+                resource_address_bits,
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
                 draw_signatures: Mutex::default(),
                 mesh_shader,
@@ -758,9 +767,11 @@ impl DeviceImpl for D3d12Device {
         crate::Limits {
             max_texture_2d: D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
             max_texture_array_layers: D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION,
-            // A view holds at most 2^31 elements: 2 GiB of bytes.
-            max_buffer_size: 1 << 31,
-            max_structured_buffer_range: 1 << 31,
+            // MaxGPUVirtualAddressBitsPerResource; views are limited apart (see MAX_VIEW_BYTES).
+            max_buffer_size: self.logical().map_or(1 << 31, |l| 1u64 << l.resource_address_bits),
+            max_structured_buffer_range: MAX_VIEW_BYTES,
+            max_texel_buffer_elements: MAX_TEXELS,
+            max_constant_buffer_range: MAX_CBV_BYTES,
             max_color_targets: D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
             max_color_target_bytes_per_sample: 64,
             max_compute_workgroup_size_x: D3D12_CS_THREAD_GROUP_MAX_X,
@@ -1037,6 +1048,17 @@ fn dred_op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
 
 /// Operations shown in `details` on each side of the first one not completed.
 const DRED_CONTEXT_OPS: usize = 16;
+
+/// Bytes a buffer SRV or UAV can show. D3D12 documents no limit, but HLSL addresses
+/// `ByteAddressBuffer` with 32-bit byte offsets and `GetDimensions` returns 32-bit sizes, and on
+/// an RTX 3070 a view of 2^32 bytes or more silently drops the accesses past 4 GiB (a renderer
+/// lost them with a 4,140 MiB `StructuredBuffer`) while one of 2^32 - 4 bytes works.
+pub(crate) const MAX_VIEW_BYTES: u64 = u32::MAX as u64;
+/// Texels of a typed buffer view: `D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP` (2^27), the
+/// count every D3D12 device supports (the runtime does not check it).
+pub(crate) const MAX_TEXELS: u32 = 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
+/// Bytes of a CBV: `D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT` vectors of 16 bytes (64 KiB).
+pub(crate) const MAX_CBV_BYTES: u32 = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
 
 /// The operations of a `len`-long history shown in `details`: up to `DRED_CONTEXT_OPS` before
 /// the first one not completed (`last`), it, and up to `DRED_CONTEXT_OPS` after it.

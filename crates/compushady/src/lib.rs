@@ -81,6 +81,8 @@ pub struct Device {
     waits: Arc<fence::WaitStats>,
     /// `format_caps` answers, asked of the backend once per format.
     caps: Arc<Mutex<std::collections::HashMap<Format, FormatCaps>>>,
+    /// `limits`, asked of the backend once (every buffer binding checks them).
+    limits: Arc<std::sync::OnceLock<Limits>>,
     /// The sticky lost state, shared with its fences and objects.
     pub(crate) lost: Arc<lost::Lost>,
 }
@@ -147,7 +149,7 @@ impl Device {
 
     fn wrap(inner: Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Device {
         let lost = lost::Lost::new(&inner, breadcrumbs);
-        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), lost }
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), limits: Arc::default(), lost }
     }
 
     /// The device was lost (spec §6.1): every later fallible call on it or its objects returns
@@ -281,7 +283,7 @@ impl Device {
     }
     /// Sizes and counts of the device ([`Limits`]).
     pub fn limits(&self) -> Limits {
-        self.inner.limits()
+        *self.limits.get_or_init(|| self.inner.limits())
     }
     pub fn shader_binary_type(&self) -> ShaderBinaryType {
         self.inner.shader_binary_type()

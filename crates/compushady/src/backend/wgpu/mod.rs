@@ -1571,7 +1571,18 @@ impl Bindings {
                             .ok_or_else(|| Error::Value(format!("shader expects {class:?} {} but it was not supplied", slot.index)))?;
                         let r = r.as_any().downcast_ref::<WgpuResource>().unwrap();
                         match &r.kind {
-                            Kind::Buffer { buffer, .. } => buffer.as_entire_binding(),
+                            // At most the binding size limits: CBVs show their first bytes (a
+                            // uniform struct cannot address more), and the core refused the
+                            // storage views whose whole elements do not fit.
+                            Kind::Buffer { buffer, .. } => {
+                                let limits = self.gpu.device.limits();
+                                let max = if class == BindingClass::Cbv { limits.max_uniform_buffer_binding_size } else { limits.max_storage_buffer_binding_size } & !3;
+                                if buffer.size() > max {
+                                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(max) })
+                                } else {
+                                    buffer.as_entire_binding()
+                                }
+                            }
                             // storage bindings need a single mip level; SRVs see the whole chain
                             Kind::Texture { single, .. } if class == BindingClass::Uav => wgpu::BindingResource::TextureView(single),
                             Kind::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
@@ -1995,7 +2006,12 @@ impl DeviceImpl for WgpuDevice {
             max_texture_2d: l.max_texture_dimension_2d,
             max_texture_array_layers: l.max_texture_array_layers,
             max_buffer_size: l.max_buffer_size,
-            max_structured_buffer_range: l.max_storage_buffer_binding_size,
+            // HLSL's views take 32-bit byte offsets and sizes (as on every backend).
+            max_structured_buffer_range: l.max_storage_buffer_binding_size.min(u32::MAX as u64),
+            // Typed buffers are storage buffers of words here: a texel is at least a byte, and
+            // the byte limit applies too.
+            max_texel_buffer_elements: l.max_storage_buffer_binding_size.min(u32::MAX as u64) as u32,
+            max_constant_buffer_range: l.max_uniform_buffer_binding_size.min(u32::MAX as u64) as u32,
             max_color_targets: l.max_color_attachments,
             max_color_target_bytes_per_sample: l.max_color_attachment_bytes_per_sample,
             max_compute_workgroup_size_x: l.max_compute_workgroup_size_x,

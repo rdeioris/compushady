@@ -135,10 +135,25 @@ pub struct Limits {
     pub max_texture_2d: u32,
     /// Largest array layer count of a texture.
     pub max_texture_array_layers: u32,
-    /// Largest buffer, in bytes.
+    /// Largest buffer, in bytes. A buffer this big can be created, copied, used for vertices,
+    /// indices or indirect arguments, but its SRV and UAV views are limited by
+    /// `max_structured_buffer_range` and `max_texel_buffer_elements`.
     pub max_buffer_size: u64,
-    /// Largest `StructuredBuffer` or `ByteAddressBuffer` view, in bytes.
+    /// Largest SRV or UAV of a buffer, in bytes: `StructuredBuffer` (the whole elements, `size`
+    /// rounded down to the stride), `ByteAddressBuffer` (`size` rounded down to 4 bytes) and
+    /// typed `Buffer<T>` views (the whole texels). At most 2^32 - 1 on every backend: HLSL
+    /// addresses these views with 32-bit byte offsets and element counts. Binding a bigger
+    /// view is refused with `Error::Value`; the buffer itself can be bigger.
     pub max_structured_buffer_range: u64,
+    /// Largest typed buffer (`Buffer<T>`, `RWBuffer<T>`) SRV or UAV, in texels (`size` divided
+    /// by the format's pixel size). Typed views are also limited to
+    /// `max_structured_buffer_range` bytes. Binding a bigger view is refused with
+    /// `Error::Value`.
+    pub max_texel_buffer_elements: u32,
+    /// Bytes of a buffer a CBV shows. A bigger buffer is bound as a CBV of its first
+    /// `max_constant_buffer_range` bytes: a shader cannot address more (an HLSL `cbuffer` holds
+    /// at most 4096 vectors, 64 KiB).
+    pub max_constant_buffer_range: u32,
     /// Colour targets of a render pass or graphics pipeline.
     pub max_color_targets: u32,
     /// Bytes per pixel the colour targets of a pass add up to.

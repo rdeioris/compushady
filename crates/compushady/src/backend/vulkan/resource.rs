@@ -170,6 +170,19 @@ fn texture_error(dim: TextureDimension, msg: String) -> Error {
 }
 
 impl VulkanResource {
+    /// The `range` of a buffer descriptor of type `t`: the whole buffer, or the first
+    /// `maxUniformBufferRange` bytes of a CBV (a uniform block cannot address more) and the
+    /// first `maxStorageBufferRange` bytes of a storage buffer (the core refused the views whose
+    /// whole elements do not fit; past the limit the driver wraps or drops accesses).
+    pub(crate) fn descriptor_range(&self, t: vk::DescriptorType) -> u64 {
+        let size = self.info.size;
+        match t {
+            vk::DescriptorType::UNIFORM_BUFFER => size.min(self.logical.max_uniform_buffer_range),
+            vk::DescriptorType::STORAGE_BUFFER => size.min(self.logical.max_storage_buffer_range),
+            _ => size,
+        }
+    }
+
     pub fn new_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
         let d = &logical.device;
         let sparse_supported = logical.features.sparse_binding != 0 && logical.queue_sparse;
@@ -239,7 +252,10 @@ impl VulkanResource {
             unsafe { d.bind_buffer_memory(buffer, res.memory, res.offset) }
                 .map_err(|e| Error::Buffer(format!("unable to bind vulkan Buffer memory: {e}")))?;
         }
-        if let Some(format) = format {
+        // A typed buffer past maxTexelBufferElements gets no view (VUID-VkBufferViewCreateInfo-range-04059):
+        // it can still be copied or bound as a CBV, and the core refuses its SRVs and UAVs.
+        let texels = desc.format.and_then(|f| f.pixel_size()).map_or(0, |p| desc.size / p as u64);
+        if let Some(format) = format.filter(|_| texels <= logical.max_texel_buffer_elements) {
             let view = unsafe {
                 d.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).range(vk::WHOLE_SIZE), None)
             }

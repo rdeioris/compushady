@@ -1808,6 +1808,8 @@ mod tests {
     /// What the fake backend saw.
     #[derive(Default)]
     struct Log {
+        /// What `limits` returns (`None`: the fake's defaults).
+        limits: Option<crate::Limits>,
         records: usize,
         /// The recorded operations by name, with barrier batches ("barriers") and full barriers.
         ops: Vec<&'static str>,
@@ -2027,11 +2029,16 @@ mod tests {
             Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing_pipeline: !log.no_rt_pipeline, reusable_lists: true, ..Default::default() }
         }
         fn limits(&self) -> crate::Limits {
+            if let Some(l) = self.log.lock().unwrap().limits {
+                return l;
+            }
             crate::Limits {
                 max_texture_2d: 16384,
                 max_texture_array_layers: 2048,
                 max_buffer_size: 1 << 31,
                 max_structured_buffer_range: 1 << 31,
+                max_texel_buffer_elements: 1 << 27,
+                max_constant_buffer_range: 65536,
                 max_color_targets: 8,
                 max_color_target_bytes_per_sample: 64,
                 max_compute_workgroup_size_x: 1024,
@@ -2976,5 +2983,36 @@ mod tests {
         // Every fence reads done: the report names the last submission.
         let report = device.lost.current_report().unwrap();
         assert_eq!((report.list.as_str(), report.submission), ("tick", 3));
+    }
+
+    /// Buffer SRVs and UAVs past the device's view limits are refused where they are bound
+    /// (pipeline creation and rebinding), before the backend sees them; a buffer that big can
+    /// still be created, and bound as a CBV.
+    #[test]
+    fn buffer_views_past_the_limits() {
+        let (device, log) = fake(None);
+        let mut l = device.inner.limits();
+        l.max_structured_buffer_range = 1024;
+        l.max_texel_buffer_elements = 64;
+        log.lock().unwrap().limits = Some(l);
+        let make = |size, stride, format| device.create_buffer(BufferDesc { size, stride, format, ..Default::default() }).unwrap();
+        let fits = make(1031, 12, None);
+        let over = make(1032, 12, None);
+        let raw_over = make(1028, 0, None);
+        let typed_over = make(65 * 4, 0, Some(Format::R32_FLOAT));
+        let typed_fits = make(64 * 4 + 3, 0, Some(Format::R32_FLOAT));
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&fits], srv: &[&typed_fits], ..Default::default() }).unwrap();
+        for (r, limit) in [(&over, "max_structured_buffer_range (1024 bytes)"), (&raw_over, "max_structured_buffer_range (1024 bytes)"), (&typed_over, "max_texel_buffer_elements (64)")] {
+            for e in [
+                device.create_compute(&blob(), ComputeDesc { uav: &[r], ..Default::default() }).err().unwrap(),
+                device.create_compute(&blob(), ComputeDesc { srv: &[r], ..Default::default() }).err().unwrap(),
+                c.bind_uav(0, r).unwrap_err(),
+                c.bind_srv(0, r).unwrap_err(),
+            ] {
+                assert!(matches!(&e, Error::Value(m) if m.contains(limit) && m.contains(&r.size().to_string())), "{e}");
+            }
+            assert!(device.create_compute(&blob(), ComputeDesc { cbv: &[r], ..Default::default() }).is_ok(), "CBVs are clamped, not refused");
+        }
+        c.bind_uav(0, &typed_fits).unwrap();
     }
 }

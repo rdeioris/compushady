@@ -296,6 +296,12 @@ pub(crate) struct Logical {
     pub view_reinterpretation: bool,
     #[allow(dead_code)] // read by the sampler task
     pub max_anisotropy: f32,
+    /// `maxStorageBufferRange`, `maxUniformBufferRange`, `maxTexelBufferElements`: storage and
+    /// uniform descriptors show at most these bytes, and typed buffers past the texel count get
+    /// no buffer view (the core refuses their SRVs and UAVs).
+    pub max_storage_buffer_range: u64,
+    pub max_uniform_buffer_range: u64,
+    pub max_texel_buffer_elements: u64,
     pub bindless: bool,
     pub swapchain: bool,
     /// Display buffers can be imported as DMA-BUFs (KMS presentation).
@@ -993,7 +999,8 @@ impl VulkanDevice {
             let mut atomic_int64_features = vk::PhysicalDeviceShaderAtomicInt64Features::default()
                 .shader_buffer_int64_atomics(int64_atomics)
                 .shader_shared_int64_atomics(int64_atomics_shared);
-            let max_anisotropy = i.get_physical_device_properties(self.physical).limits.max_sampler_anisotropy;
+            let device_limits = i.get_physical_device_properties(self.physical).limits;
+            let max_anisotropy = device_limits.max_sampler_anisotropy;
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
             if bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
@@ -1089,6 +1096,9 @@ impl VulkanDevice {
                 ycbcr,
                 view_reinterpretation,
                 max_anisotropy,
+                max_storage_buffer_range: device_limits.max_storage_buffer_range as u64,
+                max_uniform_buffer_range: device_limits.max_uniform_buffer_range as u64,
+                max_texel_buffer_elements: device_limits.max_texel_buffer_elements as u64,
                 bindless,
                 swapchain,
                 dmabuf_import,
@@ -1992,6 +2002,8 @@ impl DeviceImpl for VulkanDevice {
             max_texture_array_layers: l.max_image_array_layers,
             max_buffer_size,
             max_structured_buffer_range: range,
+            max_texel_buffer_elements: l.max_texel_buffer_elements,
+            max_constant_buffer_range: l.max_uniform_buffer_range,
             max_color_targets: l.max_color_attachments.min(8),
             // Vulkan has no such limit: the value WebGPU guarantees.
             max_color_target_bytes_per_sample: 128,

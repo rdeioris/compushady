@@ -680,7 +680,11 @@ impl DeviceImpl for MetalDevice {
             max_texture_2d: 16384,
             max_texture_array_layers: 2048,
             max_buffer_size: d.maxBufferLength() as u64,
-            max_structured_buffer_range: d.maxBufferLength() as u64,
+            // Buffers bind whole and MSL addresses them with 64-bit pointers, but HLSL's views
+            // take 32-bit byte offsets and sizes (as on every backend).
+            max_structured_buffer_range: (d.maxBufferLength() as u64).min(u32::MAX as u64),
+            max_texel_buffer_elements: resource::MAX_TEXTURE_BUFFER_WIDTH as u32,
+            max_constant_buffer_range: (d.maxBufferLength() as u64).min(u32::MAX as u64) as u32,
             max_color_targets: 8,
             max_color_target_bytes_per_sample: 64,
             max_compute_workgroup_size_x: d.maxThreadsPerThreadgroup().width as u32,

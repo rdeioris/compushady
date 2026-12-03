@@ -1486,15 +1486,17 @@ pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resou
                     if buffer.is_none() {
                         return Err(Error::Value("Expected a Buffer object".into()));
                     }
+                    // A cbuffer addresses at most 4096 vectors: a bigger buffer shows its first
+                    // 64 KiB (a bigger SizeInBytes is invalid, and past 4 GiB the u32 wrapped).
                     let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                         BufferLocation: r.resource.GetGPUVirtualAddress(),
-                        SizeInBytes: size.next_multiple_of(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64) as u32,
+                        SizeInBytes: size.next_multiple_of(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64).min(super::MAX_CBV_BYTES as u64) as u32,
                     };
                     d.CreateConstantBufferView(Some(&desc), handle);
                 }
                 BindingClass::Srv => match buffer {
                     Some(b) => {
-                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared);
+                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared)?;
                         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1514,7 +1516,7 @@ pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resou
                 },
                 BindingClass::Uav => match buffer {
                     Some(b) => {
-                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared);
+                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared)?;
                         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -1559,22 +1561,25 @@ pub(crate) fn create_accel_view(logical: &Logical, accel: &D3d12AccelerationStru
 
 /// (format, elements, stride, flags) of a buffer view: the kind the shader declares when known
 /// (from PSV0), otherwise guessed from the buffer (structured if it has a stride, typed if it has
-/// a format, raw otherwise).
-fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<Declared>) -> (windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32, u32, i32) {
-    let raw = (DXGI_FORMAT_R32_TYPELESS, (size / 4) as u32, 0, D3D12_BUFFER_SRV_FLAG_RAW.0);
-    match declared {
-        Some(Declared::Raw) => return raw,
-        Some(Declared::Structured) if b.stride > 0 => return (DXGI_FORMAT_UNKNOWN, (size / b.stride as u64) as u32, b.stride, 0),
-        _ => {}
-    }
-    if b.stride > 0 {
-        (DXGI_FORMAT_UNKNOWN, (size / b.stride as u64) as u32, b.stride, 0)
-    } else if let Some(f) = b.format {
-        (r.format, (size / f.pixel_size().unwrap() as u64) as u32, 0, 0)
-    } else {
+/// a format, raw otherwise). A view past `MAX_VIEW_BYTES` or `MAX_TEXELS` is refused: the
+/// driver drops or wraps its accesses past them without any error (the core checked the kinds
+/// the buffer can have; the shader's may differ).
+fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<Declared>) -> Result<(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32, u32, i32)> {
+    use crate::view::BufferViewKind;
+    let kind = match declared {
+        Some(Declared::Raw) => BufferViewKind::Raw,
+        Some(Declared::Structured) if b.stride > 0 => BufferViewKind::Structured(b.stride),
+        _ if b.stride > 0 => BufferViewKind::Structured(b.stride),
+        _ => b.format.map_or(BufferViewKind::Raw, BufferViewKind::Typed),
+    };
+    crate::view::check_buffer_view_with(super::MAX_VIEW_BYTES, super::MAX_TEXELS, size, kind)?;
+    // The check keeps every count below 2^32.
+    Ok(match kind {
+        BufferViewKind::Structured(stride) => (DXGI_FORMAT_UNKNOWN, (size / stride as u64) as u32, stride, 0),
+        BufferViewKind::Typed(f) => (r.format, (size / f.pixel_size().unwrap() as u64) as u32, 0, 0),
         // RAW flags have the same value for SRV and UAV.
-        raw
-    }
+        BufferViewKind::Raw => (DXGI_FORMAT_R32_TYPELESS, (size / 4) as u32, 0, D3D12_BUFFER_SRV_FLAG_RAW.0),
+    })
 }
 
 impl D3d12Compute {

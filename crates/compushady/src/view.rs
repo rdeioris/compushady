@@ -161,10 +161,80 @@ pub(crate) fn view_info(parent: &ResourceInfo, v: &ResolvedView, align: u32) -> 
     }
 }
 
+/// How a shader reads a buffer SRV or UAV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferViewKind {
+    /// `ByteAddressBuffer`: 4-byte words.
+    Raw,
+    /// `StructuredBuffer`: elements of this stride.
+    Structured(u32),
+    /// `Buffer<T>`: texels of this format.
+    Typed(Format),
+}
+
+/// The view kinds a buffer can be bound as without knowing the shader: typed when it has a
+/// format (Vulkan and Metal always bind it so), structured when it has a stride (D3D12 binds a
+/// buffer with both as structured), raw otherwise. D3D12 checks the kind the shader declares
+/// again when it creates the view.
+pub(crate) fn buffer_view_kinds(b: &crate::BufferDesc) -> Vec<BufferViewKind> {
+    let mut kinds = Vec::new();
+    if let Some(f) = b.format {
+        kinds.push(BufferViewKind::Typed(f));
+    }
+    if b.stride > 0 {
+        kinds.push(BufferViewKind::Structured(b.stride));
+    }
+    if kinds.is_empty() {
+        kinds.push(BufferViewKind::Raw);
+    }
+    kinds
+}
+
+/// Refuse an SRV or UAV of the first `size` bytes of a buffer that the device cannot address
+/// whole (`Limits::max_structured_buffer_range`, `Limits::max_texel_buffer_elements`): past
+/// them, drivers drop or wrap reads and writes without any error. The view shows whole
+/// elements: `size` rounded down to the stride, the texel or 4 bytes.
+pub(crate) fn check_buffer_view(limits: &crate::Limits, size: u64, kind: BufferViewKind) -> Result<()> {
+    check_buffer_view_with(limits.max_structured_buffer_range, limits.max_texel_buffer_elements, size, kind)
+}
+
+/// `check_buffer_view` with the two limits given (backends that check the kind the shader
+/// declares).
+pub(crate) fn check_buffer_view_with(max_structured_buffer_range: u64, max_texel_buffer_elements: u32, size: u64, kind: BufferViewKind) -> Result<()> {
+    let (element, what) = match kind {
+        BufferViewKind::Raw => (4, "a ByteAddressBuffer".to_string()),
+        BufferViewKind::Structured(stride) => (stride as u64, format!("a StructuredBuffer (stride {stride})")),
+        BufferViewKind::Typed(f) => (f.pixel_size().unwrap_or(1) as u64, format!("a typed Buffer of {}", f.name().unwrap_or("?"))),
+    };
+    let elements = size / element;
+    let bytes = elements * element;
+    if let BufferViewKind::Typed(_) = kind {
+        if elements > max_texel_buffer_elements as u64 {
+            return Err(Error::Value(format!(
+                "{what} view of {size} bytes holds {elements} texels, more than this device's max_texel_buffer_elements ({max_texel_buffer_elements}): bind a smaller buffer"
+            )));
+        }
+    }
+    if bytes > max_structured_buffer_range {
+        return Err(Error::Value(format!(
+            "{what} view of {size} bytes shows {bytes} bytes, more than this device's max_structured_buffer_range ({max_structured_buffer_range} bytes): bind a smaller buffer"
+        )));
+    }
+    Ok(())
+}
+
 /// The use rules of spec §4.1 that do not depend on a pipeline: sampling a multi-plane texture
 /// needs a plane view; storage needs one mip and a format with `storage`. Render-target rules
-/// are in `CommandList::check_target`.
+/// are in `CommandList::check_target`. Buffer SRVs and UAVs must fit the device's view limits
+/// (`check_buffer_view`); CBVs show at most `max_constant_buffer_range` bytes.
 pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
+    if let (Some(b), BindingClass::Srv | BindingClass::Uav) = (r.info().buffer, class) {
+        let limits = r.device.limits();
+        for kind in buffer_view_kinds(&b) {
+            check_buffer_view(&limits, r.info().size, kind)?;
+        }
+        return Ok(());
+    }
     let Some(t) = r.info().texture else { return Ok(()) };
     let (parent, view) = match r.backend_impl().view_of() {
         Some((p, v)) => (p.info().texture.expect("views are views of textures"), Some(v)),
@@ -200,6 +270,64 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limits(range: u64, texels: u32) -> crate::Limits {
+        crate::Limits {
+            max_texture_2d: 16384,
+            max_texture_array_layers: 2048,
+            max_buffer_size: 1 << 40,
+            max_structured_buffer_range: range,
+            max_texel_buffer_elements: texels,
+            max_constant_buffer_range: 65536,
+            max_color_targets: 8,
+            max_color_target_bytes_per_sample: 64,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_workgroups_per_dimension: 65535,
+            max_srv_per_stage: 128,
+            max_uav_per_stage: 64,
+            max_samplers_per_stage: 16,
+        }
+    }
+
+    #[test]
+    fn buffer_view_limits() {
+        let mib = 1u64 << 20;
+        // The D3D12 limits of an RTX 3070: 2^32 - 1 bytes, 2^27 texels.
+        let l = limits(u32::MAX as u64, 1 << 27);
+        // the reported renderer: 4,140 MiB of 12-byte elements is past 4 GiB
+        let e = check_buffer_view(&l, 4140 * mib, BufferViewKind::Structured(12)).unwrap_err();
+        assert!(matches!(&e, Error::Value(m) if m.contains("max_structured_buffer_range (4294967295 bytes)") && m.contains(&(4140 * mib).to_string())), "{e}");
+        // 4,096 MiB of 12-byte elements shows 2^32 - 4 bytes: whole elements only
+        assert!(check_buffer_view(&l, 4096 * mib, BufferViewKind::Structured(12)).is_ok());
+        assert!(check_buffer_view(&l, 4096 * mib + 7, BufferViewKind::Structured(12)).is_ok());
+        assert!(check_buffer_view(&l, 4096 * mib + 8, BufferViewKind::Structured(12)).is_err());
+        // raw: 2^30 - 1 words at most, the byte address is 32 bits
+        assert!(check_buffer_view(&l, 4096 * mib - 1, BufferViewKind::Raw).is_ok());
+        assert!(check_buffer_view(&l, 4096 * mib, BufferViewKind::Raw).is_err());
+        // typed: texels first, then bytes
+        assert!(check_buffer_view(&l, (1 << 27) * 4, BufferViewKind::Typed(Format::R32_UINT)).is_ok());
+        let e = check_buffer_view(&l, (1 << 27) * 4 + 4, BufferViewKind::Typed(Format::R32_UINT)).unwrap_err();
+        assert!(matches!(&e, Error::Value(m) if m.contains("max_texel_buffer_elements (134217728)") && m.contains("134217729 texels")), "{e}");
+        assert!(check_buffer_view(&l, (1 << 27) * 4 + 3, BufferViewKind::Typed(Format::R32_UINT)).is_ok(), "a partial texel is not shown");
+        let wide = limits(u32::MAX as u64, 1 << 28);
+        assert!(check_buffer_view(&wide, ((1 << 28) - 1) * 16, BufferViewKind::Typed(Format::R32G32B32A32_UINT)).is_ok());
+        let e = check_buffer_view(&wide, (1 << 28) * 16, BufferViewKind::Typed(Format::R32G32B32A32_UINT)).unwrap_err();
+        assert!(matches!(&e, Error::Value(m) if m.contains("max_structured_buffer_range")), "{e}");
+        // a small limit (WebGPU's default 128 MiB)
+        let web = limits(128 * mib, 128 * mib as u32);
+        assert!(check_buffer_view(&web, 128 * mib, BufferViewKind::Structured(4)).is_ok());
+        assert!(check_buffer_view(&web, 128 * mib + 4, BufferViewKind::Structured(4)).is_err());
+        assert!(check_buffer_view(&web, 128 * mib + 3, BufferViewKind::Raw).is_ok());
+    }
+
+    #[test]
+    fn buffer_view_kinds_of_buffers() {
+        let b = |stride, format| crate::BufferDesc { size: 16, stride, format, ..Default::default() };
+        assert_eq!(buffer_view_kinds(&b(0, None)), vec![BufferViewKind::Raw]);
+        assert_eq!(buffer_view_kinds(&b(12, None)), vec![BufferViewKind::Structured(12)]);
+        assert_eq!(buffer_view_kinds(&b(0, Some(Format::R32_FLOAT))), vec![BufferViewKind::Typed(Format::R32_FLOAT)]);
+        assert_eq!(buffer_view_kinds(&b(4, Some(Format::R32_FLOAT))), vec![BufferViewKind::Typed(Format::R32_FLOAT), BufferViewKind::Structured(4)]);
+    }
 
     fn rgba() -> TextureDesc {
         TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM).with_mips(4).with_slices(4)

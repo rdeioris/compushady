@@ -98,6 +98,11 @@ fn blit_option(plane: Plane) -> MTLBlitOption {
     }
 }
 
+/// Texels of a texture buffer (the typed view of a typed buffer): 2^28. Metal has no query for
+/// it; its descriptor validation aborts the process on a wider one ("MTLTextureDescriptor has
+/// width (268435457) greater than the maximum allowed size of 268435456", M2 Pro, macOS 26).
+pub(crate) const MAX_TEXTURE_BUFFER_WIDTH: usize = 1 << 28;
+
 impl MetalResource {
     pub fn new_buffer(gpu: Arc<Gpu>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
         if desc.sparse {
@@ -127,6 +132,9 @@ impl MetalResource {
         };
         let buffer = buffer.ok_or_else(|| Error::Buffer("unable to create metal Buffer".into()))?;
         let texture = match desc.format {
+            // Past the texture buffer width the buffer has no typed view: it can still be copied
+            // or bound as a CBV, and the core refuses its SRVs and UAVs.
+            Some(f) if f.pixel_size().is_some_and(|p| desc.size / p as u64 > MAX_TEXTURE_BUFFER_WIDTH as u64) => None,
             Some(f) => {
                 // texture buffers keep the formats they had before step 3 (the core allows only
                 // formats with a pixel size)

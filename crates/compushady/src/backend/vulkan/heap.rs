@@ -138,7 +138,7 @@ impl DescriptorHeapImpl for VulkanDescriptorHeap {
                 write = write.texel_buffer_view(&texel);
             }
             Kind::Buffer { buffer, .. } => {
-                buffer_info = [vk::DescriptorBufferInfo { buffer: *buffer, offset: 0, range: r.info().size }];
+                buffer_info = [vk::DescriptorBufferInfo { buffer: *buffer, offset: 0, range: r.descriptor_range(t) }];
                 write = write.buffer_info(&buffer_info);
             }
             Kind::Image { view, .. } => {
