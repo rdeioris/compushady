@@ -336,10 +336,10 @@ for n in 0u64.. {
   native submission after the first begins with a full barrier.
 * On D3D12 some drivers run an acceleration structure build slower (about 60 µs more on an RTX
   3070) when the command allocator it was recorded into had never recorded one, at every
-  execution of the recording. Once a device has created an acceleration structure or a
-  `TlasInstances`, compushady records an empty TLAS build into each command allocator the first
-  time it hands it out, so both native copies of a recorded list build at full speed. Create
-  them before the reusable lists that build them: a list created earlier keeps a cold allocator.
+  execution of the recording. On a device with ray tracing compushady records an empty TLAS build
+  into each new command allocator (never executed), so both native copies of a recorded list
+  build at full speed. It adds about 10 µs to the ~300 µs of creating an allocator, which happens
+  only while the pool of allocators grows.
 
 `finish` is `Error::Value` for a list from `create_command_list`, or with a render pass or a debug
 group open. Group and marker numbers repeat at every submission, so `DeviceLostReport::submission`

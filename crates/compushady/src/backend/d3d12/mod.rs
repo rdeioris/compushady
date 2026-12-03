@@ -225,9 +225,6 @@ pub(crate) struct Logical {
     /// A command list was labelled: recycled lists get their name cleared (programs that never
     /// label pay nothing).
     pub(crate) names_used: AtomicBool,
-    /// An acceleration structure or `TlasInstances` was created: from then on `acquire` warms
-    /// every pair it hands out for the first time (see `warm`).
-    pub(crate) accel_used: AtomicBool,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -320,7 +317,10 @@ impl Logical {
                 (allocator, list)
             },
         };
-        if self.raytracing && self.accel_used.load(Ordering::Relaxed) && s.warmed.insert(list.as_raw() as usize) {
+        // Every pair of a ray tracing device, whether or not it will record a build: a reusable
+        // list keeps its pairs, so one created before the device's first acceleration structure
+        // would otherwise stay cold. Pairs are created only while the pool grows.
+        if self.raytracing && s.warmed.insert(list.as_raw() as usize) {
             // Best effort: a failure here leaves the pair as it was (the reset below reports it).
             let _ = self.warm(s, &allocator, &list);
         }
@@ -783,7 +783,6 @@ impl D3d12Device {
                 scratch_pool: Mutex::new(crate::scratch::Pool::new()),
                 patch_pool: Mutex::new(crate::scratch::Pool::new()),
                 names_used: AtomicBool::new(false),
-                accel_used: AtomicBool::new(false),
                 _driver_release: super::DriverRelease,
             })
         }
@@ -924,7 +923,6 @@ impl DeviceImpl for D3d12Device {
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        logical.accel_used.store(true, Ordering::Relaxed);
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, desc)?))
     }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
@@ -932,7 +930,6 @@ impl DeviceImpl for D3d12Device {
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        logical.accel_used.store(true, Ordering::Relaxed);
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, desc)?))
     }
     fn create_tlas_instances(&self, max: u32) -> Result<Option<Arc<dyn super::TlasInstancesImpl>>> {
@@ -940,7 +937,6 @@ impl DeviceImpl for D3d12Device {
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
-        logical.accel_used.store(true, Ordering::Relaxed);
         Ok(Some(Arc::new(raytracing::D3d12TlasInstances::new(logical, max)?)))
     }
     unsafe fn create_swapchain(

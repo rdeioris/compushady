@@ -541,8 +541,8 @@ fn transform_write_errors() {
 }
 
 /// GPU time of a TLAS update of 80 instances, by timestamps around it: in one-shot lists, and in
-/// each native copy of two recorded lists (submissions alternate between a recorded list's
-/// copies on D3D12). On the RTX 3070 an update recorded into a command allocator that never
+/// each native copy of three recorded lists, the first created before any acceleration
+/// structure (submissions alternate between a recorded list's copies on D3D12). On the RTX 3070 an update recorded into a command allocator that never
 /// recorded a build took about 60 µs more at every execution, so one copy ran about 5× slower
 /// than the other until the D3D12 backend warmed new allocators (spec Errata). A benchmark:
 /// timing asserts are too noisy for the normal suite. Run without validation, on an idle GPU:
@@ -557,6 +557,8 @@ fn bench_recorded_copies_build_alike() {
             println!("skipped: {:?} has no timestamps", device.backend());
             continue;
         }
+        // Holds the device's first command allocator from before the BLAS exists.
+        let mut early = Some(device.create_reusable_command_list().unwrap());
         let blas = box_blas(&device);
         let tlas = device.create_tlas_with(&TlasDesc { max_instances: N, flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
         let instances = device.create_tlas_instances(N).unwrap();
@@ -592,8 +594,11 @@ fn bench_recorded_copies_build_alike() {
         }
         let one_shot = median(one_shot);
         let mut copies = Vec::new();
-        for name in ["first", "second"] {
-            let mut list = device.create_reusable_command_list().unwrap();
+        for name in ["early", "first", "second"] {
+            let mut list = match name {
+                "early" => early.take().unwrap(),
+                _ => device.create_reusable_command_list().unwrap(),
+            };
             record(&mut list);
             let recorded = list.finish().unwrap();
             let mut parity = [Vec::new(), Vec::new()];
