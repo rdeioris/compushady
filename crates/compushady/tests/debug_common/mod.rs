@@ -17,7 +17,8 @@ pub fn devices() -> Vec<Device> {
 pub fn clean(device: &Device) {
     let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
     let hazard = |m: &str| !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
-    // Validation layer 1.3.280 reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs),
+    // Validation layer 1.3.280 reports a false dstSet-04611 for heap and bindless pipelines (see
+    // vulkan/heap.rs and bindless_layout in vulkan/compute.rs),
     // and a false None-08608 when begin_render's viewport, scissor and blend constants precede a
     // compute or ray tracing bind (it clears its set-since-bind bits only on a graphics bind).
     // Only the compute and ray tracing bind points' commands are filtered: on draws, 08608 is a

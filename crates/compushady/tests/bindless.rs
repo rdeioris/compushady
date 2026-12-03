@@ -1,4 +1,9 @@
 //! Bindless graphics pipelines: shaders pick resources by index from ResourceDescriptorHeap.
+//!
+//! With `COMPUSHADY_TEST_DEBUG=1`, `bindless_layouts_validate` creates its devices with
+//! validation and fails on a validation report.
+mod debug_common;
+
 use compushady::*;
 
 fn devices() -> Vec<Device> {
@@ -134,5 +139,57 @@ fn bindless_compute_mixed() {
         target.copy_to(&rb, &CopyRegion::default()).unwrap();
         assert_eq!(f32::from_le_bytes(rb.readback(4, 0).unwrap().try_into().unwrap()), 7.0, "{:?}", device.backend());
         assert!(compute.bind_uav(4, &target).is_err());
+    }
+}
+
+/// A slot sampler next to a heap texture and UAV; `SLOTS` is replaced per pipeline.
+const SAMPLED: &str = r#"
+SamplerState point_sampler : register(s0);
+static const uint SLOTS = __SLOTS__;
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    Texture2D<float> texture = ResourceDescriptorHeap[SLOTS + 0];
+    RWStructuredBuffer<float> output = ResourceDescriptorHeap[2 * SLOTS + 0];
+    output[0] = texture.SampleLevel(point_sampler, float2(0.5, 0.5), 0) + SLOTS;
+}
+"#;
+
+/// Bindless set layouts of several sizes, with a sampler (bound after the heap binding on
+/// Vulkan), pass validation and work. On Vulkan the layout gives one mutable type list and one
+/// binding flag per binding, by pBindings index: validation layer 1.4.341 read pBindings past
+/// its end for the extra lists the layout used to pass, and crashed now and then.
+#[test]
+fn bindless_layouts_validate() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in debug_common::devices() {
+        if !device.capabilities().bindless {
+            println!("skipped: {:?} has no bindless pipelines", device.backend());
+            continue;
+        }
+        let staging = device.create_buffer(BufferDesc { size: 4, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        staging.upload(&40.0f32.to_le_bytes(), 0).unwrap();
+        let texture = device.create_texture(TextureDesc::d2(1, 1, Format::R32_FLOAT)).unwrap();
+        staging.copy_to(&texture, &CopyRegion::default()).unwrap();
+        let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
+        for slots in [1u32, 4, 64, 341] {
+            let output = debug_common::gpu_buffer(&device, &0.0f32.to_le_bytes(), 4);
+            let source = SAMPLED.replace("__SLOTS__", &slots.to_string());
+            let created = device.create_compute(&shaders::hlsl(source, "main", "cs_6_6"), ComputeDesc { srv: &[&texture], uav: &[&output], samplers: &[&sampler], bindless: slots, ..Default::default() });
+            let compute = match created {
+                Err(Error::Unsupported(m)) => {
+                    println!("skipped: {:?}: {m}", device.backend());
+                    break;
+                }
+                other => other.unwrap(),
+            };
+            compute.dispatch(1, 1, 1, &[]).unwrap();
+            let value = f32::from_le_bytes(debug_common::words_of(&device, &output)[0]);
+            assert_eq!(value, 40.0 + slots as f32, "{:?}: {slots} slots", device.backend());
+        }
+        debug_common::clean(&device);
     }
 }
