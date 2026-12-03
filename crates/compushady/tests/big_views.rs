@@ -7,8 +7,11 @@ mod debug_common;
 use compushady::*;
 use debug_common::*;
 
-/// Largest dense buffer these tests allocate (the GPUs are shared).
-const BUDGET: u64 = 1 << 30;
+/// Largest dense buffer these tests allocate (the GPUs are shared): 1 GiB, or
+/// `COMPUSHADY_TEST_VIEW_BUDGET` bytes (to run the 4 GiB views by hand on a big machine).
+fn budget() -> u64 {
+    std::env::var("COMPUSHADY_TEST_VIEW_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30)
+}
 
 const STRUCTURED: &str = r#"
 struct E { uint a; uint b; uint c; };
@@ -44,7 +47,7 @@ fn shader(src: &str, index: u64) -> Shader {
 }
 
 /// A buffer of `size` bytes: sparse (only the tiles holding the last `element` bytes mapped and
-/// zeroed) where the device has sparse buffers, dense when it fits `BUDGET`; `None` otherwise.
+/// zeroed) where the device has sparse buffers, dense when it fits `budget()`; `None` otherwise.
 /// The heap of the mapped tiles is returned with it.
 fn buffer(device: &Device, size: u64, stride: u32, format: Option<Format>, element: u64) -> Option<(Buffer, Option<Heap>)> {
     if device.capabilities().sparse {
@@ -60,7 +63,7 @@ fn buffer(device: &Device, size: u64, stride: u32, format: Option<Format>, eleme
         }
         return Some((b, Some(heap)));
     }
-    if size > BUDGET {
+    if size > budget() {
         return None;
     }
     Some((device.create_buffer(BufferDesc { size, stride, format, ..Default::default() }).unwrap(), None))
@@ -177,7 +180,7 @@ fn big_constant_buffers_show_their_first_bytes() {
     for device in devices() {
         let l = device.limits();
         let size = l.max_constant_buffer_range as u64 + 256;
-        if size > BUDGET {
+        if size > budget() {
             println!("skipped: {:?}: max_constant_buffer_range is {}", device.backend(), l.max_constant_buffer_range);
             continue;
         }
