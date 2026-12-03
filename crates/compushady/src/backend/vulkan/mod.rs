@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl};
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, QueueIndex, ResourceImpl, SamplerImpl};
+use crate::stamps::{MAIN, Stamp};
 use crate::types::*;
 use crate::lost::note;
 use crate::{Error, Format, Result};
@@ -241,11 +242,14 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         .collect())
 }
 
+/// A queue's submissions in flight. Values are its timeline's: they never need a cross-queue
+/// check (spec 2026-12-02-async-queues §4.4).
 #[derive(Default)]
 struct Inflight {
     value: u64,
     /// Timeline value of the last asynchronous sparse binding: sparse bindings are not ordered
-    /// with queue submissions, so the next submission waits for it.
+    /// with queue submissions, so the next submission waits for it (main queue only: sparse
+    /// bindings run there).
     sparse_wait: Option<u64>,
     pending: Vec<(u64, vk::CommandBuffer)>,
     free: Vec<vk::CommandBuffer>,
@@ -268,23 +272,46 @@ pub(crate) struct ListPool {
     prefix: vk::CommandBuffer,
 }
 
-/// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
-pub(crate) struct Logical {
-    pub device: ash::Device,
-    pub instance: Arc<Instance>,
-    pub physical: vk::PhysicalDevice,
+/// One physical queue (spec 2026-12-02-async-queues §4.1) with its fence, timeline and what is
+/// tied to its timeline: the submissions in flight and the scratch chunk pool.
+pub(crate) struct Queue {
     pub queue: vk::Queue,
-    pub queue_sparse: bool,
-    pub pool: vk::CommandPool,
-    /// The command buffer of synchronous paths; its mutex also guards the command pool and the
-    /// queue (external synchronization), so every recording/submission takes it.
-    pub cmd: Mutex<vk::CommandBuffer>,
+    pub family: u32,
+    /// The fence of synchronous submissions (devices without timeline semaphores).
     pub fence: vk::Fence,
     /// Timeline semaphore of asynchronous submissions (`None`: device without timeline
     /// semaphores, everything is synchronous).
     timeline: Option<vk::Semaphore>,
     /// Asynchronous submissions: last signaled value, command buffers in flight and free ones.
     inflight: Mutex<Inflight>,
+    /// Free acceleration structure scratch chunks, with the timeline value of their last list.
+    scratch_pool: Mutex<crate::scratch::Pool<raytracing::ScratchChunk, u64>>,
+}
+
+impl Queue {
+    /// The timeline's value (`u64::MAX` without timeline semaphores: everything is synchronous;
+    /// 0 when the query fails, a lost device).
+    fn completed(&self, device: &ash::Device) -> u64 {
+        match self.timeline {
+            Some(t) => unsafe { device.get_semaphore_counter_value(t) }.unwrap_or(0),
+            None => u64::MAX,
+        }
+    }
+}
+
+/// Lazily created logical device (as in the legacy backend: enumerating does not open devices).
+pub(crate) struct Logical {
+    pub device: ash::Device,
+    pub instance: Arc<Instance>,
+    pub physical: vk::PhysicalDevice,
+    /// The physical queues, by index: the main queue only, for now.
+    queues: Vec<Queue>,
+    pub queue_sparse: bool,
+    /// The main queue family's command pool of synchronous paths and recorded-list prefixes.
+    pub pool: vk::CommandPool,
+    /// The command buffer of synchronous paths; its mutex also guards the command pool and the
+    /// main queue (external synchronization), so every recording/submission takes it.
+    pub cmd: Mutex<vk::CommandBuffer>,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub features: vk::PhysicalDeviceFeatures,
     /// ASTC HDR textures (VK_EXT_texture_compression_astc_hdr, enabled when the device has it).
@@ -307,7 +334,6 @@ pub(crate) struct Logical {
     /// Display buffers can be imported as DMA-BUFs (KMS presentation).
     #[allow(dead_code)]
     pub dmabuf_import: bool,
-    pub family: u32,
     /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
     /// device addresses and the acceleration structure entry points are loaded.
     pub raytracing: bool,
@@ -319,8 +345,6 @@ pub(crate) struct Logical {
     /// Indirect draws with a GPU draw count (VK_KHR_draw_indirect_count).
     pub draw_indirect_count: Option<ash::khr::draw_indirect_count::Device>,
     pub scratch_alignment: u64,
-    /// Free acceleration structure scratch chunks, with the timeline value of their last list.
-    pub(crate) scratch_pool: Mutex<crate::scratch::Pool<raytracing::ScratchChunk, u64>>,
     /// Mesh and task shaders (VK_EXT_mesh_shader) and their limits.
     pub mesh: Option<(ash::ext::mesh_shader::Device, crate::MeshShaderLimits)>,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
@@ -1083,13 +1107,10 @@ impl VulkanDevice {
                 device,
                 instance: self.instance.clone(),
                 physical: self.physical,
-                queue,
+                queues: vec![Queue { queue, family, fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) }],
                 queue_sparse,
                 pool,
                 cmd: Mutex::new(cmd),
-                timeline,
-                inflight: Mutex::new(Inflight::default()),
-                fence,
                 mem_props,
                 features,
                 astc_hdr,
@@ -1102,14 +1123,12 @@ impl VulkanDevice {
                 bindless,
                 swapchain,
                 dmabuf_import,
-                family,
                 raytracing,
                 accel,
                 rt_pipeline,
                 rt_handle,
                 draw_indirect_count,
                 scratch_alignment,
-                scratch_pool: Mutex::new(crate::scratch::Pool::new()),
                 mesh,
                 dynamic_rendering,
                 shader_16bit,
@@ -1164,9 +1183,10 @@ impl Logical {
     /// command lists).
     #[cfg_attr(not(all(feature = "kms", target_os = "linux")), allow(dead_code))]
     fn submit(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<()> {
-        if self.timeline.is_some() {
+        let main = self.main();
+        if main.timeline.is_some() {
             let value = self.submit_async(f)?;
-            return self.wait_value(value);
+            return self.wait_value(MAIN, value);
         }
         let cmd = self.cmd.lock().unwrap();
         unsafe {
@@ -1175,11 +1195,22 @@ impl Logical {
             Self::record(d, *cmd, f)?;
             let cmds = [*cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            d.queue_submit(self.queue, &submit, self.fence).map_err(submit_err)?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
-            d.reset_fences(&[self.fence]).map_err(vkerr)?;
+            d.queue_submit(main.queue, &submit, main.fence).map_err(submit_err)?;
+            d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;
+            d.reset_fences(&[main.fence]).map_err(vkerr)?;
         }
         Ok(())
+    }
+
+    /// Physical queue `q`.
+    pub(crate) fn queue(&self, q: QueueIndex) -> &Queue {
+        &self.queues[q]
+    }
+
+    /// The main queue: swapchains present from it, sparse bindings and synchronous internal
+    /// work run on it.
+    pub(crate) fn main(&self) -> &Queue {
+        &self.queues[MAIN]
     }
 
     /// Begin, record with `f` between full memory barriers (consecutive operations and host
@@ -1252,14 +1283,15 @@ impl Logical {
     /// work completes. Without timeline semaphores it runs synchronously (value 0).
     #[cfg_attr(not(all(feature = "kms", target_os = "linux")), allow(dead_code))]
     fn submit_async(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<u64> {
-        let Some(timeline) = self.timeline else {
+        let main = self.main();
+        let Some(timeline) = main.timeline else {
             self.submit(f)?;
             return Ok(0);
         };
         let _pool = self.cmd.lock().unwrap();
         let d = &self.device;
         let completed = unsafe { d.get_semaphore_counter_value(timeline) }.map_err(vkerr)?;
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = main.inflight.lock().unwrap();
         // Recycle command buffers whose work is done.
         let (done, still): (Vec<_>, Vec<_>) = inflight.pending.drain(..).partition(|(v, _)| *v <= completed);
         inflight.pending = still;
@@ -1290,7 +1322,7 @@ impl Logical {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut timeline_info)];
-        if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
+        if let Err(e) = unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) } {
             inflight.free.push(cmd);
             return Err(submit_err(e));
         }
@@ -1300,12 +1332,9 @@ impl Logical {
         Ok(value)
     }
 
-    /// Move the list pools and buffers whose work completed out of flight.
-    fn collect(&self, inflight: &mut Inflight) {
-        let completed = match self.timeline {
-            Some(t) => unsafe { self.device.get_semaphore_counter_value(t) }.unwrap_or(0),
-            None => u64::MAX,
-        };
+    /// Move queue `q`'s list pools and buffers whose work completed out of flight.
+    fn collect(&self, q: &Queue, inflight: &mut Inflight) {
+        let completed = q.completed(&self.device);
         let (done, still): (Vec<_>, Vec<_>) = inflight.lists_pending.drain(..).partition(|(v, _)| *v <= completed);
         inflight.lists_pending = still;
         inflight.lists_free.extend(done.into_iter().map(|(_, p)| p));
@@ -1325,19 +1354,21 @@ impl Logical {
     /// 2026-12-02-reusable-command-lists §5.3) gets a pool of its own, without TRANSIENT, and its
     /// command buffer is begun with SIMULTANEOUS_USE: a recorded list executes again while
     /// earlier submissions of it run.
-    pub(crate) fn begin_list(&self, reusable: bool) -> Result<ListPool> {
+    /// For queue `q`, in a pool of its family.
+    pub(crate) fn begin_list(&self, q: QueueIndex, reusable: bool) -> Result<ListPool> {
         let d = &self.device;
+        let queue = self.queue(q);
         let reused = if reusable {
             None
         } else {
-            let mut inflight = self.inflight.lock().unwrap();
-            self.collect(&mut inflight);
+            let mut inflight = queue.inflight.lock().unwrap();
+            self.collect(queue, &mut inflight);
             inflight.lists_free.pop()
         };
         let list = match reused {
             Some(p) => {
                 if let Err(e) = unsafe { d.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) } {
-                    self.release_list(p);
+                    self.release_list(q, p);
                     return Err(vkerr(e));
                 }
                 // A labelled list may have used the pool: its names would mislabel this one.
@@ -1349,7 +1380,7 @@ impl Logical {
             }
             None => unsafe {
                 let flags = if reusable { vk::CommandPoolCreateFlags::empty() } else { vk::CommandPoolCreateFlags::TRANSIENT };
-                let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(flags);
+                let info = vk::CommandPoolCreateInfo::default().queue_family_index(queue.family).flags(flags);
                 let pool = d.create_command_pool(&info, None).map_err(vkerr)?;
                 match d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(2)) {
                     Ok(c) => ListPool { pool, cmd: c[0], prefix: c[1] },
@@ -1363,23 +1394,24 @@ impl Logical {
         let flags = if reusable { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
         let begin = vk::CommandBufferBeginInfo::default().flags(flags);
         if let Err(e) = unsafe { d.begin_command_buffer(list.cmd, &begin) } {
-            self.release_list(list);
+            self.release_list(q, list);
             return Err(vkerr(e));
         }
         Ok(list)
     }
 
-    /// The pool of a list dropped unsubmitted (reset when it is reused).
-    pub(crate) fn release_list(&self, list: ListPool) {
-        self.inflight.lock().unwrap().lists_free.push(list);
+    /// The pool of a list of queue `q` dropped unsubmitted (reset when it is reused).
+    pub(crate) fn release_list(&self, q: QueueIndex, list: ListPool) {
+        self.queue(q).inflight.lock().unwrap().lists_free.push(list);
     }
 
     /// End `list` with the host-visibility barrier and submit it after `prefix`, recorded in a
     /// command buffer of its own that runs first in the same `vkQueueSubmit`. Returns the
     /// timeline value signaled when the work completes; without timeline semaphores it waits
-    /// (value 0).
-    pub(crate) fn submit_list(&self, list: ListPool, prefix: Option<Prefix<'_>>) -> Result<u64> {
+    /// (value 0). On queue `q`, whose timeline the value is of.
+    pub(crate) fn submit_list(&self, q: QueueIndex, list: ListPool, prefix: Option<Prefix<'_>>) -> Result<u64> {
         let d = &self.device;
+        let queue = self.queue(q);
         let with_prefix = prefix.is_some();
         let recorded = unsafe {
             (|| -> Result<()> {
@@ -1394,20 +1426,20 @@ impl Logical {
             })()
         };
         if let Err(e) = recorded {
-            self.release_list(list);
+            self.release_list(q, list);
             return Err(e);
         }
         let cmds: Vec<vk::CommandBuffer> = if with_prefix { vec![list.prefix, list.cmd] } else { vec![list.cmd] };
         // The `cmd` mutex guards the queue.
         let _queue = self.cmd.lock().unwrap();
-        let mut inflight = self.inflight.lock().unwrap();
-        let Some(timeline) = self.timeline else {
+        let mut inflight = queue.inflight.lock().unwrap();
+        let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let r = unsafe {
-                d.queue_submit(self.queue, &submit, self.fence)
+                d.queue_submit(queue.queue, &submit, queue.fence)
                     .map_err(submit_err)
-                    .and_then(|_| d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr))
-                    .and_then(|_| d.reset_fences(&[self.fence]).map_err(vkerr))
+                    .and_then(|_| d.wait_for_fences(&[queue.fence], true, u64::MAX).map_err(vkerr))
+                    .and_then(|_| d.reset_fences(&[queue.fence]).map_err(vkerr))
             };
             inflight.lists_free.push(list);
             return r.map(|_| 0);
@@ -1425,7 +1457,7 @@ impl Logical {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut timeline_info)];
-        if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
+        if let Err(e) = unsafe { d.queue_submit(queue.queue, &submit, vk::Fence::null()) } {
             inflight.lists_free.push(list);
             return Err(submit_err(e));
         }
@@ -1449,15 +1481,18 @@ impl Logical {
     /// 2026-12-02-reusable-command-lists §5.3), after `prefix`, recorded into a command buffer of
     /// the device's resettable pool (`submit_async`'s, recycled once its timeline value is
     /// reached), in one `vkQueueSubmit` that waits for pending sparse bindings and signals the
-    /// timeline. Returns the timeline value; without timeline semaphores it waits (value 0).
-    pub(crate) fn submit_body(&self, body: vk::CommandBuffer, prefix: Option<Prefix<'_>>) -> Result<u64> {
+    /// timeline. Returns the timeline value; without timeline semaphores it waits (value 0). On
+    /// queue `q`, whose timeline the value is of (the prefix comes from the main family's pool:
+    /// the main queue only, for now).
+    pub(crate) fn submit_body(&self, q: QueueIndex, body: vk::CommandBuffer, prefix: Option<Prefix<'_>>) -> Result<u64> {
         let d = &self.device;
+        let queue = self.queue(q);
         // The `cmd` mutex guards the queue and the device's command pool.
         let _queue = self.cmd.lock().unwrap();
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = queue.inflight.lock().unwrap();
         let prefix_cmd = match prefix {
             Some(prefix) => {
-                let completed = match self.timeline {
+                let completed = match queue.timeline {
                     Some(t) => unsafe { d.get_semaphore_counter_value(t) }.map_err(vkerr)?,
                     None => u64::MAX,
                 };
@@ -1486,13 +1521,13 @@ impl Logical {
             None => None,
         };
         let cmds: Vec<vk::CommandBuffer> = prefix_cmd.into_iter().chain([body]).collect();
-        let Some(timeline) = self.timeline else {
+        let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             let r = unsafe {
-                d.queue_submit(self.queue, &submit, self.fence)
+                d.queue_submit(queue.queue, &submit, queue.fence)
                     .map_err(submit_err)
-                    .and_then(|_| d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr))
-                    .and_then(|_| d.reset_fences(&[self.fence]).map_err(vkerr))
+                    .and_then(|_| d.wait_for_fences(&[queue.fence], true, u64::MAX).map_err(vkerr))
+                    .and_then(|_| d.reset_fences(&[queue.fence]).map_err(vkerr))
             };
             inflight.free.extend(prefix_cmd);
             return r.map(|_| 0);
@@ -1510,7 +1545,7 @@ impl Logical {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut timeline_info)];
-        if let Err(e) = unsafe { d.queue_submit(self.queue, &submit, vk::Fence::null()) } {
+        if let Err(e) = unsafe { d.queue_submit(queue.queue, &submit, vk::Fence::null()) } {
             inflight.free.extend(prefix_cmd);
             return Err(submit_err(e));
         }
@@ -1520,19 +1555,21 @@ impl Logical {
         Ok(value)
     }
 
-    /// Destroy a dropped recorded list's pool (and its command buffers) once the work of
-    /// timeline value `value`, its last submission, is done (0: never submitted).
-    pub(crate) fn release_body(&self, list: ListPool, value: u64) {
-        let mut inflight = self.inflight.lock().unwrap();
+    /// Destroy a dropped recorded list's pool (and its command buffers) once the work of queue
+    /// `q`'s timeline value `value`, its last submission, is done (0: never submitted).
+    pub(crate) fn release_body(&self, q: QueueIndex, list: ListPool, value: u64) {
+        let queue = self.queue(q);
+        let mut inflight = queue.inflight.lock().unwrap();
         inflight.pools_dead.push((value, list.pool));
-        self.collect(&mut inflight);
+        self.collect(queue, &mut inflight);
     }
 
-    /// Destroy `buffers` once the work of timeline value `value` is done.
-    pub(crate) fn retire(&self, value: u64, buffers: Vec<raytracing::RawBuffer>) {
-        let mut inflight = self.inflight.lock().unwrap();
+    /// Destroy `buffers` once the work of queue `q`'s timeline value `value` is done.
+    pub(crate) fn retire(&self, q: QueueIndex, value: u64, buffers: Vec<raytracing::RawBuffer>) {
+        let queue = self.queue(q);
+        let mut inflight = queue.inflight.lock().unwrap();
         inflight.graveyard.extend(buffers.into_iter().map(|b| (value, b.into_raw())));
-        self.collect(&mut inflight);
+        self.collect(queue, &mut inflight);
     }
 
     /// Sparse binding ordered after the work already submitted and before the work submitted
@@ -1541,16 +1578,17 @@ impl Logical {
     pub fn bind_sparse_async(&self, buffer_binds: &[vk::SparseBufferMemoryBindInfo<'_>], image_binds: &[vk::SparseImageMemoryBindInfo<'_>]) -> Result<u64> {
         let _pool = self.cmd.lock().unwrap();
         let d = &self.device;
-        let Some(timeline) = self.timeline else {
+        let main = self.main();
+        let Some(timeline) = main.timeline else {
             let info = [vk::BindSparseInfo::default().buffer_binds(buffer_binds).image_binds(image_binds)];
             unsafe {
-                d.queue_bind_sparse(self.queue, &info, self.fence).map_err(vkerr)?;
-                d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vkerr)?;
-                d.reset_fences(&[self.fence]).map_err(vkerr)?;
+                d.queue_bind_sparse(main.queue, &info, main.fence).map_err(vkerr)?;
+                d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;
+                d.reset_fences(&[main.fence]).map_err(vkerr)?;
             }
             return Ok(0);
         };
-        let mut inflight = self.inflight.lock().unwrap();
+        let mut inflight = main.inflight.lock().unwrap();
         let value = inflight.value + 1;
         let wait_values = [inflight.value];
         let signal_values = [value];
@@ -1562,41 +1600,53 @@ impl Logical {
             .image_binds(image_binds)
             .signal_semaphores(&semaphores)
             .push_next(&mut timeline_info)];
-        unsafe { d.queue_bind_sparse(self.queue, &info, vk::Fence::null()) }.map_err(|e| Error::Backend(format!("unable to bind sparse memory: {e}")))?;
+        unsafe { d.queue_bind_sparse(main.queue, &info, vk::Fence::null()) }.map_err(|e| Error::Backend(format!("unable to bind sparse memory: {e}")))?;
         inflight.value = value;
         inflight.sparse_wait = Some(value);
         Ok(value)
     }
 
-    /// A scratch chunk of `size` bytes: a free one whose list is done, else a new buffer.
-    pub(crate) fn take_scratch(self: &Arc<Self>, size: u64) -> Result<raytracing::ScratchChunk> {
-        let pooled = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(v));
+    /// A scratch chunk of `size` bytes for a list of queue `q`: a free one whose list is done,
+    /// else a new buffer.
+    pub(crate) fn take_scratch(self: &Arc<Self>, q: QueueIndex, size: u64) -> Result<raytracing::ScratchChunk> {
+        let pooled = self.queue(q).scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(q, v));
         match pooled {
             Some(c) => Ok(c),
             None => raytracing::ScratchChunk::new(self, size),
         }
     }
 
-    /// The chunks of a list, free once timeline value `value` is reached (0: never submitted).
-    pub(crate) fn give_back_scratch(&self, chunks: Vec<(u64, raytracing::ScratchChunk)>, value: u64) {
-        let dropped = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(v));
+    /// The chunks of a list of queue `q`, free once its timeline value `value` is reached (0:
+    /// never submitted).
+    pub(crate) fn give_back_scratch(&self, q: QueueIndex, chunks: Vec<(u64, raytracing::ScratchChunk)>, value: u64) {
+        let dropped = self.queue(q).scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(q, v));
         for c in dropped {
             unsafe { c.handles.destroy(&self.device) };
         }
     }
 
-    pub fn value_done(&self, value: u64) -> bool {
-        match self.timeline {
+    /// Queue `q`'s timeline value (`u64::MAX` without timeline semaphores).
+    pub fn completed(&self, q: QueueIndex) -> u64 {
+        self.queues.get(q).map_or(0, |queue| queue.completed(&self.device))
+    }
+
+    pub fn value_done(&self, q: QueueIndex, value: u64) -> bool {
+        match self.queue(q).timeline {
             Some(t) => unsafe { self.device.get_semaphore_counter_value(t) }.is_ok_and(|v| v >= value),
             None => true,
         }
     }
 
-    pub fn wait_value(&self, value: u64) -> Result<()> {
-        let Some(t) = self.timeline else { return Ok(()) };
+    /// Whether every queue passed `stamp`.
+    pub fn stamp_done(&self, stamp: &Stamp) -> bool {
+        crate::stamps::stamp_done(stamp, |q| self.completed(q))
+    }
+
+    pub fn wait_value(&self, q: QueueIndex, value: u64) -> Result<()> {
+        let Some(t) = self.queue(q).timeline else { return Ok(()) };
         // Reached already (`Fence::wait` polls first): no wait call. A lost device fails the
         // query, and the wait reports it.
-        if self.value_done(value) {
+        if self.value_done(q, value) {
             return Ok(());
         }
         let semaphores = [t];
@@ -1605,11 +1655,34 @@ impl Logical {
         unsafe { self.device.wait_semaphores(&info, u64::MAX) }.map_err(lost_or("waiting for the GPU"))
     }
 
-    /// vkQueueWaitIdle with the queue's external synchronization.
+    /// Wait for the work stamped `stamp` (a value per queue).
+    pub fn wait_stamp(&self, stamp: &Stamp) -> Result<()> {
+        for (q, &value) in stamp.iter().enumerate() {
+            if value != 0 {
+                self.wait_value(q, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// vkQueueWaitIdle on the main queue, with its external synchronization (swapchains and
+    /// KMS, which only the main queue uses).
     pub fn wait_idle(&self) {
         let _queue = self.cmd.lock().unwrap();
         unsafe {
-            let _ = self.device.queue_wait_idle(self.queue);
+            let _ = self.device.queue_wait_idle(self.main().queue);
+        }
+    }
+
+    /// vkQueueWaitIdle on every queue, with their external synchronization (spec
+    /// 2026-12-02-async-queues §4.4: what destructors wait for, as an object last used on any
+    /// queue may go with its fence). Never under the core's device state lock.
+    pub fn wait_idle_all(&self) {
+        let _queue = self.cmd.lock().unwrap();
+        for q in &self.queues {
+            unsafe {
+                let _ = self.device.queue_wait_idle(q.queue);
+            }
         }
     }
 
@@ -1666,6 +1739,8 @@ impl super::TimestampsImpl for VulkanTimestamps {
 /// Completion of an asynchronous Vulkan submission (a timeline semaphore value).
 pub(crate) struct VulkanFence {
     pub logical: Arc<Logical>,
+    /// The queue whose timeline `value` is of.
+    pub queue: QueueIndex,
     pub value: u64,
     /// Buffers the work reads (TLAS instances, BLAS scratch), freed after it completes.
     pub keep: Vec<raytracing::RawBuffer>,
@@ -1677,18 +1752,22 @@ pub(crate) struct VulkanFence {
 impl Drop for VulkanFence {
     fn drop(&mut self) {
         // A fence dropped before its work completed: the logical device frees them later.
-        if !self.keep.is_empty() && !self.logical.value_done(self.value) {
-            self.logical.retire(self.value, std::mem::take(&mut self.keep));
+        if !self.keep.is_empty() && !self.logical.value_done(self.queue, self.value) {
+            self.logical.retire(self.queue, self.value, std::mem::take(&mut self.keep));
         }
     }
 }
 
 impl super::FenceImpl for VulkanFence {
     fn is_done(&self) -> bool {
-        self.logical.value_done(self.value)
+        self.logical.value_done(self.queue, self.value)
+    }
+    fn point(&self) -> Option<(QueueIndex, u64)> {
+        // 0: a device without timeline semaphores (the work completed in the submit).
+        (self.value != 0).then_some((self.queue, self.value))
     }
     fn wait(&self) -> Result<()> {
-        self.logical.wait_value(self.value)?;
+        self.logical.wait_value(self.queue, self.value)?;
         // amdgpu's per-queue reset completes the hung list's fence, and RADV reports no loss
         // (it fails the next submission): only the end marker tells (breadcrumbs on).
         match (&self.logical.markers, self.marker) {
@@ -1790,18 +1869,20 @@ impl Drop for Logical {
         let _driver = crate::backend::driver_lock();
         unsafe {
             let _ = self.device.device_wait_idle();
-            let inflight = std::mem::take(&mut *self.inflight.lock().unwrap());
-            for (_, h) in inflight.graveyard {
-                h.destroy(&self.device);
-            }
-            for c in self.scratch_pool.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
-                c.handles.destroy(&self.device);
-            }
-            for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
-                self.device.destroy_command_pool(p.pool, None);
-            }
-            for (_, pool) in inflight.pools_dead {
-                self.device.destroy_command_pool(pool, None);
+            for q in &mut self.queues {
+                let inflight = std::mem::take(&mut *q.inflight.lock().unwrap());
+                for (_, h) in inflight.graveyard {
+                    h.destroy(&self.device);
+                }
+                for c in q.scratch_pool.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+                    c.handles.destroy(&self.device);
+                }
+                for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
+                    self.device.destroy_command_pool(p.pool, None);
+                }
+                for (_, pool) in inflight.pools_dead {
+                    self.device.destroy_command_pool(pool, None);
+                }
             }
             for (_, f) in self.framebuffers.get_mut().unwrap().drain() {
                 self.device.destroy_framebuffer(f, None);
@@ -1809,9 +1890,11 @@ impl Drop for Logical {
             for (_, p) in self.render_passes.get_mut().unwrap().drain() {
                 self.device.destroy_render_pass(p, None);
             }
-            self.device.destroy_fence(self.fence, None);
-            if let Some(t) = self.timeline {
-                self.device.destroy_semaphore(t, None);
+            for q in &self.queues {
+                self.device.destroy_fence(q.fence, None);
+                if let Some(t) = q.timeline {
+                    self.device.destroy_semaphore(t, None);
+                }
             }
             self.device.destroy_command_pool(self.pool, None);
             if let Some(Markers::Amd { buffer, memory, .. }) = &self.markers {
@@ -1872,7 +1955,7 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
     fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
-        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?, desc.reusable)?))
+        Ok(Box::new(command_list::VulkanCommandList::new(self.logical()?, MAIN, desc.reusable)?))
     }
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let logical = self.logical()?;
@@ -1920,10 +2003,16 @@ impl DeviceImpl for VulkanDevice {
     /// there; `lost_info` says so).
     fn lost_reason(&self) -> Option<String> {
         let Some(Ok(l)) = self.logical.get() else { return None };
-        let t = l.timeline?;
+        let t = l.main().timeline?;
         match unsafe { l.device.get_semaphore_counter_value(t) } {
             Err(vk::Result::ERROR_DEVICE_LOST) => Some("VK_ERROR_DEVICE_LOST".into()),
             _ => None,
+        }
+    }
+    fn completed(&self, queue: QueueIndex) -> u64 {
+        match self.logical.get() {
+            Some(Ok(l)) => l.completed(queue),
+            _ => 0,
         }
     }
     fn lost_info(&self) -> super::LostInfo {
@@ -1945,9 +2034,9 @@ impl DeviceImpl for VulkanDevice {
             }
             Some(Markers::Nv { loader }) if driver_lost() => {
                 let _queue = l.cmd.lock().unwrap_or_else(|e| e.into_inner());
-                let n = unsafe { loader.get_queue_checkpoint_data_len(l.queue) };
+                let n = unsafe { loader.get_queue_checkpoint_data_len(l.main().queue) };
                 let mut data = vec![vk::CheckpointDataNV::default(); n];
-                unsafe { loader.get_queue_checkpoint_data(l.queue, &mut data) };
+                unsafe { loader.get_queue_checkpoint_data(l.main().queue, &mut data) };
                 let reached: Vec<u32> = data.iter().filter(|c| c.stage.contains(vk::PipelineStageFlags::BOTTOM_OF_PIPE)).map(|c| c.p_checkpoint_marker as usize as u32).collect();
                 note(&mut info.details, format!("NV checkpoints: {:?}", data.iter().map(|c| (c.stage, c.p_checkpoint_marker as usize)).collect::<Vec<_>>()));
                 info.open_at = reached.clone();
@@ -1956,7 +2045,7 @@ impl DeviceImpl for VulkanDevice {
             Some(Markers::Nv { .. }) => note(&mut info.details, "NV checkpoints are read only after the driver reports the loss".into()),
             None => note(&mut info.details, "no breadcrumb extension (VK_AMD_buffer_marker or VK_NV_device_diagnostic_checkpoints): no groups".into()),
         }
-        if l.timeline.is_none() && (l.fault.is_some() || matches!(l.markers, Some(Markers::Nv { .. }))) {
+        if l.main().timeline.is_none() && (l.fault.is_some() || matches!(l.markers, Some(Markers::Nv { .. }))) {
             note(&mut info.details, "no timeline semaphore: the driver's loss cannot be queried, so NV checkpoints and VK_EXT_device_fault are not read".into());
         }
         if let Some((address, text)) = l.fault.as_ref().filter(|_| driver_lost()).and_then(|fault| unsafe { fault_info(&l.device, fault) }) {
@@ -2123,7 +2212,7 @@ mod tests {
     }
 
     fn in_flight(id: u64, label: &str, events: &[(u32, GroupEvent)]) -> InFlight {
-        InFlight { id, submission: id, label: label.into(), events: events.into(), done: std::sync::Arc::new(|| true) }
+        InFlight { queue: 0, id, submission: id, label: label.into(), events: events.into(), done: std::sync::Arc::new(|| true) }
     }
 
     /// A group with a dispatch after it, outside any group.

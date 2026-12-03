@@ -89,7 +89,7 @@ impl D3d12Swapchain {
             Flags: 0,
         };
         let swapchain: IDXGISwapChain1 =
-            unsafe { factory.CreateSwapChainForHwnd(&logical.queue, hwnd, &sc_desc, None, None) }.map_err(hr("unable to create Swapchain"))?;
+            unsafe { factory.CreateSwapChainForHwnd(&logical.main().queue, hwnd, &sc_desc, None, None) }.map_err(hr("unable to create Swapchain"))?;
         let swapchain: IDXGISwapChain3 = swapchain.cast().map_err(hr("IDXGISwapChain3 not available"))?;
         if format == DXGI_FORMAT_R10G10B10A2_UNORM {
             // HDR10, as the legacy backend did.

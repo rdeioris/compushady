@@ -21,13 +21,14 @@ mod timestamps;
 pub use swapchain::create_metal_layer;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, ResourceImpl, SamplerImpl, SwapchainImpl};
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, QueueIndex, ResourceImpl, SamplerImpl, SwapchainImpl};
 use crate::types::*;
 use crate::{CompareOp, Error, Format, Result};
 
@@ -229,6 +230,12 @@ pub(crate) struct Gpu {
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Serializes commits (command buffers run in commit order).
     pub lock: Mutex<()>,
+    /// The queue's lists, numbered from 1 in commit order (taken under `lock`): a list's fence
+    /// value (spec 2026-12-02-async-queues §4.1).
+    pub submitted: AtomicU64,
+    /// The highest list number whose last command buffer completed (its completed handler
+    /// sets it; command buffers complete in commit order): the queue's completed value.
+    pub completed: AtomicU64,
     /// Orders the encoders that touch resources placed in heaps (untracked by Metal), across
     /// every command list of the device (see `command_list`).
     pub fence: Retained<ProtocolObject<dyn MTLFence>>,
@@ -394,7 +401,7 @@ impl Gpu {
             let _guard = self.lock.lock().unwrap();
             cb.commit();
         }
-        MetalFence { cb, first: None, seqs: no_seqs(), list_id: 0, gpu: self.clone() }.wait()
+        MetalFence { cb, first: None, seqs: no_seqs(), list_id: 0, value: 0, gpu: self.clone() }.wait()
     }
 
     /// A list's command buffers, about to be committed (with breadcrumbs: `recent`).
@@ -437,6 +444,8 @@ pub(crate) struct MetalFence {
     pub(crate) seqs: Arc<Vec<(u32, u32)>>,
     /// The core's id of the list (0: not a list).
     pub(crate) list_id: u64,
+    /// The list's number on the queue (`Gpu::submitted`; 0: not a list).
+    pub(crate) value: u64,
     pub(crate) gpu: Arc<Gpu>,
 }
 
@@ -446,6 +455,9 @@ unsafe impl Sync for MetalFence {}
 impl super::FenceImpl for MetalFence {
     fn is_done(&self) -> bool {
         matches!(self.cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+    }
+    fn point(&self) -> Option<(QueueIndex, u64)> {
+        (self.value != 0).then_some((crate::stamps::MAIN, self.value))
     }
     fn wait(&self) -> Result<()> {
         // The trailing command buffer runs after the first one completed (also on failure).
@@ -616,6 +628,8 @@ impl MetalDevice {
             device,
             queue,
             lock: Mutex::new(()),
+            submitted: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
             fence,
             depth_states: Mutex::new(HashMap::new()),
             scratch_pool: Mutex::new(crate::scratch::Pool::new()),
@@ -638,6 +652,9 @@ impl MetalDevice {
 impl DeviceImpl for MetalDevice {
     fn lost_reason(&self) -> Option<String> {
         self.gpu.lost.lock().unwrap().clone()
+    }
+    fn completed(&self, queue: QueueIndex) -> u64 {
+        if queue == crate::stamps::MAIN { self.gpu.completed.load(Ordering::Acquire) } else { 0 }
     }
     /// The kept failure report (`keep_failure`: `MetalFence::wait` or a completed handler kept it
     /// before the loss reached the core); nothing after the test hook.

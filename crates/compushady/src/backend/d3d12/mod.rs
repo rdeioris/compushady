@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{IUnknown, Interface};
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::stamps::{MAIN, Stamp};
 use crate::types::*;
 use crate::{Error, Format, Plane, Result};
 
@@ -185,10 +186,13 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
 
 pub(crate) struct Logical {
     pub device: ID3D12Device,
-    pub queue: ID3D12CommandQueue,
-    fence: ID3D12Fence,
+    /// The physical queues, by index (spec 2026-12-02-async-queues §4.1): the DIRECT queue
+    /// only, for now.
+    queues: Vec<Queue>,
     event: HANDLE,
-    state: Mutex<Submission>,
+    /// Objects whose owners went away while the GPU could still use them (on any queue),
+    /// freed once every queue passed their stamp.
+    garbage: Mutex<Vec<(Stamp, IUnknown)>>,
     pub info_queue: Option<ID3D12InfoQueue>,
     pub cbv_srv_uav_increment: u32,
     pub sampler_increment: u32,
@@ -218,10 +222,6 @@ pub(crate) struct Logical {
     pub int64_atomics: bool,
     /// `int64_atomics` and OPTIONS9 AtomicInt64OnGroupSharedSupported.
     pub int64_atomics_shared: bool,
-    /// Free acceleration structure scratch chunks, with the fence value of their last list.
-    pub(crate) scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
-    /// Free dispatch_rays_indirect patch chunks, with the fence value of their last list.
-    pub(crate) patch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
     /// A command list was labelled: recycled lists get their name cleared (programs that never
     /// label pay nothing).
     pub(crate) names_used: AtomicBool,
@@ -236,12 +236,61 @@ unsafe impl Sync for Logical {}
 /// A command allocator and the command list recording into it.
 pub(crate) type ListPair = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-/// Command allocators/lists: free ones and those in flight (with the fence value that frees them).
+/// One physical queue with its fence and what is tied to its timeline: the command
+/// allocators and lists, and the scratch and patch chunk pools (spec 2026-12-02-async-queues
+/// §4.4). Values in them are this queue's fence values: they never need a cross-queue check.
+pub(crate) struct Queue {
+    pub queue: ID3D12CommandQueue,
+    /// The type of its lists.
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    fence: ID3D12Fence,
+    state: Mutex<Submission>,
+    /// Free acceleration structure scratch chunks, with the fence value of their last list.
+    scratch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
+    /// Free dispatch_rays_indirect patch chunks, with the fence value of their last list.
+    patch_pool: Mutex<crate::scratch::Pool<ID3D12Resource, u64>>,
+}
+
+impl Queue {
+    fn new(device: &ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE) -> std::result::Result<Self, String> {
+        unsafe {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() }).map_err(|e| format!("Unable to create Command Queue: {e}"))?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("Unable to create Fence: {e}"))?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(list_type).map_err(|e| format!("Unable to create Command Allocator: {e}"))?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, list_type, &allocator, None).map_err(|e| format!("Unable to create Command List: {e}"))?;
+            list.Close().map_err(|e| e.to_string())?;
+            Ok(Self {
+                queue,
+                list_type,
+                fence,
+                state: Mutex::new(Submission {
+                    free: vec![(allocator, list)],
+                    pending: Vec::new(),
+                    fence_value: 0,
+                    warmed: std::collections::HashSet::new(),
+                    warm_target: None,
+                }),
+                scratch_pool: Mutex::new(crate::scratch::Pool::new()),
+                patch_pool: Mutex::new(crate::scratch::Pool::new()),
+            })
+        }
+    }
+
+    fn completed_value(&self) -> u64 {
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    fn value_done(&self, value: u64) -> bool {
+        self.completed_value() >= value
+    }
+}
+
+/// A queue's command allocators/lists: free ones and those in flight (with the fence value that
+/// frees them).
 struct Submission {
     free: Vec<ListPair>,
     pending: Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
-    /// Objects whose owners went away while the GPU could still use them, freed at that value.
-    garbage: Vec<(u64, IUnknown)>,
     fence_value: u64,
     /// The pairs (by command list address) that `warm` has recorded a build into. Pairs are
     /// never destroyed before the device, so an address is never reused for another pair.
@@ -287,19 +336,31 @@ impl Logical {
         Ok(signature)
     }
 
-    /// Record with `f`, execute and wait for completion.
-    pub fn submit(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<()> {
-        let value = self.submit_async(f)?;
-        self.wait_for(value)
+    /// Physical queue `q`.
+    pub(crate) fn queue(&self, q: QueueIndex) -> &Queue {
+        &self.queues[q]
     }
 
-    /// A free allocator and list, reset and open for recording (recycling completed ones).
-    fn acquire(&self, s: &mut Submission) -> Result<ListPair> {
-        let completed = unsafe { self.fence.GetCompletedValue() };
+    /// The main (DIRECT) queue: swapchains present from it, tile mappings and one-shot internal
+    /// work run on it.
+    pub(crate) fn main(&self) -> &Queue {
+        &self.queues[MAIN]
+    }
+
+    /// Record with `f`, execute on the main queue and wait for completion.
+    pub fn submit(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<()> {
+        let value = self.submit_async(f)?;
+        self.wait_for(MAIN, value)
+    }
+
+    /// A free allocator and list of queue `q`, reset and open for recording (recycling
+    /// completed ones).
+    fn acquire(&self, q: &Queue, s: &mut Submission) -> Result<ListPair> {
+        let completed = q.completed_value();
         let (done, still): (Vec<_>, Vec<_>) = s.pending.drain(..).partition(|(v, _, _)| *v <= completed);
         s.pending = still;
         s.free.extend(done.into_iter().map(|(_, a, l)| (a, l)));
-        s.garbage.retain(|(v, _)| *v > completed);
+        self.sweep_garbage();
         let (allocator, list) = match s.free.pop() {
             Some(pair) => {
                 // A labelled list may have used the pair: its name would mislabel this one.
@@ -309,18 +370,18 @@ impl Logical {
                 pair
             }
             None => unsafe {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(hr("Unable to create Command Allocator"))?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(hr("Unable to create Command List"))?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(q.list_type).map_err(hr("Unable to create Command Allocator"))?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, q.list_type, &allocator, None).map_err(hr("Unable to create Command List"))?;
                 list.Close().map_err(hr("unable to close Command List"))?;
                 (allocator, list)
             },
         };
         // Every pair of a ray tracing device, whether or not it will record a build: a reusable
         // list keeps its pairs, so one created before the device's first acceleration structure
-        // would otherwise stay cold. Pairs are created only while the pool grows.
-        if self.raytracing && s.warmed.insert(list.as_raw() as usize) {
+        // would otherwise stay cold. Pairs are created only while the pool grows. Per queue: the
+        // DIRECT and COMPUTE queues' pairs (both build acceleration structures), never COPY ones,
+        // which can't record a build.
+        if self.raytracing && q.list_type != D3D12_COMMAND_LIST_TYPE_COPY && s.warmed.insert(list.as_raw() as usize) {
             // Best effort: a failure here leaves the pair as it was (the reset below reports it).
             let _ = self.warm(s, &allocator, &list);
         }
@@ -376,22 +437,24 @@ impl Logical {
         Ok(())
     }
 
-    /// An open command list for a `CommandList` (handed back with `submit_list` or `release_list`).
-    pub fn begin_list(&self) -> Result<ListPair> {
-        let mut s = self.state.lock().unwrap();
-        self.acquire(&mut s)
+    /// An open command list of queue `q` for a `CommandList` (handed back with
+    /// `submit_segments` or `release_list`).
+    pub fn begin_list(&self, q: QueueIndex) -> Result<ListPair> {
+        let q = self.queue(q);
+        let mut s = q.state.lock().unwrap();
+        self.acquire(q, &mut s)
     }
 
-    /// A list dropped unsubmitted: nothing ran, so it can be reused at once.
-    pub fn release_list(&self, (allocator, list): ListPair) {
+    /// A list of queue `q` dropped unsubmitted: nothing ran, so it can be reused at once.
+    pub fn release_list(&self, q: QueueIndex, (allocator, list): ListPair) {
         let _ = unsafe { list.Close() };
-        self.state.lock().unwrap().free.push((allocator, list));
+        self.queue(q).state.lock().unwrap().free.push((allocator, list));
     }
 
-    /// The pair of a recorded list's native copy, which the GPU may use until fence `value`
+    /// The pair of a recorded list's native copy, which queue `q` may use until fence `value`
     /// (0: never executed): it is closed, and reset only once `value` is reached.
-    pub fn release_after(&self, (allocator, list): ListPair, value: u64) {
-        self.state.lock().unwrap().pending.push((value, allocator, list));
+    pub fn release_after(&self, q: QueueIndex, (allocator, list): ListPair, value: u64) {
+        self.queue(q).state.lock().unwrap().pending.push((value, allocator, list));
     }
 
     /// Close and execute the `segments` of a command list in order, each in an
@@ -400,9 +463,10 @@ impl Logical {
     /// simultaneous-access textures decay to COMMON between segments). Returns the fence value
     /// signaled when done. Once the lists are executed, `executed` is that value even when the
     /// signal fails: what they use stays busy until a later signal passes it. The prefix lists
-    /// are named after the list's `label`.
-    pub fn submit_segments(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
-        let mut s = self.state.lock().unwrap();
+    /// are named after the list's `label`. On queue `q`, whose fence the value is of.
+    pub fn submit_segments(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+        let q = self.queue(q);
+        let mut s = q.state.lock().unwrap();
         let mut closed = Ok(());
         for (_, (_, list)) in &segments {
             closed = closed.and(unsafe { list.Close() });
@@ -413,7 +477,7 @@ impl Logical {
         }
         let (prefixes, pairs): (Vec<_>, Vec<ListPair>) = segments.into_iter().unzip();
         let lists = prefixes.into_iter().zip(pairs.iter().map(|(_, l)| l.clone())).collect();
-        let submitted = self.execute(&mut s, lists, label, executed);
+        let submitted = self.execute(q, &mut s, lists, label, executed);
         if *executed == 0 {
             s.free.extend(pairs);
         } else {
@@ -426,16 +490,17 @@ impl Logical {
     /// `submit_segments` for the closed lists of a recorded list's native copy (spec
     /// 2026-12-02-reusable-command-lists §5.2): they stay with their owner, which must not
     /// execute them again before the returned value is reached; only the prefix lists come from
-    /// the pool.
-    pub fn execute_kept(&self, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
-        let mut s = self.state.lock().unwrap();
-        self.execute(&mut s, segments, label, executed)
+    /// the pool (of queue `q`, which executes them).
+    pub fn execute_kept(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+        let q = self.queue(q);
+        let mut s = q.state.lock().unwrap();
+        self.execute(q, &mut s, segments, label, executed)
     }
 
     /// Record and close the prefixes of closed `segments`, then execute each prefix and
     /// segment and signal once (see `submit_segments`). The prefix pairs go back to the pool:
     /// `pending` once executed, `free` if nothing was.
-    fn execute(&self, s: &mut Submission, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+    fn execute(&self, q: &Queue, s: &mut Submission, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
         // Record and close every prefix before executing anything: an error executes nothing.
         let mut used = Vec::with_capacity(segments.len());
         let mut batches: Vec<Vec<Option<ID3D12CommandList>>> = Vec::with_capacity(segments.len());
@@ -443,7 +508,7 @@ impl Logical {
         for (prefix, list) in segments {
             let mut batch = Vec::with_capacity(2);
             if failed.is_none() && !prefix.is_empty() {
-                match self.acquire(s) {
+                match self.acquire(q, s) {
                     Ok((pa, pl)) => {
                         if let Some(label) = label {
                             set_name(&pl, &format!("{label} (barriers)"));
@@ -466,90 +531,128 @@ impl Logical {
             return Err(e);
         }
         for batch in &batches {
-            unsafe { self.queue.ExecuteCommandLists(batch) };
+            unsafe { q.queue.ExecuteCommandLists(batch) };
         }
         s.fence_value += 1;
         let value = s.fence_value;
         *executed = value;
-        let signaled = unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)));
+        let signaled = unsafe { q.queue.Signal(&q.fence, value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)));
         s.pending.extend(used.into_iter().map(|(a, l)| (value, a, l)));
         signaled.map(|_| value)
     }
 
-    /// Free `items` once the fence reaches `value` (their owner is gone, the GPU may not be).
-    pub fn defer(&self, value: u64, items: impl IntoIterator<Item = IUnknown>) {
-        if self.value_done(value) {
+    /// Free `items` once every queue passed `stamp` (their owner is gone, the GPU may not be).
+    pub fn defer(&self, stamp: Stamp, items: impl IntoIterator<Item = IUnknown>) {
+        if self.stamp_done(&stamp) {
             return;
         }
-        self.state.lock().unwrap().garbage.extend(items.into_iter().map(|i| (value, i)));
+        self.garbage.lock().unwrap().extend(items.into_iter().map(|i| (stamp, i)));
     }
 
-    /// Record with `f` and execute without waiting; returns the fence value signaled when done.
+    /// Free the garbage every queue is done with.
+    fn sweep_garbage(&self) {
+        let mut garbage = self.garbage.lock().unwrap();
+        if !garbage.is_empty() {
+            let completed: Stamp = std::array::from_fn(|q| self.completed(q));
+            garbage.retain(|(stamp, _)| !crate::stamps::stamp_done(stamp, |q| completed[q]));
+        }
+    }
+
+    /// Record with `f` and execute on the main queue without waiting; returns the fence value
+    /// signaled when done.
     pub fn submit_async(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<u64> {
-        let mut s = self.state.lock().unwrap();
-        let (allocator, list) = self.acquire(&mut s)?;
+        let q = self.main();
+        let mut s = q.state.lock().unwrap();
+        let (allocator, list) = self.acquire(q, &mut s)?;
         let recorded = f(&list);
         let closed = unsafe { list.Close() }.map_err(hr("unable to close Command List"));
         if let Err(e) = recorded.and(closed) {
             s.free.push((allocator, list));
             return Err(e);
         }
-        unsafe { self.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]) };
+        unsafe { q.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]) };
         s.fence_value += 1;
         let value = s.fence_value;
-        unsafe { self.queue.Signal(&self.fence, value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
+        unsafe { q.queue.Signal(&q.fence, value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
         s.pending.push((value, allocator, list));
         Ok(value)
     }
 
-    /// Run a queue operation (tile mappings) in submission order and signal the fence after
-    /// it; returns the fence value that completes with it.
+    /// Run a queue operation (tile mappings) on the main queue in submission order and signal
+    /// the fence after it; returns the fence value that completes with it.
     pub fn queue_op(&self, f: impl FnOnce(&ID3D12CommandQueue)) -> Result<u64> {
-        let mut s = self.state.lock().unwrap();
-        f(&self.queue);
+        let q = self.main();
+        let mut s = q.state.lock().unwrap();
+        f(&q.queue);
         s.fence_value += 1;
-        unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
+        unsafe { q.queue.Signal(&q.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
         Ok(s.fence_value)
     }
 
-    /// Signal the fence after the work already queued and wait for it.
+    /// Signal queue `q`'s fence after the work already queued on it; returns the value.
+    fn signal(&self, q: QueueIndex) -> Result<u64> {
+        let queue = self.queue(q);
+        let mut s = queue.state.lock().unwrap();
+        s.fence_value += 1;
+        unsafe { queue.queue.Signal(&queue.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
+        Ok(s.fence_value)
+    }
+
+    /// Signal the main queue's fence after the work already queued and wait for it.
     pub fn flush(&self) -> Result<()> {
-        let value = {
-            let mut s = self.state.lock().unwrap();
-            s.fence_value += 1;
-            unsafe { self.queue.Signal(&self.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
-            s.fence_value
-        };
-        self.wait_for(value)
+        let value = self.signal(MAIN)?;
+        self.wait_for(MAIN, value)
     }
 
-    pub fn completed_value(&self) -> u64 {
-        unsafe { self.fence.GetCompletedValue() }
+    /// Wait for the work already queued on every queue (spec 2026-12-02-async-queues §4.4:
+    /// what destructors wait for, as an object last used on any queue may go with its fence).
+    pub fn flush_all(&self) -> Result<()> {
+        // Every queue signalled first: the queues drain together.
+        let values = (0..self.queues.len()).map(|q| self.signal(q)).collect::<Result<Vec<u64>>>()?;
+        for (q, value) in values.into_iter().enumerate() {
+            self.wait_for(q, value)?;
+        }
+        Ok(())
     }
 
-    pub fn value_done(&self, value: u64) -> bool {
-        unsafe { self.fence.GetCompletedValue() >= value }
+    /// Queue `q`'s completed fence value.
+    pub fn completed(&self, q: QueueIndex) -> u64 {
+        self.queues.get(q).map_or(0, |q| q.completed_value())
     }
 
-    /// A scratch chunk of `size` bytes: a free one whose list is done, else a new buffer.
-    pub(crate) fn take_scratch(&self, size: u64) -> Result<ID3D12Resource> {
-        let pooled = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(v));
+    pub fn value_done(&self, q: QueueIndex, value: u64) -> bool {
+        self.queue(q).value_done(value)
+    }
+
+    /// Whether every queue passed `stamp`.
+    pub fn stamp_done(&self, stamp: &Stamp) -> bool {
+        crate::stamps::stamp_done(stamp, |q| self.completed(q))
+    }
+
+    /// A scratch chunk of `size` bytes for a list of queue `q`: a free one whose list is done,
+    /// else a new buffer.
+    pub(crate) fn take_scratch(&self, q: QueueIndex, size: u64) -> Result<ID3D12Resource> {
+        let q = self.queue(q);
+        let pooled = q.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| q.value_done(v));
         match pooled {
             Some(c) => Ok(c),
             None => raytracing::buffer(self, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
         }
     }
 
-    /// The chunks of a list, free once fence value `value` is reached (0: never submitted).
-    pub(crate) fn give_back_scratch(&self, chunks: Vec<(u64, ID3D12Resource)>, value: u64) {
-        let dropped = self.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(v));
+    /// The chunks of a list of queue `q`, free once its fence value `value` is reached (0: never
+    /// submitted).
+    pub(crate) fn give_back_scratch(&self, q: QueueIndex, chunks: Vec<(u64, ID3D12Resource)>, value: u64) {
+        let q = self.queue(q);
+        let dropped = q.scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| q.value_done(v));
         drop(dropped);
     }
 
-    /// A patch chunk of `size` bytes: a free one whose list is done, else a new Default buffer in
-    /// COMMON, labelled for captures and DRED.
-    pub(crate) fn take_patch(&self, size: u64) -> Result<ID3D12Resource> {
-        let pooled = self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| self.value_done(v));
+    /// A patch chunk of `size` bytes for a list of queue `q`: a free one whose list is done, else
+    /// a new Default buffer in COMMON, labelled for captures and DRED.
+    pub(crate) fn take_patch(&self, q: QueueIndex, size: u64) -> Result<ID3D12Resource> {
+        let q = self.queue(q);
+        let pooled = q.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).take(size, |&v| q.value_done(v));
         if let Some(c) = pooled {
             return Ok(c);
         }
@@ -558,16 +661,20 @@ impl Logical {
         Ok(chunk)
     }
 
-    /// A list's patch chunks, free once fence value `value` is reached (0: never submitted).
-    pub(crate) fn give_back_patches(&self, chunks: Vec<(u64, ID3D12Resource)>, value: u64) {
-        drop(self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(v)));
+    /// A list's patch chunks (of queue `q`), free once its fence value `value` is reached (0:
+    /// never submitted).
+    pub(crate) fn give_back_patches(&self, q: QueueIndex, chunks: Vec<(u64, ID3D12Resource)>, value: u64) {
+        let q = self.queue(q);
+        drop(q.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| q.value_done(v)));
     }
 
-    /// Block until the fence reaches `value` (a null event makes D3D12 wait, from any thread).
-    pub fn wait_for(&self, value: u64) -> Result<()> {
+    /// Block until queue `q`'s fence reaches `value` (a null event makes D3D12 wait, from any
+    /// thread).
+    pub fn wait_for(&self, q: QueueIndex, value: u64) -> Result<()> {
+        let fence = &self.queue(q).fence;
         unsafe {
-            if self.fence.GetCompletedValue() < value {
-                self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(|e| self.or_lost(hr("unable to wait for Fence")(e)))?;
+            if fence.GetCompletedValue() < value {
+                fence.SetEventOnCompletion(value, HANDLE::default()).map_err(|e| self.or_lost(hr("unable to wait for Fence")(e)))?;
             }
         }
         if let Some(e) = unsafe { self.device.GetDeviceRemovedReason() }.err() {
@@ -604,9 +711,10 @@ impl super::TimestampsImpl for D3d12Timestamps {
     }
 }
 
-/// Completion of an asynchronous D3D12 submission (a fence value).
+/// Completion of an asynchronous D3D12 submission (a fence value of a queue).
 pub(crate) struct D3d12Fence {
     pub logical: Arc<Logical>,
+    pub queue: QueueIndex,
     pub value: u64,
     /// Objects the work uses (TLAS instance buffers, BLAS scratch): freed once it completes.
     pub keep: Vec<IUnknown>,
@@ -619,23 +727,26 @@ unsafe impl Sync for D3d12Fence {}
 impl Drop for D3d12Fence {
     fn drop(&mut self) {
         if !self.keep.is_empty() {
-            self.logical.defer(self.value, std::mem::take(&mut self.keep));
+            self.logical.defer(crate::stamps::single(self.queue, self.value), std::mem::take(&mut self.keep));
         }
     }
 }
 
 impl super::FenceImpl for D3d12Fence {
     fn is_done(&self) -> bool {
-        self.logical.value_done(self.value)
+        self.logical.value_done(self.queue, self.value)
     }
     fn wait(&self) -> Result<()> {
-        self.logical.wait_for(self.value)
+        self.logical.wait_for(self.queue, self.value)
+    }
+    fn point(&self) -> Option<(QueueIndex, u64)> {
+        Some((self.queue, self.value))
     }
 }
 
 impl Drop for Logical {
     fn drop(&mut self) {
-        let _ = self.flush();
+        let _ = self.flush_all();
         // The COM objects (any of which may hold the last device reference) are released
         // after this, with the driver lock held until `_driver_release`.
         super::driver_lock_for_fields();
@@ -669,17 +780,8 @@ impl D3d12Device {
             D3D12CreateDevice(&self.adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("Unable to create ID3D12Device: {e}"))?;
             let device = device.ok_or("Unable to create ID3D12Device")?;
             // DIRECT, so swapchains can present from the same queue.
-            let queue: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .map_err(|e| format!("Unable to create Command Queue: {e}"))?;
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("Unable to create Fence: {e}"))?;
+            let main = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let event = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| format!("Unable to create Command Allocator: {e}"))?;
-            let list: ID3D12GraphicsCommandList = device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                .map_err(|e| format!("Unable to create Command List: {e}"))?;
-            list.Close().map_err(|e| e.to_string())?;
 
             let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
             let signature_desc = D3D12_COMMAND_SIGNATURE_DESC {
@@ -769,19 +871,9 @@ impl D3d12Device {
                 int64_atomics_shared,
                 info_queue,
                 device,
-                queue,
-                fence,
+                queues: vec![main],
                 event,
-                state: Mutex::new(Submission {
-                    free: vec![(allocator, list)],
-                    pending: Vec::new(),
-                    garbage: Vec::new(),
-                    fence_value: 0,
-                    warmed: std::collections::HashSet::new(),
-                    warm_target: None,
-                }),
-                scratch_pool: Mutex::new(crate::scratch::Pool::new()),
-                patch_pool: Mutex::new(crate::scratch::Pool::new()),
+                garbage: Mutex::default(),
                 names_used: AtomicBool::new(false),
                 _driver_release: super::DriverRelease,
             })
@@ -949,7 +1041,7 @@ impl DeviceImpl for D3d12Device {
     }
 
     fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
-        Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?)?))
+        Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?, MAIN)?))
     }
 
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
@@ -960,11 +1052,15 @@ impl DeviceImpl for D3d12Device {
     }
 
     fn timestamp_period_ns(&self) -> f64 {
-        self.logical().ok().and_then(|l| unsafe { l.queue.GetTimestampFrequency() }.ok()).map_or(0.0, |f| 1e9 / f as f64)
+        self.logical().ok().and_then(|l| unsafe { l.main().queue.GetTimestampFrequency() }.ok()).map_or(0.0, |f| 1e9 / f as f64)
     }
 
     fn lost_reason(&self) -> Option<String> {
         self.logical.get().and_then(|l| l.as_ref().ok()).and_then(|l| l.removed())
+    }
+
+    fn completed(&self, queue: QueueIndex) -> u64 {
+        self.logical.get().and_then(|l| l.as_ref().ok()).map_or(0, |l| l.completed(queue))
     }
 
     fn lost_info(&self) -> super::LostInfo {

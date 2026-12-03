@@ -6,8 +6,8 @@
 //! waiter thread blocks on pending fences and wakes the tasks waiting for them (in browsers the
 //! WebGPU completion callbacks wake them instead, as there are no threads).
 //!
-//! Work runs in submission order on the device's queue, so a fence covers every earlier
-//! submission on the same device too.
+//! Work runs in submission order on each queue, so a fence covers every earlier submission on
+//! the same queue too.
 
 use std::any::Any;
 use std::future::{Future, IntoFuture};
@@ -22,8 +22,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use crate::backend::FenceImpl;
+use crate::backend::{FenceImpl, QueueIndex};
 use crate::lost::Lost;
+use crate::stamps::QUEUES;
 
 /// Completion of queued GPU work. Keeps the resources and pipelines it uses alive until it is
 /// dropped (dropping a pending fence does not cancel the work).
@@ -31,9 +32,12 @@ use crate::lost::Lost;
 pub struct Fence {
     inner: Arc<dyn FenceImpl>,
     _keep: Arc<Vec<Arc<dyn Any + Send + Sync>>>,
-    /// The device's recent waits.
+    /// The physical queue the work ran on (spec 2026-12-02-async-queues §4.1).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    waits: Arc<WaitStats>,
+    queue: QueueIndex,
+    /// The device's recent waits, per physical queue.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    waits: Arc<QueueWaits>,
     /// The device's lost state: waits return the loss.
     lost: Arc<Lost>,
 }
@@ -45,8 +49,10 @@ impl std::fmt::Debug for Fence {
 }
 
 impl Fence {
-    pub(crate) fn new(inner: Arc<dyn FenceImpl>, keep: Vec<Arc<dyn Any + Send + Sync>>, waits: &Arc<WaitStats>, lost: &Arc<Lost>) -> Self {
-        Self { inner, _keep: Arc::new(keep), waits: waits.clone(), lost: lost.clone() }
+    /// `inner`, the work of a submission on physical queue `queue`.
+    pub(crate) fn new(inner: Arc<dyn FenceImpl>, queue: QueueIndex, keep: Vec<Arc<dyn Any + Send + Sync>>, waits: &Arc<QueueWaits>, lost: &Arc<Lost>) -> Self {
+        debug_assert!(inner.point().is_none_or(|(q, _)| q == queue), "a fence of queue {queue} waits on another queue");
+        Self { inner, _keep: Arc::new(keep), queue, waits: waits.clone(), lost: lost.clone() }
     }
 
     /// Has the work completed? Never blocks.
@@ -78,14 +84,15 @@ impl Fence {
         #[cfg(not(target_arch = "wasm32"))]
         if !self.inner.is_done() {
             let start = Instant::now();
-            let budget = self.waits.budget();
+            let waits = &self.waits[self.queue];
+            let budget = waits.budget();
             let mut done = false;
             while !done && start.elapsed() < budget {
                 std::hint::spin_loop();
                 done = self.inner.is_done();
             }
             let result = self.inner.wait();
-            self.waits.record(start.elapsed(), !done);
+            waits.record(start.elapsed(), !done);
             return self.lost.observe(result);
         }
         // Also when done: the backend reports a lost device.
@@ -100,7 +107,11 @@ impl Fence {
     }
 }
 
-/// How long the waits on a device's fences took recently, which sets how long
+/// A device's [`WaitStats`], one per physical queue: long waits on one queue (a compute-queue
+/// refit) do not make another queue's short waits block.
+pub(crate) type QueueWaits = [WaitStats; QUEUES];
+
+/// How long the waits on a queue's fences took recently, which sets how long
 /// [`Fence::wait`] polls before blocking.
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

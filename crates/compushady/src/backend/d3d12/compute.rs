@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16_UINT, 
 use super::raytracing::D3d12AccelerationStructure;
 use super::resource::D3d12Resource;
 use super::{Logical, hr, set_name};
-use crate::backend::{ComputeDescImpl, ComputeImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use crate::stamps::{QUEUES, Stamp, Stamps};
 use crate::types::*;
 use crate::{BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Error, IndexFormat, Result, Topology};
 
@@ -140,8 +141,9 @@ pub struct D3d12Compute {
     /// tests).
     table_heaps: AtomicU64,
     pages_released: AtomicU64,
-    /// The completed fence value at the last look for idle pages: one look per value.
-    swept: AtomicU64,
+    /// Every queue's completed fence value at the last look for idle pages: one look per
+    /// change of any of them.
+    swept: Mutex<Stamp>,
     /// What each root parameter is.
     params: Vec<Param>,
     push_size: u32,
@@ -168,17 +170,18 @@ struct TablePage {
     /// Descriptors per table.
     total: u32,
     state: Mutex<PageState>,
-    /// Fence value of the last submitted work using any of its tables.
-    last_use: AtomicU64,
+    /// Fence values (per queue) of the last submitted work using any of its tables.
+    last_use: Stamps,
 }
 
 struct PageState {
     /// Tables never handed out: `next..slots`.
     next: u32,
-    /// Tables given back, with the fence value after which the GPU no longer reads them
-    /// (roughly in fence order; 0, never submitted, at the front).
-    free: VecDeque<(u32, u64)>,
-    /// Looks for idle pages (one per completed fence value) that found it idle in a row.
+    /// Tables given back, with the fence values after which the GPU no longer reads them
+    /// (roughly in fence order; never submitted, all 0, at the front).
+    free: VecDeque<(u32, Stamp)>,
+    /// Looks for idle pages (one per change of the completed fence values) that found it idle
+    /// in a row.
     idle_sweeps: u32,
 }
 
@@ -189,7 +192,7 @@ const IDLE_SWEEPS: u32 = 8;
 impl TablePage {
     fn new(logical: &Arc<Logical>, total: u32, slots: u32) -> Result<Self> {
         let heap = resource_heap(logical, total * slots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)?;
-        Ok(Self { logical: logical.clone(), heap: Some(heap), slots, total, state: Mutex::new(PageState { next: 0, free: VecDeque::new(), idle_sweeps: 0 }), last_use: AtomicU64::new(0) })
+        Ok(Self { logical: logical.clone(), heap: Some(heap), slots, total, state: Mutex::new(PageState { next: 0, free: VecDeque::new(), idle_sweeps: 0 }), last_use: Stamps::default() })
     }
 
     /// A table no command list holds and the GPU no longer reads, if any.
@@ -200,10 +203,11 @@ impl TablePage {
             state.idle_sweeps = 0;
             return Some(state.next - 1);
         }
-        // A busy table at the front does not hide done ones right behind it.
-        let mut completed = None;
-        let i = state.free.iter().take(8).position(|&(_, value)| {
-            value == 0 || value <= *completed.get_or_insert_with(|| self.logical.completed_value())
+        // A busy table at the front does not hide done ones right behind it. Each queue's
+        // completed value is read once, and only for the queues the stamps use.
+        let mut completed = [None; QUEUES];
+        let i = state.free.iter().take(8).position(|(_, stamp)| {
+            crate::stamps::stamp_done(stamp, |q| *completed[q].get_or_insert_with(|| self.logical.completed(q)))
         })?;
         state.idle_sweeps = 0;
         state.free.remove(i).map(|(slot, _)| slot)
@@ -217,7 +221,7 @@ impl TablePage {
     }
 
     fn idle_in(&self, state: &PageState) -> bool {
-        state.next == self.slots && state.free.len() == self.slots as usize && self.logical.value_done(self.last_use.load(Ordering::Acquire))
+        state.next == self.slots && state.free.len() == self.slots as usize && self.last_use.done(|q| self.logical.completed(q))
     }
 
     /// One look for idle pages: whether this page has now been idle, and untouched, for
@@ -232,14 +236,16 @@ impl TablePage {
         state.idle_sweeps >= IDLE_SWEEPS
     }
 
-    /// Give `slot` back: the GPU reads it until fence value `value` (0: never submitted).
-    fn give_back(&self, slot: u32, value: u64) {
-        self.last_use.fetch_max(value, Ordering::AcqRel);
+    /// Give `slot` back: the GPU reads it until fence values `stamp` (all 0: never submitted).
+    fn give_back(&self, slot: u32, stamp: Stamp) {
+        for (q, &value) in stamp.iter().enumerate() {
+            self.last_use.stamp(q, value);
+        }
         let mut state = self.state.lock().unwrap();
-        if value == 0 {
-            state.free.push_front((slot, 0));
+        if stamp == [0; QUEUES] {
+            state.free.push_front((slot, stamp));
         } else {
-            state.free.push_back((slot, value));
+            state.free.push_back((slot, stamp));
         }
     }
 
@@ -257,7 +263,7 @@ impl Drop for TablePage {
     fn drop(&mut self) {
         // The GPU may still read the tables (a fence dropped unwaited): free the heap after it.
         let heap = self.heap.take().into_iter().filter_map(|h| h.cast::<IUnknown>().ok());
-        self.logical.defer(*self.last_use.get_mut(), heap);
+        self.logical.defer(self.last_use.get_mut(), heap);
     }
 }
 
@@ -275,28 +281,28 @@ pub(crate) struct D3d12BindingVersion {
     samplers: Option<ID3D12DescriptorHeap>,
     /// The heaps of an application DescriptorHeap (shaders index them directly: no tables).
     global: bool,
-    /// Fence value of the last submitted work using the heaps.
-    last_use: AtomicU64,
+    /// Fence values (per queue) of the last submitted work using the heaps.
+    last_use: Stamps,
 }
 
 unsafe impl Send for D3d12BindingVersion {}
 unsafe impl Sync for D3d12BindingVersion {}
 
 impl D3d12BindingVersion {
-    /// Submitted work reading the heaps completes at fence value `value`.
-    pub fn used_until(&self, value: u64) {
-        self.last_use.fetch_max(value, Ordering::AcqRel);
+    /// Work submitted on queue `queue` reading the heaps completes at its fence value `value`.
+    pub fn used_until(&self, queue: QueueIndex, value: u64) {
+        self.last_use.stamp(queue, value);
     }
 
     fn busy(&self) -> bool {
-        !self.logical.value_done(self.last_use.load(Ordering::Acquire))
+        !self.last_use.done(|q| self.logical.completed(q))
     }
 }
 
 impl Drop for D3d12BindingVersion {
     fn drop(&mut self) {
         // The GPU may still read the heaps (a fence dropped unwaited): free them after it.
-        let last_use = *self.last_use.get_mut();
+        let last_use = self.last_use.get_mut();
         if let Some((page, slot)) = self.table.take() {
             page.give_back(slot, last_use);
         }
@@ -1116,7 +1122,7 @@ impl D3d12Compute {
 
         let version = match global_heaps {
             Some([resources, samplers]) => {
-                D3d12BindingVersion { logical: logical.clone(), resources: Some(resources), table: None, offset: 0, samplers: Some(samplers), global: true, last_use: AtomicU64::new(0) }
+                D3d12BindingVersion { logical: logical.clone(), resources: Some(resources), table: None, offset: 0, samplers: Some(samplers), global: true, last_use: Stamps::default() }
             }
             None => {
                 let table = first_page.as_ref().map(|page| (page.clone(), page.take().unwrap()));
@@ -1127,7 +1133,7 @@ impl D3d12Compute {
                     table,
                     samplers: samplers_heap,
                     global: false,
-                    last_use: AtomicU64::new(0),
+                    last_use: Stamps::default(),
                 }
             }
         };
@@ -1139,7 +1145,7 @@ impl D3d12Compute {
             bindings: Mutex::new(Arc::new(version)),
             table_heaps: AtomicU64::new(first_page.is_some() as u64),
             pages_released: AtomicU64::new(0),
-            swept: AtomicU64::new(0),
+            swept: Mutex::new([0; QUEUES]),
             pages: Mutex::new(first_page.into_iter().filter(|_| desc.bindless == 0).collect()),
             params: param_kinds,
             push_size: desc.push_size,
@@ -1203,7 +1209,7 @@ impl D3d12Compute {
                 offset,
                 samplers: current.samplers.clone(),
                 global: false,
-                last_use: AtomicU64::new(0),
+                last_use: Stamps::default(),
             });
         }
         Ok(current)
@@ -1224,8 +1230,8 @@ impl D3d12Compute {
             return Ok((page, slot));
         }
         let mut pages = self.pages.lock().unwrap();
-        let completed = self.logical.completed_value();
-        if pages.len() > 1 && self.swept.swap(completed, Ordering::Relaxed) != completed {
+        let completed: Stamp = std::array::from_fn(|q| self.logical.completed(q));
+        if pages.len() > 1 && std::mem::replace(&mut *self.swept.lock().unwrap(), completed) != completed {
             let newest = pages.len() - 1;
             let mut i = 0;
             let before = pages.len();
@@ -1636,7 +1642,8 @@ impl RasterizerImpl for D3d12Compute {
 // Keep the descriptor heap alive only through `self`; nothing else to release explicitly.
 impl Drop for D3d12Compute {
     fn drop(&mut self) {
-        let _ = self.logical.flush();
+        // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
+        let _ = self.logical.flush_all();
     }
 }
 
@@ -1796,10 +1803,10 @@ mod tests {
         // behind done ones it is not taken, and a done one behind it is.
         let page = TablePage::new(&p.logical, 1, 2).unwrap();
         let (x, y) = (page.take().unwrap(), page.take().unwrap());
-        let pending = p.logical.completed_value() + 1000;
+        let pending = crate::stamps::single(crate::stamps::MAIN, p.logical.completed(crate::stamps::MAIN) + 1000);
         page.state.lock().unwrap().free.extend([(x, pending), (y, pending)]);
         assert_eq!(page.take(), None, "a table in flight was reused");
-        page.state.lock().unwrap().free[1].1 = 0;
+        page.state.lock().unwrap().free[1].1 = [0; QUEUES];
         assert_eq!(page.take(), Some(y), "a free table behind a busy one");
         assert!(!page.idle());
     }

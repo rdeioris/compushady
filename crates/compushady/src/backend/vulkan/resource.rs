@@ -695,7 +695,8 @@ impl Drop for VulkanResource {
     fn drop(&mut self) {
         let d = &self.logical.device;
         unsafe {
-            self.logical.wait_idle();
+            // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
+            self.logical.wait_idle_all();
             match self.kind {
                 Kind::Buffer { buffer, view } => {
                     if view != vk::BufferView::null() {
@@ -884,7 +885,7 @@ impl ResourceImpl for VulkanResource {
                 self.logical.bind_sparse_async(&[], if image_binds.is_empty() { &[] } else { &infos })?
             }
         };
-        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), value, keep: Vec::new(), marker: None }))
+        Ok(Arc::new(super::VulkanFence { logical: self.logical.clone(), queue: crate::stamps::MAIN, value, keep: Vec::new(), marker: None }))
     }
 
     fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Arc<dyn HeapImpl>, u64)>, slice: u32) -> Result<()> {
@@ -906,7 +907,8 @@ impl ResourceImpl for VulkanResource {
             None => (vk::DeviceMemory::null(), 0),
         };
         let d = &self.logical.device;
-        let fence = self.logical.fence;
+        let main = self.logical.main();
+        let fence = main.fence;
         let _cmd = self.logical.cmd.lock().unwrap();
         unsafe {
             match self.kind {
@@ -915,7 +917,7 @@ impl ResourceImpl for VulkanResource {
                     let binds = [vk::SparseMemoryBind::default().resource_offset(x as u64 * tile).size(tile).memory(memory).memory_offset(memory_offset)];
                     let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
                     let info = [vk::BindSparseInfo::default().buffer_binds(&buffer_binds)];
-                    d.queue_bind_sparse(self.logical.queue, &info, fence).map_err(vkerr)?;
+                    d.queue_bind_sparse(main.queue, &info, fence).map_err(vkerr)?;
                 }
                 Kind::Image { image, .. } => {
                     let binds = [vk::SparseImageMemoryBind::default()
@@ -926,7 +928,7 @@ impl ResourceImpl for VulkanResource {
                         .memory_offset(memory_offset)];
                     let image_binds = [vk::SparseImageMemoryBindInfo::default().image(image).binds(&binds)];
                     let info = [vk::BindSparseInfo::default().image_binds(&image_binds)];
-                    d.queue_bind_sparse(self.logical.queue, &info, fence).map_err(vkerr)?;
+                    d.queue_bind_sparse(main.queue, &info, fence).map_err(vkerr)?;
                 }
             }
             d.wait_for_fences(&[fence], true, u64::MAX).map_err(vkerr)?;

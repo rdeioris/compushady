@@ -86,7 +86,7 @@ impl VulkanSwapchain {
         let surface = unsafe { ash_window::create_surface(&instance.entry, &instance.instance, display, window, None) }
             .map_err(|e| Error::Backend(format!("unable to create vulkan surface: {e}")))?;
         let surface_loader = ash::khr::surface::Instance::new(&instance.entry, &instance.instance);
-        let supported = unsafe { surface_loader.get_physical_device_surface_support(physical, logical.family, surface) }.unwrap_or(false);
+        let supported = unsafe { surface_loader.get_physical_device_surface_support(physical, logical.main().family, surface) }.unwrap_or(false);
         if !supported {
             unsafe { surface_loader.destroy_surface(surface, None) };
             return Err(Error::Unsupported("the compute queue cannot present to this surface".into()));
@@ -290,16 +290,16 @@ impl SwapchainImpl for VulkanSwapchain {
             let cmds = [*cmd];
             let signals = [self.rendered];
             let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
-            d.queue_submit(self.logical.queue, &submit, self.logical.fence).map_err(lost_or("unable to copy image to Swapchain"))?;
+            d.queue_submit(self.logical.main().queue, &submit, self.logical.main().fence).map_err(lost_or("unable to copy image to Swapchain"))?;
 
             let swapchains = [state.swapchain];
             let indices = [index];
             let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices);
-            let presented = self.loader.queue_present(self.logical.queue, &present);
-            d.wait_for_fences(&[self.logical.fence], true, u64::MAX).map_err(vkerr)?;
-            d.reset_fences(&[self.logical.fence]).map_err(vkerr)?;
+            let presented = self.loader.queue_present(self.logical.main().queue, &present);
+            d.wait_for_fences(&[self.logical.main().fence], true, u64::MAX).map_err(vkerr)?;
+            d.reset_fences(&[self.logical.main().fence]).map_err(vkerr)?;
             // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
-            let _ = d.queue_wait_idle(self.logical.queue);
+            let _ = d.queue_wait_idle(self.logical.main().queue);
             drop(cmd);
             match presented {
                 // SUBOPTIMAL is only a hint: Android reports it on every present when the

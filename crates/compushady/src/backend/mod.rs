@@ -95,6 +95,11 @@ impl BackendKind {
     }
 }
 
+/// A device's physical queue (spec 2026-12-02-async-queues §4.1): 0 is the main queue, and
+/// each extra queue that exists gets its own index. Fence values and lifetime stamps are per
+/// physical queue.
+pub type QueueIndex = usize;
+
 /// Global backend switches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackendOptions {
@@ -253,6 +258,12 @@ pub trait DeviceImpl: Send + Sync {
     /// "metal-encoder-status" or "none" (tests).
     fn breadcrumb_kind(&self) -> &'static str {
         "none"
+    }
+    /// The fence value physical queue `queue` has completed (spec 2026-12-02-async-queues
+    /// §4.1), for "known complete". Backends without fence values (wgpu) return 0: their
+    /// fences have no `point`.
+    fn completed(&self, _queue: QueueIndex) -> u64 {
+        0
     }
 }
 
@@ -918,6 +929,11 @@ pub trait FenceImpl: Send + Sync {
     fn register_waker(&self, _waker: &Waker) -> bool {
         false
     }
+    /// The physical queue and fence value this fence waits for (spec 2026-12-02-async-queues
+    /// §4.1); `None` for work already complete and for backends without fence values (wgpu).
+    fn point(&self) -> Option<(QueueIndex, u64)> {
+        None
+    }
 }
 
 /// One tile of a sparse resource and the heap memory (heap, byte offset) to back it, or `None`
@@ -928,6 +944,59 @@ pub struct TileMappingImpl<'a> {
     pub z: u32,
     pub slice: u32,
     pub heap: Option<(&'a Arc<dyn HeapImpl>, u64)>,
+}
+
+thread_local! {
+    /// What `release_after_lock` holds on this thread while an `AfterLock` is alive.
+    static AFTER_LOCK: std::cell::RefCell<Option<Vec<Box<dyn Any>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Drop `x` once the core's device state lock is released (spec 2026-12-02-async-queues §4.9:
+/// nothing under the lock waits for the GPU). Backends hand over objects their submit releases
+/// whose `Drop` may wait for the GPU, as a TLAS's previous BLASes. Without an `AfterLock` on
+/// this thread, `x` drops at once.
+// Only the native backends release objects in their submit.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn release_after_lock<T: 'static>(x: T) {
+    let unheld = AFTER_LOCK.with(|bin| match bin.borrow_mut().as_mut() {
+        Some(held) => {
+            held.push(Box::new(x));
+            None
+        }
+        None => Some(x),
+    });
+    drop(unheld);
+}
+
+/// Collects this thread's `release_after_lock` objects from its creation (under the device
+/// state lock) until it is dropped (after the lock), and drops them then. A nested one leaves
+/// them to the outer one.
+pub(crate) struct AfterLock {
+    outer: bool,
+}
+
+impl AfterLock {
+    pub(crate) fn begin() -> Self {
+        let outer = AFTER_LOCK.with(|bin| {
+            let mut bin = bin.borrow_mut();
+            let outer = bin.is_none();
+            if outer {
+                *bin = Some(Vec::new());
+            }
+            outer
+        });
+        Self { outer }
+    }
+}
+
+impl Drop for AfterLock {
+    fn drop(&mut self) {
+        if self.outer {
+            // Taken out first: a `Drop` among them may release more (dropped at once then).
+            let held = AFTER_LOCK.with(|bin| bin.borrow_mut().take());
+            drop(held);
+        }
+    }
 }
 
 /// A fence for work that already completed.
@@ -1012,5 +1081,39 @@ pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dy
         #[cfg(feature = "wgpu")]
         BackendKind::Wgpu => self::wgpu::discover(options),
         other => Err(crate::Error::UnknownBackend(format!("{} (not compiled in this build)", other.name()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn released_objects_drop_after_the_lock() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        // Outside a submission: at once.
+        release_after_lock(Counted(dropped.clone()));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        let outer = AfterLock::begin();
+        release_after_lock(Counted(dropped.clone()));
+        // A nested one leaves them to the outer one.
+        let inner = AfterLock::begin();
+        release_after_lock(vec![Counted(dropped.clone()), Counted(dropped.clone())]);
+        drop(inner);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        drop(outer);
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
+        // The bin is gone with the outer one.
+        release_after_lock(Counted(dropped.clone()));
+        assert_eq!(dropped.load(Ordering::Relaxed), 5);
     }
 }

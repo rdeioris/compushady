@@ -242,15 +242,15 @@ impl Device {
         let (fence, read) = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| match shared {
             // A replay is registered as a submission of its recorded list, with its events: the
             // earliest-unfinished rule groups them (spec §6).
-            Some(events) => self.lost.record(id, submission, label, events, fence),
-            None => self.lost.record(id, submission, label, groups.into_events(), fence),
+            Some(events) => self.lost.record(crate::stamps::MAIN, id, submission, label, events, fence),
+            None => self.lost.record(crate::stamps::MAIN, id, submission, label, groups.into_events(), fence),
         })?;
         let SubmitParts { resources, heaps, .. } = parts;
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
         kept.extend(recorded);
         kept.extend(read);
-        Ok(Fence::new(fence, kept, &self.waits, &self.lost))
+        Ok(Fence::new(fence, crate::stamps::MAIN, kept, &self.waits, &self.lost))
     }
 
     /// The part of a submission that depends on the device state, under its lock `state`
@@ -258,8 +258,11 @@ impl Device {
     /// the device state to the list's entry states, `backend` (with the resolved fix-ups and
     /// whether a full barrier goes first), then the state, build and timestamp commits,
     /// `finish`, `record` (with the fence and the submission's number, for device-lost
-    /// reports), and the descriptor heaps' tracking. Returns the backend's fence, and what the
-    /// fence must keep of the TLAS instances the list's builds read (their BLASes).
+    /// reports), and the descriptor heaps' tracking (under the lock, review M-3: a later
+    /// submission's fence never comes before an earlier one's). Returns the backend's fence,
+    /// and what the fence must keep of the TLAS instances the list's builds read (their
+    /// BLASes). What the backend and the hand-offs release (a TLAS's previous BLASes, whose
+    /// `Drop` may wait for the GPU) drops after the lock (spec 2026-12-02-async-queues §4.9).
     pub(crate) fn submit_parts(
         &self,
         mut state: MutexGuard<'_, DeviceState>,
@@ -268,6 +271,7 @@ impl Device {
         backend: impl FnOnce(&[BarrierImpl<'_>], bool) -> Result<Arc<dyn FenceImpl>>,
         record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
     ) -> Result<(Arc<dyn FenceImpl>, Option<Keep>)> {
+        let released = crate::backend::AfterLock::begin();
         // Locks the TLAS instances the list reads until the backend has the fence.
         let accel = parts.accel.check_submit()?;
         let fix = state.fixups(&parts.tracker);
@@ -279,7 +283,11 @@ impl Device {
         // work uses, and a later wait reports a loss.
         let fence = match backend(&resolved, full) {
             Ok(fence) => fence,
-            Err(e) => return self.lost.observe(Err(e)),
+            Err(e) => {
+                drop(state);
+                drop(released);
+                return self.lost.observe(Err(e));
+            }
         };
         state.commit(&parts.tracker, full);
         parts.accel.commit(&accel);
@@ -294,10 +302,11 @@ impl Device {
         // Under the state lock (then the table's, the order `observe` takes them): the
         // in-flight table is in submission order, also with several submitting threads.
         record(&fence, self.lost.next_submission());
-        drop(state);
         for h in &parts.heaps {
-            h.track(&fence);
+            h.track(crate::stamps::MAIN, &fence);
         }
+        drop(state);
+        drop(released);
         Ok((fence, read))
     }
 

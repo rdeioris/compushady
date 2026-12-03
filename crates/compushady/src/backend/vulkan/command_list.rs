@@ -13,13 +13,15 @@ use super::raytracing::{PendingBlases, PreparedBuild, RawBuffer, ScratchChunk, V
 use super::resource::{VulkanResource, aspect};
 use super::render_pass::{self, PassTargets};
 use super::{ListPool, Logical, VulkanFence};
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, QueueIndex, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl};
 use crate::scratch::ListScratch;
 use crate::tracker::{Access, Stages, State, Sub, split};
 use crate::{Error, Result};
 
 pub(crate) struct VulkanCommandList {
     logical: Arc<Logical>,
+    /// The physical queue the list is for: its pools and timeline values.
+    queue: QueueIndex,
     /// `None` once submitted.
     list: Option<ListPool>,
     barriers_emitted: usize,
@@ -51,13 +53,14 @@ pub(crate) struct VulkanCommandList {
 }
 
 impl VulkanCommandList {
-    pub fn new(logical: Arc<Logical>, reusable: bool) -> Result<Self> {
-        let list = logical.begin_list(reusable)?;
+    pub fn new(logical: Arc<Logical>, queue: QueueIndex, reusable: bool) -> Result<Self> {
+        let list = logical.begin_list(queue, reusable)?;
         let accel_scratch = ListScratch::new(crate::scratch::cap(), logical.scratch_alignment.max(1));
         // A fresh slot, zeroed when the list starts: what it holds later is this list's.
         let marker_ticket = logical.markers.as_ref().and_then(|m| unsafe { m.begin(list.cmd) });
         Ok(Self {
             logical,
+            queue,
             list: Some(list),
             barriers_emitted: 0,
             build_calls: 0,
@@ -91,8 +94,8 @@ impl VulkanCommandList {
     /// The address of a scratch region for a build of `size` bytes; past the scratch cap, an
     /// acceleration-build barrier first.
     fn scratch_region(&mut self, size: u64) -> Result<u64> {
-        let logical = self.logical.clone();
-        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| logical.take_scratch(n))?;
+        let (logical, queue) = (self.logical.clone(), self.queue);
+        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| logical.take_scratch(queue, n))?;
         let address = chunk.address + offset;
         if barrier {
             self.flush_builds()?;
@@ -125,9 +128,9 @@ impl Drop for VulkanCommandList {
         // Dropped unsubmitted: nothing ran, the pool is reset when reused and the scratch goes
         // back to the device (a submitted list gave it back in `submit`).
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
-        self.logical.give_back_scratch(chunks, 0);
+        self.logical.give_back_scratch(self.queue, chunks, 0);
         if let Some(list) = self.list.take() {
-            self.logical.release_list(list);
+            self.logical.release_list(self.queue, list);
         }
     }
 }
@@ -140,6 +143,8 @@ impl Drop for VulkanCommandList {
 /// in the pool while it lives) and the BLASes each TLAS build hands to its TLAS.
 pub(crate) struct VulkanRecorded {
     logical: Arc<Logical>,
+    /// The physical queue it is submitted on (the list's): `last` is that queue's value.
+    queue: QueueIndex,
     /// `None` only while dropping.
     list: Option<ListPool>,
     keep: Vec<RawBuffer>,
@@ -168,10 +173,10 @@ impl RecordedImpl for VulkanRecorded {
         };
         // The end marker is in the body; the slot is claimed again by every submission.
         let number = match (&logical.markers, self.marker_ticket) {
-            (Some(m), Some(ticket)) => m.claim(ticket, self.list_id, |v| !logical.value_done(v)),
+            (Some(m), Some(ticket)) => m.claim(ticket, self.list_id, |v| !logical.value_done(self.queue, v)),
             _ => 0,
         };
-        let value = match logical.submit_body(list.cmd, if needs_prefix { Some(&mut prefix) } else { None }) {
+        let value = match logical.submit_body(self.queue, list.cmd, if needs_prefix { Some(&mut prefix) } else { None }) {
             Ok(value) => value,
             Err(e) => {
                 if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
@@ -186,14 +191,14 @@ impl RecordedImpl for VulkanRecorded {
         self.last.fetch_max(value, Ordering::AcqRel);
         prefix_result?;
         for v in &self.versions {
-            v.used_until(value);
+            v.used_until(self.queue, value);
         }
         // Under the core's device state lock, in submission order (see `VulkanCommandList::submit`).
         for b in &self.tlas_builds {
             b.clone().apply();
         }
         // The instance uploads stay here: the fence keeps the recorded list, which keeps them.
-        Ok(Arc::new(VulkanFence { logical: logical.clone(), value, keep: Vec::new(), marker: self.marker_ticket.map(|t| (t, number)) }))
+        Ok(Arc::new(VulkanFence { logical: logical.clone(), queue: self.queue, value, keep: Vec::new(), marker: self.marker_ticket.map(|t| (t, number)) }))
     }
 }
 
@@ -202,13 +207,13 @@ impl Drop for VulkanRecorded {
         // Everything goes with the last submission's value (0: never submitted, free at once).
         let last = *self.last.get_mut();
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
-        self.logical.give_back_scratch(chunks, last);
+        self.logical.give_back_scratch(self.queue, chunks, last);
         let keep = std::mem::take(&mut self.keep);
-        if !keep.is_empty() && !self.logical.value_done(last) {
-            self.logical.retire(last, keep);
+        if !keep.is_empty() && !self.logical.value_done(self.queue, last) {
+            self.logical.retire(self.queue, last, keep);
         }
         if let Some(list) = self.list.take() {
-            self.logical.release_body(list, last);
+            self.logical.release_body(self.queue, list, last);
         }
     }
 }
@@ -593,20 +598,20 @@ impl CommandListImpl for VulkanCommandList {
             (Some(m), Some(ticket)) => unsafe { m.end(list.cmd, ticket, self.list_id) },
             _ => 0,
         };
-        let value = match logical.submit_list(list, if needs_prefix { Some(&mut prefix) } else { None }) {
+        let value = match logical.submit_list(self.queue, list, if needs_prefix { Some(&mut prefix) } else { None }) {
             Ok(value) => value,
             Err(e) => {
                 if let (Some(m), Some(ticket)) = (&logical.markers, self.marker_ticket) {
                     m.abandon(ticket, number);
                 }
-                self.logical.give_back_scratch(chunks, crate::scratch::NEVER);
+                self.logical.give_back_scratch(self.queue, chunks, crate::scratch::NEVER);
                 return Err(e);
             }
         };
-        self.logical.give_back_scratch(chunks, value);
+        self.logical.give_back_scratch(self.queue, chunks, value);
         prefix_result?;
         for v in self.versions.drain(..) {
-            v.used_until(value);
+            v.used_until(self.queue, value);
         }
         // `Device::submit` holds the core's device state lock across this call (not only the
         // queue submission above), so hand-offs happen in submission order: the TLASes now reference
@@ -614,7 +619,7 @@ impl CommandListImpl for VulkanCommandList {
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep), marker: self.marker_ticket.map(|t| (t, number)) }))
+        Ok(Arc::new(VulkanFence { logical: self.logical.clone(), queue: self.queue, value, keep: std::mem::take(&mut self.keep), marker: self.marker_ticket.map(|t| (t, number)) }))
     }
 
     /// Spec 2026-12-02-reusable-command-lists §5.3: the recorded command buffer, ended once, with
@@ -637,6 +642,7 @@ impl CommandListImpl for VulkanCommandList {
         }
         Ok(Some(Box::new(VulkanRecorded {
             logical: self.logical.clone(),
+            queue: self.queue,
             list: Some(list),
             keep: std::mem::take(&mut self.keep),
             versions: std::mem::take(&mut self.versions),

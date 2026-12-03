@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::backend::{DeviceImpl, FenceImpl, LostInfo};
+use crate::backend::{DeviceImpl, FenceImpl, LostInfo, QueueIndex};
 use crate::groups::GroupEvent;
 use crate::{Error, Result};
 
@@ -64,7 +64,8 @@ pub(crate) struct Lost {
     pub(crate) breadcrumbs: bool,
     /// Numbers of group events (push, pop, marker) across the device's lists, from 1.
     seq: AtomicU32,
-    /// The last `MAX_IN_FLIGHT` submitted lists, oldest first (with breadcrumbs only). Finished
+    /// The last `MAX_IN_FLIGHT` submitted lists of each physical queue, oldest first (with
+    /// breadcrumbs only; each queue keeps its own order, spec 2026-12-02-async-queues §7). Finished
     /// lists stay: a fence that reads done (dropped, or completed by a reset) does not prove the
     /// list ran (review of Task 7, Important 1).
     table: Mutex<VecDeque<InFlight>>,
@@ -77,6 +78,9 @@ pub(crate) struct Lost {
 /// A submitted list, kept for reports.
 #[derive(Clone)]
 pub(crate) struct InFlight {
+    /// The physical queue it was submitted on.
+    #[allow(dead_code)] // read by the per-queue reports (Task 7)
+    pub queue: QueueIndex,
     pub id: u64,
     /// The submission's number: a recorded list keeps its `id` across its submissions.
     pub submission: u64,
@@ -87,7 +91,7 @@ pub(crate) struct InFlight {
     pub done: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// Lists kept (the oldest go first).
+/// Lists kept per physical queue (the oldest go first).
 const MAX_IN_FLIGHT: usize = 64;
 
 /// The report of `info` against the lists in flight, oldest first (Q11, rewritten after review
@@ -229,7 +233,7 @@ impl Lost {
     /// or not. Keeps only a `Weak` of the fence (review M-11), so nothing stays alive for it: a
     /// dropped fence reads done, and "done" latches (review I-3: after a loss, Vulkan's query
     /// fails and would read "not done" again). Done-ness matters only without reached numbers.
-    pub(crate) fn record(&self, id: u64, submission: u64, label: String, events: impl Into<Arc<[(u32, GroupEvent)]>>, fence: &Arc<dyn FenceImpl>) {
+    pub(crate) fn record(&self, queue: QueueIndex, id: u64, submission: u64, label: String, events: impl Into<Arc<[(u32, GroupEvent)]>>, fence: &Arc<dyn FenceImpl>) {
         if !self.breadcrumbs {
             return;
         }
@@ -247,10 +251,12 @@ impl Lost {
             d
         };
         let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        while t.len() >= MAX_IN_FLIGHT {
-            t.pop_front();
+        // A busy queue does not evict another queue's lists.
+        while t.iter().filter(|l| l.queue == queue).count() >= MAX_IN_FLIGHT {
+            let oldest = t.iter().position(|l| l.queue == queue).unwrap();
+            t.remove(oldest);
         }
-        t.push_back(InFlight { id, submission, label, events, done: Arc::new(done) });
+        t.push_back(InFlight { queue, id, submission, label, events, done: Arc::new(done) });
     }
 
     /// The result of a backend call: a loss it reports becomes sticky, and once the device is
@@ -310,7 +316,7 @@ mod tests {
     /// Submissions 1 and 2 of one recorded list (they share its events), done or not.
     fn repeated(done: [bool; 2]) -> Vec<InFlight> {
         let events: Arc<[(u32, GroupEvent)]> = frame(0).into();
-        (0..2).map(|i| InFlight { id: 7, submission: i as u64 + 1, label: "tick".into(), events: events.clone(), done: Arc::new(move || done[i]) }).collect()
+        (0..2).map(|i| InFlight { queue: 0, id: 7, submission: i as u64 + 1, label: "tick".into(), events: events.clone(), done: Arc::new(move || done[i]) }).collect()
     }
 
     #[test]
@@ -340,7 +346,7 @@ mod tests {
     }
 
     fn list(id: u64, label: &str, done: bool, events: &[(u32, GroupEvent)]) -> InFlight {
-        InFlight { id, submission: id, label: label.into(), events: events.to_vec().into(), done: Arc::new(move || done) }
+        InFlight { queue: 0, id, submission: id, label: label.into(), events: events.to_vec().into(), done: Arc::new(move || done) }
     }
 
     fn frame(base: u32) -> Vec<(u32, GroupEvent)> {
@@ -409,12 +415,12 @@ mod tests {
         // forgets the list.
         let fence: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
         let weak = Arc::downgrade(&fence);
-        lost.record(1, 1, "a".into(), Vec::new(), &fence);
+        lost.record(0, 1, 1, "a".into(), Vec::new(), &fence);
         drop(fence);
         assert!(weak.upgrade().is_none(), "the table keeps no fence alive");
         let flip = Arc::new(FlipFence(AtomicBool::new(false)));
         let flip_dyn: Arc<dyn FenceImpl> = flip.clone();
-        lost.record(2, 2, "b".into(), Vec::new(), &flip_dyn);
+        lost.record(0, 2, 2, "b".into(), Vec::new(), &flip_dyn);
         let t = lost.table.lock().unwrap();
         assert_eq!(t.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2]);
         assert!((t[0].done)(), "a dropped fence reads done");
@@ -431,10 +437,10 @@ mod tests {
         // submitted, then the loss is found with markers reached in the hung list.
         let lost = Lost::detached(true);
         let hung: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
-        lost.record(1, 1, "frame 1".into(), frame(0), &hung);
+        lost.record(0, 1, 1, "frame 1".into(), frame(0), &hung);
         drop(hung);
         let next: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
-        lost.record(2, 2, "frame 2".into(), frame(10), &next);
+        lost.record(0, 2, 2, "frame 2".into(), frame(10), &next);
         let lists: Vec<InFlight> = lost.table.lock().unwrap().iter().cloned().collect();
         let r = assemble(&lists, LostInfo { open_at: vec![3], completed_at: vec![3], ..Default::default() });
         assert_eq!(r.list, "frame 1");
@@ -446,11 +452,26 @@ mod tests {
         let lost = Lost::detached(true);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
         for id in 1..=MAX_IN_FLIGHT as u64 + 1 {
-            lost.record(id, id, format!("list {id}"), Vec::new(), &fence);
+            lost.record(0, id, id, format!("list {id}"), Vec::new(), &fence);
         }
         let t = lost.table.lock().unwrap();
         assert_eq!(t.len(), MAX_IN_FLIGHT);
         assert_eq!((t.front().unwrap().id, t.back().unwrap().id), (2, MAX_IN_FLIGHT as u64 + 1));
+    }
+
+    #[test]
+    fn each_queue_keeps_its_last_lists() {
+        let lost = Lost::detached(true);
+        let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
+        lost.record(1, 1, 1, "compute".into(), Vec::new(), &fence);
+        for id in 2..=MAX_IN_FLIGHT as u64 + 2 {
+            lost.record(0, id, id, format!("list {id}"), Vec::new(), &fence);
+        }
+        // The main queue's oldest went; the compute queue's only list stays.
+        let t = lost.table.lock().unwrap();
+        assert_eq!(t.len(), MAX_IN_FLIGHT + 1);
+        assert_eq!((t[0].queue, t[0].id), (1, 1));
+        assert_eq!((t[1].queue, t[1].id), (0, 3));
     }
 
     #[test]
@@ -470,7 +491,7 @@ mod tests {
     fn without_breadcrumbs_nothing_is_recorded() {
         let lost = Lost::detached(false);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
-        lost.record(1, 1, "a".into(), Vec::new(), &fence);
+        lost.record(0, 1, 1, "a".into(), Vec::new(), &fence);
         assert!(lost.table.lock().unwrap().is_empty());
         assert_eq!(lost.current_report(), None);
     }

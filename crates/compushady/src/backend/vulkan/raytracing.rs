@@ -297,9 +297,11 @@ pub(crate) struct PendingBlases {
 }
 
 impl PendingBlases {
-    /// The list holding the build was submitted.
+    /// The list holding the build was submitted. The BLASes the TLAS referenced before drop
+    /// after the core's device state lock (their `Drop` waits for the GPU).
     pub(crate) fn apply(self) {
-        self.state.lock().unwrap().blases = self.blases;
+        let old = std::mem::replace(&mut self.state.lock().unwrap().blases, self.blases);
+        crate::backend::release_after_lock(old);
     }
 }
 
@@ -540,7 +542,7 @@ impl TlasInstancesImpl for VulkanTlasInstances {
 impl Drop for VulkanTlasInstances {
     fn drop(&mut self) {
         // As the acceleration structures: nothing may still read the instances.
-        self.logical.wait_idle();
+        self.logical.wait_idle_all();
     }
 }
 
@@ -577,7 +579,8 @@ impl ResourceImpl for VulkanAccelerationStructure {
     }
     fn hold_blases(&self, blases: Vec<Arc<dyn ResourceImpl>>) {
         if let Some(t) = &self.tlas {
-            t.lock().unwrap().blases = blases;
+            let old = std::mem::replace(&mut t.lock().unwrap().blases, blases);
+            crate::backend::release_after_lock(old);
         }
     }
     fn set_label(&self, label: &str) {
@@ -588,7 +591,8 @@ impl ResourceImpl for VulkanAccelerationStructure {
 
 impl Drop for VulkanAccelerationStructure {
     fn drop(&mut self) {
-        self.logical.wait_idle();
+        // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
+        self.logical.wait_idle_all();
         if let Some(accel) = &self.logical.accel {
             unsafe { accel.destroy_acceleration_structure(self.handle, None) };
         }

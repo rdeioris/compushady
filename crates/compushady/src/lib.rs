@@ -38,6 +38,7 @@ mod registers;
 mod recorded;
 mod render_pass;
 mod scratch;
+mod stamps;
 pub mod shaders;
 mod timestamps;
 mod tracker;
@@ -77,8 +78,8 @@ pub struct Device {
     /// What the submitted command lists left each resource in (automatic barriers). Locked
     /// across a submission, which orders submissions with their state updates.
     state: Arc<Mutex<DeviceState>>,
-    /// How long waiting for its fences took recently.
-    waits: Arc<fence::WaitStats>,
+    /// How long waiting for its fences took recently, per physical queue.
+    waits: Arc<fence::QueueWaits>,
     /// `format_caps` answers, asked of the backend once per format.
     caps: Arc<Mutex<std::collections::HashMap<Format, FormatCaps>>>,
     /// `limits`, asked of the backend once (every buffer binding checks them).
@@ -894,7 +895,7 @@ impl Resource {
         self.mark_dirty();
         let mut keep: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
         keep.extend(tiles.iter().filter_map(|t| t.heap).map(|(h, _)| Arc::new(h.inner.clone()) as Arc<dyn std::any::Any + Send + Sync>));
-        Ok(Fence::new(fence, keep, &self.device.waits, &self.device.lost))
+        Ok(Fence::new(fence, stamps::MAIN, keep, &self.device.waits, &self.device.lost))
     }
 
     /// `bind_tiles` as a future.

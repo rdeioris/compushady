@@ -138,11 +138,11 @@ impl Device {
                 // execution's builds after the previous one's.
                 body.submit(fixups, full || (has_builds && n > 0))
             },
-            |fence, submission| self.lost.record(r.id, submission, label, r.events.clone(), fence),
+            |fence, submission| self.lost.record(crate::stamps::MAIN, r.id, submission, label, r.events.clone(), fence),
         )?;
         let mut keep = vec![list.inner.clone() as Keep];
         keep.extend(read);
-        Ok(Fence::new(fence, keep, &self.waits, &self.lost))
+        Ok(Fence::new(fence, crate::stamps::MAIN, keep, &self.waits, &self.lost))
     }
 
     /// Submit `list` by recording its operation log again into a one-shot list (spec §5.1),

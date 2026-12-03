@@ -238,9 +238,11 @@ pub(crate) struct PendingBlases {
 
 impl PendingBlases {
     /// The list holding the build was submitted: the TLAS references these BLASes from now on
-    /// (`Device::submit` holds the device state lock, so this runs in submission order).
+    /// (`Device::submit` holds the device state lock, so this runs in submission order). The
+    /// BLASes it referenced before drop after the lock (their `Drop` waits for the GPU).
     pub(crate) fn apply(self) {
-        self.state.lock().unwrap().blases = self.blases;
+        let old = std::mem::replace(&mut self.state.lock().unwrap().blases, self.blases);
+        crate::backend::release_after_lock(old);
     }
 }
 
@@ -472,7 +474,7 @@ impl TlasInstancesImpl for D3d12TlasInstances {
 impl Drop for D3d12TlasInstances {
     fn drop(&mut self) {
         // As the acceleration structures: nothing may still read the descriptors.
-        let _ = self.logical.flush();
+        let _ = self.logical.flush_all();
     }
 }
 
@@ -501,7 +503,8 @@ impl ResourceImpl for D3d12AccelerationStructure {
     }
     fn hold_blases(&self, blases: Vec<Arc<dyn ResourceImpl>>) {
         if let Some(t) = &self.tlas {
-            t.lock().unwrap().blases = blases;
+            let old = std::mem::replace(&mut t.lock().unwrap().blases, blases);
+            crate::backend::release_after_lock(old);
         }
     }
     fn set_label(&self, label: &str) {
@@ -511,6 +514,7 @@ impl ResourceImpl for D3d12AccelerationStructure {
 
 impl Drop for D3d12AccelerationStructure {
     fn drop(&mut self) {
-        let _ = self.logical.flush();
+        // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
+        let _ = self.logical.flush_all();
     }
 }

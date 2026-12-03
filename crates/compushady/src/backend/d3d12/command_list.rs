@@ -52,7 +52,7 @@ use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
 use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, RecordedBindings, RecordedImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, QueueIndex, RecordedBindings, RecordedImpl, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::{ListScratch, PatchSlots};
 use crate::tracker::{Access, State, Sub, subresource};
@@ -153,6 +153,8 @@ struct Segment {
 
 pub(crate) struct D3d12CommandList {
     logical: Arc<Logical>,
+    /// The physical queue the list is for: its allocators, pools and fence values.
+    queue: QueueIndex,
     /// The current segment; `None` once submitted.
     list: Option<ListPair>,
     /// Earlier segments, in order.
@@ -203,10 +205,11 @@ pub(crate) struct D3d12CommandList {
 unsafe impl Send for D3d12CommandList {}
 
 impl D3d12CommandList {
-    pub fn new(logical: Arc<Logical>) -> Result<Self> {
-        let list = logical.begin_list()?;
+    pub fn new(logical: Arc<Logical>, queue: QueueIndex) -> Result<Self> {
+        let list = logical.begin_list(queue)?;
         Ok(Self {
             logical,
+            queue,
             list: Some(list),
             done: Vec::new(),
             content: false,
@@ -247,8 +250,8 @@ impl D3d12CommandList {
     /// The GPU address of a scratch region for a build of `size` bytes; a UAV barrier first when
     /// the region was used earlier in the list (past the scratch cap).
     fn scratch_region(&mut self, size: u64) -> Result<u64> {
-        let logical = self.logical.clone();
-        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| logical.take_scratch(n))?;
+        let (logical, queue) = (self.logical.clone(), self.queue);
+        let (chunk, offset, barrier) = self.accel_scratch.region(size, |n| logical.take_scratch(queue, n))?;
         let address = unsafe { chunk.GetGPUVirtualAddress() } + offset;
         if barrier {
             let list = self.list()?;
@@ -261,8 +264,8 @@ impl D3d12CommandList {
 
     /// The next patch slot: its chunk's index, the chunk and the byte offset.
     fn patch_slot(&mut self) -> Result<(usize, ID3D12Resource, u64)> {
-        let logical = self.logical.clone();
-        let (i, chunk, offset) = self.patches.next(|n| logical.take_patch(n))?;
+        let (logical, queue) = (self.logical.clone(), self.queue);
+        let (i, chunk, offset) = self.patches.next(|n| logical.take_patch(queue, n))?;
         let chunk = chunk.clone();
         if self.patch_indirect.len() <= i {
             self.patch_indirect.resize(i + 1, false);
@@ -297,7 +300,7 @@ impl D3d12CommandList {
 
     /// Close the current segment and start another.
     fn split(&mut self) -> Result<()> {
-        let next = self.logical.begin_list()?;
+        let next = self.logical.begin_list(self.queue)?;
         if let Some(label) = &self.label {
             set_name(&next.1, label);
         }
@@ -327,7 +330,7 @@ impl D3d12CommandList {
         let mut segments = std::mem::take(&mut self.done);
         if !self.content && !segments.is_empty() && self.decaying.is_empty() {
             // Nothing after the last heap or bindless operation.
-            self.logical.release_list(list);
+            self.logical.release_list(self.queue, list);
         } else {
             segments.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         }
@@ -338,11 +341,12 @@ impl D3d12CommandList {
         }
         if let Err(e) = closed {
             for segment in segments {
-                self.logical.release_after(segment.list, 0);
+                self.logical.release_after(self.queue, segment.list, 0);
             }
             return Err(super::hr("unable to close Command List")(e));
         }
         Ok(NativeCopy {
+            queue: self.queue,
             segments,
             versions: std::mem::take(&mut self.versions),
             keep: std::mem::take(&mut self.keep),
@@ -643,18 +647,18 @@ impl Drop for D3d12CommandList {
         // Dropped unsubmitted: nothing ran, the lists and the scratch go back to the pools (a
         // submitted list gave its scratch back in `submit`).
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
-        self.logical.give_back_scratch(chunks, 0);
+        self.logical.give_back_scratch(self.queue, chunks, 0);
         let patches = std::mem::replace(&mut self.patches, PatchSlots::new(RAYS_DESC_BYTES)).into_chunks();
-        self.logical.give_back_patches(patches, 0);
+        self.logical.give_back_patches(self.queue, patches, 0);
         if let Some(list) = self.list.take() {
             // Groups left open (the core refused the submit): closed before the list is reused.
             for _ in &self.groups {
                 unsafe { list.1.EndEvent() };
             }
-            self.logical.release_list(list);
+            self.logical.release_list(self.queue, list);
         }
         for segment in self.done.drain(..) {
-            self.logical.release_list(segment.list);
+            self.logical.release_list(self.queue, segment.list);
         }
     }
 }
@@ -664,6 +668,8 @@ impl Drop for D3d12CommandList {
 /// pairs, scratch and patch chunks never go back to the pools while it lives: they are given
 /// back on drop with the value of its last execution, as its kept buffers are.
 struct NativeCopy {
+    /// The physical queue it executes on (the list's): `last` is that queue's fence value.
+    queue: QueueIndex,
     segments: Vec<Segment>,
     /// Binding versions, stamped with each execution's value. Both copies record from the same
     /// snapshots, so they hold the same versions.
@@ -695,27 +701,26 @@ unsafe impl Sync for D3d12Recorded {}
 
 impl RecordedImpl for D3d12Recorded {
     fn ready(&self) -> bool {
-        let done = self.logical.completed_value();
-        self.copies.iter().any(|c| c.last.load(Ordering::Acquire) <= done)
+        self.copies.iter().any(|c| c.last.load(Ordering::Acquire) <= self.logical.completed(c.queue))
     }
 
     fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
         // The copy whose last execution completed, the older one if both did.
         let copy = self.copies.iter().min_by_key(|c| c.last.load(Ordering::Acquire)).ok_or_else(|| Error::Backend("a recorded list without native copies".into()))?;
         let last = copy.last.load(Ordering::Acquire);
-        if !self.logical.value_done(last) {
+        if !self.logical.value_done(copy.queue, last) {
             // `ready` found a copy free, but another thread's submission took it since: the
             // older one completes first.
-            self.logical.wait_for(last)?;
+            self.logical.wait_for(copy.queue, last)?;
         }
         let prefixes = segment_prefixes(fixups, full, copy.segments.iter().map(|s| &s.decaying));
         let segments = prefixes.into_iter().zip(copy.segments.iter().map(|s| s.list.1.clone())).collect();
         let mut executed = 0;
-        let submitted = self.logical.execute_kept(segments, self.label.as_deref(), &mut executed);
+        let submitted = self.logical.execute_kept(copy.queue, segments, self.label.as_deref(), &mut executed);
         // Stamped even if the signal failed after executing: the GPU may read them.
         if executed != 0 {
             for v in &copy.versions {
-                v.used_until(executed);
+                v.used_until(copy.queue, executed);
             }
             copy.last.store(executed, Ordering::Release);
         }
@@ -724,20 +729,20 @@ impl RecordedImpl for D3d12Recorded {
         for b in &copy.tlas_builds {
             b.clone().apply();
         }
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value, keep: Vec::new() }))
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), queue: copy.queue, value, keep: Vec::new() }))
     }
 }
 
 impl Drop for D3d12Recorded {
     fn drop(&mut self) {
         for copy in self.copies.drain(..) {
-            let last = copy.last.into_inner();
+            let (queue, last) = (copy.queue, copy.last.into_inner());
             for segment in copy.segments {
-                self.logical.release_after(segment.list, last);
+                self.logical.release_after(queue, segment.list, last);
             }
-            self.logical.give_back_scratch(copy.accel_scratch.into_chunks(), last);
-            self.logical.give_back_patches(copy.patches.into_chunks(), last);
-            self.logical.defer(last, copy.keep);
+            self.logical.give_back_scratch(queue, copy.accel_scratch.into_chunks(), last);
+            self.logical.give_back_patches(queue, copy.patches.into_chunks(), last);
+            self.logical.defer(crate::stamps::single(queue, last), copy.keep);
         }
     }
 }
@@ -1147,17 +1152,17 @@ impl CommandListImpl for D3d12CommandList {
         for (i, (segment, prefix)) in segments.into_iter().zip(prefixes).enumerate() {
             if i == count - 1 && last_empty && prefix.is_empty() {
                 // Nothing after the last heap or bindless operation.
-                self.logical.release_list(segment.list);
+                self.logical.release_list(self.queue, segment.list);
                 continue;
             }
             batches.push((prefix, segment.list));
         }
         let mut executed = 0;
-        let submitted = self.logical.submit_segments(batches, self.label.as_deref(), &mut executed);
+        let submitted = self.logical.submit_segments(self.queue, batches, self.label.as_deref(), &mut executed);
         // Stamped even if the signal failed after executing: the GPU may read the tables.
         if executed != 0 {
             for v in self.versions.drain(..) {
-                v.used_until(executed);
+                v.used_until(self.queue, executed);
             }
         }
         // The scratch leaves the list here: free once the fence reaches the submission's value;
@@ -1168,19 +1173,19 @@ impl CommandListImpl for D3d12CommandList {
         let value = match submitted {
             Ok(value) => value,
             Err(e) => {
-                self.logical.give_back_scratch(chunks, executed);
-                self.logical.give_back_patches(patches, executed);
+                self.logical.give_back_scratch(self.queue, chunks, executed);
+                self.logical.give_back_patches(self.queue, patches, executed);
                 return Err(e);
             }
         };
-        self.logical.give_back_scratch(chunks, value);
-        self.logical.give_back_patches(patches, value);
+        self.logical.give_back_scratch(self.queue, chunks, value);
+        self.logical.give_back_patches(self.queue, patches, value);
         // `Device::submit` holds the core's device state lock across this call, so hand-offs
         // happen in submission order: the TLASes now reference these BLASes.
         for b in self.tlas_builds.drain(..) {
             b.apply();
         }
-        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), value, keep: std::mem::take(&mut self.keep) }))
+        Ok(Arc::new(D3d12Fence { logical: self.logical.clone(), queue: self.queue, value, keep: std::mem::take(&mut self.keep) }))
     }
 
     fn finish(mut self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {

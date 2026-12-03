@@ -596,11 +596,17 @@ impl CommandListImpl for MetalCommandList {
         let keep = std::mem::take(&mut self.keep);
         let samples = std::sync::Mutex::new(self.samples.take_chunks());
         let pool = Arc::downgrade(&self.gpu);
+        // The list's number, taken at its commit: the queue completed it with this handler.
+        let number = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let completed = number.clone();
         let release = move || {
             let _ = &keep;
             let samples = std::mem::take(&mut *samples.lock().unwrap());
-            if let (false, Some(g)) = (samples.is_empty(), pool.upgrade()) {
-                g.sample_pool.lock().unwrap().give_back(samples);
+            if let Some(g) = pool.upgrade() {
+                g.completed.fetch_max(completed.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::AcqRel);
+                if !samples.is_empty() {
+                    g.sample_pool.lock().unwrap().give_back(samples);
+                }
             }
         };
         // The numbers of the list's encoders, for a failure's report (the trailing command
@@ -622,13 +628,16 @@ impl CommandListImpl for MetalCommandList {
             let after = trailing.as_ref().map(|(cb, _)| Committed { cb: cb.clone(), seqs: no_seqs(), list_id, trailing: true });
             self.gpu.note_committed(std::iter::once(main).chain(after));
         }
-        {
+        let value = {
             let _guard = self.gpu.lock.lock().unwrap();
+            let value = self.gpu.submitted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            number.store(value, std::sync::atomic::Ordering::Release);
             self.cb.commit();
             if let Some((cb, _)) = &trailing {
                 cb.commit();
             }
-        }
+            value
+        };
         // A commit does not fail part-way: the scratch is free once this command buffer completes.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         self.gpu.give_back_scratch(chunks, Some(self.cb.clone()));
@@ -643,8 +652,8 @@ impl CommandListImpl for MetalCommandList {
         // The list is done when its trailing command buffer is; its own reports its loss.
         let gpu = self.gpu.clone();
         Ok(Arc::new(match trailing {
-            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()), seqs, list_id, gpu },
-            None => MetalFence { cb: self.cb.clone(), first: None, seqs, list_id, gpu },
+            Some((cb, _)) => MetalFence { cb, first: Some(self.cb.clone()), seqs, list_id, value, gpu },
+            None => MetalFence { cb: self.cb.clone(), first: None, seqs, list_id, value, gpu },
         }))
     }
 

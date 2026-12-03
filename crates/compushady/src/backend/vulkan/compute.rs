@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::vk;
@@ -9,7 +8,8 @@ use ash::vk;
 use super::raytracing::VulkanAccelerationStructure;
 use super::resource::{Kind, VulkanResource, aspect};
 use super::{Logical, vkerr};
-use crate::backend::{ComputeDescImpl, ComputeImpl, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{ComputeDescImpl, ComputeImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl, ResourceImpl, SamplerImpl};
+use crate::stamps::{Stamp, Stamps};
 use crate::types::*;
 use crate::types::SPIRV_RESOURCE_HEAP_BINDING;
 use crate::{Error, Result};
@@ -288,10 +288,11 @@ pub(crate) struct SetPool {
 struct SetPoolState {
     /// Pools and how many sets each can still allocate.
     pools: Vec<(vk::DescriptorPool, u32)>,
-    /// Released sets, reusable once the GPU reached their timeline value.
-    free: Vec<(vk::DescriptorSet, u64)>,
-    /// Highest timeline value of a released set (the pools outlive the work using them).
-    last_use: u64,
+    /// Released sets, reusable once every queue reached their timeline values.
+    free: Vec<(vk::DescriptorSet, Stamp)>,
+    /// Highest timeline value per queue of a released set (the pools outlive the work using
+    /// them).
+    last_use: Stamp,
 }
 
 impl SetPool {
@@ -315,7 +316,7 @@ impl SetPool {
     /// next ones 16).
     fn acquire(&self) -> Result<vk::DescriptorSet> {
         let mut state = self.state.lock().unwrap();
-        if let Some(i) = state.free.iter().position(|(_, v)| self.logical.value_done(*v)) {
+        if let Some(i) = state.free.iter().position(|(_, stamp)| self.logical.stamp_done(stamp)) {
             return Ok(state.free.swap_remove(i).0);
         }
         if state.pools.last().is_none_or(|(_, left)| *left == 0) {
@@ -331,17 +332,20 @@ impl SetPool {
         Ok(set)
     }
 
-    fn release(&self, set: vk::DescriptorSet, last_use: u64) {
+    fn release(&self, set: vk::DescriptorSet, last_use: Stamp) {
         let mut state = self.state.lock().unwrap();
         state.free.push((set, last_use));
-        state.last_use = state.last_use.max(last_use);
+        for (max, value) in state.last_use.iter_mut().zip(last_use) {
+            *max = (*max).max(value);
+        }
     }
 }
 
 impl Drop for SetPool {
     fn drop(&mut self) {
         let state = std::mem::take(&mut *self.state.lock().unwrap());
-        let _ = self.logical.wait_value(state.last_use);
+        // Its stamp on every queue.
+        let _ = self.logical.wait_stamp(&state.last_use);
         unsafe {
             for (pool, _) in state.pools {
                 self.logical.device.destroy_descriptor_pool(pool, None);
@@ -380,21 +384,21 @@ pub(crate) struct VulkanBindingVersion {
     pub set: vk::DescriptorSet,
     /// `None` for pipelines reading an application descriptor heap (its set is the heap's).
     pool: Option<Arc<SetPool>>,
-    /// Timeline value of the last submitted work using the set.
-    last_use: AtomicU64,
+    /// Timeline values (per queue) of the last submitted work using the set.
+    last_use: Stamps,
 }
 
 impl VulkanBindingVersion {
-    /// Submitted work reading the set completes at timeline value `value`.
-    pub fn used_until(&self, value: u64) {
-        self.last_use.fetch_max(value, Ordering::AcqRel);
+    /// Work submitted on queue `queue` reading the set completes at its timeline value `value`.
+    pub fn used_until(&self, queue: QueueIndex, value: u64) {
+        self.last_use.stamp(queue, value);
     }
 }
 
 impl Drop for VulkanBindingVersion {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
-            pool.release(self.set, *self.last_use.get_mut());
+            pool.release(self.set, self.last_use.get_mut());
         }
     }
 }
@@ -922,12 +926,12 @@ impl VulkanCompute {
             Some(h) => {
                 unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
                 let h = h.as_any().downcast_ref::<super::heap::VulkanDescriptorHeap>().ok_or_else(|| Error::Value("Expected a vulkan DescriptorHeap".into()))?;
-                (None, VulkanBindingVersion { set: h.set, pool: None, last_use: AtomicU64::new(0) }, [h.layout])
+                (None, VulkanBindingVersion { set: h.set, pool: None, last_use: Stamps::default() }, [h.layout])
             }
             None => {
                 let pool = Arc::new(SetPool::new(logical.clone(), set_layout, pool_sizes, desc.bindless > 0));
                 let set = pool.acquire()?;
-                (Some(pool.clone()), VulkanBindingVersion { set, pool: Some(pool), last_use: AtomicU64::new(0) }, [set_layout])
+                (Some(pool.clone()), VulkanBindingVersion { set, pool: Some(pool), last_use: Stamps::default() }, [set_layout])
             }
         };
         let ranges = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: desc.push_size }];
@@ -997,7 +1001,7 @@ impl VulkanCompute {
     /// used by work in flight, a copy of it becomes the current one (copy on write).
     fn writable(&self) -> Result<MutexGuard<'_, Bindings>> {
         let mut b = self.bindings.lock().unwrap();
-        let busy = Arc::strong_count(&b.current) > 1 || !self.logical.value_done(b.current.last_use.load(Ordering::Acquire));
+        let busy = Arc::strong_count(&b.current) > 1 || !b.current.last_use.done(|q| self.logical.completed(q));
         if busy {
             let pool = self.sets.as_ref().ok_or_else(|| Error::Value("a pipeline reading a descriptor heap has no bindings to change".into()))?;
             let set = pool.acquire()?;
@@ -1018,7 +1022,7 @@ impl VulkanCompute {
             if !copies.is_empty() {
                 unsafe { self.logical.device.update_descriptor_sets(&[], &copies) };
             }
-            b.current = Arc::new(VulkanBindingVersion { set, pool: Some(pool.clone()), last_use: AtomicU64::new(0) });
+            b.current = Arc::new(VulkanBindingVersion { set, pool: Some(pool.clone()), last_use: Stamps::default() });
         }
         Ok(b)
     }
@@ -1378,7 +1382,8 @@ impl Drop for VulkanCompute {
     fn drop(&mut self) {
         let d = &self.logical.device;
         unsafe {
-            self.logical.wait_idle();
+            // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
+            self.logical.wait_idle_all();
             d.destroy_pipeline(self.pipeline, None);
             d.destroy_pipeline_layout(self.layout, None);
             for m in &self.modules {

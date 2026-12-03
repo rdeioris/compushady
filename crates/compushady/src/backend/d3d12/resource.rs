@@ -723,7 +723,7 @@ impl ResourceImpl for D3d12Resource {
                 );
             }
         })?;
-        Ok(Arc::new(super::D3d12Fence { logical: self.logical.clone(), value, keep: Vec::new() }))
+        Ok(Arc::new(super::D3d12Fence { logical: self.logical.clone(), queue: crate::stamps::MAIN, value, keep: Vec::new() }))
     }
 }
 
@@ -832,7 +832,7 @@ impl D3d12Resource {
         let flags = if heap_ref.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
         let counts = 1u32;
         unsafe {
-            self.logical.queue.UpdateTileMappings(
+            self.logical.main().queue.UpdateTileMappings(
                 &self.resource,
                 1,
                 Some(&coordinate),
@@ -845,6 +845,8 @@ impl D3d12Resource {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
-        self.logical.flush()
+        // The mapping runs on the main queue, and work on any queue may use the tile (spec
+        // 2026-12-02-async-queues §4.4).
+        self.logical.flush_all()
     }
 }

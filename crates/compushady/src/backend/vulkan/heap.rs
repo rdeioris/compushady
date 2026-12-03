@@ -102,7 +102,8 @@ impl Drop for VulkanDescriptorHeap {
     fn drop(&mut self) {
         let d = &self.logical.device;
         unsafe {
-            self.logical.wait_idle();
+            // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
+            self.logical.wait_idle_all();
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_descriptor_set_layout(self.layout, None);
         }

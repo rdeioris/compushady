@@ -23,7 +23,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::backend::{DescriptorHeapImpl, FenceImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{DescriptorHeapImpl, FenceImpl, QueueIndex, ResourceImpl, SamplerImpl};
+use crate::stamps::QUEUES;
 use crate::{BindingClass, Device, Error, Resource, Result, Sampler};
 
 /// Sizes of a [`DescriptorHeap`].
@@ -47,18 +48,26 @@ enum Held {
     Sampler(Arc<dyn SamplerImpl>),
 }
 
+/// The last work submitted with a pipeline using a heap, per physical queue (each covers every
+/// earlier submission on its queue).
+type Last = [Option<Arc<dyn FenceImpl>>; QUEUES];
+
+fn all_done(last: &Last) -> bool {
+    last.iter().flatten().all(|f| f.is_done())
+}
+
 #[derive(Default)]
 struct Slots {
     next: u32,
     free: Vec<u32>,
     /// Removed indices, reusable once their fence has completed.
-    pending: Vec<(u32, Option<Arc<dyn FenceImpl>>, Held)>,
+    pending: Vec<(u32, Last, Held)>,
     held: HashMap<u32, Held>,
 }
 
 impl Slots {
     fn reclaim(&mut self) {
-        let (done, still): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|(_, f, _)| f.as_ref().is_none_or(|f| f.is_done()));
+        let (done, still): (Vec<_>, Vec<_>) = self.pending.drain(..).partition(|(_, last, _)| all_done(last));
         self.pending = still;
         // dropping `Held` here releases the resources
         self.free.extend(done.into_iter().map(|(i, _, _)| i));
@@ -81,8 +90,8 @@ impl Slots {
 struct State {
     resources: Slots,
     samplers: Slots,
-    /// The last work submitted with a pipeline using this heap (it covers every earlier one).
-    last: Option<Arc<dyn FenceImpl>>,
+    /// The last work submitted with a pipeline using this heap, per physical queue.
+    last: Last,
 }
 
 /// An application-owned descriptor heap shared by pipelines (see the module docs).
@@ -159,10 +168,12 @@ impl DescriptorHeap {
     /// Wait for the GPU work submitted so far with this heap (before an in-place overwrite).
     fn quiesce(&self) -> Result<()> {
         let last = self.state.lock().unwrap().last.clone();
-        match last {
-            Some(f) if !f.is_done() => self.lost.observe(f.wait()),
-            _ => Ok(()),
+        for f in last.iter().flatten() {
+            if !f.is_done() {
+                self.lost.observe(f.wait())?;
+            }
         }
+        Ok(())
     }
 
     fn set(&self, index: u32, class: BindingClass, r: &Resource) -> Result<()> {
@@ -227,9 +238,10 @@ impl DescriptorHeap {
         (state.resources.held.len(), state.samplers.held.len())
     }
 
-    /// Record work submitted with a pipeline using this heap.
-    pub(crate) fn track(&self, fence: &Arc<dyn FenceImpl>) {
-        self.state.lock().unwrap().last = Some(fence.clone());
+    /// Record work submitted on physical queue `queue` with a pipeline using this heap. Called
+    /// under the device state lock, so fences are stored in submission order.
+    pub(crate) fn track(&self, queue: QueueIndex, fence: &Arc<dyn FenceImpl>) {
+        self.state.lock().unwrap().last[queue] = Some(fence.clone());
     }
 }
 
