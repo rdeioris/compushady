@@ -119,9 +119,13 @@ export class Device {
   debugMessages() {
     return this.handle.debugMessages();
   }
-  /** A new, empty `CommandList`. */
-  createCommandList() {
-    return new CommandList(this);
+  /** A new, empty `CommandList`; `{ reusable: true }` makes one that `finish()` closes for reuse. */
+  createCommandList(options = undefined) {
+    return new CommandList({ ...options, device: this });
+  }
+  /** Whether `new CommandList({ reusable: true })` works on this device. */
+  get hasReusableLists() {
+    return this.handle.hasReusableLists;
   }
   /** `count` timestamp slots for `CommandList.writeTimestamp` (throws Unsupported without `hasTimestamps`). */
   createTimestamps(count) {
@@ -582,11 +586,16 @@ function stencilOp(stencil) {
  * bound to when it is recorded (a later `bindUav` only affects later commands). The list cannot
  * be used after `submit`. There is no ray tracing on WebGPU, so no `buildTlas`, `dispatchRays` or
  * `dispatchRaysIndirect`.
+ *
+ * `new CommandList({ reusable: true })` makes a list that `finish()` closes for reuse: the
+ * returned `RecordedList` is submitted as often as needed.
  */
 export class CommandList {
-  constructor(device = undefined) {
+  /** `options`: a `Device`, or `{ device, reusable }`. */
+  constructor(options = undefined) {
+    const { device, reusable = false } = options instanceof Device ? { device: options } : (options || {});
     this.device = device || getCurrentDevice();
-    this.handle = this.device.handle.createCommandList();
+    this.handle = reusable ? this.device.handle.createReusableCommandList() : this.device.handle.createCommandList();
   }
   dispatch(compute, x, y, z, push = undefined) {
     this.handle.dispatch(compute.handle, x, y, z, bytes(push));
@@ -690,6 +699,31 @@ export class CommandList {
     this.handle.setLabel(label);
   }
   /** Submit the list; resolves when its work is done. The list cannot be used afterwards. */
+  async submit() {
+    await new Fence(this.handle.submit()).wait();
+  }
+  /** Close a `reusable` list for reuse: returns a `RecordedList`. Throws for a list that is not
+   * reusable, or with a render pass or a debug group open. The list cannot be used afterwards,
+   * whether this succeeds or not. */
+  finish() {
+    return new RecordedList(this.device, this.handle.finish());
+  }
+}
+
+/**
+ * A list recorded once (`new CommandList({ reusable: true })`, then `finish()`) and submitted as
+ * often as needed. Each submission runs the commands as recorded: push constants, copy regions and
+ * the pipelines' bindings are those of the recording; what changes between submissions goes
+ * through the contents of buffers and textures. Browsers run on wgpu, so each submission records
+ * the list again from its log: the saving is the application's own recording.
+ */
+export class RecordedList {
+  constructor(device, handle) {
+    this.device = device;
+    this.handle = handle;
+  }
+  /** Submit the list once more; resolves when this submission's work is done. The submission is
+   * queued before this returns, so several can be in flight. */
   async submit() {
     await new Fence(this.handle.submit()).wait();
   }

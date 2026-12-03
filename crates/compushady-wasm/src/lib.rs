@@ -151,6 +151,17 @@ impl Device {
         Ok(CommandList { inner: Some(self.inner.create_command_list().map_err(js_err)?), device: self.inner.clone() })
     }
 
+    /// A new, empty command list that `CommandList.finish` can close for reuse.
+    #[wasm_bindgen(js_name = createReusableCommandList)]
+    pub fn create_reusable_command_list(&self) -> Result<CommandList, JsValue> {
+        Ok(CommandList { inner: Some(self.inner.create_reusable_command_list().map_err(js_err)?), device: self.inner.clone() })
+    }
+
+    #[wasm_bindgen(getter, js_name = hasReusableLists)]
+    pub fn has_reusable_lists(&self) -> bool {
+        self.inner.capabilities().reusable_lists
+    }
+
     #[wasm_bindgen(js_name = createBuffer)]
     pub fn create_buffer(&self, size: f64, heap_type: u32, stride: u32, format: u32) -> Result<Resource, JsValue> {
         let heap_type = cs::HeapType::from_u32(heap_type).ok_or_else(|| js_error("invalid heap type"))?;
@@ -811,7 +822,7 @@ fn rgba(c: &[f32]) -> [f32; 4] {
     [v(0), v(1), v(2), v(3)]
 }
 
-/// Many operations recorded, then submitted as one unit. Holds `None` once submitted.
+/// Many operations recorded, then submitted as one unit. Holds `None` once submitted or finished.
 #[wasm_bindgen]
 pub struct CommandList {
     inner: Option<cs::CommandList>,
@@ -820,7 +831,7 @@ pub struct CommandList {
 
 impl CommandList {
     fn list(&mut self) -> Result<&mut cs::CommandList, JsValue> {
-        self.inner.as_mut().ok_or_else(|| js_error("the command list was already submitted"))
+        self.inner.as_mut().ok_or_else(|| js_error("the command list was already submitted or finished"))
     }
 }
 
@@ -944,8 +955,33 @@ impl CommandList {
 
     /// Submit the list (it cannot be used afterwards); the fence completes with its work.
     pub fn submit(&mut self) -> Result<Fence, JsValue> {
-        let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted"))?;
+        let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
         let inner = self.device.submit(list).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
+
+    /// Close a list from `Device.createReusableCommandList` for reuse (it cannot be used
+    /// afterwards, whether this succeeds or not).
+    pub fn finish(&mut self) -> Result<RecordedList, JsValue> {
+        let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
+        let inner = list.finish().map_err(js_err)?;
+        Ok(RecordedList { inner, device: self.device.clone() })
+    }
+}
+
+/// A command list closed for reuse: each `submit` records it again from its log (browsers run
+/// on wgpu, whose command buffers run once).
+#[wasm_bindgen]
+pub struct RecordedList {
+    inner: cs::RecordedList,
+    device: cs::Device,
+}
+
+#[wasm_bindgen]
+impl RecordedList {
+    /// Submit the list once more; the fence completes with this submission's work.
+    pub fn submit(&self) -> Result<Fence, JsValue> {
+        let inner = self.device.submit_recorded(&self.inner).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
 }

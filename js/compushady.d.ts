@@ -116,7 +116,10 @@ export declare class Device {
   /** WebGPU validation errors collected since the last call. */
   debugMessages(): string[];
   /** A new, empty command list. */
-  createCommandList(): CommandList;
+  /** `{ reusable: true }`: a list that `finish()` closes for reuse. */
+  createCommandList(options?: { reusable?: boolean }): CommandList;
+  /** Whether reusable command lists work on this device. */
+  readonly hasReusableLists: boolean;
   /** `count` timestamp slots for `CommandList.writeTimestamp`; throws Unsupported without `hasTimestamps` (browsers have none inside encoders). */
   createTimestamps(count: number): Timestamps;
   /** Nanoseconds per tick of resolved timestamps (0 without timestamps). */
@@ -355,10 +358,11 @@ export interface DrawIndexedOptions {
 /**
  * Many operations recorded, then submitted as one unit; compushady inserts the barriers between
  * them. Each command uses the resources its pipeline is bound to when it is recorded. The list
- * cannot be used after `submit`. No ray tracing on WebGPU.
+ * cannot be used after `submit`. No ray tracing on WebGPU. A `reusable` list can instead be
+ * closed with `finish()`, which returns a `RecordedList`.
  */
 export declare class CommandList {
-  constructor(device?: Device);
+  constructor(options?: Device | { device?: Device; reusable?: boolean });
   readonly device: Device;
   dispatch(compute: Compute, x: number, y: number, z: number, push?: BytesLike): void;
   dispatchIndirect(compute: Compute, indirectBuffer: Buffer, offset?: number, push?: BytesLike): void;
@@ -392,6 +396,19 @@ export declare class CommandList {
   marker(name: string): void;
   setLabel(label: string): void;
   /** Submit the list; resolves when its work is done. */
+  submit(): Promise<void>;
+  /** Close a `reusable` list for reuse (the list cannot be used afterwards). */
+  finish(): RecordedList;
+}
+
+/**
+ * A list recorded once and submitted as often as needed. Each submission runs the commands as
+ * recorded (push constants, copy regions, bindings); per-submission data goes through buffer and
+ * texture contents. Browsers record the list again from its log at each submission.
+ */
+export declare class RecordedList {
+  readonly device: Device;
+  /** Submit once more; resolves when this submission's work is done (queued before it returns). */
   submit(): Promise<void>;
 }
 

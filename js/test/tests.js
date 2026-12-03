@@ -818,6 +818,73 @@ test('a lost device with breadcrumbs carries a report', async () => {
   assert(r.faultAddress === null && r.faultResources.length === 0 && r.details === '', JSON.stringify(r));
 });
 
+const COUNT_WGSL = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main() { data[0] = data[0] + 1u; }`;
+
+// Spec 2026-12-02 §8 tests 1, 2 and 4 for JS: browsers run on wgpu, so recorded lists replay.
+test('reusable lists: a counter runs once per submit', async () => {
+  assert(cs.getCurrentDevice().hasReusableLists, 'wgpu has reusable lists (replayed)');
+  const data = gpuU32([0]);
+  const count = new cs.Compute(cs.wgsl.compile(COUNT_WGSL), { uav: [data] });
+  const list = new cs.CommandList({ reusable: true });
+  list.dispatch(count, 1, 1, 1);
+  const recorded = list.finish();
+  assert(recorded instanceof cs.RecordedList, 'finish returns a RecordedList');
+  // Each submit is queued before it returns: five in flight, then one wait.
+  await Promise.all(Array.from({ length: 5 }, () => recorded.submit()));
+  assertEqual(await readU32(data), [5]);
+  await assertRejects(() => list.submit(), /already submitted or finished/);
+  // The device's factory takes the option too.
+  const again = cs.getCurrentDevice().createCommandList({ reusable: true });
+  again.dispatch(count, 1, 1, 1);
+  await again.finish().submit();
+  assertEqual(await readU32(data), [6]);
+});
+
+test('reusable lists: an upload between submits', async () => {
+  const up = new cs.Buffer(256, cs.HEAP_UPLOAD);
+  const src = gpuU32(new Array(64).fill(0));
+  const dst = gpuU32(new Array(64).fill(0));
+  const list = new cs.CommandList({ reusable: true });
+  list.copy(up, src);
+  list.dispatch(new cs.Compute(cs.wgsl.compile(DOUBLE_WGSL), { srv: [src], uav: [dst] }), 1, 1, 1);
+  const recorded = list.finish();
+  for (const k of [1, 2, 3]) {
+    const values = Array.from({ length: 64 }, (_, i) => k * 100 + i);
+    up.upload(new Uint32Array(values));
+    await recorded.submit();
+    assertEqual(await readU32(dst), values.map((v) => v * 2 + 1), `submit ${k}`);
+  }
+});
+
+test('reusable lists: a rebind after finish does not reach the recorded list', async () => {
+  const a = gpuU32([0]);
+  const b = gpuU32([0]);
+  const count = new cs.Compute(cs.wgsl.compile(COUNT_WGSL), { uav: [a] });
+  const list = new cs.CommandList({ reusable: true });
+  list.dispatch(count, 1, 1, 1);
+  const recorded = list.finish();
+  count.bindUav(0, b);
+  await recorded.submit();
+  assertEqual(await readU32(a), [1], 'the recorded buffer');
+  assertEqual(await readU32(b), [0], 'the rebound buffer');
+});
+
+test('reusable lists: finish errors', async () => {
+  const plain = new cs.CommandList();
+  await assertRejects(() => plain.finish(), /create_reusable_command_list/);
+  await assertRejects(() => plain.submit(), /already submitted or finished/);
+  const open = new cs.CommandList({ reusable: true });
+  open.pushGroup('open');
+  await assertRejects(() => open.finish(), /debug group/);
+  // A reusable list submits once like any list.
+  const once = new cs.CommandList({ reusable: true });
+  await once.submit();
+  await assertRejects(() => once.finish(), /already submitted or finished/);
+});
+
 export async function run(log) {
   const started = performance.now();
   await cs.init();
