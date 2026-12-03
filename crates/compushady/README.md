@@ -308,8 +308,13 @@ for n in 0u64.. {
   from instances and then updated from a slice, or the other way round, is refused. Every BLAS
   the instances reference must have been built by this list (earlier in it) or by a list
   submitted before.
-* `write` is `Error::Value` while a submitted build that reads the instances has not completed.
-  `write` keeps the BLASes it references alive until the next `write`.
+* `write` is `Error::Value` while a submission that reads the instances (a build) or writes them
+  (`write_tlas_transforms`, below) has not completed. `write` keeps the BLASes it references
+  alive until the next `write`.
+* `write_range(first, &[TlasInstance])` replaces instances `first..first + len` and keeps the
+  others, with `write`'s checks; `first` must be at most the count written so far, and the count
+  grows to `first + len` if that is more. It writes only the range's native descriptors: moving 2
+  of 80 instances takes 0.001–0.0015 ms against `write`'s 0.003–0.010 ms on the machines below.
 * On D3D12 and Vulkan the GPU reads the instances, so the tracker cannot see which BLASes a build
   from instances reads. Such a build is fenced like a heap operation (a full barrier before it,
   the list's states unknown after it, so the next command gets a full barrier too), and every
@@ -370,10 +375,132 @@ recording.
 
 The C (`compushady_device_create_reusable_command_list`, `compushady_command_list_finish`,
 `compushady_device_submit_recorded`, `compushady_device_create_tlas_instances`,
-`compushady_tlas_instances_write`, `compushady_command_list_build_tlas_from`), Python
-(`CommandList(reusable=True)`, `finish()`, `RecordedList.submit()`, `TlasInstances`) and
-JavaScript (`new CommandList({ reusable: true })`, `finish()`, `RecordedList.submit()`) APIs have
-the same feature.
+`compushady_tlas_instances_write`, `compushady_tlas_instances_write_range`,
+`compushady_command_list_build_tlas_from`), Python (`CommandList(reusable=True)`, `finish()`,
+`RecordedList.submit()`, `TlasInstances`, `write_range`) and JavaScript (`new CommandList({
+reusable: true })`, `finish()`, `RecordedList.submit()`) APIs have the same feature.
+
+### Transforms from the GPU
+
+`CommandList::write_tlas_transforms(&instances, &src, offset, first, count)` copies `count`
+transforms from the buffer `src` at `offset` into instances `first..first + count` of a
+`TlasInstances` when the GPU runs it. A compute pass can then move instances, and a later
+`build_tlas_from` builds from what it wrote, with no CPU work per tick.
+
+* **Source layout:** 12 `f32` per transform (48 bytes, tightly packed), the row-major 3×4
+  object-to-world matrix of `TlasInstance::transform`, on every backend (Metal converts to its
+  column-major layout on the GPU). `offset` is a multiple of 4. The BLAS, id, mask, hit group and
+  flags of each instance stay as the CPU wrote them, so the update checks keep working.
+* **Order:** commands recorded before it, and earlier submissions, see the old transforms;
+  commands recorded after it, and later submissions, see the new ones. A list may hold any number
+  of transform writes and builds of the same instances, and every build sees the writes recorded
+  before it, in native execution and in log replays alike.
+* **Persistence:** the transforms stay until a later GPU write or a CPU `write`/`write_range`
+  (the last write in time wins). Writes to entries at or past the written count are allowed and
+  do nothing (those entries are inactive).
+* **The CPU waits:** `write` and `write_range` are `Error::Value` while a submission holding a
+  transform write to the instances is in flight, as for builds.
+* **Hazards:** `src` is tracked as read by a copy, so the dispatch that writes it gets the usual
+  barrier. On D3D12 and Vulkan the command is fenced, like a build from instances (a full barrier
+  before it, states unknown after it), and its list's submissions begin with a full barrier. On
+  Metal it is a compute dispatch, which Metal orders against the builds.
+* **No checks on the data:** compushady does not look at the transforms. NaN, infinities or
+  degenerate matrices reach the native build as written, with undefined results (the CPU `write`
+  does not check them either).
+* `Error::Value` (the list stays usable) inside a render pass, for objects of another device, a
+  source that is a texture, an acceleration structure or a Readback buffer, an unaligned
+  `offset`, or a range past `src` or past `max_instances`. `count == 0` records nothing.
+  `Error::Unsupported` without ray tracing (wgpu).
+
+**Several ticks per submission.** A recorded list can hold K copies of the tick. `k` is a push
+constant (fixed when recorded), the tick number `base` lives in a buffer on the GPU, and the list
+ends with a dispatch that adds K to it, so back-to-back submissions continue where the last one
+stopped (each submission runs after the previous one, behind its leading full barrier):
+
+```rust,no_run
+# use compushady::*;
+# fn run(device: Device, tlas: Tlas, instances: TlasInstances, mover: Compute, cameras: Compute, add: Compute,
+#     moved: Buffer, queries: TimestampQueries, times: Buffer) -> Result<()> {
+const K: u32 = 4;
+// `mover` writes the transforms of the 2 moving instances at tick `base[0] + k` into `moved`;
+// `cameras` writes its outputs at a per-k offset; `add` adds its push constant to `base[0]`.
+let mut list = device.create_reusable_command_list()?;
+for k in 0..K {
+    list.write_timestamp(&queries, 2 * k)?;
+    list.dispatch(&mover, 1, 1, 1, &k.to_le_bytes())?;
+    list.write_tlas_transforms(&instances, &moved, 0, 0, 2)?; // instances 0 and 1
+    list.build_tlas_from(&tlas, &instances, BuildMode::Update)?;
+    list.dispatch(&cameras, 64, 64, 1, &k.to_le_bytes())?;
+    list.write_timestamp(&queries, 2 * k + 1)?;
+}
+list.dispatch(&add, 1, 1, 1, &K.to_le_bytes())?;
+list.resolve_timestamps(&queries, 0..2 * K, &times, 0)?; // last: Metal can't reuse it in the list
+let ticks = list.finish()?;
+loop {
+    device.submit_recorded(&ticks)?.wait()?; // K ticks; nothing to write on the CPU
+}
+# }
+```
+
+* Every submission checks the update rules of each of the K builds (linear in K × instances),
+  and the results of tick `k` are readable only when the whole submission completes, so latency
+  grows with K. The CPU must not rewrite `base`, or any other buffer the list reads, while a
+  submission runs: keeping `base` on the GPU avoids that.
+* On D3D12 the list is recorded twice at `finish` (two native copies) and is K times larger.
+* **Metal** records the list again from its log at every submission, so the CPU cost of a
+  submission grows with K there: K ticks per submission save the application's own recording
+  only.
+
+`examples/resubmit.rs --gpu-transforms` measures it on the tick above with 80 instances, 2 of
+them moving, a ray query dispatch of 80 rays and a `dispatch_rays`, one submission in flight,
+waits by polling (`--spin`), against two ways of moving the instances on the CPU: `write` of all
+80 instances and `submit_recorded` of a one-tick list ("CPU write"; with `write_range` of the 2
+moving ones it is 0.002–0.009 ms less), and recording a one-shot list of K ticks with `build_tlas` from
+slices ("re-record"). Medians of 1,600 ticks per mode, over three rounds on Windows and six in two runs on Linux and
+the Mac (ranges are the spread between rounds), in ms per tick:
+
+| Device, backend | CPU write | GPU, K = 1 | GPU, K = 4 | GPU, K = 16 | re-record, K = 1 / 16 |
+|---|---|---|---|---|---|
+| **CPU before the wait** | | | | | |
+| RTX 3070, D3D12 | 0.057–0.058 | 0.051–0.053 | 0.018 | 0.0096–0.0098 | 0.31–0.34 / 0.23–0.24 |
+| RTX 3070, Vulkan | 0.039 | 0.031–0.032 | 0.013–0.014 | 0.0091–0.0096 | 0.19–0.20 / 0.28–0.31 |
+| RX 6650 XT, Vulkan (RADV) | 0.034–0.039 | 0.025 | 0.010–0.011 | 0.0060–0.0064 | 0.068–0.18 / 0.045–0.17 |
+| M2 Pro, Metal | 0.050 | 0.054–0.055 | 0.035–0.036 | 0.028 | 0.049 / 0.027 |
+| **GPU time of a tick** | | | | | |
+| RTX 3070, D3D12 | 0.032–0.038 | 0.036–0.048 | 0.028–0.035 | 0.028–0.034 | 0.031–0.037 / 0.026–0.032 |
+| RTX 3070, Vulkan | 0.029–0.035 | 0.044–0.055 | 0.036–0.063 | 0.061–0.082 | 0.024–0.029 / 0.028–0.052 |
+| RX 6650 XT, Vulkan (RADV) | 0.092–0.110 | 0.090–0.093 | 0.091–0.092 | 0.090–0.091 | 0.12–0.28 / 0.092–0.24 |
+| M2 Pro, Metal | 0.144–0.146 | 0.157 | 0.144 | 0.143 | 0.145 / 0.132 |
+| **Whole submission with its wait, / K** | | | | | |
+| RTX 3070, D3D12 | 0.13–0.14 | 0.13–0.15 | 0.058–0.067 | 0.041–0.047 | 0.38–0.42 / 0.26–0.27 |
+| RTX 3070, Vulkan | 0.11–0.13 | 0.13–0.15 | 0.065–0.098 | 0.079–0.10 | 0.50–0.53 / 0.34–0.38 |
+| RX 6650 XT, Vulkan (RADV) | 0.15–0.18 | 0.14 | 0.11–0.12 | 0.10 | 0.23–0.51 / 0.14–0.43 |
+| M2 Pro, Metal | 0.50 | 0.52 | 0.26 | 0.19 | 0.51 / 0.18 |
+
+* **CPU per tick** falls with K on D3D12 and Vulkan, but not as 1/K: a submission costs 0.051,
+  0.072 and 0.155 ms on D3D12 for K = 1, 4 and 16 (0.031, 0.053, 0.15 on Vulkan; 0.025, 0.040,
+  0.10 on RADV), about 5–8 µs more per tick, mostly the update checks of each build at submit. At
+  K = 16 the CPU spends 0.006–0.010 ms per tick, 4–6× less than writing the instances on the CPU.
+* **Metal** falls from 0.054 to 0.028 ms per tick, because the fixed cost of a submission is
+  shared, while a submission grows by about 0.026 ms per tick (the log replay). It stays slightly
+  above re-recording the same ticks at every K.
+* **GPU per tick:** the transform write and its fencing show no consistent cost on D3D12 (0.028–0.048
+  ms against 0.032–0.038 for the CPU write) and on RADV, and about 0.012 ms at K = 1 on Metal
+  (nothing at larger K). Windows Vulkan shows 0.01–0.05 ms more than the CPU
+  write, varying from run to run with the GPU clock (1,455–1,965 MHz in these runs; the clocks
+  were not pinned).
+* **The RX 6650 XT's clock** follows the load: sampled every 0.5 s (`pp_dpm_sclk`), it moved
+  between 700 and 2,765 MHz, and stayed near 700 MHz for most of one run, which is where its
+  re-record ranges (and the 0.28 ms GPU ticks) come from. The GPU-transform rows were the same
+  in both runs. The clock can be pinned only as root (`power_dpm_force_performance_level`), which
+  these runs did not do.
+* **End to end**, one submission in flight: at K = 16 a tick takes 0.04–0.10 ms on the desktop
+  GPUs, against 0.11–0.18 ms for the CPU write, and 0.19 ms on Metal against 0.50 (where the
+  latency of each submission, about 0.35 ms, dominates).
+
+The C (`compushady_command_list_write_tlas_transforms`) and Python
+(`CommandList.write_tlas_transforms(instances, buffer, offset=0, first=0, count=None)`) APIs
+have the same feature; JavaScript has no ray tracing.
 
 ## Ray tracing
 

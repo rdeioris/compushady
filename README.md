@@ -971,9 +971,22 @@ while running:
   `UPDATE` rules (the same BLASes, instance flags and count) are checked at each submission: a
   failure raises ValueError naming the TLAS, submits nothing and leaves the list usable. A TLAS
   built from instances and updated from a list of instances, or the other way round, is refused.
-  `write` raises ValueError while a submitted build that reads the instances runs. On D3D12 and
+  `write` raises ValueError while a submission that reads the instances (a build) or writes them
+  (`write_tlas_transforms`) runs. `write_range(first, instances)` replaces instances
+  `first..first + len(instances)` and keeps the others, with the same checks. On D3D12 and
   Vulkan a build from instances is fenced (a full barrier before it and after it), and its
   submissions begin with a full barrier.
+* **Transforms from the GPU:** `lst.write_tlas_transforms(instances, buffer, offset=0, first=0,
+  count=None)` copies `count` transforms (`None`: `instances.max_instances - first`) from
+  `buffer` at `offset` into instances `first..first + count` when the GPU runs it, so a compute
+  pass can move instances and a later `build_tlas_from` builds from them. Each transform is 12
+  float32 (48 bytes, packed), the row-major 3×4 matrix of `TLASInstance`'s transform; `offset` is
+  a multiple of 4. Commands and submissions after it see the new transforms, which stay until
+  the next GPU or CPU write; the data is not checked. It is fenced like a build on D3D12 and
+  Vulkan. A reusable list can hold K ticks (each a dispatch writing the transforms of tick
+  `base + k`, the transform write, the update and the ray passes) and end with a dispatch adding
+  K to `base` on the GPU, so the CPU does nothing per tick. Metal records the list again at each
+  submission, so its cost grows with K there.
 * **Metal** encodes a one-shot list's builds when they are recorded: a one-shot list that
   recorded a `build_tlas_from` and is submitted after another `write` to the same instances
   raises ValueError. Write the instances before recording a one-shot list that reads them.
@@ -987,10 +1000,14 @@ while running:
   the submission that was running.
 
 See the [Rust crate's README](crates/compushady/README.md#reusable-command-lists) for the
-measured CPU time per frame. Rust (`Device::create_reusable_command_list`), C
+measured CPU time per frame, and its [Transforms from the
+GPU](crates/compushady/README.md#transforms-from-the-gpu) for the CPU and GPU time per tick with
+K ticks per submission. Rust (`Device::create_reusable_command_list`,
+`CommandList::write_tlas_transforms`, `TlasInstances::write_range`), C
 (`compushady_device_create_reusable_command_list`, `compushady_command_list_finish`,
-`compushady_device_submit_recorded`) and JavaScript (`new CommandList({ reusable: true })`) have
-the same feature; JavaScript has no ray tracing, so no `TlasInstances`.
+`compushady_device_submit_recorded`, `compushady_command_list_write_tlas_transforms`,
+`compushady_tlas_instances_write_range`) and JavaScript (`new CommandList({ reusable: true })`)
+have the same feature; JavaScript has no ray tracing, so no `TlasInstances`.
 
 ### Profiling and debugging
 
