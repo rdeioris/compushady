@@ -16,9 +16,11 @@
 //! (what the application thread spends), the median whole frame (with the wait), and the
 //! median `TlasInstances::write`.
 //!
-//!     cargo run --release -p compushady --example resubmit -- [--backend d3d12|vulkan|metal|wgpu] [--frames N] [--instances N] [--rounds N] [--skip rays,timestamps]
+//!     cargo run --release -p compushady --example resubmit -- [--backend d3d12|vulkan|metal|wgpu] [--frames N] [--instances N] [--rounds N] [--skip rays,timestamps] [--spin]
 //!
-//! `--skip` leaves parts of the frame out, to see what each one costs.
+//! `--skip` leaves parts of the frame out, to see what each one costs. `--spin` waits for each
+//! frame by polling its fence instead of blocking, which keeps the CPU from slowing down while it
+//! waits (CPU frequency scaling makes short frames noisy).
 //!
 //! Needs DXC (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH).
 
@@ -169,6 +171,7 @@ struct Frame {
     tlas_instances: Option<TlasInstances>,
     raygen: Option<(RayTracer, Buffer)>,
     timestamps: Option<(TimestampQueries, Buffer)>,
+    spin: bool,
 }
 
 impl Frame {
@@ -224,7 +227,7 @@ impl Frame {
         } else {
             None
         };
-        Ok(Frame { device, upload, constants, args, a, b, fill, scale, mix, clear, blas, instances, rays, tlas_instances, raygen, timestamps })
+        Ok(Frame { device, upload, constants, args, a, b, fill, scale, mix, clear, blas, instances, rays, tlas_instances, raygen, timestamps, spin: false })
     }
 
     /// Record a frame. `recorded`: the resubmit mode's list (the TLAS update from the instances
@@ -315,6 +318,13 @@ fn percentile(v: &[Duration], p: f64) -> f64 {
     s[((s.len() - 1) as f64 * p).round() as usize]
 }
 
+fn wait(fence: &Fence, spin: bool) -> Result<()> {
+    while spin && !fence.is_done() {
+        std::hint::spin_loop();
+    }
+    fence.wait()
+}
+
 /// `frames` frames of the re-record mode, starting at frame number `first`.
 fn rerecord(f: &Frame, first: u64, frames: u64, times: &mut Times) -> Result<()> {
     for frame in first..first + frames {
@@ -324,7 +334,7 @@ fn rerecord(f: &Frame, first: u64, frames: u64, times: &mut Times) -> Result<()>
         f.record(&mut list, false, frame)?;
         let fence = f.device.submit(list)?;
         let t1 = Instant::now();
-        fence.wait()?;
+        wait(&fence, f.spin)?;
         times.cpu.push(t1 - t0);
         times.frame.push(t0.elapsed());
     }
@@ -345,7 +355,7 @@ fn resubmit(f: &Frame, recorded: &RecordedList, first: u64, frames: u64, times: 
         }
         let fence = f.device.submit_recorded(recorded)?;
         let t1 = Instant::now();
-        fence.wait()?;
+        wait(&fence, f.spin)?;
         times.cpu.push(t1 - t0);
         times.frame.push(t0.elapsed());
     }
@@ -381,7 +391,10 @@ fn main() -> Result<()> {
         if caps.raytracing_pipeline { "dispatch_rays" } else { "no dispatch_rays" },
         if caps.timestamps { "3 timestamps and a resolve" } else { "no timestamps" },
     );
-    let f = Frame::new(device, instances, &skip)?;
+    let f = Frame { spin: args.iter().any(|a| a == "--spin"), ..Frame::new(device, instances, &skip)? };
+    if f.spin {
+        println!("  waiting for each frame by polling its fence");
+    }
     let mut list = f.device.create_reusable_command_list()?;
     list.set_label("tick");
     f.record(&mut list, true, 0)?;
