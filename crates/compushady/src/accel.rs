@@ -1,8 +1,9 @@
 //! Acceleration structures: descriptions, the core checks of builds and updates, and the
 //! record of each structure's last build (spec 2026-11-28-ray-tracing-design §3).
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::backend::{self, ResourceImpl};
+use crate::backend::{self, FenceImpl, ResourceImpl, TlasInstancesImpl};
+use crate::command_list::Keep;
 use crate::tracker::KeyMap;
 use crate::{Buffer, Device, Error, IndexFormat, Resource, Result, TrackGuard};
 
@@ -133,14 +134,37 @@ pub(crate) enum Built {
     /// allocation alive, so a BLAS created after this one is dropped never compares equal to it
     /// (a bare address could be reused).
     Tlas(Vec<(Weak<AccelState>, InstanceFlags)>),
+    /// A TLAS built from a [`TlasInstances`] of room for `.1` instances: D3D12 and Vulkan build
+    /// that many natively (the unused ones inactive), so an update from a slice, or from
+    /// instances of another room, cannot refit it (review I-2).
+    TlasFrom(Vec<(Weak<AccelState>, InstanceFlags)>, u32),
+}
+
+fn same_instances(a: &[(Weak<AccelState>, InstanceFlags)], b: &[(Weak<AccelState>, InstanceFlags)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((x, f), (y, g))| Weak::ptr_eq(x, y) && f == g)
 }
 
 impl PartialEq for Built {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Built::Blas(a), Built::Blas(b)) => a == b,
-            (Built::Tlas(a), Built::Tlas(b)) => a.len() == b.len() && a.iter().zip(b).all(|((x, f), (y, g))| Weak::ptr_eq(x, y) && f == g),
+            (Built::Tlas(a), Built::Tlas(b)) => same_instances(a, b),
+            (Built::TlasFrom(a, m), Built::TlasFrom(b, n)) => m == n && same_instances(a, b),
             _ => false,
+        }
+    }
+}
+
+impl Built {
+    /// Why an update to `self` cannot refit `last`.
+    fn mismatch(&self, last: &Built) -> String {
+        match (self, last) {
+            (Built::Blas(_), _) => "a BLAS update must keep the vertex, index and box counts of the build it refits".into(),
+            (Built::Tlas(_), Built::TlasFrom(..)) | (Built::TlasFrom(..), Built::Tlas(_)) => {
+                "a TLAS update must come from the same kind of source as the build it refits (a slice of instances, or a TlasInstances)".into()
+            }
+            (Built::TlasFrom(_, m), Built::TlasFrom(_, n)) if m != n => format!("a TLAS update from instances of room for {m} cannot refit a build from room for {n}"),
+            _ => "a TLAS update must keep the instance count, BLASes and instance flags of the build it refits".into(),
         }
     }
 }
@@ -179,12 +203,28 @@ pub(crate) enum SubmitCheck {
     Built(Arc<AccelState>),
     /// An update was checked against this submitted build: it must still be the last one.
     Same(Arc<AccelState>, Built),
+    /// An update to this build of a TLAS whose previous build in the list is from instances,
+    /// known only at submit.
+    AfterFrom(Tlas, Built),
+}
+
+/// A build of a TLAS from a [`TlasInstances`] (spec 2026-12-02-reusable-command-lists §3.2):
+/// what it builds is known at submit, from what the instances hold then.
+pub(crate) struct FromBuild {
+    tlas: Tlas,
+    source: TlasInstances,
+    mode: BuildMode,
+    /// The backend encoded the build when it was recorded (Metal): the instances' generation
+    /// then, and what it built. A submit after another `write` is refused (review I-6).
+    pinned: Option<(u64, Built)>,
 }
 
 /// One step of a list's builds, in record order.
 enum Step {
-    /// A build or update of the structure (its record is the last one in `built`).
-    Build,
+    /// A build or update of the structure, with its record.
+    Build(Arc<AccelState>, Built),
+    /// A build or update from instances.
+    From(FromBuild),
     /// A check against the submitted builds.
     Check(SubmitCheck),
 }
@@ -192,25 +232,62 @@ enum Step {
 /// The builds a command list recorded, and its submit-time checks.
 #[derive(Default)]
 pub(crate) struct AccelList {
-    built: KeyMap<usize, (Arc<AccelState>, Built)>,
+    /// Each structure's last build in this list: its index in `steps`.
+    built: KeyMap<usize, usize>,
     /// The builds and the checks in record order: the checks are walked in it at submit, so a
     /// check sees exactly the builds recorded before it (reusable lists, spec
     /// 2026-12-02-reusable-command-lists §3.2).
     steps: Vec<Step>,
+    /// `steps` holds a build from instances: the submit walks every step (review I-5).
+    from: bool,
+    /// One of them is executed by the backend from the instances' buffer (D3D12, Vulkan): it
+    /// reads BLASes the list's tracker does not know.
+    native_from: bool,
+}
+
+/// What a list's submit-time checks resolved, held from the checks to the end of the backend
+/// submit: the instances read stay locked (a `write` waits), and each one's builds.
+#[derive(Default)]
+pub(crate) struct Resolved<'a> {
+    /// Each structure's last build in the list, when the list builds from instances (the
+    /// builds from instances resolved), and for a TLAS whose last build is from instances read
+    /// at execution, the BLASes it references then.
+    last: Option<KeyMap<usize, (Arc<AccelState>, Built, Option<(&'a Tlas, Vec<Arc<dyn ResourceImpl>>)>)>>,
+    /// The instances read, locked: by the address of their shared part.
+    locked: Vec<(usize, MutexGuard<'a, Written>)>,
 }
 
 impl AccelList {
-    /// `state`'s last build: recorded earlier in this list, else submitted.
-    pub(crate) fn last_build(&self, state: &Arc<AccelState>) -> Option<Built> {
+    /// The record of step `i`, `None` for a build from instances (known at submit).
+    fn record_of(&self, i: usize) -> Option<&Built> {
+        match &self.steps[i] {
+            Step::Build(_, b) => Some(b),
+            Step::From(_) => None,
+            Step::Check(_) => unreachable!("built indexes builds"),
+        }
+    }
+
+    /// `state`'s last build: recorded earlier in this list (`Some(None)` from instances, known
+    /// at submit), else submitted.
+    fn last_build(&self, state: &Arc<AccelState>) -> Option<Option<Built>> {
         match self.built.get(&state.key()) {
-            Some((_, b)) => Some(b.clone()),
-            None => state.submitted(),
+            Some(&i) => Some(self.record_of(i).cloned()),
+            None => state.submitted().map(Some),
         }
     }
 
     pub(crate) fn record(&mut self, state: &Arc<AccelState>, built: Built) {
-        self.built.insert(state.key(), (state.clone(), built));
-        self.steps.push(Step::Build);
+        self.built.insert(state.key(), self.steps.len());
+        self.steps.push(Step::Build(state.clone(), built));
+    }
+
+    /// A build of `tlas` from `source`, resolved at submit. `pinned`: the backend encoded it
+    /// now, from the instances' generation `.0` (see `FromBuild`).
+    pub(crate) fn record_from(&mut self, tlas: &Tlas, source: &TlasInstances, mode: BuildMode, pinned: Option<(u64, Built)>) {
+        self.built.insert(tlas.state.key(), self.steps.len());
+        self.from = true;
+        self.native_from |= pinned.is_none();
+        self.steps.push(Step::From(FromBuild { tlas: tlas.clone(), source: source.clone(), mode, pinned }));
     }
 
     /// The list builds or updates at least one structure.
@@ -218,26 +295,32 @@ impl AccelList {
         !self.built.is_empty()
     }
 
+    /// The backend builds from instances it reads at execution (D3D12, Vulkan): the BLASes they
+    /// reference are not in the list's tracker, so its submissions begin with a full barrier.
+    pub(crate) fn reads_instances(&self) -> bool {
+        self.native_from
+    }
+
     /// An update of `state` to `built` (spec §3.2): the structure allows updates, and its last
     /// build (earlier in this list, else submitted: Q6) has the same counts, or the same
-    /// instances' BLASes and flags. An update that relies on a submitted build is checked
-    /// again at submit.
-    pub(crate) fn check_update(&mut self, state: &Arc<AccelState>, built: &Built) -> Result<()> {
+    /// instances' BLASes and flags. An update that relies on a submitted build, or on a build
+    /// from instances earlier in this list, is checked again at submit.
+    pub(crate) fn check_update(&mut self, state: &Arc<AccelState>, built: &Built, tlas: Option<&Tlas>) -> Result<()> {
         if !state.flags.allow_update {
             return Err(Error::Value("update of an acceleration structure created without allow_update".into()));
         }
-        let (last, submitted) = match self.built.get(&state.key()) {
-            Some((_, b)) => (b.clone(), false),
-            None => match state.submitted() {
-                Some(b) => (b, true),
-                None => return Err(Error::Value("update of an acceleration structure that no earlier build (in this list or a submitted one) has built".into())),
-            },
+        let (last, submitted) = match self.last_build(state) {
+            Some(Some(b)) => (b, !self.built.contains_key(&state.key())),
+            Some(None) => {
+                // From instances earlier in this list: compared at submit.
+                let tlas = tlas.expect("only a TLAS builds from instances").clone();
+                self.steps.push(Step::Check(SubmitCheck::AfterFrom(tlas, built.clone())));
+                return Ok(());
+            }
+            None => return Err(Error::Value("update of an acceleration structure that no earlier build (in this list or a submitted one) has built".into())),
         };
         if &last != built {
-            return Err(Error::Value(match built {
-                Built::Blas(_) => "a BLAS update must keep the vertex, index and box counts of the build it refits".into(),
-                Built::Tlas(_) => "a TLAS update must keep the instance count, BLASes and instance flags of the build it refits".into(),
-            }));
+            return Err(Error::Value(built.mismatch(&last)));
         }
         if submitted {
             self.steps.push(Step::Check(SubmitCheck::Same(state.clone(), last)));
@@ -255,35 +338,124 @@ impl AccelList {
 
     /// Run at submit under the device state lock, before the backend submit, walking the builds
     /// and checks in record order. A pending `Built` check is met only by a submitted build: a
-    /// build later in this list comes too late.
-    pub(crate) fn check_submit(&self) -> Result<()> {
+    /// build later in this list comes too late. Builds from instances are resolved at their
+    /// position from what the instances hold now (review I-5); the instances stay locked until
+    /// `Resolved::submitted`.
+    pub(crate) fn check_submit(&self) -> Result<Resolved<'_>> {
+        let mut out = Resolved::default();
+        let mut last: Option<KeyMap<usize, _>> = self.from.then(KeyMap::default);
         for step in &self.steps {
-            let c = match step {
-                Step::Build => continue,
-                Step::Check(c) => c,
-            };
-            match c {
-                SubmitCheck::Built(s) => {
+            match step {
+                Step::Build(s, b) => {
+                    if let Some(last) = &mut last {
+                        last.insert(s.key(), (s.clone(), b.clone(), None));
+                    }
+                }
+                Step::Check(SubmitCheck::Built(s)) => {
                     if s.submitted().is_none() {
                         return Err(Error::Value("a TLAS build references a BLAS that no earlier build has built".into()));
                     }
                 }
-                SubmitCheck::Same(s, b) => {
+                Step::Check(SubmitCheck::Same(s, b)) => {
                     if s.submitted().as_ref() != Some(b) {
                         return Err(Error::Value("an update no longer matches the structure's last build: another list rebuilt it".into()));
                     }
                 }
+                Step::Check(SubmitCheck::AfterFrom(t, b)) => {
+                    let last = last.as_ref().expect("a build from instances came before");
+                    let (_, l, _) = last.get(&t.state.key()).expect("the build from instances is recorded");
+                    if l != b {
+                        return Err(Error::Value(format!("{}: {}", t.name(), b.mismatch(l))));
+                    }
+                }
+                Step::From(f) => {
+                    let last = last.as_mut().expect("the list builds from instances");
+                    let key = Arc::as_ptr(&f.source.shared) as usize;
+                    if !out.locked.iter().any(|(k, _)| *k == key) {
+                        out.locked.push((key, f.source.shared.lock()));
+                    }
+                    let w = &out.locked.iter().find(|(k, _)| *k == key).expect("locked above").1;
+                    let built = match &f.pinned {
+                        Some((generation, built)) => {
+                            if *generation != w.generation {
+                                return Err(Error::Value(format!(
+                                    "{}: this backend encoded the build from instances when it was recorded, and the instances were written since: write them before recording the list",
+                                    f.tlas.name()
+                                )));
+                            }
+                            built.clone()
+                        }
+                        None => w.built(f.source.max),
+                    };
+                    for i in &w.instances {
+                        if !last.contains_key(&i.blas.state.key()) && i.blas.state.submitted().is_none() {
+                            return Err(Error::Value(format!("{}: a TLAS build from instances references a BLAS that no earlier build has built", f.tlas.name())));
+                        }
+                    }
+                    if f.mode == BuildMode::Update {
+                        let prev = match last.get(&f.tlas.state.key()) {
+                            Some((_, b, _)) => Some(b.clone()),
+                            None => f.tlas.state.submitted(),
+                        };
+                        match prev {
+                            None => return Err(Error::Value(format!("{}: update of a TLAS that no earlier build (in this list or a submitted one) has built", f.tlas.name()))),
+                            Some(p) if p != built => return Err(Error::Value(format!("{}: {}", f.tlas.name(), built.mismatch(&p)))),
+                            Some(_) => {}
+                        }
+                    }
+                    // Read at execution: the TLAS references these BLASes from this submission on.
+                    let held = f.pinned.is_none().then(|| (&f.tlas, w.instances.iter().map(|i| i.blas.inner.clone()).collect()));
+                    last.insert(f.tlas.state.key(), (f.tlas.state.clone(), built, held));
+                }
             }
         }
-        Ok(())
+        out.last = last;
+        Ok(out)
     }
 
     /// Run at submit, once the backend accepted the list (at every submission of a reusable
     /// list).
-    pub(crate) fn commit(&self) {
-        for (state, built) in self.built.values() {
-            *state.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(built.clone());
+    pub(crate) fn commit(&self, resolved: &Resolved<'_>) {
+        let set = |state: &AccelState, built: &Built| *state.submitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(built.clone());
+        match &resolved.last {
+            Some(last) => {
+                for (state, built, _) in last.values() {
+                    set(state, built);
+                }
+            }
+            None => {
+                for &i in self.built.values() {
+                    if let Step::Build(state, built) = &self.steps[i] {
+                        set(state, built);
+                    }
+                }
+            }
         }
+    }
+}
+
+impl Resolved<'_> {
+    /// The backend submitted the list with `fence`: each instances read records it as its last
+    /// reader (a `write` waits for it, review I-3), the TLASes built from instances read at
+    /// execution reference their BLASes (in submission order: the device state lock is held),
+    /// and the returned keep holds the BLASes read until the work completes (review I-4).
+    pub(crate) fn submitted(self, fence: &Arc<dyn FenceImpl>) -> Option<Keep> {
+        if self.locked.is_empty() {
+            return None;
+        }
+        if let Some(last) = &self.last {
+            for (_, _, held) in last.values() {
+                if let Some((tlas, blases)) = held {
+                    tlas.resource.inner.hold_blases(blases.clone());
+                }
+            }
+        }
+        let mut blases: Vec<Blas> = Vec::new();
+        for (_, mut w) in self.locked {
+            w.last_reader = Some(fence.clone());
+            blases.extend(w.instances.iter().map(|i| i.blas.clone()));
+        }
+        Some(Arc::new(blases) as Keep)
     }
 }
 
@@ -508,22 +680,145 @@ impl Tlas {
 
     /// Check `instances` and convert them for the backend.
     pub(crate) fn instances_impl<'a>(&self, instances: &[TlasInstance<'a>]) -> Result<Vec<backend::TlasInstanceImpl<'a>>> {
-        let max = self.max_instances();
-        if instances.len() > max as usize {
-            return Err(Error::Value(format!("{} instances, the TLAS holds at most {max}", instances.len())));
-        }
-        for i in instances {
-            check_instance_flags(i.flags)?;
-        }
-        Ok(instances
-            .iter()
-            .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, hit_group: i.hit_group & 0xff_ffff, flags: i.flags })
-            .collect())
+        instances_impl(instances, self.max_instances(), "the TLAS")
     }
 
     /// The record of a build from `instances` (an update must repeat it).
     pub(crate) fn built(instances: &[TlasInstance<'_>]) -> Built {
-        Built::Tlas(instances.iter().map(|i| (Arc::downgrade(&i.blas.state), i.flags)).collect())
+        Built::Tlas(instance_records(instances.iter().map(|i| (i.blas, i.flags))))
+    }
+
+    /// The TLAS in error messages: its label, if it has one.
+    pub(crate) fn name(&self) -> String {
+        match self.resource.label() {
+            Some(l) => format!("TLAS \"{l}\""),
+            None => "a TLAS".into(),
+        }
+    }
+}
+
+/// Check `instances` against `max` (the room of `what`) and convert them for the backend.
+fn instances_impl<'a>(instances: &[TlasInstance<'a>], max: u32, what: &str) -> Result<Vec<backend::TlasInstanceImpl<'a>>> {
+    if instances.len() > max as usize {
+        return Err(Error::Value(format!("{} instances, {what} holds at most {max}", instances.len())));
+    }
+    for i in instances {
+        check_instance_flags(i.flags)?;
+    }
+    Ok(instances
+        .iter()
+        .map(|i| backend::TlasInstanceImpl { blas: &i.blas.inner, transform: i.transform, id: i.id & 0xff_ffff, mask: i.mask, hit_group: i.hit_group & 0xff_ffff, flags: i.flags })
+        .collect())
+}
+
+/// What an update must repeat of each instance: its BLAS and its flags.
+fn instance_records<'a>(instances: impl Iterator<Item = (&'a Blas, InstanceFlags)>) -> Vec<(Weak<AccelState>, InstanceFlags)> {
+    instances.map(|(b, f)| (Arc::downgrade(&b.state), f)).collect()
+}
+
+/// One instance as [`TlasInstances::write`] stored it (it holds its BLAS).
+pub(crate) struct StoredInstance {
+    pub(crate) blas: Blas,
+    pub(crate) transform: [[f32; 4]; 3],
+    pub(crate) id: u32,
+    pub(crate) mask: u8,
+    pub(crate) hit_group: u32,
+    pub(crate) flags: InstanceFlags,
+}
+
+impl StoredInstance {
+    pub(crate) fn instance(&self) -> TlasInstance<'_> {
+        TlasInstance { blas: &self.blas, transform: self.transform, id: self.id, mask: self.mask, hit_group: self.hit_group, flags: self.flags }
+    }
+}
+
+/// What the last [`TlasInstances::write`] stored.
+#[derive(Default)]
+pub(crate) struct Written {
+    pub(crate) instances: Vec<StoredInstance>,
+    /// Counts the writes: a Metal one-shot list compares it at submit (review I-6).
+    pub(crate) generation: u64,
+    /// The last submission that reads the instances: `write` waits for it to be done (I-3).
+    last_reader: Option<Arc<dyn FenceImpl>>,
+}
+
+impl Written {
+    /// The record of a build from these instances, in a `TlasInstances` of room for `max`.
+    pub(crate) fn built(&self, max: u32) -> Built {
+        Built::TlasFrom(instance_records(self.instances.iter().map(|i| (&i.blas, i.flags))), max)
+    }
+}
+
+/// The part of a [`TlasInstances`] its clones and the lists that read it share.
+pub(crate) struct InstancesShared {
+    written: Mutex<Written>,
+}
+
+impl InstancesShared {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Written> {
+        self.written.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The instances of a TLAS, held by an object the application rewrites between submissions
+/// (spec docs/superpowers/specs/2026-12-02-reusable-command-lists-design.md §3.2):
+/// [`CommandList::build_tlas_from`](crate::CommandList::build_tlas_from) builds from what it
+/// holds when the list is submitted, so a [`RecordedList`](crate::RecordedList) can move
+/// instances without being recorded again.
+///
+/// - `write` stores the instances in the backend's native layout (D3D12
+///   `D3D12_RAYTRACING_INSTANCE_DESC`, Vulkan `VkAccelerationStructureInstanceKHR`), and keeps
+///   their BLASes alive until the next `write`.
+/// - D3D12 and Vulkan fix a build's instance count when it is recorded, so a build from instances
+///   always builds `max_instances` of them; `write` makes the unused ones inactive (no BLAS,
+///   mask 0). Size `max_instances` close to the real count: inactive instances still cost
+///   build time.
+/// - A `BuildMode::Update` must keep the BLASes, the instance flags and the count of the build it
+///   refits (checked at submit), and refits only a build from instances.
+/// - `write` is refused while a submitted build that reads the instances runs: wait for its
+///   fence, or use one `TlasInstances` (and one recorded list) per frame in flight.
+/// - Metal encodes a one-shot list's builds when they are recorded: there a one-shot list that
+///   recorded a `build_tlas_from` and is submitted after another `write` is refused. Recorded
+///   lists always see the current instances. Portable code writes the instances before
+///   recording a one-shot list that reads them.
+#[derive(Clone)]
+pub struct TlasInstances {
+    /// `None`: the backend encodes builds when they are recorded (Metal), from `shared`.
+    pub(crate) inner: Option<Arc<dyn TlasInstancesImpl>>,
+    pub(crate) device: Device,
+    pub(crate) max: u32,
+    pub(crate) shared: Arc<InstancesShared>,
+}
+
+impl TlasInstances {
+    pub fn max_instances(&self) -> u32 {
+        self.max
+    }
+
+    /// Replace the instances. `Error::Value` with more than `max_instances`, or while a
+    /// submitted build that reads them has not completed.
+    pub fn write(&self, instances: &[TlasInstance<'_>]) -> Result<()> {
+        self.device.alive()?;
+        for i in instances {
+            if !i.blas.device.same(&self.device) {
+                return Err(Error::Value("a TLAS instance references a BLAS of another device".into()));
+            }
+        }
+        let list = instances_impl(instances, self.max, "the TlasInstances")?;
+        let mut w = self.shared.lock();
+        if w.last_reader.as_ref().is_some_and(|f| !f.is_done()) {
+            return Err(Error::Value("the TLAS instances are in use by the GPU: wait for the fence of the last submission that reads them, or write another TlasInstances".into()));
+        }
+        if let Some(inner) = &self.inner {
+            self.device.observe(inner.write(&list))?;
+        }
+        w.last_reader = None;
+        w.instances = instances
+            .iter()
+            .map(|i| StoredInstance { blas: i.blas.clone(), transform: i.transform, id: i.id, mask: i.mask, hit_group: i.hit_group, flags: i.flags })
+            .collect();
+        w.generation += 1;
+        Ok(())
     }
 }
 
@@ -579,6 +874,20 @@ impl Device {
 
     pub fn create_tlas(&self, max_instances: u32) -> Result<Tlas> {
         self.create_tlas_with(&TlasDesc { max_instances, flags: AccelFlags::default() })
+    }
+
+    /// Room for `max_instances` TLAS instances, in the backend's native layout (spec
+    /// 2026-12-02-reusable-command-lists §3.2), none written yet.
+    pub fn create_tlas_instances(&self, max_instances: u32) -> Result<TlasInstances> {
+        self.alive()?;
+        if max_instances == 0 {
+            return Err(Error::Value("TLAS instances need room for at least one".into()));
+        }
+        if !self.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
+        let inner = self.observe(self.inner.create_tlas_instances(max_instances))?;
+        Ok(TlasInstances { inner, device: self.clone(), max: max_instances, shared: Arc::new(InstancesShared { written: Mutex::new(Written::default()) }) })
     }
 }
 
@@ -697,7 +1006,7 @@ mod tests {
         list.record(&state, built());
         list.require_built(&state);
         assert!(list.check_submit().is_ok());
-        list.commit();
+        list.commit(&list.check_submit().unwrap());
         assert_eq!(*state.submitted.lock().unwrap(), Some(built()));
         // built by a submitted list
         let mut later = AccelList::default();
@@ -718,13 +1027,13 @@ mod tests {
         let fixed = Arc::new(AccelState::new(AccelKind::Blas(vec![tri(VertexFormat::F32x3, None)]), AccelFlags::default()));
         let mut list = AccelList::default();
         list.record(&fixed, three());
-        assert!(list.check_update(&fixed, &three()).is_err(), "no allow_update");
+        assert!(list.check_update(&fixed, &three(), None).is_err(), "no allow_update");
         let state = updatable();
         let mut list = AccelList::default();
-        assert!(list.check_update(&state, &three()).is_err(), "no build before");
+        assert!(list.check_update(&state, &three(), None).is_err(), "no build before");
         list.record(&state, three());
-        assert!(list.check_update(&state, &three()).is_ok(), "built earlier in the list");
-        assert!(list.check_update(&state, &Built::Blas(vec![Shape::Triangles { vertices: 6, indices: 0 }])).is_err(), "other counts");
+        assert!(list.check_update(&state, &three(), None).is_ok(), "built earlier in the list");
+        assert!(list.check_update(&state, &Built::Blas(vec![Shape::Triangles { vertices: 6, indices: 0 }]), None).is_err(), "other counts");
     }
 
     #[test]
@@ -732,14 +1041,14 @@ mod tests {
         let state = updatable();
         let mut first = AccelList::default();
         first.record(&state, three());
-        first.commit();
+        first.commit(&first.check_submit().unwrap());
         let mut list = AccelList::default();
-        assert!(list.check_update(&state, &three()).is_ok());
+        assert!(list.check_update(&state, &three(), None).is_ok());
         assert!(list.check_submit().is_ok());
         // another list rebuilt it with other counts meanwhile
         let mut other = AccelList::default();
         other.record(&state, Built::Blas(vec![Shape::Triangles { vertices: 6, indices: 0 }]));
-        other.commit();
+        other.commit(&other.check_submit().unwrap());
         assert!(list.check_submit().is_err());
     }
 
@@ -752,10 +1061,10 @@ mod tests {
         let mut list = AccelList::default();
         let built = Built::Tlas(vec![at(&a, d), at(&b, d)]);
         list.record(&tlas, built.clone());
-        assert!(list.check_update(&tlas, &built).is_ok());
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d)])).is_err(), "instance count");
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&c, d)])).is_err(), "BLAS reference");
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&b, InstanceFlags { no_cull: true, ..Default::default() })])).is_err(), "instance flags");
+        assert!(list.check_update(&tlas, &built, None).is_ok());
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d)]), None).is_err(), "instance count");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&c, d)]), None).is_err(), "BLAS reference");
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![at(&a, d), at(&b, InstanceFlags { no_cull: true, ..Default::default() })]), None).is_err(), "instance flags");
     }
 
     #[test]
@@ -767,6 +1076,6 @@ mod tests {
         drop(old);
         // Whatever address the allocator gives the new state, the update names another BLAS.
         let new = updatable();
-        assert!(list.check_update(&tlas, &Built::Tlas(vec![(Arc::downgrade(&new), InstanceFlags::default())])).is_err());
+        assert!(list.check_update(&tlas, &Built::Tlas(vec![(Arc::downgrade(&new), InstanceFlags::default())]), None).is_err());
     }
 }

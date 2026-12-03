@@ -460,7 +460,7 @@ impl CommandListImpl for VulkanCommandList {
 
     fn record(&mut self, op: Op<'_>) -> Result<()> {
         // Builds wait to be merged with the next ones; anything else records them first.
-        if !matches!(op, Op::BuildBlas { .. } | Op::BuildTlas { .. }) {
+        if !matches!(op, Op::BuildBlas { .. } | Op::BuildTlas { .. } | Op::BuildTlasFrom { .. }) {
             self.flush_builds()?;
         }
         let cmd = self.cmd()?;
@@ -516,6 +516,12 @@ impl CommandListImpl for VulkanCommandList {
                 self.pending.push(build);
                 self.keep.push(upload);
                 self.tlas_builds.push(blases);
+            }
+            Op::BuildTlasFrom { tlas, instances, mode } => {
+                let a = acceleration_structure(tlas)?;
+                let i = instances.as_any().downcast_ref::<super::raytracing::VulkanTlasInstances>().ok_or_else(|| Error::Value("expected vulkan TLAS instances".into()))?;
+                let scratch = self.scratch_region(a.scratch_size(mode))?;
+                self.pending.push(a.prepare_build_tlas_from(i, scratch, mode)?);
             }
             Op::BuildBlas { blas, geometry, mode } => {
                 let a = acceleration_structure(blas)?;

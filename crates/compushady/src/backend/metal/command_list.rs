@@ -830,6 +830,9 @@ impl MetalCommandList {
                 self.tlas_builds.push(pending);
                 Ok(())
             }
+            // The core records `BuildTlas` of the written instances instead (Metal creates no
+            // `TlasInstancesImpl`).
+            Op::BuildTlasFrom { .. } => Err(Error::Unsupported("TLAS builds from native instances on Metal".into())),
             Op::BuildBlas { blas, geometry, mode } => {
                 let a = accel(blas)?;
                 let touches = geometry.iter().any(|g| match *g {

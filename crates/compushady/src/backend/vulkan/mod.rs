@@ -1971,6 +1971,13 @@ impl DeviceImpl for VulkanDevice {
         }
         Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_tlas(logical, desc)?))
     }
+    fn create_tlas_instances(&self, max: u32) -> Result<Option<Arc<dyn super::TlasInstancesImpl>>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) on this device".into()));
+        }
+        Ok(Some(Arc::new(raytracing::VulkanTlasInstances::new(logical, max)?)))
+    }
     unsafe fn create_swapchain(
         &self,
         display: raw_window_handle::RawDisplayHandle,

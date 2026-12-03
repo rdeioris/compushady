@@ -15,7 +15,7 @@ use windows::core::Interface;
 
 use super::resource::D3d12Resource;
 use super::{Logical, hr, set_name};
-use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
+use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
 use crate::types::{BufferDesc, HeapType};
 use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
@@ -315,24 +315,34 @@ impl D3d12AccelerationStructure {
         unsafe { upload.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }.map_err(hr("Unable to map the instance buffer"))?;
         let mut blases = Vec::with_capacity(instances.len());
         for (i, inst) in instances.iter().enumerate() {
-            let Some(blas) = inst.blas.as_any().downcast_ref::<D3d12AccelerationStructure>().filter(|b| b.tlas.is_none()) else {
-                unsafe { upload.Unmap(0, None) };
-                return Err(Error::Value("TLAS instances must reference d3d12 BLASes".into()));
-            };
-            let mut transform = [0f32; 12];
-            for r in 0..3 {
-                transform[r * 4..r * 4 + 4].copy_from_slice(&inst.transform[r]);
-            }
-            let desc = D3D12_RAYTRACING_INSTANCE_DESC {
-                Transform: transform,
-                _bitfield1: (inst.id & 0x00ff_ffff) | ((inst.mask as u32) << 24),
-                _bitfield2: (inst.hit_group & 0x00ff_ffff) | (instance_flags(inst.flags) << 24),
-                AccelerationStructure: blas.gpu_address(),
+            let desc = match instance_desc(inst) {
+                Ok(d) => d,
+                Err(e) => {
+                    unsafe { upload.Unmap(0, None) };
+                    return Err(e);
+                }
             };
             unsafe { std::ptr::write_unaligned((mapped as *mut D3D12_RAYTRACING_INSTANCE_DESC).add(i), desc) };
             blases.push(inst.blas.clone());
         }
         unsafe { upload.Unmap(0, None) };
+        self.record_tlas(list, unsafe { upload.GetGPUVirtualAddress() }, instances.len() as u32, scratch, mode)?;
+        Ok((upload, PendingBlases { state: shared.clone(), blases }))
+    }
+
+    /// Record a rebuild (or in-place update) of this TLAS from all of `instances`' room, read
+    /// when the GPU runs the build; the core hands the TLAS its BLASes at submit.
+    pub(crate) fn record_build_tlas_from(&self, list: &ID3D12GraphicsCommandList, instances: &D3d12TlasInstances, scratch: u64, mode: BuildMode) -> Result<()> {
+        let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
+        let max = shared.lock().unwrap().max;
+        if instances.max > max {
+            return Err(Error::Value(format!("instances with room for {}, the TLAS holds at most {max}", instances.max)));
+        }
+        self.record_tlas(list, unsafe { instances.buffer.GetGPUVirtualAddress() }, instances.max, scratch, mode)
+    }
+
+    /// Record the build (or update) of this TLAS from `count` descriptors at GPU address `descs`.
+    fn record_tlas(&self, list: &ID3D12GraphicsCommandList, descs: u64, count: u32, scratch: u64, mode: BuildMode) -> Result<()> {
         let update = mode == BuildMode::Update;
         let mut flags = build_flags(self.flags);
         if update {
@@ -343,16 +353,83 @@ impl D3d12AccelerationStructure {
             Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
                 Flags: flags,
-                NumDescs: instances.len() as u32,
+                NumDescs: count,
                 DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: unsafe { upload.GetGPUVirtualAddress() } },
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: descs },
             },
             // In place: the source is the destination.
             SourceAccelerationStructureData: if update { self.gpu_address() } else { 0 },
             ScratchAccelerationStructureData: scratch,
         };
         unsafe { list4(list)?.BuildRaytracingAccelerationStructure(&build, None) };
-        Ok((upload, PendingBlases { state: shared.clone(), blases }))
+        Ok(())
+    }
+}
+
+/// The native descriptor of `inst`.
+fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<D3D12_RAYTRACING_INSTANCE_DESC> {
+    let Some(blas) = inst.blas.as_any().downcast_ref::<D3d12AccelerationStructure>().filter(|b| b.tlas.is_none()) else {
+        return Err(Error::Value("TLAS instances must reference d3d12 BLASes".into()));
+    };
+    let mut transform = [0f32; 12];
+    for r in 0..3 {
+        transform[r * 4..r * 4 + 4].copy_from_slice(&inst.transform[r]);
+    }
+    Ok(D3D12_RAYTRACING_INSTANCE_DESC {
+        Transform: transform,
+        _bitfield1: (inst.id & 0x00ff_ffff) | ((inst.mask as u32) << 24),
+        _bitfield2: (inst.hit_group & 0x00ff_ffff) | (instance_flags(inst.flags) << 24),
+        AccelerationStructure: blas.gpu_address(),
+    })
+}
+
+/// TLAS instances read when the GPU runs a build (spec 2026-12-02-reusable-command-lists §3.2):
+/// `max` descriptors in an upload buffer, mapped for the object's life. Unused descriptors are
+/// inactive: a null BLAS address and mask 0, which DXR skips.
+pub struct D3d12TlasInstances {
+    logical: Arc<Logical>,
+    buffer: ID3D12Resource,
+    mapped: *mut D3D12_RAYTRACING_INSTANCE_DESC,
+    max: u32,
+}
+
+// The mapping is written only while no submitted build reads it (the core checks).
+unsafe impl Send for D3d12TlasInstances {}
+unsafe impl Sync for D3d12TlasInstances {}
+
+impl D3d12TlasInstances {
+    pub fn new(logical: Arc<Logical>, max: u32) -> Result<Self> {
+        let size = std::mem::size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() as u64 * max as u64;
+        let buffer = buffer(&logical, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let mut mapped = std::ptr::null_mut();
+        unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped)) }.map_err(hr("Unable to map the instance buffer"))?;
+        let out = Self { logical, buffer, mapped: mapped as *mut D3D12_RAYTRACING_INSTANCE_DESC, max };
+        out.write(&[])?;
+        Ok(out)
+    }
+}
+
+impl TlasInstancesImpl for D3d12TlasInstances {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn write(&self, instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        if instances.len() > self.max as usize {
+            return Err(Error::Value(format!("{} instances, room for {}", instances.len(), self.max)));
+        }
+        let descs = instances.iter().map(instance_desc).collect::<Result<Vec<_>>>()?;
+        for i in 0..self.max as usize {
+            let desc = descs.get(i).copied().unwrap_or_default();
+            unsafe { std::ptr::write_unaligned(self.mapped.add(i), desc) };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for D3d12TlasInstances {
+    fn drop(&mut self) {
+        // As the acceleration structures: nothing may still read the descriptors.
+        let _ = self.logical.flush();
     }
 }
 
@@ -378,6 +455,11 @@ impl ResourceImpl for D3d12AccelerationStructure {
     }
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
+    }
+    fn hold_blases(&self, blases: Vec<Arc<dyn ResourceImpl>>) {
+        if let Some(t) = &self.tlas {
+            t.lock().unwrap().blases = blases;
+        }
     }
     fn set_label(&self, label: &str) {
         set_name(&self.result, label);

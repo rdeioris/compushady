@@ -766,6 +766,13 @@ impl DeviceImpl for MetalDevice {
         }
         Ok(Arc::new(raytracing::MetalAccel::new_tlas(self.gpu.clone(), desc)?))
     }
+    fn create_tlas_instances(&self, _max: u32) -> Result<Option<Arc<dyn super::TlasInstancesImpl>>> {
+        if !self.gpu.device.supportsRaytracing() {
+            return Err(Error::Unsupported(format!("ray tracing on {}", self.info.name)));
+        }
+        // Metal encodes builds when they are recorded: the core keeps the instances.
+        Ok(None)
+    }
     unsafe fn create_swapchain(
         &self,
         _display: raw_window_handle::RawDisplayHandle,

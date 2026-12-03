@@ -824,6 +824,13 @@ impl DeviceImpl for D3d12Device {
         }
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, desc)?))
     }
+    fn create_tlas_instances(&self, max: u32) -> Result<Option<Arc<dyn super::TlasInstancesImpl>>> {
+        let logical = self.logical()?;
+        if !logical.raytracing {
+            return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
+        }
+        Ok(Some(Arc::new(raytracing::D3d12TlasInstances::new(logical, max)?)))
+    }
     unsafe fn create_swapchain(
         &self,
         _display: raw_window_handle::RawDisplayHandle,

@@ -17,7 +17,7 @@ use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
 use crate::{
     BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
-    RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, Viewport, resource_key,
+    RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, TlasInstances, Viewport, resource_key,
 };
 
 pub(crate) type Keep = Arc<dyn Any + Send + Sync>;
@@ -239,7 +239,7 @@ impl Device {
         let CommandList { id, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
         let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
         let (shared, recorded) = replay.unzip();
-        let fence = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| match shared {
+        let (fence, read) = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| match shared {
             // A replay is registered as a submission of its recorded list, with its events: the
             // earliest-unfinished rule groups them (spec §6).
             Some(events) => self.lost.record(id, submission, label, events, fence),
@@ -249,6 +249,7 @@ impl Device {
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
         kept.extend(recorded);
+        kept.extend(read);
         Ok(Fence::new(fence, kept, &self.waits, &self.lost))
     }
 
@@ -257,7 +258,8 @@ impl Device {
     /// the device state to the list's entry states, `backend` (with the resolved fix-ups and
     /// whether a full barrier goes first), then the state, build and timestamp commits,
     /// `finish`, `record` (with the fence and the submission's number, for device-lost
-    /// reports), and the descriptor heaps' tracking. Returns the backend's fence.
+    /// reports), and the descriptor heaps' tracking. Returns the backend's fence, and what the
+    /// fence must keep of the TLAS instances the list's builds read (their BLASes).
     pub(crate) fn submit_parts(
         &self,
         mut state: MutexGuard<'_, DeviceState>,
@@ -265,18 +267,23 @@ impl Device {
         finish: impl FnOnce(&mut DeviceState),
         backend: impl FnOnce(&[BarrierImpl<'_>], bool) -> Result<Arc<dyn FenceImpl>>,
         record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
-    ) -> Result<Arc<dyn FenceImpl>> {
-        parts.accel.check_submit()?;
+    ) -> Result<(Arc<dyn FenceImpl>, Option<Keep>)> {
+        // Locks the TLAS instances the list reads until the backend has the fence.
+        let accel = parts.accel.check_submit()?;
         let fix = state.fixups(&parts.tracker);
         let resolved = resolve(&parts.resources, &fix.barriers)?;
+        // A build from instances read at execution reads BLASes the tracker does not see (built
+        // by earlier submissions): a full barrier orders their builds first.
+        let full = fix.full || parts.accel.reads_instances();
         // Only a failure goes through the lost state: a fence the backend returned keeps what its
         // work uses, and a later wait reports a loss.
-        let fence = match backend(&resolved, fix.full) {
+        let fence = match backend(&resolved, full) {
             Ok(fence) => fence,
             Err(e) => return self.lost.observe(Err(e)),
         };
-        state.commit(&parts.tracker, fix.full);
-        parts.accel.commit();
+        state.commit(&parts.tracker, full);
+        parts.accel.commit(&accel);
+        let read = accel.submitted(&fence);
         for t in &parts.timestamps {
             let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
             for (slot, local) in w.iter_mut().zip(&t.local) {
@@ -291,7 +298,7 @@ impl Device {
         for h in &parts.heaps {
             h.track(&fence);
         }
-        Ok(fence)
+        Ok((fence, read))
     }
 
     /// `submit` as a future.
@@ -1533,7 +1540,7 @@ impl CommandList {
             }
         }
         if mode == BuildMode::Update {
-            self.accel.check_update(&blas.state, &built)?;
+            self.accel.check_update(&blas.state, &built, None)?;
         }
         let mut uses = Vec::new();
         // An update reads the BLAS too (in place, spec §3.4): the write covers it.
@@ -1573,7 +1580,7 @@ impl CommandList {
         let list = tlas.instances_impl(instances)?;
         let built = Tlas::built(instances);
         if mode == BuildMode::Update {
-            self.accel.check_update(&tlas.state, &built)?;
+            self.accel.check_update(&tlas.state, &built, Some(tlas))?;
         }
         let mut uses = Vec::new();
         // An update reads the TLAS too (in place, spec §3.4): the write covers it.
@@ -1586,6 +1593,69 @@ impl CommandList {
             self.accel.require_built(&i.blas.state);
         }
         self.accel.record(&tlas.state, built);
+        Ok(())
+    }
+
+    /// Build (or update) `tlas` from what `instances` holds when the list is submitted (spec
+    /// 2026-12-02-reusable-command-lists §3.2): a [`RecordedList`] moves instances between its
+    /// submissions this way. The instances' room must fit the TLAS's. Every BLAS they reference
+    /// must be built earlier in this list or by a list submitted before, and an update must keep
+    /// the BLASes, instance flags and count of the build it refits, and refit a build from
+    /// instances: all checked at submit, where a failure is `Error::Value` naming the TLAS.
+    ///
+    /// D3D12 and Vulkan read the instances when the GPU runs the build; such a build is fenced
+    /// like a heap operation (a full barrier before it, the list's states unknown after it), and
+    /// its submissions begin with a full barrier. Metal encodes the build now from the instances
+    /// written so far: a one-shot list is refused at submit if they were written since (see
+    /// [`TlasInstances`]).
+    pub fn build_tlas_from(&mut self, tlas: &Tlas, instances: &TlasInstances, mode: BuildMode) -> Result<()> {
+        let result = self.build_tlas_from_now(tlas, instances, mode);
+        self.logged(result, || LoggedOp::BuildTlasFrom { tlas: tlas.clone(), instances: instances.clone(), mode })
+    }
+
+    fn build_tlas_from_now(&mut self, tlas: &Tlas, instances: &TlasInstances, mode: BuildMode) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("build_tlas_from")?;
+        self.check_device(&tlas.resource.device)?;
+        self.check_device(&instances.device)?;
+        if !self.device.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
+        if instances.max > tlas.max_instances() {
+            return Err(Error::Value(format!("TLAS instances with room for {}, {} holds at most {}", instances.max, tlas.name(), tlas.max_instances())));
+        }
+        if mode == BuildMode::Update && !tlas.state.flags.allow_update {
+            return Err(Error::Value("update of an acceleration structure created without allow_update".into()));
+        }
+        let mut uses = Vec::new();
+        // An update reads the TLAS too (in place, spec §3.4): the write covers it.
+        self.touch(&mut uses, &tlas.resource.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
+        match &instances.inner {
+            Some(native) => {
+                // The BLASes are known at submit only: fenced, as a heap operation is.
+                self.run(&uses, true, Op::BuildTlasFrom { tlas: tlas.resource.inner.as_ref(), instances: native.as_ref(), mode })?;
+                if self.kept.insert(Arc::as_ptr(native) as *const () as usize) {
+                    self.keep.push(keep(native.clone()));
+                }
+                self.accel.record_from(tlas, instances, mode, None);
+            }
+            None => {
+                // Encoded now (Metal): a build of the instances written so far, checked at submit
+                // against the instances' generation.
+                let w = instances.shared.lock();
+                let written: Vec<TlasInstance<'_>> = w.instances.iter().map(|i| i.instance()).collect();
+                for i in &written {
+                    self.touch(&mut uses, &i.blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
+                }
+                let list = tlas.instances_impl(&written)?;
+                let built = w.built(instances.max);
+                self.run(&uses, false, Op::BuildTlas { tlas: tlas.resource.inner.as_ref(), instances: &list, mode })?;
+                let generation = w.generation;
+                drop(written);
+                drop(w);
+                self.accel.record_from(tlas, instances, mode, Some((generation, built)));
+            }
+        }
         Ok(())
     }
 

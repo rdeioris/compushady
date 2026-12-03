@@ -11,7 +11,7 @@ use crate::bindings::Snapshot;
 use crate::raster_state::RasterState;
 use crate::{
     Blas, BlasGeometry, Buffer, BuildMode, CommandList, Compute, CopyRegion, DepthTarget, DescriptorHeap, DispatchMeshIndirect, DrawIndirect, IndexFormat, InstanceFlags, Load, Rasterizer, RayTracer, Rect,
-    RenderPassDesc, Resource, Result, Texture, TimestampQueries, Tlas, TlasInstance, Viewport,
+    RenderPassDesc, Resource, Result, Texture, TimestampQueries, Tlas, TlasInstance, TlasInstances, Viewport,
 };
 
 /// What recording reads of a pipeline, borrowed from the pipeline or from a log entry.
@@ -223,6 +223,8 @@ pub(crate) enum LoggedOp {
     Copy { src: Resource, dst: Resource, region: CopyRegion },
     BuildBlas { blas: Blas, geometry: Vec<LoggedGeometry>, mode: BuildMode },
     BuildTlas { tlas: Tlas, instances: Vec<LoggedInstance>, mode: BuildMode },
+    /// The instances object, not what it holds: a replay builds from what it holds then.
+    BuildTlasFrom { tlas: Tlas, instances: TlasInstances, mode: BuildMode },
     Barrier(Vec<Resource>),
     /// Group events keep the number they were recorded with: a replay reports the same events.
     PushGroup { seq: u32, name: String },
@@ -334,6 +336,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
                     instances.iter().map(|i| TlasInstance { blas: &i.blas, transform: i.transform, id: i.id, mask: i.mask, hit_group: i.hit_group, flags: i.flags }).collect();
                 list.build_tlas(tlas, &instances, *mode)?
             }
+            LoggedOp::BuildTlasFrom { tlas, instances, mode } => list.build_tlas_from(tlas, instances, *mode)?,
             LoggedOp::Barrier(resources) => {
                 let resources: Vec<&Resource> = resources.iter().collect();
                 list.barrier(&resources)?

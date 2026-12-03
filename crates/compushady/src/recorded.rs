@@ -127,7 +127,7 @@ impl Device {
         let has_builds = r.parts.has_builds();
         let label = if self.lost.breadcrumbs { list.label() } else { String::new() };
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let fence = self.submit_parts(
+        let (fence, read) = self.submit_parts(
             state,
             &r.parts,
             |_| {},
@@ -140,7 +140,9 @@ impl Device {
             },
             |fence, submission| self.lost.record(r.id, submission, label, r.events.clone(), fence),
         )?;
-        Ok(Fence::new(fence, vec![list.inner.clone() as Keep], &self.waits, &self.lost))
+        let mut keep = vec![list.inner.clone() as Keep];
+        keep.extend(read);
+        Ok(Fence::new(fence, keep, &self.waits, &self.lost))
     }
 
     /// Submit `list` by recording its operation log again into a one-shot list (spec §5.1),

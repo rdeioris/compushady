@@ -11,7 +11,7 @@ use ash::vk;
 
 use super::resource::VulkanResource;
 use super::{Logical, vkerr};
-use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl};
+use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
 use crate::types::{BufferDesc, HeapType};
 use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
@@ -407,23 +407,7 @@ impl VulkanAccelerationStructure {
         let mut blases = Vec::with_capacity(instances.len());
         let mut descs = Vec::with_capacity(instances.len());
         for inst in instances {
-            let blas = inst
-                .blas
-                .as_any()
-                .downcast_ref::<VulkanAccelerationStructure>()
-                .filter(|b| b.tlas.is_none())
-                .ok_or_else(|| Error::Value("TLAS instances must reference vulkan BLASes".into()))?;
-            let mut matrix = [0f32; 12];
-            for r in 0..3 {
-                matrix[r * 4..r * 4 + 4].copy_from_slice(&inst.transform[r]);
-            }
-            let flags = instance_flags(inst.flags);
-            descs.push(vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR { matrix },
-                instance_custom_index_and_mask: vk::Packed24_8::new(inst.id & 0x00ff_ffff, inst.mask),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(inst.hit_group & 0x00ff_ffff, flags.as_raw() as u8),
-                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: blas.address },
-            });
+            descs.push(instance_desc(inst)?);
             blases.push(inst.blas.clone());
         }
         let upload = RawBuffer::new(&self.logical, instance_size * descs.len().max(1) as u64, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
@@ -444,6 +428,101 @@ impl VulkanAccelerationStructure {
             ranges: vec![vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instances.len() as u32)],
         };
         Ok((build, upload, PendingBlases { state: shared.clone(), blases }))
+    }
+
+    /// A rebuild (or in-place update) of this TLAS from all of `instances`' room, read when the
+    /// GPU runs the build, for the list to record; the core hands the TLAS its BLASes at submit.
+    pub fn prepare_build_tlas_from(&self, instances: &VulkanTlasInstances, scratch: u64, mode: BuildMode) -> Result<PreparedBuild> {
+        let Some(shared) = &self.tlas else { return Err(Error::Value("not a TLAS".into())) };
+        self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+        let max = shared.lock().unwrap().max;
+        if instances.max > max {
+            return Err(Error::Value(format!("instances with room for {}, the TLAS holds at most {max}", instances.max)));
+        }
+        let update = mode == BuildMode::Update;
+        Ok(PreparedBuild {
+            ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+            flags: build_flags(self.flags),
+            mode: if update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD },
+            // In place: the source is the destination.
+            src: if update { self.handle } else { vk::AccelerationStructureKHR::null() },
+            dst: self.handle,
+            scratch,
+            geometries: vec![instances_geometry(instances.buffer.address)],
+            ranges: vec![vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instances.max)],
+        })
+    }
+}
+
+/// The native instance of `inst`.
+fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<vk::AccelerationStructureInstanceKHR> {
+    let blas = inst
+        .blas
+        .as_any()
+        .downcast_ref::<VulkanAccelerationStructure>()
+        .filter(|b| b.tlas.is_none())
+        .ok_or_else(|| Error::Value("TLAS instances must reference vulkan BLASes".into()))?;
+    let mut matrix = [0f32; 12];
+    for r in 0..3 {
+        matrix[r * 4..r * 4 + 4].copy_from_slice(&inst.transform[r]);
+    }
+    let flags = instance_flags(inst.flags);
+    Ok(vk::AccelerationStructureInstanceKHR {
+        transform: vk::TransformMatrixKHR { matrix },
+        instance_custom_index_and_mask: vk::Packed24_8::new(inst.id & 0x00ff_ffff, inst.mask),
+        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(inst.hit_group & 0x00ff_ffff, flags.as_raw() as u8),
+        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: blas.address },
+    })
+}
+
+/// TLAS instances read when the GPU runs a build (spec 2026-12-02-reusable-command-lists §3.2):
+/// `max` instances in a host-visible buffer, mapped for the object's life (host writes before a
+/// submission are visible to it). Unused instances are inactive: a null BLAS reference and
+/// mask 0.
+pub struct VulkanTlasInstances {
+    logical: Arc<Logical>,
+    buffer: RawBuffer,
+    max: u32,
+}
+
+impl VulkanTlasInstances {
+    pub fn new(logical: Arc<Logical>, max: u32) -> Result<Self> {
+        let size = std::mem::size_of::<vk::AccelerationStructureInstanceKHR>() as u64 * max as u64;
+        let buffer = RawBuffer::new(&logical, size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR, true)?;
+        let out = Self { logical, buffer, max };
+        out.write(&[])?;
+        Ok(out)
+    }
+}
+
+impl TlasInstancesImpl for VulkanTlasInstances {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn write(&self, instances: &[TlasInstanceImpl<'_>]) -> Result<()> {
+        if instances.len() > self.max as usize {
+            return Err(Error::Value(format!("{} instances, room for {}", instances.len(), self.max)));
+        }
+        let descs = instances.iter().map(instance_desc).collect::<Result<Vec<_>>>()?;
+        let inactive = vk::AccelerationStructureInstanceKHR {
+            transform: vk::TransformMatrixKHR { matrix: [0.0; 12] },
+            instance_custom_index_and_mask: vk::Packed24_8::new(0, 0),
+            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, 0),
+            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: 0 },
+        };
+        let out = self.buffer.mapped as *mut vk::AccelerationStructureInstanceKHR;
+        for i in 0..self.max as usize {
+            let desc = descs.get(i).copied().unwrap_or(inactive);
+            unsafe { std::ptr::write_unaligned(out.add(i), desc) };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VulkanTlasInstances {
+    fn drop(&mut self) {
+        // As the acceleration structures: nothing may still read the instances.
+        self.logical.wait_idle();
     }
 }
 
@@ -477,6 +556,11 @@ impl ResourceImpl for VulkanAccelerationStructure {
     }
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
+    }
+    fn hold_blases(&self, blases: Vec<Arc<dyn ResourceImpl>>) {
+        if let Some(t) = &self.tlas {
+            t.lock().unwrap().blases = blases;
+        }
     }
     fn set_label(&self, label: &str) {
         self.logical.name(self.handle, label);

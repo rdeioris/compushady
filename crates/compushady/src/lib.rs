@@ -46,7 +46,7 @@ mod view;
 
 use std::sync::{Arc, Mutex, Weak};
 
-pub use accel::{AccelFlags, Blas, BlasDesc, BlasGeometry, BuildMode, BuildPreference, GeometryDesc, GeometryFlags, InstanceFlags, Tlas, TlasDesc, TlasInstance, VertexFormat};
+pub use accel::{AccelFlags, Blas, BlasDesc, BlasGeometry, BuildMode, BuildPreference, GeometryDesc, GeometryFlags, InstanceFlags, Tlas, TlasDesc, TlasInstance, TlasInstances, VertexFormat};
 pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
 use bindings::{BindingTable, Bindings};
 pub use command_list::CommandList;

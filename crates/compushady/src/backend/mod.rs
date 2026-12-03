@@ -164,6 +164,12 @@ pub trait DeviceImpl: Send + Sync {
     fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
+    /// Room for `max` TLAS instances in the native layout, read by `Op::BuildTlasFrom` when the
+    /// GPU runs the build. `None`: the backend encodes builds when they are recorded (Metal), and
+    /// the core records an `Op::BuildTlas` of the written instances instead.
+    fn create_tlas_instances(&self, _max: u32) -> Result<Option<Arc<dyn TlasInstancesImpl>>> {
+        Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
+    }
     /// # Safety
     /// The handles must be valid and outlive the swapchain.
     unsafe fn create_swapchain(
@@ -300,6 +306,10 @@ pub enum Op<'a> {
     Copy { src: &'a dyn ResourceImpl, dst: &'a dyn ResourceImpl, copy: &'a ResolvedCopy },
     /// `mode` Update refits in place: the structure is the source and the destination.
     BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>], mode: crate::BuildMode },
+    /// A build of all of `instances`' room (the unused entries are inactive) from its native
+    /// buffer, as it is when the GPU runs the build. The core keeps `instances` alive, holds the
+    /// BLASes they reference and hands them to the TLAS (`ResourceImpl::hold_blases`) at submit.
+    BuildTlasFrom { tlas: &'a dyn ResourceImpl, instances: &'a dyn TlasInstancesImpl, mode: crate::BuildMode },
     BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>], mode: crate::BuildMode },
     InitTexture { texture: &'a dyn ResourceImpl },
     /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
@@ -560,6 +570,14 @@ pub struct TlasInstanceImpl<'a> {
     pub flags: crate::InstanceFlags,
 }
 
+/// TLAS instances in the backend's native layout (`DeviceImpl::create_tlas_instances`).
+pub trait TlasInstancesImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    /// Store `instances` (at most the room; the core checked) first, and make the rest of the
+    /// room inactive. The core calls it only while no submitted build reads the instances.
+    fn write(&self, instances: &[TlasInstanceImpl<'_>]) -> Result<()>;
+}
+
 pub trait SwapchainImpl: Send + Sync {
     /// Current size of the swapchain images.
     fn size(&self) -> (u32, u32);
@@ -719,6 +737,9 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn is_acceleration_structure(&self) -> bool {
         false
     }
+    /// A TLAS references `blases` from now on (a submitted `Op::BuildTlasFrom`, in submission
+    /// order): it keeps them alive until it is built again. Ignored by other resources.
+    fn hold_blases(&self, _blases: Vec<Arc<dyn ResourceImpl>>) {}
     /// A texture created as a colour or depth attachment (render pass target). The core asks
     /// the texture itself, never a mip view.
     fn can_be_target(&self) -> bool {

@@ -1022,6 +1022,13 @@ impl CommandListImpl for D3d12CommandList {
                 self.keep.push(unknown(&upload)?);
                 self.tlas_builds.push(blases);
             }
+            Op::BuildTlasFrom { tlas, instances, mode } => {
+                self.bound = Bound::default();
+                let a = acceleration_structure(tlas)?;
+                let i = instances.as_any().downcast_ref::<super::raytracing::D3d12TlasInstances>().ok_or_else(|| Error::Value("expected d3d12 TLAS instances".into()))?;
+                let scratch = self.scratch_region(a.scratch_size(mode))?;
+                a.record_build_tlas_from(&self.list()?, i, scratch, mode)?;
+            }
             Op::BuildBlas { blas, geometry, mode } => {
                 self.bound = Bound::default();
                 let a = acceleration_structure(blas)?;
