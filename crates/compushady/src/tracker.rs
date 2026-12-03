@@ -578,7 +578,7 @@ impl Record {
 }
 
 /// The records of one key, whole or per subresource (split independently of `Entry`).
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 enum REntry {
     Whole(Record),
     Subs(Vec<Record>),
@@ -614,6 +614,26 @@ impl REntry {
                 std::slice::from_mut(&mut v[m])
             }
             (Sub::Sub(_), REntry::Whole(_)) => unreachable!("split above"),
+        }
+    }
+    /// After a whole use: per-subresource records last written on one queue and left by one
+    /// holder become one record, with the latest write and, per queue, the latest read. Waits
+    /// for it can only grow (to a later value of the same queue), and later fix-ups walk one
+    /// record instead of every subresource (a texture array of a thousand mips and slices,
+    /// uploaded one subresource at a time, read whole every submission).
+    fn merge_one_queue(&mut self) {
+        if let REntry::Subs(v) = self
+            && let Some(first) = v.first().copied()
+            && v.iter().all(|r| r.write.0 == first.write.0 && r.holder == first.holder)
+        {
+            let mut merged = first;
+            for r in v.iter() {
+                merged.write.1 = merged.write.1.max(r.write.1);
+                for (m, x) in merged.reads.iter_mut().zip(r.reads) {
+                    *m = (*m).max(x);
+                }
+            }
+            *self = REntry::Whole(merged);
         }
     }
     fn collapse(&mut self) {
@@ -1121,6 +1141,9 @@ impl DeviceState {
                         r.holder = queue;
                     }
                 }
+            }
+            if matches!(entry, LEntry::Whole(_)) {
+                records.merge_one_queue();
             }
             records.collapse();
         }
@@ -1641,6 +1664,32 @@ mod tests {
                 .any(|b| b.sub == Sub::Sub(0) && b.hazard() && b.before.access == Access::Storage),
             "mip 0 still holds list A's write"
         );
+    }
+
+    /// A whole read of a key whose mips were written one by one on one queue merges their
+    /// records: later waits are for the latest of those writes, and walk one record. Writes on
+    /// different queues stay apart.
+    #[test]
+    fn a_whole_use_merges_records_of_one_queue() {
+        let mut dev = DeviceState::new();
+        for m in 0..3 {
+            let mut a = ListTracker::new();
+            a.record(&[mip(m, Access::CopyDst, Stages::TRANSFER)]);
+            dev.commit(&a, false);
+        }
+        let mut read = ListTracker::new();
+        read.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&read, false);
+        let key = whole3(Access::ShaderRead, Stages::COMPUTE).key;
+        assert_eq!(dev.records.get(&key), Some(&REntry::Whole(Record { write: (MAIN, 3), reads: [4, 0, 0], holder: MAIN })));
+        // A write of one mip on another queue: no merge across queues.
+        let mut other = ListTracker::on(1);
+        other.record(&[mip(1, Access::CopyDst, Stages::TRANSFER)]);
+        dev.commit_on(&other, false, 1, 1, false, &[]);
+        let mut read = ListTracker::new();
+        read.record(&[whole3(Access::ShaderRead, Stages::COMPUTE)]);
+        dev.commit(&read, false);
+        assert!(matches!(dev.records.get(&key), Some(REntry::Subs(_))));
     }
 
     #[test]
