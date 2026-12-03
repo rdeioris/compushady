@@ -422,7 +422,15 @@ pub(crate) struct ListTracker {
     ops: u64,
     /// The physical queue the list runs on: the holder of its in-list barriers.
     queue: QueueIndex,
+    /// Timestamp slots the list used, per set (its key): `SLOT_READ` or `SLOT_WRITE` per slot.
+    /// They take part in the waits and the records only, never in states or barriers (spec
+    /// 2026-12-02-async-queues §5).
+    slots: KeyMap<ResourceKey, Vec<u8>>,
 }
+
+/// A timestamp slot the list read (resolved) or wrote.
+const SLOT_READ: u8 = 1;
+const SLOT_WRITE: u8 = 2;
 
 impl ListTracker {
     #[cfg(test)]
@@ -442,6 +450,15 @@ impl ListTracker {
             unknown: false,
             leading_full: false,
             ops: 0,
+            slots: KeyMap::default(),
+        }
+    }
+
+    /// Slots `slots` of the timestamp set `key` (of `count` slots), written or read (resolved).
+    pub fn slot_use(&mut self, key: ResourceKey, count: u32, slots: std::ops::Range<u32>, write: bool) {
+        let v = self.slots.entry(key).or_insert_with(|| vec![0; count as usize]);
+        for s in &mut v[slots.start as usize..slots.end as usize] {
+            *s = (*s).max(if write { SLOT_WRITE } else { SLOT_READ });
         }
     }
 
@@ -812,6 +829,17 @@ impl DeviceState {
                 waits.record(&records.at(m), differs.contains(&(*key, *sub)));
             }
         }
+        // Timestamp slots: a resolve waits for the write, a write for the write and every
+        // resolve (spec §5).
+        for (key, slots) in &list.slots {
+            if let Some(records) = self.records.get(key) {
+                for (m, s) in slots.iter().enumerate() {
+                    if *s != 0 {
+                        waits.record(&records.at(m), *s == SLOT_WRITE);
+                    }
+                }
+            }
+        }
         for (q, v) in self.stored[queue].iter().enumerate() {
             waits.add(q, *v);
         }
@@ -1111,6 +1139,23 @@ impl DeviceState {
             }
             records.collapse();
         }
+        for (key, slots) in &list.slots {
+            let records = self.records.entry(*key).or_insert(REntry::Whole(Record::default()));
+            for (m, s) in slots.iter().enumerate() {
+                if *s == 0 {
+                    continue;
+                }
+                for r in records.get_mut(Sub::Sub(m as u32), slots.len()) {
+                    if *s == SLOT_WRITE {
+                        *r = Record::written(queue, value, queue);
+                    } else {
+                        r.reads[queue] = r.reads[queue].max(value);
+                        r.holder = queue;
+                    }
+                }
+            }
+            records.collapse();
+        }
     }
 
     /// Clean the dirt a full barrier on `queue` covers: the dirt whose write is on `queue` (a
@@ -1224,6 +1269,12 @@ impl DeviceState {
 
     pub fn set_common(&mut self, key: ResourceKey) {
         self.states.insert(key, Entry::Whole(State::COMMON));
+    }
+
+    /// `key` has queue records (tests).
+    #[cfg(test)]
+    pub fn has_records(&self, key: ResourceKey) -> bool {
+        self.records.contains_key(&key)
     }
 
     pub fn forget(&mut self, key: ResourceKey) {

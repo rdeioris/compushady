@@ -77,8 +77,11 @@ pub(crate) struct Log {
     pub(crate) cross: Option<CrossQueue>,
     /// Each `cross_queue` question: (before, from, after, to).
     pub(crate) asked: Vec<(Access, QueueIndex, Access, QueueIndex)>,
-    /// The device has timestamps.
+    /// The device has timestamps (1 ns ticks), on copy lists too with `copy_timestamps`; never
+    /// on the compute queue with `no_compute_timestamps`.
     pub(crate) timestamps: bool,
+    pub(crate) copy_timestamps: bool,
+    pub(crate) no_compute_timestamps: bool,
     /// `settle` calls of lists.
     pub(crate) settles: usize,
     /// The device reports no ray tracing (BLAS, TLAS and native TLAS instances otherwise).
@@ -423,6 +426,7 @@ impl DeviceImpl for FakeDevice {
             raytracing_pipeline: !log.no_rt_pipeline,
             reusable_lists: true,
             timestamps: log.timestamps,
+            copy_timestamps: log.copy_timestamps,
             async_compute: log.queues >= 2,
             copy_queue: log.queues >= 3,
             ..Default::default()
@@ -503,6 +507,12 @@ impl DeviceImpl for FakeDevice {
     }
     fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
         Ok(Arc::new(FakeTimestamps))
+    }
+    fn timestamp_period_ns(&self) -> f64 {
+        if self.log.lock().unwrap().timestamps { 1.0 } else { 0.0 }
+    }
+    fn queue_timestamp_period_ns(&self, queue: QueueIndex) -> f64 {
+        if queue == 1 && self.log.lock().unwrap().no_compute_timestamps { 0.0 } else { self.timestamp_period_ns() }
     }
     fn completed(&self, queue: QueueIndex) -> u64 {
         self.log.lock().unwrap().completed[queue]

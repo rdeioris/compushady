@@ -150,7 +150,7 @@ class DeviceLostTests(unittest.TestCase):
             Buffer(16, device=device)
         self.assertEqual(cm.exception.reason, "test hook")
         report = cm.exception.report
-        self.assertEqual(sorted(report), ["details", "fault_address", "fault_resources", "last_completed", "list", "open_groups", "submission"])
+        self.assertEqual(sorted(report), ["details", "fault_address", "fault_resources", "last_completed", "list", "open_groups", "queue", "submission"])
         self.assertIsInstance(report["submission"], int)
         self.assertEqual(report["open_groups"], [])
         self.assertIsNone(report["fault_address"])

@@ -237,6 +237,12 @@ pub trait DeviceImpl: Send + Sync {
     fn timestamp_period_ns(&self) -> f64 {
         0.0
     }
+    /// Nanoseconds per tick of timestamps written on physical queue `queue` (spec
+    /// 2026-12-02-async-queues §5); 0.0 where its lists cannot write timestamps. The core asks
+    /// it only for an extra queue that exists.
+    fn queue_timestamp_period_ns(&self, _queue: QueueIndex) -> f64 {
+        self.timestamp_period_ns()
+    }
     /// New textures need GPU work (an `Op::InitTexture` in a command list) before first use.
     fn needs_texture_init(&self) -> bool {
         false
@@ -328,6 +334,9 @@ pub struct LostInfo {
     /// The id ([`CommandListImpl::set_list_id`]) of the list the backend knows failed (Metal's
     /// failed command buffer, Vulkan's earliest submitted list short of its AMD end marker).
     pub list: Option<u64>,
+    /// Per physical queue, the id of the earliest list the backend knows did not finish
+    /// (Vulkan's AMD end markers): each queue's candidate (spec 2026-12-02-async-queues §7).
+    pub unfinished: Vec<u64>,
     /// The backend read the groups itself (D3D12 DRED): list label, open groups, last completed.
     pub groups: Option<(String, Vec<String>, Option<String>)>,
     /// Group event numbers the GPU reached: the stack is read at the one belonging to the
@@ -586,9 +595,16 @@ pub trait CommandListImpl: Send {
     fn write_timestamp(&mut self, _q: &dyn TimestampsImpl, _index: u32) -> Result<()> {
         Err(crate::Error::Unsupported("timestamps on this backend".into()))
     }
+    /// Checks before `resolve_timestamps` of `runs` that record nothing (D3D12: a resolve of
+    /// unwritten slots needs WriteBufferImmediate on the list's type): an error leaves the list
+    /// usable.
+    fn check_resolve(&self, _runs: &[TimestampRun]) -> Result<()> {
+        Ok(())
+    }
     /// Write each run's slots of `q` into buffer `dst` at the run's offset, 8 bytes per slot:
     /// the resolved ticks for written runs, zeros for the others (Q2). `dst` is in the copy
-    /// destination state; the core checked the range and the buffer.
+    /// destination state (on a D3D12 copy list: COMMON, promoted implicitly); the core checked
+    /// the range and the buffer.
     fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
         Err(crate::Error::Unsupported("timestamps on this backend".into()))
     }
@@ -640,6 +656,9 @@ pub struct TimestampRun {
     pub slots: std::ops::Range<u32>,
     pub written: bool,
     pub offset: u64,
+    /// Written last by a copy list (D3D12: in the set's COPY_QUEUE_TIMESTAMP heap), as seen
+    /// when the resolve was recorded.
+    pub copy: bool,
 }
 
 /// A debug group event for the backend (names already cut to 64 bytes).

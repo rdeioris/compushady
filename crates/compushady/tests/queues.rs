@@ -682,3 +682,189 @@ fn capabilities_name_the_queues() {
         }
     }
 }
+
+/// Little-endian u64 ticks.
+fn ticks(b: &[u8]) -> Vec<u64> {
+    b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// A pair of timestamps around a dispatch on the compute queue (slots 0, 1), resolved on the
+/// main queue, and around a 16 MB copy on the copy queue (slots 2, 3, with
+/// `Capabilities::copy_timestamps`), resolved on the copy queue (copy-list slots resolve on copy
+/// lists only, spec 2026-12-02-async-queues §5). Neither resolve waits on the host: the core
+/// makes each wait for its writer. Each interval, in its queue's period, is positive and under
+/// a second.
+#[test]
+fn timestamps_on_each_queue() {
+    if no_dxc() {
+        return;
+    }
+    for device in devices() {
+        let caps = device.capabilities();
+        if !caps.timestamps {
+            println!("skipped: {:?} has no timestamps", device.backend());
+            continue;
+        }
+        let queries = device.create_timestamps(4).unwrap();
+        let buf = gpu_u32(&device, &[0; 64]);
+        let slow = slow_increment(&device, &buf);
+        let mut compute = device.create_command_list_for(QueueKind::Compute).unwrap();
+        compute.write_timestamp(&queries, 0).unwrap();
+        compute.dispatch(&slow, 1, 1, 1, &[]).unwrap();
+        compute.write_timestamp(&queries, 1).unwrap();
+        let up = upload_buffer(&device, &[7; 16 << 20]);
+        let big = device.create_buffer(BufferDesc { size: up.size(), ..Default::default() }).unwrap();
+        let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+        if caps.copy_timestamps {
+            copy.write_timestamp(&queries, 2).unwrap();
+        }
+        copy.copy(&up, &big, &CopyRegion::default()).unwrap();
+        if caps.copy_timestamps {
+            copy.write_timestamp(&queries, 3).unwrap();
+        }
+        device.submit(compute).unwrap();
+        device.submit(copy).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 32, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut main = device.create_command_list().unwrap();
+        main.resolve_timestamps(&queries, 0..2, &rb, 0).unwrap();
+        let main_fence = device.submit(main).unwrap();
+        let copy_fence = if caps.copy_timestamps {
+            let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+            copy.resolve_timestamps(&queries, 2..4, &rb, 16).unwrap();
+            Some(device.submit(copy).unwrap())
+        } else {
+            None
+        };
+        main_fence.wait().unwrap();
+        if let Some(f) = copy_fence {
+            f.wait().unwrap();
+        }
+        let t = ticks(&rb.readback(0, 0).unwrap());
+        let mut pairs = vec![(QueueKind::Compute, t[0], t[1])];
+        if caps.copy_timestamps {
+            pairs.push((QueueKind::Copy, t[2], t[3]));
+        }
+        for (kind, start, end) in pairs {
+            let period = device.queue(kind).timestamp_period_ns();
+            assert!(period > 0.0, "{:?} {kind:?}: period {period}", device.backend());
+            let ns = end.wrapping_sub(start) as f64 * period;
+            println!("{:?} {kind:?}: {ns:.0} ns ({period} ns per tick)", device.backend());
+            assert!(end > start && ns < 1e9, "{:?} {kind:?}: ticks {start} -> {end}", device.backend());
+        }
+        clean(&device);
+    }
+}
+
+/// `Queue::timestamp_period_ns` is 0.0 where a queue's lists cannot write timestamps: the copy
+/// queue without `copy_timestamps`, every queue without `timestamps`.
+#[test]
+fn timestamp_period_is_zero_without_timestamps() {
+    for device in devices() {
+        let caps = device.capabilities();
+        let periods: Vec<f64> = QueueKind::ALL.iter().map(|k| device.queue(*k).timestamp_period_ns()).collect();
+        println!("{:?}: periods {periods:?}", device.backend());
+        if !caps.timestamps {
+            assert!(periods.iter().all(|p| *p == 0.0), "{:?}: {periods:?}", device.backend());
+            continue;
+        }
+        assert!(periods[0] > 0.0 && periods[0] == device.timestamp_period_ns(), "{:?}: {periods:?}", device.backend());
+        assert_eq!(periods[2] > 0.0, caps.copy_timestamps, "{:?}: {periods:?}", device.backend());
+        if !caps.copy_timestamps {
+            let queries = device.create_timestamps(2).unwrap();
+            let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+            assert!(matches!(copy.write_timestamp(&queries, 0), Err(Error::Value(_))), "{:?}", device.backend());
+        }
+    }
+}
+
+/// On a copy list (with `copy_timestamps`), a resolve of slots written and unwritten: the
+/// unwritten ones read 0 (D3D12: WriteBufferImmediate on a COPY list, its destination in
+/// COMMON), the written ones in order.
+#[test]
+fn resolve_unwritten_on_copy() {
+    for device in devices() {
+        if !device.capabilities().copy_timestamps {
+            println!("skipped: {:?} has no copy timestamps", device.backend());
+            continue;
+        }
+        let up = upload_buffer(&device, &[3; 4 << 20]);
+        let big = device.create_buffer(BufferDesc { size: up.size(), ..Default::default() }).unwrap();
+        for dst_heap in [HeapType::Readback, HeapType::Default] {
+            let queries = device.create_timestamps(4).unwrap();
+            let rb = device.create_buffer(BufferDesc { size: 32, heap_type: dst_heap, ..Default::default() }).unwrap();
+            let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+            copy.write_timestamp(&queries, 0).unwrap();
+            copy.copy(&up, &big, &CopyRegion::default()).unwrap();
+            copy.write_timestamp(&queries, 2).unwrap();
+            copy.resolve_timestamps(&queries, 0..4, &rb, 0).unwrap();
+            device.submit(copy).unwrap().wait().unwrap();
+            let t = match dst_heap {
+                HeapType::Readback => ticks(&rb.readback(0, 0).unwrap()),
+                _ => {
+                    let out = device.create_buffer(BufferDesc { size: 32, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+                    rb.copy_to(&out, &CopyRegion::default()).unwrap();
+                    ticks(&out.readback(0, 0).unwrap())
+                }
+            };
+            assert_eq!((t[1], t[3]), (0, 0), "{:?} {dst_heap:?}: unwritten slots {t:?}", device.backend());
+            assert!(t[0] > 0 && t[2] >= t[0], "{:?} {dst_heap:?}: written slots {t:?}", device.backend());
+            // A slot a main list wrote last cannot be resolved on a copy list (D3D12 ERROR 733);
+            // the refusal leaves the list usable.
+            let mut main = device.create_command_list().unwrap();
+            main.write_timestamp(&queries, 1).unwrap();
+            device.submit(main).unwrap();
+            let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+            assert!(matches!(copy.resolve_timestamps(&queries, 0..4, &rb, 0), Err(Error::Value(_))), "{:?}", device.backend());
+            copy.resolve_timestamps(&queries, 2..4, &rb, 16).unwrap();
+            device.submit(copy).unwrap().wait().unwrap();
+            let again = match dst_heap {
+                HeapType::Readback => ticks(&rb.readback(0, 0).unwrap()),
+                _ => {
+                    let out = device.create_buffer(BufferDesc { size: 32, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+                    rb.copy_to(&out, &CopyRegion::default()).unwrap();
+                    ticks(&out.readback(0, 0).unwrap())
+                }
+            };
+            assert!(again == t, "{:?} {dst_heap:?}: {again:?} after {t:?}", device.backend());
+        }
+        clean(&device);
+    }
+}
+
+/// Slots written on the copy queue cannot be resolved on the main or compute queue (D3D12
+/// resolves a COPY_QUEUE_TIMESTAMP heap on COPY lists only, ERROR 733): `Error::Value`, the list
+/// stays usable, and the same range resolves on the copy queue, next to slots written on main
+/// resolved on main.
+#[test]
+fn resolve_copy_slots_on_main() {
+    for device in devices() {
+        if !device.capabilities().copy_timestamps {
+            println!("skipped: {:?} has no copy timestamps", device.backend());
+            continue;
+        }
+        let queries = device.create_timestamps(4).unwrap();
+        let up = upload_buffer(&device, &[5; 4 << 20]);
+        let big = device.create_buffer(BufferDesc { size: up.size(), ..Default::default() }).unwrap();
+        let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+        copy.write_timestamp(&queries, 0).unwrap();
+        copy.copy(&up, &big, &CopyRegion::default()).unwrap();
+        copy.write_timestamp(&queries, 1).unwrap();
+        device.submit(copy).unwrap();
+        let mut main = device.create_command_list().unwrap();
+        main.write_timestamp(&queries, 2).unwrap();
+        device.submit(main).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 32, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        for kind in [QueueKind::Main, QueueKind::Compute] {
+            let mut list = device.create_command_list_for(kind).unwrap();
+            assert!(matches!(list.resolve_timestamps(&queries, 0..4, &rb, 0), Err(Error::Value(_))), "{:?} {kind:?}", device.backend());
+            list.resolve_timestamps(&queries, 2..4, &rb, 16).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+        }
+        let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+        copy.resolve_timestamps(&queries, 0..2, &rb, 0).unwrap();
+        device.submit(copy).unwrap().wait().unwrap();
+        let t = ticks(&rb.readback(0, 0).unwrap());
+        assert!(t[0] > 0 && t[1] >= t[0] && t[2] > 0 && t[3] == 0, "{:?}: {t:?}", device.backend());
+        clean(&device);
+    }
+}

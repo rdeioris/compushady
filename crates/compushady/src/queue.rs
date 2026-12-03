@@ -154,13 +154,19 @@ impl Queue {
         Ok(())
     }
 
-    /// Nanoseconds per tick of timestamps written on this queue; 0.0 where lists of this kind
-    /// cannot write timestamps.
+    /// Nanoseconds per tick of timestamps written on this queue (spec 2026-12-02-async-queues
+    /// §5); 0.0 where lists of this kind cannot write timestamps. An aliased queue has the main
+    /// queue's period. Ticks of different queues compare only approximately (see
+    /// [`TimestampQueries`](crate::TimestampQueries)).
     pub fn timestamp_period_ns(&self) -> f64 {
-        if self.kind == QueueKind::Copy && !self.device.capabilities().copy_timestamps {
+        let caps = self.device.capabilities();
+        if !caps.timestamps || (self.kind == QueueKind::Copy && !caps.copy_timestamps) {
             return 0.0;
         }
-        self.device.inner.timestamp_period_ns()
+        match self.device.queue_index(self.kind) {
+            MAIN => self.device.inner.timestamp_period_ns(),
+            q => self.device.inner.queue_timestamp_period_ns(q),
+        }
     }
 }
 

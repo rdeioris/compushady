@@ -1,21 +1,70 @@
 //! GPU timestamps (spec 2026-11-28-timestamps-debugging-design §3).
 
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::backend::{TimestampRun, TimestampsImpl};
-use crate::{Device, Error, Result};
+use crate::tracker::DeviceState;
+use crate::{Device, Error, QueueKind, Result};
+
+/// What wrote a slot last, as seen at record time (spec 2026-12-02-async-queues §5): nothing, a
+/// list of another kind than copy, or a copy list (D3D12 keeps those in a second heap).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Slot {
+    #[default]
+    Unwritten,
+    Written,
+    WrittenOnCopy,
+}
+
+impl Slot {
+    /// The tag a write on a list of `kind` leaves.
+    pub(crate) fn by(kind: QueueKind) -> Slot {
+        if kind == QueueKind::Copy { Slot::WrittenOnCopy } else { Slot::Written }
+    }
+}
+
+/// The slots submitted lists wrote, shared by a set's handles and the lists that use it. Its
+/// address is the set's tracker key (spec 2026-12-02-async-queues §5: one subresource per
+/// slot, waits only); the records are forgotten when the last holder drops it, before its
+/// memory can go to anything else.
+pub(crate) struct Written {
+    pub(crate) slots: Mutex<Vec<Slot>>,
+    state: Weak<Mutex<DeviceState>>,
+}
+
+impl Written {
+    /// The tracker key of the set.
+    pub(crate) fn key(self: &Arc<Self>) -> crate::tracker::ResourceKey {
+        Arc::as_ptr(self) as usize
+    }
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            state.lock().unwrap_or_else(|e| e.into_inner()).forget(self as *const Written as usize);
+        }
+    }
+}
 
 /// `count()` timestamp slots ([`Device::create_timestamps`]): written by
 /// [`CommandList::write_timestamp`](crate::CommandList::write_timestamp), resolved into buffers
-/// as little-endian u64 ticks ([`Device::timestamp_period_ns`] nanoseconds each).
+/// as little-endian u64 ticks ([`Queue::timestamp_period_ns`](crate::Queue::timestamp_period_ns)
+/// nanoseconds each, for the queue that wrote them).
+///
+/// One set may be written and resolved on every queue: a slot is tracked like a resource, so a
+/// resolve waits on the GPU for the list that wrote the slot on another queue, and two writes
+/// of a slot on different queues run in submission order (spec 2026-12-02-async-queues §5).
+/// Ticks of different queues are comparable only approximately: within a couple of
+/// microseconds on D3D12, one clock on Vulkan and Metal on the devices measured.
 #[derive(Clone)]
 pub struct TimestampQueries {
     pub(crate) inner: Arc<dyn TimestampsImpl>,
     count: u32,
     pub(crate) device: Device,
-    /// Slots a submitted list wrote (Q2).
-    pub(crate) written: Arc<Mutex<Vec<bool>>>,
+    /// Slots a submitted list wrote (Q2), and with which kind of list.
+    pub(crate) written: Arc<Written>,
 }
 
 impl TimestampQueries {
@@ -36,10 +85,14 @@ impl Device {
             return Err(Error::Value("a TimestampQueries needs at least one slot".into()));
         }
         let inner = self.observe(self.inner.create_timestamps(count))?;
-        Ok(TimestampQueries { inner, count, device: self.clone(), written: Arc::new(Mutex::new(vec![false; count as usize])) })
+        let written = Arc::new(Written { slots: Mutex::new(vec![Slot::Unwritten; count as usize]), state: Arc::downgrade(&self.state) });
+        // Whatever an object freed at this address left is not this set's.
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).forget(written.key());
+        Ok(TimestampQueries { inner, count, device: self.clone(), written })
     }
 
-    /// Nanoseconds per tick of resolved timestamps.
+    /// Nanoseconds per tick of timestamps written on the main queue
+    /// ([`Queue::timestamp_period_ns`](crate::Queue::timestamp_period_ns) for the others).
     pub fn timestamp_period_ns(&self) -> f64 {
         self.inner.timestamp_period_ns()
     }
@@ -64,9 +117,9 @@ pub(crate) fn check_range(count: u32, range: &Range<u32>, offset: u64, buffer_si
     Ok(())
 }
 
-/// `range` cut into runs of slots that are all written or all not.
-pub(crate) fn runs(range: Range<u32>, written: impl Fn(u32) -> bool) -> Vec<(Range<u32>, bool)> {
-    let mut out: Vec<(Range<u32>, bool)> = Vec::new();
+/// `range` cut into runs of slots with the same tag.
+pub(crate) fn runs(range: Range<u32>, written: impl Fn(u32) -> Slot) -> Vec<(Range<u32>, Slot)> {
+    let mut out: Vec<(Range<u32>, Slot)> = Vec::new();
     for i in range {
         let w = written(i);
         match out.last_mut() {
@@ -78,9 +131,12 @@ pub(crate) fn runs(range: Range<u32>, written: impl Fn(u32) -> bool) -> Vec<(Ran
 }
 
 /// `runs` with each run's destination: slot `s` goes to `offset + 8 * (s - first slot)` (R11).
-pub(crate) fn placed_runs(range: Range<u32>, offset: u64, written: impl Fn(u32) -> bool) -> Vec<TimestampRun> {
+pub(crate) fn placed_runs(range: Range<u32>, offset: u64, written: impl Fn(u32) -> Slot) -> Vec<TimestampRun> {
     let first = range.start;
-    runs(range, written).into_iter().map(|(slots, written)| TimestampRun { offset: offset + 8 * (slots.start - first) as u64, slots, written }).collect()
+    runs(range, written)
+        .into_iter()
+        .map(|(slots, tag)| TimestampRun { offset: offset + 8 * (slots.start - first) as u64, slots, written: tag != Slot::Unwritten, copy: tag == Slot::WrittenOnCopy })
+        .collect()
 }
 
 #[cfg(test)]
@@ -100,16 +156,29 @@ mod tests {
         assert!(matches!(&e, Error::Value(m) if m.contains("overflows")), "{e:?}");
     }
 
+    const W: Slot = Slot::Written;
+    const C: Slot = Slot::WrittenOnCopy;
+    const U: Slot = Slot::Unwritten;
+
     #[test]
     fn runs_split_written_and_unwritten_slots() {
-        let written = [true, true, false, true, false, false];
-        assert_eq!(runs(0..6, |i| written[i as usize]), vec![(0..2, true), (2..3, false), (3..4, true), (4..6, false)]);
-        assert_eq!(runs(2..4, |i| written[i as usize]), vec![(2..3, false), (3..4, true)]);
+        let written = [W, W, U, W, U, U];
+        assert_eq!(runs(0..6, |i| written[i as usize]), vec![(0..2, W), (2..3, U), (3..4, W), (4..6, U)]);
+        assert_eq!(runs(2..4, |i| written[i as usize]), vec![(2..3, U), (3..4, W)]);
+    }
+
+    #[test]
+    fn runs_split_by_the_kind_that_wrote() {
+        // D3D12 resolves each run from the heap its slots were written in.
+        let written = [W, C, C, U, W];
+        assert_eq!(runs(0..5, |i| written[i as usize]), vec![(0..1, W), (1..3, C), (3..4, U), (4..5, W)]);
+        let placed: Vec<(Range<u32>, bool, bool)> = placed_runs(0..5, 0, |i| written[i as usize]).into_iter().map(|r| (r.slots, r.written, r.copy)).collect();
+        assert_eq!(placed, vec![(0..1, true, false), (1..3, true, true), (3..4, false, false), (4..5, true, false)]);
     }
 
     #[test]
     fn placed_runs_start_at_the_offset() {
-        let written = [true, true, false, true, false, false];
+        let written = [W, W, U, W, U, U];
         let placed: Vec<(Range<u32>, bool, u64)> = placed_runs(2..6, 16, |i| written[i as usize]).into_iter().map(|r| (r.slots, r.written, r.offset)).collect();
         assert_eq!(placed, vec![(2..3, false, 16), (3..4, true, 24), (4..6, false, 32)]);
     }

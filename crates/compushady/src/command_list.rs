@@ -15,6 +15,7 @@ use crate::oplog::{LoggedOp, LoggedPass, PipeRef, RasterRef};
 use crate::recorded::RecordedList;
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
 use crate::stamps::MAIN;
+use crate::timestamps::Slot;
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, QueueOracle, ResourceKey, Stages, State, Sub, Transition, Use, subresource, view_subs};
 use crate::{
     BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
@@ -118,8 +119,9 @@ pub struct CommandList {
 /// part of `submit` runs on it, once for a one-shot list and at every submission of a
 /// recorded one.
 pub(crate) struct SubmitParts {
-    /// The physical queue the list runs on.
+    /// The physical queue the list runs on, and the list's kind.
     queue: QueueIndex,
+    kind: QueueKind,
     tracker: ListTracker,
     resources: KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
     heaps: Vec<DescriptorHeap>,
@@ -133,16 +135,22 @@ impl SubmitParts {
         self.queue
     }
 
+    /// The list's kind.
+    pub(crate) fn kind(&self) -> QueueKind {
+        self.kind
+    }
+
     /// The list builds or updates an acceleration structure.
     pub(crate) fn has_builds(&self) -> bool {
         self.accel.has_builds()
     }
 }
 
-/// The slots one `TimestampQueries` was written in this list (committed at submit, Q2).
+/// The slots one `TimestampQueries` was written in this list (committed at submit, Q2), with
+/// the tag each write leaves.
 struct ListTimestamps {
-    written: Arc<std::sync::Mutex<Vec<bool>>>,
-    local: Vec<bool>,
+    written: Arc<crate::timestamps::Written>,
+    local: Vec<Slot>,
 }
 
 /// A pipeline's bindings as the list last recorded them: the backend's frozen bindings and the
@@ -255,8 +263,8 @@ impl Device {
         // Held across the backend submit: submissions and state updates happen in one order.
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
-        let CommandList { id, queue, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
-        let parts = SubmitParts { queue, tracker, resources, heaps, accel, timestamps };
+        let CommandList { id, kind, queue, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
+        let parts = SubmitParts { queue, kind, tracker, resources, heaps, accel, timestamps };
         let (shared, recorded) = replay.unzip();
         let (fence, read) = self.submit_parts(
             state,
@@ -267,8 +275,8 @@ impl Device {
             |fence, submission| match shared {
                 // A replay is registered as a submission of its recorded list, with its events: the
                 // earliest-unfinished rule groups them (spec §6).
-                Some(events) => self.lost.record(queue, id, submission, label, events, fence),
-                None => self.lost.record(queue, id, submission, label, groups.into_events(), fence),
+                Some(events) => self.lost.record(queue, kind, id, submission, label, events, fence),
+                None => self.lost.record(queue, kind, id, submission, label, groups.into_events(), fence),
             },
         )?;
         let SubmitParts { resources, heaps, .. } = parts;
@@ -341,9 +349,11 @@ impl Device {
         parts.accel.commit_blases(&mut state, &accel.held_blases());
         let read = accel.submitted(&fence);
         for t in &parts.timestamps {
-            let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = t.written.slots.lock().unwrap_or_else(|e| e.into_inner());
             for (slot, local) in w.iter_mut().zip(&t.local) {
-                *slot |= *local;
+                if *local != Slot::Unwritten {
+                    *slot = *local;
+                }
             }
         }
         finish(&mut state, value);
@@ -680,10 +690,14 @@ impl CommandList {
         Ok(())
     }
 
-    /// Timestamps on this list (copy lists: with `Capabilities::copy_timestamps`).
+    /// Timestamps on this list (copy lists: with `Capabilities::copy_timestamps`; compute lists:
+    /// where the compute queue can write them, `Queue::timestamp_period_ns` not 0).
     fn timestamps_allowed(&self, what: &str) -> Result<()> {
         if self.kind == QueueKind::Copy && !self.device.capabilities().copy_timestamps {
             return Err(Error::Value(format!("{what} on a copy command list of a device without Capabilities::copy_timestamps")));
+        }
+        if self.kind == QueueKind::Compute && self.device.queue(QueueKind::Compute).timestamp_period_ns() == 0.0 && self.device.capabilities().timestamps {
+            return Err(Error::Value(format!("{what} on a compute command list: this device's compute queue cannot write timestamps")));
         }
         Ok(())
     }
@@ -932,7 +946,7 @@ impl CommandList {
         let i = match self.timestamps.iter().position(|t| Arc::ptr_eq(&t.written, &q.written)) {
             Some(i) => i,
             None => {
-                self.timestamps.push(ListTimestamps { written: q.written.clone(), local: vec![false; q.count() as usize] });
+                self.timestamps.push(ListTimestamps { written: q.written.clone(), local: vec![Slot::Unwritten; q.count() as usize] });
                 if self.kept.insert(Arc::as_ptr(&q.inner) as *const () as usize) {
                     self.keep.push(keep(q.inner.clone()));
                 }
@@ -981,7 +995,9 @@ impl CommandList {
             self.poisoned = true;
             return self.device.observe(Err(e));
         }
-        self.list_timestamps(queries).local[index as usize] = true;
+        self.list_timestamps(queries).local[index as usize] = Slot::by(self.kind);
+        // A write of the slot: later uses on other queues wait for it (spec 2026-12-02-async-queues §5).
+        self.tracker.slot_use(queries.written.key(), queries.count(), index..index + 1, true);
         Ok(())
     }
 
@@ -995,6 +1011,11 @@ impl CommandList {
     /// in the same list is an `Error::Value`. Uses the list cannot see are not refused: a
     /// resource aliasing `buffer` in a heap, or `buffer` reached through a descriptor heap or
     /// bindless slots, reads its old contents there.
+    ///
+    /// Slots written on another queue are waited for. A copy list resolves only slots copy lists
+    /// wrote last (and unwritten ones), and main and compute lists only slots main or compute
+    /// lists wrote last: anything else is an `Error::Value` that leaves the list usable, on every
+    /// backend (D3D12 resolves each query heap type only on its own list types).
     pub fn resolve_timestamps(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
         let result = self.resolve_timestamps_now(queries, range.clone(), buffer, offset);
         self.logged(result, || LoggedOp::ResolveTimestamps { queries: queries.clone(), range, buffer: buffer.clone(), offset })
@@ -1015,14 +1036,26 @@ impl CommandList {
             return Err(Error::Value("resolve_timestamps cannot write an Upload buffer: use a Default or Readback one".into()));
         }
         crate::timestamps::check_range(queries.count(), &range, offset, buffer.size())?;
-        let committed = queries.written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let committed = queries.written.slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let local = self.list_timestamps(queries).local.clone();
-        let runs = crate::timestamps::placed_runs(range, offset, |i| committed[i as usize] || local[i as usize]);
+        let runs = crate::timestamps::placed_runs(range, offset, |i| if local[i as usize] != Slot::Unwritten { local[i as usize] } else { committed[i as usize] });
+        // A D3D12 query heap resolves only on its own list types (ERROR 733): one rule on every
+        // backend (spec 2026-12-02-async-queues §5, §12).
+        let copy = self.kind == QueueKind::Copy;
+        if runs.iter().any(|r| r.written && r.copy != copy) {
+            let (them, here) = if copy { ("main or compute", "a copy") } else { ("copy", "a main or compute") };
+            return Err(Error::Value(format!("resolve_timestamps of slots last written by {them} lists on {here} command list: resolve them on a list of the kind that wrote them")));
+        }
+        self.inner.check_resolve(&runs)?;
         let mut uses = self.take_uses();
         self.resource_use(&mut uses, buffer, Access::CopyDst, Stages::TRANSFER)?;
         let q = queries.inner.clone();
         self.run_with(&uses, false, |inner| inner.resolve_timestamps(q.as_ref(), &runs, buffer.inner.as_ref()))?;
         self.uses = uses;
+        // Reads of the written slots (the others resolve to 0 without reading them).
+        for run in runs.iter().filter(|r| r.written) {
+            self.tracker.slot_use(queries.written.key(), queries.count(), run.slots.clone(), false);
+        }
         if self.device.inner.resolves_at_submit() {
             self.resolved_late.insert(resource_key(&buffer.inner));
         }
@@ -2050,7 +2083,7 @@ impl CommandList {
             return Err(Error::Value("finish of a command list with an open render pass: call end_render first".into()));
         }
         self.groups.check_closed("finish")?;
-        let CommandList { device, id, queue, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, log, .. } = self;
+        let CommandList { device, id, kind, queue, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, log, .. } = self;
         // Without a native body (the backend's lists run once), every submission replays `log`.
         let body = if inner.wants_second_copy() {
             // Two native copies taking turns (D3D12, spec §5.2): the second records the log
@@ -2060,7 +2093,7 @@ impl CommandList {
         } else {
             device.observe(inner.finish())?
         };
-        let parts = SubmitParts { queue, tracker, resources, heaps, accel, timestamps };
+        let parts = SubmitParts { queue, kind, tracker, resources, heaps, accel, timestamps };
         Ok(RecordedList::new(device, id, parts, keep, groups.into_events().into(), label, body, log))
     }
 

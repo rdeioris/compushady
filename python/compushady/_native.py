@@ -289,6 +289,7 @@ class _DeviceLostReport(ctypes.Structure):
         ("fault_resource_count", ctypes.c_uint32),
         ("details", ctypes.c_char_p),
         ("submission", ctypes.c_uint64),
+        ("queue", ctypes.c_uint32),
     ]
 
 
@@ -632,6 +633,7 @@ def _last_device_lost(message):
         "fault_resources": [text(report.fault_resources[i]) for i in range(report.fault_resource_count)],
         "details": text(report.details) or "",
         "submission": report.submission,
+        "queue": report.queue,
     }
 
 

@@ -280,6 +280,9 @@ pub(crate) struct Queue {
     /// The pipeline stages the family supports (spec 2026-12-02-async-queues §6.2: from its
     /// queue flags, Vulkan has no query), which barriers on this queue are masked to.
     pub stages: vk::PipelineStageFlags,
+    /// Lists on the queue write timestamps: the device has them, and the family is not
+    /// transfer-only and has `timestampValidBits` (spec 2026-12-02-async-queues §5, §6.2).
+    pub timestamps: bool,
     /// The family's command pool of synchronous paths and recorded-list prefixes.
     pool: vk::CommandPool,
     /// The command buffer of synchronous paths (from `pool`); its mutex also guards `pool` and
@@ -615,6 +618,9 @@ pub(crate) enum Markers {
         /// submission's timeline value (recorded lists only; 0 otherwise).
         latest: Box<[std::sync::atomic::AtomicU64]>,
         values: Box<[std::sync::atomic::AtomicU64]>,
+        /// Beside each slot's owner: the physical queue of its latest submission (spec
+        /// 2026-12-02-async-queues §7: each queue's earliest unfinished list is a candidate).
+        queues: Box<[std::sync::atomic::AtomicUsize]>,
         /// The last submit number given.
         submits: std::sync::atomic::AtomicU64,
     },
@@ -677,6 +683,7 @@ impl Markers {
                 submitted: zeros(),
                 latest: zeros(),
                 values: zeros(),
+                queues: (0..MARKER_SLOTS).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
                 submits,
             })
         }
@@ -715,12 +722,13 @@ impl Markers {
     /// markers). The core's state lock is held: submit numbers follow queue order. `pending`
     /// tells whether a timeline value is still pending: a recorded list submitted again while
     /// an earlier submission of it runs keeps that earlier number (`claimed`).
-    pub(crate) fn claim(&self, ticket: u32, list_id: u64, pending: impl Fn(u64) -> bool) -> u64 {
+    pub(crate) fn claim(&self, ticket: u32, list_id: u64, queue: QueueIndex, pending: impl Fn(u64) -> bool) -> u64 {
         use std::sync::atomic::Ordering::SeqCst;
-        let Markers::Amd { owner, list, submitted, latest, values, submits, .. } = self else { return 0 };
+        let Markers::Amd { owner, list, submitted, latest, values, queues, submits, .. } = self else { return 0 };
         let slot = (ticket % MARKER_SLOTS) as usize;
         let n = submits.fetch_add(1, SeqCst) + 1;
-        let current = MarkerSlot { owner: owner[slot].load(SeqCst), list: list[slot].load(SeqCst), submitted: submitted[slot].load(SeqCst), end_word: 0 };
+        let current = MarkerSlot { owner: owner[slot].load(SeqCst), list: list[slot].load(SeqCst), submitted: submitted[slot].load(SeqCst), end_word: 0, queue: queues[slot].load(SeqCst) };
+        queues[slot].store(queue, SeqCst);
         let still_running = current.owner == ticket && pending(values[slot].load(SeqCst));
         list[slot].store(list_id, SeqCst);
         submitted[slot].store(claimed(current, ticket, still_running, n), SeqCst);
@@ -743,8 +751,8 @@ impl Markers {
     }
 
     /// AMD markers: `claim` and `record_end` of a one-shot list.
-    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32, list_id: u64) -> u64 {
-        let n = self.claim(ticket, list_id, |_| false);
+    pub(crate) unsafe fn end(&self, cmd: vk::CommandBuffer, ticket: u32, list_id: u64, queue: QueueIndex) -> u64 {
+        let n = self.claim(ticket, list_id, queue, |_| false);
         unsafe { self.record_end(cmd, ticket) };
         n
     }
@@ -777,25 +785,40 @@ impl Markers {
     /// AMD markers: the core's id of the list that hung (`hung_list`), `None` when every
     /// submitted list kept in a slot reached its end marker.
     fn hung(&self) -> Option<u64> {
+        hung_list(self.slots())
+    }
+
+    /// AMD markers: per physical queue, the core's id of the earliest submitted list that did
+    /// not reach its end marker (spec 2026-12-02-async-queues §7).
+    fn unfinished(&self) -> Vec<u64> {
+        unfinished_lists(self.slots())
+    }
+
+    fn slots(&self) -> Vec<MarkerSlot> {
         use std::sync::atomic::Ordering::SeqCst;
-        let Markers::Amd { map, owner, list, submitted, .. } = self else { return None };
-        hung_list((0..MARKER_SLOTS as usize).map(|i| MarkerSlot {
-            owner: owner[i].load(SeqCst),
-            list: list[i].load(SeqCst),
-            submitted: submitted[i].load(SeqCst),
-            end_word: unsafe { std::ptr::read_volatile(map.0.add(MARKER_SLOTS as usize + i)) },
-        }))
+        let Markers::Amd { map, owner, list, submitted, queues, .. } = self else { return Vec::new() };
+        (0..MARKER_SLOTS as usize)
+            .map(|i| MarkerSlot {
+                owner: owner[i].load(SeqCst),
+                list: list[i].load(SeqCst),
+                submitted: submitted[i].load(SeqCst),
+                end_word: unsafe { std::ptr::read_volatile(map.0.add(MARKER_SLOTS as usize + i)) },
+                queue: queues[i].load(SeqCst),
+            })
+            .collect()
     }
 }
 
 /// What a marker slot holds: its owner's ticket (`u32::MAX`: never submitted), the core's id
-/// of its list, its submit number (0: none) and its end word.
+/// of its list, its submit number (0: none), its end word and the physical queue it was
+/// submitted on.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MarkerSlot {
     pub owner: u32,
     pub list: u64,
     pub submitted: u64,
     pub end_word: u32,
+    pub queue: QueueIndex,
 }
 
 /// The list that hung: the earliest submitted one whose end word is not its end value. The
@@ -807,6 +830,16 @@ pub(crate) fn hung_list(slots: impl IntoIterator<Item = MarkerSlot>) -> Option<u
         .filter(|s| s.owner != u32::MAX && s.submitted != 0 && s.end_word != end_value(s.owner))
         .min_by_key(|s| s.submitted)
         .and_then(|s| (s.list != 0).then_some(s.list))
+}
+
+/// `hung_list` on each physical queue's slots, in queue order (each queue runs its lists in
+/// submission order; the queues run concurrently).
+pub(crate) fn unfinished_lists(slots: impl IntoIterator<Item = MarkerSlot>) -> Vec<u64> {
+    let slots: Vec<MarkerSlot> = slots.into_iter().collect();
+    let mut queues: Vec<QueueIndex> = slots.iter().map(|s| s.queue).collect();
+    queues.sort_unstable();
+    queues.dedup();
+    queues.into_iter().filter_map(|q| hung_list(slots.iter().copied().filter(|s| s.queue == q))).collect()
 }
 
 /// The number a submission of list `ticket` (the queue's `n`-th) leaves in its slot, which held
@@ -1331,8 +1364,10 @@ impl VulkanDevice {
                     } else {
                         None
                     };
-                    let stages = FamilyInfo::of(&families[f as usize]).stages();
-                    Ok(Queue { queue, family: f, stages, pool, cmd: Mutex::new(cmd), fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) })
+                    let info = FamilyInfo::of(&families[f as usize]);
+                    let stages = info.stages();
+                    let queue_timestamps = timestamps && !info.transfer_only() && families[f as usize].timestamp_valid_bits > 0;
+                    Ok(Queue { queue, family: f, stages, timestamps: queue_timestamps, pool, cmd: Mutex::new(cmd), fence, timeline, inflight: Mutex::new(Inflight::default()), scratch_pool: Mutex::new(crate::scratch::Pool::new()) })
                 })();
                 match made_queue {
                     Ok(q) => made.push(q),
@@ -2254,7 +2289,12 @@ impl DeviceImpl for VulkanDevice {
     }
     /// Read fresh on every call: MoltenVK updates `timestampPeriod` at run time.
     fn timestamp_period_ns(&self) -> f64 {
-        if !self.logical().is_ok_and(|l| l.timestamps) {
+        self.queue_timestamp_period_ns(MAIN)
+    }
+    /// One `timestampPeriod` for every queue; 0.0 on a queue whose family cannot write
+    /// timestamps (spec 2026-12-02-async-queues §5).
+    fn queue_timestamp_period_ns(&self, queue: QueueIndex) -> f64 {
+        if !self.logical().is_ok_and(|l| l.timestamps && l.queues.get(queue).is_some_and(|q| q.timestamps)) {
             return 0.0;
         }
         unsafe { self.instance.instance.get_physical_device_properties(self.physical) }.limits.timestamp_period as f64
@@ -2300,11 +2340,11 @@ impl DeviceImpl for VulkanDevice {
     /// there; `lost_info` says so).
     fn lost_reason(&self) -> Option<String> {
         let Some(Ok(l)) = self.logical.get() else { return None };
-        let t = l.main().timeline?;
-        match unsafe { l.device.get_semaphore_counter_value(t) } {
+        // Every queue's timeline (spec 2026-12-02-async-queues §7): any of them reports the loss.
+        l.queues.iter().filter_map(|q| q.timeline).find_map(|t| match unsafe { l.device.get_semaphore_counter_value(t) } {
             Err(vk::Result::ERROR_DEVICE_LOST) => Some("VK_ERROR_DEVICE_LOST".into()),
             _ => None,
-        }
+        })
     }
     /// Known from the physical device (`plan`): the device is not opened for it.
     fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
@@ -2333,16 +2373,22 @@ impl DeviceImpl for VulkanDevice {
                 // The end markers name the list, also when the hang follows its last group
                 // event or it has none; the reached numbers then give its groups.
                 info.list = m.hung();
+                info.unfinished = m.unfinished();
                 info.open_at = reached.clone();
                 info.completed_at = reached;
             }
             Some(Markers::Nv { loader }) if driver_lost() => {
-                let _queue = l.main().cmd.lock().unwrap_or_else(|e| e.into_inner());
-                let n = unsafe { loader.get_queue_checkpoint_data_len(l.main().queue) };
-                let mut data = vec![vk::CheckpointDataNV::default(); n];
-                unsafe { loader.get_queue_checkpoint_data(l.main().queue, &mut data) };
-                let reached: Vec<u32> = data.iter().filter(|c| c.stage.contains(vk::PipelineStageFlags::BOTTOM_OF_PIPE)).map(|c| c.p_checkpoint_marker as usize as u32).collect();
-                note(&mut info.details, format!("NV checkpoints: {:?}", data.iter().map(|c| (c.stage, c.p_checkpoint_marker as usize)).collect::<Vec<_>>()));
+                // Per queue (spec 2026-12-02-async-queues §7): the numbers are device-wide, so the
+                // core sorts them by the queue of the list holding them.
+                let mut reached: Vec<u32> = Vec::new();
+                for (i, q) in l.queues.iter().enumerate() {
+                    let _queue = q.cmd.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = unsafe { loader.get_queue_checkpoint_data_len(q.queue) };
+                    let mut data = vec![vk::CheckpointDataNV::default(); n];
+                    unsafe { loader.get_queue_checkpoint_data(q.queue, &mut data) };
+                    reached.extend(data.iter().filter(|c| c.stage.contains(vk::PipelineStageFlags::BOTTOM_OF_PIPE)).map(|c| c.p_checkpoint_marker as usize as u32));
+                    note(&mut info.details, format!("NV checkpoints (queue {i}): {:?}", data.iter().map(|c| (c.stage, c.p_checkpoint_marker as usize)).collect::<Vec<_>>()));
+                }
                 info.open_at = reached.clone();
                 info.completed_at = reached;
             }
@@ -2592,11 +2638,11 @@ mod tests {
 
     /// A slot of list `list`, submitted `submitted`-th, that reached its end marker or not.
     fn slot(ticket: u32, list: u64, submitted: u64, ended: bool) -> MarkerSlot {
-        MarkerSlot { owner: ticket, list, submitted, end_word: if ended { end_value(ticket) } else { 0 } }
+        MarkerSlot { owner: ticket, list, submitted, end_word: if ended { end_value(ticket) } else { 0 }, queue: 0 }
     }
 
     fn in_flight(id: u64, label: &str, events: &[(u32, GroupEvent)]) -> InFlight {
-        InFlight { queue: 0, id, submission: id, label: label.into(), events: events.into(), done: std::sync::Arc::new(|| true) }
+        InFlight { queue: 0, kind: crate::QueueKind::Main, id, submission: id, label: label.into(), events: events.into(), done: std::sync::Arc::new(|| true) }
     }
 
     /// A group with a dispatch after it, outside any group.
@@ -2642,7 +2688,7 @@ mod tests {
             slot(1, 1, 1, true),
             slot(2, 4, 3, false),
             slot(3, 2, 2, true),
-            MarkerSlot { owner: u32::MAX, list: 0, submitted: 0, end_word: 0 },
+            MarkerSlot { owner: u32::MAX, list: 0, submitted: 0, end_word: 0, queue: 0 },
             slot(5, 9, 0, false),
         ];
         let r = report(&lists, slots, vec![2, 4, 7]);
@@ -2675,6 +2721,18 @@ mod tests {
         assert_eq!(hung_list(vec![slot(0, 7, number, false), slot(1, 8, 2, true)]), Some(7));
         // Another list's slot (an older ticket) never keeps its number.
         assert_eq!(claimed(slot(5, 9, 4, false), 0, true, 6), 6);
+    }
+
+    #[test]
+    fn each_queue_names_its_earliest_unfinished_list() {
+        // Main (queue 0) hung in list 3; the compute queue (1) finished list 2 and was cut short
+        // in list 4; list 5 (main) never started.
+        let on = |queue, s: MarkerSlot| MarkerSlot { queue, ..s };
+        let slots = vec![on(0, slot(0, 1, 1, true)), on(1, slot(1, 2, 2, true)), on(0, slot(2, 3, 3, false)), on(1, slot(3, 4, 4, false)), on(0, slot(4, 5, 5, false))];
+        assert_eq!(unfinished_lists(slots.clone()), [3, 4]);
+        assert_eq!(hung_list(slots), Some(3));
+        // A queue whose lists all ended names none.
+        assert_eq!(unfinished_lists(vec![on(0, slot(0, 1, 1, false)), on(2, slot(1, 2, 2, true))]), [1]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::backend::{DeviceImpl, FenceImpl, LostInfo, QueueIndex};
 use crate::groups::GroupEvent;
-use crate::{Error, Result};
+use crate::{Error, QueueKind, Result};
 
 /// What compushady knows about a lost device, with breadcrumbs enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -53,6 +53,27 @@ pub struct DeviceLostReport {
     /// submissions: the earliest of them whose fence is not done is named (the queue runs them
     /// in order), else the last.
     pub submission: u64,
+    /// The kind of the queue `list` was submitted to (`Main` when no list is named).
+    pub queue: QueueKind,
+    /// One candidate per device queue that had lists among the last submitted ones, in queue
+    /// order (spec 2026-12-02-async-queues §7): each queue runs its lists in order, but the
+    /// queues run concurrently, so the list that failed on one queue can be far behind the work
+    /// the others reached. A queue's candidate is the list the backend knows did not finish on
+    /// it (Vulkan's AMD end markers), else the one its group events reached point at, else its
+    /// earliest list whose fence is not done (or its last). `list` is one of them, or a list the
+    /// backend names otherwise (D3D12 DRED, Metal's failed command buffer).
+    pub candidates: Vec<LostCandidate>,
+}
+
+/// A queue's list that may have failed ([`DeviceLostReport::candidates`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LostCandidate {
+    /// The kind of list (a physical queue may serve two kinds where they share it).
+    pub queue: QueueKind,
+    /// Its label ("" when unlabelled).
+    pub list: String,
+    /// The device's number of the submission (see [`DeviceLostReport::submission`]).
+    pub submission: u64,
 }
 
 /// The lost state of a device: set once, at the first detection, and returned by every later
@@ -78,9 +99,9 @@ pub(crate) struct Lost {
 /// A submitted list, kept for reports.
 #[derive(Clone)]
 pub(crate) struct InFlight {
-    /// The physical queue it was submitted on.
-    #[allow(dead_code)] // read by the per-queue reports (Task 7)
+    /// The physical queue it was submitted on, and its kind.
     pub queue: QueueIndex,
+    pub kind: QueueKind,
     pub id: u64,
     /// The submission's number: a recorded list keeps its `id` across its submissions.
     pub submission: u64,
@@ -112,7 +133,10 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         if !lists.is_empty() && !lists.iter().any(|l| l.label == list) {
             note(&mut r.details, format!("DRED's list '{list}' is not among the last {} lists submitted", lists.len()));
         }
-        r.submission = earliest_unfinished(lists, |l| l.label == list).map_or(0, |l| l.submission);
+        let named = earliest_unfinished(lists, |l| l.label == list);
+        r.submission = named.map_or(0, |l| l.submission);
+        r.queue = named.map_or(QueueKind::Main, |l| l.kind);
+        r.candidates = candidates(lists, &info.unfinished, &[]).into_iter().map(candidate).collect();
         r.list = list;
         // DRED holds the full names the backend was given: reports keep `MAX_GROUP_NAME` bytes.
         r.open_groups = open.iter().map(|n| crate::groups::stored_name(n)).collect();
@@ -120,21 +144,30 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         return r;
     }
     // Numbers are device-wide and increase in submission order (when lists are recorded in it).
-    let reached = info.open_at.iter().chain(&info.completed_at).copied().max();
-    let last_of = |l: &InFlight| l.events.last().map(|(s, _)| *s);
-    // The earliest list with an event beyond the last one reached, else the one holding it.
-    let by_number = |n: u32| lists.iter().find(|l| last_of(l).is_some_and(|last| last > n)).or_else(|| lists.iter().find(|l| l.events.iter().any(|(s, _)| *s == n)));
+    let reached_all: Vec<u32> = info.open_at.iter().chain(&info.completed_at).copied().collect();
+    let reached = reached_all.iter().copied().max();
+    let all: Vec<&InFlight> = lists.iter().collect();
+    let per_queue = candidates(lists, &info.unfinished, &reached_all);
+    r.candidates = per_queue.iter().copied().map(candidate).collect();
     let faulting = match (info.list, reached) {
         // The list the backend names, else (no longer kept) only what the numbers tell: never a
         // list known to be the wrong one (review of Task 7, Minor 1).
         (Some(id), _) => earliest_unfinished(lists, |l| l.id == id).or_else(|| {
             note(&mut r.details, format!("the failed list (#{id}) is not among the last {} lists submitted", lists.len()));
-            reached.and_then(by_number)
+            reached.and_then(|n| by_number(&all, n))
         }),
-        (None, Some(n)) => by_number(n).or(lists.last()),
+        // With several queues, the highest number reached can belong to a queue far ahead of
+        // the one that failed (spec 2026-12-02-async-queues §7): a queue's candidate that
+        // stopped inside its list (an event of it beyond what its queue reached) comes first,
+        // the earliest submitted of them.
+        (None, Some(n)) => {
+            let inside = || per_queue.iter().filter(|l| stopped_inside(l, lists, &reached_all)).min_by_key(|l| l.submission).copied();
+            (if per_queue.len() > 1 { inside() } else { None }).or_else(|| by_number(&all, n)).or(lists.last())
+        }
         (None, None) => lists.iter().find(|l| !(l.done)()).or(lists.last()),
     };
     let Some(faulting) = faulting else { return r };
+    r.queue = faulting.kind;
     // The submissions of a recorded list share its id and its events: the numbers cannot tell
     // them apart.
     let faulting = earliest_unfinished(lists, |l| l.id == faulting.id).unwrap_or(faulting);
@@ -148,6 +181,51 @@ pub(crate) fn assemble(lists: &[InFlight], info: LostInfo) -> DeviceLostReport {
         r.last_completed = crate::groups::completed_at(&faulting.events, done);
     }
     r
+}
+
+/// The earliest of `lists` with an event beyond number `n`, else the one holding `n`.
+fn by_number<'a>(lists: &[&'a InFlight], n: u32) -> Option<&'a InFlight> {
+    let last_of = |l: &InFlight| l.events.last().map(|(s, _)| *s);
+    lists.iter().find(|l| last_of(l).is_some_and(|last| last > n)).or_else(|| lists.iter().find(|l| l.events.iter().any(|(s, _)| *s == n))).copied()
+}
+
+/// The highest of `reached` that is an event of a list on `queue`.
+fn reached_on(lists: &[&InFlight], reached: &[u32]) -> Option<u32> {
+    reached.iter().copied().filter(|n| lists.iter().any(|l| l.events.iter().any(|(s, _)| s == n))).max()
+}
+
+/// `l` has an event beyond the numbers its queue reached (it was running, or about to).
+fn stopped_inside(l: &InFlight, lists: &[InFlight], reached: &[u32]) -> bool {
+    let mine: Vec<&InFlight> = lists.iter().filter(|x| x.queue == l.queue).collect();
+    match (reached_on(&mine, reached), l.events.last()) {
+        (Some(n), Some((last, _))) => *last > n,
+        _ => false,
+    }
+}
+
+/// One candidate per physical queue of `lists`, in queue order (spec 2026-12-02-async-queues
+/// §7): the list the backend knows did not finish there (`unfinished`), else the one the
+/// numbers `reached` on that queue point at, else its earliest unfinished.
+fn candidates<'a>(lists: &'a [InFlight], unfinished: &[u64], reached: &[u32]) -> Vec<&'a InFlight> {
+    let mut queues: Vec<QueueIndex> = lists.iter().map(|l| l.queue).collect();
+    queues.sort_unstable();
+    queues.dedup();
+    queues
+        .into_iter()
+        .filter_map(|q| {
+            let mine: Vec<&InFlight> = lists.iter().filter(|l| l.queue == q).collect();
+            let named = mine.iter().find(|l| unfinished.contains(&l.id)).map(|l| l.id);
+            let pick = match named {
+                Some(id) => mine.iter().filter(|l| l.id == id).find(|l| !(l.done)()).or_else(|| mine.iter().rfind(|l| l.id == id)).copied(),
+                None => reached_on(&mine, reached).and_then(|n| by_number(&mine, n)),
+            };
+            pick.or_else(|| mine.iter().find(|l| !(l.done)()).copied()).or_else(|| mine.last().copied())
+        })
+        .collect()
+}
+
+fn candidate(l: &InFlight) -> LostCandidate {
+    LostCandidate { queue: l.kind, list: l.label.clone(), submission: l.submission }
 }
 
 /// Among the lists `pick` selects, the earliest whose fence is not done (the queue runs them in
@@ -233,7 +311,8 @@ impl Lost {
     /// or not. Keeps only a `Weak` of the fence (review M-11), so nothing stays alive for it: a
     /// dropped fence reads done, and "done" latches (review I-3: after a loss, Vulkan's query
     /// fails and would read "not done" again). Done-ness matters only without reached numbers.
-    pub(crate) fn record(&self, queue: QueueIndex, id: u64, submission: u64, label: String, events: impl Into<Arc<[(u32, GroupEvent)]>>, fence: &Arc<dyn FenceImpl>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(&self, queue: QueueIndex, kind: QueueKind, id: u64, submission: u64, label: String, events: impl Into<Arc<[(u32, GroupEvent)]>>, fence: &Arc<dyn FenceImpl>) {
         if !self.breadcrumbs {
             return;
         }
@@ -256,7 +335,7 @@ impl Lost {
             let oldest = t.iter().position(|l| l.queue == queue).unwrap();
             t.remove(oldest);
         }
-        t.push_back(InFlight { queue, id, submission, label, events, done: Arc::new(done) });
+        t.push_back(InFlight { queue, kind, id, submission, label, events, done: Arc::new(done) });
     }
 
     /// The result of a backend call: a loss it reports becomes sticky, and once the device is
@@ -316,7 +395,7 @@ mod tests {
     /// Submissions 1 and 2 of one recorded list (they share its events), done or not.
     fn repeated(done: [bool; 2]) -> Vec<InFlight> {
         let events: Arc<[(u32, GroupEvent)]> = frame(0).into();
-        (0..2).map(|i| InFlight { queue: 0, id: 7, submission: i as u64 + 1, label: "tick".into(), events: events.clone(), done: Arc::new(move || done[i]) }).collect()
+        (0..2).map(|i| InFlight { queue: 0, kind: QueueKind::Main, id: 7, submission: i as u64 + 1, label: "tick".into(), events: events.clone(), done: Arc::new(move || done[i]) }).collect()
     }
 
     #[test]
@@ -346,7 +425,7 @@ mod tests {
     }
 
     fn list(id: u64, label: &str, done: bool, events: &[(u32, GroupEvent)]) -> InFlight {
-        InFlight { queue: 0, id, submission: id, label: label.into(), events: events.to_vec().into(), done: Arc::new(move || done) }
+        InFlight { queue: 0, kind: QueueKind::Main, id, submission: id, label: label.into(), events: events.to_vec().into(), done: Arc::new(move || done) }
     }
 
     fn frame(base: u32) -> Vec<(u32, GroupEvent)> {
@@ -415,12 +494,12 @@ mod tests {
         // forgets the list.
         let fence: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
         let weak = Arc::downgrade(&fence);
-        lost.record(0, 1, 1, "a".into(), Vec::new(), &fence);
+        lost.record(0, QueueKind::Main, 1, 1, "a".into(), Vec::new(), &fence);
         drop(fence);
         assert!(weak.upgrade().is_none(), "the table keeps no fence alive");
         let flip = Arc::new(FlipFence(AtomicBool::new(false)));
         let flip_dyn: Arc<dyn FenceImpl> = flip.clone();
-        lost.record(0, 2, 2, "b".into(), Vec::new(), &flip_dyn);
+        lost.record(0, QueueKind::Main, 2, 2, "b".into(), Vec::new(), &flip_dyn);
         let t = lost.table.lock().unwrap();
         assert_eq!(t.iter().map(|l| l.id).collect::<Vec<_>>(), [1, 2]);
         assert!((t[0].done)(), "a dropped fence reads done");
@@ -437,10 +516,10 @@ mod tests {
         // submitted, then the loss is found with markers reached in the hung list.
         let lost = Lost::detached(true);
         let hung: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
-        lost.record(0, 1, 1, "frame 1".into(), frame(0), &hung);
+        lost.record(0, QueueKind::Main, 1, 1, "frame 1".into(), frame(0), &hung);
         drop(hung);
         let next: Arc<dyn FenceImpl> = Arc::new(FlipFence(AtomicBool::new(false)));
-        lost.record(0, 2, 2, "frame 2".into(), frame(10), &next);
+        lost.record(0, QueueKind::Main, 2, 2, "frame 2".into(), frame(10), &next);
         let lists: Vec<InFlight> = lost.table.lock().unwrap().iter().cloned().collect();
         let r = assemble(&lists, LostInfo { open_at: vec![3], completed_at: vec![3], ..Default::default() });
         assert_eq!(r.list, "frame 1");
@@ -452,7 +531,7 @@ mod tests {
         let lost = Lost::detached(true);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
         for id in 1..=MAX_IN_FLIGHT as u64 + 1 {
-            lost.record(0, id, id, format!("list {id}"), Vec::new(), &fence);
+            lost.record(0, QueueKind::Main, id, id, format!("list {id}"), Vec::new(), &fence);
         }
         let t = lost.table.lock().unwrap();
         assert_eq!(t.len(), MAX_IN_FLIGHT);
@@ -463,15 +542,46 @@ mod tests {
     fn each_queue_keeps_its_last_lists() {
         let lost = Lost::detached(true);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
-        lost.record(1, 1, 1, "compute".into(), Vec::new(), &fence);
+        lost.record(1, QueueKind::Compute, 1, 1, "compute".into(), Vec::new(), &fence);
         for id in 2..=MAX_IN_FLIGHT as u64 + 2 {
-            lost.record(0, id, id, format!("list {id}"), Vec::new(), &fence);
+            lost.record(0, QueueKind::Main, id, id, format!("list {id}"), Vec::new(), &fence);
         }
         // The main queue's oldest went; the compute queue's only list stays.
         let t = lost.table.lock().unwrap();
         assert_eq!(t.len(), MAX_IN_FLIGHT + 1);
         assert_eq!((t[0].queue, t[0].id), (1, 1));
         assert_eq!((t[1].queue, t[1].id), (0, 3));
+    }
+
+    fn on(queue: QueueIndex, kind: QueueKind, id: u64, label: &str, events: &[(u32, GroupEvent)]) -> InFlight {
+        InFlight { queue, kind, id, submission: id, label: label.into(), events: events.to_vec().into(), done: Arc::new(|| false) }
+    }
+
+    #[test]
+    fn the_numbers_pick_one_candidate_per_queue() {
+        // Main reached event 13 of frame 2 and stopped there; the compute queue ran ahead to the
+        // end of its second list (37). The highest number alone would blame the compute list.
+        let lists = [
+            on(0, QueueKind::Main, 1, "frame 1", &frame(0)),
+            on(1, QueueKind::Compute, 2, "refit 1", &frame(20)),
+            on(0, QueueKind::Main, 3, "frame 2", &frame(10)),
+            on(1, QueueKind::Compute, 4, "refit 2", &frame(30)),
+        ];
+        let info = || LostInfo { open_at: vec![7, 13, 27, 37], completed_at: vec![7, 13, 27, 37], ..Default::default() };
+        let r = assemble(&lists, info());
+        assert_eq!((r.list.as_str(), r.queue, r.submission), ("frame 2", QueueKind::Main, 3));
+        assert_eq!(r.open_groups, ["frame", "shadows", "cascade 2"]);
+        let picked: Vec<(QueueKind, &str)> = r.candidates.iter().map(|c| (c.queue, c.list.as_str())).collect();
+        assert_eq!(picked, [(QueueKind::Main, "frame 2"), (QueueKind::Compute, "refit 2")]);
+        // The backend names the unfinished list of each queue (Vulkan's AMD end markers).
+        let r = assemble(&lists, LostInfo { list: Some(2), unfinished: vec![3, 2], ..info() });
+        assert_eq!((r.list.as_str(), r.queue), ("refit 1", QueueKind::Compute));
+        let picked: Vec<&str> = r.candidates.iter().map(|c| c.list.as_str()).collect();
+        assert_eq!(picked, ["frame 2", "refit 1"]);
+        // One queue: the numbers decide as before, with one candidate.
+        let main = [on(0, QueueKind::Main, 1, "frame 1", &frame(0)), on(0, QueueKind::Main, 3, "frame 2", &frame(10))];
+        let r = assemble(&main, LostInfo { open_at: vec![13], completed_at: vec![13], ..Default::default() });
+        assert_eq!((r.list.as_str(), r.candidates.len()), ("frame 2", 1));
     }
 
     #[test]
@@ -491,7 +601,7 @@ mod tests {
     fn without_breadcrumbs_nothing_is_recorded() {
         let lost = Lost::detached(false);
         let fence: Arc<dyn FenceImpl> = Arc::new(crate::backend::SignaledFence);
-        lost.record(0, 1, 1, "a".into(), Vec::new(), &fence);
+        lost.record(0, QueueKind::Main, 1, 1, "a".into(), Vec::new(), &fence);
         assert!(lost.table.lock().unwrap().is_empty());
         assert_eq!(lost.current_report(), None);
     }

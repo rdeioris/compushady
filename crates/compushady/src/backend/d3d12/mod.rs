@@ -240,6 +240,9 @@ pub(crate) struct Logical {
     /// `OPTIONS3.WriteBufferImmediateSupportFlags`: the list types a resolve of unwritten
     /// timestamp slots may run on (spec 2026-12-02-async-queues §3.2 note 3).
     pub write_buffer_immediate: D3D12_COMMAND_LIST_SUPPORT_FLAGS,
+    /// `OPTIONS3.CopyQueueTimestampQueriesSupported`: copy lists write timestamps (into a set's
+    /// COPY_QUEUE_TIMESTAMP heap, spec 2026-12-02-async-queues §5).
+    pub copy_timestamps: bool,
     event: HANDLE,
     /// Objects whose owners went away while the GPU could still use them (on any queue),
     /// freed once every queue passed their stamp.
@@ -766,9 +769,33 @@ impl Logical {
     }
 }
 
-/// A timestamp query heap.
+/// A set's timestamp query heaps (spec 2026-12-02-async-queues §5): TIMESTAMP for direct and
+/// compute lists, and COPY_QUEUE_TIMESTAMP, made when a copy list first writes the set.
 pub(crate) struct D3d12Timestamps {
     pub(crate) heap: ID3D12QueryHeap,
+    copy: Mutex<Option<ID3D12QueryHeap>>,
+    count: u32,
+}
+
+impl D3d12Timestamps {
+    /// The COPY_QUEUE_TIMESTAMP heap, created on first use.
+    pub(crate) fn copy_heap(&self, device: &ID3D12Device) -> Result<ID3D12QueryHeap> {
+        let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = copy.as_ref() {
+            return Ok(h.clone());
+        }
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, Count: self.count, NodeMask: 0 }, &mut heap) }
+            .map_err(hr("Unable to create a copy queue timestamp query heap"))?;
+        let heap = heap.ok_or_else(|| Error::Backend("Unable to create a copy queue timestamp query heap".into()))?;
+        *copy = Some(heap.clone());
+        Ok(heap)
+    }
+
+    /// The COPY_QUEUE_TIMESTAMP heap, if a copy list wrote the set.
+    pub(crate) fn copy_heap_made(&self) -> Option<ID3D12QueryHeap> {
+        self.copy.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 unsafe impl Send for D3d12Timestamps {}
@@ -925,13 +952,13 @@ impl D3d12Device {
                 _ => 31,
             };
             let mut options3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-            let write_buffer_immediate = if device
+            let (write_buffer_immediate, copy_timestamps) = if device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &mut options3 as *mut _ as *mut _, std::mem::size_of_val(&options3) as u32)
                 .is_ok()
             {
-                options3.WriteBufferImmediateSupportFlags
+                (options3.WriteBufferImmediateSupportFlags, options3.CopyQueueTimestampQueriesSupported.as_bool())
             } else {
-                D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT
+                (D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT, false)
             };
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
@@ -954,6 +981,7 @@ impl D3d12Device {
                 device,
                 queues: vec![main, compute, copy],
                 write_buffer_immediate,
+                copy_timestamps,
                 event,
                 garbage: Mutex::default(),
                 names_used: AtomicBool::new(false),
@@ -993,10 +1021,10 @@ impl DeviceImpl for D3d12Device {
             int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
             // Every D3D12 device has COMPUTE and COPY queues; the driver decides how much they
             // overlap (spec 2026-12-02-async-queues §3.3, §6.1). Copy lists write timestamps
-            // once they have their own query heap (Task 7): until then they cannot.
+            // into a second, COPY_QUEUE_TIMESTAMP heap of each set (§5).
             async_compute: l.is_some(),
             copy_queue: l.is_some(),
-            copy_timestamps: false,
+            copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
         }
     }
     fn int64_ops(&self) -> bool {
@@ -1167,11 +1195,21 @@ impl DeviceImpl for D3d12Device {
         let l = self.logical()?;
         let mut heap: Option<ID3D12QueryHeap> = None;
         unsafe { l.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 }, &mut heap) }.map_err(hr("Unable to create a timestamp query heap"))?;
-        Ok(Arc::new(D3d12Timestamps { heap: heap.ok_or_else(|| Error::Backend("Unable to create a timestamp query heap".into()))? }))
+        Ok(Arc::new(D3d12Timestamps { heap: heap.ok_or_else(|| Error::Backend("Unable to create a timestamp query heap".into()))?, copy: Mutex::default(), count }))
     }
 
     fn timestamp_period_ns(&self) -> f64 {
-        self.logical().ok().and_then(|l| unsafe { l.main().queue.GetTimestampFrequency() }.ok()).map_or(0.0, |f| 1e9 / f as f64)
+        self.queue_timestamp_period_ns(MAIN)
+    }
+
+    /// Each queue's own frequency (`GetTimestampFrequency`); the COPY queue's only where copy
+    /// lists write timestamps.
+    fn queue_timestamp_period_ns(&self, queue: QueueIndex) -> f64 {
+        let Ok(l) = self.logical() else { return 0.0 };
+        if queue == COPY && !l.copy_timestamps {
+            return 0.0;
+        }
+        l.queues.get(queue).and_then(|q| unsafe { q.queue.GetTimestampFrequency() }.ok()).filter(|f| *f > 0).map_or(0.0, |f| 1e9 / f as f64)
     }
 
     fn lost_reason(&self) -> Option<String> {

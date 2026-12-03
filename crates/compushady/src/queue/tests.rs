@@ -621,3 +621,213 @@ fn wait_idle_waits_for_every_queue() {
     device.wait_idle().unwrap();
     assert!(fences.iter().all(|f| f.is_done()));
 }
+
+/// A fake device with `queues` physical queues and timestamps (copy lists too), its fences
+/// pending until waited for.
+fn timestamp_device(queues: usize) -> (Device, Arc<Mutex<Log>>, crate::TimestampQueries, Resource) {
+    let (device, log) = fake_queues(queues);
+    {
+        let mut l = log.lock().unwrap();
+        l.timestamps = true;
+        l.copy_timestamps = true;
+    }
+    let queries = device.create_timestamps(4).unwrap();
+    let readback = device.create_buffer(BufferDesc { size: 64, heap_type: crate::HeapType::Readback, ..Default::default() }).unwrap();
+    (device, log, queries, readback)
+}
+
+/// Submit a list of `kind` writing `slot`.
+fn submit_write(device: &Device, kind: QueueKind, queries: &crate::TimestampQueries, slot: u32) -> Fence {
+    let mut list = device.create_command_list_for(kind).unwrap();
+    list.write_timestamp(queries, slot).unwrap();
+    device.submit(list).unwrap()
+}
+
+/// Submit a list of `kind` resolving `slots`.
+fn submit_resolve(device: &Device, kind: QueueKind, queries: &crate::TimestampQueries, slots: std::ops::Range<u32>, dst: &Resource) -> Fence {
+    let mut list = device.create_command_list_for(kind).unwrap();
+    list.resolve_timestamps(queries, slots, dst, 0).unwrap();
+    device.submit(list).unwrap()
+}
+
+#[test]
+fn resolve_on_main_waits_for_compute_write() {
+    let (device, log, queries, readback) = timestamp_device(3);
+    submit_write(&device, QueueKind::Compute, &queries, 1);
+    let compute = last_value(&log);
+    assert_eq!(compute.0, 1);
+    submit_resolve(&device, QueueKind::Main, &queries, 0..4, &readback);
+    assert_eq!(last_waits(&log), [compute], "the resolve waits for the list that wrote slot 1");
+    // Slots only: no barrier of the timestamps reaches the backend.
+    assert!(log.lock().unwrap().submitted.last().unwrap().fixups.iter().all(|f| f.1 == Access::CopyDst));
+    // Known complete: no wait.
+    let (device, log, queries, readback) = timestamp_device(3);
+    submit_write(&device, QueueKind::Compute, &queries, 1).wait().unwrap();
+    submit_resolve(&device, QueueKind::Main, &queries, 0..4, &readback);
+    assert_eq!(last_waits(&log), []);
+}
+
+#[test]
+fn write_on_two_queues_is_ordered() {
+    let (device, log, queries, readback) = timestamp_device(3);
+    submit_write(&device, QueueKind::Compute, &queries, 0);
+    let compute = last_value(&log);
+    // Write after write: the copy list's write waits for the compute one.
+    submit_write(&device, QueueKind::Copy, &queries, 0);
+    let copy = last_value(&log);
+    assert_eq!(last_waits(&log), [compute]);
+    submit_resolve(&device, QueueKind::Copy, &queries, 0..1, &readback);
+    let copy_read = last_value(&log);
+    assert_eq!(last_waits(&log), [], "the copy queue's own write");
+    // Write after read and write: the next compute write waits for the copy queue's resolve.
+    submit_write(&device, QueueKind::Compute, &queries, 0);
+    assert_eq!(last_waits(&log), [copy_read.max(copy)]);
+    // A slot written on main, resolved on compute (waits for the write), then on main: two
+    // reads on two queues do not wait for each other.
+    submit_write(&device, QueueKind::Main, &queries, 2);
+    let main = last_value(&log);
+    let fresh = || device.create_buffer(BufferDesc { size: 64, heap_type: crate::HeapType::Readback, ..Default::default() }).unwrap();
+    submit_resolve(&device, QueueKind::Compute, &queries, 2..3, &fresh());
+    let compute_read = last_value(&log);
+    assert_eq!(last_waits(&log), [main]);
+    let other = fresh();
+    submit_resolve(&device, QueueKind::Main, &queries, 2..3, &other);
+    assert_eq!(last_waits(&log), [], "read after read");
+    // Write after read: a main write waits for the compute reader.
+    submit_write(&device, QueueKind::Main, &queries, 2);
+    assert_eq!(last_waits(&log), [compute_read]);
+    // Another slot is independent.
+    submit_write(&device, QueueKind::Main, &queries, 3);
+    assert_eq!(last_waits(&log), []);
+}
+
+#[test]
+fn resolves_take_slots_of_their_own_kind() {
+    let (device, _log, queries, readback) = timestamp_device(3);
+    submit_write(&device, QueueKind::Copy, &queries, 0);
+    submit_write(&device, QueueKind::Compute, &queries, 1);
+    // Copy-written slots resolve on copy lists only, the others on main and compute lists only.
+    for kind in [QueueKind::Main, QueueKind::Compute] {
+        let mut list = device.create_command_list_for(kind).unwrap();
+        assert!(value_error(list.resolve_timestamps(&queries, 0..2, &readback, 0), "last written by copy lists"), "{kind:?}");
+        list.resolve_timestamps(&queries, 1..4, &readback, 0).unwrap();
+        device.submit(list).unwrap();
+    }
+    let mut copy = device.create_command_list_for(QueueKind::Copy).unwrap();
+    assert!(value_error(copy.resolve_timestamps(&queries, 0..2, &readback, 0), "last written by main or compute lists"));
+    copy.resolve_timestamps(&queries, 0..1, &readback, 0).unwrap();
+    copy.resolve_timestamps(&queries, 2..4, &readback, 8).unwrap();
+    // A slot rewritten in the list by the list's own kind resolves there.
+    copy.write_timestamp(&queries, 1).unwrap();
+    copy.resolve_timestamps(&queries, 0..4, &readback, 0).unwrap();
+    device.submit(copy).unwrap();
+    // The same rule where the queues alias the main one.
+    let (device, _log, queries, readback) = timestamp_device(1);
+    submit_write(&device, QueueKind::Copy, &queries, 0);
+    let mut main = device.create_command_list().unwrap();
+    assert!(value_error(main.resolve_timestamps(&queries, 0..1, &readback, 0), "last written by copy lists"));
+}
+
+#[test]
+fn unwritten_slots_need_no_wait() {
+    // Written on compute after the resolve was recorded: it resolves to 0, so nothing waits.
+    let (device, log, queries, readback) = timestamp_device(3);
+    let mut resolve = device.create_command_list_for(QueueKind::Main).unwrap();
+    resolve.resolve_timestamps(&queries, 0..4, &readback, 0).unwrap();
+    submit_write(&device, QueueKind::Compute, &queries, 0);
+    device.submit(resolve).unwrap();
+    assert_eq!(last_waits(&log), []);
+    // With one queue, timestamps never wait.
+    let (device, log, queries, readback) = timestamp_device(1);
+    submit_write(&device, QueueKind::Compute, &queries, 0);
+    submit_resolve(&device, QueueKind::Main, &queries, 0..4, &readback);
+    assert_eq!(last_waits(&log), []);
+}
+
+#[test]
+fn a_dropped_set_is_forgotten() {
+    let (device, log, queries, readback) = timestamp_device(3);
+    submit_write(&device, QueueKind::Compute, &queries, 0);
+    let key = queries.written.key();
+    assert!(device.state.lock().unwrap().has_records(key));
+    drop(queries);
+    assert!(!device.state.lock().unwrap().has_records(key), "the set's records go with it");
+    drop((log, readback));
+}
+
+#[test]
+fn compute_lists_refuse_timestamps_where_the_queue_cannot_write_them() {
+    let (device, log, queries, readback) = timestamp_device(3);
+    log.lock().unwrap().no_compute_timestamps = true;
+    assert_eq!(device.queue(QueueKind::Compute).timestamp_period_ns(), 0.0);
+    assert_eq!(device.queue(QueueKind::Main).timestamp_period_ns(), 1.0);
+    let mut list = device.create_command_list_for(QueueKind::Compute).unwrap();
+    assert!(value_error(list.write_timestamp(&queries, 0), "compute queue cannot write timestamps"));
+    assert!(value_error(list.resolve_timestamps(&queries, 0..1, &readback, 0), "compute queue cannot write timestamps"));
+    // The list stays usable.
+    let (a, b) = (buffer(&device), buffer(&device));
+    list.copy(&a, &b, &crate::CopyRegion::default()).unwrap();
+    device.submit(list).unwrap();
+}
+
+#[test]
+fn timestamp_periods_per_queue() {
+    // An extra copy queue without copy_timestamps: 0.0.
+    let (device, log) = fake_queues(3);
+    log.lock().unwrap().timestamps = true;
+    assert_eq!(device.queue(QueueKind::Copy).timestamp_period_ns(), 0.0);
+    assert_eq!(device.queue(QueueKind::Compute).timestamp_period_ns(), 1.0);
+    // Without timestamps every queue is 0.0.
+    let (device, _) = fake_queues(3);
+    assert!(QueueKind::ALL.iter().all(|k| device.queue(*k).timestamp_period_ns() == 0.0));
+}
+
+/// A fake device with `queues` physical queues and breadcrumbs, fences pending until waited for.
+fn breadcrumb_device(queues: usize) -> (Device, Arc<Mutex<Log>>) {
+    let log = Arc::new(Mutex::new(Log { queues, pending: true, ..Default::default() }));
+    (Device::wrap(Arc::new(crate::fake::FakeDevice::new(log.clone())), true), log)
+}
+
+/// Submit an empty list of `kind` labelled `label`.
+fn submit_labelled(device: &Device, kind: QueueKind, label: &str) -> Fence {
+    let mut list = device.create_command_list_for(kind).unwrap();
+    list.set_label(label);
+    device.submit(list).unwrap()
+}
+
+/// The report of a loss at the next submit.
+fn lose(device: &Device, log: &Arc<Mutex<Log>>) -> crate::DeviceLostReport {
+    log.lock().unwrap().lose_on_submit = true;
+    match device.submit(device.create_command_list().unwrap()) {
+        Err(Error::DeviceLost { report: Some(report), .. }) => *report,
+        other => panic!("expected a loss with a report: {other:?}"),
+    }
+}
+
+#[test]
+fn lost_report_names_the_queue() {
+    let (device, log) = breadcrumb_device(3);
+    submit_labelled(&device, QueueKind::Main, "frame").wait().unwrap();
+    let _upload = submit_labelled(&device, QueueKind::Copy, "upload");
+    let report = lose(&device, &log);
+    // The earliest list whose fence is not done: the copy queue's.
+    assert_eq!((report.list.as_str(), report.queue), ("upload", QueueKind::Copy));
+    assert_eq!(report.submission, 2);
+}
+
+#[test]
+fn lost_picks_one_candidate_per_queue() {
+    let (device, log) = breadcrumb_device(3);
+    let _m1 = submit_labelled(&device, QueueKind::Main, "m1");
+    let _c1 = submit_labelled(&device, QueueKind::Compute, "c1");
+    let _m2 = submit_labelled(&device, QueueKind::Main, "m2");
+    let _c2 = submit_labelled(&device, QueueKind::Compute, "c2");
+    let done = submit_labelled(&device, QueueKind::Copy, "x1");
+    done.wait().unwrap();
+    let _x2 = submit_labelled(&device, QueueKind::Copy, "x2");
+    let report = lose(&device, &log);
+    assert_eq!((report.list.as_str(), report.queue), ("m1", QueueKind::Main));
+    let picked: Vec<(QueueKind, &str, u64)> = report.candidates.iter().map(|c| (c.queue, c.list.as_str(), c.submission)).collect();
+    // Each queue's earliest unfinished list, in queue order.
+    assert_eq!(picked, [(QueueKind::Main, "m1", 1), (QueueKind::Compute, "c1", 2), (QueueKind::Copy, "x2", 6)]);
+}

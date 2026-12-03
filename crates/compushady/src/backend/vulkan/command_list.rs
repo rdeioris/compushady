@@ -173,7 +173,7 @@ impl RecordedImpl for VulkanRecorded {
         };
         // The end marker is in the body; the slot is claimed again by every submission.
         let number = match (&logical.markers, self.marker_ticket) {
-            (Some(m), Some(ticket)) => m.claim(ticket, self.list_id, |v| !logical.value_done(self.queue, v)),
+            (Some(m), Some(ticket)) => m.claim(ticket, self.list_id, self.queue, |v| !logical.value_done(self.queue, v)),
             _ => 0,
         };
         let value = match logical.submit_body(self.queue, list.cmd, if needs_prefix { Some(&mut prefix) } else { None }, waits) {
@@ -619,7 +619,7 @@ impl CommandListImpl for VulkanCommandList {
         // wait on: the chunks stay in the pool, never reused, until the device drops.
         let chunks = std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)).into_chunks();
         let number = match (&logical.markers, self.marker_ticket) {
-            (Some(m), Some(ticket)) => unsafe { m.end(list.cmd, ticket, self.list_id) },
+            (Some(m), Some(ticket)) => unsafe { m.end(list.cmd, ticket, self.list_id, self.queue) },
             _ => 0,
         };
         let value = match logical.submit_list(self.queue, list, if needs_prefix { Some(&mut prefix) } else { None }, waits) {

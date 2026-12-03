@@ -78,6 +78,7 @@ struct StoredReport {
     fault_resource_ptrs: Vec<*const c_char>,
     details: CString,
     submission: u64,
+    queue: u32,
 }
 
 impl StoredReport {
@@ -95,6 +96,7 @@ impl StoredReport {
             _fault_resources: fault_resources,
             details: c_string(&r.details),
             submission: r.submission,
+            queue: r.queue as u32,
         }
     }
 }
@@ -264,6 +266,9 @@ pub struct CompushadyDeviceLostReport {
     /// The device-wide number of the submission that was executing (0 when unknown): it tells
     /// apart the submissions of one recorded list.
     pub submission: u64,
+    /// The kind of the queue the list was submitted to (`CompushadyQueueKind`: 0 main, 1
+    /// compute, 2 copy; 0 when unknown).
+    pub queue: u32,
 }
 
 /// The last device loss (`COMPUSHADY_ERROR_DEVICE_LOST`) raised on this thread; any other failure
@@ -287,6 +292,7 @@ pub unsafe extern "C" fn compushady_last_device_lost_report(out: *mut Compushady
                 fault_resource_count: 0,
                 details: ptr::null(),
                 submission: 0,
+                queue: 0,
             };
             if let Some(d) = &s.report {
                 r.has_report = 1;
@@ -300,6 +306,7 @@ pub unsafe extern "C" fn compushady_last_device_lost_report(out: *mut Compushady
                 r.fault_resource_count = d.fault_resource_ptrs.len() as u32;
                 r.details = d.details.as_ptr();
                 r.submission = d.submission;
+                r.queue = d.queue;
             }
             *out = r;
             COMPUSHADY_OK
@@ -3816,6 +3823,8 @@ mod tests {
             fault_resources: vec!["albedo".into()],
             details: "ring reset".into(),
             submission: 3,
+            queue: cs::QueueKind::Compute,
+            candidates: Vec::new(),
         };
         assert_eq!(fail(cs::Error::DeviceLost { reason: "hang".into(), report: Some(Box::new(report)) }), COMPUSHADY_ERROR_DEVICE_LOST);
         let mut r: CompushadyDeviceLostReport = unsafe { std::mem::zeroed() };
@@ -3828,7 +3837,7 @@ mod tests {
         assert!(r.last_completed.is_null());
         assert_eq!((r.has_fault_address, r.fault_address, r.fault_resource_count), (1, 0x1234, 1));
         assert_eq!(text(unsafe { *r.fault_resources }), "albedo");
-        assert_eq!(r.submission, 3);
+        assert_eq!((r.submission, r.queue), (3, 1));
         // Empty lists are NULL, not dangling.
         let empty = cs::DeviceLostReport { list: "l".into(), ..Default::default() };
         fail(cs::Error::DeviceLost { reason: "hang".into(), report: Some(Box::new(empty)) });

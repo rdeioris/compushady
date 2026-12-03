@@ -110,8 +110,9 @@ class HeapException(Exception):
 class DeviceLost(Exception):
     """The GPU device was lost (removed, hung, reset): every later call on it fails the same way.
     ``reason`` is the backend's reason; ``report`` is a dict (``list``, ``open_groups``,
-    ``last_completed``, ``fault_address``, ``fault_resources``, ``details``, and ``submission``,
-    the device-wide number of the submission that was executing) when breadcrumbs
+    ``last_completed``, ``fault_address``, ``fault_resources``, ``details``, ``submission``,
+    the device-wide number of the submission that was executing, and ``queue``, the kind of
+    queue it ran on: 0 main, 1 compute, 2 copy) when breadcrumbs
     were on (``compushady.config.set_breadcrumbs(True)`` or ``COMPUSHADY_BREADCRUMBS=1``), else
     None."""
 

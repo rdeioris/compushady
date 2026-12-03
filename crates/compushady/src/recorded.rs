@@ -126,7 +126,7 @@ impl Device {
         };
         let has_builds = r.parts.has_builds();
         let label = if self.lost.breadcrumbs { list.label() } else { String::new() };
-        let queue = r.parts.queue();
+        let (queue, kind) = (r.parts.queue(), r.parts.kind());
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (fence, read) = self.submit_parts(
             state,
@@ -140,7 +140,7 @@ impl Device {
                 // execution's builds after the previous one's.
                 body.submit(fixups, full || (has_builds && n > 0), waits)
             },
-            |fence, submission| self.lost.record(queue, r.id, submission, label, r.events.clone(), fence),
+            |fence, submission| self.lost.record(queue, kind, r.id, submission, label, r.events.clone(), fence),
         )?;
         let mut keep = vec![list.inner.clone() as Keep];
         keep.extend(read);

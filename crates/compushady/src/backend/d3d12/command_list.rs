@@ -1378,28 +1378,45 @@ impl CommandListImpl for D3d12CommandList {
         Ok(())
     }
 
+    /// Copy lists write into the set's COPY_QUEUE_TIMESTAMP heap (spec 2026-12-02-async-queues §5).
     fn write_timestamp(&mut self, q: &dyn crate::backend::TimestampsImpl, index: u32) -> Result<()> {
-        let heap = &timestamps(q)?.heap;
-        unsafe { self.list()?.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+        let t = timestamps(q)?;
+        let heap = if self.ty == ListType::Copy { t.copy_heap(&self.logical.device)? } else { t.heap.clone() };
+        unsafe { self.list()?.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
         self.content = true;
         Ok(())
     }
 
-    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
-        let heap = &timestamps(q)?.heap;
-        let dst = resource(dst)?;
-        let list = self.list()?;
+    fn check_resolve(&self, runs: &[crate::backend::TimestampRun]) -> Result<()> {
         if runs.iter().any(|r| !r.written) && self.logical.write_buffer_immediate.0 & self.ty.support_flag().0 == 0 {
             return Err(Error::Value(format!("a resolve of unwritten timestamp slots on a {:?} list: the device has no WriteBufferImmediate there", self.ty)));
         }
+        Ok(())
+    }
+
+    /// Each run from the heap its slots were written in (spec 2026-12-02-async-queues §5).
+    fn resolve_timestamps(&mut self, q: &dyn crate::backend::TimestampsImpl, runs: &[crate::backend::TimestampRun], dst: &dyn ResourceImpl) -> Result<()> {
+        let t = timestamps(q)?;
+        let dst = resource(dst)?;
+        let list = self.list()?;
+        self.check_resolve(runs)?;
         // WriteBufferImmediate zeroes the slots nothing wrote (Q2); cast once, only when needed.
         let list2 = if runs.iter().any(|r| !r.written) { Some(list.cast::<ID3D12GraphicsCommandList2>().map_err(|_| Error::Unsupported("WriteBufferImmediate (ID3D12GraphicsCommandList2)".into()))?) } else { None };
         for run in runs {
             let n = run.slots.end - run.slots.start;
             if run.written {
+                let copy;
+                let heap = if run.copy {
+                    copy = t.copy_heap_made().ok_or_else(|| Error::Backend("a resolve of copy-list timestamps of a set no copy list wrote".into()))?;
+                    &copy
+                } else {
+                    &t.heap
+                };
                 unsafe { list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, run.slots.start, n, &dst.resource, run.offset) };
             } else {
-                // The destination is in COPY_DEST, as the tracker left it (Q2).
+                // The destination is in COPY_DEST on direct and compute lists, as the tracker
+                // left it (Q2); on a copy list it stays in COMMON and is promoted implicitly
+                // (spec 2026-12-02-async-queues §5, §6.1).
                 let list2 = list2.as_ref().expect("cast above");
                 let base = unsafe { dst.resource.GetGPUVirtualAddress() } + run.offset;
                 let words: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..2 * n as u64).map(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: base + 4 * k, Value: 0 }).collect();
