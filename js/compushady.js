@@ -119,9 +119,32 @@ export class Device {
   debugMessages() {
     return this.handle.debugMessages();
   }
-  /** A new, empty `CommandList`; `{ reusable: true }` makes one that `finish()` closes for reuse. */
+  /** A new, empty `CommandList` for a queue of `kind` (`'main'`, the default, `'compute'` or
+   * `'copy'`): `createCommandList('compute')`, or `{ kind, reusable }`, where `reusable: true`
+   * makes a list that `finish()` closes for reuse. */
   createCommandList(options = undefined) {
-    return new CommandList({ ...options, device: this });
+    return new CommandList({ ...(typeof options === 'string' ? { kind: options } : options), device: this });
+  }
+  /** The device's `Queue` of `kind` (`'main'`, `'compute'` or `'copy'`). WebGPU has one queue:
+   * the compute and copy queues alias it (`hasAsyncCompute` and `hasCopyQueue` are false). */
+  queue(kind) {
+    return new Queue(this, this.handle.queue(named(QUEUE_KINDS, kind, 'queue kind')));
+  }
+  /** Resolves when the work submitted so far on every queue is done. */
+  waitIdle() {
+    return this.handle.waitIdle();
+  }
+  /** Compute lists run concurrently with the main queue (always false in browsers). */
+  get hasAsyncCompute() {
+    return this.handle.hasAsyncCompute;
+  }
+  /** Copy lists run concurrently with the main queue (always false in browsers). */
+  get hasCopyQueue() {
+    return this.handle.hasCopyQueue;
+  }
+  /** Copy lists can write and resolve timestamps. */
+  get hasCopyTimestamps() {
+    return this.handle.hasCopyTimestamps;
   }
   /** Whether `new CommandList({ reusable: true })` works on this device. */
   get hasReusableLists() {
@@ -194,6 +217,7 @@ const COMPARE_OPS = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equ
 const CULL_MODES = ['none', 'front', 'back'];
 const TOPOLOGIES = ['triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list'];
 const INDEX_FORMATS = ['u16', 'u32'];
+const QUEUE_KINDS = ['main', 'compute', 'copy'];
 
 function named(table, name, what) {
   const i = table.indexOf(name);
@@ -597,13 +621,20 @@ function stencilOp(stencil) {
  *
  * `new CommandList({ reusable: true })` makes a list that `finish()` closes for reuse: the
  * returned `RecordedList` is submitted as often as needed.
+ *
+ * `kind` (`'main'`, the default, `'compute'` or `'copy'`) picks the queue the list runs on:
+ * `submit()` sends it there. Compute lists record dispatches, copies, timestamps and barriers;
+ * copy lists record copies and barriers. What a kind cannot record throws, and the list stays
+ * usable. WebGPU has one queue, which the compute and copy queues alias.
  */
 export class CommandList {
-  /** `options`: a `Device`, or `{ device, reusable }`. */
+  /** `options`: a `Device`, or `{ device, reusable, kind }`. */
   constructor(options = undefined) {
-    const { device, reusable = false } = options instanceof Device ? { device: options } : (options || {});
+    const { device, reusable = false, kind = 'main' } = options instanceof Device ? { device: options } : (options || {});
     this.device = device || getCurrentDevice();
-    this.handle = reusable ? this.device.handle.createReusableCommandList() : this.device.handle.createCommandList();
+    this.kind = kind;
+    const k = named(QUEUE_KINDS, kind, 'queue kind');
+    this.handle = reusable ? this.device.handle.createReusableCommandList(k) : this.device.handle.createCommandList(k);
   }
   dispatch(compute, x, y, z, push = undefined) {
     this.handle.dispatch(compute.handle, x, y, z, bytes(push));
@@ -706,7 +737,8 @@ export class CommandList {
   setLabel(label) {
     this.handle.setLabel(label);
   }
-  /** Submit the list; resolves when its work is done. The list cannot be used afterwards. */
+  /** Submit the list to the queue of its kind; resolves when its work is done. The list cannot
+   * be used afterwards. */
   async submit() {
     await new Fence(this.handle.submit()).wait();
   }
@@ -734,6 +766,41 @@ export class RecordedList {
    * queued before this returns, so several can be in flight. */
   async submit() {
     await new Fence(this.handle.submit()).wait();
+  }
+}
+
+/**
+ * One of the device's queues (`Device.queue`). `CommandList.submit()` already submits a list to
+ * the queue of its kind; this is the explicit form. WebGPU has one queue: every kind aliases it,
+ * with the same calls and results.
+ */
+export class Queue {
+  constructor(device, handle) {
+    this.device = device;
+    this.handle = handle;
+  }
+  /** `'main'`, `'compute'` or `'copy'`. */
+  get kind() {
+    return QUEUE_KINDS[this.handle.kind];
+  }
+  /** Submit a `CommandList` made for this queue's kind (throws otherwise; the list cannot be
+   * used afterwards either way). Returns its `Fence` (await it for completion). */
+  submit(list) {
+    return new Fence(this.handle.submit(list.handle));
+  }
+  /** Submit a `RecordedList` made for this queue's kind (throws otherwise, and it stays usable).
+   * Returns this submission's `Fence`. */
+  submitRecorded(recorded) {
+    return new Fence(this.handle.submitRecorded(recorded.handle));
+  }
+  /** Make later submissions on this queue wait for `fence`, which may come from another queue
+   * (nothing to do in browsers, where every queue is the same one). */
+  wait(fence) {
+    this.handle.wait(fence.handle);
+  }
+  /** Nanoseconds per tick of timestamps written on this queue (0 where it cannot write them). */
+  get timestampPeriodNs() {
+    return this.handle.timestampPeriodNs;
   }
 }
 

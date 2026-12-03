@@ -157,16 +157,53 @@ impl Device {
         self.inner.debug_lose(reason);
     }
 
-    /// A new, empty command list.
+    /// A new, empty command list for a queue of `kind` (0 main, the default; 1 compute; 2 copy).
     #[wasm_bindgen(js_name = createCommandList)]
-    pub fn create_command_list(&self) -> Result<CommandList, JsValue> {
-        Ok(CommandList { inner: Some(self.inner.create_command_list().map_err(js_err)?), device: self.inner.clone() })
+    pub fn create_command_list(&self, kind: Option<u32>) -> Result<CommandList, JsValue> {
+        let list = self.inner.create_command_list_for(queue_kind(kind.unwrap_or(0))?).map_err(js_err)?;
+        Ok(CommandList { inner: Some(list), device: self.inner.clone() })
     }
 
-    /// A new, empty command list that `CommandList.finish` can close for reuse.
+    /// A new, empty command list for a queue of `kind` that `CommandList.finish` can close for
+    /// reuse.
     #[wasm_bindgen(js_name = createReusableCommandList)]
-    pub fn create_reusable_command_list(&self) -> Result<CommandList, JsValue> {
-        Ok(CommandList { inner: Some(self.inner.create_reusable_command_list().map_err(js_err)?), device: self.inner.clone() })
+    pub fn create_reusable_command_list(&self, kind: Option<u32>) -> Result<CommandList, JsValue> {
+        let list = self.inner.create_reusable_command_list_for(queue_kind(kind.unwrap_or(0))?).map_err(js_err)?;
+        Ok(CommandList { inner: Some(list), device: self.inner.clone() })
+    }
+
+    /// The device's queue of `kind` (0 main, 1 compute, 2 copy). WebGPU has one queue: the
+    /// compute and copy queues alias it.
+    pub fn queue(&self, kind: u32) -> Result<Queue, JsValue> {
+        Ok(Queue { inner: self.inner.queue(queue_kind(kind)?), device: self.inner.clone() })
+    }
+
+    /// Resolves when the work submitted so far on every queue is done.
+    #[wasm_bindgen(js_name = waitIdle)]
+    pub fn wait_idle(&self) -> Result<Promise, JsValue> {
+        self.inner.wait_idle().map_err(js_err)?;
+        // WebGPU has one queue, which every queue aliases: an empty main list completes after
+        // everything submitted before it.
+        let fence = self.inner.submit(self.inner.create_command_list().map_err(js_err)?).map_err(js_err)?;
+        Ok(promise(&self.inner, async move { fence.await.map(|_| JsValue::UNDEFINED) }))
+    }
+
+    /// Compute lists run concurrently with the main queue (always false in browsers).
+    #[wasm_bindgen(getter, js_name = hasAsyncCompute)]
+    pub fn has_async_compute(&self) -> bool {
+        self.inner.capabilities().async_compute
+    }
+
+    /// Copy lists run concurrently with the main queue (always false in browsers).
+    #[wasm_bindgen(getter, js_name = hasCopyQueue)]
+    pub fn has_copy_queue(&self) -> bool {
+        self.inner.capabilities().copy_queue
+    }
+
+    /// Copy lists can write and resolve timestamps (as `hasTimestamps` in browsers).
+    #[wasm_bindgen(getter, js_name = hasCopyTimestamps)]
+    pub fn has_copy_timestamps(&self) -> bool {
+        self.inner.capabilities().copy_timestamps
     }
 
     #[wasm_bindgen(getter, js_name = hasReusableLists)]
@@ -965,7 +1002,8 @@ impl CommandList {
         Ok(())
     }
 
-    /// Submit the list (it cannot be used afterwards); the fence completes with its work.
+    /// Submit the list to the queue of its kind (it cannot be used afterwards); the fence
+    /// completes with its work.
     pub fn submit(&mut self) -> Result<Fence, JsValue> {
         let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
         let inner = self.device.submit(list).map_err(js_err)?;
@@ -978,6 +1016,55 @@ impl CommandList {
         let list = self.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
         let inner = list.finish().map_err(js_err)?;
         Ok(RecordedList { inner, device: self.device.clone() })
+    }
+}
+
+fn queue_kind(kind: u32) -> Result<cs::QueueKind, JsValue> {
+    cs::QueueKind::ALL.get(kind as usize).copied().ok_or_else(|| js_error(&format!("invalid queue kind {kind}")))
+}
+
+/// One of the device's queues (`Device.queue`). `CommandList.submit` already submits a list to
+/// the queue of its kind; this is the explicit form.
+#[wasm_bindgen]
+pub struct Queue {
+    inner: cs::Queue,
+    device: cs::Device,
+}
+
+#[wasm_bindgen]
+impl Queue {
+    /// 0 main, 1 compute, 2 copy.
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> u32 {
+        self.inner.kind() as u32
+    }
+
+    /// Submit a list created for this queue's kind (an error otherwise; the list cannot be used
+    /// afterwards either way).
+    pub fn submit(&self, list: &mut CommandList) -> Result<Fence, JsValue> {
+        let taken = list.inner.take().ok_or_else(|| js_error("the command list was already submitted or finished"))?;
+        let inner = self.inner.submit(taken).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
+
+    /// Submit a recorded list recorded for this queue's kind (an error otherwise, and it stays
+    /// usable).
+    #[wasm_bindgen(js_name = submitRecorded)]
+    pub fn submit_recorded(&self, list: &RecordedList) -> Result<Fence, JsValue> {
+        let inner = self.inner.submit_recorded(&list.inner).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
+
+    /// Make later submissions on this queue wait for `fence` (a no-op in browsers, where every
+    /// queue is the same one).
+    pub fn wait(&self, fence: &Fence) -> Result<(), JsValue> {
+        self.inner.wait(&fence.inner).map_err(js_err)
+    }
+
+    /// Nanoseconds per tick of timestamps written on this queue (0 where it can't write them).
+    #[wasm_bindgen(getter, js_name = timestampPeriodNs)]
+    pub fn timestamp_period_ns(&self) -> f64 {
+        self.inner.timestamp_period_ns()
     }
 }
 

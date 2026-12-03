@@ -3452,8 +3452,9 @@ pub unsafe extern "C" fn compushady_command_list_resolve_timestamps(
     })
 }
 
-/// Submit `list` (consumed even on error: later calls on the handle fail, free it as usual);
-/// `fence` receives the completion.
+/// Submit `list` to the queue of its kind (consumed even on error: later calls on the handle
+/// fail, free it as usual); `fence` receives the completion. The one-shot `*_submit` helpers
+/// record main lists and return main-queue fences.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevice, list: *mut CompushadyCommandList, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
@@ -3514,9 +3515,9 @@ pub unsafe extern "C" fn compushady_command_list_finish(list: *mut CompushadyCom
     })
 }
 
-/// Submit a recorded list; `fence` receives this submission's completion. It may be called again
-/// before earlier submissions complete; the queue runs them in order. A failure leaves the
-/// recorded list usable.
+/// Submit a recorded list to the queue of its kind; `fence` receives this submission's
+/// completion. It may be called again before earlier submissions complete; the queue runs them in
+/// order. A failure leaves the recorded list usable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_submit_recorded(device: *const CompushadyDevice, recorded: *const CompushadyRecordedList, fence: *mut *mut CompushadyFence) -> i32 {
     guard(|| {
@@ -3536,6 +3537,144 @@ pub unsafe extern "C" fn compushady_recorded_list_label(recorded: *const Compush
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_recorded_list_free(recorded: *mut CompushadyRecordedList) {
     unsafe { free(recorded) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queues
+
+/// `CompushadyQueueKind`: the kind of a queue and of the command lists submitted to it.
+pub const COMPUSHADY_QUEUE_MAIN: u32 = 0;
+pub const COMPUSHADY_QUEUE_COMPUTE: u32 = 1;
+pub const COMPUSHADY_QUEUE_COPY: u32 = 2;
+
+fn queue_kind(v: u32) -> Result<cs::QueueKind, i32> {
+    match v {
+        COMPUSHADY_QUEUE_MAIN => Ok(cs::QueueKind::Main),
+        COMPUSHADY_QUEUE_COMPUTE => Ok(cs::QueueKind::Compute),
+        COMPUSHADY_QUEUE_COPY => Ok(cs::QueueKind::Copy),
+        _ => Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid queue kind {v}"))),
+    }
+}
+
+/// One of the device's queues (`compushady_device_get_queue`). It keeps the device alive. A
+/// queue that can't run concurrently with the main one aliases it: the same calls and results,
+/// with no overlap (`compushady_device_has_async_compute`, `compushady_device_has_copy_queue`).
+pub struct CompushadyQueue(cs::Queue);
+
+/// 1 when compute lists run concurrently with the main queue (`Capabilities::async_compute`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_async_compute(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().async_compute) as u32
+}
+
+/// 1 when copy lists run concurrently with the main queue (`Capabilities::copy_queue`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_copy_queue(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().copy_queue) as u32
+}
+
+/// 1 when copy lists can write and resolve timestamps (`Capabilities::copy_timestamps`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_copy_timestamps(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().copy_timestamps) as u32
+}
+
+/// The device's queue of `kind` (`COMPUSHADY_QUEUE_*`); free it with `compushady_queue_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_get_queue(device: *const CompushadyDevice, kind: u32, queue: *mut *mut CompushadyQueue) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let kind = queue_kind(kind)?;
+        unsafe { out(queue, CompushadyQueue(d.0.queue(kind))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_free(queue: *mut CompushadyQueue) {
+    unsafe { free(queue) }
+}
+
+/// The queue's kind (`COMPUSHADY_QUEUE_*`; 0 for a NULL queue).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_kind(queue: *const CompushadyQueue) -> u32 {
+    unsafe { queue.as_ref() }.map_or(0, |q| q.0.kind() as u32)
+}
+
+/// Submit `list`, created for this queue's kind (`COMPUSHADY_ERROR_VALUE` otherwise). The list
+/// is consumed even on error, as by `compushady_device_submit`, which does the same choosing the
+/// queue from the list's kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_submit(queue: *const CompushadyQueue, list: *mut CompushadyCommandList, fence: *mut *mut CompushadyFence) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(queue)? };
+        let taken = unsafe { obj(list as *const CompushadyCommandList)? }.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(l) = taken else {
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "the command list was already submitted".into()));
+        };
+        let f = q.0.submit(l).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
+/// Submit a recorded list, recorded for this queue's kind (`COMPUSHADY_ERROR_VALUE` otherwise,
+/// and the recorded list stays usable).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_submit_recorded(queue: *const CompushadyQueue, recorded: *const CompushadyRecordedList, fence: *mut *mut CompushadyFence) -> i32 {
+    guard(|| {
+        let (q, r) = unsafe { (obj(queue)?, obj(recorded)?) };
+        let f = q.0.submit_recorded(&r.0).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
+/// Make later list submissions on this queue wait on the GPU for `fence`, which may come from
+/// another queue of the same device. Never needed for what command lists use; it orders work
+/// compushady can't see, such as data written through a mapped buffer. `COMPUSHADY_ERROR_VALUE`
+/// for a fence of another device.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_wait(queue: *const CompushadyQueue, fence: *const CompushadyFence) -> i32 {
+    guard(|| {
+        let (q, f) = unsafe { (obj(queue)?, obj(fence)?) };
+        q.0.wait(&f.0).check()
+    })
+}
+
+/// Nanoseconds per tick of timestamps written on this queue; 0 where its lists can't write
+/// timestamps (and for a NULL queue).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_timestamp_period_ns(queue: *const CompushadyQueue) -> f64 {
+    unsafe { queue.as_ref() }.map_or(0.0, |q| q.0.timestamp_period_ns())
+}
+
+/// A new, empty command list for a queue of `kind` (`COMPUSHADY_QUEUE_*`). Compute lists record
+/// dispatches, ray tracing, acceleration-structure builds, copies, timestamps and barriers; copy
+/// lists record copies, barriers and, with `compushady_device_has_copy_timestamps`, timestamps.
+/// What a kind can't record is `COMPUSHADY_ERROR_VALUE`, and the list stays usable.
+/// `compushady_device_submit` submits it to the queue of its kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_command_list_for(device: *const CompushadyDevice, kind: u32, list: *mut *mut CompushadyCommandList) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let l = d.0.create_command_list_for(queue_kind(kind)?).check()?;
+        unsafe { out(list, CompushadyCommandList(std::sync::Mutex::new(Some(l)))) }
+    })
+}
+
+/// `compushady_device_create_reusable_command_list` for a queue of `kind`;
+/// `compushady_device_submit_recorded` submits its recorded list to the queue of its kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_reusable_command_list_for(device: *const CompushadyDevice, kind: u32, list: *mut *mut CompushadyCommandList) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let l = d.0.create_reusable_command_list_for(queue_kind(kind)?).check()?;
+        unsafe { out(list, CompushadyCommandList(std::sync::Mutex::new(Some(l)))) }
+    })
+}
+
+/// Block until the work submitted so far on every queue is done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_wait_idle(device: *const CompushadyDevice) -> i32 {
+    guard(|| unsafe { obj(device)? }.0.wait_idle().check())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4247,6 +4386,92 @@ void main()
                 compushady_recorded_list_free(recorded);
                 compushady_tlas_instances_free(instances);
                 compushady_blas_free(blas);
+            }
+        }
+    }
+
+    /// Spec 2026-12-02-async-queues §8 in C: a counter incremented by compute lists on the compute
+    /// queue and copied by main lists (`compushady_device_submit` routes them) into slot `i` of a
+    /// readback buffer, 32 times back to back with no host wait, then `compushady_device_wait_idle`:
+    /// slot `i` holds `i + 1`. Then a recorded compute list, `compushady_queue_wait`, the
+    /// refusals, and the capability accessors. Aliased queues (wgpu) pass the same way.
+    #[test]
+    fn compute_queue_writes_main_reads_from_c() {
+        const N: u32 = 32;
+        for backend in test_backends() {
+            let Ok(device) = cs::Device::best(backend) else { continue };
+            let d = CompushadyDevice(device.clone());
+            let caps = device.capabilities();
+            assert_eq!(unsafe { compushady_device_has_async_compute(&d) }, caps.async_compute as u32);
+            assert_eq!(unsafe { compushady_device_has_copy_queue(&d) }, caps.copy_queue as u32);
+            assert_eq!(unsafe { compushady_device_has_copy_timestamps(&d) }, caps.copy_timestamps as u32);
+            assert_eq!(unsafe { compushady_device_has_async_compute(ptr::null()) }, 0);
+            let data = CompushadyResource(gpu_words(&device, &[0]));
+            let count = c_compute(&device, COUNT, &[], &[&data.0]);
+            let rb = CompushadyResource(device.create_buffer(cs::BufferDesc { size: 4 * N as u64, heap_type: cs::HeapType::Readback, ..Default::default() }).unwrap());
+            let (mut compute, mut main, mut bad) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            assert_eq!(unsafe { compushady_device_get_queue(&d, COMPUSHADY_QUEUE_COMPUTE, &mut compute) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_device_get_queue(&d, COMPUSHADY_QUEUE_MAIN, &mut main) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_device_get_queue(&d, 3, &mut bad) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { (compushady_queue_kind(compute), compushady_queue_kind(main)) }, (COMPUSHADY_QUEUE_COMPUTE, COMPUSHADY_QUEUE_MAIN));
+            let period = unsafe { compushady_queue_timestamp_period_ns(compute) };
+            assert_eq!(period, device.queue(cs::QueueKind::Compute).timestamp_period_ns(), "{}", backend.name());
+            let mut fences = Vec::new();
+            for i in 0..N {
+                let (mut w, mut r, mut fence) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                assert_eq!(unsafe { compushady_device_create_command_list_for(&d, COMPUSHADY_QUEUE_COMPUTE, &mut w) }, COMPUSHADY_OK);
+                assert_eq!(unsafe { compushady_command_list_dispatch(w, &count, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+                assert_eq!(unsafe { compushady_queue_submit(compute, w, &mut fence) }, COMPUSHADY_OK);
+                fences.push(fence);
+                assert_eq!(unsafe { compushady_device_create_command_list_for(&d, COMPUSHADY_QUEUE_MAIN, &mut r) }, COMPUSHADY_OK);
+                let mut region: CompushadyCopyRegion = unsafe { std::mem::zeroed() };
+                (region.size, region.dst_offset) = (4, 4 * i as u64);
+                assert_eq!(unsafe { compushady_command_list_copy(r, &data, &rb, &region) }, COMPUSHADY_OK);
+                assert_eq!(unsafe { compushady_device_submit(&d, r, &mut fence) }, COMPUSHADY_OK);
+                fences.push(fence);
+                unsafe { (compushady_command_list_free(w), compushady_command_list_free(r)) };
+            }
+            assert_eq!(unsafe { compushady_device_wait_idle(&d) }, COMPUSHADY_OK);
+            assert!(fences.iter().all(|f| unsafe { compushady_fence_is_done(*f) } == 1), "{}: wait_idle left a fence pending", backend.name());
+            fences.into_iter().for_each(|f| unsafe { compushady_fence_free(f) });
+            let got: Vec<u32> = rb.0.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            assert_eq!(got, (1..=N).collect::<Vec<_>>(), "{}", backend.name());
+
+            // A compute list on the main queue is refused, and consumed as by any failed submit.
+            let (mut w, mut fence) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(unsafe { compushady_device_create_command_list_for(&d, 7, &mut w) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_device_create_command_list_for(&d, COMPUSHADY_QUEUE_COMPUTE, &mut w) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_queue_submit(main, w, &mut fence) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_dispatch(w, &count, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_ERROR_VALUE);
+            unsafe { compushady_command_list_free(w) };
+
+            // A recorded compute list: refused by the main queue (and still usable), then
+            // submitted on the compute queue and by `compushady_device_submit_recorded`; the main
+            // queue waits for the last one explicitly before its copy.
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list_for(&d, COMPUSHADY_QUEUE_COMPUTE, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &count, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let recorded = c_finish(list);
+            assert_eq!(unsafe { compushady_queue_submit_recorded(main, recorded, &mut fence) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_queue_submit_recorded(compute, recorded, &mut fence) }, COMPUSHADY_OK);
+            unsafe { compushady_fence_free(fence) };
+            let last = c_submit_recorded(&d, recorded);
+            assert_eq!(unsafe { compushady_queue_wait(main, last) }, COMPUSHADY_OK);
+            let mut r = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_command_list(&d, &mut r) }, COMPUSHADY_OK);
+            let mut region: CompushadyCopyRegion = unsafe { std::mem::zeroed() };
+            region.size = 4;
+            assert_eq!(unsafe { compushady_command_list_copy(r, &data, &rb, &region) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_device_submit(&d, r, &mut fence) }, COMPUSHADY_OK);
+            c_wait(fence);
+            c_wait(last);
+            assert_eq!(&rb.0.readback(0, 0).unwrap()[..4], &(N + 2).to_le_bytes(), "{}", backend.name());
+            assert_eq!(unsafe { compushady_queue_wait(main, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+            unsafe {
+                compushady_command_list_free(r);
+                compushady_recorded_list_free(recorded);
+                compushady_queue_free(compute);
+                compushady_queue_free(main);
             }
         }
     }

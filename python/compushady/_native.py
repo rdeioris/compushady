@@ -7,6 +7,7 @@ each call. The classes here mirror the objects of the legacy C extension modules
 """
 import collections
 import ctypes
+import enum
 import os
 import platform
 import sys
@@ -20,6 +21,8 @@ __all__ = [
     "Compute",
     "Swapchain",
     "Fence",
+    "Queue",
+    "QueueKind",
     "Shader",
     "compile_hlsl",
     "compile_wgsl",
@@ -540,6 +543,19 @@ _sig("compushady_command_list_finish", [_vp, _out])
 _sig("compushady_device_submit_recorded", [_vp, _vp, _out])
 _sig("compushady_recorded_list_label", [_vp], _vp)
 _sig("compushady_recorded_list_free", [_vp], None)
+_sig("compushady_device_has_async_compute", [_vp], _u32)
+_sig("compushady_device_has_copy_queue", [_vp], _u32)
+_sig("compushady_device_has_copy_timestamps", [_vp], _u32)
+_sig("compushady_device_get_queue", [_vp, _u32, _out])
+_sig("compushady_queue_free", [_vp], None)
+_sig("compushady_queue_kind", [_vp], _u32)
+_sig("compushady_queue_submit", [_vp, _vp, _out])
+_sig("compushady_queue_submit_recorded", [_vp, _vp, _out])
+_sig("compushady_queue_wait", [_vp, _vp])
+_sig("compushady_queue_timestamp_period_ns", [_vp], ctypes.c_double)
+_sig("compushady_device_create_command_list_for", [_vp, _u32, _out])
+_sig("compushady_device_create_reusable_command_list_for", [_vp, _u32, _out])
+_sig("compushady_device_wait_idle", [_vp])
 _sig("compushady_device_create_tlas_instances", [_vp, _u32, _out])
 _sig("compushady_tlas_instances_max", [_vp], _u32)
 _sig(
@@ -1087,19 +1103,47 @@ class Device(_Handle):
         """Whether ``create_command_list(reusable=True)`` works on this device."""
         return bool(_lib.compushady_device_has_reusable_lists(self))
 
-    def create_command_list(self, reusable=False):
-        """A new list; a ``reusable`` one can also be closed for reuse with ``finish``."""
+    @property
+    def has_async_compute(self):
+        """``QueueKind.COMPUTE`` runs concurrently with the main queue (``Capabilities::async_compute``);
+        otherwise it aliases the main queue: the same calls and results, with no overlap."""
+        return bool(_lib.compushady_device_has_async_compute(self))
+
+    @property
+    def has_copy_queue(self):
+        """``QueueKind.COPY`` runs concurrently with the main queue (``Capabilities::copy_queue``)."""
+        return bool(_lib.compushady_device_has_copy_queue(self))
+
+    @property
+    def has_copy_timestamps(self):
+        """Copy lists can write and resolve timestamps (``Capabilities::copy_timestamps``)."""
+        return bool(_lib.compushady_device_has_copy_timestamps(self))
+
+    def create_command_list(self, reusable=False, kind=None):
+        """A new list for a queue of ``kind`` (a ``QueueKind``, default main); a ``reusable`` one
+        can also be closed for reuse with ``finish``."""
+        kind = QueueKind(QueueKind.MAIN if kind is None else kind)
         if reusable:
-            return CommandList(_create(_lib.compushady_device_create_reusable_command_list, self))
-        return CommandList(_create(_lib.compushady_device_create_command_list, self))
+            return CommandList(_create(_lib.compushady_device_create_reusable_command_list_for, self, kind))
+        return CommandList(_create(_lib.compushady_device_create_command_list_for, self, kind))
 
     def submit(self, command_list):
-        """Submit a ``CommandList``: returns a ``Fence``. The list cannot be used afterwards."""
+        """Submit a ``CommandList`` to the queue of its kind: returns a ``Fence``. The list cannot
+        be used afterwards."""
         return Fence(_create(_lib.compushady_device_submit, self, command_list))
 
     def submit_recorded(self, recorded):
-        """Submit a ``RecordedList`` once more: returns this submission's ``Fence``."""
+        """Submit a ``RecordedList`` once more, to the queue of its kind: returns this
+        submission's ``Fence``."""
         return Fence(_create(_lib.compushady_device_submit_recorded, self, recorded))
+
+    def queue(self, kind):
+        """The device's ``Queue`` of ``kind`` (a ``QueueKind``)."""
+        return Queue(_create(_lib.compushady_device_get_queue, self, QueueKind(kind)))
+
+    def wait_idle(self):
+        """Block until the work submitted so far on every queue is done."""
+        _check(_lib.compushady_device_wait_idle(self))
 
     def create_tlas_instances(self, max_instances):
         """Room for ``max_instances`` TLAS instances (``CommandList.build_tlas_from``)."""
@@ -1574,6 +1618,61 @@ class RecordedList(_Labelled):
     @property
     def label(self):
         return _take_string(_lib.compushady_recorded_list_label(self))
+
+
+class QueueKind(enum.IntEnum):
+    """The kind of a queue and of the command lists submitted to it: ``MAIN`` records
+    everything; ``COMPUTE`` dispatches, ray tracing, acceleration-structure builds, copies,
+    timestamps and barriers; ``COPY`` copies, barriers and, with ``has_copy_timestamps``,
+    timestamps. What a kind cannot record raises ValueError, and the list stays usable."""
+
+    MAIN = 0
+    COMPUTE = 1
+    COPY = 2
+
+
+def _native_handle(obj):
+    """The native object of a ``compushady.CommandList`` or ``RecordedList`` (or ``obj``)."""
+    return getattr(obj, "handle", obj)
+
+
+class Queue(_Handle):
+    """One of the device's queues (``Device.queue``). ``Device.submit`` already submits a list
+    to the queue of its kind; a ``Queue`` is the explicit form, and orders work compushady
+    cannot see with ``wait``. Where a queue cannot run concurrently with the main one it
+    aliases it (``Device.has_async_compute``, ``has_copy_queue``)."""
+
+    _free = _lib.compushady_queue_free
+
+    @property
+    def kind(self):
+        return QueueKind(_lib.compushady_queue_kind(self))
+
+    def submit(self, command_list):
+        """Submit a ``CommandList`` created for this queue's kind (ValueError otherwise; the
+        list cannot be used afterwards either way): returns a ``Fence``."""
+        return Fence(_create(_lib.compushady_queue_submit, self, _native_handle(command_list)))
+
+    async def submit_async(self, command_list):
+        """``submit`` as an asyncio coroutine."""
+        await self.submit(command_list)
+
+    def submit_recorded(self, recorded):
+        """Submit a ``RecordedList`` recorded for this queue's kind (ValueError otherwise, and it
+        stays usable): returns this submission's ``Fence``."""
+        return Fence(_create(_lib.compushady_queue_submit_recorded, self, _native_handle(recorded)))
+
+    def wait(self, fence):
+        """Make later submissions on this queue wait on the GPU for ``fence``, which may come
+        from another queue of the device. Never needed for what command lists use; it orders
+        work compushady cannot see, such as data written through a mapped buffer."""
+        _check(_lib.compushady_queue_wait(self, fence))
+
+    @property
+    def timestamp_period_ns(self):
+        """Nanoseconds per tick of timestamps written on this queue; 0.0 where its lists cannot
+        write timestamps."""
+        return _lib.compushady_queue_timestamp_period_ns(self)
 
 
 class Tlas(_Handle):

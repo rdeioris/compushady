@@ -891,6 +891,59 @@ test('reusable lists: finish errors', async () => {
   await assertRejects(() => once.finish(), /already submitted or finished/);
 });
 
+// Spec 2026-12-02-async-queues §8 for JS. WebGPU has one queue: the compute and copy queues
+// alias it, and the test passes the same way it would with real ones.
+test('queues: compute writes, main reads (aliased on WebGPU)', async () => {
+  const device = cs.getCurrentDevice();
+  assert(device.hasAsyncCompute === false && device.hasCopyQueue === false, 'WebGPU aliases every queue');
+  assert(device.hasCopyTimestamps === device.hasTimestamps, `hasCopyTimestamps ${device.hasCopyTimestamps}`);
+  const [main, compute, copy] = ['main', 'compute', 'copy'].map((k) => device.queue(k));
+  assert([main.kind, compute.kind, copy.kind].join() === 'main,compute,copy', 'queue kinds');
+  assert(compute.timestampPeriodNs === device.timestampPeriodNs, `period ${compute.timestampPeriodNs}`);
+  assert(copy.timestampPeriodNs === (device.hasCopyTimestamps ? device.timestampPeriodNs : 0), `copy period ${copy.timestampPeriodNs}`);
+  // 32 compute increments, each read into slot i by a main copy, submitted back to back.
+  const n = 32;
+  const data = gpuU32([0]);
+  const count = new cs.Compute(cs.wgsl.compile(COUNT_WGSL), { uav: [data] });
+  const rb = new cs.Buffer(4 * n, cs.HEAP_READBACK);
+  for (let i = 0; i < n; i++) {
+    const w = device.createCommandList('compute');
+    assert(w.kind === 'compute', `kind ${w.kind}`);
+    w.dispatch(count, 1, 1, 1);
+    compute.submit(w);
+    const r = new cs.CommandList({ device, kind: 'main' });
+    r.copy(data, rb, { size: 4, dst_offset: 4 * i });
+    r.submit();
+  }
+  await device.waitIdle();
+  assertEqual(u32(await rb.readback()), Array.from({ length: n }, (_, i) => i + 1));
+
+  // The refusals: a copy list can't dispatch (and stays usable); a list on another kind's queue.
+  const c = device.createCommandList({ kind: 'copy' });
+  await assertRejects(() => c.dispatch(count, 1, 1, 1), /copy command list/);
+  c.copy(data, rb, { size: 4 });
+  await assertRejects(() => main.submit(c), /submitted to the main queue/);
+  await assertRejects(() => device.createCommandList('graphics'), /queue kind/);
+  await assertRejects(() => device.queue(1), /queue kind/);
+
+  // A fence of one queue waited by another, and a reusable compute list on its queue and routed.
+  const w = device.createCommandList('compute');
+  w.dispatch(count, 1, 1, 1);
+  const fence = compute.submit(w);
+  main.wait(fence);
+  await fence;
+  const list = device.createCommandList({ kind: 'compute', reusable: true });
+  list.dispatch(count, 1, 1, 1);
+  const recorded = list.finish();
+  await assertRejects(() => main.submitRecorded(recorded), /submitted to the main queue/);
+  await compute.submitRecorded(recorded);
+  await recorded.submit();
+  const r = device.createCommandList('copy');
+  r.copy(data, rb, { size: 4 });
+  await copy.submit(r);
+  assertEqual(u32(await rb.readback(4)), [n + 3]);
+});
+
 export async function run(log) {
   const started = performance.now();
   await cs.init();

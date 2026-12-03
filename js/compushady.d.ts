@@ -115,9 +115,19 @@ export declare class Device {
   readonly backend: string;
   /** WebGPU validation errors collected since the last call. */
   debugMessages(): string[];
-  /** A new, empty command list. */
-  /** `{ reusable: true }`: a list that `finish()` closes for reuse. */
-  createCommandList(options?: { reusable?: boolean }): CommandList;
+  /** A new, empty command list for a queue of `kind` (default `'main'`): a kind, or
+   * `{ kind, reusable }`, where `reusable: true` makes a list that `finish()` closes for reuse. */
+  createCommandList(options?: QueueKind | { kind?: QueueKind; reusable?: boolean }): CommandList;
+  /** The device's queue of `kind`. WebGPU has one queue: the compute and copy queues alias it. */
+  queue(kind: QueueKind): Queue;
+  /** Resolves when the work submitted so far on every queue is done. */
+  waitIdle(): Promise<void>;
+  /** Compute lists run concurrently with the main queue (always false in browsers). */
+  readonly hasAsyncCompute: boolean;
+  /** Copy lists run concurrently with the main queue (always false in browsers). */
+  readonly hasCopyQueue: boolean;
+  /** Copy lists can write and resolve timestamps. */
+  readonly hasCopyTimestamps: boolean;
   /** Whether reusable command lists work on this device. */
   readonly hasReusableLists: boolean;
   /** `count` timestamp slots for `CommandList.writeTimestamp`; throws Unsupported without `hasTimestamps` (browsers have none inside encoders). */
@@ -317,6 +327,8 @@ export interface DepthState { compare?: CompareOp; write?: boolean; bias?: { con
 export type CullMode = "none" | "front" | "back";
 export type Topology = "triangle-list" | "triangle-strip" | "line-list" | "line-strip" | "point-list";
 export type IndexFormat = "u16" | "u32";
+/** The kind of a queue and of the command lists submitted to it. */
+export type QueueKind = "main" | "compute" | "copy";
 /** What a render pass does with a target at the start: keep it, don't care, or clear to a value (`[r, g, b, a]` or a depth number). */
 export type Load<T> = "load" | "dont-care" | T;
 
@@ -363,11 +375,13 @@ export interface DrawIndexedOptions {
  * Many operations recorded, then submitted as one unit; compushady inserts the barriers between
  * them. Each command uses the resources its pipeline is bound to when it is recorded. The list
  * cannot be used after `submit`. No ray tracing on WebGPU. A `reusable` list can instead be
- * closed with `finish()`, which returns a `RecordedList`.
+ * closed with `finish()`, which returns a `RecordedList`. `kind` picks the queue the list runs
+ * on (`submit()` sends it there); what a kind cannot record throws, and the list stays usable.
  */
 export declare class CommandList {
-  constructor(options?: Device | { device?: Device; reusable?: boolean });
+  constructor(options?: Device | { device?: Device; reusable?: boolean; kind?: QueueKind });
   readonly device: Device;
+  readonly kind: QueueKind;
   dispatch(compute: Compute, x: number, y: number, z: number, push?: BytesLike): void;
   dispatchIndirect(compute: Compute, indirectBuffer: Buffer, offset?: number, push?: BytesLike): void;
   draw(rasterizer: Rasterizer, numVertices: number, numInstances?: number, startVertex?: number, startInstance?: number, push?: BytesLike): void;
@@ -399,7 +413,7 @@ export declare class CommandList {
   /** A named point in the list. */
   marker(name: string): void;
   setLabel(label: string): void;
-  /** Submit the list; resolves when its work is done. */
+  /** Submit the list to the queue of its kind; resolves when its work is done. */
   submit(): Promise<void>;
   /** Close a `reusable` list for reuse (the list cannot be used afterwards). */
   finish(): RecordedList;
@@ -435,6 +449,20 @@ export declare class Rasterizer {
   bindCbv(index: number, resource: Resource): void;
   bindSrv(index: number, resource: Resource): void;
   bindUav(index: number, resource: Resource): void;
+}
+
+/** One of the device's queues (`Device.queue`); `CommandList.submit()` is the routed form. */
+export declare class Queue {
+  readonly device: Device;
+  readonly kind: QueueKind;
+  /** Submit a list made for this queue's kind (throws otherwise); await the fence for completion. */
+  submit(list: CommandList): Fence;
+  /** Submit a recorded list made for this queue's kind (throws otherwise, and it stays usable). */
+  submitRecorded(recorded: RecordedList): Fence;
+  /** Make later submissions on this queue wait for `fence` (nothing to do in browsers). */
+  wait(fence: Fence): void;
+  /** Nanoseconds per tick of timestamps written on this queue (0 where it cannot write them). */
+  readonly timestampPeriodNs: number;
 }
 
 export declare class Swapchain {

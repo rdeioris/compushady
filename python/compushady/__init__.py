@@ -897,6 +897,7 @@ class Compute(_NamedBind):
 
 
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
+from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)
 from compushady._native import (  # noqa: E402,F401
     BUILD,
     GEOMETRY_AABBS,
@@ -1481,11 +1482,19 @@ class CommandList:
     later commands). The list cannot be used after ``submit``.
 
     A ``reusable`` list (where ``device.has_reusable_lists``) can instead be closed with
-    ``finish()``, which returns a ``RecordedList`` to submit as often as needed."""
+    ``finish()``, which returns a ``RecordedList`` to submit as often as needed.
 
-    def __init__(self, device=None, reusable=False):
+    ``kind`` (a ``QueueKind``) picks the queue the list runs on: ``submit()`` sends it there,
+    and ``Device.queue(kind).submit(list)`` is the explicit form. Compute lists record
+    dispatches, ray tracing, acceleration-structure builds, copies, timestamps and barriers;
+    copy lists record copies, barriers and, with ``device.has_copy_timestamps``, timestamps.
+    What a kind cannot record raises ValueError, and the list stays usable. compushady makes
+    each queue wait for the others where they use the same resources."""
+
+    def __init__(self, device=None, reusable=False, kind=QueueKind.MAIN):
         self.device = device if device else get_current_device()
-        self.handle = self.device.create_command_list(reusable)
+        self.kind = QueueKind(kind)
+        self.handle = self.device.create_command_list(reusable, self.kind)
 
     def set_label(self, label):
         """Name the list for capture tools and device-lost reports."""
@@ -1724,8 +1733,8 @@ class CommandList:
         )
 
     def submit(self):
-        """Submit the list; returns a ``Fence`` (``wait()``, ``done``, ``await``). The list
-        cannot be used afterwards."""
+        """Submit the list to the queue of its kind; returns a ``Fence`` (``wait()``, ``done``,
+        ``await``). The list cannot be used afterwards."""
         return self.device.submit(self.handle)
 
     async def submit_async(self):
