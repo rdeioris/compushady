@@ -1055,7 +1055,9 @@ device.wait_idle()                 # every queue
   and every reader; two queues reading one resource don't wait for each other. Lists that reach
   resources compushady can't see (heap and bindless pipelines, builds from `TlasInstances` on
   D3D12 and Vulkan) wait for everything on the other queues. `Queue.wait(fence)` orders what
-  compushady can't see, such as data written through a mapped buffer.
+  compushady can't see, such as data written through a mapped buffer. Waits for work the other
+  queue already finished are dropped (on Vulkan: its timeline semaphore reached the value when
+  the list is submitted); `COMPUSHADY_STRICT_QUEUE_WAITS=1` keeps every Vulkan wait.
 * **Fences** cover the work submitted before them **on their queue**. `Device.wait_idle()` waits
   for every queue. Destroying an object waits for every queue that may still use it.
 * **Acceleration structures:** a trace through a TLAS reads its BLASes, so refitting one of them on
