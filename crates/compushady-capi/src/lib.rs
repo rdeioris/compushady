@@ -77,6 +77,7 @@ struct StoredReport {
     _fault_resources: Vec<CString>,
     fault_resource_ptrs: Vec<*const c_char>,
     details: CString,
+    submission: u64,
 }
 
 impl StoredReport {
@@ -93,6 +94,7 @@ impl StoredReport {
             fault_resource_ptrs: fault_resources.iter().map(|c| c.as_ptr()).collect(),
             _fault_resources: fault_resources,
             details: c_string(&r.details),
+            submission: r.submission,
         }
     }
 }
@@ -259,6 +261,9 @@ pub struct CompushadyDeviceLostReport {
     pub fault_resource_count: u32,
     /// Backend-specific text.
     pub details: *const c_char,
+    /// The device-wide number of the submission that was executing (0 when unknown): it tells
+    /// apart the submissions of one recorded list.
+    pub submission: u64,
 }
 
 /// The last device loss (`COMPUSHADY_ERROR_DEVICE_LOST`) raised on this thread; any other failure
@@ -281,6 +286,7 @@ pub unsafe extern "C" fn compushady_last_device_lost_report(out: *mut Compushady
                 fault_resources: ptr::null(),
                 fault_resource_count: 0,
                 details: ptr::null(),
+                submission: 0,
             };
             if let Some(d) = &s.report {
                 r.has_report = 1;
@@ -293,6 +299,7 @@ pub unsafe extern "C" fn compushady_last_device_lost_report(out: *mut Compushady
                 r.fault_resources = if d.fault_resource_ptrs.is_empty() { ptr::null() } else { d.fault_resource_ptrs.as_ptr() };
                 r.fault_resource_count = d.fault_resource_ptrs.len() as u32;
                 r.details = d.details.as_ptr();
+                r.submission = d.submission;
             }
             *out = r;
             COMPUSHADY_OK
@@ -1725,6 +1732,54 @@ pub unsafe extern "C" fn compushady_tlas_free(tlas: *mut CompushadyTlas) {
     unsafe { free(tlas) }
 }
 
+/// TLAS instances that `compushady_command_list_build_tlas_from` builds from as they stand when
+/// the list is submitted: a recorded list sees every `compushady_tlas_instances_write`.
+pub struct CompushadyTlasInstances(cs::TlasInstances);
+
+/// Room for `max_instances` TLAS instances, none written yet; `COMPUSHADY_ERROR_UNSUPPORTED`
+/// without ray tracing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_tlas_instances(device: *const CompushadyDevice, max_instances: u32, instances: *mut *mut CompushadyTlasInstances) -> i32 {
+    guard(|| {
+        let i = unsafe { obj(device)? }.0.create_tlas_instances(max_instances).check()?;
+        unsafe { out(instances, CompushadyTlasInstances(i)) }
+    })
+}
+
+/// The room the instances were created with (0 for NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_tlas_instances_max(instances: *const CompushadyTlasInstances) -> u32 {
+    unsafe { instances.as_ref() }.map_or(0, |i| i.0.max_instances())
+}
+
+/// Replace the instances with `count` new ones, as `compushady_command_list_build_tlas` takes
+/// them: `transforms` holds 12 floats (row-major 3x4) per instance; `masks`, `hit_groups` and
+/// `flags` (COMPUSHADY_INSTANCE_*) may be NULL (0xff, 0 and 0). `COMPUSHADY_ERROR_VALUE` with
+/// more than the maximum, or while a submitted build that reads them has not completed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_tlas_instances_write(
+    instances: *const CompushadyTlasInstances,
+    blases: *const *const CompushadyBlas,
+    transforms: *const f32,
+    ids: *const u32,
+    masks: *const u8,
+    hit_groups: *const u32,
+    flags: *const u32,
+    count: usize,
+) -> i32 {
+    guard(|| {
+        let i = unsafe { obj(instances)? };
+        let blases = unsafe { handles(blases, u32::try_from(count).map_err(|_| bad("too many instances"))?)? };
+        let list = unsafe { tlas_instances(&blases, transforms, ids, masks, hit_groups, flags)? };
+        i.0.write(&list).check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_tlas_instances_free(instances: *mut CompushadyTlasInstances) {
+    unsafe { free(instances) }
+}
+
 unsafe fn names<'a>(p: *const *const c_char, n: u32) -> Result<Vec<Option<&'a str>>, i32> {
     if n == 0 {
         return Ok(Vec::new());
@@ -2854,7 +2909,7 @@ pub unsafe extern "C" fn compushady_descriptor_heap_info(heap: *const Compushady
 // Command lists
 
 /// Operations recorded to be submitted at once. The handle stays valid (and must still be freed)
-/// after `compushady_device_submit`, but is empty then.
+/// after `compushady_device_submit` and `compushady_command_list_finish`, but is empty then.
 pub struct CompushadyCommandList(std::sync::Mutex<Option<cs::CommandList>>);
 
 /// Run `f` on the recording list of `list`.
@@ -2863,7 +2918,7 @@ unsafe fn with_list<R>(list: *mut CompushadyCommandList, f: impl FnOnce(&mut cs:
     let mut guard = l.0.lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_mut() {
         Some(list) => f(list),
-        None => Err(set_error(COMPUSHADY_ERROR_VALUE, "the command list was already submitted".into())),
+        None => Err(set_error(COMPUSHADY_ERROR_VALUE, "the command list was already submitted or finished".into())),
     }
 }
 
@@ -3095,6 +3150,17 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas(
         let blases = unsafe { handles(blases, u32::try_from(count).map_err(|_| bad("too many instances"))?)? };
         let instances = unsafe { tlas_instances(&blases, transforms, ids, masks, hit_groups, flags)? };
         unsafe { with_list(list, |l| l.build_tlas(&t.0, &instances, mode).check()) }
+    })
+}
+
+/// Build (`mode` 0) or update (1) `tlas` from what `instances` holds when the list is
+/// submitted (`compushady_tlas_instances_write`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_tlas_from(list: *mut CompushadyCommandList, tlas: *const CompushadyTlas, instances: *const CompushadyTlasInstances, mode: u32) -> i32 {
+    guard(|| {
+        let (t, i) = unsafe { (obj(tlas)?, obj(instances)?) };
+        let mode = build_mode(mode)?;
+        unsafe { with_list(list, |l| l.build_tlas_from(&t.0, &i.0, mode).check()) }
     })
 }
 
@@ -3334,6 +3400,77 @@ pub unsafe extern "C" fn compushady_device_submit(device: *const CompushadyDevic
 }
 
 // ---------------------------------------------------------------------------------------------
+// Reusable command lists
+
+/// A list closed for reuse by `compushady_command_list_finish`: submit it with
+/// `compushady_device_submit_recorded` as often as needed, also while earlier submissions run.
+/// The commands keep what they had when recorded (push constants, regions, bindings); per-submit
+/// data goes through the contents of buffers, textures and TLAS instances. Freeing it while
+/// submissions run is safe: their fences keep it alive.
+pub struct CompushadyRecordedList(cs::RecordedList);
+
+/// 1 when the device has reusable command lists (`compushady_device_create_reusable_command_list`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_reusable_lists(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().reusable_lists) as u32
+}
+
+/// A new, empty command list that `compushady_command_list_finish` can close for reuse. It
+/// records like any list, and `compushady_device_submit` can also submit it once.
+/// `COMPUSHADY_ERROR_UNSUPPORTED` without `compushady_device_has_reusable_lists`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_reusable_command_list(device: *const CompushadyDevice, list: *mut *mut CompushadyCommandList) -> i32 {
+    guard(|| {
+        let l = unsafe { obj(device)? }.0.create_reusable_command_list().check()?;
+        unsafe { out(list, CompushadyCommandList(std::sync::Mutex::new(Some(l)))) }
+    })
+}
+
+/// Close a list from `compushady_device_create_reusable_command_list` for reuse; `out` receives
+/// the recorded list (free it with `compushady_recorded_list_free`). The list is consumed
+/// whether it succeeds or fails, as by `compushady_device_submit`: later calls on the handle
+/// fail, free it as usual. `COMPUSHADY_ERROR_VALUE` for a list from
+/// `compushady_device_create_command_list`, or with a render pass or a debug group open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_finish(list: *mut CompushadyCommandList, out_recorded: *mut *mut CompushadyRecordedList) -> i32 {
+    guard(|| {
+        let taken = unsafe { obj(list as *const CompushadyCommandList)? }.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(l) = taken else {
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "the command list was already submitted or finished".into()));
+        };
+        if out_recorded.is_null() {
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL output pointer".into()));
+        }
+        let r = l.finish().check()?;
+        unsafe { out(out_recorded, CompushadyRecordedList(r)) }
+    })
+}
+
+/// Submit a recorded list; `fence` receives this submission's completion. It may be called again
+/// before earlier submissions complete; the queue runs them in order. A failure leaves the
+/// recorded list usable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_submit_recorded(device: *const CompushadyDevice, recorded: *const CompushadyRecordedList, fence: *mut *mut CompushadyFence) -> i32 {
+    guard(|| {
+        let (d, r) = unsafe { (obj(device)?, obj(recorded)?) };
+        let f = d.0.submit_recorded(&r.0).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
+/// The recorded list's label: the list's at finish, or the last set; free it with
+/// `compushady_string_free` (NULL for a NULL list).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_recorded_list_label(recorded: *const CompushadyRecordedList) -> *mut c_char {
+    unsafe { recorded.as_ref() }.map_or(ptr::null_mut(), |r| owned_string(r.0.label()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_recorded_list_free(recorded: *mut CompushadyRecordedList) {
+    unsafe { free(recorded) }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Labels
 
 macro_rules! set_label_fn {
@@ -3359,6 +3496,7 @@ set_label_fn!(compushady_sampler_set_label, CompushadySampler);
 set_label_fn!(compushady_heap_set_label, CompushadyHeap);
 set_label_fn!(compushady_descriptor_heap_set_label, CompushadyDescriptorHeap);
 set_label_fn!(compushady_blas_set_label, CompushadyBlas);
+set_label_fn!(compushady_recorded_list_set_label, CompushadyRecordedList);
 
 /// What `compushady_resource_set_label` stored; NULL for none (free with `compushady_string_free`).
 #[unsafe(no_mangle)]
@@ -3618,6 +3756,7 @@ mod tests {
         assert!(r.last_completed.is_null());
         assert_eq!((r.has_fault_address, r.fault_address, r.fault_resource_count), (1, 0x1234, 1));
         assert_eq!(text(unsafe { *r.fault_resources }), "albedo");
+        assert_eq!(r.submission, 3);
         // Empty lists are NULL, not dangling.
         let empty = cs::DeviceLostReport { list: "l".into(), ..Default::default() };
         fail(cs::Error::DeviceLost { reason: "hang".into(), report: Some(Box::new(empty)) });
@@ -3626,6 +3765,325 @@ mod tests {
         // A later failure replaces it.
         fail(cs::Error::Value("x".into()));
         assert_eq!(unsafe { compushady_last_device_lost_report(&mut r) }, COMPUSHADY_ERROR_VALUE);
+    }
+
+    /// `data[0] += 1`.
+    const COUNT: &str = r#"
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(1, 1, 1)]
+void main() { data[0] += 1; }
+"#;
+
+    /// `dst[i] = src[i] * 2` for 64 elements.
+    const DOUBLE: &str = r#"
+StructuredBuffer<uint> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x] * 2; }
+"#;
+
+    /// The backends to test (`COMPUSHADY_TEST_BACKEND` picks one), when DXC can compile the
+    /// tests' shaders.
+    fn test_backends() -> Vec<BackendKind> {
+        if !cs::shaders::dxc::available() {
+            println!("skipped: no dxc");
+            return Vec::new();
+        }
+        let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+        BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)).collect()
+    }
+
+    /// A device of each tested backend with reusable lists, as a C handle; says why others are
+    /// skipped.
+    fn reusable_devices() -> Vec<CompushadyDevice> {
+        let mut devices = Vec::new();
+        for backend in test_backends() {
+            let Ok(device) = cs::Device::best(backend) else { continue };
+            let d = CompushadyDevice(device);
+            if unsafe { compushady_device_has_reusable_lists(&d) } == 0 {
+                let mut list = ptr::null_mut();
+                assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_ERROR_UNSUPPORTED);
+                println!("skipped: {} has no reusable command lists", backend.name());
+                continue;
+            }
+            devices.push(d);
+        }
+        devices
+    }
+
+    /// A GPU buffer holding `values` (stride 4).
+    fn gpu_words(device: &cs::Device, values: &[u32]) -> cs::Buffer {
+        gpu_words_with(device, values, 4)
+    }
+
+    fn gpu_words_with(device: &cs::Device, values: &[u32], stride: u32) -> cs::Buffer {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let staging = device.create_buffer(cs::BufferDesc { size: bytes.len() as u64, heap_type: cs::HeapType::Upload, ..Default::default() }).unwrap();
+        staging.upload(&bytes, 0).unwrap();
+        let b = device.create_buffer(cs::BufferDesc { size: bytes.len() as u64, stride, ..Default::default() }).unwrap();
+        staging.copy_to(&b, &cs::CopyRegion::default()).unwrap();
+        b
+    }
+
+    fn read_words(device: &cs::Device, b: &cs::Buffer) -> Vec<u32> {
+        let rb = device.create_buffer(cs::BufferDesc { size: b.size(), heap_type: cs::HeapType::Readback, ..Default::default() }).unwrap();
+        b.copy_to(&rb, &cs::CopyRegion::default()).unwrap();
+        rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    /// A compute pipeline of `source` with `srv` and `uav`, as a C handle.
+    fn c_compute(device: &cs::Device, source: &str, srv: &[&cs::Buffer], uav: &[&cs::Buffer]) -> CompushadyCompute {
+        CompushadyCompute(device.create_compute(&cs::shaders::hlsl(source, "main", "cs_6_0"), cs::ComputeDesc { srv, uav, ..Default::default() }).unwrap())
+    }
+
+    /// Close `list` for reuse; the handle is freed.
+    fn c_finish(list: *mut CompushadyCommandList) -> *mut CompushadyRecordedList {
+        let mut recorded = ptr::null_mut();
+        assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_OK);
+        unsafe { compushady_command_list_free(list) };
+        recorded
+    }
+
+    fn c_submit_recorded(device: &CompushadyDevice, recorded: *const CompushadyRecordedList) -> *mut CompushadyFence {
+        let mut fence = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_submit_recorded(device, recorded, &mut fence) }, COMPUSHADY_OK);
+        fence
+    }
+
+    fn c_wait(fence: *mut CompushadyFence) {
+        assert_eq!(unsafe { compushady_fence_wait(fence) }, COMPUSHADY_OK);
+        unsafe { compushady_fence_free(fence) };
+    }
+
+    /// Spec 2026-12-02 §8 tests 1 and 8 in C: a recorded counter submitted 3 times without
+    /// waiting counts 3; the label survives finish and can be changed; a recorded list freed
+    /// while its submission runs completes; the list handle is empty after finish.
+    #[test]
+    fn recorded_list_counts_each_submit_from_c() {
+        for d in reusable_devices() {
+            let device = &d.0;
+            let data = gpu_words(device, &[0]);
+            let c = c_compute(device, COUNT, &[], &[&data]);
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_set_label(list, c"frame".as_ptr()) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let mut recorded = ptr::null_mut();
+            assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_OK);
+            // Consumed: later calls on the handle are refused.
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_ERROR_VALUE);
+            unsafe { compushady_command_list_free(list) };
+            let label = |r: *const CompushadyRecordedList| {
+                let s = unsafe { compushady_recorded_list_label(r) };
+                let text = unsafe { CStr::from_ptr(s) }.to_str().unwrap().to_string();
+                unsafe { compushady_string_free(s) };
+                text
+            };
+            assert_eq!(label(recorded), "frame");
+            assert_eq!(unsafe { compushady_recorded_list_set_label(recorded, c"tick".as_ptr()) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_recorded_list_set_label(recorded, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(label(recorded), "tick");
+            let fences: Vec<_> = (0..3).map(|_| c_submit_recorded(&d, recorded)).collect();
+            fences.into_iter().for_each(c_wait);
+            assert_eq!(read_words(device, &data), [3], "{:?}", device.backend());
+            let fence = c_submit_recorded(&d, recorded);
+            unsafe { compushady_recorded_list_free(recorded) };
+            c_wait(fence);
+            assert_eq!(read_words(device, &data), [4], "{:?}", device.backend());
+        }
+    }
+
+    /// Spec §8 test 2 in C: an upload copied and doubled; each submit reads the upload of its
+    /// time.
+    #[test]
+    fn upload_between_recorded_submits_from_c() {
+        for d in reusable_devices() {
+            let device = &d.0;
+            let upload = CompushadyResource(device.create_buffer(cs::BufferDesc { size: 256, heap_type: cs::HeapType::Upload, ..Default::default() }).unwrap());
+            let src = CompushadyResource(gpu_words(device, &[0; 64]));
+            let dst = gpu_words(device, &[0; 64]);
+            let c = c_compute(device, DOUBLE, &[&src.0], &[&dst]);
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_copy(list, &upload, &src, ptr::null()) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let recorded = c_finish(list);
+            for k in 1..=3u32 {
+                let values: Vec<u32> = (0..64).map(|i| k * 100 + i).collect();
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                assert_eq!(unsafe { compushady_resource_upload(&upload, bytes.as_ptr(), bytes.len(), 0) }, COMPUSHADY_OK);
+                c_wait(c_submit_recorded(&d, recorded));
+                let expected: Vec<u32> = values.iter().map(|v| v * 2).collect();
+                assert_eq!(read_words(device, &dst), expected, "{:?}: submit {k}", device.backend());
+            }
+            unsafe { compushady_recorded_list_free(recorded) };
+        }
+    }
+
+    /// Spec §8 test 4 in C: a rebind after finish does not reach the recorded list.
+    #[test]
+    fn rebinding_does_not_reach_a_recorded_list_from_c() {
+        for d in reusable_devices() {
+            let device = &d.0;
+            let a = gpu_words(device, &[0]);
+            let b = CompushadyResource(gpu_words(device, &[0]));
+            let c = c_compute(device, COUNT, &[], &[&a]);
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let recorded = c_finish(list);
+            assert_eq!(unsafe { compushady_compute_bind(&c, 2, 0, &b) }, COMPUSHADY_OK);
+            c_wait(c_submit_recorded(&d, recorded));
+            assert_eq!((read_words(device, &a), read_words(device, &b.0)), (vec![1], vec![0]), "{:?}", device.backend());
+            unsafe { compushady_recorded_list_free(recorded) };
+        }
+    }
+
+    /// Spec §8 test 9 in C: finish of a plain list or with a group open is
+    /// COMPUSHADY_ERROR_VALUE and consumes the list; a reusable list submits once; a lost device
+    /// refuses a recorded submit.
+    #[test]
+    fn recorded_list_errors_from_c() {
+        for d in reusable_devices() {
+            let device = &d.0;
+            let data = gpu_words(device, &[0]);
+            let c = c_compute(device, COUNT, &[], &[&data]);
+            let mut recorded = ptr::null_mut();
+            // A plain list.
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_ERROR_VALUE);
+            assert!(recorded.is_null());
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_ERROR_VALUE);
+            unsafe { compushady_command_list_free(list) };
+            // A group left open.
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_push_group(list, c"open".as_ptr()) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_pop_group(list) }, COMPUSHADY_ERROR_VALUE);
+            unsafe { compushady_command_list_free(list) };
+            // A NULL output: refused, and the list is consumed all the same.
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_finish(list, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_ERROR_VALUE);
+            unsafe { compushady_command_list_free(list) };
+            // A reusable list submitted once, like any list; then it cannot be finished.
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let mut fence = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_submit(&d, list, &mut fence) }, COMPUSHADY_OK);
+            c_wait(fence);
+            assert_eq!(unsafe { compushady_command_list_finish(list, &mut recorded) }, COMPUSHADY_ERROR_VALUE);
+            unsafe { compushady_command_list_free(list) };
+            assert_eq!(read_words(device, &data), [1], "{:?}", device.backend());
+            // NULL objects.
+            let mut fence = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_submit_recorded(&d, ptr::null(), &mut fence) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_device_has_reusable_lists(ptr::null()) }, 0);
+            assert!(unsafe { compushady_recorded_list_label(ptr::null()) }.is_null());
+            // A lost device.
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let recorded = c_finish(list);
+            assert_eq!(unsafe { compushady_device_debug_lose(&d, c"test hook".as_ptr()) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_device_submit_recorded(&d, recorded, &mut fence) }, COMPUSHADY_ERROR_DEVICE_LOST);
+            unsafe { compushady_recorded_list_free(recorded) };
+        }
+    }
+
+    /// A ray from the origin along +x: `result` gets the hit distance and the instance id, or -1.
+    const RAY_X: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> result : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    RayDesc ray;
+    ray.Origin = float3(0, 0, 0);
+    ray.Direction = float3(1, 0, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    result[0] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1;
+    result[1] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? (float)q.CommittedInstanceID() : -1;
+}
+"#;
+
+    /// The 36 vertices (12 triangles) of the box [-0.5, 0.5]^3, as u32 bits.
+    fn unit_box() -> Vec<u32> {
+        let mut v = Vec::new();
+        for axis in 0..3 {
+            for side in [-0.5f32, 0.5] {
+                let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+                let corner = |a: f32, b: f32| {
+                    let mut p = [0f32; 3];
+                    p[axis] = side;
+                    p[u] = a;
+                    p[w] = b;
+                    p
+                };
+                for p in [corner(-0.5, -0.5), corner(0.5, -0.5), corner(0.5, 0.5), corner(-0.5, -0.5), corner(0.5, 0.5), corner(-0.5, 0.5)] {
+                    v.extend(p.iter().map(|f| f.to_bits()));
+                }
+            }
+        }
+        v
+    }
+
+    /// Spec §3.2 in C: TLAS instances written between the submissions of a recorded list that
+    /// builds from them and casts a ray move the hit; more than the maximum is refused.
+    #[test]
+    fn tlas_instances_from_c() {
+        for d in reusable_devices() {
+            let device = &d.0;
+            if !device.capabilities().raytracing {
+                let mut instances = ptr::null_mut();
+                assert_eq!(unsafe { compushady_device_create_tlas_instances(&d, 2, &mut instances) }, COMPUSHADY_ERROR_UNSUPPORTED);
+                println!("skipped: {:?} has no ray tracing", device.backend());
+                continue;
+            }
+            let vertices = CompushadyResource(gpu_words_with(device, &unit_box(), 0));
+            let mut blas = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_blas_triangles(&d, &vertices, 0, 12, 36, ptr::null(), 0, &mut blas) }, COMPUSHADY_OK);
+            let tlas = CompushadyTlas(device.create_tlas_with(&cs::TlasDesc { max_instances: 2, flags: cs::AccelFlags::default() }).unwrap());
+            let out = gpu_words(device, &[0; 2]);
+            let ray = CompushadyCompute(device.create_compute(&cs::shaders::hlsl(RAY_X, "main", "cs_6_5"), cs::ComputeDesc { srv: &[tlas.0.resource()], uav: &[&out], ..Default::default() }).unwrap());
+            let mut instances = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_tlas_instances(&d, 0, &mut instances) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_device_create_tlas_instances(&d, 2, &mut instances) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_tlas_instances_max(instances) }, 2);
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_build_tlas_from(list, &tlas, instances, 7) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_build_tlas_from(list, &tlas, instances, COMPUSHADY_BUILD) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &ray, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let recorded = c_finish(list);
+            let blases = [blas as *const CompushadyBlas; 3];
+            let ids = [5u32; 3];
+            assert_eq!(unsafe { compushady_tlas_instances_write(instances, blases.as_ptr(), [0f32; 36].as_ptr(), ids.as_ptr(), ptr::null(), ptr::null(), ptr::null(), 3) }, COMPUSHADY_ERROR_VALUE);
+            for x in [2.0f32, 3.0] {
+                let transform = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                assert_eq!(unsafe { compushady_tlas_instances_write(instances, blases.as_ptr(), transform.as_ptr(), ids.as_ptr(), ptr::null(), ptr::null(), ptr::null(), 1) }, COMPUSHADY_OK);
+                c_wait(c_submit_recorded(&d, recorded));
+                let got: Vec<f32> = read_words(device, &out).into_iter().map(f32::from_bits).collect();
+                assert!((got[0] - (x - 0.5)).abs() < 1e-3 && got[1] == 5.0, "{:?}: box at {x}: {got:?}", device.backend());
+            }
+            unsafe {
+                compushady_recorded_list_free(recorded);
+                compushady_tlas_instances_free(instances);
+                compushady_blas_free(blas);
+            }
+        }
     }
 
     const COVER_LIBRARY: &str = r#"

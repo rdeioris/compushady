@@ -288,6 +288,7 @@ class _DeviceLostReport(ctypes.Structure):
         ("fault_resources", ctypes.POINTER(ctypes.c_char_p)),
         ("fault_resource_count", ctypes.c_uint32),
         ("details", ctypes.c_char_p),
+        ("submission", ctypes.c_uint64),
     ]
 
 
