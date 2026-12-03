@@ -65,6 +65,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
 | 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
+| Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
@@ -880,6 +881,69 @@ Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
 [Render passes](#render-passes)). Rust (`Device::create_command_list`), C
 (`compushady_device_create_command_list`, `compushady_command_list_*` and
 `compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
+
+### Reusable command lists
+
+A renderer that runs the same passes every frame can record them once and submit them again.
+`CommandList(reusable=True)` records like any list; `finish()` closes it into a `RecordedList`,
+whose `submit()` (or `await submit_async()`) submits it as often as needed, each time with its
+own `Fence`, also while earlier submissions run. `get_current_device().has_reusable_lists` is
+true on every backend.
+
+```py
+from compushady import CommandList, TlasInstances, UPDATE
+
+instances = TlasInstances(80)
+instances.write(scene_instances())        # a BLAS, or a list of BLAS / TLASInstance
+lst = CommandList(reusable=True)
+lst.copy(upload, constants)               # the frame constants
+lst.build_tlas_from(tlas, instances, UPDATE)
+lst.dispatch(cameras, 64, 64, 1)
+tick = lst.finish()
+while running:
+    upload.upload(frame_constants())      # per-frame data lives in buffers...
+    instances.write(scene_instances())    # ...and in TlasInstances
+    tick.submit().wait()
+```
+
+* **Fixed when a command is recorded:** push constants; the arguments of `build_tlas` and
+  `build_blas` (use `build_tlas_from` to move instances); copy regions, clear colours, viewports
+  and scissors; indirect offsets; the resources a pipeline is bound to (a `bind_*` after `finish`
+  does not reach the recorded list); which timestamp slots a resolve treats as written (decided
+  again at each submission on Metal and wgpu).
+* **Read when the GPU runs it:** the contents of buffers and textures (indirect arguments
+  included), of descriptor heaps and bindless slots, and of `TlasInstances`.
+* **States:** each submission gets the barriers from the device's current state to the list's
+  first uses. A resource the list writes and then reads (or the other way round) transitions
+  back at every submission (one barrier).
+* **Frames in flight:** a submission reads the buffers when it runs, so keep one recorded list
+  per frame in flight, each with its own per-frame buffers and `TlasInstances`, and wait for a
+  frame's previous fence before rewriting its buffers.
+* **`TlasInstances(max_instances)`:** a build from it always builds `max_instances` entries (the
+  unused ones are inactive but still cost build time), so size it close to the real count.
+  `UPDATE` rules (the same BLASes, instance flags and count) are checked at each submission: a
+  failure raises ValueError naming the TLAS, submits nothing and leaves the list usable. A TLAS
+  built from instances and updated from a list of instances, or the other way round, is refused.
+  `write` raises ValueError while a submitted build that reads the instances runs. On D3D12 and
+  Vulkan a build from instances is fenced (a full barrier before it and after it), and its
+  submissions begin with a full barrier.
+* **Metal** encodes a one-shot list's builds when they are recorded: a one-shot list that
+  recorded a `build_tlas_from` and is submitted after another `write` to the same instances
+  raises ValueError. Write the instances before recording a one-shot list that reads them.
+* **Backends:** D3D12 and Vulkan run the recorded native lists again, behind a few barriers. D3D12
+  keeps two native copies of each list (it cannot run a list that is still running), and a
+  submission three deep records the list again instead. Metal and wgpu record the list again
+  from a log at each submission, so the saving there is the application's own recording.
+* `finish()` raises ValueError for a list that is not reusable or with a render pass or a debug
+  group open; the list cannot be used afterwards either way. A reusable list can also be
+  submitted once with `submit()`. Device-lost reports carry `submission`, the device's number of
+  the submission that was running.
+
+See the [Rust crate's README](crates/compushady/README.md#reusable-command-lists) for the
+measured CPU time per frame. Rust (`Device::create_reusable_command_list`), C
+(`compushady_device_create_reusable_command_list`, `compushady_command_list_finish`,
+`compushady_device_submit_recorded`) and JavaScript (`new CommandList({ reusable: true })`) have
+the same feature; JavaScript has no ray tracing, so no `TlasInstances`.
 
 ### Profiling and debugging
 

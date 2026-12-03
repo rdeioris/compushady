@@ -58,6 +58,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Bindless, `DescriptorHeap` | ✅ | ✅ | ✅ | ❌ |
 | 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
+| Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
@@ -221,6 +222,151 @@ Since 2026-12, `dispatch_indirect` (in a list and as `Compute::dispatch_indirect
 `offset + 12` that overflows or runs past the buffer.
 The Python (`CommandList`), C (`compushady_device_create_command_list`, `compushady_command_list_*`
 and `compushady_device_submit`) and JavaScript (`CommandList`) APIs have the same feature.
+
+## Reusable command lists
+
+A renderer that runs the same passes every frame can record them once and submit them again.
+`create_reusable_command_list` makes a list that records like any other; `finish` closes it into
+a `RecordedList`, and `submit_recorded` submits that as often as needed, each time with its own
+`Fence`, also before earlier submissions have completed. Per-frame data goes into buffers (and
+TLAS instances into a `TlasInstances`, below) that the application rewrites between submissions.
+
+```rust,no_run
+# use compushady::*;
+# fn run<'a>(device: Device, upload: Buffer, constants: Buffer, tlas: Tlas, instances: TlasInstances, cameras: Compute,
+#     frame_constants: impl Fn() -> Vec<u8>, moved_instances: impl Fn() -> Vec<TlasInstance<'a>>) -> Result<()> {
+let mut list = device.create_reusable_command_list()?;
+list.copy(&upload, &constants, &CopyRegion::default())?; // the frame constants
+list.build_tlas_from(&tlas, &instances, BuildMode::Update)?;
+list.dispatch(&cameras, 64, 64, 1, &[])?;
+let tick = list.finish()?;
+loop {
+    upload.upload(&frame_constants(), 0)?;
+    instances.write(&moved_instances())?;
+    device.submit_recorded(&tick)?.wait()?; // or `submit_recorded_async(&tick).await?`
+}
+# }
+```
+
+`Capabilities::reusable_lists` is true on every backend. `submit(list)` still submits a reusable
+list once, like any list.
+
+**Fixed when the command is recorded** (a submission repeats it exactly):
+* push constants;
+* the arguments of `build_tlas` and `build_blas`: the instance slice, transforms and geometry
+  (`build_tlas_from` is the way to change instances);
+* copy regions, clear colours, viewports, scissors, blend constants and index buffer bindings;
+* the offset of indirect arguments;
+* the resources a pipeline is bound to: a rebind after `finish` does not reach the recorded list;
+* which timestamp slots a `resolve_timestamps` treats as written. On Metal and wgpu, which record
+  the list again at each submission (below), this is decided again at each submission.
+
+**Read when the GPU runs the command**, so this is where per-submission data lives: the contents
+of buffers and textures (indirect arguments included), of `DescriptorHeap`s and bindless slots,
+and of `TlasInstances`.
+
+**Resource states.** At every submission compushady puts the barriers from the device's current
+state to the list's first uses before the list, as for any list. Two back-to-back submissions
+need no transitions for a resource whose first and last uses in the list are of the same kind; a
+resource the list writes and then reads (or the other way round) transitions back to its first
+use at every submission, which costs one barrier. Writes still get their hazard barriers.
+
+**Frames in flight.** A submission reads the buffers when the GPU runs it, so a renderer that
+keeps two frames in flight needs one recorded list per frame in flight, each with its own
+per-frame buffers and its own `TlasInstances`:
+
+```rust,no_run
+# use compushady::*;
+# struct PerFrame { upload: Buffer, instances: TlasInstances }
+# fn run<'a>(device: Device, frames: [PerFrame; 2], record: impl Fn(&Device, &PerFrame) -> Result<RecordedList>,
+#     frame_constants: impl Fn(u64) -> Vec<u8>, moved_instances: impl Fn(u64) -> Vec<TlasInstance<'a>>) -> Result<()> {
+let ticks = [record(&device, &frames[0])?, record(&device, &frames[1])?];
+let mut fences: [Option<Fence>; 2] = [None, None];
+for n in 0u64.. {
+    let i = (n % 2) as usize;
+    if let Some(fence) = fences[i].take() {
+        fence.wait()?; // frame n - 2 is done with frames[i]
+    }
+    frames[i].upload.upload(&frame_constants(n), 0)?;
+    frames[i].instances.write(&moved_instances(n))?;
+    fences[i] = Some(device.submit_recorded(&ticks[i])?);
+}
+# Ok(())
+# }
+```
+
+**TLAS instances.** `device.create_tlas_instances(max_instances)` makes a `TlasInstances`;
+`write(&[TlasInstance])` replaces what it holds, and `CommandList::build_tlas_from(&tlas,
+&instances, mode)` builds or updates `tlas` from what it holds when the list is submitted.
+* The instance count of a build is fixed when it is recorded (D3D12 and Vulkan), so a build from
+  instances always builds `max_instances` entries, and the unused ones are inactive (no BLAS,
+  mask 0). They still cost build time: size `max_instances` close to the real count.
+* The rules of `BuildMode::Update` (the same BLASes, instance flags and count as the build it
+  refits) are checked at each submission, against what the instances hold then. A failure is
+  `Error::Value` naming the TLAS; nothing is submitted, and the list stays usable. A TLAS built
+  from instances and then updated from a slice, or the other way round, is refused. Every BLAS
+  the instances reference must have been built by this list (earlier in it) or by a list
+  submitted before.
+* `write` is `Error::Value` while a submitted build that reads the instances has not completed.
+  `write` keeps the BLASes it references alive until the next `write`.
+* On D3D12 and Vulkan the GPU reads the instances, so the tracker cannot see which BLASes a build
+  from instances reads. Such a build is fenced like a heap operation (a full barrier before it,
+  the list's states unknown after it, so the next command gets a full barrier too), and every
+  submission of a list holding one begins with a full barrier.
+* Metal encodes a one-shot list's builds when they are recorded: a one-shot list that recorded a
+  `build_tlas_from` and is submitted after another `write` to the same instances is refused
+  (`Error::Value`). Recorded lists see the current instances everywhere. Portable code writes the
+  instances before recording a one-shot list that reads them.
+* `build_tlas_from` works in one-shot lists too. wgpu has no ray tracing (`Unsupported`).
+
+**How each backend resubmits.**
+* **D3D12** executes the recorded native lists again, behind a small prefix of barriers. A list
+  that is still executing cannot be executed again (debug-layer error 553), so a recorded list
+  keeps two native copies and alternates between them: `finish` records the list a second time,
+  and the list takes twice the command memory. A submission that finds both copies still running
+  (three or more submissions deep) records the list again into a one-shot list instead: the
+  same results, at the CPU cost of recording.
+* **Vulkan** executes the recorded command buffer again (begun with `SIMULTANEOUS_USE`, which
+  measured no GPU cost), behind a prefix of barriers when one is needed.
+* **Metal and wgpu** command buffers can be committed only once, so every submission records the
+  list again from a log of its operations. The saving there is the application's own recording,
+  not the backend's.
+* A list with BLAS or TLAS builds uses the same scratch memory at every execution, so every
+  native submission after the first begins with a full barrier.
+
+`finish` is `Error::Value` for a list from `create_command_list`, or with a render pass or a debug
+group open. Group and marker numbers repeat at every submission, so `DeviceLostReport::submission`
+names which submission of the list was running: the earliest one that had not completed.
+
+`examples/resubmit.rs` measures the difference on a frame of 5 compute dispatches (2 indirect), a
+TLAS update of 80 instances (`TlasInstances::write` of all 80 every frame), a ray query
+dispatch, a `dispatch_rays`, debug groups and 3 timestamps, one frame in flight, against
+recording the same frame (with `build_tlas` from a slice) every time. CPU time per frame before
+the wait, median of 1,000 frames, over two or three runs:
+
+| Device, backend | re-record | resubmit | of which `write` | resubmit / re-record |
+|---|---|---|---|---|
+| RTX 3070, D3D12 (Windows) | 0.34 ms | 0.062 ms | 0.009 ms | 18% |
+| RTX 3070, Vulkan (Windows) | 0.21 ms | 0.042 ms | 0.009 ms | 20% |
+| RX 6650 XT, Vulkan (RADV, Linux) | 0.08–0.11 ms | 0.037 ms | 0.010 ms | 35–47% |
+| M2 Pro, Vulkan (MoltenVK; no ray tracing, no timestamps) | 0.021–0.023 ms | 0.017 ms | | 76–81% |
+| M2 Pro, Metal | 0.059–0.068 ms | 0.062–0.064 ms | 0.003 ms | 91–109% (recorded again) |
+| wgpu (D3D12, Vulkan, Metal; no ray tracing) | 0.044–0.19 ms | the same | | 97–100% (recorded again) |
+
+These were measured with `--spin`, which waits for each frame by polling its fence. With a
+blocking wait the Windows numbers are the same, but on the Linux and Mac machines the CPU slows
+down while it waits, and short frames vary by up to 3× from run to run, in both modes. Without
+the ray tracing parts (`--skip rays`), the RTX 3070 takes 0.078 ms to re-record and 0.026 ms to
+resubmit on D3D12, and 0.052 ms and 0.018 ms on Vulkan: most of re-recording's time is in the
+ray tracing parts, where `build_tlas` writes the instances into a new upload buffer at every
+recording.
+
+The C (`compushady_device_create_reusable_command_list`, `compushady_command_list_finish`,
+`compushady_device_submit_recorded`, `compushady_device_create_tlas_instances`,
+`compushady_tlas_instances_write`, `compushady_command_list_build_tlas_from`), Python
+(`CommandList(reusable=True)`, `finish()`, `RecordedList.submit()`, `TlasInstances`) and
+JavaScript (`new CommandList({ reusable: true })`, `finish()`, `RecordedList.submit()`) APIs have
+the same feature.
 
 ## Ray tracing
 

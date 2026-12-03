@@ -78,6 +78,35 @@ level and as `compushady.formats` (`getPixelSize(format)` included).
 `formats.js` (and `formats.d.ts`) are generated from the Python `formats.py` by
 `node gen-formats.mjs`.
 
+## Reusable command lists
+
+A list that runs every frame can be recorded once and submitted again:
+
+```js
+const list = new compushady.CommandList({ reusable: true }); // or device.createCommandList({ reusable: true })
+list.copy(upload, constants);          // per-frame data lives in buffers
+list.dispatch(compute, 64, 1, 1);
+const tick = list.finish();            // a compushady.RecordedList; `list` cannot be used afterwards
+for (const frame of frames) {
+  upload.upload(frame.constants);
+  await tick.submit();                 // queued before it returns: several can be in flight
+}
+```
+
+- Each submission runs the commands as recorded: push constants, copy regions, indirect offsets
+  and the resources a pipeline is bound to (a `bind*` after `finish()` does not reach it).
+  Per-submission data goes through the contents of buffers and textures, including indirect
+  arguments.
+- A submission reads the buffers when the GPU runs it: keep one recorded list per frame in flight,
+  each with its own per-frame buffers.
+- Browsers (wgpu) record the list again from its log at each submission, so the saving is the
+  application's own recording. Native D3D12 and Vulkan run the recorded lists again (see the Rust
+  crate's README).
+- `finish()` throws for a list made without `reusable`, or with a debug group open; the list is
+  consumed either way. A reusable list can also be submitted once with `submit()`.
+  `device.hasReusableLists` is true. There are no labels on a `RecordedList`, and no
+  `TlasInstances` (WebGPU has no ray tracing).
+
 ## Profiling and debugging
 
 ```js
