@@ -225,6 +225,9 @@ pub(crate) struct Logical {
     /// A command list was labelled: recycled lists get their name cleared (programs that never
     /// label pay nothing).
     pub(crate) names_used: AtomicBool,
+    /// An acceleration structure or `TlasInstances` was created: from then on `acquire` warms
+    /// every pair it hands out for the first time (see `warm`).
+    pub(crate) accel_used: AtomicBool,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -243,6 +246,12 @@ struct Submission {
     /// Objects whose owners went away while the GPU could still use them, freed at that value.
     garbage: Vec<(u64, IUnknown)>,
     fence_value: u64,
+    /// The pairs (by command list address) that `warm` has recorded a build into. Pairs are
+    /// never destroyed before the device, so an address is never reused for another pair.
+    warmed: std::collections::HashSet<usize>,
+    /// The destination and scratch buffers of the warm-up builds, created at the first one. The
+    /// warm-up recordings are never executed, so the GPU never touches them.
+    warm_target: Option<(ID3D12Resource, ID3D12Resource)>,
 }
 
 impl Logical {
@@ -311,12 +320,60 @@ impl Logical {
                 (allocator, list)
             },
         };
+        if self.raytracing && self.accel_used.load(Ordering::Relaxed) && s.warmed.insert(list.as_raw() as usize) {
+            // Best effort: a failure here leaves the pair as it was (the reset below reports it).
+            let _ = self.warm(s, &allocator, &list);
+        }
         let reset = unsafe { allocator.Reset().and_then(|_| list.Reset(&allocator, None)) };
         if let Err(e) = reset {
             s.free.push((allocator, list));
             return Err(hr("unable to reset Command List")(e));
         }
         Ok((allocator, list))
+    }
+
+    /// Record a TLAS build of zero instances into a pair that is not in use, and close it (the
+    /// caller resets it). On the RTX 3070 (driver 610.88) a build recorded into an allocator and
+    /// list that never recorded one costs about 60 µs more GPU time at every execution of that
+    /// recording; once a pair has recorded a build and been reset, its builds run at full speed.
+    /// Without this, a recorded list's second native copy, which records into a new pair, ran
+    /// its builds about 5× slower than the first (spec 2026-12-03-gpu-tlas-transforms, Errata).
+    fn warm(&self, s: &mut Submission, allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList) -> Result<()> {
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+            NumDescs: 0,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: 0 },
+        };
+        if s.warm_target.is_none() {
+            let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            unsafe { raytracing::device5(self)?.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild) };
+            let dst = raytracing::buffer(
+                self,
+                prebuild.ResultDataMaxSizeInBytes,
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            )?;
+            let scratch = raytracing::buffer(self, prebuild.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+            s.warm_target = Some((dst, scratch));
+        }
+        let (dst, scratch) = s.warm_target.as_ref().unwrap();
+        let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: unsafe { dst.GetGPUVirtualAddress() },
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: unsafe { scratch.GetGPUVirtualAddress() },
+        };
+        let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
+        unsafe {
+            allocator.Reset().map_err(hr("unable to reset Command Allocator"))?;
+            list.Reset(allocator, None).map_err(hr("unable to reset Command List"))?;
+            list4.BuildRaytracingAccelerationStructure(&build, None);
+            list.Close().map_err(hr("unable to close Command List"))?;
+        }
+        Ok(())
     }
 
     /// An open command list for a `CommandList` (handed back with `submit_list` or `release_list`).
@@ -715,10 +772,18 @@ impl D3d12Device {
                 queue,
                 fence,
                 event,
-                state: Mutex::new(Submission { free: vec![(allocator, list)], pending: Vec::new(), garbage: Vec::new(), fence_value: 0 }),
+                state: Mutex::new(Submission {
+                    free: vec![(allocator, list)],
+                    pending: Vec::new(),
+                    garbage: Vec::new(),
+                    fence_value: 0,
+                    warmed: std::collections::HashSet::new(),
+                    warm_target: None,
+                }),
                 scratch_pool: Mutex::new(crate::scratch::Pool::new()),
                 patch_pool: Mutex::new(crate::scratch::Pool::new()),
                 names_used: AtomicBool::new(false),
+                accel_used: AtomicBool::new(false),
                 _driver_release: super::DriverRelease,
             })
         }
@@ -859,6 +924,7 @@ impl DeviceImpl for D3d12Device {
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
+        logical.accel_used.store(true, Ordering::Relaxed);
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, desc)?))
     }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
@@ -866,6 +932,7 @@ impl DeviceImpl for D3d12Device {
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
+        logical.accel_used.store(true, Ordering::Relaxed);
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_tlas(logical, desc)?))
     }
     fn create_tlas_instances(&self, max: u32) -> Result<Option<Arc<dyn super::TlasInstancesImpl>>> {
@@ -873,6 +940,7 @@ impl DeviceImpl for D3d12Device {
         if !logical.raytracing {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
+        logical.accel_used.store(true, Ordering::Relaxed);
         Ok(Some(Arc::new(raytracing::D3d12TlasInstances::new(logical, max)?)))
     }
     unsafe fn create_swapchain(

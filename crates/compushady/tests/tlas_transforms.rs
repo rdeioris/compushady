@@ -539,3 +539,78 @@ fn transform_write_errors() {
         clean(&device);
     }
 }
+
+/// GPU time of a TLAS update of 80 instances, by timestamps around it: in one-shot lists, and in
+/// each native copy of two recorded lists (submissions alternate between a recorded list's
+/// copies on D3D12). On the RTX 3070 an update recorded into a command allocator that never
+/// recorded a build took about 60 µs more at every execution, so one copy ran about 5× slower
+/// than the other until the D3D12 backend warmed new allocators (spec Errata). A benchmark:
+/// timing asserts are too noisy for the normal suite. Run without validation, on an idle GPU:
+/// `cargo test -p compushady --release --test tlas_transforms bench_recorded_copies_build_alike -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_recorded_copies_build_alike() {
+    const N: u32 = 80;
+    const RUNS: usize = 400;
+    for device in tlas_devices() {
+        if !device.capabilities().timestamps {
+            println!("skipped: {:?} has no timestamps", device.backend());
+            continue;
+        }
+        let blas = box_blas(&device);
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: N, flags: AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        let instances = device.create_tlas_instances(N).unwrap();
+        let placed: Vec<TlasInstance<'_>> = (0..N).map(|i| at(&blas, 2.0 * i as f32, 0.0, i)).collect();
+        instances.write(&placed).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let q = device.create_timestamps(2).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let period = device.timestamp_period_ns();
+        let record = |list: &mut CommandList| {
+            list.write_timestamp(&q, 0).unwrap();
+            list.build_tlas_from(&tlas, &instances, BuildMode::Update).unwrap();
+            list.write_timestamp(&q, 1).unwrap();
+            list.resolve_timestamps(&q, 0..2, &rb, 0).unwrap();
+        };
+        let elapsed_us = || {
+            let t = rb.readback(0, 0).unwrap();
+            let ts: Vec<u64> = t.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            ts[1].wrapping_sub(ts[0]) as f64 * period / 1e3
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let mut one_shot = Vec::new();
+        for _ in 0..RUNS {
+            let mut list = device.create_command_list().unwrap();
+            record(&mut list);
+            device.submit(list).unwrap().wait().unwrap();
+            one_shot.push(elapsed_us());
+        }
+        let one_shot = median(one_shot);
+        let mut copies = Vec::new();
+        for name in ["first", "second"] {
+            let mut list = device.create_reusable_command_list().unwrap();
+            record(&mut list);
+            let recorded = list.finish().unwrap();
+            let mut parity = [Vec::new(), Vec::new()];
+            for n in 0..RUNS {
+                device.submit_recorded(&recorded).unwrap().wait().unwrap();
+                parity[n % 2].push(elapsed_us());
+            }
+            let [even, odd] = parity;
+            copies.push((format!("{name} recorded list, even submissions"), median(even)));
+            copies.push((format!("{name} recorded list, odd submissions"), median(odd)));
+        }
+        println!("{:?}: TLAS update of {N} instances, median GPU µs: one-shot {one_shot:.2}", device.backend());
+        for (what, us) in &copies {
+            println!("    {what}: {us:.2}");
+        }
+        for (what, us) in &copies {
+            assert!(*us <= 2.0 * one_shot + 20.0, "{:?}: {what}: {us:.2} µs against {one_shot:.2} µs one-shot", device.backend());
+        }
+    }
+}
