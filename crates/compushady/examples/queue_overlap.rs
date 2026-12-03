@@ -248,9 +248,10 @@ struct Workload<'a> {
 fn measure(device: &Device, w: &Workload, rounds: u32, reps: u32) -> Result<()> {
     let bk = w.b.kind;
     println!("\n{}", w.name);
-    println!("  round: A alone, B alone, one queue, two queues (wall ms, medians) | one/two, (A+B)/two | GPU in two queues: A, B (ms), overlap");
+    println!("  round: A alone, B alone, one queue, two queues (wall ms, medians) | one/two, (A+B)/two | GPU in two queues: A, B (ms), overlap (GPU A, B alone; in one queue)");
     for round in 1..=rounds {
         let (mut a, mut b, mut one, mut two, mut ga, mut gb, mut ov) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut sa, mut sb, mut aa, mut ab) = (vec![], vec![], vec![], vec![]);
         for rep in 0..reps + 2 {
             let ra = run(device, &[(&w.a, QueueKind::Main)])?;
             let rb = run(device, &[(&w.b, bk)])?;
@@ -263,6 +264,14 @@ fn measure(device: &Device, w: &Workload, rounds: u32, reps: u32) -> Result<()> 
             b.push(rb.wall_ms);
             one.push(rs.wall_ms);
             two.push(rp.wall_ms);
+            if let (Some(x), Some(y)) = (gpu_ms(&ra, 0), gpu_ms(&rb, 0)) {
+                aa.push(x);
+                ab.push(y);
+            }
+            if let (Some(x), Some(y)) = (gpu_ms(&rs, 0), gpu_ms(&rs, 1)) {
+                sa.push(x);
+                sb.push(y);
+            }
             if let (Some((a0, a1)), Some((b0, b1))) = (rp.intervals[0], rp.intervals[1]) {
                 ga.push((a1 - a0) / 1e6);
                 gb.push((b1 - b0) / 1e6);
@@ -274,7 +283,7 @@ fn measure(device: &Device, w: &Workload, rounds: u32, reps: u32) -> Result<()> 
         let gpu = if ov.is_empty() {
             "n/a (no timestamps on B's queue)".to_string()
         } else {
-            format!("{:.2}, {:.2}, {:.2}", median(&mut ga), median(&mut gb), median(&mut ov))
+            format!("{:.2}, {:.2}, {:.2} (alone: {:.2}, {:.2}; one queue: {:.2}, {:.2})", median(&mut ga), median(&mut gb), median(&mut ov), median(&mut aa), median(&mut ab), median(&mut sa), median(&mut sb))
         };
         println!("  {round}: {ma:.2}, {mb:.2}, {ms:.2}, {mp:.2} | {:.2}x, {:.2}x | {gpu}", ms / mp, (ma + mb) / mp);
     }
