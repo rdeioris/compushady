@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RasterizerImpl, RayTracerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RasterizerImpl, RayTracerImpl, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
@@ -270,6 +270,7 @@ impl Device {
             state,
             &parts,
             Some(inner),
+            None,
             finish,
             |inner, fixups, full, waits| inner.expect("a one-shot list").submit(fixups, full, waits),
             |fence, submission| match shared {
@@ -289,7 +290,7 @@ impl Device {
 
     /// The part of a submission that depends on the device state, under its lock `state`
     /// (released on return), for the list `list` (the backend list of a one-shot list, `None`
-    /// for a recorded list's body) on the physical queue `parts.queue`: the submit-time
+    /// for a recorded list, whose body is `body`) on the physical queue `parts.queue`: the submit-time
     /// acceleration structure checks, the fix-ups from the device state to the list's entry
     /// states and the GPU waits on other queues (after a transition list on the main queue when
     /// the backend asks for one, spec 2026-12-02-async-queues §4.3), `backend` (with the list,
@@ -307,6 +308,7 @@ impl Device {
         mut state: MutexGuard<'_, DeviceState>,
         parts: &SubmitParts,
         list: Option<Box<dyn CommandListImpl>>,
+        body: Option<&dyn RecordedImpl>,
         finish: impl FnOnce(&mut DeviceState, u64),
         backend: impl FnOnce(Option<Box<dyn CommandListImpl>>, &[BarrierImpl<'_>], bool, &[Wait]) -> Result<Arc<dyn FenceImpl>>,
         record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
@@ -318,7 +320,8 @@ impl Device {
         // BLASes read through a TLAS another submission rebuilt since recording (spec §4.5).
         let (extra, extra_resources) = parts.accel.stale_reads(&state)?;
         let fix = {
-            let mut oracle = Oracle { device: self, list: list.as_deref(), resources: &parts.resources, extra: &extra_resources, queue, done: [None; crate::stamps::QUEUES] };
+            let receiver = list.as_deref().and_then(|l| l.as_any()).or_else(|| body.and_then(|b| b.as_any()));
+            let mut oracle = Oracle { device: self, list: receiver, resources: &parts.resources, extra: &extra_resources, queue, done: [None; crate::stamps::QUEUES] };
             let fix = state.fixups_on(&parts.tracker, queue, &extra, &mut oracle, true);
             if fix.transitions.is_empty() {
                 fix
@@ -437,7 +440,8 @@ fn resolve_into<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, b
 /// `DeviceImpl::cross_queue` for the receiving list.
 struct Oracle<'a> {
     device: &'a Device,
-    list: Option<&'a dyn CommandListImpl>,
+    /// The receiving list as `Any` (`DeviceImpl::cross_queue`).
+    list: Option<&'a dyn std::any::Any>,
     resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
     extra: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
     queue: QueueIndex,
@@ -2088,7 +2092,7 @@ impl CommandList {
         let body = if inner.wants_second_copy() {
             // Two native copies taking turns (D3D12, spec §5.2): the second records the log
             // again. A failure drops this list, which gives back what it took.
-            let second = device.native_copy(id, &label, &log)?;
+            let second = device.native_copy(id, kind, &label, &log)?;
             device.observe(inner.finish_with_second(second))?
         } else {
             device.observe(inner.finish())?

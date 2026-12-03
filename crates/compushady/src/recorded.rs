@@ -9,10 +9,11 @@ use crate::command_list::{Keep, SubmitParts};
 use crate::fence::{Fence, GpuFuture};
 use crate::groups::GroupEvent;
 use crate::oplog::LoggedOp;
-use crate::{CommandList, Device, Error, Result};
+use crate::{CommandList, Device, Error, QueueKind, Result};
 
 /// A command list closed for reuse by [`CommandList::finish`]: submit it with
-/// [`Device::submit_recorded`] as often as needed, also while earlier submissions run.
+/// [`Device::submit_recorded`] (or [`Queue::submit_recorded`](crate::Queue::submit_recorded)
+/// on the queue of its kind) as often as needed, also while earlier submissions run.
 ///
 /// A submission runs the commands as they were recorded: push constants, copy regions, the
 /// arguments of acceleration structure builds and the pipelines' bindings are those of the
@@ -86,6 +87,12 @@ impl RecordedList {
         *self.inner.label.lock().unwrap_or_else(|e| e.into_inner()) = label.to_string();
     }
 
+    /// The kind of queue the list was recorded for
+    /// ([`Device::create_reusable_command_list_for`]): its submissions run there.
+    pub fn kind(&self) -> QueueKind {
+        self.inner.parts.kind()
+    }
+
     /// Native submissions so far (tests).
     #[doc(hidden)]
     pub fn debug_submit_count(&self) -> u64 {
@@ -103,35 +110,56 @@ impl Device {
     /// A command list that [`CommandList::finish`] can turn into a [`RecordedList`]. It records
     /// like any list, and can also be submitted once with [`Device::submit`].
     /// `Error::Unsupported` without [`Capabilities::reusable_lists`](crate::Capabilities::reusable_lists).
+    /// `create_reusable_command_list_for(QueueKind::Main)`.
     pub fn create_reusable_command_list(&self) -> Result<CommandList> {
+        self.create_reusable_command_list_for(QueueKind::Main)
+    }
+
+    /// [`create_reusable_command_list`](Self::create_reusable_command_list) for a queue of
+    /// `kind` (spec 2026-12-02-async-queues §4.6): the list records what a list of
+    /// [`create_command_list_for`](Self::create_command_list_for) records, and its
+    /// [`RecordedList`] runs on the queue of `kind`.
+    pub fn create_reusable_command_list_for(&self, kind: QueueKind) -> Result<CommandList> {
         self.alive()?;
         if !self.capabilities().reusable_lists {
             return Err(Error::Unsupported("reusable command lists on this device".into()));
         }
-        self.new_command_list(true)
+        self.new_command_list_as(true, None, kind)
     }
 
-    /// Submit a recorded list: the returned [`Fence`] completes when this submission's work is
-    /// done. It may be called again before earlier submissions complete; the queue runs them in
-    /// order. A failed submission leaves the list usable.
+    /// Submit a recorded list to the queue of its kind ([`RecordedList::kind`]): the returned
+    /// [`Fence`] completes when this submission's work is done. It may be called again before
+    /// earlier submissions complete; the queue runs them in order. A failed submission leaves
+    /// the list usable.
     pub fn submit_recorded(&self, list: &RecordedList) -> Result<Fence> {
         let r = &list.inner;
         if !r.device.same(self) {
             return Err(Error::Value("the recorded list was created by another device".into()));
         }
         self.alive()?;
-        // Decided before the device lock (spec §5.1): a replay records a whole list first.
-        let Some(body) = r.body.as_deref().filter(|b| b.ready()) else {
-            return self.replay(list);
-        };
         let has_builds = r.parts.has_builds();
         let label = if self.lost.breadcrumbs { list.label() } else { String::new() };
         let (queue, kind) = (r.parts.queue(), r.parts.kind());
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (body, state) = loop {
+            // Decided before the device lock (spec §5.1): a replay records a whole list first.
+            let Some(body) = r.body.as_deref().filter(|b| b.ready()) else {
+                return self.replay(list);
+            };
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Every execution of the body holds the lock: ready now, ready at its submit.
+            if body.ready() {
+                break (body, state);
+            }
+            // Another submission took the free copy meanwhile: wait for it without the lock
+            // (spec 2026-12-02-async-queues §4.9), then try again.
+            drop(state);
+            self.observe(body.wait_ready())?;
+        };
         let (fence, read) = self.submit_parts(
             state,
             &r.parts,
             None,
+            Some(body),
             |_, _| {},
             |_, fixups, full, waits| {
                 // Under the device lock: the number follows the queue order (review I-7).
@@ -152,7 +180,7 @@ impl Device {
     /// submission of the recorded list. A failure leaves the recorded list usable.
     fn replay(&self, list: &RecordedList) -> Result<Fence> {
         let r = &list.inner;
-        let mut one_shot = self.new_command_list_as(false, Some(r.id), crate::QueueKind::Main)?;
+        let mut one_shot = self.new_command_list_as(false, Some(r.id), r.parts.kind())?;
         let label = list.label();
         if !label.is_empty() {
             one_shot.set_label(&label);
@@ -164,9 +192,9 @@ impl Device {
     }
 
     /// The backend list of a second native copy of the recorded list `id` (spec §5.2): `log`
-    /// recorded again, with the same snapshots, into a one-shot list labelled `label`.
-    pub(crate) fn native_copy(&self, id: u64, label: &str, log: &[LoggedOp]) -> Result<Box<dyn CommandListImpl>> {
-        let mut list = self.new_command_list_as(false, Some(id), crate::QueueKind::Main)?;
+    /// recorded again, with the same snapshots, into a one-shot list of `kind` labelled `label`.
+    pub(crate) fn native_copy(&self, id: u64, kind: QueueKind, label: &str, log: &[LoggedOp]) -> Result<Box<dyn CommandListImpl>> {
+        let mut list = self.new_command_list_as(false, Some(id), kind)?;
         if !label.is_empty() {
             list.set_label(label);
         }

@@ -44,6 +44,10 @@ pub(crate) struct Log {
     pub(crate) created: Vec<bool>,
     /// `FakeRecorded::ready` returns false.
     pub(crate) recorded_busy: bool,
+    /// `FakeRecorded::ready`'s next answers, before `recorded_busy` applies again.
+    pub(crate) ready_answers: std::collections::VecDeque<bool>,
+    /// `FakeRecorded::wait_ready` calls.
+    pub(crate) wait_readies: usize,
     /// Each `FakeRecorded::submit`: the fixups' accesses (before, after), and `full`.
     pub(crate) recorded_submits: Vec<(Vec<(Access, Access)>, bool)>,
     /// `FakeRecorded`s dropped.
@@ -292,7 +296,7 @@ impl CommandListImpl for FakeList {
         if self.0.lock().unwrap().no_native {
             return Ok(None);
         }
-        Ok(Some(Box::new(FakeRecorded(self.0.clone()))))
+        Ok(Some(Box::new(FakeRecorded(self.0.clone(), self.1))))
     }
     fn wants_second_copy(&self) -> bool {
         self.0.lock().unwrap().second_copy
@@ -303,20 +307,25 @@ impl CommandListImpl for FakeList {
     }
 }
 
-/// A finished reusable list of the fake backend.
-pub(crate) struct FakeRecorded(Arc<Mutex<Log>>);
+/// A finished reusable list of the fake backend, for physical queue `.1`.
+pub(crate) struct FakeRecorded(Arc<Mutex<Log>>, QueueIndex);
 
 impl RecordedImpl for FakeRecorded {
     fn ready(&self) -> bool {
-        !self.0.lock().unwrap().recorded_busy
+        let mut log = self.0.lock().unwrap();
+        log.ready_answers.pop_front().unwrap_or(!log.recorded_busy)
+    }
+    fn wait_ready(&self) -> Result<()> {
+        self.0.lock().unwrap().wait_readies += 1;
+        Ok(())
     }
     fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>> {
         let accesses = fixups.iter().map(|b| (b.before.access, b.after.access)).collect();
         let mut log = self.0.lock().unwrap();
         log.recorded_submits.push((accesses, full));
-        let fence = log.fence(&self.0, MAIN);
-        let value = log.values[MAIN];
-        log.submitted.push(Submitted { queue: MAIN, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: 0 });
+        let fence = log.fence(&self.0, self.1);
+        let value = log.values[self.1];
+        log.submitted.push(Submitted { queue: self.1, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: 0 });
         Ok(fence)
     }
 }
@@ -526,7 +535,7 @@ impl DeviceImpl for FakeDevice {
         }
     }
     #[allow(private_interfaces)]
-    fn cross_queue(&self, _list: Option<&dyn CommandListImpl>, _resource: &dyn ResourceImpl, _sub: Sub, before: State, from: QueueIndex, after: State, to: QueueIndex) -> CrossQueue {
+    fn cross_queue(&self, _list: Option<&dyn Any>, _resource: &dyn ResourceImpl, _sub: Sub, before: State, from: QueueIndex, after: State, to: QueueIndex) -> CrossQueue {
         let mut log = self.log.lock().unwrap();
         log.asked.push((before.access, from, after.access, to));
         log.cross.unwrap_or(CrossQueue::Same)

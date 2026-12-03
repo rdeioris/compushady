@@ -194,6 +194,67 @@ fn compute_writes_main_reads_with_timestamps() {
     ping_pong_with(QueueKind::Compute, QueueKind::Main, PingPong { timestamps: true, ..Default::default() });
 }
 
+/// `ping_pong` with one recorded writer list on `write_kind`, submitted again at every iteration
+/// (spec §4.6). The host waits for the writer's submission two before, so that D3D12 always has
+/// a native copy free (its two copies take turns) and nothing replays where the backend
+/// executes recorded lists again; the writer and the reader of the iteration before are still
+/// in flight, so every cross-queue wait is the core's.
+fn recorded_ping_pong(write_kind: QueueKind, read_kind: QueueKind) {
+    if no_dxc() {
+        return;
+    }
+    const N: u32 = 100;
+    for device in devices() {
+        if !device.capabilities().reusable_lists {
+            println!("skipped: {:?} has no reusable lists", device.backend());
+            continue;
+        }
+        let buf = gpu_u32(&device, &[0; 64]);
+        let inc = slow_increment(&device, &buf);
+        let rb = device.create_buffer(BufferDesc { size: 256 * N as u64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut w = device.create_reusable_command_list_for(write_kind).unwrap();
+        w.dispatch(&inc, 1, 1, 1, &[]).unwrap();
+        let writer = w.finish().unwrap();
+        assert_eq!(writer.kind(), write_kind);
+        let mut fences: Vec<Fence> = Vec::new();
+        for i in 0..N as usize {
+            if i >= 2 {
+                fences[i - 2].wait().unwrap();
+            }
+            // Device::submit_recorded routes by kind; Queue::submit_recorded is the explicit form.
+            let f = if i % 2 == 0 { device.submit_recorded(&writer) } else { device.queue(write_kind).submit_recorded(&writer) };
+            fences.push(f.unwrap());
+            let mut r = device.create_command_list_for(read_kind).unwrap();
+            r.copy(&buf, &rb, &CopyRegion { size: 256, dst_offset: 256 * i as u64, ..Default::default() }).unwrap();
+            device.queue(read_kind).submit(r).unwrap();
+        }
+        device.wait_idle().unwrap();
+        let got = words(&rb.readback(0, 0).unwrap());
+        for i in 0..N as usize {
+            assert!(got[i * 64..i * 64 + 64].iter().all(|v| *v == i as u32 + 1), "{:?}: iteration {i} read {:?}", device.backend(), &got[i * 64..i * 64 + 4]);
+        }
+        if matches!(device.backend(), BackendKind::D3D12 | BackendKind::Vulkan) {
+            assert_eq!((writer.debug_submit_count(), writer.debug_replays()), (N as u64, 0), "{:?}: native executions, replays", device.backend());
+        }
+        // On the wrong queue: refused, and the list stays usable.
+        let other = if write_kind == QueueKind::Copy { QueueKind::Main } else { QueueKind::Copy };
+        assert!(matches!(device.queue(other).submit_recorded(&writer), Err(Error::Value(_))), "{:?}", device.backend());
+        device.queue(write_kind).submit_recorded(&writer).unwrap().wait().unwrap();
+        assert_eq!(read_u32(&device, &buf)[0], N + 1, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+#[test]
+fn recorded_compute_writes_main_reads() {
+    recorded_ping_pong(QueueKind::Compute, QueueKind::Main);
+}
+
+#[test]
+fn recorded_main_writes_compute_reads() {
+    recorded_ping_pong(QueueKind::Main, QueueKind::Compute);
+}
+
 /// `out[t]` = the wrapping sum of `data[t + 1024 k]`.
 const SUM: &str = r#"
 StructuredBuffer<uint> data : register(t0);
@@ -521,10 +582,38 @@ void main(uint3 id : SV_DispatchThreadID)
 /// in-list transition: it waits for main's read). On D3D12 no ERROR 1047 (spec §6.1).
 #[test]
 fn concurrent_reads() {
+    concurrent_reads_with(false);
+}
+
+/// `concurrent_reads` with the two compute lists recorded (spec §4.6): on D3D12 the recorded
+/// body tells which explicit transitions it records, as a one-shot list does.
+#[test]
+fn concurrent_reads_recorded() {
+    concurrent_reads_with(true);
+}
+
+fn concurrent_reads_with(recorded: bool) {
     if no_dxc() {
         return;
     }
     for device in devices() {
+        if recorded && !device.capabilities().reusable_lists {
+            println!("skipped: {:?} has no reusable lists", device.backend());
+            continue;
+        }
+        let compute_list = || if recorded { device.create_reusable_command_list_for(QueueKind::Compute) } else { device.create_command_list_for(QueueKind::Compute) }.unwrap();
+        let submit = |list: CommandList| -> Fence {
+            if recorded {
+                let r = list.finish().unwrap();
+                let f = device.queue(QueueKind::Compute).submit_recorded(&r).unwrap();
+                if matches!(device.backend(), BackendKind::D3D12 | BackendKind::Vulkan) {
+                    assert_eq!(r.debug_replays(), 0, "{:?}", device.backend());
+                }
+                f
+            } else {
+                device.submit(list).unwrap()
+            }
+        };
         if !device.format_caps(Format::R32_UINT).storage {
             println!("skipped: {:?}: R32_UINT storage", device.backend());
             continue;
@@ -539,13 +628,13 @@ fn concurrent_reads() {
         let mut main = device.create_command_list().unwrap();
         main.dispatch(&reads[0], 1, 1, 1, &[]).unwrap();
         device.submit(main).unwrap();
-        let mut compute = device.create_command_list_for(QueueKind::Compute).unwrap();
+        let mut compute = compute_list();
         compute.dispatch(&reads[1], 1, 1, 1, &[]).unwrap();
-        device.submit(compute).unwrap();
-        let mut both = device.create_command_list_for(QueueKind::Compute).unwrap();
+        submit(compute);
+        let mut both = compute_list();
         both.dispatch(&reads[2], 1, 1, 1, &[]).unwrap();
         both.dispatch(&write, 1, 1, 1, &[]).unwrap();
-        device.submit(both).unwrap();
+        submit(both);
         device.wait_idle().unwrap();
         let expected: Vec<u32> = (0..64).map(|i| i + 100 * i).collect();
         for (k, o) in outs.iter().enumerate() {

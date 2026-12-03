@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::backend::{DeviceImpl, QueueImpl, QueueIndex};
 use crate::fence::{Fence, GpuFuture};
 use crate::stamps::{MAIN, QUEUES};
-use crate::{CommandList, Device, Error, QueueKind, Result};
+use crate::{CommandList, Device, Error, QueueKind, RecordedList, Result};
 
 /// A device's queues, asked of the backend once.
 pub(crate) struct Queues {
@@ -134,6 +134,21 @@ impl Queue {
     /// `submit` as a future.
     pub fn submit_async(&self, list: CommandList) -> GpuFuture {
         GpuFuture::from_result(self.submit(list))
+    }
+
+    /// Submit `list`, recorded for this queue's kind ([`Device::create_reusable_command_list_for`];
+    /// `Error::Value` otherwise, and the list stays usable). [`Device::submit_recorded`] does
+    /// the same, choosing the queue from the list's kind.
+    pub fn submit_recorded(&self, list: &RecordedList) -> Result<Fence> {
+        if list.kind() != self.kind {
+            return Err(Error::Value(format!("a {} recorded list submitted to the {} queue", list.kind().name(), self.kind.name())));
+        }
+        self.device.submit_recorded(list)
+    }
+
+    /// `submit_recorded` as a future.
+    pub fn submit_recorded_async(&self, list: &RecordedList) -> GpuFuture {
+        GpuFuture::from_result(self.submit_recorded(list))
     }
 
     /// Make later list submissions on this queue wait on the GPU for `fence`, which may come

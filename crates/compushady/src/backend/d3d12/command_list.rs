@@ -371,6 +371,8 @@ impl D3d12CommandList {
             accel_scratch: std::mem::replace(&mut self.accel_scratch, ListScratch::new(0, 1)),
             patches: std::mem::replace(&mut self.patches, PatchSlots::new(RAYS_DESC_BYTES)),
             last: AtomicU64::new(0),
+            ty: self.ty,
+            explicit: std::mem::take(&mut self.explicit),
         })
     }
 
@@ -603,7 +605,7 @@ impl D3d12CommandList {
 
 /// `DeviceImpl::cross_queue` on D3D12 (spec 2026-12-02-async-queues §4.3, §6.1): a first use
 /// on a `to` list of `resource`, which a `from` list left in `before`.
-pub(crate) fn cross_queue(list: Option<&dyn CommandListImpl>, resource: &dyn ResourceImpl, before: State, from: ListType, after: State, to: ListType) -> CrossQueue {
+pub(crate) fn cross_queue(list: Option<&dyn Any>, resource: &dyn ResourceImpl, before: State, from: ListType, after: State, to: ListType) -> CrossQueue {
     match class(resource) {
         Class::Fixed | Class::Accel => CrossQueue::Same,
         Class::Persistent(_) => {
@@ -624,10 +626,18 @@ pub(crate) fn cross_queue(list: Option<&dyn CommandListImpl>, resource: &dyn Res
         }
         // Decaying resources are COMMON at every ExecuteCommandLists boundary: only the receiving
         // list's own explicit transitions can clash with another queue's reads (ERROR 1047).
-        Class::Decaying(r) => match list.and_then(|l| l.as_any()).and_then(|a| a.downcast_ref::<D3d12CommandList>()) {
-            Some(l) if !l.records_explicit(r) => CrossQueue::Same,
-            _ => CrossQueue::Differs,
-        },
+        // A recorded list's body answers for its native copies, which record the same log.
+        Class::Decaying(r) => {
+            let explicit = match list {
+                Some(a) => match (a.downcast_ref::<D3d12CommandList>(), a.downcast_ref::<D3d12Recorded>()) {
+                    (Some(l), _) => l.records_explicit(r),
+                    (_, Some(b)) => b.records_explicit(r),
+                    _ => true,
+                },
+                None => true,
+            };
+            if explicit { CrossQueue::Differs } else { CrossQueue::Same }
+        }
     }
 }
 
@@ -773,6 +783,19 @@ struct NativeCopy {
     patches: PatchSlots<ID3D12Resource>,
     /// The fence value of the copy's last execution (0: never executed).
     last: AtomicU64,
+    /// The list type of `queue`.
+    ty: ListType,
+    /// `D3d12CommandList::explicit` of the list the copy was closed from.
+    explicit: HashSet<usize>,
+}
+
+impl NativeCopy {
+    /// `D3d12CommandList::records_explicit` of the list the copy was closed from: its segments
+    /// are that list's `done` and its last one.
+    fn records_explicit(&self, r: &D3d12Resource) -> bool {
+        let k = key(r);
+        self.ty == ListType::Direct && !r.is_buffer() || self.explicit.contains(&k) || self.segments.iter().skip(1).any(|s| s.decaying.contains_key(&k))
+    }
 }
 
 /// A finished reusable list on D3D12: two native copies taking turns, since D3D12 refuses to
@@ -789,19 +812,41 @@ pub(crate) struct D3d12Recorded {
 unsafe impl Send for D3d12Recorded {}
 unsafe impl Sync for D3d12Recorded {}
 
+impl D3d12Recorded {
+    /// The copy the next execution takes: the older one (both run on the list's queue, so it
+    /// completes first, and it is free whenever either is).
+    fn older(&self) -> Result<&NativeCopy> {
+        self.copies.iter().min_by_key(|c| c.last.load(Ordering::Acquire)).ok_or_else(|| Error::Backend("a recorded list without native copies".into()))
+    }
+
+    /// Whether an execution moves decaying `r` with an explicit transition (`cross_queue`).
+    fn records_explicit(&self, r: &D3d12Resource) -> bool {
+        self.copies.iter().any(|c| c.records_explicit(r))
+    }
+}
+
 impl RecordedImpl for D3d12Recorded {
     fn ready(&self) -> bool {
         self.copies.iter().any(|c| c.last.load(Ordering::Acquire) <= self.logical.completed(c.queue))
     }
 
+    fn wait_ready(&self) -> Result<()> {
+        let copy = self.older()?;
+        self.logical.wait_for(copy.queue, copy.last.load(Ordering::Acquire))
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+
     fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         // The copy whose last execution completed, the older one if both did.
-        let copy = self.copies.iter().min_by_key(|c| c.last.load(Ordering::Acquire)).ok_or_else(|| Error::Backend("a recorded list without native copies".into()))?;
+        let copy = self.older()?;
         let last = copy.last.load(Ordering::Acquire);
         if !self.logical.value_done(copy.queue, last) {
-            // `ready` found a copy free, but another thread's submission took it since: the
-            // older one completes first.
-            self.logical.wait_for(copy.queue, last)?;
+            // The core checks `ready` under the device state lock, which every execution holds,
+            // and waits for a busy copy before taking it (spec 2026-12-02-async-queues §4.9).
+            return Err(Error::Backend("a recorded list executed while both its native copies are busy".into()));
         }
         let prefixes = segment_prefixes(fixups, full, copy.segments.iter().map(|s| &s.decaying), &self.logical, self.logical.list_type(copy.queue));
         let segments = prefixes.into_iter().zip(copy.segments.iter().map(|s| s.list.1.clone())).collect();

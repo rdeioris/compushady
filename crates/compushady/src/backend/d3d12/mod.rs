@@ -1177,7 +1177,7 @@ impl DeviceImpl for D3d12Device {
     #[allow(private_interfaces)]
     fn cross_queue(
         &self,
-        list: Option<&dyn super::CommandListImpl>,
+        list: Option<&dyn std::any::Any>,
         resource: &dyn ResourceImpl,
         _sub: crate::tracker::Sub,
         before: crate::tracker::State,

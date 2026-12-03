@@ -308,15 +308,16 @@ pub trait DeviceImpl: Send + Sync {
     fn queue(&self, _kind: crate::QueueKind) -> Option<Arc<dyn QueueImpl>> {
         None
     }
-    /// A first use of `sub` of `resource` on physical queue `to` by `list` (the receiving list:
-    /// it says which explicit transitions it records; `None` for a recorded list's body), after
+    /// A first use of `sub` of `resource` on physical queue `to` by `list` (the receiving list,
+    /// as `Any`: `CommandListImpl::as_any` of a one-shot list, `RecordedImpl::as_any` of a
+    /// recorded list's body; it says which explicit transitions it records), after
     /// the device state `before` that a list on queue `from` left (spec 2026-12-02-async-queues
     /// §4.3). The core asks it when `from` is another queue, and for a read when another queue
     /// read the resource since the last write and is not known to be done.
     #[allow(clippy::too_many_arguments, private_interfaces)]
     fn cross_queue(
         &self,
-        _list: Option<&dyn CommandListImpl>,
+        _list: Option<&dyn Any>,
         _resource: &dyn ResourceImpl,
         _sub: crate::tracker::Sub,
         _before: crate::tracker::State,
@@ -637,10 +638,22 @@ pub trait RecordedImpl: Send + Sync {
     fn ready(&self) -> bool {
         true
     }
+    /// Block until `ready` is true (D3D12: the older native copy's last execution completes).
+    /// The core calls it without the device state lock (spec 2026-12-02-async-queues §4.9),
+    /// after `ready` turned false under it, then tries again.
+    fn wait_ready(&self) -> Result<()> {
+        Ok(())
+    }
+    /// The body as `Any`, read only (D3D12's `cross_queue` asks it which explicit transitions
+    /// it records).
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
     /// Execute the body again behind a fresh prefix built from `fixups` (and a full barrier
     /// when `full`), and re-ticket what the body holds with the new fence value. Called under
-    /// the device state lock, possibly while earlier submissions of the body are in flight,
-    /// after the GPU `waits` (see `CommandListImpl::submit`).
+    /// the device state lock, after `ready` returned true under the same lock, possibly while
+    /// earlier submissions of the body are in flight, after the GPU `waits` (see
+    /// `CommandListImpl::submit`). It never waits for the GPU (spec 2026-12-02-async-queues §4.9).
     fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>>;
 }
 

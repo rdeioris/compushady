@@ -831,3 +831,97 @@ fn lost_picks_one_candidate_per_queue() {
     // Each queue's earliest unfinished list, in queue order.
     assert_eq!(picked, [(QueueKind::Main, "m1", 1), (QueueKind::Compute, "c1", 2), (QueueKind::Copy, "x2", 6)]);
 }
+
+// Reusable lists on queues (spec 2026-12-02-async-queues §4.6).
+
+/// A recorded list of `kind` copying `src` into `dst`.
+fn recorded(device: &Device, kind: QueueKind, src: &Resource, dst: &Resource) -> crate::RecordedList {
+    let mut list = device.create_reusable_command_list_for(kind).unwrap();
+    list.copy(src, dst, &CopyRegion::default()).unwrap();
+    list.finish().unwrap()
+}
+
+#[test]
+fn recorded_lists_keep_their_kind() {
+    let (device, log) = fake_queues(3);
+    let (a, b) = (buffer(&device), buffer(&device));
+    for (kind, queue) in [(QueueKind::Main, 0), (QueueKind::Compute, 1), (QueueKind::Copy, 2)] {
+        let list = recorded(&device, kind, &a, &b);
+        assert_eq!(list.kind(), kind);
+        // Device::submit_recorded routes by kind, Queue::submit_recorded checks it.
+        device.submit_recorded(&list).unwrap();
+        assert_eq!(last_value(&log).0, queue, "{kind:?}");
+        device.queue(kind).submit_recorded(&list).unwrap();
+        assert_eq!(last_value(&log).0, queue, "{kind:?}");
+    }
+    assert_eq!(log.lock().unwrap().recorded_submits.len(), 6);
+}
+
+#[test]
+fn recorded_list_on_the_wrong_queue() {
+    let (device, log) = fake_queues(3);
+    let (a, b) = (buffer(&device), buffer(&device));
+    let list = recorded(&device, QueueKind::Compute, &a, &b);
+    for other in [QueueKind::Main, QueueKind::Copy] {
+        let r = device.queue(other).submit_recorded(&list);
+        assert!(matches!(r, Err(Error::Value(m)) if m.contains("compute recorded list")), "{other:?}");
+    }
+    assert!(log.lock().unwrap().recorded_submits.is_empty());
+    // Still usable; aliased queues check the kind too.
+    device.queue(QueueKind::Compute).submit_recorded(&list).unwrap();
+    let (aliased, _) = fake_queues(1);
+    let (a, b) = (buffer(&aliased), buffer(&aliased));
+    let list = recorded(&aliased, QueueKind::Compute, &a, &b);
+    assert!(matches!(aliased.queue(QueueKind::Main).submit_recorded(&list), Err(Error::Value(_))));
+    aliased.queue(QueueKind::Compute).submit_recorded(&list).unwrap();
+}
+
+#[test]
+fn recorded_write_then_main_read_waits() {
+    let (device, log) = fake_queues(2);
+    let (a, b, c) = (buffer(&device), buffer(&device), buffer(&device));
+    let list = recorded(&device, QueueKind::Compute, &a, &b);
+    let mut values = Vec::new();
+    for _ in 0..3 {
+        // The recorded write of b waits for main's read of it (read -> write), from the second on.
+        device.submit_recorded(&list).unwrap();
+        let (queue, value) = last_value(&log);
+        assert_eq!(queue, 1);
+        let reads: Vec<Wait> = last_waits(&log);
+        assert_eq!(reads, values.last().map(|v| vec![(0, *v)]).unwrap_or_default());
+        submit_copy(&device, QueueKind::Main, &b, &c);
+        assert_eq!(last_waits(&log), [(1, value)]);
+        values.push(last_value(&log).1);
+    }
+}
+
+#[test]
+fn a_replayed_recorded_list_keeps_its_kind() {
+    let (device, log) = fake_queues(3);
+    log.lock().unwrap().no_native = true;
+    let (a, b) = (buffer(&device), buffer(&device));
+    let list = recorded(&device, QueueKind::Copy, &a, &b);
+    device.queue(QueueKind::Copy).submit_recorded(&list).unwrap();
+    assert_eq!(list.debug_replays(), 1);
+    assert_eq!(last_value(&log).0, 2);
+}
+
+#[test]
+fn a_busy_copy_is_waited_for_then_taken() {
+    let (device, log) = fake_queues(2);
+    let (a, b) = (buffer(&device), buffer(&device));
+    let list = recorded(&device, QueueKind::Compute, &a, &b);
+    // Free before the lock, taken by another submission by the time the lock is held: the core
+    // waits (without the lock) and tries again, natively.
+    log.lock().unwrap().ready_answers.extend([true, false]);
+    device.submit_recorded(&list).unwrap();
+    let l = log.lock().unwrap();
+    assert_eq!((l.wait_readies, l.recorded_submits.len()), (1, 1));
+    drop(l);
+    assert_eq!((list.debug_replays(), list.debug_submit_count()), (0, 1));
+    // Busy before the lock: a replay, as before.
+    log.lock().unwrap().ready_answers.extend([false]);
+    device.submit_recorded(&list).unwrap();
+    assert_eq!(list.debug_replays(), 1);
+    assert_eq!(log.lock().unwrap().wait_readies, 1);
+}
