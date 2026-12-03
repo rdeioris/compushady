@@ -1313,6 +1313,35 @@ On wgpu, every class gets its own bind group: 0 for CBVs, 1 for SRVs, 2 for UAVs
   array targets in a render pass (a pipeline's baked array targets take its one-shot draws,
   indexed or not, in slice 0).
 
+### Big buffers and view limits
+
+A buffer can be much bigger than what one shader view of it can address. Past the view limits
+drivers drop or wrap reads and writes without any error (a renderer lost every element past
+4 GiB of a 4,140 MiB `StructuredBuffer` on D3D12), so compushady refuses such views with a
+`ValueError` (`Error::Value` in Rust) where they are bound: pipeline creation, `bind_*` and
+descriptor heap writes. The message names the limit and the sizes. Creating, copying and using
+the buffer otherwise (vertices, indices, indirect arguments, copies) stays allowed.
+
+| View | D3D12 | Vulkan | Metal | wgpu |
+|---|---|---|---|---|
+| `StructuredBuffer`, `ByteAddressBuffer` and typed SRV/UAV, bytes | 2^32 - 1 | `maxStorageBufferRange` | 2^32 - 1 | `max_storage_buffer_binding_size` |
+| typed `Buffer<T>` SRV/UAV, texels | 2^27 | `maxTexelBufferElements` | 2^28 | as the bytes |
+| CBV, bytes | 64 KiB | `maxUniformBufferRange` | the buffer | `max_uniform_buffer_binding_size` |
+
+* A view shows whole elements: `size` rounded down to the stride (structured), to 4 bytes (raw)
+  or to the texel (typed). A 4,096 MiB buffer of 12-byte elements shows 2^32 - 4 bytes and binds.
+* HLSL addresses these views with 32-bit byte offsets and sizes, so no backend goes past
+  2^32 - 1 bytes. D3D12 documents no limit for structured and raw views: 2^32 - 1 is what an
+  RTX 3070 addresses (a view of 2^32 bytes loses its last word). Its typed limit is
+  `D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`.
+* A buffer bigger than the CBV limit binds as a CBV of its first bytes: an HLSL `cbuffer` holds
+  at most 64 KiB.
+* A typed buffer past the texel limit can still be created (Vulkan and Metal then give it no
+  texel view), copied and bound as a CBV.
+* Bind smaller buffers to address more: views always start at offset 0 of their buffer. In Rust,
+  `Device::limits()` has the three limits (`max_structured_buffer_range`,
+  `max_texel_buffer_elements`, `max_constant_buffer_range`).
+
 ### wgpu / WebGPU limits
 
 * no heaps, sparse resources or bindless

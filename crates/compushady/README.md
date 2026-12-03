@@ -753,6 +753,25 @@ HLSL registers map to the other backends like this:
 
 Binding by name (`ComputeDesc::named`) avoids all of this.
 
+### Big buffers and view limits
+
+A buffer can be bigger than what one shader view of it can address. Past the view limits
+drivers drop or wrap reads and writes without any error, so SRVs and UAVs past
+[`Limits::max_structured_buffer_range`] bytes or [`Limits::max_texel_buffer_elements`] texels
+are refused with `Error::Value` where they are bound (pipeline creation, `bind_*`, descriptor
+heap writes), before the backend sees them. The message names the limit and the sizes.
+
+* A view shows whole elements: `size` rounded down to the stride, the texel or 4 bytes. A
+  4,096 MiB buffer of 12-byte elements shows 2^32 - 4 bytes and binds; one of 4,140 MiB doesn't.
+* `max_structured_buffer_range` is at most 2^32 - 1 on every backend (HLSL's 32-bit byte
+  offsets): D3D12 2^32 - 1, Vulkan `maxStorageBufferRange`, Metal 2^32 - 1, wgpu
+  `max_storage_buffer_binding_size`. `max_texel_buffer_elements`: D3D12 2^27, Vulkan
+  `maxTexelBufferElements`, Metal 2^28, wgpu as the bytes.
+* CBVs are not refused: a buffer bigger than [`Limits::max_constant_buffer_range`] binds as a
+  CBV of its first bytes (64 KiB on D3D12; an HLSL `cbuffer` holds no more).
+* The buffer itself can be bigger ([`Limits::max_buffer_size`]): it can still be created, copied,
+  and used for vertices, indices or indirect arguments.
+
 ## Cargo features
 
 | Feature | Default | What it does |
