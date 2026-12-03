@@ -22,6 +22,28 @@
 //! frame by polling its fence instead of blocking, which keeps the CPU from slowing down while it
 //! waits (CPU frequency scaling makes short frames noisy).
 //!
+//! `--gpu-transforms` runs a different benchmark, the tick of a renderer whose moving instances a
+//! compute pass places (`CommandList::write_tlas_transforms`). The tick: a timestamp, the TLAS
+//! update of 80 instances of which 2 move as a function of the tick, a ray query dispatch of one
+//! ray per instance (and a `dispatch_rays` where the device has ray tracing pipelines), a
+//! timestamp. Three ways to run it, each over the same ticks, with the hits checked against the
+//! CPU's prediction:
+//!
+//! - **re-record:** a one-shot list of K ticks (the updates from slices), submit, wait;
+//! - **CPU write:** `TlasInstances::write` of the 80 instances (`write_range` of the 2 moving
+//!   ones with `--write-range`), `submit_recorded` of a one-tick list, wait (K = 1 only: `write`
+//!   waits for the GPU, and every build of a list reads the same CPU-written instances);
+//! - **GPU transforms:** a recorded list of K ticks, each a dispatch writing the 2 moving
+//!   transforms of tick `base + k` into a buffer, `write_tlas_transforms`, the update and the ray
+//!   passes, then a dispatch adding K to `base` on the GPU; `submit_recorded`, wait. The CPU writes
+//!   the instances once, at setup.
+//!
+//! For each K of `--ticks` (default 1,4,16) it prints, per tick: the CPU time before the wait (per
+//! submission / K), the whole submission with its wait / K, the GPU time of a tick (median of the
+//! per-tick timestamp spans) and the GPU span of a submission / K.
+//!
+//!     cargo run --release -p compushady --example resubmit -- --gpu-transforms [--backend B] [--ticks 1,4,16] [--frames N] [--instances N] [--rounds N] [--write-range] [--spin]
+//!
 //! Needs DXC (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH).
 
 use std::time::{Duration, Instant};
@@ -384,6 +406,13 @@ fn main() -> Result<()> {
     if !caps.reusable_lists {
         return Err(Error::Unsupported(format!("reusable command lists on {}", backend.name())));
     }
+    if args.iter().any(|a| a == "--gpu-transforms") {
+        let ticks: Vec<u32> = arg("--ticks").map(|s| s.split(',').filter_map(|k| k.parse().ok()).filter(|k| *k > 0).collect()).unwrap_or_else(|| vec![1, 4, 16]);
+        let spin = args.iter().any(|a| a == "--spin");
+        let range = args.iter().any(|a| a == "--write-range");
+        let frames = arg("--frames").and_then(|s| s.parse().ok()).unwrap_or(1600);
+        return gpu_transforms(device, instances, &ticks, frames, rounds, spin, range);
+    }
     println!("resubmit: {} on {}", backend.name(), device.info().name);
     println!(
         "  frame: 5 dispatches (2 indirect), {}, {}, {}, debug groups; {frames} frames per mode and round, one in flight",
@@ -421,5 +450,352 @@ fn main() -> Result<()> {
         }
     }
     println!("results match");
+    Ok(())
+}
+
+// --- `--gpu-transforms`: K ticks per submission, the moving transforms written by the GPU ---
+
+/// The instances the tick moves: the first two.
+const MOVING: u32 = 2;
+
+/// Writes the transforms of the `MOVING` instances at tick `base + k`, as `tick_placement` does.
+const MOVE: &str = r#"
+struct Push { uint k; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+StructuredBuffer<uint> base : register(t0);
+RWStructuredBuffer<float> transforms : register(u0);
+[numthreads(2, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    float z = (float)((base[0] + push.k + i) % 7);
+    float m[12] = { 1, 0, 0, (float)(2 * i), 0, 1, 0, 0, 0, 0, 1, z };
+    for (uint j = 0; j < 12; j++)
+        transforms[12 * i + j] = m[j];
+}
+"#;
+
+/// Adds the list's tick count to `base`, the last dispatch of a GPU-transforms list.
+const ADD_TICKS: &str = r#"
+struct Push { uint k; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+RWStructuredBuffer<uint> base : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    base[0] += push.k;
+}
+"#;
+
+/// `RAYS` writing tick `k`'s hits at `k * n`.
+const TICK_RAYS: &str = r#"
+struct Push { uint k; uint n; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float> hits : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= push.n)
+        return;
+    RayDesc ray;
+    ray.Origin = float3(2.0 * id.x, 0, -10);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed())
+    {
+    }
+    hits[push.k * push.n + id.x] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1;
+}
+"#;
+
+/// The z of instance `i` at `tick`: the `MOVING` instances follow the tick, the others stay.
+fn tick_z(tick: u64, i: u32) -> f32 {
+    ((if i < MOVING { tick } else { 0 }) + i as u64).rem_euclid(7) as f32
+}
+
+fn tick_placement(tick: u64, i: u32) -> [[f32; 4]; 3] {
+    [[1.0, 0.0, 0.0, 2.0 * i as f32], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, tick_z(tick, i)]]
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// A one-shot list per submission, the updates from slices.
+    Again,
+    /// `TlasInstances::write` (or `write_range`) and a recorded one-tick list.
+    Cpu,
+    /// A recorded list of K ticks writing the moving transforms on the GPU.
+    Gpu,
+}
+
+struct Ticks {
+    device: Device,
+    blas: Blas,
+    n: u32,
+    /// Each mode's TLAS, ray query and hits (K × n floats).
+    sides: [Rays; 3],
+    cpu_instances: TlasInstances,
+    gpu_instances: TlasInstances,
+    base: Buffer,
+    base_upload: Buffer,
+    src: Buffer,
+    mover: Compute,
+    add: Compute,
+    raygen: Option<(RayTracer, Buffer)>,
+    timestamps: Option<(TimestampQueries, Buffer)>,
+    spin: bool,
+    range: bool,
+}
+
+/// Per-submission samples of one run.
+struct TickTimes {
+    cpu: Vec<Duration>,
+    whole: Vec<Duration>,
+    /// GPU ns of each tick (timestamp spans) and of each submission (first to last timestamp).
+    gpu_tick: Vec<f64>,
+    gpu_submission: Vec<f64>,
+    write: Vec<Duration>,
+}
+
+impl TickTimes {
+    fn new() -> TickTimes {
+        TickTimes { cpu: Vec::new(), whole: Vec::new(), gpu_tick: Vec::new(), gpu_submission: Vec::new(), write: Vec::new() }
+    }
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if s.is_empty() { f64::NAN } else { s[s.len() / 2] }
+}
+
+impl Ticks {
+    fn new(device: Device, n: u32, max_k: u32, spin: bool, range: bool) -> Result<Ticks> {
+        let caps = device.capabilities();
+        if !caps.raytracing {
+            return Err(Error::Unsupported(format!("--gpu-transforms needs ray tracing, which this {} device lacks", device.backend().name())));
+        }
+        let vertices = gpu_buffer(&device, &bytes(&unit_box()), 0)?;
+        let blas = device.create_blas(&[BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 36, indices: None, index_offset: 0, index_count: 0 }])?;
+        let side = || -> Result<Rays> {
+            let tlas = device.create_tlas_with(&TlasDesc { max_instances: n, flags: AccelFlags { allow_update: true, ..Default::default() } })?;
+            let hits = device.create_buffer(BufferDesc { size: (max_k * n) as u64 * 4, stride: 4, ..Default::default() })?;
+            let query = device.create_compute(&shaders::hlsl(TICK_RAYS, "main", "cs_6_5"), ComputeDesc { srv: &[tlas.resource()], uav: &[&hits], push_size: 8, ..Default::default() })?;
+            Ok(Rays { tlas, query, hits })
+        };
+        let sides = [side()?, side()?, side()?];
+        let first: Vec<TlasInstance> = (0..n).map(|i| TlasInstance::new(&blas, tick_placement(0, i), i)).collect();
+        let cpu_instances = device.create_tlas_instances(n)?;
+        cpu_instances.write(&first)?;
+        let gpu_instances = device.create_tlas_instances(n)?;
+        gpu_instances.write(&first)?;
+        let mut list = device.create_command_list()?;
+        list.build_tlas(&sides[0].tlas, &first, BuildMode::Build)?;
+        list.build_tlas_from(&sides[1].tlas, &cpu_instances, BuildMode::Build)?;
+        list.build_tlas_from(&sides[2].tlas, &gpu_instances, BuildMode::Build)?;
+        device.submit(list)?.wait()?;
+        drop(first);
+        let base = gpu_buffer(&device, &bytes(&[0u32]), 4)?;
+        let base_upload = device.create_buffer(BufferDesc { size: 4, heap_type: HeapType::Upload, ..Default::default() })?;
+        let src = gpu_buffer(&device, &bytes(&vec![0f32; 12 * MOVING as usize]), 4)?;
+        let mover = device.create_compute(&shaders::hlsl(MOVE, "main", "cs_6_0"), ComputeDesc { srv: &[&base], uav: &[&src], push_size: 4, ..Default::default() })?;
+        let add = device.create_compute(&shaders::hlsl(ADD_TICKS, "main", "cs_6_0"), ComputeDesc { uav: &[&base], push_size: 4, ..Default::default() })?;
+        let raygen = if caps.raytracing_pipeline {
+            let cover = device.create_buffer(BufferDesc { size: 64 * 4, stride: 4, ..Default::default() })?;
+            let rt = device.create_raytracer(&shaders::hlsl(RAYGEN, "", "lib_6_3"), RayTracerDesc { raygen: "raygen", uav: &[&cover], ..Default::default() })?;
+            Some((rt, cover))
+        } else {
+            None
+        };
+        let timestamps = if caps.timestamps {
+            let q = device.create_timestamps(2 * max_k)?;
+            let rb = device.create_buffer(BufferDesc { size: 16 * max_k as u64, heap_type: HeapType::Readback, ..Default::default() })?;
+            Some((q, rb))
+        } else {
+            None
+        };
+        Ok(Ticks { device, blas, n, sides, cpu_instances, gpu_instances, base, base_upload, src, mover, add, raygen, timestamps, spin, range })
+    }
+
+    fn side(&self, mode: Mode) -> &Rays {
+        &self.sides[mode as usize]
+    }
+
+    fn instances_at(&self, tick: u64) -> Vec<TlasInstance<'_>> {
+        (0..self.n).map(|i| TlasInstance::new(&self.blas, tick_placement(tick, i), i)).collect()
+    }
+
+    /// Tick `k` of a list (`tick`: its number, for the slices of the re-record mode).
+    fn record_tick(&self, list: &mut CommandList, mode: Mode, k: u32, tick: u64) -> Result<()> {
+        if let Some((q, _)) = &self.timestamps {
+            list.write_timestamp(q, 2 * k)?;
+        }
+        let side = self.side(mode);
+        match mode {
+            Mode::Again => list.build_tlas(&side.tlas, &self.instances_at(tick), BuildMode::Update)?,
+            Mode::Cpu => list.build_tlas_from(&side.tlas, &self.cpu_instances, BuildMode::Update)?,
+            Mode::Gpu => {
+                list.dispatch(&self.mover, 1, 1, 1, &k.to_le_bytes())?;
+                list.write_tlas_transforms(&self.gpu_instances, &self.src, 0, 0, MOVING)?;
+                list.build_tlas_from(&side.tlas, &self.gpu_instances, BuildMode::Update)?;
+            }
+        }
+        list.dispatch(&side.query, self.n.div_ceil(64), 1, 1, &bytes(&[k, self.n]))?;
+        if let Some((rt, _)) = &self.raygen {
+            list.dispatch_rays(rt, 64, 1, 1, &[])?;
+        }
+        if let Some((q, _)) = &self.timestamps {
+            list.write_timestamp(q, 2 * k + 1)?;
+        }
+        Ok(())
+    }
+
+    /// `ticks` ticks from `first` (only the re-record mode reads `first`: the others take the
+    /// tick from the instances or from `base`).
+    fn record(&self, list: &mut CommandList, mode: Mode, ticks: u32, first: u64) -> Result<()> {
+        for k in 0..ticks {
+            self.record_tick(list, mode, k, first + k as u64)?;
+        }
+        if mode == Mode::Gpu {
+            list.dispatch(&self.add, 1, 1, 1, &ticks.to_le_bytes())?;
+        }
+        if let Some((q, rb)) = &self.timestamps {
+            list.resolve_timestamps(q, 0..2 * ticks, rb, 0)?;
+        }
+        Ok(())
+    }
+
+    fn set_base(&self, tick: u64) -> Result<()> {
+        self.base_upload.upload(&bytes(&[tick as u32]), 0)?;
+        self.base_upload.copy_to(&self.base, &CopyRegion::default())
+    }
+
+    /// `submissions` submissions of `ticks` ticks each, from tick `first`; `recorded` for the
+    /// CPU-write and GPU-transforms modes. Checks the hits of the last submission.
+    fn run(&self, mode: Mode, recorded: Option<&RecordedList>, ticks: u32, first: u64, submissions: u64, times: &mut TickTimes) -> Result<()> {
+        if mode == Mode::Gpu {
+            self.set_base(first)?;
+        }
+        let period = self.device.timestamp_period_ns();
+        for s in 0..submissions {
+            let tick = first + s * ticks as u64;
+            let t0 = Instant::now();
+            let fence = match mode {
+                Mode::Again => {
+                    let mut list = self.device.create_command_list()?;
+                    self.record(&mut list, mode, ticks, tick)?;
+                    self.device.submit(list)?
+                }
+                Mode::Cpu => {
+                    let w = Instant::now();
+                    if self.range {
+                        let moving: Vec<TlasInstance> = (0..MOVING).map(|i| TlasInstance::new(&self.blas, tick_placement(tick, i), i)).collect();
+                        self.cpu_instances.write_range(0, &moving)?;
+                    } else {
+                        self.cpu_instances.write(&self.instances_at(tick))?;
+                    }
+                    times.write.push(w.elapsed());
+                    self.device.submit_recorded(recorded.unwrap())?
+                }
+                Mode::Gpu => self.device.submit_recorded(recorded.unwrap())?,
+            };
+            let t1 = Instant::now();
+            wait(&fence, self.spin)?;
+            times.cpu.push(t1 - t0);
+            times.whole.push(t0.elapsed());
+            if let Some((_, rb)) = &self.timestamps {
+                let raw = rb.readback(16 * ticks as u64, 0)?;
+                let ts: Vec<u64> = raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                for k in 0..ticks as usize {
+                    times.gpu_tick.push(ts[2 * k + 1].wrapping_sub(ts[2 * k]) as f64 * period);
+                }
+                times.gpu_submission.push(ts[2 * ticks as usize - 1].wrapping_sub(ts[0]) as f64 * period);
+            }
+        }
+        // The last submission's K ticks, against the CPU's prediction.
+        let last = first + (submissions - 1) * ticks as u64;
+        let hits: Vec<f32> = contents(&self.device, &self.side(mode).hits)?.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        for k in 0..ticks {
+            for i in 0..self.n {
+                let (got, want) = (hits[(k * self.n + i) as usize], 9.5 + tick_z(last + k as u64, i));
+                if (got - want).abs() > 1e-3 {
+                    return Err(Error::Value(format!("tick {} ray {i}: hit at {got}, expected {want}", last + k as u64)));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ms(d: &[Duration]) -> Vec<f64> {
+    d.iter().map(|d| d.as_secs_f64() * 1e3).collect()
+}
+
+/// One line of the table: per tick, CPU before the wait (median / p90), whole / K, GPU tick, GPU
+/// submission / K; then the CPU per submission.
+fn report(name: &str, t: &TickTimes, ticks: u32, extra: &str) {
+    let k = ticks as f64;
+    let gpu = |v: &[f64], div: f64| if v.is_empty() { "     -".to_string() } else { format!("{:.4}", median(v) / 1e6 / div) };
+    println!(
+        "  {name:<16} {:.4} / {:.4}   {:.4}   {}   {}   (CPU per submission {:.4}){extra}",
+        median(&ms(&t.cpu)) / k,
+        percentile(&t.cpu, 0.9) / k,
+        median(&ms(&t.whole)) / k,
+        gpu(&t.gpu_tick, 1.0),
+        gpu(&t.gpu_submission, k),
+        median(&ms(&t.cpu)),
+    );
+}
+
+fn gpu_transforms(device: Device, n: u32, ks: &[u32], frames: u64, rounds: u32, spin: bool, range: bool) -> Result<()> {
+    let max_k = ks.iter().copied().max().unwrap_or(1);
+    let backend = device.backend();
+    println!("resubmit --gpu-transforms: {} on {}", backend.name(), device.info().name);
+    let t = Ticks::new(device, n, max_k, spin, range)?;
+    println!(
+        "  tick: a TLAS update of {n} instances ({MOVING} moving), a ray query dispatch of {n} rays{}, {}; about {frames} ticks per mode, one submission in flight{}",
+        if t.raygen.is_some() { ", dispatch_rays" } else { "" },
+        if t.timestamps.is_some() { "2 timestamps" } else { "no timestamps" },
+        if spin { ", waits by polling" } else { "" },
+    );
+    let mut one = t.device.create_reusable_command_list()?;
+    t.record(&mut one, Mode::Cpu, 1, 0)?;
+    let cpu_list = one.finish()?;
+    let gpu_lists: Vec<RecordedList> = ks
+        .iter()
+        .map(|&k| {
+            let mut list = t.device.create_reusable_command_list()?;
+            list.set_label("ticks");
+            t.record(&mut list, Mode::Gpu, k, 0)?;
+            list.finish()
+        })
+        .collect::<Result<_>>()?;
+    // Warm up every path.
+    t.run(Mode::Cpu, Some(&cpu_list), 1, 0, 50, &mut TickTimes::new())?;
+    for (&k, list) in ks.iter().zip(&gpu_lists) {
+        t.run(Mode::Again, None, k, 0, 50, &mut TickTimes::new())?;
+        t.run(Mode::Gpu, Some(list), k, 0, 50, &mut TickTimes::new())?;
+    }
+    for round in 1..=rounds {
+        println!("round {round}: per tick in ms: CPU before the wait (median / p90), whole submission / K, GPU of a tick, GPU of a submission / K");
+        let mut cpu = TickTimes::new();
+        t.run(Mode::Cpu, Some(&cpu_list), 1, 0, frames, &mut cpu)?;
+        let what = if range { format!("write_range of {MOVING}") } else { format!("write of {n}") };
+        report("CPU write, K=1", &cpu, 1, &format!(", {what} {:.4}", median(&ms(&cpu.write))));
+        for (&k, list) in ks.iter().zip(&gpu_lists) {
+            let submissions = (frames / k as u64).max(1);
+            let (mut again, mut gpu) = (TickTimes::new(), TickTimes::new());
+            t.run(Mode::Again, None, k, 0, submissions, &mut again)?;
+            let replays = list.debug_replays();
+            t.run(Mode::Gpu, Some(list), k, 0, submissions, &mut gpu)?;
+            let replays = list.debug_replays() - replays;
+            report(&format!("re-record, K={k}"), &again, k, "");
+            report(&format!("GPU xforms, K={k}"), &gpu, k, &format!(", {replays} of {submissions} replayed"));
+        }
+    }
+    println!("hits match the prediction in every mode");
     Ok(())
 }
