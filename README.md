@@ -977,9 +977,9 @@ while running:
   built from instances and updated from a list of instances, or the other way round, is refused.
   `write` raises ValueError while a submission that reads the instances (a build) or writes them
   (`write_tlas_transforms`) runs. `write_range(first, instances)` replaces instances
-  `first..first + len(instances)` and keeps the others, with the same checks. On D3D12 and
-  Vulkan a build from instances is fenced (a full barrier before it and after it), and its
-  submissions begin with a full barrier.
+  `first..first + len(instances)` and keeps the others, with the same checks. A build from
+  instances gets barriers and cross-queue waits for what it uses: the instances, the BLASes they
+  reference and the TLAS.
 * **Transforms from the GPU:** `lst.write_tlas_transforms(instances, buffer, offset=0, first=0,
   count=None)` copies `count` transforms (`None`: `instances.max_instances - first`) from
   `buffer` at `offset` into instances `first..first + count` when the GPU runs it, so a compute

@@ -318,10 +318,12 @@ for n in 0u64.. {
   others, with `write`'s checks; `first` must be at most the count written so far, and the count
   grows to `first + len` if that is more. It writes only the range's native descriptors: moving 2
   of 80 instances takes 0.001–0.0015 ms against `write`'s 0.003–0.010 ms on the machines below.
-* On D3D12 and Vulkan the GPU reads the instances, so the tracker cannot see which BLASes a build
-  from instances reads. Such a build is fenced like a heap operation (a full barrier before it,
-  the list's states unknown after it, so the next command gets a full barrier too), and every
-  submission of a list holding one begins with a full barrier.
+* On D3D12 and Vulkan the GPU reads the instances when it runs the build. The build is tracked
+  like any other operation: it reads the instances' buffer and the BLASes the instances reference
+  when it is recorded (and those the list built before it), and writes the TLAS. A BLAS the
+  instances reference only at submit (a `write` in between) is read from the start of the
+  submission: a fix-up and a wait for its last build, or a full barrier first when the list uses
+  that BLAS otherwise. So the build gets barriers and cross-queue waits for what it uses only.
 * Metal encodes a one-shot list's builds when they are recorded: a one-shot list that recorded a
   `build_tlas_from` and is submitted after another `write` to the same instances is refused
   (`Error::Value`). Recorded lists see the current instances everywhere. Portable code writes the
@@ -404,9 +406,9 @@ transforms from the buffer `src` at `offset` into instances `first..first + coun
 * **The CPU waits:** `write` and `write_range` are `Error::Value` while a submission holding a
   transform write to the instances is in flight, as for builds.
 * **Hazards:** `src` is tracked as read by a copy, so the dispatch that writes it gets the usual
-  barrier. On D3D12 and Vulkan the command is fenced, like a build from instances (a full barrier
-  before it, states unknown after it), and its list's submissions begin with a full barrier. On
-  Metal it is a compute dispatch, which Metal orders against the builds.
+  barrier. On D3D12 and Vulkan the instances' buffer is tracked too: the command writes it and
+  builds from the instances read it, so barriers and cross-queue waits order them like any other
+  write and read. On Metal it is a compute dispatch, which Metal orders against the builds.
 * **No checks on the data:** compushady does not look at the transforms. NaN, infinities or
   degenerate matrices reach the native build as written, with undefined results (the CPU `write`
   does not check them either).
@@ -556,10 +558,11 @@ Metal shared event) when they conflict:
 * a read waits for the last write on another queue; a write (anywhere in the list) waits for the
   last write and for every reader on other queues; two queues reading the same resource don't wait
   for each other;
-* a list that reaches resources compushady can't see (a heap or bindless pipeline,
-  `build_tlas_from` on D3D12 and Vulkan), a list that starts with a full barrier, a present, and
-  the first use of a resource such work may have touched, wait for everything submitted on the
-  other queues;
+* a list that reaches resources compushady can't see (a heap or bindless pipeline), a list that
+  starts with a full barrier, a present, and the first use of a resource such work may have
+  touched, wait for everything submitted on the other queues. Builds from TLAS instances and
+  transform writes are tracked (the instances' buffer, the BLASes, the source) and wait only for
+  what they use;
 * waits for work already done are dropped on D3D12 and Metal, and several waits on one queue
   become one.
 
