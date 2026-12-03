@@ -127,6 +127,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
         let mut layers = Vec::new();
         let mut extensions = Vec::new();
         let mut sync_validation = false;
+        let mut shader_accesses = false;
         if debug && available_layers.iter().any(|l| l.layer_name_as_c_str() == Ok(validation)) {
             layers.push(validation.as_ptr());
             // Synchronization validation (missing or insufficient barriers) is off in the layer by
@@ -134,11 +135,17 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             // 1.3.280 on Windows ignores VK_LAYER_ENABLES): ask for it in code, on top of the
             // layer's defaults. COMPUSHADY_SYNC_VALIDATION=0 leaves it off.
             let layer_ext = entry.enumerate_instance_extension_properties(Some(validation)).unwrap_or_default();
-            if std::env::var("COMPUSHADY_SYNC_VALIDATION").as_deref() != Ok("0")
-                && layer_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::validation_features::NAME))
-            {
+            let layer_has = |name: &CStr| layer_ext.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+            if std::env::var("COMPUSHADY_SYNC_VALIDATION").as_deref() != Ok("0") && layer_has(ash::ext::validation_features::NAME) {
                 extensions.push(ash::ext::validation_features::NAME.as_ptr());
                 sync_validation = true;
+                // Recent layers (1.4.x) skip the accesses shaders make through descriptors unless
+                // syncval_shader_accesses_heuristic is set, and compushady's barriers are mostly
+                // about those. Older layers check them anyway and ignore the setting.
+                if layer_has(ash::ext::layer_settings::NAME) {
+                    extensions.push(ash::ext::layer_settings::NAME.as_ptr());
+                    shader_accesses = true;
+                }
             }
         }
         let available_ext = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
@@ -192,6 +199,19 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
             .flags(flags);
         if sync_validation {
             info = info.push_next(&mut features);
+        }
+        let on: vk::Bool32 = vk::TRUE;
+        let settings = [vk::LayerSettingEXT {
+            p_layer_name: validation.as_ptr(),
+            p_setting_name: c"syncval_shader_accesses_heuristic".as_ptr(),
+            ty: vk::LayerSettingTypeEXT::BOOL32,
+            value_count: 1,
+            p_values: (&on as *const vk::Bool32).cast(),
+            ..Default::default()
+        }];
+        let mut layer_settings = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+        if shader_accesses {
+            info = info.push_next(&mut layer_settings);
         }
         let instance = entry.create_instance(&info, None).map_err(|e| format!("unable to create vulkan instance: {e}"))?;
         if debug && debug_utils {
