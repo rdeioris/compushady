@@ -545,8 +545,13 @@ _sig(
     "compushady_tlas_instances_write",
     [_vp, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), ctypes.POINTER(_u32), _usize],
 )
+_sig(
+    "compushady_tlas_instances_write_range",
+    [_vp, _u32, ctypes.POINTER(_vp), ctypes.POINTER(ctypes.c_float), ctypes.POINTER(_u32), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(_u32), ctypes.POINTER(_u32), _usize],
+)
 _sig("compushady_tlas_instances_free", [_vp], None)
 _sig("compushady_command_list_build_tlas_from", [_vp, _vp, _vp, _u32])
+_sig("compushady_command_list_write_tlas_transforms", [_vp, _vp, _vp, _u64, _u32, _u32])
 _sig("compushady_last_device_lost_report", [ctypes.POINTER(_DeviceLostReport)])
 _sig("compushady_set_breadcrumbs", [_u32], None)
 _sig("compushady_device_is_lost", [_vp], _u32)
@@ -1553,6 +1558,10 @@ class TlasInstances(_Handle):
         """Replace the instances: (blas, transform, id, mask, hit_group[, flags]) tuples."""
         _check(_lib.compushady_tlas_instances_write(self, *_instance_arrays(instances)))
 
+    def write_range(self, first, instances):
+        """Replace instances ``first..first + len(instances)`` and keep the others."""
+        _check(_lib.compushady_tlas_instances_write_range(self, first, *_instance_arrays(instances)))
+
 
 class RecordedList(_Labelled):
     """A list closed for reuse (``CommandList.finish``), submitted with ``Device.submit_recorded``."""
@@ -1742,6 +1751,11 @@ class CommandList(_Handle):
     def build_tlas_from(self, tlas, instances, mode=BUILD):
         """Build (or update) ``tlas`` from what the ``TlasInstances`` hold when the list is submitted."""
         _check(_lib.compushady_command_list_build_tlas_from(self, tlas, instances, mode))
+
+    def write_tlas_transforms(self, instances, src, offset, first, count):
+        """Copy ``count`` row-major 3x4 transforms (48 bytes each) from ``src`` at ``offset`` into
+        instances ``first..first + count`` when the GPU runs the list."""
+        _check(_lib.compushady_command_list_write_tlas_transforms(self, instances, src, offset, first, count))
 
     def finish(self):
         """Close a reusable list for reuse: returns a ``RecordedList``. The list cannot be used

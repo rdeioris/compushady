@@ -1353,9 +1353,10 @@ class TLAS(Resource):
 class TlasInstances:
     """Room for ``max_instances`` TLAS instances, read by ``CommandList.build_tlas_from`` when
     the list is submitted: write them between the submissions of a ``RecordedList`` to move a
-    scene. ``write`` raises ValueError while a submitted build that reads them runs. On Metal a
-    one-shot list encodes the build when it is recorded, so write the instances before
-    recording a one-shot list that reads them."""
+    scene. ``write`` raises ValueError while a submission that reads (a build) or writes them
+    (``CommandList.write_tlas_transforms``) runs. On Metal a one-shot list encodes the build
+    when it is recorded, so write the instances before recording a one-shot list that reads
+    them."""
 
     def __init__(self, max_instances, device=None):
         self.device = device if device else get_current_device()
@@ -1368,6 +1369,15 @@ class TlasInstances:
     def write(self, instances):
         """Replace the instances: a BLAS, or a list of BLAS / TLASInstance (as ``TLAS.build``)."""
         self.handle.write([(i.blas.handle, i.transform, i.id, i.mask, i.hit_group, i.flags) for i in TLAS._instances(instances)])
+
+    def write_range(self, first, instances):
+        """Replace instances ``first..first + len(instances)`` (as ``write`` takes them) and keep
+        the others: moving a few instances costs a few. ``first`` is at most the count written so
+        far (no holes) and the range fits ``max_instances``, else ValueError, as while a
+        submission that reads or writes the instances runs."""
+        if first < 0:
+            raise ValueError("write_range from instance {0}, which is negative".format(first))
+        self.handle.write_range(first, [(i.blas.handle, i.transform, i.id, i.mask, i.hit_group, i.flags) for i in TLAS._instances(instances)])
 
 
 class HitGroup:
@@ -1632,6 +1642,23 @@ class CommandList:
         ``TlasInstances``) holds when the list is submitted. A build always covers
         ``instances.max_instances`` entries; the unwritten ones are inactive."""
         self.handle.build_tlas_from(tlas.tlas, instances.handle, mode)
+
+    def write_tlas_transforms(self, instances, buffer, offset=0, first=0, count=None):
+        """When the GPU runs it, copy ``count`` transforms from ``buffer`` at ``offset`` into
+        instances ``first..first + count`` of ``instances`` (a ``TlasInstances``); ``None`` means
+        up to ``instances.max_instances``. Each transform is 12 float32 (48 bytes, tightly
+        packed): the row-major 3x4 of ``TLASInstance.transform``; the rest of each instance is
+        kept. Builds recorded after it (``build_tlas_from``), and later submissions, see the new
+        transforms, which stay until a later write; ``TlasInstances.write`` raises ValueError
+        while a submission holding it runs. The values are not checked. ValueError for a range
+        past ``buffer`` or ``max_instances``, an ``offset`` not a multiple of 4, or a READBACK
+        buffer; ``count=0`` records nothing."""
+        if count is None:
+            count = instances.max_instances - first
+        # ctypes would wrap a negative number to a huge unsigned one.
+        if offset < 0 or first < 0 or count < 0:
+            raise ValueError("write_tlas_transforms of {0} transforms from offset {1} into instance {2}: negative".format(count, offset, first))
+        self.handle.write_tlas_transforms(instances.handle, buffer.handle, offset, first, count)
 
     def barrier(self, *resources):
         """Make the next use of each resource wait for everything recorded before it."""

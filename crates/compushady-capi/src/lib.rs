@@ -1768,7 +1768,8 @@ pub unsafe extern "C" fn compushady_tlas_instances_max(instances: *const Compush
 /// Replace the instances with `count` new ones, as `compushady_command_list_build_tlas` takes
 /// them: `transforms` holds 12 floats (row-major 3x4) per instance; `masks`, `hit_groups` and
 /// `flags` (COMPUSHADY_INSTANCE_*) may be NULL (0xff, 0 and 0). `COMPUSHADY_ERROR_VALUE` with
-/// more than the maximum, or while a submitted build that reads them has not completed.
+/// more than the maximum, or while a submission that reads them (a build) or writes them
+/// (`compushady_command_list_write_tlas_transforms`) has not completed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_tlas_instances_write(
     instances: *const CompushadyTlasInstances,
@@ -1785,6 +1786,29 @@ pub unsafe extern "C" fn compushady_tlas_instances_write(
         let blases = unsafe { handles(blases, u32::try_from(count).map_err(|_| bad("too many instances"))?)? };
         let list = unsafe { tlas_instances(&blases, transforms, ids, masks, hit_groups, flags)? };
         i.0.write(&list).check()
+    })
+}
+
+/// As `compushady_tlas_instances_write`, into instances `first..first + count`, keeping the
+/// others. `COMPUSHADY_ERROR_VALUE` also when `first` is past the count written so far (no
+/// holes) or the range is past the maximum. `count` 0 changes nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_tlas_instances_write_range(
+    instances: *const CompushadyTlasInstances,
+    first: u32,
+    blases: *const *const CompushadyBlas,
+    transforms: *const f32,
+    ids: *const u32,
+    masks: *const u8,
+    hit_groups: *const u32,
+    flags: *const u32,
+    count: usize,
+) -> i32 {
+    guard(|| {
+        let i = unsafe { obj(instances)? };
+        let blases = unsafe { handles(blases, u32::try_from(count).map_err(|_| bad("too many instances"))?)? };
+        let list = unsafe { tlas_instances(&blases, transforms, ids, masks, hit_groups, flags)? };
+        i.0.write_range(first, &list).check()
     })
 }
 
@@ -3177,6 +3201,30 @@ pub unsafe extern "C" fn compushady_command_list_build_tlas_from(list: *mut Comp
     })
 }
 
+/// When the GPU runs it, copy `count` transforms from the buffer `src` at `offset` into
+/// instances `first..first + count` of `instances`: 12 floats (48 bytes, tightly packed, the
+/// row-major 3x4 of `compushady_tlas_instances_write`) each; the rest of each instance is kept.
+/// Builds recorded after it, and later submissions, see the new transforms; they stay until a
+/// later write. `compushady_tlas_instances_write` is refused while a submission holding it
+/// runs. The data is not checked. `COMPUSHADY_ERROR_VALUE` (the list stays usable) inside a
+/// render pass, for objects of another device, a source that is not a buffer or is a readback
+/// buffer, an `offset` not a multiple of 4, or a range past the end of `src` or past the
+/// maximum; `COMPUSHADY_ERROR_UNSUPPORTED` without ray tracing. `count` 0 records nothing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_write_tlas_transforms(
+    list: *mut CompushadyCommandList,
+    instances: *const CompushadyTlasInstances,
+    src: *const CompushadyResource,
+    offset: u64,
+    first: u32,
+    count: u32,
+) -> i32 {
+    guard(|| {
+        let (i, s) = unsafe { (obj(instances)?, obj(src)?) };
+        unsafe { with_list(list, |l| l.write_tlas_transforms(&i.0, &s.0, offset, first, count).check()) }
+    })
+}
+
 /// Make the next use of each of `count` resources wait for everything recorded before it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_command_list_barrier(list: *mut CompushadyCommandList, resources: *const *const CompushadyResource, count: usize) -> i32 {
@@ -4102,6 +4150,90 @@ void main()
                 let got: Vec<f32> = read_words(device, &out).into_iter().map(f32::from_bits).collect();
                 assert!((got[0] - (x - 0.5)).abs() < 1e-3 && got[1] == 5.0, "{:?}: box at {x}: {got:?}", device.backend());
             }
+            unsafe {
+                compushady_recorded_list_free(recorded);
+                compushady_tlas_instances_free(instances);
+                compushady_blas_free(blas);
+            }
+        }
+    }
+
+    /// Spec 2026-12-03-gpu-tlas-transforms §7 test 1 in C: a recorded list copies a transform
+    /// from a buffer that an Upload buffer refills between submissions, updates the TLAS and
+    /// casts a ray; the hit moves. Its refusals are COMPUSHADY_ERROR_VALUE and `count` 0
+    /// succeeds. Then `compushady_tlas_instances_write_range` appends and moves one instance and
+    /// keeps the GPU-written one.
+    #[test]
+    fn tlas_transforms_from_c() {
+        for d in reusable_devices() {
+            let device = &d.0;
+            if !device.capabilities().raytracing {
+                let mut instances = ptr::null_mut();
+                assert_eq!(unsafe { compushady_device_create_tlas_instances(&d, 2, &mut instances) }, COMPUSHADY_ERROR_UNSUPPORTED);
+                println!("skipped: {:?} has no ray tracing", device.backend());
+                continue;
+            }
+            let vertices = CompushadyResource(gpu_words_with(device, &unit_box(), 0));
+            let mut blas = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_blas_triangles(&d, &vertices, 0, 12, 36, ptr::null(), 0, &mut blas) }, COMPUSHADY_OK);
+            let tlas = CompushadyTlas(device.create_tlas_with(&cs::TlasDesc { max_instances: 2, flags: cs::AccelFlags { allow_update: true, ..Default::default() } }).unwrap());
+            let out = gpu_words(device, &[0; 2]);
+            let ray = CompushadyCompute(device.create_compute(&cs::shaders::hlsl(RAY_X, "main", "cs_6_5"), cs::ComputeDesc { srv: &[tlas.0.resource()], uav: &[&out], ..Default::default() }).unwrap());
+            let mut instances = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_tlas_instances(&d, 2, &mut instances) }, COMPUSHADY_OK);
+            let blases = [blas as *const CompushadyBlas; 1];
+            let moved = |x: f32| [1.0f32, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let hit = || -> Vec<f32> { read_words(device, &out).into_iter().map(f32::from_bits).collect() };
+            let one_shot = |record: &dyn Fn(*mut CompushadyCommandList)| {
+                let mut list = ptr::null_mut();
+                assert_eq!(unsafe { compushady_device_create_command_list(&d, &mut list) }, COMPUSHADY_OK);
+                record(list);
+                let mut fence = ptr::null_mut();
+                assert_eq!(unsafe { compushady_device_submit(&d, list, &mut fence) }, COMPUSHADY_OK);
+                unsafe { compushady_command_list_free(list) };
+                c_wait(fence);
+            };
+            assert_eq!(unsafe { compushady_tlas_instances_write(instances, blases.as_ptr(), moved(2.0).as_ptr(), [5u32].as_ptr(), ptr::null(), ptr::null(), ptr::null(), 1) }, COMPUSHADY_OK);
+            one_shot(&|list| assert_eq!(unsafe { compushady_command_list_build_tlas_from(list, &tlas, instances, COMPUSHADY_BUILD) }, COMPUSHADY_OK));
+            let upload = CompushadyResource(device.create_buffer(cs::BufferDesc { size: 48, heap_type: cs::HeapType::Upload, ..Default::default() }).unwrap());
+            let src = CompushadyResource(gpu_words(device, &[0; 12]));
+            let mut list = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_reusable_command_list(&d, &mut list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_copy(list, &upload, &src, ptr::null()) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, instances, &src, 2, 0, 1) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, instances, &src, 0, 0, 2) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, instances, &src, 0, 2, 1) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, instances, ptr::null(), 0, 0, 1) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, ptr::null(), &src, 0, 0, 1) }, COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, instances, &src, 0, 1, 0) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_write_tlas_transforms(list, instances, &src, 0, 0, 1) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_build_tlas_from(list, &tlas, instances, COMPUSHADY_UPDATE) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, &ray, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            let recorded = c_finish(list);
+            for x in [3.0f32, 7.0, 4.0] {
+                let bytes: Vec<u8> = moved(x).iter().flat_map(|f| f.to_le_bytes()).collect();
+                assert_eq!(unsafe { compushady_resource_upload(&upload, bytes.as_ptr(), bytes.len(), 0) }, COMPUSHADY_OK);
+                c_wait(c_submit_recorded(&d, recorded));
+                let got = hit();
+                assert!((got[0] - (x - 0.5)).abs() < 1e-3 && got[1] == 5.0, "{:?}: box copied to {x}: {got:?}", device.backend());
+            }
+            // write_range: no holes, then an appended nearer box, then that box moved past the
+            // GPU-written one (at x = 4), which is kept.
+            let build_and_trace = |list: *mut CompushadyCommandList| {
+                assert_eq!(unsafe { compushady_command_list_build_tlas_from(list, &tlas, instances, COMPUSHADY_BUILD) }, COMPUSHADY_OK);
+                assert_eq!(unsafe { compushady_command_list_dispatch(list, &ray, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            };
+            let write_range = |first: u32, x: f32| unsafe { compushady_tlas_instances_write_range(instances, first, blases.as_ptr(), moved(x).as_ptr(), [6u32].as_ptr(), ptr::null(), ptr::null(), ptr::null(), 1) };
+            assert_eq!(write_range(2, 2.0), COMPUSHADY_ERROR_VALUE);
+            assert_eq!(unsafe { compushady_tlas_instances_write_range(instances, 0, ptr::null(), ptr::null(), ptr::null(), ptr::null(), ptr::null(), ptr::null(), 0) }, COMPUSHADY_OK);
+            assert_eq!(write_range(1, 2.0), COMPUSHADY_OK);
+            one_shot(&build_and_trace);
+            let got = hit();
+            assert!((got[0] - 1.5).abs() < 1e-3 && got[1] == 6.0, "{:?}: appended box at 2: {got:?}", device.backend());
+            assert_eq!(write_range(1, 9.0), COMPUSHADY_OK);
+            one_shot(&build_and_trace);
+            let got = hit();
+            assert!((got[0] - 3.5).abs() < 1e-3 && got[1] == 5.0, "{:?}: the GPU-written box at 4: {got:?}", device.backend());
             unsafe {
                 compushady_recorded_list_free(recorded);
                 compushady_tlas_instances_free(instances);

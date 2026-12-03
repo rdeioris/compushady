@@ -1,6 +1,8 @@
 """Reusable command lists (spec docs/superpowers/specs/2026-12-02-reusable-command-lists-design.md
 §7, §8 test 14 for Python: tests 1, 2, 4 and 10), recorded once with
-``CommandList(reusable=True)`` and ``finish()``, then submitted many times."""
+``CommandList(reusable=True)`` and ``finish()``, then submitted many times. TLAS transforms
+written by the GPU (spec docs/superpowers/specs/2026-12-03-gpu-tlas-transforms-design.md §7
+test 11: tests 1 and 6's refusal) and ``TlasInstances.write_range``."""
 import asyncio
 import struct
 import unittest
@@ -297,3 +299,78 @@ class ReusableTlasTests(unittest.TestCase):
         fence.wait()
         self.assertHit(1.5, 1.0)
         self.instances.write([at(self.blas, 3.0, 1)])
+
+    def test_gpu_transform_moves_hit(self):
+        """GPU TLAS transforms, spec test 1: a recorded list copies a transform from a buffer
+        that an upload buffer refills between submissions, updates the TLAS and casts a ray."""
+        self.instances.write([at(self.blas, 2.0, 5)])
+        build = CommandList()
+        build.build_tlas_from(self.tlas, self.instances, BUILD)
+        build.submit().wait()
+        upload = Buffer(48, HEAP_UPLOAD)
+        src = Buffer(48)
+        cl = CommandList(reusable=True)
+        cl.copy(upload, src)
+        with self.assertRaises(ValueError):
+            cl.write_tlas_transforms(self.instances, src, offset=2, count=1)
+        with self.assertRaises(ValueError):
+            # count=None is max_instances (2): 96 bytes, past the 48 of src.
+            cl.write_tlas_transforms(self.instances, src)
+        with self.assertRaises(ValueError):
+            cl.write_tlas_transforms(self.instances, src, first=2, count=1)
+        with self.assertRaises(ValueError):
+            cl.write_tlas_transforms(self.instances, src, first=-1, count=1)
+        cl.write_tlas_transforms(self.instances, src, first=1, count=0)
+        cl.write_tlas_transforms(self.instances, src, count=1)
+        cl.build_tlas_from(self.tlas, self.instances, UPDATE)
+        cl.dispatch(self.ray, 1, 1, 1)
+        recorded = cl.finish()
+        for x in (3.0, 7.0, 4.0):
+            upload.upload(struct.pack("<12f", 1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0))
+            recorded.submit().wait()
+            self.assertHit(x - 0.5, 5.0)
+
+    def test_write_while_transform_write_in_flight_is_refused(self):
+        """GPU TLAS transforms, spec test 6: ``write`` and ``write_range`` raise ValueError while
+        a submission that only writes transforms runs; afterwards the written transform stays
+        until the CPU writes again."""
+        self.instances.write([at(self.blas, 2.0, 1)])
+        src = Buffer(96)
+        staging = Buffer(96, HEAP_UPLOAD)
+        staging.upload(struct.pack("<24f", *([0] * 12 + [1, 0, 0, 5.0, 0, 1, 0, 0, 0, 0, 1, 0])))
+        staging.copy_to(src)
+        long = Compute(hlsl.compile(LONG), uav=[gpu_u32([0] * 64 * 64)])
+        cl = CommandList(reusable=True)
+        cl.dispatch(long, 64, 1, 1)
+        cl.write_tlas_transforms(self.instances, src, offset=48, count=1)
+        only_writes = cl.finish()
+        fence = only_writes.submit()
+        with self.assertRaises(ValueError):
+            self.instances.write([at(self.blas, 3.0, 1)])
+        with self.assertRaises(ValueError):
+            self.instances.write_range(0, [at(self.blas, 3.0, 1)])
+        fence.wait()
+        trace = self.recorded_ray(BUILD)
+        trace.submit().wait()
+        self.assertHit(4.5, 1.0)
+        self.instances.write_range(0, [at(self.blas, 3.0, 1)])
+        trace.submit().wait()
+        self.assertHit(2.5, 1.0)
+
+    def test_write_range(self):
+        """``write_range`` appends and moves one instance and keeps the others; no holes."""
+        self.instances.write([at(self.blas, 4.0, 1)])
+        with self.assertRaises(ValueError):
+            self.instances.write_range(2, [at(self.blas, 2.0, 2)])
+        with self.assertRaises(ValueError):
+            self.instances.write_range(1, [at(self.blas, 2.0, 2)] * 2)
+        recorded = self.recorded_ray(BUILD)
+        self.instances.write_range(1, [at(self.blas, 2.0, 2)])
+        recorded.submit().wait()
+        self.assertHit(1.5, 2.0)
+        self.instances.write_range(1, [at(self.blas, 9.0, 2)])
+        recorded.submit().wait()
+        self.assertHit(3.5, 1.0)
+        self.instances.write_range(0, [])
+        recorded.submit().wait()
+        self.assertHit(3.5, 1.0)
