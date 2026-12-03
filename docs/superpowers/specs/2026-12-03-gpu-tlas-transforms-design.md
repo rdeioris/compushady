@@ -55,9 +55,24 @@ Checked when the command is recorded (`Error::Value`, the list poisoned like any
 
 ### 3.2 What changes for `TlasInstances`
 
-No new type or method. Two rules widen (§4.2):
-- what the instances hold is the last write in time, by the CPU (`write`) or by the GPU (`write_tlas_transforms`, at execution);
+No new type. Two rules widen (§4.2):
+- what the instances hold is the last write in time, by the CPU (`write`, `write_range`) or by the GPU (`write_tlas_transforms`, at execution);
 - `write` is refused while a submission that reads **or writes** the instances is in flight.
+
+One method is added, because a renderer measured `write` rewriting all its instances to move a few (0.03 ms to move 2 of 83):
+
+```rust
+impl TlasInstances {
+    /// Replace instances `first..first + instances.len()` and keep the others. `first` must be at
+    /// most the count written so far (no holes), and the range must fit `max_instances`; the
+    /// count becomes `max(count, first + instances.len())`.
+    pub fn write_range(&self, first: u32, instances: &[TlasInstance<'_>]) -> Result<()>;
+}
+```
+
+- The checks of `write` apply (device, flags, refused while a submission that reads or writes the instances is in flight), plus `first <= count` and `first + len <= max_instances` (`Error::Value`).
+- It is a CPU write: it bumps the write generation (Metal's one-shot rule, §4.2) and replaces the stored BLASes and flags of the range, which the update checks read.
+- The backend writes only the range's native descriptors (D3D12, Vulkan; Metal from Task 5 on). An empty slice succeeds and changes nothing.
 
 No new capability: `write_tlas_transforms` works wherever `create_tlas_instances` does (D3D12, Vulkan and Metal with ray tracing).
 
@@ -114,7 +129,7 @@ What it doesn't do:
 ### 4.5 Errors
 
 - **`write_tlas_transforms`:** `Error::Value` for the checks of §3.1; `Error::Unsupported` without ray tracing (and always on wgpu); `Error::DeviceLost` on a lost device.
-- **`TlasInstances::write`:** `Error::Value` while a submission that reads or writes the instances is in flight (§4.2).
+- **`TlasInstances::write` and `write_range`:** `Error::Value` while a submission that reads or writes the instances is in flight (§4.2). `write_range` also: `Error::Value` when `first` is past the written count or the range past `max_instances`.
 - **Submit:** no new error. A failed submit leaves the instances unchanged and unlocked.
 
 ## 5. Backends
@@ -130,10 +145,17 @@ What it doesn't do:
 ### 5.2 D3D12
 
 - **Today** the descriptors (`D3D12_RAYTRACING_INSTANCE_DESC`, 64 bytes, the 3×4 row-major transform in the first 48) are in an upload heap, which the GPU can't write.
-- **They move to a custom heap**: `CPUPageProperty` `WRITE_COMBINE`, `MemoryPoolPreference` `L0`, mapped for the object's life as today, created in `COMMON`. It is the same system memory as an upload heap, without the upload heap's fixed `GENERIC_READ` state. The plan's Task 1 checks it under the debug layer and GPU-based validation (Q4).
-- **Each native list tracks the descriptor buffers' states itself**, as the `dispatch_rays_indirect` patch chunks do. Every buffer decays to `COMMON` between segments, so each segment starts with every descriptor buffer in `COMMON`.
-  - **A transform write** transitions the buffer to `COPY_DEST`, records one `CopyBufferRegion` of 48 bytes per instance (to `64 * (first + i)`), then transitions it to `NON_PIXEL_SHADER_RESOURCE`.
-  - **A build from instances** transitions it from `COMMON` to `NON_PIXEL_SHADER_RESOURCE` when it isn't there already. Whether the explicit transition is needed (or implicit promotion is enough) is Task 1's finding.
+- **They move to a custom heap**: `CPUPageProperty` `WRITE_COMBINE`, `MemoryPoolPreference` `L0`, mapped for the object's life as today, created in `COMMON`. It is the same system memory as an upload heap, without the upload heap's fixed `GENERIC_READ` state.
+  - Task 1 checked it on the RTX 3070 under the debug layer and GPU-based validation: it is a clean copy destination and build input, and an 80-instance update from it takes the same GPU time as from the upload heap (12.50 µs against 12.50 µs). There is no staging fallback (Q4).
+  - The upload heap can't be a copy destination (the list's `Close` fails with `E_INVALIDARG`), which is why the heap must change.
+- **Each native list tracks the descriptor buffers' states itself**, as the `dispatch_rays_indirect` patch chunks do. Every buffer decays to `COMMON` between segments, so each segment starts with every descriptor buffer in `COMMON`. Per descriptor buffer and segment the state goes `COMMON` → (build) `NON_PIXEL_SHADER_RESOURCE` → (transform write) `COPY_DEST` → `NON_PIXEL_SHADER_RESOURCE`.
+  - **A build from instances** needs no transition: implicit promotion from `COMMON` is clean. The segment's state records the buffer as `NON_PIXEL_SHADER_RESOURCE` after it (the debug layer assumes that state from the first use on).
+  - **A transform write:**
+    - first in its segment (state `COMMON`): no barrier before the copies (implicit promotion to `COPY_DEST`, as the patch chunks do);
+    - after a build in the same segment: `NON_PIXEL_SHADER_RESOURCE → COPY_DEST`. Claiming `COMMON` as the "before" state is debug-layer error 527;
+    - then one `CopyBufferRegion` of 48 bytes per instance (to `64 * (first + i)`; 4-byte-aligned source offsets are fine);
+    - then `COPY_DEST → NON_PIXEL_SHADER_RESOURCE`, which is required: a build from a buffer left in `COPY_DEST` is a debug-layer error.
+  - **The decay between segments isn't checked by validation:** the debug layer and GPU-based validation don't check a buffer's "before" state at the start of a list (Task 1 claimed "no decay" in a second `ExecuteCommandLists` and got no message). It rests on the D3D12 rules (buffers decay to `COMMON` at the end of every `ExecuteCommandLists`), which compushady's segments and patch chunks already rely on. Resetting the states to `COMMON` at each segment boundary is the only correct choice.
 - **Two native copies** (reusable-lists §5.2): both replay the same commands into the same buffer; they never run at once (queue order, leading full barrier).
 
 ### 5.3 Vulkan
@@ -141,6 +163,10 @@ What it doesn't do:
 - `VkAccelerationStructureInstanceKHR` is 64 bytes with the 3×4 row-major transform in the first 48, in a host-visible buffer. It gains `TRANSFER_DST` usage.
 - A transform write is one `vkCmdCopyBuffer` with `count` regions of 48 bytes, to `64 * (first + i)`. It isn't a build, so the list flushes its pending merged builds first, as for any other command.
 - The fenced full barrier (`ALL_COMMANDS` to `ALL_COMMANDS`, memory reads and writes) orders the copies after earlier builds that read the buffer and before later builds. Synchronization validation must stay clean (Task 1, then every task's validation run).
+- **Confirmed by Task 1** on the RTX 3070 and the RX 6650 XT: correct results and no message. Without the barrier before the copy, or after it, synchronization validation reports `SYNC-HAZARD-WRITE-AFTER-READ` or `SYNC-HAZARD-READ-AFTER-WRITE` on Linux, so a test can catch a missing barrier there.
+- **Synchronization validation must be enabled explicitly:** `COMPUSHADY_TEST_DEBUG=1` alone doesn't turn it on.
+  - Linux (layer 1.4.341): `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT` (or `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1`), no code change. The Vulkan task's Linux validation run uses it.
+  - Windows (SDK layer 1.3.280): the variable has no effect, and even with `VkValidationFeaturesEXT` in code the layer doesn't track the instance reads of acceleration structure builds, so it misses these hazards. Windows can't check them.
 
 ### 5.4 Metal
 
@@ -149,8 +175,21 @@ What it doesn't do:
   - `Op::BuildTlasFrom` encodes a TLAS build from that buffer, with the written count and the BLAS table as they are when it is encoded. `encodes_at_record()` is `true`, so the core keeps pinning the generation and touching the BLASes for residency, as today.
   - The checks of `record_build_tlas` (Metal BLASes, hit group at most 255) move to `write`.
 - **A transform write** is a compute dispatch of an internal kernel, `cs_tlas_transforms`. Each thread reads 12 floats at `offset + 48 * i` of `src` and writes the four columns of descriptor `first + i`. The kernel is compiled once per device and cached, like the `dispatch_rays_indirect` patch kernel (`rays_patch`); `offset`, `first` and `count` go in with `setBytes`.
-- **Ordering:** the descriptor buffer is an ordinary hazard-tracked `MTLBuffer`, so Metal orders the compute encoder that writes it against the acceleration structure encoders that read it, in the same command buffer and across command buffers. `src` is handled like any buffer a compute dispatch reads (including the untracked-resource handling of placed resources). Task 1 checks this under `MTL_DEBUG_LAYER`.
-- **The descriptor's size** (68 bytes on the SDK compushady builds with; Task 1 records `size_of`) is the stride of the buffer and of the kernel.
+- **Ordering holds by construction:** the descriptor buffer is an ordinary hazard-tracked `MTLBuffer`, so Metal orders the compute encoder that writes it against the acceleration structure encoders that read it, in the same command buffer and across command buffers. `src` is handled like any buffer a compute dispatch reads: a placed (untracked) `src` makes the encoder wait for the device fence, or get a memory barrier when the compute encoder is reused, as compute dispatches do.
+  - **It can't be observed on the M2 Pro:** that GPU runs the encoders of a command buffer one after the other even with no dependency (Task 1: two independent compute encoders took twice as long as one), and Metal's validation doesn't report missing ordering. Task 1's negative controls (no fence, an untracked descriptor buffer) gave correct results 100 times out of 100. Neither the spike nor the tests can catch a mistake here; the Metal task documents this in the code.
+- **The descriptor** (`MTLAccelerationStructureUserIDInstanceDescriptor`) is 68 bytes, 4-byte aligned, measured by Task 1:
+
+  | Field | Offset |
+  |---|---|
+  | `transformationMatrix` (`MTLPackedFloat4x3`: four columns of three floats) | 0 |
+  | `options` | 48 |
+  | `mask` | 52 |
+  | `intersectionFunctionTableOffset` | 56 |
+  | `accelerationStructureIndex` | 60 |
+  | `userID` | 64 |
+
+  68 is the stride of the buffer and of the kernel. The MSL struct `{ packed_float3 columns[4]; uint options, mask, intersectionFunctionTableOffset, accelerationStructureIndex, userID; }` has the same layout.
+- **The kernel was verified** by Task 1: binding `src` at a 4-byte offset raises no validation message, refits read the GPU-written columns, and they equal the CPU conversion of `record_build_tlas` exactly.
 
 ### 5.5 wgpu
 
@@ -165,7 +204,14 @@ int32_t compushady_command_list_write_tlas_transforms(CompushadyCommandList* lis
                                                       const CompushadyResource* src, uint64_t offset, uint32_t first, uint32_t count);
 ```
 
-**Python:** `CommandList.write_tlas_transforms(instances, buffer, offset=0, first=0, count=None)`. `count=None` means `instances.max_instances - first`. It is recorded like `build_tlas_from`, and works on reusable lists.
+```c
+// As compushady_tlas_instances_write, into instances first..first + count.
+int32_t compushady_tlas_instances_write_range(const CompushadyTlasInstances* instances, uint32_t first,
+                                              const CompushadyBlas* const* blases, const float* transforms, const uint32_t* ids,
+                                              const uint8_t* masks, const uint32_t* hit_groups, const uint32_t* flags, size_t count);
+```
+
+**Python:** `CommandList.write_tlas_transforms(instances, buffer, offset=0, first=0, count=None)`. `count=None` means `instances.max_instances - first`. It is recorded like `build_tlas_from`, and works on reusable lists. `TlasInstances.write_range(first, instances)` mirrors the Rust method.
 
 **JS:** nothing. JS has no ray tracing.
 
@@ -187,6 +233,7 @@ A new `tests/tlas_transforms.rs`, on every backend with ray tracing and reusable
 9. **Existing `reusable_tlas` tests** pass unchanged on every backend, now over the custom heap (D3D12) and the persistent buffer (Metal).
 10. **Fake-backend unit tests** in `command_list.rs`: the command is fenced on a native-instances backend, the list's submissions begin with a full barrier, the log replays it, and the submission becomes the instances' last user.
 11. **Front ends:** C, test 1; Python, tests 1 and 6's refusal.
+12. **`write_range`:** on every backend with ray tracing, moving one of three instances with `write_range` moves only its hit; the others keep theirs. Its checks (`first` past the count, the range past `max_instances`, in flight) are fake-backend unit tests.
 
 **Measurement:** `examples/resubmit.rs` gains `--gpu-transforms` (2 of the 80 instances moved by a compute dispatch and `write_tlas_transforms`, no CPU `write`) and `--ticks K`. It reports CPU and GPU time per tick for K = 1, 4 and 16 on every backend. On D3D12 and Vulkan the CPU time per tick is expected to fall about as 1/K; Metal is expected not to. As in the reusable-lists plan, the numbers are reported, not tuned.
 
@@ -198,8 +245,8 @@ A new `tests/tlas_transforms.rs`, on every backend with ray tracing and reusable
   - **(d) a `TlasInstances::transforms()` buffer that shaders write directly**, copied at each build: one less command for the application, but the same full copy per build as (b), and one more resource per `TlasInstances`.
 - **Q2. Source layout.** Recommended: 48 bytes per transform, tightly packed, with `offset` a multiple of 4. No stride parameter: a compute pass can write the packed layout as easily as any other, and a stride can be added later without a break. The 4-byte rule is what Metal's kernel needs; D3D12 and Vulkan buffer copies need none.
 - **Q3. Hazards: fence the command, or track the descriptor buffer?** Recommended: **fence it** on D3D12 and Vulkan, like `build_tlas_from`, and make its submissions begin with a full barrier. The builds that read the instances are fenced anyway, because the tracker can't see the BLASes. Tracking the descriptor buffer as a resource would need D3D12 states the core doesn't model for an internal buffer, and would save at most one barrier per tick.
-- **Q4. D3D12 storage.** Recommended: a **custom heap** (`WRITE_COMBINE`, `L0`) for every `TlasInstances`, if Task 1 shows it is a valid copy destination and build input under the debug layer and GPU-based validation, and that builds from it cost the same GPU time as from the upload heap. Fallback: a default-heap descriptor buffer plus a persistent upload staging buffer. `write` then fills the staging buffer and marks it dirty, and the next submission that reads or writes the instances copies it in its prefix. That is more code, and it adds a copy to the first submission after each `write`.
-- **Q5. Metal: persistent descriptor buffer.** Recommended: yes (§5.4), so GPU writes persist as on D3D12 and Vulkan (§4.1). Rejected: keeping Metal's per-build buffer and applying a list's pending GPU writes to the next build in the same list. Transforms would then not persist across lists or submissions, and portable code would behave differently on Metal.
+- **Q4. D3D12 storage.** Resolved by Task 1: a **custom heap** (`WRITE_COMBINE`, `L0`, created in `COMMON`) for every `TlasInstances`. It is a valid copy destination and build input under the debug layer and GPU-based validation, and builds from it take the same GPU time as from the upload heap (§5.2). The staging fallback (a default-heap descriptor buffer plus a persistent upload staging buffer copied in a submission's prefix) is dropped.
+- **Q5. Metal: persistent descriptor buffer.** Recommended: yes (§5.4), so GPU writes persist as on D3D12 and Vulkan (§4.1). Rejected: keeping Metal's per-build buffer and applying a list's pending GPU writes to the next build in the same list. Transforms would then not persist across lists or submissions, and portable code would behave differently on Metal. Task 1 confirmed it: GPU writes into a persistent buffer persist, refits read them, and the CPU and GPU conversions agree.
 - **Q6. Writes past the written count.** Recommended: allowed, with no effect (§4.1), and no submit-time check. The count can change between recording and submission, a check would refuse lists that are valid for some counts, and on D3D12 and Vulkan those entries are inactive anyway.
 - **Q7. `write` while a transform-writing submission is in flight.** Recommended: refused, as for readers (§4.2). The alternative, letting the CPU write and the pending GPU write land on top, would make the result depend on timing.
 - **Q8. Validation of GPU data.** Recommended: none (§4.3), documented. A GPU-side check would cost a pass per build and could only report after the fact; the CPU `write` doesn't check transforms today either.
@@ -212,6 +259,6 @@ A new `tests/tlas_transforms.rs`, on every backend with ray tracing and reusable
   - `write`, `build_tlas_from` and `build_tlas` give the same results.
   - D3D12 `TlasInstances` move from an upload heap to a custom heap of the same memory (Q4). Metal's builds from instances read a persistent buffer instead of a fresh one (§5.4); the one-shot generation rule is unchanged.
   - The only new refusal, `write` while a transform-writing submission is in flight, needs the new command.
-- **Rust:** a new method on `CommandList`. `TlasInstancesImpl::encodes_at_record` and `Op::WriteTlasTransforms` are internal. No source break.
+- **Rust:** a new method on `CommandList` and one on `TlasInstances` (`write_range`). `TlasInstancesImpl::encodes_at_record`, `TlasInstancesImpl::write_range` and `Op::WriteTlasTransforms` are internal. No source break.
 - **The C API and Python only grow.** JS doesn't change.
 - **Departures** found while implementing go into a dated "Errata" section below, as for the earlier specs.

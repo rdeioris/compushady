@@ -34,8 +34,7 @@
     - (d) a `transforms()` buffer copied at each build.
 - **Q2. Source layout:** 48 bytes per transform, tightly packed, row-major as `TlasInstance::transform`; `offset % 4 == 0`; no stride.
 - **Q3. Hazards:** fenced on D3D12 and Vulkan (a full barrier before, states unknown after), and the list's submissions begin with a full barrier, as for builds from instances. The descriptor buffer is not tracked as a resource.
-- **Q4. D3D12 storage:** a custom heap (`WRITE_COMBINE`, `L0`) for every `TlasInstances`, subject to Task 1.
-  - **If Task 1 refutes it:** default-heap descriptors plus a persistent upload staging buffer, copied in the prefix of the first submission after each `write`. Task 3 then grows by that prefix copy; stop and report before writing it.
+- **Q4. D3D12 storage:** a custom heap (`WRITE_COMBINE`, `L0`, created in `COMMON`) for every `TlasInstances`. Task 1 confirmed it (spec §5.2): a clean copy destination and build input, and the same build time as the upload heap. The staging fallback is dropped.
 - **Q5. Metal:** a persistent descriptor buffer (spec §5.4), so GPU-written transforms persist as on D3D12 and Vulkan.
 - **Q6. Entries past the written count:** writes are allowed and have no effect. There is no submit-time check.
 - **Q7. `write` while a transform-writing submission is in flight:** refused (`Error::Value`).
@@ -49,6 +48,7 @@
   - timestamps in submission order.
 
   Metal's cost grows with K (log replay). Task 7 measures it.
+- **Q12. Writing a sub-range from the CPU:** a renderer measured `TlasInstances::write` at 0.03 ms to move 2 of 83 instances, because it rewrites all of them. It is cheap to add, so Task 2 adds `TlasInstances::write_range(first, instances)` (spec §3.2): the backends write only the range's descriptors (D3D12 and Vulkan in Task 2, Metal in Task 5), and C and Python get it in Task 6.
 
 ---
 
@@ -68,10 +68,11 @@
   - Exactly as in the timestamps plan's Global Constraints (`docs/superpowers/plans/2026-12-01-timestamps-debugging.md`) and the reusable-lists `constraints.md`, including its "Gate notes learned in Task 1".
   - Substitute this worktree, `X:/cs-tg-target`, `/var/tmp/roberto-br/compushady-tlasgpu` (Linux, `ssh roberto@192.168.173.111`) and `~/compushady-tlasgpu` (Mac, `ssh roberta@192.168.173.5`).
   - The machines: Windows RTX 3070 (D3D12, Vulkan, wgpu over both), Linux RX 6650 XT (RADV: Vulkan, wgpu), Mac M2 Pro (Metal, MoltenVK, wgpu).
-  - `$NEW` is `--test reusable_tlas` from Task 2 on, plus `--test tlas_transforms` from Task 3 on.
+  - `$NEW` is `--test reusable_tlas --test tlas_transforms` from Task 2 on (Task 2 creates `tlas_transforms` with the `write_range` test).
   - Before each GPU leg on a machine, also look for `cargo test` processes of other plans' worktrees and target dirs (`compushady-[a-z0-9-]+`, `cs-[a-z0-9]+-target`, other than this plan's), and wait for them: every 60 s, at most 30 minutes. Note any wait.
 - **Validation runs (every task from 2 on):**
   - Run `$NEW` with `COMPUSHADY_TEST_DEBUG=1` on Windows D3D12, Windows Vulkan and Linux Vulkan.
+  - On Linux add `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`: `COMPUSHADY_TEST_DEBUG=1` alone doesn't enable synchronization validation, so without it the `SYNC-HAZARD` grep checks nothing (Task 1). The Windows SDK's layer (1.3.280) doesn't see acceleration-structure-input hazards even when enabled.
   - Grep for `VUID`, `SYNC-HAZARD`, `D3D12 ERROR` and `D3D12 CORRUPTION`. `clean(&device)` fails tests on them.
   - Metal runs of `$NEW` add `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`.
 - **Baseline:** Task 1 records it at `c9f3c0b`. For reference, the combined gate at that commit (reusable command lists and 64-bit atomics, after the atomics rebase) was:
@@ -101,14 +102,14 @@
 | File | Responsibility |
 |---|---|
 | `crates/compushady/src/command_list.rs` | `write_tlas_transforms` and its checks. `build_tlas_from_now` asks `encodes_at_record()`. Fake-backend unit tests. |
-| `crates/compushady/src/accel.rs` | `Step::Write` (lock and last user); `last_reader` renamed `last_user`; `native_from` also set by native transform writes; doc comments (§4.2, §4.3). |
+| `crates/compushady/src/accel.rs` | `Step::Write` (lock and last user); `last_reader` renamed `last_user`; `native_from` also set by native transform writes; `TlasInstances::write_range`; doc comments (§4.2, §4.3). |
 | `crates/compushady/src/oplog.rs` | `LoggedOp::WriteTlasTransforms` and its replay. |
-| `crates/compushady/src/backend/mod.rs` | `Op::WriteTlasTransforms`; `TlasInstancesImpl::encodes_at_record`. |
+| `crates/compushady/src/backend/mod.rs` | `Op::WriteTlasTransforms`; `TlasInstancesImpl::encodes_at_record` and `write_range`. |
 | `crates/compushady/src/backend/d3d12/{raytracing,command_list}.rs` | Custom-heap descriptors; per-segment descriptor states; the copies and transitions. |
 | `crates/compushady/src/backend/vulkan/{raytracing,command_list}.rs` | `TRANSFER_DST` usage; the copy regions. |
 | `crates/compushady/src/backend/metal/{raytracing,command_list,mod}.rs` | `MetalTlasInstances`; `BuildTlasFrom`; the `cs_tlas_transforms` kernel and its cache. |
 | `crates/compushady/src/backend/wgpu/command_list.rs` | `Unsupported` for the new op. |
-| `crates/compushady/tests/tlas_transforms.rs` (new) | Integration tests (spec §7). |
+| `crates/compushady/tests/tlas_transforms.rs` (new in Task 2) | Integration tests (spec §7). |
 | `crates/compushady/examples/resubmit.rs` | `--gpu-transforms`, `--ticks K`. |
 | `crates/compushady-capi/src/lib.rs`, `python/compushady/{_native,__init__}.py`, `test/test_reusable.py` | C and Python (Task 6). |
 | `crates/compushady/README.md`, `README.md`, the spec | Docs and errata (Task 7). |
@@ -167,7 +168,7 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 
 ### Task 2: Core, on the fake backend
 
-**Files:** `command_list.rs`, `accel.rs`, `oplog.rs`, `backend/mod.rs`, and the four backends' `record` (the new op returns `Unsupported` everywhere for now).
+**Files:** `command_list.rs`, `accel.rs`, `oplog.rs`, `backend/mod.rs`, the four backends' `record` (the new op returns `Unsupported` everywhere for now), `write_range` in `backend/{d3d12,vulkan}/raytracing.rs`, and `tests/tlas_transforms.rs` (new, the `write_range` test only).
 
 - [ ] **Step 0:** compare a fresh W leg with Task 1's baseline. Nothing may differ.
 - [ ] **Step 1: Failing unit tests** in `command_list.rs`'s fake-backend module:
@@ -184,6 +185,7 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
   - `transform_write_is_logged`: a reusable list's log replays the op with the same arguments, and `finish`'s second copy (`wants_second_copy`) contains it.
   - `transform_write_makes_last_user`: after a submission that only writes transforms, `TlasInstances::write` is `Error::Value` until its fence completes. The fake fence is completed by hand.
   - `transform_write_tracks_source`: the source is a `CopySrc` read. A dispatch that writes it just before gets a transition barrier.
+  - `write_range_checks` (in `accel.rs` or `command_list.rs`, wherever the fake backend's `TlasInstances` is reachable): `first` past the written count and a range past `max_instances` are `Error::Value`; a range inside or extending the count replaces only those instances (the stored BLASes, flags and count that the update checks read) and bumps the generation; refused while a submission that reads or writes the instances is in flight; an empty slice succeeds and changes nothing.
 - [ ] **Step 2: Implement:**
   - `CommandList::write_tlas_transforms` and `write_tlas_transforms_now`, with spec §3.1's checks. Run the op through `run(&uses, fenced, ..)`, with `fenced = !native.encodes_at_record()`, and keep the native instances (`kept`, `keep`) as `build_tlas_from_now` does.
   - `AccelList`:
@@ -194,15 +196,25 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
   - `LoggedOp::WriteTlasTransforms { instances: TlasInstances, src: Resource, offset, first, count }`, replayed through the public method.
   - `Op::WriteTlasTransforms`, returning `Unsupported` on D3D12, Vulkan, Metal and wgpu.
   - The doc comment of `write_tlas_transforms` (spec §4.1–§4.3), and the widened rules in `TlasInstances`' doc and `write`'s doc.
-- [ ] **Step 3: Run** the unit tests, then the full gate with validation runs. Nothing changes on any backend. Commit (`Write TLAS transforms from a buffer`).
+  - `TlasInstances::write_range(first, instances)` (spec §3.2, Q12), sharing `write`'s checks. `TlasInstancesImpl::write_range(first, instances)` writes only the range's descriptors on D3D12 and Vulkan (the descriptor conversion is `write`'s). Metal has no native instances until Task 5 (the core's stored instances are all it needs).
+  - `tests/tlas_transforms.rs` with spec §7 test 12 (`write_range_moves_one`): three instances with ids 10, 11 and 12 on three rays; `write_range(1, [id 11 moved])`; only id 11's hit moves. It runs on every backend with ray tracing (Metal included: its builds read the core's stored instances).
+- [ ] **Step 3: Run** the unit tests, then the full gate with validation runs. Nothing else changes on any backend: the counts are Task 1's plus the new tests. Commit (`Write TLAS transforms from a buffer`).
 
 ---
 
 ### Task 3: D3D12
 
-**Files:** `backend/d3d12/raytracing.rs`, `backend/d3d12/command_list.rs`, `tests/tlas_transforms.rs` (new).
+**Files:** `backend/d3d12/raytracing.rs`, `backend/d3d12/command_list.rs`, `tests/tlas_transforms.rs`.
 
-- [ ] **Step 1: Failing integration tests** (spec §7 tests 1–8). Copy `tlas_devices()`, `unit_box()`, `box_blas()`, `at()`, `scene()`, `hit()` and `RAY_X` from `tests/reusable_tlas.rs`, and `devices()`/`clean()` from `tests/debug_common`. Skips print `println!("skipped: …")`.
+- [ ] **Step 0: Measure two costs a renderer reported on `main`,** before changing anything (spec §5.2 changes what they rest on). Use `examples/resubmit.rs` (or a small variant in your scratch area, never committed) on the RTX 3070, non-debug, `--spin`, with the GPU check:
+  - **(a) GPU time of a TLAS update in a recorded list.** On D3D12 an `Update` built from `TlasInstances` inside a recorded list takes about 0.088 ms of GPU, against about 0.02 ms in a one-shot list (or on Vulkan). Reproduce it with timestamps around the update alone, both ways, and find why. Candidates, each to confirm or rule out with a measurement:
+    - the build inputs in the upload heap read across PCIe (a one-shot `build_tlas` reads instances the backend uploads elsewhere);
+    - the full-barrier prefix of each submission, or the fenced build's full barrier, draining the GPU just before the update;
+    - a missed `ALLOW_UPDATE`/`PERFORM_UPDATE` path (the update runs as a full build: compare with a `Build` of the same instances);
+    - the second native copy (reusable-lists §5.2): is the time the same on both copies?
+  - **(b) CPU cost of `submit_recorded`:** about 0.22 ms when the list contains a build, against about 0.16 ms for a one-shot submit. Likely the full-barrier prefix list recorded and closed per submission (`segment_prefixes`, `submit_segments`). Time the submit's parts (checks, prefix recording, `ExecuteCommandLists`, signal).
+  - Write the numbers and the causes found into the report. The custom heap (Step 2) may or may not fix (a): measure again after Step 3, and say for each of (a) and (b) whether this plan's changes help, hurt or leave it. Fixing a cause outside this plan's changes (for example caching the prefix list) is not in scope: report it, with the measurement, as a follow-up.
+- [ ] **Step 1: Failing integration tests** (spec §7 tests 1–8), in `tests/tlas_transforms.rs`. Copy `tlas_devices()`, `unit_box()`, `box_blas()`, `at()`, `scene()`, `hit()` and `RAY_X` from `tests/reusable_tlas.rs`, and `devices()`/`clean()` from `tests/debug_common`. Skips print `println!("skipped: …")`.
   - `gpu_transform_moves_hit` (test 1): an upload buffer copied into a default buffer holds `x = 3`, then `x = 7`, between submits. The hits are at 2.5 and 6.5.
   - `gpu_and_cpu_layouts_agree` (test 2): rotate 90° about z, scale (2, 1, 0.5), translate (4, 1, 0). Five rays (in a buffer of origins) give equal hit distances and ids for the CPU-written and the GPU-written instances.
   - `partial_range` (test 3): three instances with ids 10, 11 and 12 on three rays. `first = 1, count = 1` moves only id 11.
@@ -212,20 +224,20 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
   - `one_shot_transform_write` (test 7).
   - `transform_write_errors` (test 8), the device-level subset of Task 2's unit checks.
 - [ ] **Step 2: Custom heap.**
-  - `D3d12TlasInstances::new` creates its buffer in a custom heap (`WRITE_COMBINE`, `L0`, `COMMON`), as Task 1 found valid.
+  - `D3d12TlasInstances::new` creates its buffer in a custom heap (`WRITE_COMBINE`, `L0`, `COMMON`), as Task 1 found valid (spec §5.2).
   - Write a small `custom_buffer` helper next to `raytracing::buffer`. Find it by symbol; don't change `buffer`'s other callers.
 - [ ] **Step 3: States and copies.**
-  - In `D3d12CommandList`, a map from descriptor buffer to its state in the current segment, reset at segment boundaries next to `patch_indirect`.
-  - `Op::BuildTlasFrom` transitions to `NON_PIXEL_SHADER_RESOURCE` when needed (per Task 1).
+  - In `D3d12CommandList`, a map from descriptor buffer to its state in the current segment (`COMMON`, `NON_PIXEL_SHADER_RESOURCE`, `COPY_DEST`), reset to `COMMON` at segment boundaries next to `patch_indirect`. Validation can't check this reset (spec §5.2): it rests on the D3D12 decay rules.
+  - `Op::BuildTlasFrom` records no transition: implicit promotion from `COMMON` is clean. It sets the state to `NON_PIXEL_SHADER_RESOURCE` (a later barrier claiming `COMMON` is error 527).
   - `Op::WriteTlasTransforms`:
     1. resets `bound` as builds do;
-    2. transitions to `COPY_DEST`;
+    2. from `NON_PIXEL_SHADER_RESOURCE`, transitions to `COPY_DEST`; from `COMMON` (first use in the segment), nothing (implicit promotion);
     3. records `count` `CopyBufferRegion`s of 48 bytes to `64 * (first + i)` from `offset + 48 * i`;
-    4. transitions to `NON_PIXEL_SHADER_RESOURCE`.
+    4. transitions `COPY_DEST → NON_PIXEL_SHADER_RESOURCE` (required).
   - The source buffer's state is the core's (`CopySrc`).
 - [ ] **Step 4: Run** `tlas_transforms` and `reusable_tlas` on D3D12:
   - with `COMPUSHADY_TEST_DEBUG=1`;
-  - once with GPU-based validation if `debug_common` can turn it on (otherwise note it).
+  - once with GPU-based validation: `COMPUSHADY_TEST_DEBUG=1 COMPUSHADY_SYNC_VALIDATION=1` turns it on (the D3D12 backend reads the variable at discovery; no `debug_common` change).
 
   Then the full gate. Until Tasks 4 and 5, Vulkan and Metal still return `Unsupported` for the op: the tests treat exactly that error as a skip, through one helper (`transforms_supported(&device)`, printing "skipped: …"), so every commit's gate passes. Tasks 4 and 5 remove their backend from that helper, and their reports show the tests running, not skipping. Commit (`TLAS transforms from the GPU on D3D12`).
 
@@ -237,7 +249,7 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 
 - [ ] **Step 1:** `VulkanTlasInstances::new` adds `TRANSFER_DST` to its usage.
 - [ ] **Step 2:** `Op::WriteTlasTransforms` (after the generic `flush_builds`): one `cmd_copy_buffer` with `count` `vk::BufferCopy` regions to `64 * (first + i)`. Take Vulkan out of `transforms_supported`'s skip.
-- [ ] **Step 3: Run** `tlas_transforms` and `reusable_tlas` with `COMPUSHADY_TEST_DEBUG=1` on Windows and Linux Vulkan, with synchronization validation (as the reusable-lists Task 1 spike enabled it). Grep for `SYNC-HAZARD` in particular. MoltenVK skips (no ray tracing). Then the full gate. Commit (`TLAS transforms from the GPU on Vulkan`).
+- [ ] **Step 3: Run** `tlas_transforms` and `reusable_tlas` with `COMPUSHADY_TEST_DEBUG=1` on Windows and Linux Vulkan. On Linux add `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`, which turns synchronization validation on (Task 1: `COMPUSHADY_TEST_DEBUG=1` alone doesn't), and grep for `SYNC-HAZARD` in particular. Note in the report that Windows can't check these hazards (the SDK's layer 1.3.280 doesn't track acceleration-structure inputs). MoltenVK skips (no ray tracing). Then the full gate. Commit (`TLAS transforms from the GPU on Vulkan`).
 
 ---
 
@@ -246,7 +258,8 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 **Files:** `backend/metal/raytracing.rs`, `backend/metal/command_list.rs`, `backend/metal/mod.rs`; `command_list.rs` (drop the `inner: None` case).
 
 - [ ] **Step 1: `MetalTlasInstances`.**
-  - A shared buffer of `max` UserID descriptors (stride per Task 1).
+  - A shared buffer of `max` UserID descriptors, 68 bytes each (spec §5.4: transform 0–47 as four packed columns, `options` 48, `mask` 52, `intersectionFunctionTableOffset` 56, `accelerationStructureIndex` 60, `userID` 64).
+  - `write_range` converts and writes only the range's descriptors, and grows the BLAS table as needed.
   - The BLAS table: `Vec<Arc<dyn ResourceImpl>>` and the `Accel` list.
   - `write` converts as `record_build_tlas` does, and refuses hit groups over 255.
   - `encodes_at_record()` is `true`.
@@ -256,7 +269,9 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
   - Remove the `inner: None` branch.
 - [ ] **Step 3: The kernel.**
   - `Gpu::tlas_transforms()` compiles and caches `cs_tlas_transforms`, after `rays_patch`.
-  - `Op::WriteTlasTransforms` opens a compute encoder (with the untracked-source handling `Op::Copy`'s blit uses, and whatever Task 1 Step 4 found placed sources need), binds the source at `offset` and the descriptor buffer, `setBytes` `{first, count}`, and dispatches `ceil(count / 64)` groups of 64.
+  - Start from Task 1's verified draft kernel (task-1-report §3.3).
+  - `Op::WriteTlasTransforms` opens a compute encoder the way compute dispatches do (`encoder_for(Kind::Compute, touches)` with `is_untracked(src)`: a placed source waits for the device fence, or gets a memory barrier when the encoder is reused), binds the source at `offset` and the descriptor buffer (hazard-tracked), `setBytes` `{first, count}`, and dispatches `ceil(count / 64)` groups of 64.
+  - Ordering holds by construction and can't be observed on the M2 Pro, which runs a command buffer's encoders one after the other (spec §5.4). Say so in a comment at the op and in the report.
 - [ ] **Step 4: Take Metal out of `transforms_supported`'s skip. Run** `tlas_transforms` and `reusable_tlas` on Metal with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. `metal_one_shot_generation` must pass unchanged. Then the full gate. Commit (`TLAS transforms from the GPU on Metal`).
 
 ---
@@ -265,9 +280,11 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 
 - [ ] **Step 1: C.**
   - `compushady_command_list_write_tlas_transforms(list, instances, src, offset, first, count)`, next to `compushady_command_list_build_tlas_from` and in its style (`guard`, `obj`).
+  - `compushady_tlas_instances_write_range(instances, first, blases, transforms, ids, masks, hit_groups, flags, count)`, next to `compushady_tlas_instances_write` (spec §6).
   - A capi test runs spec §7 test 1 where the device has ray tracing and reusable lists, and otherwise checks the `COMPUSHADY_ERROR_UNSUPPORTED` path.
 - [ ] **Step 2: Python.**
   - The `_sig` in `_native.py`, a `_native` method, and `CommandList.write_tlas_transforms(instances, buffer, offset=0, first=0, count=None)` in `__init__.py`. `None` means `instances.max_instances - first`.
+  - `TlasInstances.write_range(first, instances)`, as `write`.
   - In `test/test_reusable.py`, test 1 and the in-flight refusal of test 6, skipping without ray tracing.
 - [ ] **Step 3:** the full gate. Commit (`TLAS transforms from the GPU in C and Python`).
 
@@ -300,7 +317,7 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 | Spec | Tasks |
 |---|---|
 | §3.1 the command and its checks | 2 (core, unit tests), 3 (integration test 8) |
-| §3.2 `TlasInstances` rules | 2 |
+| §3.2 `TlasInstances` rules, `write_range` | 2 (core, D3D12, Vulkan, test 12), 5 (Metal), 6 (C, Python) |
 | §4.1 execution, order, hazards, persistence | 2 (fencing), 3–5 (tests 1–7) |
 | §4.2 CPU and GPU writes | 2 (last user), 3 (test 6) |
 | §4.3 checks, no data validation | 2 (docs), 7 (README) |
@@ -316,7 +333,8 @@ Task order: 1 (baseline and spikes, no commits), 2 (core on the fake, every back
 | §7 test 10 | 2 |
 | §7 test 11 | 6 |
 | §7 measurement | 7 |
-| §8 open questions | 1 (Q4, Q5), this plan's rulings |
+| §7 test 12 | 2 |
+| §8 open questions | 1 (Q4, Q5: resolved), this plan's rulings |
 | §9 compatibility | Global Constraints; every gate (`reusable_tlas` unchanged) |
 
 ## Self-review notes
