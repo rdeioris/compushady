@@ -387,11 +387,11 @@ fn instance(blas: &crate::Blas) -> TlasInstance<'_> {
     TlasInstance::new(blas, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], 0)
 }
 
-/// TLAS instances are not a resource the tracker knows (spec §12, Task 11): a list that writes
-/// transforms into them or builds from them waits for their last user on another queue, also
-/// where the backend encodes builds when recorded (Metal: nothing else orders them), and needs no
-/// wait once that user is done. Where builds read them at execution the lists are fenced and wait
-/// for every queue anyway.
+/// A list that writes transforms into TLAS instances or builds from them waits for their last
+/// user on another queue, and needs no wait once that user is done. Where the backend encodes
+/// builds when recorded (Metal) the core waits for the instances' last user (spec §12, Task 11);
+/// where builds read them at execution the instances' buffer is a tracked resource (spec
+/// 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not fenced").
 #[test]
 fn tlas_instances_wait_for_their_last_user() {
     for at_record in [true, false] {
@@ -415,16 +415,84 @@ fn tlas_instances_wait_for_their_last_user() {
         let built = last_value(&log);
         write(QueueKind::Main);
         assert!(last_waits(&log).contains(&built), "at record {at_record}: the write waits for the build that read them: {:?}", last_waits(&log));
-        if at_record {
-            // A write on the same queue needs no wait; neither does one after the user is done.
-            write(QueueKind::Main);
-            assert_eq!(last_waits(&log), []);
-            write(QueueKind::Main).wait().unwrap();
-            built_fence.wait().unwrap();
-            write(QueueKind::Compute);
-            assert_eq!(last_waits(&log), []);
-        }
+        // A write on the same queue needs no wait; neither does one after the user is done.
+        write(QueueKind::Main);
+        assert_eq!(last_waits(&log), [], "at record {at_record}");
+        write(QueueKind::Main).wait().unwrap();
+        built_fence.wait().unwrap();
+        write(QueueKind::Compute);
+        assert_eq!(last_waits(&log), [], "at record {at_record}");
     }
+}
+
+/// Spec 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not fenced": builds from instances read
+/// at execution and transform writes are ordinary uses. Their lists wait for nothing on another
+/// queue that they don't use, and do wait for a BLAS the build reads, or a transform source,
+/// written there. The lists begin with no full barrier.
+#[test]
+fn builds_from_instances_wait_only_for_what_they_use() {
+    let (device, log) = fake_queues(2);
+    let (vertices, src, a, b) = (buffer(&device), buffer(&device), buffer(&device), buffer(&device));
+    let (blas, tlas) = blas_and_tlas(&device, &vertices);
+    let instances = device.create_tlas_instances(1).unwrap();
+    instances.write(&[instance(&blas)]).unwrap();
+    let full = |log: &Arc<Mutex<Log>>| log.lock().unwrap().submitted.last().unwrap().full;
+    // Unrelated work on the compute queue: not waited for.
+    submit_copy(&device, QueueKind::Compute, &a, &b);
+    let mut list = device.create_command_list().unwrap();
+    list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+    list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+    device.submit(list).unwrap();
+    assert_eq!(last_waits(&log), []);
+    assert!(!full(&log));
+    // A BLAS refit on the compute queue: the next build from instances referencing it waits.
+    let mut refit = device.create_command_list_for(QueueKind::Compute).unwrap();
+    refit.build_blas(&blas, &tri(&vertices), BuildMode::Update).unwrap();
+    device.submit(refit).unwrap();
+    let refitted = last_value(&log);
+    let mut list = device.create_command_list().unwrap();
+    list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+    device.submit(list).unwrap();
+    assert_eq!(last_waits(&log), [refitted]);
+    assert!(!full(&log));
+    // A transform source written on the compute queue: waited for.
+    submit_copy(&device, QueueKind::Compute, &a, &src);
+    let copied = last_value(&log);
+    let mut list = device.create_command_list().unwrap();
+    list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+    device.submit(list).unwrap();
+    assert_eq!(last_waits(&log), [copied]);
+    // The instances written on main, built from on the compute queue: the build waits.
+    let written = last_value(&log);
+    let mut build = device.create_command_list_for(QueueKind::Compute).unwrap();
+    build.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+    device.submit(build).unwrap();
+    assert_eq!(last_waits(&log), [written]);
+}
+
+/// Errata "Tracked, not fenced": a recorded build from instances reads the BLASes the instances
+/// reference at each submit. One written into them since the recording, and refit on another
+/// queue, is waited for.
+#[test]
+fn recorded_builds_from_instances_wait_for_blases_written_since() {
+    let (device, log) = fake_queues(2);
+    let vertices = buffer(&device);
+    let (old, tlas) = blas_and_tlas(&device, &vertices);
+    let (new, _) = blas_and_tlas(&device, &vertices);
+    let instances = device.create_tlas_instances(1).unwrap();
+    instances.write(&[instance(&old)]).unwrap();
+    let mut list = device.create_reusable_command_list().unwrap();
+    list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+    let recorded = list.finish().unwrap();
+    device.submit_recorded(&recorded).unwrap().wait().unwrap();
+    assert_eq!(last_waits(&log), []);
+    instances.write(&[instance(&new)]).unwrap();
+    let mut refit = device.create_command_list_for(QueueKind::Compute).unwrap();
+    refit.build_blas(&new, &tri(&vertices), BuildMode::Update).unwrap();
+    device.submit(refit).unwrap();
+    let refitted = last_value(&log);
+    device.submit_recorded(&recorded).unwrap();
+    assert_eq!(last_waits(&log), [refitted]);
 }
 
 /// A list tracing through `tlas` with a ray query dispatch (the TLAS bound as an SRV).

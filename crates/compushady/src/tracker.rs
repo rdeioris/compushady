@@ -509,6 +509,11 @@ impl ListTracker {
         full
     }
 
+    /// The list uses `key` (some subresource of it).
+    pub fn uses(&self, key: ResourceKey) -> bool {
+        self.last.contains_key(&key)
+    }
+
     /// Operations recorded so far.
     pub fn ops(&self) -> u64 {
         self.ops

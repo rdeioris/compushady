@@ -318,7 +318,22 @@ impl Device {
         // Locks the TLAS instances the list reads until the backend has the fence.
         let accel = parts.accel.check_submit()?;
         // BLASes read through a TLAS another submission rebuilt since recording (spec §4.5).
-        let (extra, extra_resources) = parts.accel.stale_reads(&state)?;
+        let (mut extra, mut extra_resources) = parts.accel.stale_reads(&state)?;
+        // BLASes builds from instances read at execution reference now, but were not recorded
+        // as reading (spec 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not fenced"): an
+        // extra read at the list's start, or a full barrier first where the list uses them
+        // otherwise (its barriers for them were recorded without that read).
+        let mut unseen_full = false;
+        for (key, blas) in &accel.unseen {
+            if parts.tracker.uses(*key) {
+                unseen_full = true;
+            } else if let Some(e) = extra.iter_mut().find(|e| e.0 == *key) {
+                e.3.stages = e.3.stages.union(crate::accel::UNSEEN_BLAS_STAGES);
+            } else {
+                extra.push((*key, Sub::Whole, 1, State::new(Access::AccelRead, crate::accel::UNSEEN_BLAS_STAGES)));
+                extra_resources.insert(*key, blas.clone());
+            }
+        }
         let fix = {
             let receiver = list.as_deref().and_then(|l| l.as_any()).or_else(|| body.and_then(|b| b.as_any()));
             let mut oracle = Oracle { device: self, list: receiver, resources: &parts.resources, extra: &extra_resources, queue, done: [None; crate::stamps::QUEUES] };
@@ -339,9 +354,7 @@ impl Device {
                 None => waits.push((q, v)),
             }
         }
-        // A build from instances read at execution reads BLASes the tracker does not see (built
-        // by earlier submissions): a full barrier orders their builds first.
-        let full = fix.full || parts.accel.reads_instances();
+        let full = fix.full || unseen_full;
         // Only a failure goes through the lost state: a fence the backend returned keeps what its
         // work uses, and a later wait reports a loss.
         let fence = match backend(list, &resolved, full, &waits) {
@@ -1836,6 +1849,13 @@ impl CommandList {
         if mode == BuildMode::Update {
             self.accel.check_update(&blas.state, &built, None)?;
         }
+        if self.accel.order_after_from(resource_key(&blas.inner)) {
+            // A build from instances earlier in the list may read this BLAS without having been
+            // recorded as reading it: a read first orders this write after it.
+            let mut read = Vec::new();
+            self.touch(&mut read, &blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
+            self.run_with(&read, false, |_| Ok(()))?;
+        }
         let mut uses = Vec::new();
         // An update reads the BLAS too (in place, spec §3.4): the write covers it.
         self.touch(&mut uses, &blas.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
@@ -1889,7 +1909,7 @@ impl CommandList {
             self.accel.require_built(&i.blas.state);
         }
         self.accel.record(&tlas.state, built);
-        self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(crate::accel::blas_set(instances.iter().map(|i| &i.blas.inner))));
+        self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(crate::accel::blas_set(instances.iter().map(|i| &i.blas.inner))), false);
         Ok(())
     }
 
@@ -1900,14 +1920,16 @@ impl CommandList {
     /// the BLASes, instance flags and count of the build it refits, and refit a build from
     /// instances: all checked at submit, where a failure is `Error::Value` naming the TLAS.
     ///
-    /// D3D12 and Vulkan read the instances when the GPU runs the build; such a build is fenced
-    /// like a heap operation (a full barrier before it, the list's states unknown after it), and
-    /// its submissions begin with a full barrier. Metal encodes the build now, with the count and
-    /// BLASes written so far, and reads the transforms when the GPU runs it: a one-shot list is
-    /// refused at submit if the instances were written by the CPU since (see [`TlasInstances`]).
-    /// Main and compute lists record it; its submissions wait on the GPU for the last submission
-    /// on another queue that read or wrote the same instances (as
-    /// [`write_tlas_transforms`](Self::write_tlas_transforms)).
+    /// D3D12 and Vulkan read the instances when the GPU runs the build. The build is tracked like
+    /// any other operation: it reads the instances' buffer and the BLASes they reference (those
+    /// written when it is recorded, and those the list built before it), and writes the TLAS.
+    /// A BLAS the instances reference only at submit (a `write` in between) is read from the
+    /// list's start: a fix-up and a wait for its last build, or a full barrier first where the
+    /// list uses it otherwise. Metal encodes the build now, with the count and BLASes written so
+    /// far, and reads the transforms when the GPU runs it: a one-shot list is refused at submit
+    /// if the instances were written by the CPU since (see [`TlasInstances`]). Main and compute
+    /// lists record it; its submissions wait on the GPU for another queue's work on what it
+    /// reads (the instances, their BLASes) and writes (the TLAS).
     pub fn build_tlas_from(&mut self, tlas: &Tlas, instances: &TlasInstances, mode: BuildMode) -> Result<()> {
         let result = self.build_tlas_from_now(tlas, instances, mode);
         self.logged(result, || LoggedOp::BuildTlasFrom { tlas: tlas.clone(), instances: instances.clone(), mode })
@@ -1947,14 +1969,28 @@ impl CommandList {
             self.run(&uses, false, op)?;
             drop(w);
             self.keep_instances(native);
-            self.accel.record_from(tlas, instances, mode, Some((generation, built)));
-            self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(blases));
+            self.accel.record_from(tlas, instances, mode, Some((generation, built)), None);
+            self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(blases), false);
         } else {
-            // The BLASes are known at submit only: fenced, as a heap operation is.
-            self.run(&uses, true, op)?;
+            // Read at execution (spec 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not
+            // fenced"): the instances' buffer, and the BLASes the instances reference now and
+            // those this list built before (the instances may be written to reference them by the
+            // submit). Others they reference at submit are read from the list's start (see
+            // `Device::submit_parts`).
+            self.touch(&mut uses, &instances.shared.buffer, Access::ShaderRead, Stages::ACCEL_BUILD);
+            let (generation, mut blases) = {
+                let w = instances.shared.lock();
+                (w.generation, w.instances.iter().map(|i| i.blas.inner.clone()).collect::<Vec<_>>())
+            };
+            blases.extend(self.accel.blases_written().filter_map(|k| self.resources.get(&k).cloned()));
+            let blases = crate::accel::blas_set(blases.iter());
+            // Unique (`blas_set`): pushed directly, as `blas_uses` does.
+            self.blas_uses(&mut uses, Some(&blases), Stages::ACCEL_BUILD);
+            let seen = blases.iter().map(|(k, _)| *k).collect();
+            self.run(&uses, false, op)?;
             self.keep_instances(native);
-            self.accel.record_from(tlas, instances, mode, None);
-            self.accel.built_tlas(resource_key(&tlas.resource.inner), None);
+            self.accel.record_from(tlas, instances, mode, None, Some((generation, seen)));
+            self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(blases), true);
         }
         Ok(())
     }
@@ -1981,19 +2017,19 @@ impl CommandList {
     ///   [`TlasInstances::write`]. Writes to entries at or past the written count are allowed and
     ///   have no effect (those entries are inactive).
     /// - **Hazards:** `src` is tracked as read by a copy, so a dispatch that writes it before
-    ///   gets the usual barrier. On D3D12 and Vulkan the command is fenced, as a build from
-    ///   instances is: a full barrier before it, the list's states unknown after it, and its
-    ///   submissions begin with a full barrier. On Metal it is a compute dispatch that converts
-    ///   the transforms to column-major, and Metal orders it against the builds (the instances'
-    ///   buffer is hazard-tracked).
+    ///   gets the usual barrier. On D3D12 and Vulkan the instances' buffer is tracked too: the
+    ///   write writes it and builds from the instances read it, so the usual barriers order them
+    ///   (in the list, and against other submissions and queues). On Metal it is a compute
+    ///   dispatch that converts the transforms to column-major, and Metal orders it against the
+    ///   builds (the instances' buffer is hazard-tracked).
     /// - **The CPU:** [`TlasInstances::write`] is refused while a submission holding this
     ///   command is in flight.
     /// - **No checks on the data:** NaN, infinities or degenerate matrices reach the native build
     ///   as written, and its result is then undefined.
     /// - **Queues:** main and compute lists record it; a copy list refuses it (on D3D12 the
     ///   instances leave the copy in a state copy lists can't use, and on Metal it is a compute
-    ///   dispatch). A list that writes transforms into instances, or builds from them, waits on
-    ///   the GPU for the last submission on another queue that read or wrote the same instances.
+    ///   dispatch). A list that writes transforms into instances waits on the GPU for another
+    ///   queue's work that read or wrote the same instances, or wrote `src`.
     ///
     /// `Error::Value` (the list stays usable) on a copy list, inside a render pass, for objects of another
     /// device, a source that is not a buffer or is a Readback buffer, an `offset` that is not a
@@ -2035,14 +2071,16 @@ impl CommandList {
         if count == 0 {
             return Ok(());
         }
-        // The instances' buffer is not a resource the tracker knows: fenced where the backend
-        // reads it at execution, as builds from it are.
-        let fenced = !native.encodes_at_record();
         let mut uses = Vec::new();
         self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
-        self.run(&uses, fenced, Op::WriteTlasTransforms { instances: native.as_ref(), src: src.inner.as_ref(), offset, first, count })?;
+        // The instances' buffer, where the backend reads it at execution (spec
+        // 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not fenced"); Metal orders it itself.
+        if !native.encodes_at_record() {
+            self.touch(&mut uses, &instances.shared.buffer, Access::CopyDst, Stages::TRANSFER);
+        }
+        self.run(&uses, false, Op::WriteTlasTransforms { instances: native.as_ref(), src: src.inner.as_ref(), offset, first, count })?;
         self.keep_instances(native);
-        self.accel.record_write(instances, fenced);
+        self.accel.record_write(instances);
         Ok(())
     }
 
@@ -3162,30 +3200,160 @@ mod tests {
         assert_eq!(log.transform_writes, [(64, 0, 4), (4, 2, 2)]);
     }
 
-    /// Spec §4.1: fenced, as a build from instances read at execution, and the list's
-    /// submissions begin with a full barrier, also when it builds nothing.
+    /// Errata "Tracked, not fenced": the write is an ordinary use of the source and of the
+    /// instances' buffer, with no full barrier around it, and the list's submissions begin with
+    /// none (a recorded list without builds never gets one).
     #[test]
-    fn transform_write_is_fenced() {
+    fn transform_write_is_tracked() {
         let (device, log, instances) = rt_fake();
         let (a, b, c, d, src) = (buffer(&device), buffer(&device), buffer(&device), buffer(&device), buffer(&device));
         let mut list = device.create_command_list().unwrap();
         list.copy(&a, &b, &CopyRegion::default()).unwrap();
         list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
         list.copy(&c, &d, &CopyRegion::default()).unwrap();
-        assert_eq!(ops(&log), ["Copy", "full_barrier", "WriteTlasTransforms", "full_barrier", "Copy"]);
+        assert_eq!(ops(&log), ["Copy", "WriteTlasTransforms", "Copy"]);
         device.submit(list).unwrap();
-        // A list that only copies submits without a leading full barrier; one that writes
-        // transforms (and builds nothing) with one, one-shot or recorded.
-        let mut list = device.create_command_list().unwrap();
-        list.copy(&a, &b, &CopyRegion::default()).unwrap();
-        device.submit(list).unwrap();
-        assert_eq!(log.lock().unwrap().submits, [true, false]);
+        assert_eq!(log.lock().unwrap().submits, [false]);
         let mut list = device.create_reusable_command_list().unwrap();
         list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
         let recorded = list.finish().unwrap();
         device.submit_recorded(&recorded).unwrap();
         device.submit_recorded(&recorded).unwrap();
-        assert_eq!(recorded_fulls(&log), [true, true]);
+        assert_eq!(recorded_fulls(&log), [false, false]);
+    }
+
+    /// A BLAS built and submitted, for builds from instances.
+    fn built_blas(device: &Device) -> Blas {
+        let blas = fake_blas(device);
+        let aabbs = buffer(device);
+        let mut list = device.create_command_list().unwrap();
+        list.build_blas(&blas, &[crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }], BuildMode::Build).unwrap();
+        device.submit(list).unwrap();
+        blas
+    }
+
+    /// Errata "Tracked, not fenced": a build from instances is no longer fenced. It reads the
+    /// instances' buffer and a transform write writes it, so the two are ordered by barriers on
+    /// it, both ways, and nothing else in the list gets a full barrier. The first submission of a
+    /// recorded list begins with none; later ones do, for the scratch (reusable-lists §4.3).
+    #[test]
+    fn builds_from_instances_are_tracked() {
+        let (device, log, instances) = rt_fake();
+        let blas = built_blas(&device);
+        instances.write(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        let tlas = device.create_tlas(4).unwrap();
+        let (a, b, src) = (buffer(&device), buffer(&device), buffer(&device));
+        log.lock().unwrap().ops.clear();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+        list.copy(&b, &a, &CopyRegion::default()).unwrap();
+        assert_eq!(ops(&log), ["Copy", "WriteTlasTransforms", "barriers", "BuildTlasFrom", "barriers", "WriteTlasTransforms", "barriers", "Copy"]);
+        assert_eq!(log.lock().unwrap().barrier_after, [Access::ShaderRead, Access::CopyDst, Access::CopySrc, Access::CopyDst]);
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits, [false, false]);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        assert_eq!(recorded_fulls(&log), [false, true]);
+    }
+
+    /// Errata "Tracked, not fenced": the build reads the BLASes the instances held when it was
+    /// recorded, and those the list built before it (the instances may be written to reference
+    /// them before the submit): a BLAS built earlier in the list gets a barrier before the build.
+    #[test]
+    fn builds_from_instances_read_blases_built_before() {
+        let (device, log, instances) = rt_fake();
+        let blas = fake_blas(&device);
+        let tlas = device.create_tlas(4).unwrap();
+        let aabbs = buffer(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.build_blas(&blas, &[crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }], BuildMode::Build).unwrap();
+        log.lock().unwrap().barrier_after.clear();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        assert_eq!(log.lock().unwrap().barrier_after, [Access::AccelRead]);
+        // Written after the recording: the build reads it.
+        instances.write(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits.last(), Some(&false));
+    }
+
+    /// Errata "Tracked, not fenced": a BLAS the build did not see at record time may be read by
+    /// it (the instances are written before the submit), so a later build of that BLAS in the
+    /// list is ordered after the build by a read recorded before it. A BLAS the build saw needs
+    /// nothing more: its read is tracked.
+    #[test]
+    fn a_later_build_of_an_unseen_blas_waits_for_the_build_from_instances() {
+        let (device, log, instances) = rt_fake();
+        let (seen, unseen) = (built_blas(&device), built_blas(&device));
+        instances.write(&[TlasInstance::new(&seen, TlasInstance::IDENTITY, 0)]).unwrap();
+        let tlas = device.create_tlas(4).unwrap();
+        let aabbs = buffer(&device);
+        let geometry = [crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }];
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        let mark = |log: &Arc<Mutex<Log>>| {
+            let mut l = log.lock().unwrap();
+            l.ops.clear();
+            l.barrier_after.clear();
+        };
+        mark(&log);
+        list.build_blas(&unseen, &geometry, BuildMode::Build).unwrap();
+        assert_eq!(ops(&log), ["barriers", "BuildBlas"]);
+        assert_eq!(log.lock().unwrap().barrier_after, [Access::AccelWrite]);
+        // Once ordered, a second build of it needs only its own write-after-write barrier.
+        mark(&log);
+        list.build_blas(&unseen, &geometry, BuildMode::Build).unwrap();
+        assert_eq!(log.lock().unwrap().barrier_after, [Access::AccelWrite]);
+        mark(&log);
+        list.build_blas(&seen, &geometry, BuildMode::Build).unwrap();
+        assert_eq!(ops(&log), ["barriers", "BuildBlas"]);
+        assert_eq!(log.lock().unwrap().barrier_after, [Access::AccelWrite]);
+        instances.write(&[TlasInstance::new(&seen, TlasInstance::IDENTITY, 0), TlasInstance::new(&unseen, TlasInstance::IDENTITY, 1)]).unwrap();
+        device.submit(list).unwrap();
+    }
+
+    /// Errata "Tracked, not fenced": a BLAS the instances reference at submit that the build
+    /// did not see when it was recorded is an extra first use of the submission (a fix-up from
+    /// its last build); when the list uses that BLAS otherwise, the submission begins with a
+    /// full barrier instead.
+    #[test]
+    fn blases_written_into_the_instances_after_recording_are_read_at_submit() {
+        let (device, log, instances) = rt_fake();
+        let (old, new) = (built_blas(&device), built_blas(&device));
+        instances.write(&[TlasInstance::new(&old, TlasInstance::IDENTITY, 0)]).unwrap();
+        let tlas = device.create_tlas(4).unwrap();
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        let recorded = list.finish().unwrap();
+        device.submit_recorded(&recorded).unwrap();
+        let accesses = |log: &Arc<Mutex<Log>>| log.lock().unwrap().recorded_submits.last().unwrap().0.clone();
+        assert!(accesses(&log).contains(&(Access::AccelWrite, Access::AccelRead)), "the BLAS seen at record: {:?}", accesses(&log));
+        instances.write(&[TlasInstance::new(&new, TlasInstance::IDENTITY, 0)]).unwrap();
+        // `new`'s build is still the last use: the fix-up from it.
+        let fresh = || {
+            let mut list = device.create_command_list().unwrap();
+            let aabbs = buffer(&device);
+            list.build_blas(&new, &[crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }], BuildMode::Build).unwrap();
+            device.submit(list).unwrap();
+        };
+        fresh();
+        device.submit_recorded(&recorded).unwrap();
+        assert!(accesses(&log).contains(&(Access::AccelWrite, Access::AccelRead)), "the BLAS written since: {:?}", accesses(&log));
+        assert_eq!(recorded_fulls(&log).last(), Some(&true), "the scratch's full barrier (second submission)");
+        // A one-shot list that also reads the new BLAS through a TLAS: a leading full barrier.
+        instances.write(&[TlasInstance::new(&old, TlasInstance::IDENTITY, 0)]).unwrap();
+        let other = device.create_tlas(4).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas(&other, &[TlasInstance::new(&new, TlasInstance::IDENTITY, 0)], BuildMode::Build).unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        instances.write(&[TlasInstance::new(&new, TlasInstance::IDENTITY, 0)]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits.last(), Some(&true));
     }
 
     /// Spec §5.1: the log replays the write with the same arguments, and D3D12's second copy
@@ -3215,7 +3383,7 @@ mod tests {
         assert_eq!(recorded.debug_replays(), 2);
         let log = log.lock().unwrap();
         assert_eq!(log.transform_writes, [(8, 1, 3), (8, 1, 3), (8, 1, 3)]);
-        assert_eq!(log.submits, [true, true], "a replay begins with a full barrier too");
+        assert_eq!(log.submits, [false, false], "a replay of a list without builds begins with no full barrier");
     }
 
     /// Spec §4.2: a submission that only writes transforms is the instances' last user: `write`
@@ -3258,7 +3426,7 @@ mod tests {
         let mut list = device.create_command_list().unwrap();
         list.dispatch(&c, 1, 1, 1, &[]).unwrap();
         list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
-        assert_eq!(ops(&log), ["Dispatch", "full_barrier", "barriers", "WriteTlasTransforms"]);
+        assert_eq!(ops(&log), ["Dispatch", "barriers", "WriteTlasTransforms"]);
         assert_eq!(log.lock().unwrap().barrier_after, [Access::CopySrc]);
         device.submit(list).unwrap();
     }

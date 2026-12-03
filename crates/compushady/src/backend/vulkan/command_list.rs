@@ -552,9 +552,11 @@ impl CommandListImpl for VulkanCommandList {
                 self.pending.push(a.prepare_build_tlas_from(i, scratch, mode)?);
             }
             Op::WriteTlasTransforms { instances, src, offset, first, count } => {
-                // Fenced by the core (a full barrier before and after): the copy is ordered after
-                // earlier builds that read the buffer, and later builds after it. Pending builds
-                // were flushed above, as for any command that isn't a build.
+                // The core tracks the instances' buffer (spec 2026-12-03-gpu-tlas-transforms,
+                // Errata "Tracked, not fenced"): its memory barriers order the copy after earlier
+                // builds that read the buffer (SHADER_READ at the build stage), and later builds
+                // after it. Pending builds were flushed above, as for any command that isn't a
+                // build.
                 let i = instances.as_any().downcast_ref::<super::raytracing::VulkanTlasInstances>().ok_or_else(|| Error::Value("expected vulkan TLAS instances".into()))?;
                 let src = resource(src)?.buffer().ok_or_else(|| Error::Value("write_tlas_transforms: expected a Buffer".into()))?;
                 // The transform is the first 48 bytes of each 64-byte instance.

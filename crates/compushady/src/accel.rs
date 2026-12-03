@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use crate::backend::{self, FenceImpl, ResourceImpl, TlasInstancesImpl};
 use crate::command_list::Keep;
 use crate::tracker::{Access, DeviceState, ExtraUse, KeyMap, KeySet, ResourceKey, Stages, State, Sub, TlasBlases};
+use crate::types::{BufferDesc, HeapType};
 use crate::{Buffer, Device, Error, IndexFormat, Resource, Result, TrackGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -217,7 +218,15 @@ pub(crate) struct FromBuild {
     /// The backend encoded the build when it was recorded (Metal): the instances' generation
     /// then, and what it built. A submit after another `write` is refused (review I-6).
     pinned: Option<(u64, Built)>,
+    /// Read at execution (D3D12, Vulkan): the instances' generation when it was recorded, and
+    /// the BLASes the list tracked as read by it (spec 2026-12-03-gpu-tlas-transforms, Errata
+    /// "Tracked, not fenced").
+    seen: Option<(u64, KeySet<ResourceKey>)>,
 }
+
+/// The stages a BLAS the instances reference only at submit is read in: by the build, and by
+/// the list's traces through the TLAS after it.
+pub(crate) const UNSEEN_BLAS_STAGES: Stages = Stages(Stages::ACCEL_BUILD.0 | Stages::COMPUTE.0 | Stages::GRAPHICS.0 | Stages::RAY_TRACING.0);
 
 /// One step of a list's builds, in record order.
 enum Step {
@@ -243,13 +252,17 @@ pub(crate) struct AccelList {
     steps: Vec<Step>,
     /// `steps` holds a build from instances: the submit walks every step (review I-5).
     from: bool,
-    /// One of them is executed by the backend from the instances' buffer (D3D12, Vulkan): it
-    /// reads BLASes the list's tracker does not know. Also set by a transform write the backend
-    /// runs on that buffer: the list's submissions then begin with a full barrier.
-    native_from: bool,
+    /// The BLASes each build from instances read at execution (D3D12, Vulkan) was recorded as
+    /// reading, in record order: the instances may reference others at submit.
+    from_seen: Vec<KeySet<ResourceKey>>,
+    /// Per BLAS, how many of `from_seen` a later use of it in this list is already ordered
+    /// after (`order_after_from`).
+    ordered: KeyMap<ResourceKey, usize>,
     /// The BLASes of each TLAS (by resource key) this list built, from its last build here
-    /// (`None`: from instances read at submit) (spec 2026-12-02-async-queues §4.5).
-    tlas_local: KeyMap<ResourceKey, Option<TlasBlases>>,
+    /// (spec 2026-12-02-async-queues §4.5), and whether that build reads instances at execution
+    /// (then the BLASes are those recorded as read, and the commit takes those it read at
+    /// submit).
+    tlas_local: KeyMap<ResourceKey, (Option<TlasBlases>, bool)>,
     /// Uses of a TLAS whose BLASes came from the submitted builds when recorded: the TLAS, the
     /// BLASes seen then (`None`: no build), the stages and the operation (`ListTracker::ops`).
     tlas_reads: Vec<(ResourceKey, Option<TlasBlases>, Stages, u64)>,
@@ -274,22 +287,26 @@ pub(crate) struct Resolved<'a> {
     /// builds from instances resolved), and for a TLAS whose last build is from instances read
     /// at execution, the BLASes it references then.
     last: Option<KeyMap<usize, (Arc<AccelState>, Built, Option<(&'a Tlas, Vec<Arc<dyn ResourceImpl>>)>)>>,
-    /// The instances read or written, locked: by the address of their shared part.
-    locked: Vec<(usize, MutexGuard<'a, Written>)>,
+    /// The instances read or written, locked: by the address of their shared part, whether the
+    /// backend encodes builds from them when recorded, and the lock.
+    locked: Vec<(usize, bool, MutexGuard<'a, Written>)>,
+    /// BLASes the list's builds from instances read at execution reference now but were not
+    /// recorded as reading (the instances were written since), with their resources.
+    pub(crate) unseen: Vec<(ResourceKey, Arc<dyn ResourceImpl>)>,
 }
 
 impl<'a> Resolved<'a> {
     /// Lock `source` for the rest of the submit, once; its lock.
     fn lock(&mut self, source: &'a TlasInstances) -> &MutexGuard<'a, Written> {
         let key = Arc::as_ptr(&source.shared) as usize;
-        let i = match self.locked.iter().position(|(k, _)| *k == key) {
+        let i = match self.locked.iter().position(|(k, _, _)| *k == key) {
             Some(i) => i,
             None => {
-                self.locked.push((key, source.shared.lock()));
+                self.locked.push((key, source.inner.encodes_at_record(), source.shared.lock()));
                 self.locked.len() - 1
             }
         };
-        &self.locked[i].1
+        &self.locked[i].2
     }
 }
 
@@ -318,30 +335,50 @@ impl AccelList {
     }
 
     /// A build of `tlas` from `source`, resolved at submit. `pinned`: the backend encoded it
-    /// now, from the instances' generation `.0` (see `FromBuild`).
-    pub(crate) fn record_from(&mut self, tlas: &Tlas, source: &TlasInstances, mode: BuildMode, pinned: Option<(u64, Built)>) {
+    /// now, from the instances' generation `.0` (see `FromBuild`). `seen`: read at execution,
+    /// with the instances' generation and the BLASes tracked as read.
+    pub(crate) fn record_from(&mut self, tlas: &Tlas, source: &TlasInstances, mode: BuildMode, pinned: Option<(u64, Built)>, seen: Option<(u64, KeySet<ResourceKey>)>) {
         self.built.insert(tlas.state.key(), self.steps.len());
         self.from = true;
-        self.native_from |= pinned.is_none();
-        self.steps.push(Step::From(FromBuild { tlas: tlas.clone(), source: source.clone(), mode, pinned }));
+        if let Some((_, keys)) = &seen {
+            self.from_seen.push(keys.clone());
+        }
+        self.steps.push(Step::From(FromBuild { tlas: tlas.clone(), source: source.clone(), mode, pinned, seen }));
     }
 
-    /// A write of transforms into `instances`. `native`: the backend runs it on the instances'
-    /// buffer when the GPU runs the list (D3D12, Vulkan).
-    pub(crate) fn record_write(&mut self, instances: &TlasInstances, native: bool) {
-        self.native_from |= native;
+    /// A write of transforms into `instances`.
+    pub(crate) fn record_write(&mut self, instances: &TlasInstances) {
         self.steps.push(Step::Write(instances.clone()));
     }
 
-    /// The list built the TLAS `tlas` (by resource key) from `blases` (`None`: from instances
-    /// read at submit).
-    pub(crate) fn built_tlas(&mut self, tlas: ResourceKey, blases: Option<TlasBlases>) {
-        self.tlas_local.insert(tlas, blases);
+    /// The list built the TLAS `tlas` (by resource key) from `blases` (`native`: from instances
+    /// read at execution, `blases` those tracked as read).
+    pub(crate) fn built_tlas(&mut self, tlas: ResourceKey, blases: Option<TlasBlases>, native: bool) {
+        self.tlas_local.insert(tlas, (blases, native));
     }
 
     /// The list builds or refits the BLAS `blas` as operation `op`.
     pub(crate) fn wrote_blas(&mut self, blas: ResourceKey, op: u64) {
         self.blas_writes.push((blas, op));
+    }
+
+    /// The BLASes this list built or refit so far.
+    pub(crate) fn blases_written(&self) -> impl Iterator<Item = ResourceKey> + '_ {
+        self.blas_writes.iter().map(|(k, _)| *k)
+    }
+
+    /// A build or refit of `blas` comes next: whether a build from instances earlier in the
+    /// list may read it although it was not recorded as reading it (the instances can be
+    /// written to reference it before the submit). Then the list records a read of it first,
+    /// so the write is ordered after that build. Asked once per such build.
+    pub(crate) fn order_after_from(&mut self, blas: ResourceKey) -> bool {
+        if self.from_seen.is_empty() {
+            return false;
+        }
+        let done = self.ordered.get(&blas).copied().unwrap_or(0);
+        let unseen = self.from_seen[done.min(self.from_seen.len())..].iter().any(|seen| !seen.contains(&blas));
+        self.ordered.insert(blas, self.from_seen.len());
+        unseen
     }
 
     /// The BLASes a use of `tlas` reads (spec 2026-12-02-async-queues §4.5): those of its last
@@ -351,7 +388,7 @@ impl AccelList {
     /// everything after the build as unknown).
     pub(crate) fn tlas_blases(&self, tlas: ResourceKey, state: impl FnOnce() -> Option<TlasBlases>) -> (bool, Option<TlasBlases>) {
         match self.tlas_local.get(&tlas) {
-            Some(local) => (true, local.clone()),
+            Some((local, _)) => (true, local.clone()),
             None => (false, state()),
         }
     }
@@ -405,8 +442,9 @@ impl AccelList {
     /// At commit: the device records the BLASes of each TLAS this list built (`held`: those
     /// read from instances at submit, by TLAS key).
     pub(crate) fn commit_blases(&self, state: &mut DeviceState, held: &KeyMap<ResourceKey, TlasBlases>) {
-        for (tlas, blases) in &self.tlas_local {
-            match blases.as_ref().or_else(|| held.get(tlas)) {
+        for (tlas, (blases, native)) in &self.tlas_local {
+            let blases = if *native { held.get(tlas) } else { blases.as_ref() };
+            match blases {
                 Some(b) => {
                     state.tlas_blases.insert(*tlas, b.clone());
                 }
@@ -420,13 +458,6 @@ impl AccelList {
     /// The list builds or updates at least one structure.
     pub(crate) fn has_builds(&self) -> bool {
         !self.built.is_empty()
-    }
-
-    /// The backend builds from instances it reads at execution, or writes transforms into them
-    /// (D3D12, Vulkan): neither the BLASes they reference nor the instances' buffer are in the
-    /// list's tracker, so its submissions begin with a full barrier.
-    pub(crate) fn reads_instances(&self) -> bool {
-        self.native_from
     }
 
     /// An update of `state` to `built` (spec §3.2): the structure allows updates, and its last
@@ -530,9 +561,26 @@ impl AccelList {
                             Some(_) => {}
                         }
                     }
+                    // BLASes the build reads that the list did not track: read at submit.
+                    let mut unseen = Vec::new();
+                    if let Some((generation, seen)) = &f.seen
+                        && *generation != w.generation
+                    {
+                        for i in &w.instances {
+                            let key = crate::resource_key(&i.blas.inner);
+                            if !seen.contains(&key) {
+                                unseen.push((key, i.blas.inner.clone()));
+                            }
+                        }
+                    }
                     // Read at execution: the TLAS references these BLASes from this submission on.
                     let held = f.pinned.is_none().then(|| (&f.tlas, w.instances.iter().map(|i| i.blas.inner.clone()).collect()));
                     last.insert(f.tlas.state.key(), (f.tlas.state.clone(), built, held));
+                    for (key, blas) in unseen {
+                        if !out.unseen.iter().any(|(k, _)| *k == key) {
+                            out.unseen.push((key, blas));
+                        }
+                    }
                 }
             }
         }
@@ -563,15 +611,17 @@ impl AccelList {
 
 impl Resolved<'_> {
     /// The GPU waits for the TLAS instances the list reads or writes, on queue `queue` (spec
-    /// 2026-12-02-async-queues §12, Task 11): their buffer is not a resource the tracker knows,
-    /// so each one's last user (`Written::last_user`, every submission that read or wrote them,
-    /// in order) on another queue is waited for while it runs. Where the backend reads them at
-    /// execution (D3D12, Vulkan) such lists are fenced and wait for every queue anyway; this
-    /// covers Metal, which encodes their builds and writes like any tracked work.
+    /// 2026-12-02-async-queues §12, Task 11), where the backend encodes builds from them when
+    /// recorded (Metal): their buffer is not a resource the tracker knows there, so each one's
+    /// last user (`Written::last_user`, every submission that read or wrote them, in order) on
+    /// another queue is waited for while it runs. Where the backend reads them at execution
+    /// (D3D12, Vulkan) their buffer is tracked (`InstancesShared::buffer`), and the ordinary
+    /// waits cover it.
     pub(crate) fn instance_waits(&self, queue: crate::backend::QueueIndex) -> Vec<crate::backend::Wait> {
         self.locked
             .iter()
-            .filter_map(|(_, w)| w.last_user.as_ref())
+            .filter(|(_, at_record, _)| *at_record)
+            .filter_map(|(_, _, w)| w.last_user.as_ref())
             .filter(|f| !f.is_done())
             .filter_map(|f| f.point())
             .filter(|(q, _)| *q != queue)
@@ -607,7 +657,7 @@ impl Resolved<'_> {
             }
         }
         let mut blases: Vec<Blas> = Vec::new();
-        for (_, mut w) in self.locked {
+        for (_, _, mut w) in self.locked {
             w.last_user = Some(fence.clone());
             blases.extend(w.instances.iter().map(|i| i.blas.clone()));
         }
@@ -903,6 +953,34 @@ impl Written {
 /// The part of a [`TlasInstances`] its clones and the lists that read it share.
 pub(crate) struct InstancesShared {
     written: Mutex<Written>,
+    /// The instances' buffer as the tracker sees it, where the backend reads it at execution
+    /// (D3D12, Vulkan): builds from the instances read it, transform writes write it (spec
+    /// 2026-12-03-gpu-tlas-transforms, Errata "Tracked, not fenced").
+    pub(crate) buffer: Arc<dyn ResourceImpl>,
+    /// Forgets the buffer's tracker key once the last user is gone.
+    _tracked: Arc<TrackGuard>,
+}
+
+/// A TLAS instances' buffer as a tracker resource: the backends find no native resource in it
+/// and order it themselves (D3D12: no barrier, the list tracks the buffer's states per segment;
+/// Vulkan: memory barriers, which need no buffer handle).
+pub(crate) struct InstancesBuffer {
+    info: crate::backend::ResourceInfo,
+}
+
+impl ResourceImpl for InstancesBuffer {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn info(&self) -> &crate::backend::ResourceInfo {
+        &self.info
+    }
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+        Err(Error::Value("TLAS instances are written with TlasInstances::write".into()))
+    }
+    fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+        Err(Error::Value("TLAS instances cannot be read back".into()))
+    }
 }
 
 impl InstancesShared {
@@ -1082,7 +1160,20 @@ impl Device {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
         let inner = self.observe(self.inner.create_tlas_instances(max_instances))?;
-        Ok(TlasInstances { inner, device: self.clone(), max: max_instances, shared: Arc::new(InstancesShared { written: Mutex::new(Written::default()) }) })
+        // 64 bytes per instance on D3D12 and Vulkan; only the tracker sees this description.
+        let size = 64 * max_instances as u64;
+        let info = crate::backend::ResourceInfo {
+            texture: None,
+            buffer: Some(BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false }),
+            size,
+            heap_size: size,
+            row_pitch: 0,
+            heap_type: HeapType::Default,
+        };
+        let buffer: Arc<dyn ResourceImpl> = Arc::new(InstancesBuffer { info });
+        let tracked = self.track(&buffer);
+        let shared = InstancesShared { written: Mutex::new(Written::default()), buffer, _tracked: tracked };
+        Ok(TlasInstances { inner, device: self.clone(), max: max_instances, shared: Arc::new(shared) })
     }
 }
 

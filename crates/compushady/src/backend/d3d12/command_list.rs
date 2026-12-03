@@ -29,9 +29,10 @@
 //! - Upload (GENERIC_READ) and Readback (COPY_DEST) resources and acceleration structures
 //!   (RAYTRACING_ACCELERATION_STRUCTURE) never change state; acceleration structures get UAV
 //!   barriers between builds and their uses;
-//! - TLAS instance buffers (a custom heap, outside the tracker) are COMMON at the start of each
-//!   segment; the segment tracks them itself around builds and transform writes
-//!   (`instance_states`).
+//! - TLAS instance buffers (a custom heap) are COMMON at the start of each segment; the segment
+//!   tracks them itself around builds and transform writes (`instance_states`). The core tracks
+//!   them too, for its cross-queue waits, but they are no `D3d12Resource`: its barriers on them
+//!   map to nothing.
 //!
 //! Heap and bindless pipelines reach resources the list cannot see, which D3D12 promotes from
 //! COMMON as they are used: the list is cut into segments around each such operation, each
@@ -1223,8 +1224,11 @@ impl CommandListImpl for D3d12CommandList {
                 self.instance_states.insert(instances_key(i), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             Op::WriteTlasTransforms { instances, src, offset, first, count } => {
-                // Fenced by the core (a full barrier before): the copies are ordered after
-                // earlier builds that read the buffer, and later builds after them.
+                // The core tracks the instances' buffer (spec 2026-12-03-gpu-tlas-transforms,
+                // Errata "Tracked, not fenced") but its barriers on it map to nothing here: the
+                // transitions below order the copies after earlier builds in the segment that
+                // read the buffer, and later builds after them; earlier segments and lists are
+                // ordered by the decay at their ExecuteCommandLists boundary.
                 self.bound = Bound::default();
                 let i = instances.as_any().downcast_ref::<super::raytracing::D3d12TlasInstances>().ok_or_else(|| Error::Value("expected d3d12 TLAS instances".into()))?;
                 let src = buffer(src)?;
