@@ -39,6 +39,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 * **Binding resources by name** (`bindings={"target": texture}`), using shader reflection.
 * **Asynchronous work:** every operation has a `*_submit()` variant returning a `Fence`, and an
   `*_async()` variant for asyncio.
+* **Compute and copy queues** that run next to the main queue where the hardware allows, with
+  the waits between them inserted automatically.
 * **Presentation:**
   * swapchains for Win32, X11, Wayland, AppKit/UIKit (Metal layers), Android, and HTML canvases;
   * DRM/KMS to present straight to a display from a Linux console, with no X11 or Wayland.
@@ -66,6 +68,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
 | 16-bit shader types | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
+| [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
@@ -895,8 +898,9 @@ Every blocking operation has two non-blocking variants:
 * `*_async()`: an asyncio coroutine
 
 The operations are `dispatch`, `dispatch_indirect`, `copy_to`, `draw`, `draw_indirect`,
-`dispatch_mesh`, `dispatch_rays`, `dispatch_rays_indirect`, `clear` and `bind_tiles`. The GPU runs submitted work in
-order.
+`dispatch_mesh`, `dispatch_rays`, `dispatch_rays_indirect`, `clear` and `bind_tiles`. They run
+on the main queue, and the GPU runs each queue's submitted work in order (see
+[Compute and copy queues](#compute-and-copy-queues)).
 
 ```py
 fence = compute.dispatch_submit(64, 64, 1)
@@ -1008,6 +1012,75 @@ K ticks per submission. Rust (`Device::create_reusable_command_list`,
 `compushady_device_submit_recorded`, `compushady_command_list_write_tlas_transforms`,
 `compushady_tlas_instances_write_range`) and JavaScript (`new CommandList({ reusable: true })`)
 have the same feature; JavaScript has no ray tracing, so no `TlasInstances`.
+
+### Compute and copy queues
+
+Besides its main queue, every device has a compute queue and a copy queue, which run at the same
+time as the main one where the hardware allows: a TLAS rebuild or a simulation step on the
+compute queue next to the main queue's tracing, an upload on the copy queue while the main queue
+renders. A list's `kind` picks its queue, and compushady makes each queue wait on the GPU for the
+others where their lists use the same resources, as it inserts barriers within one queue.
+
+```py
+import compushady
+from compushady import CommandList, QueueKind
+
+device = compushady.get_current_device()
+
+step = CommandList(kind=QueueKind.COMPUTE)
+step.dispatch(simulate, 64, 1, 1)
+step.submit()                      # runs on the compute queue
+
+upload = CommandList(kind=QueueKind.COPY)
+upload.copy(staging, vertices)
+device.queue(QueueKind.COPY).submit(upload)  # the explicit form
+
+frame = CommandList()              # QueueKind.MAIN
+frame.dispatch(trace, 64, 64, 1)   # waits for the copy if `trace` reads `vertices`
+frame.submit().wait()
+device.wait_idle()                 # every queue
+```
+
+* **Kinds:** `MAIN` records everything. `COMPUTE` records dispatches, ray tracing,
+  acceleration-structure builds, copies, timestamps and barriers. `COPY` records copies,
+  barriers and, where `device.has_copy_timestamps`, timestamps. Depth and stencil copies are main
+  only, and buffer-texture copies on copy lists need a buffer offset that is a multiple of 4.
+  What a kind can't record raises ValueError, and the list stays usable.
+* **Queues:** `Device.queue(kind)` returns a `Queue` with `submit(list)`, `submit_async(list)`,
+  `submit_recorded(recorded)`, `wait(fence)`, `kind` and `timestamp_period_ns`. A queue takes only
+  lists of its kind (ValueError). `CommandList.submit()` and `RecordedList.submit()` go to the
+  queue of their kind, and `CommandList(reusable=True, kind=...)` records a reusable list for a
+  kind.
+* **Waits:** a read waits for the last write on another queue; a write waits for the last write
+  and every reader; two queues reading one resource don't wait for each other. Lists that reach
+  resources compushady can't see (heap and bindless pipelines, builds from `TlasInstances` on
+  D3D12 and Vulkan) wait for everything on the other queues. `Queue.wait(fence)` orders what
+  compushady can't see, such as data written through a mapped buffer.
+* **Fences** cover the work submitted before them **on their queue**. `Device.wait_idle()` waits
+  for every queue. Destroying an object waits for every queue that may still use it.
+* **Acceleration structures:** a trace through a TLAS reads its BLASes, so refitting one of them on
+  another queue waits for the trace. To overlap refits with tracing, alternate two BLAS and TLAS
+  pairs: trace one on the main queue while the compute queue refits the other, then swap.
+* **Aliasing:** where a queue can't run concurrently with the main one it aliases it: the same
+  code and results, run in order on the main queue. `Device.has_async_compute` and
+  `has_copy_queue` say whether the queues are real. They are on D3D12, on Metal, and on Vulkan
+  with a separate queue and timeline semaphores (NVIDIA, RADV, MoltenVK); wgpu has one queue.
+* **Timestamps:** one set of timestamps can be written from every queue; `Queue.timestamp_period_ns`
+  converts each queue's ticks (0.0 where its lists can't write them). A resolve takes only slots
+  last written by its own kind of list, copy against main and compute (ValueError otherwise),
+  plus unwritten ones. Ticks of two queues compare to within a couple of µs.
+* **Device loss:** the report dict gains `"queue"` (0 main, 1 compute, 2 copy), the queue of
+  the reported list.
+* **What to expect:** uploads on the copy queue are the big win on discrete GPUs (an upload on
+  the RTX 3070's copy engine hides a dispatch); on Apple silicon a copy is GPU work and gains
+  nothing. A small compute-queue job next to a long main-queue dispatch is time-sliced with it and
+  finishes about when the dispatch does. The [Rust crate's README](crates/compushady/README.md#compute-and-copy-queues)
+  has the measurements and the backend details.
+
+Rust (`QueueKind`, `Device::queue`, `create_command_list_for`, `wait_idle`), C
+(`compushady_device_get_queue`, `compushady_queue_submit`, `compushady_device_create_command_list_for`,
+`compushady_device_wait_idle`) and JavaScript (`device.queue(kind)`, `createCommandList(kind)`,
+`waitIdle()`) have the same feature.
 
 ### Profiling and debugging
 

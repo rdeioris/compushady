@@ -39,6 +39,8 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 * **Binding by name** through shader reflection (`named: &[("target", &texture)]`).
 * **Async work:** every operation has a `*_submit()` variant that returns a `Fence`, and an
   `*_async()` variant that returns a future you can `.await` with any executor.
+* **Compute and copy queues** that run next to the main queue where the hardware allows, with
+  the waits between them inserted automatically.
 * **Presentation:** swapchains for any [`raw-window-handle`](https://crates.io/crates/raw-window-handle)
   window (winit, glfw, SDL3, ...): Win32, X11, Wayland, AppKit/UIKit, Android and HTML canvases.
   On Linux there is also DRM/KMS, which presents to a display from the console.
@@ -59,6 +61,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Bindless, `DescriptorHeap` | ✅ | ✅ | ✅ | ❌ |
 | 16-bit shader types (`enable_16bit_types`) | ✅ (SM 6.2) | ✅ (`shaderInt16`, `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | ✅ | ✅ (`SHADER_F16`) |
 | Reusable command lists | ✅ (native) | ✅ (native) | ✅ (recorded again) | ✅ (recorded again) |
+| [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan; not in browsers) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 
@@ -501,6 +504,207 @@ the Mac (ranges are the spread between rounds), in ms per tick:
 The C (`compushady_command_list_write_tlas_transforms`) and Python
 (`CommandList.write_tlas_transforms(instances, buffer, offset=0, first=0, count=None)`) APIs
 have the same feature; JavaScript has no ray tracing.
+
+## Compute and copy queues
+
+Besides its main queue, every device has a compute queue and a copy queue. Where the hardware
+allows it they run at the same time as the main one: a TLAS rebuild or a simulation step on the
+compute queue next to a frame's tracing on the main queue, or an upload on the copy queue while
+the main queue renders. compushady orders the queues by itself, from the resources the lists use,
+as it inserts barriers within one queue.
+
+```rust,no_run
+# use compushady::*;
+# fn run(device: Device, simulate: Compute, staging: Buffer, vertices: Buffer, trace: Compute) -> Result<()> {
+let mut step = device.create_command_list_for(QueueKind::Compute)?;
+step.dispatch(&simulate, 64, 1, 1, &[])?;
+device.queue(QueueKind::Compute).submit(step)?;
+
+let mut upload = device.create_command_list_for(QueueKind::Copy)?;
+upload.copy(&staging, &vertices, &CopyRegion::default())?;
+device.submit(upload)?; // `Device::submit` picks the queue from the list's kind
+
+let mut frame = device.create_command_list()?; // a main list
+frame.dispatch(&trace, 64, 64, 1, &[])?; // waits on the GPU for whatever it reads from the others
+device.submit(frame)?.wait()?;
+device.wait_idle()?; // every queue
+# Ok(())
+# }
+```
+
+**Kinds.** `QueueKind::{Main, Compute, Copy}`. `Device::queue(kind)` returns the `Queue` of a
+kind, and `create_command_list_for(kind)` a list for it (`create_command_list()` makes a main
+list; `CommandList::kind()` says which). `Queue::submit` takes only lists of its kind
+(`Error::Value` otherwise), and `Device::submit` sends a list to the queue of its kind, so code
+that only uses `Device::submit` keeps working for every kind. What each kind can record:
+
+| | main | compute | copy |
+|---|---|---|---|
+| render passes, draws, mesh dispatches, `clear` | ✅ | | |
+| dispatches (direct and indirect), `dispatch_rays*`, BLAS and TLAS builds | ✅ | ✅ | |
+| copies, `barrier` | ✅ | ✅ | ✅ |
+| timestamps | ✅ | ✅ | with `Capabilities::copy_timestamps` |
+
+Copies of depth and stencil textures are main only, on every backend (Vulkan refuses depth
+buffer-to-image copies outside graphics queues). On copy lists a buffer-texture copy needs a
+buffer offset that is a multiple of 4. A command the kind can't record is an `Error::Value`
+before anything is recorded, and the list stays usable.
+
+**Automatic waits.** At submit compushady compares what a list uses with what the other queues
+did last, and makes the list wait on the GPU (a D3D12 fence wait, a Vulkan timeline semaphore, a
+Metal shared event) when they conflict:
+* a read waits for the last write on another queue; a write (anywhere in the list) waits for the
+  last write and for every reader on other queues; two queues reading the same resource don't wait
+  for each other;
+* a list that reaches resources compushady can't see (a heap or bindless pipeline,
+  `build_tlas_from` on D3D12 and Vulkan), a list that starts with a full barrier, a present, and
+  the first use of a resource such work may have touched, wait for everything submitted on the
+  other queues;
+* waits for work already done are dropped, and several waits on one queue become one.
+
+`Queue::wait(&fence)` adds a wait for what compushady can't see, such as data written through a
+mapped buffer that another queue's list reads; it applies to the next list submitted on that
+queue. A fence of the same queue, or of finished work, needs nothing.
+
+**Acceleration structures.** A trace through a TLAS counts as a read of every BLAS in its last
+build, so a refit or rebuild of one of those BLASes on another queue waits for the trace. A refit
+of the structure being traced is therefore serialized with the trace. To overlap them, keep two
+BLAS and TLAS pairs and alternate: in frame N the main queue traces pair A while the compute queue
+refits pair B and rebuilds its TLAS, and frame N + 1 swaps them.
+
+**Fences, `wait_idle` and destruction.** A `Fence` covers its own submission and every earlier one
+**on its queue** (it used to say "on the device"; with only the main queue that is the same).
+`Device::wait_idle()` waits for the work submitted so far on every queue. The destructors that
+waited for the main queue (resources, pipelines, acceleration structures and descriptor heaps on
+D3D12 and Vulkan) wait for every queue, so an object can be dropped while another queue still
+uses it (at the cost of that wait).
+
+**Aliased queues and capabilities.** Where a kind can't run concurrently with the main queue, its
+queue aliases the main one: the same API, kind checks and results, run in submission order on the
+main queue. `Capabilities::async_compute` and `copy_queue` say whether the queues are real:
+
+| Backend | Compute queue | Copy queue | `copy_timestamps` |
+|---|---|---|---|
+| D3D12 | a COMPUTE queue | a COPY queue | from `CopyQueueTimestampQueriesSupported` |
+| Vulkan | a compute-only family; else a second queue of the main family; else another family with compute | a transfer-only family (not video or optical flow) whose image transfer granularity is 1×1×1; else another queue of the compute or main family; else another family with graphics or compute; else the compute queue | when the copy queue's family isn't transfer-only and has timestamp bits |
+| Metal | another `MTLCommandQueue` | another `MTLCommandQueue` | as `timestamps` |
+| wgpu, WebGPU | aliased | aliased | as `timestamps` |
+
+Vulkan needs timeline semaphores (Vulkan 1.2) for the extra queues; without them both alias. On
+the machines compushady is tested on, the RTX 3070 gets compute on family 2 and copy on its
+transfer family 1 (no copy timestamps), RADV on an RX 6650 XT gets both on its compute family
+(queues 0 and 1), and MoltenVK gets families 1 and 2. With more than one family in use, buffers
+and images are created `CONCURRENT` across them; measured, that costs under 5% on both
+desktop GPUs.
+
+**Reusable lists.** `create_reusable_command_list_for(kind)` records a reusable list for a kind
+(`RecordedList::kind()`), `Queue::submit_recorded` (and `submit_recorded_async`) submits it on its
+queue (`Error::Value` for another kind, and the list stays usable), and
+`Device::submit_recorded` routes it by kind.
+
+**Timestamps.** One `TimestampQueries` can be written from every queue.
+`Queue::timestamp_period_ns()` converts that queue's ticks (0.0 where its lists can't write
+timestamps; `Device::timestamp_period_ns()` stays the main queue's). A resolve may include only
+slots last written by its own kind of list, copy against main and compute (D3D12 can't resolve
+copy-queue timestamps on other lists, and the reverse), plus unwritten ones; anything else is an
+`Error::Value` and the list stays usable. compushady makes a resolve wait for the lists that wrote
+its slots. Ticks of different queues compare only approximately: within a couple of µs on D3D12,
+on one clock on Vulkan and Metal.
+
+**Device-lost reports.** `DeviceLostReport::queue` names the queue of the reported list, and
+`candidates` holds one `LostCandidate { queue, list, submission }` per queue that had lists in
+flight: the list that didn't finish there. The device is lost as a whole: after a loss on any
+queue every submission fails.
+
+**What to expect.** `examples/queue_overlap.rs` runs three workloads, each with a job A on the
+main queue and a job B on another queue, alone, back to back on the main queue ("one queue") and
+on two queues; the speedup is one queue's wall time over two queues'. Medians of 7 reps, three
+rounds; the clocks were not pinned (the RX 6650 XT's shader clock moves between about 700 and
+2765 MHz under load, and the RTX 3070 also drives a desktop), so take ±5% as noise. Task 1's numbers are the same workloads written
+against each native API.
+
+Each cell: one queue ÷ two queues / (A alone + B alone) ÷ two queues, and Task 1's native
+number (the second ratio), as ranges over two full runs where they differed.
+
+| Workload | D3D12, RTX 3070 | Vulkan, RTX 3070 | Vulkan, RX 6650 XT (RADV) | Metal, M2 Pro |
+|---|---|---|---|---|
+| 1. a 10 ms ray query dispatch (main) and a TLAS rebuild of 10,000 instances (compute) | 0.96–1.02x / 1.03–1.04x (0.94x) | 0.98–0.99x / 1.05–1.06x (1.06x) | 1.05–1.11x / 0.72–1.00x (1.06x) | 1.07x / 1.08x (1.08x) |
+| 2. the same dispatch and a 256 MB upload (copy) | 1.86x / 1.83–1.86x (1.95x) | 1.85–1.88x / 1.78–1.87x (2.15x) | 1.03–1.09x / 1.04–1.09x (1.28x) | 1.04–1.05x / 1.05–1.06x (1.02x) |
+| 3. two independent 5 ms dispatches (main, compute) | 0.99–1.01x / 0.99–1.02x (1.05x) | 1.00x / 1.01x (1.08x) | 0.99–1.00x / 1.05x (1.06x) | 1.05–1.07x / 1.01x (1.07x) |
+
+On MoltenVK (no ray tracing, so a 10 ms spin dispatch stands in for A, and no timestamps) the
+upload gives 0.95–1.00x / 1.02–1.07x (Task 1: 1.20x) and the two dispatches 0.96–0.99x /
+0.98–0.99x (1.06x). In every two-queue run with timestamps, B's GPU interval lay inside A's
+(overlap 1.00), except where noted below the table: the queues do run together, and the GPU
+shares itself between them.
+
+* On Vulkan on the RTX 3070 (Windows), B ran after A in workloads 1 and 3 (overlap 0.00). In
+  workload 1 it waited for a main-queue value that had already completed (its TLAS was last
+  built on the main queue, in the one-queue run, and the Vulkan backend never treats a value as
+  known complete): with `--no-one-queue` B ran inside A as on D3D12. In workload 3 the driver ran
+  the two dispatches one after the other even with no wait.
+* On the RX 6650 XT the upload doesn't hide the dispatch as it did natively (1.28x): the two
+  queues share the GPU and the dispatch stretches over the whole upload.
+* Clocks during the runs: the RTX 3070 at 1815–1965 MHz (P0); the RX 6650 XT's aren't readable
+  without root, and one run's clock dropped midway (workload 1's low second ratio); the M2 Pro's
+  aren't readable either.
+
+In short:
+* Uploads on the copy queue are the big win on a discrete GPU with a DMA engine: on the RTX 3070
+  a 256 MB upload hides a dispatch as long as itself. On Apple silicon (unified memory) a copy is
+  GPU work like any other and gains nothing.
+* A small compute-queue job against a long main-queue dispatch is time-sliced with it: it
+  finishes about when the dispatch does, never noticeably earlier, and the pair gains a few
+  percent at most. Two dispatches that each fill the GPU gain little too. The gain from the
+  compute queue is in removing serialization (a rebuild that no longer waits for this frame's
+  tracing), not extra throughput.
+* A whole renderer with its TLAS rebuild and refits moved to the compute queue, on two
+  alternating BLAS/TLAS pairs, has not been measured yet: that comes after the branches now in
+  flight are merged.
+
+**Backend notes.**
+* **D3D12** maps resource states per list type. Buffers and simultaneous-access textures are
+  promoted implicitly at their first use in compute and copy lists, so two queues can read them
+  at once (two lists holding explicit transitions of one buffer would be debug-layer error 1047;
+  a list that has to transition one waits for the other queues' readers). A depth, planar or
+  sparse texture in a state another list type can't name is moved to COMMON by a small list that
+  compushady submits on the main queue first. Copy lists keep such textures in COMMON and start a
+  new `ExecuteCommandLists` where two copies of one of them must be ordered.
+* **Vulkan** masks each barrier's stages to what the queue's family supports, and drops the
+  stages of work that ran on another queue (the semaphore wait covers them).
+* **Metal** waits for other queues through an `MTLSharedEvent` per queue; each list starts behind
+  a gate event that a small command buffer opens once the list's waits are met.
+
+**Validation.** The Vulkan validation layers of the Windows Vulkan SDK 1.3.280 report false
+synchronization hazards between queues that are ordered by timeline semaphore waits (layers
+1.4.341 don't). D3D12 GPU-based validation (`COMPUSHADY_SYNC_VALIDATION=1`) runs the queues one
+after the other, so it checks states but can't show races between queues; the CPU-side debug
+layer reports the cross-queue errors with or without it. The Metal validation layer says nothing
+about ordering between queues.
+
+**Source breaks.** `Capabilities` has three new fields (`async_compute`, `copy_queue`,
+`copy_timestamps`) and `DeviceLostReport` two (`queue`, `candidates`): full struct literals need
+`..Default::default()`. The C `CompushadyDeviceLostReport` gained a `uint32_t queue` at its end,
+which changes its size.
+
+The other front ends:
+* **Python:** `QueueKind` (`MAIN`, `COMPUTE`, `COPY`), `CommandList(kind=...)` (its `submit()`
+  goes to the queue of its kind), `CommandList(reusable=True, kind=...)`, `Device.queue(kind)`
+  returning a `Queue` (`submit`, `submit_async`, `submit_recorded`, `wait`, `kind`,
+  `timestamp_period_ns`), `Device.wait_idle()`, `Device.has_async_compute`, `has_copy_queue`,
+  `has_copy_timestamps`, and `"queue"` in the device-lost report.
+* **C:** `COMPUSHADY_QUEUE_MAIN`/`COMPUTE`/`COPY` (0, 1, 2), `compushady_device_get_queue`,
+  `compushady_queue_free`, `compushady_queue_kind`, `compushady_queue_submit`,
+  `compushady_queue_submit_recorded`, `compushady_queue_wait`,
+  `compushady_queue_timestamp_period_ns`, `compushady_device_create_command_list_for`,
+  `compushady_device_create_reusable_command_list_for`, `compushady_device_wait_idle` and
+  `compushady_device_has_async_compute`, `_has_copy_queue`, `_has_copy_timestamps`.
+  `compushady_device_submit` and `compushady_device_submit_recorded` route by kind; the one-shot
+  `*_submit` helpers stay on the main queue.
+* **JavaScript:** `device.createCommandList(kind)`, `new CommandList({ kind, reusable })`,
+  `device.queue(kind)` (`submit`, `submitRecorded`, `wait`, `timestampPeriodNs`),
+  `device.waitIdle()` and `hasAsyncCompute`, `hasCopyQueue`, `hasCopyTimestamps`. WebGPU has one
+  queue, so every kind aliases it there. The JavaScript device-lost report has no `queue`.
 
 ## Ray tracing
 

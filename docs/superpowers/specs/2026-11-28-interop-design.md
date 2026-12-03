@@ -228,7 +228,7 @@ impl Device {
 
 Each was taken without a question, at the user's instruction:
 
-1. **Direction of device sharing:** compushady wraps a device that another library created (`from_raw_vulkan`). compushady does not create devices with extra queues for others. gpu-video already owns device creation, and the reverse would need compushady to model video queues.
+1. **Direction of device sharing:** compushady wraps a device that another library created (`from_raw_vulkan`). compushady does not create devices with extra queues for others. gpu-video already owns device creation, and the reverse would need compushady to model video queues. (2026-12-03, async queues spec `2026-12-02-async-queues-design.md` §11: devices compushady creates may now have a compute and a copy queue of their own; an external device from `from_raw_vulkan` gets the main queue only, and both extra queues alias it. On compushady's own devices `compushady_fence_raw` returns the semaphore or fence of the fence's own queue with its value, and `submit_with`'s external waits and signals apply to the queue of the list's kind.)
 2. **Imports:** IOSurface is the only memory import. There is no general native-texture import and no cross-API shared handles. Nothing in Sandtable needs them.
 3. **Cross-API encoding:** none. On Windows with the D3D12 backend, video encode stays unavailable, as it is with wgpu's DX12 backend today. Encoding needs the Vulkan backend.
 4. **Raw handles in Python** are integers in dicts. No typed wrappers.

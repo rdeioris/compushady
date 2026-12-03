@@ -111,6 +111,39 @@ for (const frame of frames) {
   `device.hasReusableLists` is true. There are no labels on a `RecordedList`, and no
   `TlasInstances` (WebGPU has no ray tracing).
 
+## Compute and copy queues
+
+Native compushady gives each device a compute queue and a copy queue that run next to the main
+one; the JavaScript API has the same calls, so code written for them runs in browsers too.
+WebGPU has one queue, so in browsers every kind aliases it: the lists run in submission order on
+that queue, with the same results and no overlap (`device.hasAsyncCompute` and
+`device.hasCopyQueue` are false).
+
+```js
+const device = compushady.getCurrentDevice();
+const step = device.createCommandList('compute'); // or new CommandList({ kind: 'compute' })
+step.dispatch(simulate, 64, 1, 1);
+step.submit();                                     // goes to the queue of its kind
+const upload = device.createCommandList('copy');
+upload.copy(staging, vertices);
+device.queue('copy').submit(upload);               // the explicit form; returns a Fence
+await device.waitIdle();                           // every queue
+```
+
+- Kinds are `'main'`, `'compute'` and `'copy'`. Compute lists record dispatches, copies, timestamps
+  and barriers; copy lists record copies and barriers (and timestamps with `hasCopyTimestamps`).
+  What a kind can't record throws, and the list stays usable. Depth and stencil copies are main
+  only.
+- `device.queue(kind)` returns a `Queue` with `submit(list)` and `submitRecorded(recorded)` (each
+  takes only lists of its kind and returns a `Fence`), `wait(fence)` and `timestampPeriodNs`.
+  `device.createCommandList({ kind, reusable: true })` records a reusable list for a kind.
+- `device.waitIdle()` resolves when the work submitted on every queue is done. In browsers it
+  submits an empty main list and waits for it, which covers every kind.
+- Natively compushady makes each queue wait for the others where their lists use the same
+  resources; see the Rust crate's README for the rules and the measurements.
+- The device-lost `report` has no `queue` field (Rust, C and Python have one): in browsers every
+  list runs on the one queue.
+
 ## Profiling and debugging
 
 ```js
