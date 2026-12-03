@@ -97,6 +97,8 @@ pub(crate) struct Log {
     pub(crate) instance_writes: Vec<(Option<u32>, usize)>,
     /// Submits return this fence (completed by hand) instead of the queue's next value.
     pub(crate) fence: Option<Arc<ManualFence>>,
+    /// TLAS instances created from now on encode builds when recorded, as on Metal.
+    pub(crate) instances_at_record: bool,
 }
 
 /// A fence a test completes by hand.
@@ -113,8 +115,9 @@ impl FenceImpl for ManualFence {
     }
 }
 
-/// Native TLAS instances of the fake backend (read at execution, as on D3D12 and Vulkan).
-pub(crate) struct FakeInstances(Arc<Mutex<Log>>);
+/// Native TLAS instances of the fake backend: read at execution, as on D3D12 and Vulkan, or
+/// encoded when recorded, as on Metal (`.1`, from `Log::instances_at_record`).
+pub(crate) struct FakeInstances(Arc<Mutex<Log>>, bool);
 
 impl crate::backend::TlasInstancesImpl for FakeInstances {
     fn as_any(&self) -> &dyn Any {
@@ -127,6 +130,9 @@ impl crate::backend::TlasInstancesImpl for FakeInstances {
     fn write_range(&self, first: u32, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
         self.0.lock().unwrap().instance_writes.push((Some(first), instances.len()));
         Ok(())
+    }
+    fn encodes_at_record(&self) -> bool {
+        self.1
     }
 }
 
@@ -510,9 +516,10 @@ impl DeviceImpl for FakeDevice {
     fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(self.accel(512))
     }
-    /// Read at execution, as on D3D12 and Vulkan.
+    /// Read at execution, as on D3D12 and Vulkan, unless `Log::instances_at_record`.
     fn create_tlas_instances(&self, _max: u32) -> Result<Arc<dyn crate::backend::TlasInstancesImpl>> {
-        Ok(Arc::new(FakeInstances(self.log.clone())))
+        let at_record = self.log.lock().unwrap().instances_at_record;
+        Ok(Arc::new(FakeInstances(self.log.clone(), at_record)))
     }
     fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
         Ok(Arc::new(FakeTimestamps))

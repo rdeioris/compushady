@@ -176,8 +176,8 @@ impl Three {
 }
 
 /// Spec §7 tests 1 and 7: a transform copied from a buffer that an Upload buffer refills between
-/// submissions moves the hit, in a recorded list or in one-shot lists.
-fn gpu_move(one_shot: bool) {
+/// submissions moves the hit, in a recorded list or in one-shot lists, on the queue of `kind`.
+fn gpu_move(one_shot: bool, kind: QueueKind) {
     for device in tlas_devices() {
         let backend = device.backend();
         let blas = box_blas(&device);
@@ -190,22 +190,23 @@ fn gpu_move(one_shot: bool) {
             s.update_and_trace(list);
         };
         let recorded = (!one_shot).then(|| {
-            let mut list = device.create_reusable_command_list().unwrap();
+            let mut list = device.create_reusable_command_list_for(kind).unwrap();
             record(&mut list);
             list.finish().unwrap()
         });
+        let queue = device.queue(kind);
         for x in [3.0f32, 7.0, 4.0] {
             upload.upload(&bytes(&moved(x, 0.0)), 0).unwrap();
             let fence = match &recorded {
-                Some(r) => device.submit_recorded(r).unwrap(),
+                Some(r) => queue.submit_recorded(r).unwrap(),
                 None => {
-                    let mut list = device.create_command_list().unwrap();
+                    let mut list = device.create_command_list_for(kind).unwrap();
                     record(&mut list);
-                    device.submit(list).unwrap()
+                    queue.submit(list).unwrap()
                 }
             };
             fence.wait().unwrap();
-            assert_hits(backend, &hits(&device, &s.out), &[(x - 0.5, 10), PLACED[1], PLACED[2]], &format!("x = {x}"));
+            assert_hits(backend, &hits(&device, &s.out), &[(x - 0.5, 10), PLACED[1], PLACED[2]], &format!("{kind:?}: x = {x}"));
         }
         clean(&device);
     }
@@ -213,12 +214,55 @@ fn gpu_move(one_shot: bool) {
 
 #[test]
 fn gpu_transform_moves_hit() {
-    gpu_move(false);
+    gpu_move(false, QueueKind::Main);
 }
 
 #[test]
 fn one_shot_transform_write() {
-    gpu_move(true);
+    gpu_move(true, QueueKind::Main);
+}
+
+/// `gpu_move` on the compute queue (spec 2026-12-02-async-queues: compute lists record
+/// transform writes and builds from instances), recorded and one-shot.
+#[test]
+fn transform_write_on_compute() {
+    gpu_move(false, QueueKind::Compute);
+    gpu_move(true, QueueKind::Compute);
+}
+
+/// Transforms written on one queue and built from and traced on another, four times back to
+/// back with no host wait, both ways (spec 2026-12-02-async-queues §12, Task 11): each build
+/// waits for its write, and each next write for the build that read the instances before. Where
+/// the compute queue aliases the main one this runs in order on it.
+#[test]
+fn transform_writes_across_queues() {
+    for device in tlas_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let s = Three::new(&device, &blas);
+        let xs = [3.0f32, 7.0, 4.0, 6.0];
+        let srcs: Vec<Buffer> = xs.iter().map(|&x| gpu_buffer(&device, &bytes(&moved(x, 0.0)), 4)).collect();
+        let outs: Vec<Buffer> = xs.iter().map(|_| gpu_buffer(&device, &bytes(&[0f32; 6]), 4)).collect();
+        for (write_kind, trace_kind) in [(QueueKind::Compute, QueueKind::Main), (QueueKind::Main, QueueKind::Compute)] {
+            let mut fences = Vec::new();
+            for (src, out) in srcs.iter().zip(&outs) {
+                let mut write = device.create_command_list_for(write_kind).unwrap();
+                write.write_tlas_transforms(&s.instances, src, 0, 0, 1).unwrap();
+                fences.push(device.queue(write_kind).submit(write).unwrap());
+                let mut trace = device.create_command_list_for(trace_kind).unwrap();
+                s.update_and_trace(&mut trace);
+                trace.copy(&s.out, out, &CopyRegion::default()).unwrap();
+                fences.push(device.queue(trace_kind).submit(trace).unwrap());
+            }
+            for f in fences {
+                f.wait().unwrap();
+            }
+            for (x, out) in xs.iter().zip(&outs) {
+                assert_hits(backend, &hits(&device, out), &[(x - 0.5, 10), PLACED[1], PLACED[2]], &format!("written on {write_kind:?}, traced on {trace_kind:?}: x = {x}"));
+            }
+        }
+        clean(&device);
+    }
 }
 
 /// Five rays from a buffer of (origin, direction) pairs: `result[2 * i]` gets ray i's hit

@@ -105,6 +105,7 @@ fn kind_table() {
                 list.build_blas(&blas, &tri(), BuildMode::Build),
                 list.build_tlas(&tlas, &[TlasInstance::new(&blas, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], 0)], BuildMode::Build),
                 list.build_tlas_from(&tlas, &instances, BuildMode::Build),
+                list.write_tlas_transforms(&instances, &a, 0, 0, 1),
             ] {
                 assert!(value_error(r.clone(), &name), "copy list: {r:?}");
             }
@@ -119,6 +120,7 @@ fn kind_table() {
         list.copy(&a, &b, &CopyRegion::default()).unwrap();
         if kind == QueueKind::Compute {
             list.write_timestamp(&queries, 0).unwrap();
+            list.write_tlas_transforms(&instances, &a, 0, 0, 1).unwrap();
         }
         device.submit(list).unwrap();
     }
@@ -383,6 +385,46 @@ fn tri(vertices: &Resource) -> [BlasGeometry<'_>; 1] {
 
 fn instance(blas: &crate::Blas) -> TlasInstance<'_> {
     TlasInstance::new(blas, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], 0)
+}
+
+/// TLAS instances are not a resource the tracker knows (spec §12, Task 11): a list that writes
+/// transforms into them or builds from them waits for their last user on another queue, also
+/// where the backend encodes builds when recorded (Metal: nothing else orders them), and needs no
+/// wait once that user is done. Where builds read them at execution the lists are fenced and wait
+/// for every queue anyway.
+#[test]
+fn tlas_instances_wait_for_their_last_user() {
+    for at_record in [true, false] {
+        let (device, log) = fake_queues(2);
+        log.lock().unwrap().instances_at_record = at_record;
+        let (vertices, src) = (buffer(&device), buffer(&device));
+        let (blas, tlas) = blas_and_tlas(&device, &vertices);
+        let instances = device.create_tlas_instances(1).unwrap();
+        instances.write(&[instance(&blas)]).unwrap();
+        let write = |kind| {
+            let mut list = device.create_command_list_for(kind).unwrap();
+            list.write_tlas_transforms(&instances, &src, 0, 0, 1).unwrap();
+            device.submit(list).unwrap()
+        };
+        write(QueueKind::Main);
+        let written = last_value(&log);
+        let mut build = device.create_command_list_for(QueueKind::Compute).unwrap();
+        build.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        let built_fence = device.submit(build).unwrap();
+        assert!(last_waits(&log).contains(&written), "at record {at_record}: the build waits for the write: {:?}", last_waits(&log));
+        let built = last_value(&log);
+        write(QueueKind::Main);
+        assert!(last_waits(&log).contains(&built), "at record {at_record}: the write waits for the build that read them: {:?}", last_waits(&log));
+        if at_record {
+            // A write on the same queue needs no wait; neither does one after the user is done.
+            write(QueueKind::Main);
+            assert_eq!(last_waits(&log), []);
+            write(QueueKind::Main).wait().unwrap();
+            built_fence.wait().unwrap();
+            write(QueueKind::Compute);
+            assert_eq!(last_waits(&log), []);
+        }
+    }
 }
 
 /// A list tracing through `tlas` with a ray query dispatch (the TLAS bound as an SRV).

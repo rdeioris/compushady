@@ -331,12 +331,20 @@ impl Device {
             }
         };
         let resolved = resolve_with(&parts.resources, &extra_resources, &fix.barriers)?;
+        // The TLAS instances' last user on another queue (one wait per queue, the latest value).
+        let mut waits = fix.waits.clone();
+        for (q, v) in accel.instance_waits(queue) {
+            match waits.iter_mut().find(|w| w.0 == q) {
+                Some(w) => w.1 = w.1.max(v),
+                None => waits.push((q, v)),
+            }
+        }
         // A build from instances read at execution reads BLASes the tracker does not see (built
         // by earlier submissions): a full barrier orders their builds first.
         let full = fix.full || parts.accel.reads_instances();
         // Only a failure goes through the lost state: a fence the backend returned keeps what its
         // work uses, and a later wait reports a loss.
-        let fence = match backend(list, &resolved, full, &fix.waits) {
+        let fence = match backend(list, &resolved, full, &waits) {
             Ok(fence) => fence,
             Err(e) => {
                 drop(state);
@@ -1897,6 +1905,9 @@ impl CommandList {
     /// its submissions begin with a full barrier. Metal encodes the build now, with the count and
     /// BLASes written so far, and reads the transforms when the GPU runs it: a one-shot list is
     /// refused at submit if the instances were written by the CPU since (see [`TlasInstances`]).
+    /// Main and compute lists record it; its submissions wait on the GPU for the last submission
+    /// on another queue that read or wrote the same instances (as
+    /// [`write_tlas_transforms`](Self::write_tlas_transforms)).
     pub fn build_tlas_from(&mut self, tlas: &Tlas, instances: &TlasInstances, mode: BuildMode) -> Result<()> {
         let result = self.build_tlas_from_now(tlas, instances, mode);
         self.logged(result, || LoggedOp::BuildTlasFrom { tlas: tlas.clone(), instances: instances.clone(), mode })
@@ -1979,8 +1990,12 @@ impl CommandList {
     ///   command is in flight.
     /// - **No checks on the data:** NaN, infinities or degenerate matrices reach the native build
     ///   as written, and its result is then undefined.
+    /// - **Queues:** main and compute lists record it; a copy list refuses it (on D3D12 the
+    ///   instances leave the copy in a state copy lists can't use, and on Metal it is a compute
+    ///   dispatch). A list that writes transforms into instances, or builds from them, waits on
+    ///   the GPU for the last submission on another queue that read or wrote the same instances.
     ///
-    /// `Error::Value` (the list stays usable) inside a render pass, for objects of another
+    /// `Error::Value` (the list stays usable) on a copy list, inside a render pass, for objects of another
     /// device, a source that is not a buffer or is a Readback buffer, an `offset` that is not a
     /// multiple of 4, a range past the end of `src` or past `instances.max_instances()`.
     /// `count == 0` records nothing. `Error::Unsupported` without ray tracing (D3D12, Vulkan and
@@ -1993,6 +2008,7 @@ impl CommandList {
     fn write_tlas_transforms_now(&mut self, instances: &TlasInstances, src: &Buffer, offset: u64, first: u32, count: u32) -> Result<()> {
         self.usable()?;
         self.not_in_pass("write_tlas_transforms")?;
+        self.kind_allows("write_tlas_transforms", true, false)?;
         self.check_device(&instances.device)?;
         self.check_device(&src.device)?;
         if !self.device.capabilities().raytracing {

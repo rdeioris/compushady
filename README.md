@@ -1063,6 +1063,8 @@ device.wait_idle()                 # every queue
 * **Acceleration structures:** a trace through a TLAS reads its BLASes, so refitting one of them on
   another queue waits for the trace. To overlap refits with tracing, alternate two BLAS and TLAS
   pairs: trace one on the main queue while the compute queue refits the other, then swap.
+  `write_tlas_transforms` and `build_tlas_from` run on main and compute lists (not copy lists),
+  and wait for the last submission on another queue that used the same `TlasInstances`.
 * **Aliasing:** where a queue can't run concurrently with the main one it aliases it: the same
   code and results, run in order on the main queue. `Device.has_async_compute` and
   `has_copy_queue` say whether the queues are real. They are on D3D12, on Metal, and on Vulkan

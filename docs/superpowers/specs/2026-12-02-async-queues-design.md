@@ -526,6 +526,13 @@ Each entry is a place where the code differs from the sections above, or adds to
 - Removing the gate's waits fails 8 of 16 `queues` tests on the M2 Pro: the value checks see a missing wait there, as Task 1 predicted (the validation layers don't).
 - Lost reports keep one failed command buffer ranked device-wide; the per-queue candidates of §7 come from the core.
 
+**TLAS transforms from the GPU (Task 11, after the rebase onto main's 2026-12-03-gpu-tlas-transforms).**
+- `write_tlas_transforms` records on main and compute lists; a copy list refuses it (`Error::Value`, the list stays usable). On D3D12 it is a copy into the instances' buffer followed by a COPY_DEST→NON_PIXEL_SHADER_RESOURCE transition, a state COPY lists can't use; on Vulkan a copy (a transfer family could run it, but the portable rule follows D3D12 and Metal); on Metal a compute kernel. `build_tlas_from` was already main and compute only.
+- Its source is tracked as a copy read (main's `resource_use(src, CopySrc)`), so the ordinary cross-queue waits see it.
+- The instances' buffer is not a resource the tracker knows. On D3D12 and Vulkan writes and builds from it are fenced, so their lists wait for every other queue (§4.2). On Metal neither is fenced (the instances' buffer is hazard-tracked inside a queue only), so the core now adds, at submit, a wait for the instances' last user (`Written::last_user`: every submission that read or wrote them, in order) when it is on another queue and still running (`Resolved::instance_waits`). The fake backend's `Log::instances_at_record` tests it (`tlas_instances_wait_for_their_last_user`); `tests/tlas_transforms.rs` runs the GPU move on the compute queue (`transform_write_on_compute`) and writes on one queue, builds and traces on the other, both ways, four times with no host wait (`transform_writes_across_queues`).
+- D3D12's warm-up of allocator/list pairs on ray tracing devices (main's 038c3f7) runs per queue: DIRECT and COMPUTE pairs are warmed (both build acceleration structures), COPY pairs never (they can't record a build).
+- The fake backend moved to `src/fake.rs` on this branch; main's additions (the `limits` override, ray tracing, `FakeInstances`, `ManualFence`, the transform and instance logs) moved there. Ray tracing is on by default (`Log::no_raytracing`), as this branch's tests need; main's tests set it the other way round.
+
 **Timestamps (Task 7).** As §5 and the ruling above, plus: a compute list refuses timestamps (`Error::Value`, list usable) where the compute queue's period is 0 (a Vulkan compute family with `timestampValidBits == 0`; none of the test machines has one, so the fake backend tests it).
 
 **Front ends (Task 9).**

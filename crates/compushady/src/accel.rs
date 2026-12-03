@@ -562,6 +562,22 @@ impl AccelList {
 }
 
 impl Resolved<'_> {
+    /// The GPU waits for the TLAS instances the list reads or writes, on queue `queue` (spec
+    /// 2026-12-02-async-queues §12, Task 11): their buffer is not a resource the tracker knows,
+    /// so each one's last user (`Written::last_user`, every submission that read or wrote them,
+    /// in order) on another queue is waited for while it runs. Where the backend reads them at
+    /// execution (D3D12, Vulkan) such lists are fenced and wait for every queue anyway; this
+    /// covers Metal, which encodes their builds and writes like any tracked work.
+    pub(crate) fn instance_waits(&self, queue: crate::backend::QueueIndex) -> Vec<crate::backend::Wait> {
+        self.locked
+            .iter()
+            .filter_map(|(_, w)| w.last_user.as_ref())
+            .filter(|f| !f.is_done())
+            .filter_map(|f| f.point())
+            .filter(|(q, _)| *q != queue)
+            .collect()
+    }
+
     /// The BLASes of each TLAS built from instances read at execution, by TLAS resource key.
     pub(crate) fn held_blases(&self) -> KeyMap<ResourceKey, TlasBlases> {
         let mut out = KeyMap::default();

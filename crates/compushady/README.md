@@ -541,7 +541,7 @@ that only uses `Device::submit` keeps working for every kind. What each kind can
 | | main | compute | copy |
 |---|---|---|---|
 | render passes, draws, mesh dispatches, `clear` | ✅ | | |
-| dispatches (direct and indirect), `dispatch_rays*`, BLAS and TLAS builds | ✅ | ✅ | |
+| dispatches (direct and indirect), `dispatch_rays*`, BLAS and TLAS builds, `write_tlas_transforms` | ✅ | ✅ | |
 | copies, `barrier` | ✅ | ✅ | ✅ |
 | timestamps | ✅ | ✅ | with `Capabilities::copy_timestamps` |
 
@@ -578,6 +578,12 @@ build, so a refit or rebuild of one of those BLASes on another queue waits for t
 of the structure being traced is therefore serialized with the trace. To overlap them, keep two
 BLAS and TLAS pairs and alternate: in frame N the main queue traces pair A while the compute queue
 refits pair B and rebuilds its TLAS, and frame N + 1 swaps them.
+
+`TlasInstances` are not tracked as a resource: a list that writes transforms into them
+(`write_tlas_transforms`) or builds from them (`build_tlas_from`) waits on the GPU for the last
+submission on another queue that read or wrote the same instances. Copy lists record neither
+(on D3D12 the write leaves the instances in a state copy lists can't use; on Metal it is a
+compute dispatch).
 
 **Fences, `wait_idle` and destruction.** A `Fence` covers its own submission and every earlier one
 **on its queue** (it used to say "on the device"; with only the main queue that is the same).
