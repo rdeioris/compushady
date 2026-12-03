@@ -3,6 +3,15 @@
 //! after a prefix list holding the submit-time fix-ups when they need any barrier (often none:
 //! buffers are left to implicit promotion, see below).
 //!
+//! Lists of the COMPUTE and COPY queues map and transition per list type (spec
+//! 2026-12-02-async-queues §6.1): a COMPUTE list's shader reads are NON_PIXEL_SHADER_RESOURCE
+//! and its first segment leaves every decaying resource to implicit promotion (except the
+//! buffers of copies within a buffer); a COPY list maps copies to COPY_SOURCE / COPY_DEST,
+//! leaves decaying resources to implicit promotion in its first segment, keeps its in-list
+//! transitions, leaves persistent textures in COMMON throughout and starts a new segment at an
+//! in-list hazard on one (nothing else orders two copies of it). A barrier's `before` maps by the
+//! type of the list that left it (`BarrierImpl::holder`).
+//!
 //! Resource states:
 //! - a tracked access maps to one D3D12 state whatever its stages: every shader read is
 //!   `ALL_SHADER_RESOURCE` (plus `VERTEX_AND_CONSTANT_BUFFER` on buffers), and one operation's
@@ -38,7 +47,7 @@
 //! fences as a whole) is a segment of its own, as one such operation is outside a pass.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,9 +59,9 @@ use windows::core::{IUnknown, Interface};
 use super::compute::{Bound, D3d12BindingVersion, D3d12Compute, RAYS_DESC_BYTES, RAYS_TABLES_BYTES};
 use super::raytracing::{D3d12AccelerationStructure, PendingBlases};
 use super::resource::{D3d12Resource, weak};
-use super::{D3d12Fence, ListPair, Logical, get_name, set_name};
+use super::{D3d12Fence, ListPair, ListType, Logical, get_name, set_name};
 use crate::copy::ResolvedCopy;
-use crate::backend::{BarrierImpl, CommandListImpl, FenceImpl, GroupCmd, Op, QueueIndex, RecordedBindings, RecordedImpl, ResourceImpl};
+use crate::backend::{BarrierImpl, CommandListImpl, CrossQueue, FenceImpl, GroupCmd, Op, QueueIndex, RecordedBindings, RecordedImpl, ResourceImpl};
 use crate::render_pass::Load;
 use crate::scratch::{ListScratch, PatchSlots};
 use crate::tracker::{Access, State, Sub, subresource};
@@ -155,6 +164,11 @@ pub(crate) struct D3d12CommandList {
     logical: Arc<Logical>,
     /// The physical queue the list is for: its allocators, pools and fence values.
     queue: QueueIndex,
+    /// The type of the queue's lists: the states its barriers may name.
+    ty: ListType,
+    /// Decaying resources the list moves with an explicit transition (in-list, or the buffer of
+    /// a copy within it), by `key`: `cross_queue` answers `Differs` for them (spec §6.1).
+    explicit: HashSet<usize>,
     /// The current segment; `None` once submitted.
     list: Option<ListPair>,
     /// Earlier segments, in order.
@@ -207,9 +221,12 @@ unsafe impl Send for D3d12CommandList {}
 impl D3d12CommandList {
     pub fn new(logical: Arc<Logical>, queue: QueueIndex) -> Result<Self> {
         let list = logical.begin_list(queue)?;
+        let ty = logical.list_type(queue);
         Ok(Self {
             logical,
             queue,
+            ty,
+            explicit: HashSet::new(),
             list: Some(list),
             done: Vec::new(),
             content: false,
@@ -483,7 +500,13 @@ impl D3d12CommandList {
     /// COMMON. Buffers have no layout and their caches are clean after the decay, so neither is
     /// a hazard; the debug layer and GPU-based validation accept both. Only buffers rely on
     /// this, never textures.
-    fn prefix(mut targets: HashMap<usize, Decaying>, decaying: &HashMap<usize, Decaying>, promote: bool, prefix: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+    ///
+    /// On COMPUTE and COPY lists the first segment leaves every decaying resource to implicit
+    /// promotion, simultaneous-access textures too (spec 2026-12-02-async-queues §6.1): an
+    /// explicit transition there would make another queue's concurrent read of the resource
+    /// ERROR 1047. COMPUTE lists keep the buffers of copies within a buffer (`pinned`). Later
+    /// segments start with everything decayed and transition from COMMON on every list type.
+    fn prefix(mut targets: HashMap<usize, Decaying>, decaying: &HashMap<usize, Decaying>, segment: usize, ty: ListType, prefix: &mut Vec<D3D12_RESOURCE_BARRIER>) {
         for (k, d) in decaying {
             let t = targets.entry(*k).or_insert_with(|| d.fresh());
             t.pinned |= d.pinned;
@@ -495,8 +518,14 @@ impl D3d12CommandList {
         }
         for d in targets.values() {
             let uniform = d.first.iter().all(|s| *s == d.first[0]);
+            let implicit = segment == 0
+                && match ty {
+                    ListType::Direct => d.buffer && !d.pinned,
+                    ListType::Compute => !d.pinned,
+                    ListType::Copy => true,
+                };
             match d.first[0] {
-                _ if promote && d.buffer && !d.pinned => {}
+                _ if implicit => {}
                 Some(s) if uniform => transitions(prefix, &d.resource, Sub::Whole, D3D12_RESOURCE_STATE_COMMON, s),
                 _ => {
                     for (i, s) in d.first.iter().enumerate() {
@@ -516,11 +545,12 @@ impl D3d12CommandList {
     fn translate(&mut self, b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
         let uav = orders_uav(b);
         match class(b.resource) {
-            Class::Fixed | Class::Accel | Class::Persistent(_) => translate_kept(b, out),
+            Class::Fixed | Class::Accel | Class::Persistent(_) => translate_kept(b, out, &self.logical, self.ty),
             Class::Decaying(r) => {
+                let moved = out.len();
                 let d = self.decaying.entry(key(b.resource)).or_insert_with(|| Decaying::new(r));
-                let tracked = state(b.before, d.buffer);
-                let after = state(b.after, d.buffer);
+                let tracked = state(b.before, d.buffer, self.ty);
+                let after = state(b.after, d.buffer, self.ty);
                 // A subresource the list has not moved yet starts the list in `tracked`.
                 let before_of = |d: &Decaying, i: u32| d.current[i as usize].unwrap_or(tracked);
                 let (lo, hi) = match b.sub {
@@ -550,10 +580,67 @@ impl D3d12CommandList {
                 if uav && d.uav {
                     out.push(uav_barrier(Some(&d.resource)));
                 }
+                if out[moved..].iter().any(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                    self.explicit.insert(key(b.resource));
+                }
             }
         }
     }
+
+    /// Whether the list moves decaying `r` with an explicit transition (spec
+    /// 2026-12-02-async-queues §6.1): an in-list transition, the buffer of a copy within it, a
+    /// prefix of a later segment, and on DIRECT lists every simultaneous-access texture (their
+    /// prefix from COMMON).
+    fn records_explicit(&self, r: &D3d12Resource) -> bool {
+        let k = key(r);
+        if self.ty == ListType::Direct && !r.is_buffer() || self.explicit.contains(&k) {
+            return true;
+        }
+        let later = self.done.iter().skip(1).map(|s| &s.decaying).chain((!self.done.is_empty()).then_some(&self.decaying));
+        later.into_iter().any(|d| d.contains_key(&k))
+    }
 }
+
+/// `DeviceImpl::cross_queue` on D3D12 (spec 2026-12-02-async-queues §4.3, §6.1): a first use
+/// on a `to` list of `resource`, which a `from` list left in `before`.
+pub(crate) fn cross_queue(list: Option<&dyn CommandListImpl>, resource: &dyn ResourceImpl, before: State, from: ListType, after: State, to: ListType) -> CrossQueue {
+    match class(resource) {
+        Class::Fixed | Class::Accel => CrossQueue::Same,
+        Class::Persistent(_) => {
+            let b = state(before, false, from);
+            let nameable = match to {
+                // COPY lists leave persistent textures in COMMON (ERROR 1334 otherwise).
+                ListType::Copy => b == D3D12_RESOURCE_STATE_COMMON,
+                ListType::Compute => b.0 & !COMPUTE_STATES.0 == 0,
+                ListType::Direct => true,
+            };
+            if !nameable {
+                CrossQueue::Transition
+            } else if b != state(after, false, to) {
+                CrossQueue::Differs
+            } else {
+                CrossQueue::Same
+            }
+        }
+        // Decaying resources are COMMON at every ExecuteCommandLists boundary: only the receiving
+        // list's own explicit transitions can clash with another queue's reads (ERROR 1047).
+        Class::Decaying(r) => match list.and_then(|l| l.as_any()).and_then(|a| a.downcast_ref::<D3d12CommandList>()) {
+            Some(l) if !l.records_explicit(r) => CrossQueue::Same,
+            _ => CrossQueue::Differs,
+        },
+    }
+}
+
+/// The states a COMPUTE list's barriers may name.
+const COMPUTE_STATES: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+        | D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0
+        | D3D12_RESOURCE_STATE_COPY_SOURCE.0
+        | D3D12_RESOURCE_STATE_COPY_DEST.0
+        | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0,
+);
 
 /// PIX-readable event text: metadata 0 is a plain UTF-16 string (WINPIX_EVENT_UNICODE_VERSION).
 /// An interior NUL becomes a space, as on Vulkan.
@@ -584,8 +671,9 @@ fn orders_uav(b: &BarrierImpl<'_>) -> bool {
 
 /// The D3D12 barriers of a tracker barrier on a resource that does not decay to COMMON (Upload,
 /// Readback, acceleration structures, depth and sparse textures): the same in a list and in a
-/// submission's prefix. Decaying resources are the list's business (`translate`, `prefix`).
-fn translate_kept(b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+/// submission's prefix. Decaying resources are the list's business (`translate`, `prefix`). On a
+/// list of type `ty`; `before` maps by the type of the list that left it.
+fn translate_kept(b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>, logical: &Logical, ty: ListType) {
     match class(b.resource) {
         Class::Fixed | Class::Decaying(_) => {}
         Class::Accel => {
@@ -593,8 +681,10 @@ fn translate_kept(b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
                 push_unique_global_uav(out);
             }
         }
+        // A COPY list leaves persistent textures in COMMON (spec 2026-12-02-async-queues §6.1).
+        Class::Persistent(_) if ty == ListType::Copy => {}
         Class::Persistent(r) => {
-            let (before, after) = (state(b.before, r.is_buffer()), state(b.after, r.is_buffer()));
+            let (before, after) = (state(b.before, r.is_buffer(), logical.list_type(b.holder)), state(b.after, r.is_buffer(), ty));
             if before != after {
                 transitions(out, &r.resource, b.sub, before, after);
             }
@@ -611,7 +701,7 @@ fn translate_kept(b: &BarrierImpl<'_>, out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
 /// first barrier) is reached by implicit promotion for buffers and by a prefix transition for
 /// simultaneous-access textures (see `prefix`). The fix-up's `before` (the device state) is what
 /// the last list left, which decayed since.
-fn segment_prefixes<'a>(fixups: &[BarrierImpl<'_>], full: bool, decaying: impl Iterator<Item = &'a HashMap<usize, Decaying>>) -> Vec<Vec<D3D12_RESOURCE_BARRIER>> {
+fn segment_prefixes<'a>(fixups: &[BarrierImpl<'_>], full: bool, decaying: impl Iterator<Item = &'a HashMap<usize, Decaying>>, logical: &Logical, ty: ListType) -> Vec<Vec<D3D12_RESOURCE_BARRIER>> {
     let mut first = Vec::new();
     if full {
         push_unique_global_uav(&mut first);
@@ -621,14 +711,14 @@ fn segment_prefixes<'a>(fixups: &[BarrierImpl<'_>], full: bool, decaying: impl I
         match class(b.resource) {
             Class::Decaying(r) => {
                 let d = targets.entry(key(b.resource)).or_insert_with(|| Decaying::new(r));
-                let after = state(b.after, d.buffer);
+                let after = state(b.after, d.buffer, ty);
                 match b.sub {
                     Sub::Whole => d.first.iter_mut().for_each(|s| *s = Some(after)),
                     Sub::Sub(i) => d.first[i as usize] = Some(after),
                 }
                 d.dirty |= b.before.dirty && d.uav;
             }
-            _ => translate_kept(b, &mut first),
+            _ => translate_kept(b, &mut first, logical, ty),
         }
     }
     let mut targets = Some(targets);
@@ -636,7 +726,7 @@ fn segment_prefixes<'a>(fixups: &[BarrierImpl<'_>], full: bool, decaying: impl I
         .enumerate()
         .map(|(i, d)| {
             let mut prefix = if i == 0 { std::mem::take(&mut first) } else { Vec::new() };
-            D3d12CommandList::prefix(targets.take().unwrap_or_default(), d, i == 0, &mut prefix);
+            D3d12CommandList::prefix(targets.take().unwrap_or_default(), d, i, ty, &mut prefix);
             prefix
         })
         .collect()
@@ -704,7 +794,7 @@ impl RecordedImpl for D3d12Recorded {
         self.copies.iter().any(|c| c.last.load(Ordering::Acquire) <= self.logical.completed(c.queue))
     }
 
-    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         // The copy whose last execution completed, the older one if both did.
         let copy = self.copies.iter().min_by_key(|c| c.last.load(Ordering::Acquire)).ok_or_else(|| Error::Backend("a recorded list without native copies".into()))?;
         let last = copy.last.load(Ordering::Acquire);
@@ -713,10 +803,10 @@ impl RecordedImpl for D3d12Recorded {
             // older one completes first.
             self.logical.wait_for(copy.queue, last)?;
         }
-        let prefixes = segment_prefixes(fixups, full, copy.segments.iter().map(|s| &s.decaying));
+        let prefixes = segment_prefixes(fixups, full, copy.segments.iter().map(|s| &s.decaying), &self.logical, self.logical.list_type(copy.queue));
         let segments = prefixes.into_iter().zip(copy.segments.iter().map(|s| s.list.1.clone())).collect();
         let mut executed = 0;
-        let submitted = self.logical.execute_kept(copy.queue, segments, self.label.as_deref(), &mut executed);
+        let submitted = self.logical.execute_kept(copy.queue, segments, self.label.as_deref(), waits, &mut executed);
         // Stamped even if the signal failed after executing: the GPU may read them.
         if executed != 0 {
             for v in &copy.versions {
@@ -784,13 +874,27 @@ fn uav_capable(r: &D3d12Resource) -> bool {
     r.uav
 }
 
-/// The D3D12 state of a tracked access (stages do not matter, see the module comment).
-fn state(s: State, buffer: bool) -> D3D12_RESOURCE_STATES {
+/// The D3D12 state of a tracked access on a list of type `ty` (stages do not matter, see the
+/// module comment).
+fn state(s: State, buffer: bool, ty: ListType) -> D3D12_RESOURCE_STATES {
     // Reads of several kinds: all their read states at once (legal together).
-    s.access.kinds().fold(D3D12_RESOURCE_STATES(0), |all, a| all | single_state(a, buffer))
+    s.access.kinds().fold(D3D12_RESOURCE_STATES(0), |all, a| all | single_state(a, buffer, ty))
 }
 
-fn single_state(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
+fn single_state(access: Access, buffer: bool, ty: ListType) -> D3D12_RESOURCE_STATES {
+    match (access, ty) {
+        // COMPUTE lists cannot name PIXEL_SHADER_RESOURCE (ERROR 537, spec §6.1).
+        (Access::ShaderRead | Access::Constant | Access::AccelRead, ListType::Compute) if buffer => D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        (Access::ShaderRead | Access::Constant | Access::AccelRead, ListType::Compute) => D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        // COPY lists name COMMON, COPY_SOURCE and COPY_DEST only.
+        (Access::CopySrc, ListType::Copy) => D3D12_RESOURCE_STATE_COPY_SOURCE,
+        (Access::CopyDst | Access::CopyWithin, ListType::Copy) => D3D12_RESOURCE_STATE_COPY_DEST,
+        (_, ListType::Copy) => D3D12_RESOURCE_STATE_COMMON,
+        _ => single_direct(access, buffer),
+    }
+}
+
+fn single_direct(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
     match access {
         Access::ShaderRead | Access::Constant | Access::AccelRead if buffer => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
         Access::ShaderRead | Access::Constant | Access::AccelRead => D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
@@ -905,6 +1009,12 @@ fn unknown<T: Interface>(t: &T) -> Result<IUnknown> {
 
 impl CommandListImpl for D3d12CommandList {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
+        // A COPY list leaves persistent textures in COMMON, so no barrier can order two of its
+        // uses of one: they go in separate ExecuteCommandLists (spec 2026-12-02-async-queues
+        // §6.1, §12; two copies in one COPY list overlap).
+        if self.ty == ListType::Copy && self.content && barriers.iter().any(|b| matches!(class(b.resource), Class::Persistent(_)) && b.hazard()) {
+            self.split()?;
+        }
         let list = self.list()?;
         // Reused from call to call: lists record one barrier call per operation.
         let mut out = std::mem::take(&mut self.scratch);
@@ -1015,16 +1125,23 @@ impl CommandListImpl for D3d12CommandList {
                 // A copy within one texture names two subresources, which the tracker moved to
                 // COPY_SOURCE and COPY_DEST: nothing more. A copy within one buffer is one
                 // `CopyWithin` use, in COPY_DEST.
-                if src.resource == dst.resource && src.is_buffer() {
+                // On a COPY list the buffer is left to implicit promotion when the list has not
+                // moved it yet (spec 2026-12-02-async-queues §6.1, the promoted sequence below).
+                let promoted = self.ty == ListType::Copy && self.decaying.get(&key(src)).is_none_or(|d| d.current[0].is_none());
+                if src.resource == dst.resource && src.is_buffer() && !promoted {
                     self.assume_copy_dest(src);
                 }
                 match *copy {
                     // D3D12 has no state in which one buffer is both the source and the
                     // destination of a copy: go through a temporary buffer (COMMON, promoted to
                     // COPY_DEST by the first copy), the buffer in COPY_SOURCE then back in COPY_DEST.
+                    // On a COPY list a buffer still in COMMON is promoted to COPY_SOURCE by the
+                    // first copy instead of a transition (no first-use transitions there).
                     ResolvedCopy::BufferToBuffer { size, src_offset, dst_offset } if src.resource == dst.resource => {
                         let temp = super::raytracing::buffer(&logical, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON)?;
-                        self.emit(&list, &[transition(&src.resource, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        if !promoted {
+                            self.emit(&list, &[transition(&src.resource, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        }
                         unsafe { list.CopyBufferRegion(&temp, 0, &src.resource, src_offset, size) };
                         self.emit(
                             &list,
@@ -1032,6 +1149,10 @@ impl CommandListImpl for D3d12CommandList {
                         );
                         unsafe { list.CopyBufferRegion(&src.resource, dst_offset, &temp, 0, size) };
                         self.keep.push(unknown(&temp)?);
+                        // In COPY_DEST now, as the tracker's CopyWithin maps; an explicit move.
+                        let d = self.decaying.entry(key(src)).or_insert_with(|| Decaying::new(src));
+                        d.current[0] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                        self.explicit.insert(key(src));
                     }
                     _ => unsafe { src.record_copy(&list, dst, *copy) },
                 }
@@ -1140,13 +1261,13 @@ impl CommandListImpl for D3d12CommandList {
         Ok(())
     }
 
-    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let mut segments = std::mem::take(&mut self.done);
         let last_empty = !self.content && !segments.is_empty();
         segments.push(Segment { list, decaying: std::mem::take(&mut self.decaying) });
         // The first segment's prefix holds the fix-ups (see `segment_prefixes`).
-        let prefixes = segment_prefixes(fixups, full, segments.iter().map(|s| &s.decaying));
+        let prefixes = segment_prefixes(fixups, full, segments.iter().map(|s| &s.decaying), &self.logical, self.ty);
         let count = segments.len();
         let mut batches = Vec::with_capacity(count);
         for (i, (segment, prefix)) in segments.into_iter().zip(prefixes).enumerate() {
@@ -1158,7 +1279,7 @@ impl CommandListImpl for D3d12CommandList {
             batches.push((prefix, segment.list));
         }
         let mut executed = 0;
-        let submitted = self.logical.submit_segments(self.queue, batches, self.label.as_deref(), &mut executed);
+        let submitted = self.logical.submit_segments(self.queue, batches, self.label.as_deref(), waits, &mut executed);
         // Stamped even if the signal failed after executing: the GPU may read the tables.
         if executed != 0 {
             for v in self.versions.drain(..) {
@@ -1209,6 +1330,10 @@ impl CommandListImpl for D3d12CommandList {
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
 
@@ -1264,6 +1389,9 @@ impl CommandListImpl for D3d12CommandList {
         let heap = &timestamps(q)?.heap;
         let dst = resource(dst)?;
         let list = self.list()?;
+        if runs.iter().any(|r| !r.written) && self.logical.write_buffer_immediate.0 & self.ty.support_flag().0 == 0 {
+            return Err(Error::Value(format!("a resolve of unwritten timestamp slots on a {:?} list: the device has no WriteBufferImmediate there", self.ty)));
+        }
         // WriteBufferImmediate zeroes the slots nothing wrote (Q2); cast once, only when needed.
         let list2 = if runs.iter().any(|r| !r.written) { Some(list.cast::<ID3D12GraphicsCommandList2>().map_err(|_| Error::Unsupported("WriteBufferImmediate (ID3D12GraphicsCommandList2)".into()))?) } else { None };
         for run in runs {
@@ -1282,11 +1410,11 @@ impl CommandListImpl for D3d12CommandList {
         Ok(())
     }
 
-    fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State) -> Result<()> {
+    fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State, holder: QueueIndex) -> Result<()> {
         // Only persistent states need it: decaying resources are COMMON after any list.
         let Class::Persistent(r) = class(resource) else { return Ok(()) };
         let list = self.list()?;
-        let before = state(from, r.is_buffer());
+        let before = state(from, r.is_buffer(), self.logical.list_type(holder));
         if before != D3D12_RESOURCE_STATE_COMMON {
             let mut out = Vec::new();
             transitions(&mut out, &r.resource, sub, before, D3D12_RESOURCE_STATE_COMMON);

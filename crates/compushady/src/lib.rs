@@ -554,7 +554,8 @@ impl Swapchain {
             list,
             |state, list| {
                 for (sub, from) in state.states_of(key) {
-                    list.settle(texture, sub, from)?;
+                    let holder = state.holder_of(key, sub);
+                    list.settle(texture, sub, from, holder)?;
                 }
                 Ok(())
             },

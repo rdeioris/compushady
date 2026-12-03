@@ -363,9 +363,9 @@ impl Device {
     /// for their last writer and readers on other queues, under the device state lock.
     fn transition_list(&self, state: &mut DeviceState, items: &[Transition], oracle: &mut Oracle<'_>) -> Result<()> {
         let mut list = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable: false, kind: QueueKind::Main }))?;
-        for (key, sub, from, _) in items {
+        for (key, sub, from, holder, _) in items {
             let r = oracle.resource(*key).ok_or_else(|| Error::Backend("transition list: a resource the list does not hold".into()))?;
-            self.observe(list.settle(r.as_ref(), *sub, *from))?;
+            self.observe(list.settle(r.as_ref(), *sub, *from, *holder))?;
         }
         let waits = state.transition_waits(items, oracle);
         let fence = self.observe(list.submit(&[], false, &waits))?;
@@ -2088,16 +2088,16 @@ impl CommandList {
         Ok(())
     }
 
-    /// Return `sub` of `r`, left in `from` by the submitted lists, to the state of a new
-    /// resource before the present path reads it (see `CommandListImpl::settle`).
-    pub(crate) fn settle(&mut self, r: &Resource, sub: Sub, from: State) -> Result<()> {
+    /// Return `sub` of `r`, left in `from` by a list on physical queue `holder`, to the state of
+    /// a new resource before the present path reads it (see `CommandListImpl::settle`).
+    pub(crate) fn settle(&mut self, r: &Resource, sub: Sub, from: State, holder: QueueIndex) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
         let target = match r.inner.view_of() {
             Some((parent, _)) => parent.clone(),
             None => r.inner.clone(),
         };
-        let result = self.inner.settle(target.as_ref(), sub, from);
+        let result = self.inner.settle(target.as_ref(), sub, from, holder);
         self.resources.entry(resource_key(&target)).or_insert(target);
         if let Err(e) = result {
             self.poisoned = true;

@@ -1,6 +1,6 @@
-//! Direct3D 12 backend (windows-rs). Port of the legacy `d3d12.cpp`: one direct queue per
-//! device; GPU work is recorded in command lists (`command_list.rs`) whose resource states come
-//! from the core tracker.
+//! Direct3D 12 backend (windows-rs). Port of the legacy `d3d12.cpp`: a DIRECT (main), a
+//! COMPUTE and a COPY queue per device (spec 2026-12-02-async-queues §6.1); GPU work is recorded
+//! in command lists (`command_list.rs`) whose resource states come from the core tracker.
 
 mod command_list;
 mod compute;
@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{IUnknown, Interface};
 
-use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, CrossQueue, DeviceImpl, HeapImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl, Wait};
 use crate::stamps::{MAIN, Stamp};
 use crate::types::*;
 use crate::{Error, Format, Plane, Result};
@@ -184,11 +184,62 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     Ok(devices)
 }
 
+/// The physical index of the COMPUTE queue.
+pub(crate) const COMPUTE: QueueIndex = 1;
+/// The physical index of the COPY queue.
+pub(crate) const COPY: QueueIndex = 2;
+
+/// The type of a queue's lists: it decides the resource states their barriers may name (spec
+/// 2026-12-02-async-queues §6.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ListType {
+    Direct,
+    Compute,
+    Copy,
+}
+
+impl ListType {
+    fn of(t: D3D12_COMMAND_LIST_TYPE) -> Self {
+        match t {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE => ListType::Compute,
+            D3D12_COMMAND_LIST_TYPE_COPY => ListType::Copy,
+            _ => ListType::Direct,
+        }
+    }
+
+    /// Its bit in `OPTIONS3.WriteBufferImmediateSupportFlags`.
+    pub(crate) fn support_flag(self) -> D3D12_COMMAND_LIST_SUPPORT_FLAGS {
+        match self {
+            ListType::Direct => D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT,
+            ListType::Compute => D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE,
+            ListType::Copy => D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY,
+        }
+    }
+}
+
+/// An extra queue as the core sees it (spec 2026-12-02-async-queues §4.1).
+struct D3d12Queue {
+    index: QueueIndex,
+}
+
+impl super::QueueImpl for D3d12Queue {
+    fn index(&self) -> QueueIndex {
+        self.index
+    }
+    /// D3D12 decays every resource a COPY queue's `ExecuteCommandLists` touched to COMMON.
+    fn decays_to_common(&self) -> bool {
+        self.index == COPY
+    }
+}
+
 pub(crate) struct Logical {
     pub device: ID3D12Device,
-    /// The physical queues, by index (spec 2026-12-02-async-queues §4.1): the DIRECT queue
-    /// only, for now.
+    /// The physical queues, by index (spec 2026-12-02-async-queues §4.1): DIRECT (`MAIN`),
+    /// COMPUTE (`COMPUTE`) and COPY (`COPY`).
     queues: Vec<Queue>,
+    /// `OPTIONS3.WriteBufferImmediateSupportFlags`: the list types a resolve of unwritten
+    /// timestamp slots may run on (spec 2026-12-02-async-queues §3.2 note 3).
+    pub write_buffer_immediate: D3D12_COMMAND_LIST_SUPPORT_FLAGS,
     event: HANDLE,
     /// Objects whose owners went away while the GPU could still use them (on any queue),
     /// freed once every queue passed their stamp.
@@ -243,6 +294,7 @@ pub(crate) struct Queue {
     pub queue: ID3D12CommandQueue,
     /// The type of its lists.
     list_type: D3D12_COMMAND_LIST_TYPE,
+    pub kind: ListType,
     fence: ID3D12Fence,
     state: Mutex<Submission>,
     /// Free acceleration structure scratch chunks, with the fence value of their last list.
@@ -263,6 +315,7 @@ impl Queue {
             Ok(Self {
                 queue,
                 list_type,
+                kind: ListType::of(list_type),
                 fence,
                 state: Mutex::new(Submission {
                     free: vec![(allocator, list)],
@@ -339,6 +392,11 @@ impl Logical {
     /// Physical queue `q`.
     pub(crate) fn queue(&self, q: QueueIndex) -> &Queue {
         &self.queues[q]
+    }
+
+    /// The type of physical queue `q`'s lists.
+    pub(crate) fn list_type(&self, q: QueueIndex) -> ListType {
+        self.queues.get(q).map_or(ListType::Direct, |q| q.kind)
     }
 
     /// The main (DIRECT) queue: swapchains present from it, tile mappings and one-shot internal
@@ -463,8 +521,9 @@ impl Logical {
     /// simultaneous-access textures decay to COMMON between segments). Returns the fence value
     /// signaled when done. Once the lists are executed, `executed` is that value even when the
     /// signal fails: what they use stays busy until a later signal passes it. The prefix lists
-    /// are named after the list's `label`. On queue `q`, whose fence the value is of.
-    pub fn submit_segments(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+    /// are named after the list's `label`. On queue `q`, whose fence the value is of, after the
+    /// GPU `waits` for other queues' values.
+    pub fn submit_segments(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, label: Option<&str>, waits: &[Wait], executed: &mut u64) -> Result<u64> {
         let q = self.queue(q);
         let mut s = q.state.lock().unwrap();
         let mut closed = Ok(());
@@ -477,7 +536,7 @@ impl Logical {
         }
         let (prefixes, pairs): (Vec<_>, Vec<ListPair>) = segments.into_iter().unzip();
         let lists = prefixes.into_iter().zip(pairs.iter().map(|(_, l)| l.clone())).collect();
-        let submitted = self.execute(q, &mut s, lists, label, executed);
+        let submitted = self.execute(q, &mut s, lists, label, waits, executed);
         if *executed == 0 {
             s.free.extend(pairs);
         } else {
@@ -491,16 +550,17 @@ impl Logical {
     /// 2026-12-02-reusable-command-lists §5.2): they stay with their owner, which must not
     /// execute them again before the returned value is reached; only the prefix lists come from
     /// the pool (of queue `q`, which executes them).
-    pub fn execute_kept(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+    pub fn execute_kept(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, waits: &[Wait], executed: &mut u64) -> Result<u64> {
         let q = self.queue(q);
         let mut s = q.state.lock().unwrap();
-        self.execute(q, &mut s, segments, label, executed)
+        self.execute(q, &mut s, segments, label, waits, executed)
     }
 
-    /// Record and close the prefixes of closed `segments`, then execute each prefix and
-    /// segment and signal once (see `submit_segments`). The prefix pairs go back to the pool:
-    /// `pending` once executed, `free` if nothing was.
-    fn execute(&self, q: &Queue, s: &mut Submission, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, executed: &mut u64) -> Result<u64> {
+    /// Record and close the prefixes of closed `segments`, then make `q` wait on the GPU for
+    /// `waits` (`ID3D12CommandQueue::Wait`, spec 2026-12-02-async-queues §6.1), execute each
+    /// prefix and segment and signal once (see `submit_segments`). The prefix pairs go back to
+    /// the pool: `pending` once executed, `free` if nothing was.
+    fn execute(&self, q: &Queue, s: &mut Submission, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, waits: &[Wait], executed: &mut u64) -> Result<u64> {
         // Record and close every prefix before executing anything: an error executes nothing.
         let mut used = Vec::with_capacity(segments.len());
         let mut batches: Vec<Vec<Option<ID3D12CommandList>>> = Vec::with_capacity(segments.len());
@@ -525,6 +585,15 @@ impl Logical {
             }
             batch.push(list.cast::<ID3D12CommandList>().ok());
             batches.push(batch);
+        }
+        if failed.is_none() {
+            for &(on, value) in waits {
+                let Some(other) = self.queues.get(on) else { continue };
+                if let Err(e) = unsafe { q.queue.Wait(&other.fence, value) } {
+                    failed = Some(self.or_lost(hr("unable to wait for another queue's Fence")(e)));
+                    break;
+                }
+            }
         }
         if let Some(e) = failed {
             s.free.extend(used);
@@ -779,8 +848,11 @@ impl D3d12Device {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&self.adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("Unable to create ID3D12Device: {e}"))?;
             let device = device.ok_or("Unable to create ID3D12Device")?;
-            // DIRECT, so swapchains can present from the same queue.
+            // DIRECT, so swapchains can present from the same queue; then the extra queues at
+            // their physical indices (`COMPUTE`, `COPY`).
             let main = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let compute = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+            let copy = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
             let event = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
 
             let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
@@ -852,6 +924,15 @@ impl D3d12Device {
                 Ok(()) if va.MaxGPUVirtualAddressBitsPerResource >= 31 => va.MaxGPUVirtualAddressBitsPerResource.min(63),
                 _ => 31,
             };
+            let mut options3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let write_buffer_immediate = if device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &mut options3 as *mut _ as *mut _, std::mem::size_of_val(&options3) as u32)
+                .is_ok()
+            {
+                options3.WriteBufferImmediateSupportFlags
+            } else {
+                D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT
+            };
             let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -871,7 +952,8 @@ impl D3d12Device {
                 int64_atomics_shared,
                 info_queue,
                 device,
-                queues: vec![main],
+                queues: vec![main, compute, copy],
+                write_buffer_immediate,
                 event,
                 garbage: Mutex::default(),
                 names_used: AtomicBool::new(false),
@@ -909,10 +991,11 @@ impl DeviceImpl for D3d12Device {
             reusable_lists: true,
             int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
             int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
-            // The extra queues alias the main one until the backend creates them (spec
-            // 2026-12-02-async-queues §3.3); `Device::capabilities` sets `copy_timestamps`.
-            async_compute: false,
-            copy_queue: false,
+            // Every D3D12 device has COMPUTE and COPY queues; the driver decides how much they
+            // overlap (spec 2026-12-02-async-queues §3.3, §6.1). Copy lists write timestamps
+            // once they have their own query heap (Task 7): until then they cannot.
+            async_compute: l.is_some(),
+            copy_queue: l.is_some(),
             copy_timestamps: false,
         }
     }
@@ -1045,8 +1128,39 @@ impl DeviceImpl for D3d12Device {
         Ok(Arc::new(swapchain::D3d12Swapchain::new(self.logical()?, window, desc)?))
     }
 
-    fn create_command_list(&self, _desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
-        Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?, MAIN)?))
+    fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
+        let queue = match desc.kind {
+            crate::QueueKind::Main => MAIN,
+            crate::QueueKind::Compute => COMPUTE,
+            crate::QueueKind::Copy => COPY,
+        };
+        Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?, queue)?))
+    }
+
+    fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
+        self.logical().ok()?;
+        match kind {
+            crate::QueueKind::Main => None,
+            crate::QueueKind::Compute => Some(Arc::new(D3d12Queue { index: COMPUTE })),
+            crate::QueueKind::Copy => Some(Arc::new(D3d12Queue { index: COPY })),
+        }
+    }
+
+    #[allow(private_interfaces)]
+    fn cross_queue(
+        &self,
+        list: Option<&dyn super::CommandListImpl>,
+        resource: &dyn ResourceImpl,
+        _sub: crate::tracker::Sub,
+        before: crate::tracker::State,
+        from: QueueIndex,
+        after: crate::tracker::State,
+        to: QueueIndex,
+    ) -> CrossQueue {
+        match self.logical() {
+            Ok(l) => command_list::cross_queue(list, resource, before, l.list_type(from), after, l.list_type(to)),
+            Err(_) => CrossQueue::Same,
+        }
     }
 
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {

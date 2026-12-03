@@ -613,8 +613,9 @@ pub(crate) type TlasBlases = Arc<[(ResourceKey, Arc<dyn ResourceImpl>)]>;
 pub(crate) type ExtraUse = FirstUse;
 
 /// A subresource the receiving list's queue cannot take from its state (`CrossQueue::Transition`):
-/// the key, the subresource, the state it is in and the queue that left it.
-pub(crate) type Transition = (ResourceKey, Sub, State, QueueIndex);
+/// the key, the subresource, the state it is in, the queue that left it and the resource's
+/// subresource count.
+pub(crate) type Transition = (ResourceKey, Sub, State, QueueIndex, u32);
 
 /// The device side of a submission: the fix-ups, the GPU waits, and the subresources a
 /// transition list must move first.
@@ -854,7 +855,7 @@ impl DeviceState {
             }
             match oracle.cross_queue(key, s, before, r.holder, after) {
                 CrossQueue::Same => {}
-                CrossQueue::Transition if transitions => out.push((key, s, before, r.holder)),
+                CrossQueue::Transition if transitions => out.push((key, s, before, r.holder, subs)),
                 CrossQueue::Differs | CrossQueue::Transition => differs.push((key, sub)),
             }
         }
@@ -864,7 +865,7 @@ impl DeviceState {
     /// change waits like a write.
     pub fn transition_waits(&self, items: &[Transition], oracle: &mut dyn QueueOracle) -> Vec<Wait> {
         let mut waits = Waits { queue: MAIN, values: [0; QUEUES] };
-        for (key, sub, _, _) in items {
+        for (key, sub, _, _, _) in items {
             if let Some(records) = self.records.get(key) {
                 let m = match sub {
                     Sub::Whole => 0,
@@ -879,10 +880,10 @@ impl DeviceState {
     /// A transition list on the main queue, submitted at `value`, moved `items` to COMMON.
     pub fn commit_transition(&mut self, items: &[Transition], value: u64) {
         self.latest[MAIN] = self.latest[MAIN].max(value);
-        for (key, sub, _, _) in items {
+        for (key, sub, _, _, count) in items {
             let subs = match self.states.get(key) {
                 Some(Entry::Subs(v)) => v.len(),
-                _ => 1,
+                _ => (*count).max(1) as usize,
             };
             match sub {
                 Sub::Whole => {
@@ -1210,6 +1211,15 @@ impl DeviceState {
             Some(Entry::Whole(s)) => vec![(Sub::Whole, *s)],
             Some(Entry::Subs(v)) => v.iter().enumerate().map(|(m, s)| (Sub::Sub(m as u32), *s)).collect(),
         }
+    }
+
+    /// The physical queue whose list left `sub` of `key` in its state (main when unknown).
+    pub fn holder_of(&self, key: ResourceKey, sub: Sub) -> QueueIndex {
+        let m = match sub {
+            Sub::Whole => 0,
+            Sub::Sub(m) => m as usize,
+        };
+        self.records.get(&key).map_or(MAIN, |r| r.at(m).holder)
     }
 
     pub fn set_common(&mut self, key: ResourceKey) {

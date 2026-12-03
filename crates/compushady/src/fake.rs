@@ -277,7 +277,7 @@ impl CommandListImpl for FakeList {
     fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[crate::backend::TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
         Ok(())
     }
-    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State) -> Result<()> {
+    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State, _holder: crate::backend::QueueIndex) -> Result<()> {
         self.2 += 1;
         self.0.lock().unwrap().settles += 1;
         Ok(())

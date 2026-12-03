@@ -525,6 +525,11 @@ pub trait CommandListImpl: Send {
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None
     }
+    /// The list as `Any`, read only (D3D12's `cross_queue` asks the receiving list which
+    /// explicit transitions it records).
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
     /// Barriers emitted so far (tests only; Metal counts encoder boundaries; backends that emit none return 0).
     fn debug_barrier_count(&self) -> usize {
         0
@@ -537,11 +542,13 @@ pub trait CommandListImpl: Send {
     fn debug_scratch_bytes(&self) -> u64 {
         0
     }
-    /// Return `sub` of `resource`, which the submitted lists left in `from`, to the state of a
-    /// new resource before a submission the tracker does not see (the present path). Only state
-    /// based backends whose states persist across submissions need it (D3D12: COMMON).
+    /// Return `sub` of `resource`, which a list on physical queue `holder` left in `from`, to
+    /// the state of a new resource before a submission the tracker does not see (the present
+    /// path) or another queue's list that cannot take it from `from` (the transition list,
+    /// spec 2026-12-02-async-queues §4.3). Only state based backends whose states persist
+    /// across submissions need it (D3D12: COMMON; `from` maps by `holder`'s list type).
     #[allow(private_interfaces)]
-    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: crate::tracker::Sub, _from: crate::tracker::State) -> Result<()> {
+    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: crate::tracker::Sub, _from: crate::tracker::State, _holder: QueueIndex) -> Result<()> {
         Ok(())
     }
     /// Name the object in the backend (no-op where the API has no setter).

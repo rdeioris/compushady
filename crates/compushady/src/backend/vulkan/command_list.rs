@@ -768,7 +768,7 @@ impl CommandListImpl for VulkanCommandList {
     }
 
     #[allow(private_interfaces)]
-    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State) -> Result<()> {
+    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State, _holder: crate::backend::QueueIndex) -> Result<()> {
         // Nothing to return to (Vulkan states do not persist), but the builds come first.
         self.flush_builds()
     }
