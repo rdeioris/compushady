@@ -16,7 +16,9 @@
 //! (what the application thread spends), the median whole frame (with the wait), and the
 //! median `TlasInstances::write`.
 //!
-//!     cargo run --release -p compushady --example resubmit -- [--backend d3d12|vulkan|metal|wgpu] [--frames N] [--instances N] [--rounds N]
+//!     cargo run --release -p compushady --example resubmit -- [--backend d3d12|vulkan|metal|wgpu] [--frames N] [--instances N] [--rounds N] [--skip rays,timestamps]
+//!
+//! `--skip` leaves parts of the frame out, to see what each one costs.
 //!
 //! Needs DXC (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH).
 
@@ -170,8 +172,8 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(device: Device, instances: u32) -> Result<Frame> {
-        let caps = device.capabilities();
+    fn new(device: Device, instances: u32, skip: &[String]) -> Result<Frame> {
+        let caps = capabilities(&device, skip);
         let upload = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Upload, ..Default::default() })?;
         let constants = device.create_buffer(BufferDesc { size: 16, stride: 16, ..Default::default() })?;
         let args = gpu_buffer(&device, &bytes(&[GROUPS, 1, 1]), 0)?;
@@ -277,6 +279,18 @@ impl Frame {
     }
 }
 
+/// The device's capabilities without the parts `--skip` leaves out.
+fn capabilities(device: &Device, skip: &[String]) -> Capabilities {
+    let mut caps = device.capabilities();
+    if skip.iter().any(|s| s == "rays") {
+        (caps.raytracing, caps.raytracing_pipeline) = (false, false);
+    }
+    if skip.iter().any(|s| s == "timestamps") {
+        caps.timestamps = false;
+    }
+    caps
+}
+
 /// Instance `i` of `frame`: the unit box at x = 2i, z = (frame + i) mod 7.
 fn placements(frame: u64, count: u32) -> Vec<[[f32; 4]; 3]> {
     (0..count).map(|i| [[1.0, 0.0, 0.0, 2.0 * i as f32], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, ((frame + i as u64) % 7) as f32]]).collect()
@@ -354,8 +368,9 @@ fn main() -> Result<()> {
     let frames: u64 = arg("--frames").and_then(|s| s.parse().ok()).unwrap_or(1000);
     let instances: u32 = arg("--instances").and_then(|s| s.parse().ok()).unwrap_or(80);
     let rounds: u32 = arg("--rounds").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let skip: Vec<String> = arg("--skip").map(|s| s.split(',').map(str::to_owned).collect()).unwrap_or_default();
     let device = Device::best(backend)?;
-    let caps = device.capabilities();
+    let caps = capabilities(&device, &skip);
     if !caps.reusable_lists {
         return Err(Error::Unsupported(format!("reusable command lists on {}", backend.name())));
     }
@@ -366,7 +381,7 @@ fn main() -> Result<()> {
         if caps.raytracing_pipeline { "dispatch_rays" } else { "no dispatch_rays" },
         if caps.timestamps { "3 timestamps and a resolve" } else { "no timestamps" },
     );
-    let f = Frame::new(device, instances)?;
+    let f = Frame::new(device, instances, &skip)?;
     let mut list = f.device.create_reusable_command_list()?;
     list.set_label("tick");
     f.record(&mut list, true, 0)?;
