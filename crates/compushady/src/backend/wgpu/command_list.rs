@@ -309,7 +309,7 @@ impl CommandListImpl for WgpuCommandList {
         Ok(())
     }
 
-    fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         // Fix-ups and full barriers need nothing: wgpu orders submissions and their accesses.
         let Self { gpu, render, pass, encoder, .. } = *self;
         drop(render);

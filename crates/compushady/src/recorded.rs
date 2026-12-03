@@ -126,23 +126,25 @@ impl Device {
         };
         let has_builds = r.parts.has_builds();
         let label = if self.lost.breadcrumbs { list.label() } else { String::new() };
+        let queue = r.parts.queue();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (fence, read) = self.submit_parts(
             state,
             &r.parts,
-            |_| {},
-            |fixups, full| {
+            None,
+            |_, _| {},
+            |_, fixups, full, waits| {
                 // Under the device lock: the number follows the queue order (review I-7).
                 let n = r.submits.fetch_add(1, Ordering::Relaxed);
                 // Every execution builds in the same scratch memory: a full barrier orders this
                 // execution's builds after the previous one's.
-                body.submit(fixups, full || (has_builds && n > 0))
+                body.submit(fixups, full || (has_builds && n > 0), waits)
             },
-            |fence, submission| self.lost.record(crate::stamps::MAIN, r.id, submission, label, r.events.clone(), fence),
+            |fence, submission| self.lost.record(queue, r.id, submission, label, r.events.clone(), fence),
         )?;
         let mut keep = vec![list.inner.clone() as Keep];
         keep.extend(read);
-        Ok(Fence::new(fence, crate::stamps::MAIN, keep, &self.waits, &self.lost))
+        Ok(Fence::new(fence, queue, keep, &self.waits, &self.lost))
     }
 
     /// Submit `list` by recording its operation log again into a one-shot list (spec §5.1),
@@ -150,7 +152,7 @@ impl Device {
     /// submission of the recorded list. A failure leaves the recorded list usable.
     fn replay(&self, list: &RecordedList) -> Result<Fence> {
         let r = &list.inner;
-        let mut one_shot = self.new_command_list_as(false, Some(r.id))?;
+        let mut one_shot = self.new_command_list_as(false, Some(r.id), crate::QueueKind::Main)?;
         let label = list.label();
         if !label.is_empty() {
             one_shot.set_label(&label);
@@ -164,7 +166,7 @@ impl Device {
     /// The backend list of a second native copy of the recorded list `id` (spec §5.2): `log`
     /// recorded again, with the same snapshots, into a one-shot list labelled `label`.
     pub(crate) fn native_copy(&self, id: u64, label: &str, log: &[LoggedOp]) -> Result<Box<dyn CommandListImpl>> {
-        let mut list = self.new_command_list_as(false, Some(id))?;
+        let mut list = self.new_command_list_as(false, Some(id), crate::QueueKind::Main)?;
         if !label.is_empty() {
             list.set_label(label);
         }

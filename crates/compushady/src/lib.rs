@@ -23,12 +23,15 @@ mod bindings;
 mod command_list;
 mod copy;
 mod error;
+#[cfg(test)]
+mod fake;
 mod accel;
 mod fence;
 mod heap;
 mod layout;
 mod lost;
 mod oplog;
+mod queue;
 mod groups;
 pub mod format;
 mod raster_state;
@@ -64,6 +67,7 @@ pub use format::{Format, Plane, PlaneInfo};
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
+pub use queue::Queue;
 pub use recorded::RecordedList;
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
@@ -86,6 +90,8 @@ pub struct Device {
     limits: Arc<std::sync::OnceLock<Limits>>,
     /// The sticky lost state, shared with its fences and objects.
     pub(crate) lost: Arc<lost::Lost>,
+    /// The queues the backend created (spec 2026-12-02-async-queues §4.1).
+    pub(crate) queues: Arc<queue::Queues>,
 }
 
 /// `COMPUSHADY_BREADCRUMBS=1` turns breadcrumbs on whatever the options say.
@@ -150,7 +156,8 @@ impl Device {
 
     fn wrap(inner: Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Device {
         let lost = lost::Lost::new(&inner, breadcrumbs);
-        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), limits: Arc::default(), lost }
+        let queues = Arc::new(queue::Queues::new(&inner));
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), limits: Arc::default(), lost, queues }
     }
 
     /// The device was lost (spec §6.1): every later fallible call on it or its objects returns
@@ -280,7 +287,13 @@ impl Device {
         self.inner.info()
     }
     pub fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+        let mut caps = self.inner.capabilities();
+        // An aliased copy queue writes timestamps as the main queue does (spec
+        // 2026-12-02-async-queues §3.3).
+        if self.queues.aliased(QueueKind::Copy) {
+            caps.copy_timestamps = caps.timestamps;
+        }
+        caps
     }
     /// Sizes and counts of the device ([`Limits`]).
     pub fn limits(&self) -> Limits {
@@ -545,7 +558,11 @@ impl Swapchain {
                 }
                 Ok(())
             },
-            |state| state.set_common(key),
+            |state, value| {
+                state.set_common(key);
+                // The present reads the texture on the main queue, after this list.
+                state.record_read(key, stamps::MAIN, value);
+            },
         )?;
         self.device.lost.observe(self.inner.present(texture.inner.as_ref(), x, y))
     }
@@ -891,8 +908,15 @@ impl Resource {
             .iter()
             .map(|t| backend::TileMappingImpl { x: t.x, y: t.y, z: t.z, slice: t.slice, heap: t.heap.map(|(h, o)| (&h.inner, o)) })
             .collect();
+        // Under the device state lock: the bind is a write on the main queue that later uses on
+        // every queue wait for (spec 2026-12-02-async-queues §4.2 "Sparse binds").
+        let mut state = self.device.state.lock().unwrap_or_else(|e| e.into_inner());
         let fence = self.device.observe(self.inner.bind_tiles_submit(&mappings))?;
-        self.mark_dirty();
+        match fence.point() {
+            Some((queue, value)) => state.record_write(tracked_key(&self.inner), queue, value),
+            None => state.mark_dirty(tracked_key(&self.inner)),
+        }
+        drop(state);
         let mut keep: Vec<Arc<dyn std::any::Any + Send + Sync>> = vec![Arc::new(self.inner.clone())];
         keep.extend(tiles.iter().filter_map(|t| t.heap).map(|(h, _)| Arc::new(h.inner.clone()) as Arc<dyn std::any::Any + Send + Sync>));
         Ok(Fence::new(fence, stamps::MAIN, keep, &self.device.waits, &self.device.lost))

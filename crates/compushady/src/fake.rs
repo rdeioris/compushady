@@ -1,0 +1,545 @@
+//! A fake backend for the core's tests (no GPU): it logs what it is asked, gives a device one,
+//! two or three physical queues with fence values, and answers the queue hooks per test.
+#![allow(dead_code)]
+
+use std::any::Any;
+use std::sync::{Arc, Mutex};
+
+use crate::backend::{
+    BarrierImpl, CommandListImpl, CommandListImplDesc, ComputeDescImpl, ComputeImpl, CrossQueue, DeviceImpl, FenceImpl, GroupCmd, HeapImpl, Op, QueueImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, RayTracerDescImpl, RayTracerImpl,
+    RecordedBindings, RecordedImpl, ResourceImpl, ResourceInfo, SamplerImpl, TileMappingImpl, TimestampsImpl, Wait,
+};
+use crate::stamps::{MAIN, QUEUES};
+use crate::tracker::{Access, Stages, State, Sub};
+use crate::{BackendKind, BindingClass, BufferDesc, Capabilities, Device, DeviceInfo, Error, Format, FormatCaps, HeapType, QueueKind, Result, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+
+/// What the fake backend saw.
+#[derive(Default)]
+pub(crate) struct Log {
+    /// What `limits` returns (`None`: the fake's defaults).
+    pub(crate) limits: Option<crate::Limits>,
+    pub(crate) records: usize,
+    /// The recorded operations by name, with barrier batches ("barriers") and full barriers.
+    pub(crate) ops: Vec<&'static str>,
+    /// `untracked` of the last `BeginRender`.
+    pub(crate) untracked: Option<bool>,
+    /// The device reports no graphics pipelines.
+    pub(crate) no_rasterizer: bool,
+    pub(crate) full_barriers: usize,
+    /// `full` of each submit.
+    pub(crate) submits: Vec<bool>,
+    /// Fail the record call with this index.
+    pub(crate) fail_record: Option<usize>,
+    /// Submits fail with a device loss.
+    pub(crate) lose_on_submit: bool,
+    /// Group commands, as "push <name> <seq>", "pop <seq>", "marker <name> <seq>".
+    pub(crate) groups: Vec<String>,
+    /// The device reports no ray tracing pipelines.
+    pub(crate) no_rt_pipeline: bool,
+    /// What `rays_indirect_args_access` returns (`None`: the trait's default).
+    pub(crate) rays_access: Option<(Access, Stages)>,
+    /// The `after` access of every barrier the backend got, in order.
+    pub(crate) barrier_after: Vec<Access>,
+    /// `CommandListImplDesc::reusable` of each list created.
+    pub(crate) created: Vec<bool>,
+    /// `FakeRecorded::ready` returns false.
+    pub(crate) recorded_busy: bool,
+    /// Each `FakeRecorded::submit`: the fixups' accesses (before, after), and `full`.
+    pub(crate) recorded_submits: Vec<(Vec<(Access, Access)>, bool)>,
+    /// `FakeRecorded`s dropped.
+    pub(crate) recorded_drops: usize,
+    /// `FakeList::finish` makes no native body: every submission replays the log.
+    pub(crate) no_native: bool,
+    /// Each `set_label` of a list.
+    pub(crate) labels: Vec<String>,
+    /// The push bytes of each dispatch, and the resolved region of each copy.
+    pub(crate) pushes: Vec<Vec<u8>>,
+    pub(crate) copies: Vec<crate::ResolvedCopy>,
+    /// Each one-shot submit's fixups: the resource's size and the accesses (before, after).
+    pub(crate) fixups: Vec<Vec<(u64, Access, Access)>>,
+    /// `finish` takes a second copy (`wants_second_copy`), as on D3D12.
+    pub(crate) second_copy: bool,
+    /// `finish_with_second` calls.
+    pub(crate) second_copies: usize,
+    /// Physical queues the device has (spec 2026-12-02-async-queues): 1 (or 0) aliases both
+    /// extra kinds, 2 adds a compute queue (copy aliases main), 3 a copy queue too.
+    pub(crate) queues: usize,
+    /// The copy queue leaves what its lists touch in COMMON (`QueueImpl::decays_to_common`).
+    pub(crate) copy_decays: bool,
+    /// Fences stay pending until waited for (else each completes at submit).
+    pub(crate) pending: bool,
+    /// Per queue, the last fence value submitted and the value completed.
+    pub(crate) values: [u64; QUEUES],
+    pub(crate) completed: [u64; QUEUES],
+    /// Every submission, one-shot, recorded, transition list or sparse bind, in order.
+    pub(crate) submitted: Vec<Submitted>,
+    /// What `cross_queue` answers (`None`: the default, `Same`).
+    pub(crate) cross: Option<CrossQueue>,
+    /// Each `cross_queue` question: (before, from, after, to).
+    pub(crate) asked: Vec<(Access, QueueIndex, Access, QueueIndex)>,
+    /// The device has timestamps.
+    pub(crate) timestamps: bool,
+    /// `settle` calls of lists.
+    pub(crate) settles: usize,
+    /// The device reports no ray tracing (BLAS, TLAS and native TLAS instances otherwise).
+    pub(crate) no_raytracing: bool,
+    /// Each `WriteTlasTransforms`: (offset, first, count).
+    pub(crate) transform_writes: Vec<(u64, u32, u32)>,
+    /// Each `TlasInstancesImpl::write` (`None`) or `write_range` (`Some(first)`), with the
+    /// instance count.
+    pub(crate) instance_writes: Vec<(Option<u32>, usize)>,
+    /// Submits return this fence (completed by hand) instead of the queue's next value.
+    pub(crate) fence: Option<Arc<ManualFence>>,
+}
+
+/// A fence a test completes by hand.
+#[derive(Default)]
+pub(crate) struct ManualFence(pub(crate) std::sync::atomic::AtomicBool);
+
+impl FenceImpl for ManualFence {
+    fn is_done(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn wait(&self) -> Result<()> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Native TLAS instances of the fake backend (read at execution, as on D3D12 and Vulkan).
+pub(crate) struct FakeInstances(Arc<Mutex<Log>>);
+
+impl crate::backend::TlasInstancesImpl for FakeInstances {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn write(&self, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
+        self.0.lock().unwrap().instance_writes.push((None, instances.len()));
+        Ok(())
+    }
+    fn write_range(&self, first: u32, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
+        self.0.lock().unwrap().instance_writes.push((Some(first), instances.len()));
+        Ok(())
+    }
+}
+
+/// One submission the fake backend saw.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Submitted {
+    pub(crate) queue: QueueIndex,
+    pub(crate) value: u64,
+    pub(crate) waits: Vec<Wait>,
+    /// The fix-ups' accesses (before, after), holders, and whether `before` was dirty.
+    pub(crate) fixups: Vec<(Access, Access, QueueIndex, bool)>,
+    pub(crate) full: bool,
+    /// `settle` calls recorded into the list (a transition list has some).
+    pub(crate) settles: usize,
+}
+
+impl Log {
+    /// The next fence value of `queue`, as a fence (completed at once unless `pending`), or the
+    /// manual `fence` when a test set one.
+    fn fence(&mut self, log: &Arc<Mutex<Log>>, queue: QueueIndex) -> Arc<dyn FenceImpl> {
+        self.values[queue] += 1;
+        let value = self.values[queue];
+        if !self.pending {
+            self.completed[queue] = value;
+        }
+        if let Some(f) = &self.fence {
+            return f.clone();
+        }
+        Arc::new(FakeFence { log: log.clone(), queue, value })
+    }
+
+    /// The submissions' waits, in order.
+    pub(crate) fn waits(&self) -> Vec<Vec<Wait>> {
+        self.submitted.iter().map(|s| s.waits.clone()).collect()
+    }
+}
+
+/// A fence of the fake backend: value `value` of physical queue `queue`.
+pub(crate) struct FakeFence {
+    log: Arc<Mutex<Log>>,
+    queue: QueueIndex,
+    value: u64,
+}
+
+impl FenceImpl for FakeFence {
+    fn is_done(&self) -> bool {
+        self.log.lock().unwrap().completed[self.queue] >= self.value
+    }
+    fn wait(&self) -> Result<()> {
+        let mut log = self.log.lock().unwrap();
+        log.completed[self.queue] = log.completed[self.queue].max(self.value);
+        Ok(())
+    }
+    fn point(&self) -> Option<(QueueIndex, u64)> {
+        Some((self.queue, self.value))
+    }
+}
+
+/// An extra queue of the fake backend.
+struct FakeQueue {
+    index: QueueIndex,
+    decays: bool,
+}
+
+impl QueueImpl for FakeQueue {
+    fn index(&self) -> QueueIndex {
+        self.index
+    }
+    fn decays_to_common(&self) -> bool {
+        self.decays
+    }
+}
+
+/// A list of the fake backend, for physical queue `.1`, with its `settle` calls (`.2`).
+pub(crate) struct FakeList(Arc<Mutex<Log>>, QueueIndex, usize);
+
+impl CommandListImpl for FakeList {
+    fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
+        let mut log = self.0.lock().unwrap();
+        log.ops.push("barriers");
+        log.barrier_after.extend(barriers.iter().map(|b| b.after.access));
+        Ok(())
+    }
+    fn full_barrier(&mut self) -> Result<()> {
+        let mut log = self.0.lock().unwrap();
+        log.full_barriers += 1;
+        log.ops.push("full_barrier");
+        Ok(())
+    }
+    fn record(&mut self, op: Op<'_>) -> Result<()> {
+        let mut log = self.0.lock().unwrap();
+        log.records += 1;
+        let name = match op {
+            Op::BeginRender { pass } => {
+                log.untracked = Some(pass.untracked);
+                "BeginRender"
+            }
+            Op::EndRender => "EndRender",
+            Op::Draw { .. } => "Draw",
+            Op::DrawIndexed { .. } => "DrawIndexed",
+            Op::SetIndexBuffer { .. } => "SetIndexBuffer",
+            Op::SetViewport(_) => "SetViewport",
+            Op::Copy { copy, .. } => {
+                log.copies.push(*copy);
+                "Copy"
+            }
+            Op::Dispatch { push, .. } => {
+                log.pushes.push(push.to_vec());
+                "Dispatch"
+            }
+            Op::DispatchIndirect { .. } => "DispatchIndirect",
+            Op::DispatchRaysIndirect { .. } => "DispatchRaysIndirect",
+            Op::BuildTlasFrom { .. } => "BuildTlasFrom",
+            Op::BuildBlas { .. } => "BuildBlas",
+            Op::WriteTlasTransforms { offset, first, count, .. } => {
+                log.transform_writes.push((offset, first, count));
+                "WriteTlasTransforms"
+            }
+            _ => "other",
+        };
+        log.ops.push(name);
+        if log.fail_record == Some(log.records - 1) {
+            return Err(Error::Backend("fake record failure".into()));
+        }
+        Ok(())
+    }
+    fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
+        let mut log = self.0.lock().unwrap();
+        let (op, text) = match cmd {
+            GroupCmd::Push { name, seq } => ("Push", format!("push {name} {seq}")),
+            GroupCmd::Pop { seq } => ("Pop", format!("pop {seq}")),
+            GroupCmd::Marker { name, seq } => ("Marker", format!("marker {name} {seq}")),
+        };
+        log.ops.push(op);
+        log.groups.push(text);
+        Ok(())
+    }
+    fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>> {
+        if self.0.lock().unwrap().lose_on_submit {
+            return Err(Error::DeviceLost { reason: "fake removal".into(), report: None });
+        }
+        let mut log = self.0.lock().unwrap();
+        if self.2 == 0 {
+            log.submits.push(full);
+            log.fixups.push(fixups.iter().map(|b| (b.resource.info().size, b.before.access, b.after.access)).collect());
+        }
+        let fence = log.fence(&self.0, self.1);
+        let value = log.values[self.1];
+        log.submitted.push(Submitted { queue: self.1, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: self.2 });
+        Ok(fence)
+    }
+    fn write_timestamp(&mut self, _q: &dyn TimestampsImpl, _index: u32) -> Result<()> {
+        Ok(())
+    }
+    fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[crate::backend::TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
+        Ok(())
+    }
+    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State) -> Result<()> {
+        self.2 += 1;
+        self.0.lock().unwrap().settles += 1;
+        Ok(())
+    }
+    fn set_label(&mut self, label: &str) {
+        self.0.lock().unwrap().labels.push(label.to_string());
+    }
+    fn finish(self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        if self.0.lock().unwrap().no_native {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(FakeRecorded(self.0.clone()))))
+    }
+    fn wants_second_copy(&self) -> bool {
+        self.0.lock().unwrap().second_copy
+    }
+    fn finish_with_second(self: Box<Self>, _second: Box<dyn CommandListImpl>) -> Result<Option<Box<dyn RecordedImpl>>> {
+        self.0.lock().unwrap().second_copies += 1;
+        self.finish()
+    }
+}
+
+/// A finished reusable list of the fake backend.
+pub(crate) struct FakeRecorded(Arc<Mutex<Log>>);
+
+impl RecordedImpl for FakeRecorded {
+    fn ready(&self) -> bool {
+        !self.0.lock().unwrap().recorded_busy
+    }
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>> {
+        let accesses = fixups.iter().map(|b| (b.before.access, b.after.access)).collect();
+        let mut log = self.0.lock().unwrap();
+        log.recorded_submits.push((accesses, full));
+        let fence = log.fence(&self.0, MAIN);
+        let value = log.values[MAIN];
+        log.submitted.push(Submitted { queue: MAIN, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: 0 });
+        Ok(fence)
+    }
+}
+
+impl Drop for FakeRecorded {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().recorded_drops += 1;
+    }
+}
+
+/// A resource of the fake backend (`.1`: the log, for sparse binds; `.2`: an acceleration
+/// structure).
+pub(crate) struct FakeResource(ResourceInfo, Arc<Mutex<Log>>, bool);
+
+impl ResourceImpl for FakeResource {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn can_be_target(&self) -> bool {
+        self.0.texture.is_some_and(|t| !t.sparse)
+    }
+    fn info(&self) -> &ResourceInfo {
+        &self.0
+    }
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+        unimplemented!()
+    }
+    fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+        unimplemented!()
+    }
+    fn is_acceleration_structure(&self) -> bool {
+        self.2
+    }
+    /// A bind on the main queue, as D3D12 and Vulkan do.
+    fn bind_tiles_submit(&self, _tiles: &[TileMappingImpl<'_>]) -> Result<Arc<dyn FenceImpl>> {
+        let mut log = self.1.lock().unwrap();
+        let fence = log.fence(&self.1, MAIN);
+        let value = log.values[MAIN];
+        log.submitted.push(Submitted { queue: MAIN, value, waits: Vec::new(), fixups: Vec::new(), full: false, settles: 0 });
+        Ok(fence)
+    }
+}
+
+pub(crate) struct FakeCompute;
+
+impl ComputeImpl for FakeCompute {
+    fn snapshot(&self) -> RecordedBindings {
+        Arc::new(())
+    }
+    fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct FakeRasterizer;
+
+impl RasterizerImpl for FakeRasterizer {
+    fn snapshot(&self) -> RecordedBindings {
+        Arc::new(())
+    }
+    fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct FakeRayTracer;
+
+impl RayTracerImpl for FakeRayTracer {
+    fn snapshot(&self) -> RecordedBindings {
+        Arc::new(())
+    }
+    fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct FakeDevice {
+    info: DeviceInfo,
+    log: Arc<Mutex<Log>>,
+}
+
+impl FakeDevice {
+    pub(crate) fn new(log: Arc<Mutex<Log>>) -> Self {
+        Self { info: DeviceInfo::default(), log }
+    }
+
+    fn accel(&self, size: u64) -> Arc<dyn ResourceImpl> {
+        let desc = BufferDesc { size, ..Default::default() };
+        let info = ResourceInfo { texture: None, buffer: Some(desc), size, heap_size: size, row_pitch: 0, heap_type: HeapType::Default };
+        Arc::new(FakeResource(info, self.log.clone(), true))
+    }
+}
+
+impl DeviceImpl for FakeDevice {
+    fn backend(&self) -> BackendKind {
+        BackendKind::Vulkan
+    }
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    fn capabilities(&self) -> Capabilities {
+        let log = self.log.lock().unwrap();
+        Capabilities {
+            rasterizer: !log.no_rasterizer,
+            bindless: true,
+            raytracing: !log.no_raytracing,
+            raytracing_pipeline: !log.no_rt_pipeline,
+            reusable_lists: true,
+            timestamps: log.timestamps,
+            async_compute: log.queues >= 2,
+            copy_queue: log.queues >= 3,
+            ..Default::default()
+        }
+    }
+    fn limits(&self) -> crate::Limits {
+        if let Some(l) = self.log.lock().unwrap().limits {
+            return l;
+        }
+        crate::Limits {
+            max_texture_2d: 16384,
+            max_texture_array_layers: 2048,
+            max_buffer_size: 1 << 31,
+            max_structured_buffer_range: 1 << 31,
+            max_texel_buffer_elements: 1 << 27,
+            max_constant_buffer_range: 65536,
+            max_color_targets: 8,
+            max_color_target_bytes_per_sample: 64,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_workgroups_per_dimension: 65535,
+            max_srv_per_stage: 128,
+            max_uav_per_stage: 64,
+            max_samplers_per_stage: 16,
+        }
+    }
+    fn shader_binary_type(&self) -> ShaderBinaryType {
+        ShaderBinaryType::Spirv
+    }
+    fn create_heap(&self, _heap_type: HeapType, _size: u64) -> Result<Arc<dyn HeapImpl>> {
+        unimplemented!()
+    }
+    fn create_buffer(&self, desc: &BufferDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        let info = ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: desc.size, row_pitch: 0, heap_type: desc.heap_type };
+        Ok(Arc::new(FakeResource(info, self.log.clone(), false)))
+    }
+    fn create_texture(&self, desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
+        let size = desc.width as u64 * desc.height as u64 * desc.depth as u64 * 4;
+        let info = ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch: desc.width * 4, heap_type: HeapType::Default };
+        Ok(Arc::new(FakeResource(info, self.log.clone(), false)))
+    }
+    fn format_caps(&self, format: Format) -> FormatCaps {
+        // Depth-stencil textures too (kind checks refuse their copies on extra queues).
+        crate::backend::legacy_caps(if format == Format::D24_UNORM_S8_UINT { Format::D32_FLOAT } else { format })
+    }
+    fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
+        unimplemented!()
+    }
+    fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
+        Ok(Arc::new(FakeCompute))
+    }
+    fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        Ok(Arc::new(FakeRasterizer))
+    }
+    fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
+        Ok(Arc::new(FakeRayTracer))
+    }
+    #[allow(private_interfaces)]
+    fn rays_indirect_args_access(&self) -> (Access, Stages) {
+        self.log.lock().unwrap().rays_access.unwrap_or((Access::Indirect, Stages::INDIRECT))
+    }
+    fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>> {
+        self.log.lock().unwrap().created.push(desc.reusable);
+        let queue = match desc.kind {
+            QueueKind::Main => MAIN,
+            kind => self.queue(kind).map_or(MAIN, |q| q.index()),
+        };
+        Ok(Box::new(FakeList(self.log.clone(), queue, 0)))
+    }
+    fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(self.accel(256))
+    }
+    fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(self.accel(512))
+    }
+    /// Read at execution, as on D3D12 and Vulkan.
+    fn create_tlas_instances(&self, _max: u32) -> Result<Arc<dyn crate::backend::TlasInstancesImpl>> {
+        Ok(Arc::new(FakeInstances(self.log.clone())))
+    }
+    fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
+        Ok(Arc::new(FakeTimestamps))
+    }
+    fn completed(&self, queue: QueueIndex) -> u64 {
+        self.log.lock().unwrap().completed[queue]
+    }
+    fn queue(&self, kind: QueueKind) -> Option<Arc<dyn QueueImpl>> {
+        let log = self.log.lock().unwrap();
+        match kind {
+            QueueKind::Compute if log.queues >= 2 => Some(Arc::new(FakeQueue { index: 1, decays: false })),
+            QueueKind::Copy if log.queues >= 3 => Some(Arc::new(FakeQueue { index: 2, decays: log.copy_decays })),
+            _ => None,
+        }
+    }
+    #[allow(private_interfaces)]
+    fn cross_queue(&self, _list: Option<&dyn CommandListImpl>, _resource: &dyn ResourceImpl, _sub: Sub, before: State, from: QueueIndex, after: State, to: QueueIndex) -> CrossQueue {
+        let mut log = self.log.lock().unwrap();
+        log.asked.push((before.access, from, after.access, to));
+        log.cross.unwrap_or(CrossQueue::Same)
+    }
+}
+
+/// Timestamp slots of the fake backend.
+struct FakeTimestamps;
+
+impl TimestampsImpl for FakeTimestamps {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub(crate) fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
+    let log = Arc::new(Mutex::new(Log { fail_record, ..Default::default() }));
+    (Device::wrap(Arc::new(FakeDevice::new(log.clone())), false), log)
+}
+
+/// A fake device with `queues` physical queues (1 to 3) whose fences stay pending until waited
+/// for.
+pub(crate) fn fake_queues(queues: usize) -> (Device, Arc<Mutex<Log>>) {
+    let log = Arc::new(Mutex::new(Log { queues, pending: true, ..Default::default() }));
+    (Device::wrap(Arc::new(FakeDevice::new(log.clone())), false), log)
+}

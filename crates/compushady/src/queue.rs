@@ -1,0 +1,168 @@
+//! Device queues (spec docs/superpowers/specs/2026-12-02-async-queues-design.md §3, §4): the
+//! main queue, and a compute and a copy queue that run concurrently with it where the backend
+//! can, or alias it.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::backend::{DeviceImpl, QueueImpl, QueueIndex};
+use crate::fence::{Fence, GpuFuture};
+use crate::stamps::{MAIN, QUEUES};
+use crate::{CommandList, Device, Error, QueueKind, Result};
+
+/// A device's queues, asked of the backend once.
+pub(crate) struct Queues {
+    /// Per kind: its physical index, and the backend queue (`None`: aliases the main queue).
+    kinds: [(QueueIndex, Option<Arc<dyn QueueImpl>>); 3],
+    /// Per physical queue: `QueueImpl::decays_to_common`.
+    decays: [bool; QUEUES],
+    /// Transition lists submitted (`Device::transition_list_count`).
+    pub(crate) transition_lists: AtomicU64,
+}
+
+impl Queues {
+    pub(crate) fn new(inner: &Arc<dyn DeviceImpl>) -> Self {
+        let mut kinds: [(QueueIndex, Option<Arc<dyn QueueImpl>>); 3] = [(MAIN, None), (MAIN, None), (MAIN, None)];
+        let mut decays = [false; QUEUES];
+        for kind in [QueueKind::Compute, QueueKind::Copy] {
+            if let Some(q) = inner.queue(kind) {
+                let index = q.index();
+                assert!(index != MAIN && index < QUEUES, "a backend's extra queue has physical index {index}");
+                decays[index] |= q.decays_to_common();
+                kinds[kind as usize] = (index, Some(q));
+            }
+        }
+        Self { kinds, decays, transition_lists: AtomicU64::new(0) }
+    }
+
+    /// The physical queue of `kind`.
+    pub(crate) fn index(&self, kind: QueueKind) -> QueueIndex {
+        self.kinds[kind as usize].0
+    }
+
+    /// `kind` aliases the main queue.
+    pub(crate) fn aliased(&self, kind: QueueKind) -> bool {
+        self.kinds[kind as usize].1.is_none()
+    }
+
+    /// Lists on physical queue `queue` leave what they touch in COMMON.
+    pub(crate) fn decays(&self, queue: QueueIndex) -> bool {
+        self.decays[queue]
+    }
+}
+
+/// One of a device's queues ([`Device::queue`]). Cheap to clone; it keeps the device alive.
+///
+/// Each queue runs its submissions in order. Two queues are ordered by the GPU waits the core
+/// inserts for the resources the lists use (a read waits for the last write on another queue,
+/// a write for the last write and every reader), and by [`Queue::wait`]. Where the backend
+/// cannot run a kind concurrently ([`Capabilities::async_compute`](crate::Capabilities::async_compute),
+/// [`Capabilities::copy_queue`](crate::Capabilities::copy_queue)), its queue aliases the main
+/// one: the same API and results, no overlap.
+#[derive(Clone)]
+pub struct Queue {
+    device: Device,
+    kind: QueueKind,
+}
+
+impl std::fmt::Debug for Queue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Queue").field("kind", &self.kind).finish()
+    }
+}
+
+impl Device {
+    /// The device's queue of `kind`. Always available: where it cannot run concurrently with
+    /// the main queue it aliases it ([`Capabilities::async_compute`](crate::Capabilities::async_compute),
+    /// [`Capabilities::copy_queue`](crate::Capabilities::copy_queue)).
+    pub fn queue(&self, kind: QueueKind) -> Queue {
+        Queue { device: self.clone(), kind }
+    }
+
+    /// A new, empty command list for a queue of `kind` (spec 2026-12-02-async-queues §3.2):
+    /// compute lists record dispatches, ray tracing, acceleration-structure builds, copies,
+    /// timestamps and barriers; copy lists record copies, barriers and, with
+    /// [`Capabilities::copy_timestamps`](crate::Capabilities::copy_timestamps), timestamps.
+    /// Depth and stencil copies are main only, and buffer-texture copies on copy lists need a
+    /// buffer offset that is a multiple of 4. What a kind cannot record is an `Error::Value`
+    /// that leaves the list usable. `create_command_list()` is `create_command_list_for(QueueKind::Main)`.
+    pub fn create_command_list_for(&self, kind: QueueKind) -> Result<CommandList> {
+        self.new_command_list_as(false, None, kind)
+    }
+
+    /// Block until the work submitted so far on every queue is done (browsers cannot block:
+    /// there it returns at once).
+    pub fn wait_idle(&self) -> Result<()> {
+        self.alive()?;
+        let fences = self.state.lock().unwrap_or_else(|e| e.into_inner()).last_fence.clone();
+        if cfg!(target_arch = "wasm32") {
+            return Ok(());
+        }
+        for f in fences.into_iter().flatten() {
+            self.observe(f.wait())?;
+        }
+        Ok(())
+    }
+
+    /// Transition lists the core submitted (tests: D3D12 moves a texture another queue's lists
+    /// cannot take from its state through one, spec 2026-12-02-async-queues §4.3).
+    #[doc(hidden)]
+    pub fn transition_list_count(&self) -> u64 {
+        self.queues.transition_lists.load(Ordering::Relaxed)
+    }
+
+    /// The physical queue of `kind`.
+    pub(crate) fn queue_index(&self, kind: QueueKind) -> QueueIndex {
+        self.queues.index(kind)
+    }
+}
+
+impl Queue {
+    pub fn kind(&self) -> QueueKind {
+        self.kind
+    }
+
+    /// Submit `list`, created for this queue's kind (`Error::Value` otherwise, and the list is
+    /// dropped). [`Device::submit`] does the same, choosing the queue from the list's kind.
+    pub fn submit(&self, list: CommandList) -> Result<Fence> {
+        if list.kind() != self.kind {
+            return Err(Error::Value(format!("a {} command list submitted to the {} queue", list.kind().name(), self.kind.name())));
+        }
+        self.device.submit(list)
+    }
+
+    /// `submit` as a future.
+    pub fn submit_async(&self, list: CommandList) -> GpuFuture {
+        GpuFuture::from_result(self.submit(list))
+    }
+
+    /// Make later list submissions on this queue wait on the GPU for `fence`, which may come
+    /// from another queue of the same device. Never needed for what the core tracks (resources
+    /// used by command lists); it orders work it cannot see, such as data written through a
+    /// mapped buffer that another queue's lists read. A fence of this queue, or of work
+    /// already done, needs nothing. `Error::Value` for a fence of another device.
+    pub fn wait(&self, fence: &Fence) -> Result<()> {
+        if !fence.of(&self.device) {
+            return Err(Error::Value("Queue::wait on a fence of another device".into()));
+        }
+        self.device.alive()?;
+        let Some((on, value)) = fence.point() else { return Ok(()) };
+        let queue = self.device.queue_index(self.kind);
+        if on != queue {
+            self.device.state.lock().unwrap_or_else(|e| e.into_inner()).store_wait(queue, on, value);
+        }
+        Ok(())
+    }
+
+    /// Nanoseconds per tick of timestamps written on this queue; 0.0 where lists of this kind
+    /// cannot write timestamps.
+    pub fn timestamp_period_ns(&self) -> f64 {
+        if self.kind == QueueKind::Copy && !self.device.capabilities().copy_timestamps {
+            return 0.0;
+        }
+        self.device.inner.timestamp_period_ns()
+    }
+}
+
+#[cfg(test)]
+mod tests;

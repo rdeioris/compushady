@@ -704,7 +704,7 @@ impl RecordedImpl for D3d12Recorded {
         self.copies.iter().any(|c| c.last.load(Ordering::Acquire) <= self.logical.completed(c.queue))
     }
 
-    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         // The copy whose last execution completed, the older one if both did.
         let copy = self.copies.iter().min_by_key(|c| c.last.load(Ordering::Acquire)).ok_or_else(|| Error::Backend("a recorded list without native copies".into()))?;
         let last = copy.last.load(Ordering::Acquire);
@@ -1140,7 +1140,7 @@ impl CommandListImpl for D3d12CommandList {
         Ok(())
     }
 
-    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let mut segments = std::mem::take(&mut self.done);
         let last_empty = !self.content && !segments.is_empty();

@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, DepthTargetImpl, FenceImpl, GroupCmd, Op, RasterizerImpl, RayTracerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RasterizerImpl, RayTracerImpl, RecordedBindings, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
 use crate::bindings::{BindingTable, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
@@ -14,9 +14,10 @@ use crate::groups::{GroupEvent, GroupLog, stored_name};
 use crate::oplog::{LoggedOp, LoggedPass, PipeRef, RasterRef};
 use crate::recorded::RecordedList;
 use crate::render_pass::{OpenPass, PassCommand, overlaps};
-use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, ResourceKey, Stages, State, Sub, Use, subresource, view_subs};
+use crate::stamps::MAIN;
+use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, QueueOracle, ResourceKey, Stages, State, Sub, Transition, Use, subresource, view_subs};
 use crate::{
-    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, Rasterizer,
+    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, TlasInstances, Viewport, resource_key,
 };
 
@@ -64,6 +65,9 @@ pub struct CommandList {
     device: Device,
     /// The device's number for this list (from 1), for device-lost reports.
     id: u64,
+    /// The queue kind the list is for, and its physical queue.
+    kind: QueueKind,
+    queue: QueueIndex,
     inner: Box<dyn CommandListImpl>,
     tracker: ListTracker,
     /// Every resource (the texture, for mip views) the list touched, by tracker key.
@@ -114,6 +118,8 @@ pub struct CommandList {
 /// part of `submit` runs on it, once for a one-shot list and at every submission of a
 /// recorded one.
 pub(crate) struct SubmitParts {
+    /// The physical queue the list runs on.
+    queue: QueueIndex,
     tracker: ListTracker,
     resources: KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
     heaps: Vec<DescriptorHeap>,
@@ -122,6 +128,11 @@ pub(crate) struct SubmitParts {
 }
 
 impl SubmitParts {
+    /// The physical queue the list runs on.
+    pub(crate) fn queue(&self) -> QueueIndex {
+        self.queue
+    }
+
     /// The list builds or updates an acceleration structure.
     pub(crate) fn has_builds(&self) -> bool {
         self.accel.has_builds()
@@ -142,6 +153,8 @@ struct SnapCache {
     stages: Stages,
     recorded: RecordedBindings,
     uses: Vec<Use>,
+    /// The TLASes the uses read, with the BLASes seen (spec 2026-12-02-async-queues §4.5).
+    tlases: Vec<(ResourceKey, Option<crate::tracker::TlasBlases>)>,
 }
 
 /// What recording or submitting a poisoned list returns.
@@ -158,23 +171,26 @@ impl Device {
         self.new_command_list(false)
     }
 
-    /// A new, empty command list, reusable (`CommandList::finish`) or not.
+    /// A new, empty main command list, reusable (`CommandList::finish`) or not.
     pub(crate) fn new_command_list(&self, reusable: bool) -> Result<CommandList> {
-        self.new_command_list_as(reusable, None)
+        self.new_command_list_as(reusable, None, QueueKind::Main)
     }
 
     /// `new_command_list` with the id `id` (a replay of a recorded list keeps the list's id), or a
-    /// new one.
-    pub(crate) fn new_command_list_as(&self, reusable: bool, id: Option<u64>) -> Result<CommandList> {
+    /// new one, for a queue of `kind`.
+    pub(crate) fn new_command_list_as(&self, reusable: bool, id: Option<u64>, kind: QueueKind) -> Result<CommandList> {
         self.alive()?;
-        let mut inner = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable }))?;
+        let mut inner = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable, kind }))?;
         let id = id.unwrap_or_else(|| self.lost.next_list_id());
         inner.set_list_id(id);
+        let queue = self.queue_index(kind);
         Ok(CommandList {
             device: self.clone(),
             id,
+            kind,
+            queue,
             inner,
-            tracker: ListTracker::new(),
+            tracker: ListTracker::on(queue),
             resources: KeyMap::default(),
             heaps: Vec::new(),
             keep: Vec::new(),
@@ -197,16 +213,19 @@ impl Device {
         })
     }
 
-    /// Submit `list`: the returned [`Fence`] completes when its work is done (and keeps what it
-    /// uses alive until then). Lists run on the GPU in submission order.
+    /// Submit `list` to the queue of its kind ([`CommandList::kind`]): the returned [`Fence`]
+    /// completes when its work is done (and keeps what it uses alive until then). Each queue
+    /// runs its lists in submission order; the core makes a list wait on the GPU for other
+    /// queues' work on the resources it uses (spec 2026-12-02-async-queues §4.2).
     pub fn submit(&self, list: CommandList) -> Result<Fence> {
-        self.submit_with(list, |_, _| Ok(()), |_| {})
+        self.submit_with(list, |_, _| Ok(()), |_, _| {})
     }
 
     /// `submit`, with `prepare` recording into the list and `finish` updating the device state
-    /// under the device state lock (before the submit and after its commit): what `prepare`
-    /// reads from the state is still true when the list runs.
-    pub(crate) fn submit_with(&self, list: CommandList, prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>, finish: impl FnOnce(&mut DeviceState)) -> Result<Fence> {
+    /// under the device state lock (before the submit and after its commit, with the
+    /// submission's fence value): what `prepare` reads from the state is still true when the
+    /// list runs.
+    pub(crate) fn submit_with(&self, list: CommandList, prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>, finish: impl FnOnce(&mut DeviceState, u64)) -> Result<Fence> {
         self.submit_list(list, prepare, finish, None)
     }
 
@@ -214,14 +233,14 @@ impl Device {
     /// with the recorded list's `events` (the list has the recorded list's id), and the fence
     /// keeps `recorded` too.
     pub(crate) fn submit_replay(&self, list: CommandList, events: Arc<[(u32, GroupEvent)]>, recorded: Keep) -> Result<Fence> {
-        self.submit_list(list, |_, _| Ok(()), |_| {}, Some((events, recorded)))
+        self.submit_list(list, |_, _| Ok(()), |_, _| {}, Some((events, recorded)))
     }
 
     fn submit_list(
         &self,
         mut list: CommandList,
         prepare: impl FnOnce(&DeviceState, &mut CommandList) -> Result<()>,
-        finish: impl FnOnce(&mut DeviceState),
+        finish: impl FnOnce(&mut DeviceState, u64),
         replay: Option<(Arc<[(u32, GroupEvent)]>, Keep)>,
     ) -> Result<Fence> {
         if !list.device.same(self) {
@@ -236,52 +255,77 @@ impl Device {
         // Held across the backend submit: submissions and state updates happen in one order.
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
-        let CommandList { id, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
-        let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
+        let CommandList { id, queue, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
+        let parts = SubmitParts { queue, tracker, resources, heaps, accel, timestamps };
         let (shared, recorded) = replay.unzip();
-        let (fence, read) = self.submit_parts(state, &parts, finish, |fixups, full| inner.submit(fixups, full), |fence, submission| match shared {
-            // A replay is registered as a submission of its recorded list, with its events: the
-            // earliest-unfinished rule groups them (spec §6).
-            Some(events) => self.lost.record(crate::stamps::MAIN, id, submission, label, events, fence),
-            None => self.lost.record(crate::stamps::MAIN, id, submission, label, groups.into_events(), fence),
-        })?;
+        let (fence, read) = self.submit_parts(
+            state,
+            &parts,
+            Some(inner),
+            finish,
+            |inner, fixups, full, waits| inner.expect("a one-shot list").submit(fixups, full, waits),
+            |fence, submission| match shared {
+                // A replay is registered as a submission of its recorded list, with its events: the
+                // earliest-unfinished rule groups them (spec §6).
+                Some(events) => self.lost.record(queue, id, submission, label, events, fence),
+                None => self.lost.record(queue, id, submission, label, groups.into_events(), fence),
+            },
+        )?;
         let SubmitParts { resources, heaps, .. } = parts;
         kept.extend(resources.into_values().map(keep));
         kept.extend(heaps.into_iter().map(|h| Arc::new(h) as Keep));
         kept.extend(recorded);
         kept.extend(read);
-        Ok(Fence::new(fence, crate::stamps::MAIN, kept, &self.waits, &self.lost))
+        Ok(Fence::new(fence, queue, kept, &self.waits, &self.lost))
     }
 
     /// The part of a submission that depends on the device state, under its lock `state`
-    /// (released on return): the submit-time acceleration structure checks, the fix-ups from
-    /// the device state to the list's entry states, `backend` (with the resolved fix-ups and
-    /// whether a full barrier goes first), then the state, build and timestamp commits,
-    /// `finish`, `record` (with the fence and the submission's number, for device-lost
-    /// reports), and the descriptor heaps' tracking (under the lock, review M-3: a later
-    /// submission's fence never comes before an earlier one's). Returns the backend's fence,
-    /// and what the fence must keep of the TLAS instances the list's builds read (their
-    /// BLASes). What the backend and the hand-offs release (a TLAS's previous BLASes, whose
-    /// `Drop` may wait for the GPU) drops after the lock (spec 2026-12-02-async-queues §4.9).
+    /// (released on return), for the list `list` (the backend list of a one-shot list, `None`
+    /// for a recorded list's body) on the physical queue `parts.queue`: the submit-time
+    /// acceleration structure checks, the fix-ups from the device state to the list's entry
+    /// states and the GPU waits on other queues (after a transition list on the main queue when
+    /// the backend asks for one, spec 2026-12-02-async-queues §4.3), `backend` (with the list,
+    /// the resolved fix-ups, whether a full barrier goes first, and the waits), then the state,
+    /// build and timestamp commits, `finish` (with the fence value), `record` (with the fence
+    /// and the submission's number, for device-lost reports), and the descriptor heaps'
+    /// tracking (under the lock, review M-3: a later submission's fence never comes before an
+    /// earlier one's). Returns the backend's fence, and what the fence must keep of the TLAS
+    /// instances the list's builds read (their BLASes). What the backend and the hand-offs
+    /// release (a TLAS's previous BLASes, whose `Drop` may wait for the GPU) drops after the
+    /// lock (spec 2026-12-02-async-queues §4.9).
+    #[allow(clippy::type_complexity)]
     pub(crate) fn submit_parts(
         &self,
         mut state: MutexGuard<'_, DeviceState>,
         parts: &SubmitParts,
-        finish: impl FnOnce(&mut DeviceState),
-        backend: impl FnOnce(&[BarrierImpl<'_>], bool) -> Result<Arc<dyn FenceImpl>>,
+        list: Option<Box<dyn CommandListImpl>>,
+        finish: impl FnOnce(&mut DeviceState, u64),
+        backend: impl FnOnce(Option<Box<dyn CommandListImpl>>, &[BarrierImpl<'_>], bool, &[Wait]) -> Result<Arc<dyn FenceImpl>>,
         record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
     ) -> Result<(Arc<dyn FenceImpl>, Option<Keep>)> {
         let released = crate::backend::AfterLock::begin();
+        let queue = parts.queue;
         // Locks the TLAS instances the list reads until the backend has the fence.
         let accel = parts.accel.check_submit()?;
-        let fix = state.fixups(&parts.tracker);
-        let resolved = resolve(&parts.resources, &fix.barriers)?;
+        // BLASes read through a TLAS another submission rebuilt since recording (spec §4.5).
+        let (extra, extra_resources) = parts.accel.stale_reads(&state)?;
+        let fix = {
+            let mut oracle = Oracle { device: self, list: list.as_deref(), resources: &parts.resources, extra: &extra_resources, queue, done: [None; crate::stamps::QUEUES] };
+            let fix = state.fixups_on(&parts.tracker, queue, &extra, &mut oracle, true);
+            if fix.transitions.is_empty() {
+                fix
+            } else {
+                self.transition_list(&mut state, &fix.transitions, &mut oracle)?;
+                state.fixups_on(&parts.tracker, queue, &extra, &mut oracle, false)
+            }
+        };
+        let resolved = resolve_with(&parts.resources, &extra_resources, &fix.barriers)?;
         // A build from instances read at execution reads BLASes the tracker does not see (built
         // by earlier submissions): a full barrier orders their builds first.
         let full = fix.full || parts.accel.reads_instances();
         // Only a failure goes through the lost state: a fence the backend returned keeps what its
         // work uses, and a later wait reports a loss.
-        let fence = match backend(&resolved, full) {
+        let fence = match backend(list, &resolved, full, &fix.waits) {
             Ok(fence) => fence,
             Err(e) => {
                 drop(state);
@@ -289,8 +333,12 @@ impl Device {
                 return self.lost.observe(Err(e));
             }
         };
-        state.commit(&parts.tracker, full);
+        let value = fence.point().map_or_else(|| state.next_value(queue), |(_, v)| v);
+        state.commit_on(&parts.tracker, full, queue, value, self.queues.decays(queue), &extra);
+        state.clear_stored(queue);
+        state.last_fence[queue] = Some(fence.clone());
         parts.accel.commit(&accel);
+        parts.accel.commit_blases(&mut state, &accel.held_blases());
         let read = accel.submitted(&fence);
         for t in &parts.timestamps {
             let mut w = t.written.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,16 +346,34 @@ impl Device {
                 *slot |= *local;
             }
         }
-        finish(&mut state);
+        finish(&mut state, value);
         // Under the state lock (then the table's, the order `observe` takes them): the
         // in-flight table is in submission order, also with several submitting threads.
         record(&fence, self.lost.next_submission());
         for h in &parts.heaps {
-            h.track(crate::stamps::MAIN, &fence);
+            h.track(queue, &fence);
         }
         drop(state);
         drop(released);
         Ok((fence, read))
+    }
+
+    /// Submit a transition list on the main queue (spec 2026-12-02-async-queues §4.3): it
+    /// moves `items` to the state of a new resource (`CommandListImpl::settle`), after waiting
+    /// for their last writer and readers on other queues, under the device state lock.
+    fn transition_list(&self, state: &mut DeviceState, items: &[Transition], oracle: &mut Oracle<'_>) -> Result<()> {
+        let mut list = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable: false, kind: QueueKind::Main }))?;
+        for (key, sub, from, _) in items {
+            let r = oracle.resource(*key).ok_or_else(|| Error::Backend("transition list: a resource the list does not hold".into()))?;
+            self.observe(list.settle(r.as_ref(), *sub, *from))?;
+        }
+        let waits = state.transition_waits(items, oracle);
+        let fence = self.observe(list.submit(&[], false, &waits))?;
+        let value = fence.point().map_or_else(|| state.next_value(MAIN), |(_, v)| v);
+        state.commit_transition(items, value);
+        state.last_fence[MAIN] = Some(fence);
+        self.queues.transition_lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// `submit` as a future.
@@ -338,10 +404,13 @@ fn group_cmd(seq: u32, e: &GroupEvent) -> GroupCmd<'_> {
     }
 }
 
-/// The barriers resolved to the resources the list holds.
-fn resolve<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier]) -> Result<Vec<BarrierImpl<'a>>> {
+/// The barriers resolved to the resources the list holds (or `extra`: BLASes the fix-ups added).
+fn resolve_with<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, extra: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier]) -> Result<Vec<BarrierImpl<'a>>> {
     let mut out = Vec::new();
-    resolve_into(resources, barriers, &mut out)?;
+    for b in barriers {
+        let r = resources.get(&b.key).or_else(|| extra.get(&b.key)).ok_or_else(|| Error::Backend("command list: a barrier on a resource the list does not hold".into()))?;
+        out.push(BarrierImpl { resource: r.as_ref(), sub: b.sub, before: b.before, after: b.after, holder: b.holder });
+    }
     Ok(out)
 }
 
@@ -349,9 +418,38 @@ fn resolve<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barrie
 fn resolve_into<'a>(resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>, barriers: &[Barrier], out: &mut Vec<BarrierImpl<'a>>) -> Result<()> {
     for b in barriers {
         let r = resources.get(&b.key).ok_or_else(|| Error::Backend("command list: a barrier on a resource the list does not hold".into()))?;
-        out.push(BarrierImpl { resource: r.as_ref(), sub: b.sub, before: b.before, after: b.after });
+        out.push(BarrierImpl { resource: r.as_ref(), sub: b.sub, before: b.before, after: b.after, holder: b.holder });
     }
     Ok(())
+}
+
+/// What the fix-ups ask the backend at submit: each queue's completed value (asked once), and
+/// `DeviceImpl::cross_queue` for the receiving list.
+struct Oracle<'a> {
+    device: &'a Device,
+    list: Option<&'a dyn CommandListImpl>,
+    resources: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
+    extra: &'a KeyMap<ResourceKey, Arc<dyn ResourceImpl>>,
+    queue: QueueIndex,
+    done: [Option<u64>; crate::stamps::QUEUES],
+}
+
+impl Oracle<'_> {
+    fn resource(&self, key: ResourceKey) -> Option<&Arc<dyn ResourceImpl>> {
+        self.resources.get(&key).or_else(|| self.extra.get(&key))
+    }
+}
+
+impl QueueOracle for Oracle<'_> {
+    fn completed(&mut self, queue: QueueIndex) -> u64 {
+        *self.done[queue].get_or_insert_with(|| self.device.inner.completed(queue))
+    }
+    fn cross_queue(&mut self, key: ResourceKey, sub: Sub, before: State, from: QueueIndex, after: State) -> CrossQueue {
+        match self.resource(key) {
+            Some(r) => self.device.inner.cross_queue(self.list, r.as_ref(), sub, before, from, after, self.queue),
+            None => CrossQueue::Same,
+        }
+    }
 }
 
 /// An empty vector for barriers resolved against other borrows, usually keeping the allocation
@@ -394,6 +492,11 @@ impl CommandList {
     pub fn set_label(&mut self, label: &str) {
         self.label = label.to_string();
         self.inner.set_label(label);
+    }
+
+    /// The queue kind the list was created for ([`Device::create_command_list_for`]).
+    pub fn kind(&self) -> QueueKind {
+        self.kind
     }
 
     /// The list's label ("" without one).
@@ -563,6 +666,28 @@ impl CommandList {
         Ok(())
     }
 
+    /// Refuse what lists of this kind cannot record (spec 2026-12-02-async-queues §3.2), before
+    /// anything moves: the list stays usable.
+    fn kind_allows(&self, what: &str, compute: bool, copy: bool) -> Result<()> {
+        let ok = match self.kind {
+            QueueKind::Main => true,
+            QueueKind::Compute => compute,
+            QueueKind::Copy => copy,
+        };
+        if !ok {
+            return Err(Error::Value(format!("{what} on a {} command list: record it on a list for a queue that can run it", self.kind.name())));
+        }
+        Ok(())
+    }
+
+    /// Timestamps on this list (copy lists: with `Capabilities::copy_timestamps`).
+    fn timestamps_allowed(&self, what: &str) -> Result<()> {
+        if self.kind == QueueKind::Copy && !self.device.capabilities().copy_timestamps {
+            return Err(Error::Value(format!("{what} on a copy command list of a device without Capabilities::copy_timestamps")));
+        }
+        Ok(())
+    }
+
     /// The open render pass, for what only a pass allows.
     fn open_pass(&mut self, what: &str) -> Result<&mut OpenPass> {
         self.pass.as_mut().ok_or_else(|| Error::Value(format!("{what} outside a render pass: call begin_render first")))
@@ -598,17 +723,39 @@ impl CommandList {
         self.resources.entry(resource_key(&target)).or_insert(target);
     }
 
-    /// The uses of a pipeline's bound resources (spec §5).
-    fn binding_uses(&mut self, uses: &mut Vec<Use>, table: &BindingTable, stages: Stages) {
+    /// The uses of a pipeline's bound resources (spec §5). A bound TLAS also reads the BLASes
+    /// of its last build (spec 2026-12-02-async-queues §4.5), which `tlases` lists.
+    fn binding_uses(&mut self, uses: &mut Vec<Use>, tlases: &mut Vec<(ResourceKey, Option<crate::tracker::TlasBlases>)>, table: &BindingTable, stages: Stages) {
         for (class, _, r) in table.iter() {
             let access = match class {
                 BindingClass::Cbv => Access::Constant,
-                BindingClass::Srv if r.is_acceleration_structure() => Access::AccelRead,
+                BindingClass::Srv if r.is_acceleration_structure() => {
+                    let key = resource_key(r);
+                    let (local, blases) = self.tlas_blases(key);
+                    if !local {
+                        self.accel.note_read(key, blases.clone(), stages, self.tracker.ops());
+                    }
+                    self.blas_uses(uses, blases.as_ref(), stages);
+                    tlases.push((key, blases));
+                    Access::AccelRead
+                }
                 BindingClass::Srv => Access::ShaderRead,
                 BindingClass::Uav => Access::Storage,
                 BindingClass::Sampler => continue,
             };
             self.touch(uses, r, access, stages);
+        }
+    }
+
+    /// `AccelRead` uses in `stages` of the BLASes a TLAS use reads, once per operation.
+    fn blas_uses(&mut self, uses: &mut Vec<Use>, blases: Option<&crate::tracker::TlasBlases>, stages: Stages) {
+        let Some(blases) = blases else { return };
+        for (key, blas) in blases.iter() {
+            // BLASes of one build are unique: pushed directly (a TLAS of thousands of
+            // instances would make `add_use`'s search quadratic). A BLAS bound or read twice in
+            // one operation merges as two reads.
+            uses.push(Use { key: *key, sub: Sub::Whole, subs: 1, state: State::new(Access::AccelRead, stages) });
+            self.resources.entry(*key).or_insert_with(|| blas.clone());
         }
     }
 
@@ -632,20 +779,57 @@ impl CommandList {
     /// is the one it was taken at, so no bind came in between: its resources are already
     /// registered with the list.
     fn bindings_of(&mut self, stamp: u64, stages: Stages, take: &dyn Fn() -> Snapshot, uses: &mut Vec<Use>) -> RecordedBindings {
-        if let Some(s) = &self.snap
-            && s.stamp == stamp
-            && s.stages == stages
+        let hit = match &self.snap {
+            Some(s) if s.stamp == stamp && s.stages == stages => Some(s.tlases.clone()),
+            _ => None,
+        };
+        if let Some(tlases) = hit
+            && self.tlases_unchanged(&tlases, stages)
+            && let Some(s) = &self.snap
         {
             uses.extend_from_slice(&s.uses);
             return s.recorded.clone();
         }
         let snap = take();
-        let mut cached = self.snap.take().map(|s| s.uses).unwrap_or_default();
+        let (mut cached, mut tlases) = self.snap.take().map(|s| (s.uses, s.tlases)).unwrap_or_default();
         cached.clear();
-        self.binding_uses(&mut cached, &snap.table, stages);
+        tlases.clear();
+        self.binding_uses(&mut cached, &mut tlases, &snap.table, stages);
         uses.extend_from_slice(&cached);
-        self.snap = Some(SnapCache { stamp: snap.stamp, stages, recorded: snap.recorded.clone(), uses: cached });
+        self.snap = Some(SnapCache { stamp: snap.stamp, stages, recorded: snap.recorded.clone(), uses: cached, tlases });
         snap.recorded
+    }
+
+    /// The BLASes a use of TLAS `key` reads now: those of its last build in this list (`.0`
+    /// true), else of its submitted build (spec 2026-12-02-async-queues §4.5).
+    fn tlas_blases(&self, key: ResourceKey) -> (bool, Option<crate::tracker::TlasBlases>) {
+        let state = &self.device.state;
+        self.accel.tlas_blases(key, || state.lock().unwrap_or_else(|e| e.into_inner()).tlas_blases.get(&key).cloned())
+    }
+
+    /// The BLASes of the TLASes in `tlases` are still those a use reads now (the cache's uses
+    /// hold them); each submitted build read is noted again for the submit-time check.
+    fn tlases_unchanged(&mut self, tlases: &[(ResourceKey, Option<crate::tracker::TlasBlases>)], stages: Stages) -> bool {
+        let mut reads = Vec::new();
+        for (key, seen) in tlases {
+            let (local, now) = self.tlas_blases(*key);
+            let same = match (seen, &now) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+            if !local {
+                reads.push((*key, now));
+            }
+        }
+        let ops = self.tracker.ops();
+        for (key, seen) in reads {
+            self.accel.note_read(key, seen, stages, ops);
+        }
+        true
     }
 
     /// Keep a recorded pipeline alive and remember its heap.
@@ -785,6 +969,7 @@ impl CommandList {
     fn write_timestamp_now(&mut self, queries: &crate::TimestampQueries, index: u32) -> Result<()> {
         self.usable()?;
         self.not_in_pass("write_timestamp")?;
+        self.timestamps_allowed("write_timestamp")?;
         self.check_device(&queries.device)?;
         if index >= queries.count() {
             return Err(Error::Value(format!("timestamp slot {index} is outside the {} slots", queries.count())));
@@ -820,6 +1005,7 @@ impl CommandList {
     fn resolve_timestamps_now(&mut self, queries: &crate::TimestampQueries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
         self.usable()?;
         self.not_in_pass("resolve_timestamps")?;
+        self.timestamps_allowed("resolve_timestamps")?;
         self.check_device(&queries.device)?;
         self.check_device(&buffer.device)?;
         if !buffer.info().is_buffer() || buffer.inner.is_view() || buffer.inner.is_acceleration_structure() {
@@ -847,6 +1033,7 @@ impl CommandList {
     pub fn dispatch(&mut self, c: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("dispatch")?;
+        self.kind_allows("dispatch", true, false)?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
         let snap = self.snapped(c.bindings.stamp(), &|| c.snapshot(), |l, stamp, take| l.dispatch_with(c.pipe_ref(), stamp, take, [x, y, z], push))?;
@@ -869,6 +1056,7 @@ impl CommandList {
     pub fn dispatch_indirect(&mut self, c: &Compute, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("dispatch_indirect")?;
+        self.kind_allows("dispatch_indirect", true, false)?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
         let snap = self.snapped(c.bindings.stamp(), &|| c.snapshot(), |l, stamp, take| l.dispatch_indirect_with(c.pipe_ref(), stamp, take, args, offset, push))?;
@@ -890,6 +1078,7 @@ impl CommandList {
     pub fn dispatch_rays(&mut self, rt: &RayTracer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("dispatch_rays")?;
+        self.kind_allows("dispatch_rays", true, false)?;
         self.check_device(&rt.device)?;
         // Feature checks before the tracker moves: a backend refusal would poison the list.
         if !self.device.capabilities().raytracing_pipeline {
@@ -919,6 +1108,7 @@ impl CommandList {
     pub fn dispatch_rays_indirect(&mut self, rt: &RayTracer, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("dispatch_rays_indirect")?;
+        self.kind_allows("dispatch_rays_indirect", true, false)?;
         self.check_device(&rt.device)?;
         self.check_device(&args.device)?;
         // Feature checks before the tracker moves: a backend refusal would poison the list.
@@ -1008,6 +1198,7 @@ impl CommandList {
     /// [`Rasterizer`]).
     pub fn draw(&mut self, r: &Rasterizer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.kind_allows("draw", false, false)?;
         self.check_device(&r.device)?;
         r.check_vertex()?;
         r.check_push(push)?;
@@ -1034,6 +1225,7 @@ impl CommandList {
     /// arguments (see [`Rasterizer`]).
     pub fn draw_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.kind_allows("draw_indirect", false, false)?;
         self.check_device(&r.device)?;
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDIRECT_ARGS_SIZE)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
@@ -1080,6 +1272,7 @@ impl CommandList {
     /// pass, or in a pass of its own).
     pub fn dispatch_mesh(&mut self, r: &Rasterizer, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.kind_allows("dispatch_mesh", false, false)?;
         self.check_device(&r.device)?;
         r.check_mesh(x, y, z, push)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.dispatch_mesh_with(r.raster_ref(), stamp, take, [x, y, z], push))?;
@@ -1103,6 +1296,7 @@ impl CommandList {
     /// in a pass of its own).
     pub fn dispatch_mesh_indirect(&mut self, r: &Rasterizer, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.kind_allows("dispatch_mesh_indirect", false, false)?;
         self.check_device(&r.device)?;
         r.check_mesh_indirect(&indirect, push)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.dispatch_mesh_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
@@ -1217,6 +1411,7 @@ impl CommandList {
     pub(crate) fn begin_render_on(&mut self, desc: &RenderPassDesc<'_>, arrays: bool) -> Result<()> {
         self.usable()?;
         self.not_in_pass("begin_render")?;
+        self.kind_allows("begin_render", false, false)?;
         // Before anything reaches the backend: a refusal there would poison the list.
         if !self.device.capabilities().rasterizer {
             return Err(Error::Unsupported(format!("render passes on the {} backend", self.device.backend().name())));
@@ -1397,6 +1592,7 @@ impl CommandList {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_indexed(&mut self, r: &Rasterizer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.kind_allows("draw_indexed", false, false)?;
         let index = self.open_pass("draw_indexed")?.index;
         self.check_device(&r.device)?;
         let (format, offset, size) = index.ok_or_else(|| Error::Value("draw_indexed needs set_index_buffer first (in this pass)".into()))?;
@@ -1435,6 +1631,7 @@ impl CommandList {
     /// bytes each: build `indirect` with [`DrawIndirect::multi`] and a stride of at least 20).
     pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         self.usable()?;
+        self.kind_allows("draw_indexed_indirect", false, false)?;
         let index = self.open_pass("draw_indexed_indirect")?.index;
         self.check_device(&r.device)?;
         if index.is_none() {
@@ -1463,6 +1660,7 @@ impl CommandList {
     pub fn clear(&mut self, r: &Rasterizer, color: [f32; 4]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("clear")?;
+        self.kind_allows("clear", false, false)?;
         self.check_device(&r.device)?;
         if r.formats_only() {
             return Err(Error::Value("this Rasterizer has target formats only: nothing to clear (clear with Load::Clear in a render pass)".into()));
@@ -1492,6 +1690,7 @@ impl CommandList {
         self.check_device(&src.device)?;
         self.check_device(&dst.device)?;
         let resolved = src.check_copy(dst, region)?;
+        self.copy_allowed(src, dst, &resolved)?;
         if resource_key(&src.inner) == resource_key(&dst.inner) {
             if src.info().heap_type != HeapType::Default {
                 return Err(Error::Value("a copy within one resource needs a Default heap resource (Upload and Readback buffers have fixed states)".into()));
@@ -1530,6 +1729,34 @@ impl CommandList {
         self.run(&uses, false, Op::Copy { src: src.inner.as_ref(), dst: dst.inner.as_ref(), copy: &resolved })
     }
 
+    /// The copy kind rules (spec 2026-12-02-async-queues §3.2): depth and stencil copies are
+    /// main only, and buffer-texture copies on copy lists need a buffer offset that is a
+    /// multiple of 4.
+    fn copy_allowed(&self, src: &Resource, dst: &Resource, copy: &ResolvedCopy) -> Result<()> {
+        if self.kind == QueueKind::Main {
+            return Ok(());
+        }
+        let depth = |r: &Resource| {
+            let formats = [r.info().texture.map(|t| t.format), r.inner.view_of().and_then(|(p, _)| p.info().texture.map(|t| t.format))];
+            formats.into_iter().flatten().any(|f| f.is_depth() || f.has_stencil())
+        };
+        if depth(src) || depth(dst) {
+            return Err(Error::Value(format!("a depth or stencil copy on a {} command list: depth and stencil copies are main only", self.kind.name())));
+        }
+        let offset = match *copy {
+            ResolvedCopy::BufferToTexture { src_offset, .. } => Some(src_offset),
+            ResolvedCopy::TextureToBuffer { dst_offset, .. } => Some(dst_offset),
+            _ => None,
+        };
+        if self.kind == QueueKind::Copy
+            && let Some(o) = offset
+            && o % 4 != 0
+        {
+            return Err(Error::Value(format!("a buffer-texture copy on a copy command list needs a buffer offset that is a multiple of 4 ({o} given)")));
+        }
+        Ok(())
+    }
+
     /// Build (or update) `blas` from `geometry`, whose counts and offsets must fit the BLAS's
     /// description. Builds of different structures need no barrier between them.
     pub fn build_blas(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
@@ -1540,6 +1767,7 @@ impl CommandList {
     fn build_blas_now(&mut self, blas: &Blas, geometry: &[BlasGeometry<'_>], mode: BuildMode) -> Result<()> {
         self.usable()?;
         self.not_in_pass("build_blas")?;
+        self.kind_allows("build_blas", true, false)?;
         self.check_device(&blas.device)?;
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
@@ -1576,6 +1804,7 @@ impl CommandList {
             }
         }
         let list = crate::accel::blas_geometry_impl(geometry);
+        self.accel.wrote_blas(resource_key(&blas.inner), self.tracker.ops());
         self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list, mode })?;
         self.accel.record(&blas.state, built);
         Ok(())
@@ -1591,6 +1820,7 @@ impl CommandList {
     fn build_tlas_now(&mut self, tlas: &Tlas, instances: &[TlasInstance<'_>], mode: BuildMode) -> Result<()> {
         self.usable()?;
         self.not_in_pass("build_tlas")?;
+        self.kind_allows("build_tlas", true, false)?;
         self.check_device(&tlas.resource.device)?;
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
@@ -1614,6 +1844,7 @@ impl CommandList {
             self.accel.require_built(&i.blas.state);
         }
         self.accel.record(&tlas.state, built);
+        self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(crate::accel::blas_set(instances.iter().map(|i| &i.blas.inner))));
         Ok(())
     }
 
@@ -1637,6 +1868,7 @@ impl CommandList {
     fn build_tlas_from_now(&mut self, tlas: &Tlas, instances: &TlasInstances, mode: BuildMode) -> Result<()> {
         self.usable()?;
         self.not_in_pass("build_tlas_from")?;
+        self.kind_allows("build_tlas_from", true, false)?;
         self.check_device(&tlas.resource.device)?;
         self.check_device(&instances.device)?;
         if !self.device.capabilities().raytracing {
@@ -1662,16 +1894,19 @@ impl CommandList {
             }
             let built = w.built(instances.max);
             let generation = w.generation;
+            let blases = crate::accel::blas_set(w.instances.iter().map(|i| &i.blas.inner));
             // Held while the backend encodes, so it encodes what `generation` wrote.
             self.run(&uses, false, op)?;
             drop(w);
             self.keep_instances(native);
             self.accel.record_from(tlas, instances, mode, Some((generation, built)));
+            self.accel.built_tlas(resource_key(&tlas.resource.inner), Some(blases));
         } else {
             // The BLASes are known at submit only: fenced, as a heap operation is.
             self.run(&uses, true, op)?;
             self.keep_instances(native);
             self.accel.record_from(tlas, instances, mode, None);
+            self.accel.built_tlas(resource_key(&tlas.resource.inner), None);
         }
         Ok(())
     }
@@ -1815,7 +2050,7 @@ impl CommandList {
             return Err(Error::Value("finish of a command list with an open render pass: call end_render first".into()));
         }
         self.groups.check_closed("finish")?;
-        let CommandList { device, id, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, log, .. } = self;
+        let CommandList { device, id, queue, inner, tracker, resources, heaps, keep, accel, timestamps, groups, label, log, .. } = self;
         // Without a native body (the backend's lists run once), every submission replays `log`.
         let body = if inner.wants_second_copy() {
             // Two native copies taking turns (D3D12, spec §5.2): the second records the log
@@ -1825,7 +2060,7 @@ impl CommandList {
         } else {
             device.observe(inner.finish())?
         };
-        let parts = SubmitParts { tracker, resources, heaps, accel, timestamps };
+        let parts = SubmitParts { queue, tracker, resources, heaps, accel, timestamps };
         Ok(RecordedList::new(device, id, parts, keep, groups.into_events().into(), label, body, log))
     }
 
@@ -1887,365 +2122,11 @@ mod tests {
     //! Recording logic against a fake backend (no GPU): poisoning and where full barriers go.
     use super::*;
     use crate::accel::{AccelKind, AccelState};
-    use crate::backend::{CommandListImplDesc, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RayTracerDescImpl, RayTracerImpl, RecordedImpl, ResourceInfo, SignaledFence};
+    use crate::fake::*;
     use crate::RayTracerDesc;
-    use crate::{BackendKind, BufferDesc, Capabilities, ColorTarget, ComputeDesc, DepthTarget, DeviceInfo, Format, FormatCaps, HeapType, Load, RasterizerDesc, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+    use crate::{BufferDesc, ColorTarget, ComputeDesc, DepthTarget, HeapType, Load, RasterizerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
     use std::sync::Mutex;
 
-    /// What the fake backend saw.
-    #[derive(Default)]
-    struct Log {
-        /// What `limits` returns (`None`: the fake's defaults).
-        limits: Option<crate::Limits>,
-        records: usize,
-        /// The recorded operations by name, with barrier batches ("barriers") and full barriers.
-        ops: Vec<&'static str>,
-        /// `untracked` of the last `BeginRender`.
-        untracked: Option<bool>,
-        /// The device reports no graphics pipelines.
-        no_rasterizer: bool,
-        full_barriers: usize,
-        /// `full` of each submit.
-        submits: Vec<bool>,
-        /// Fail the record call with this index.
-        fail_record: Option<usize>,
-        /// Submits fail with a device loss.
-        lose_on_submit: bool,
-        /// Group commands, as "push <name> <seq>", "pop <seq>", "marker <name> <seq>".
-        groups: Vec<String>,
-        /// The device reports no ray tracing pipelines.
-        no_rt_pipeline: bool,
-        /// What `rays_indirect_args_access` returns (`None`: the trait's default).
-        rays_access: Option<(Access, Stages)>,
-        /// The `after` access of every barrier the backend got, in order.
-        barrier_after: Vec<Access>,
-        /// `CommandListImplDesc::reusable` of each list created.
-        created: Vec<bool>,
-        /// `FakeRecorded::ready` returns false.
-        recorded_busy: bool,
-        /// Each `FakeRecorded::submit`: the fixups' accesses (before, after), and `full`.
-        recorded_submits: Vec<(Vec<(Access, Access)>, bool)>,
-        /// `FakeRecorded`s dropped.
-        recorded_drops: usize,
-        /// `FakeList::finish` makes no native body: every submission replays the log.
-        no_native: bool,
-        /// Each `set_label` of a list.
-        labels: Vec<String>,
-        /// The push bytes of each dispatch, and the resolved region of each copy.
-        pushes: Vec<Vec<u8>>,
-        copies: Vec<crate::ResolvedCopy>,
-        /// Each one-shot submit's fixups: the resource's size and the accesses (before, after).
-        fixups: Vec<Vec<(u64, Access, Access)>>,
-        /// `finish` takes a second copy (`wants_second_copy`), as on D3D12.
-        second_copy: bool,
-        /// `finish_with_second` calls.
-        second_copies: usize,
-        /// The device reports ray tracing (BLAS, TLAS and native TLAS instances).
-        raytracing: bool,
-        /// Each `WriteTlasTransforms`: (offset, first, count).
-        transform_writes: Vec<(u64, u32, u32)>,
-        /// Each `TlasInstancesImpl::write` (`None`) or `write_range` (`Some(first)`), with the
-        /// instance count.
-        instance_writes: Vec<(Option<u32>, usize)>,
-        /// Submits return this fence (completed by hand) instead of a signaled one.
-        fence: Option<Arc<ManualFence>>,
-    }
-
-    /// A fence a test completes by hand.
-    #[derive(Default)]
-    struct ManualFence(std::sync::atomic::AtomicBool);
-
-    impl FenceImpl for ManualFence {
-        fn is_done(&self) -> bool {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
-        }
-        fn wait(&self) -> Result<()> {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    impl Log {
-        fn fence(&self) -> Arc<dyn FenceImpl> {
-            match &self.fence {
-                Some(f) => f.clone(),
-                None => Arc::new(SignaledFence),
-            }
-        }
-    }
-
-    /// Native TLAS instances of the fake backend (read at execution, as on D3D12 and Vulkan).
-    struct FakeInstances(Arc<Mutex<Log>>);
-
-    impl crate::backend::TlasInstancesImpl for FakeInstances {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn write(&self, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
-            self.0.lock().unwrap().instance_writes.push((None, instances.len()));
-            Ok(())
-        }
-        fn write_range(&self, first: u32, instances: &[crate::backend::TlasInstanceImpl<'_>]) -> Result<()> {
-            self.0.lock().unwrap().instance_writes.push((Some(first), instances.len()));
-            Ok(())
-        }
-    }
-
-    struct FakeList(Arc<Mutex<Log>>);
-
-    impl CommandListImpl for FakeList {
-        fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
-            let mut log = self.0.lock().unwrap();
-            log.ops.push("barriers");
-            log.barrier_after.extend(barriers.iter().map(|b| b.after.access));
-            Ok(())
-        }
-        fn full_barrier(&mut self) -> Result<()> {
-            let mut log = self.0.lock().unwrap();
-            log.full_barriers += 1;
-            log.ops.push("full_barrier");
-            Ok(())
-        }
-        fn record(&mut self, op: Op<'_>) -> Result<()> {
-            let mut log = self.0.lock().unwrap();
-            log.records += 1;
-            let name = match op {
-                Op::BeginRender { pass } => {
-                    log.untracked = Some(pass.untracked);
-                    "BeginRender"
-                }
-                Op::EndRender => "EndRender",
-                Op::Draw { .. } => "Draw",
-                Op::DrawIndexed { .. } => "DrawIndexed",
-                Op::SetIndexBuffer { .. } => "SetIndexBuffer",
-                Op::SetViewport(_) => "SetViewport",
-                Op::Copy { copy, .. } => {
-                    log.copies.push(*copy);
-                    "Copy"
-                }
-                Op::Dispatch { push, .. } => {
-                    log.pushes.push(push.to_vec());
-                    "Dispatch"
-                }
-                Op::DispatchIndirect { .. } => "DispatchIndirect",
-                Op::DispatchRaysIndirect { .. } => "DispatchRaysIndirect",
-                Op::BuildTlasFrom { .. } => "BuildTlasFrom",
-                Op::BuildBlas { .. } => "BuildBlas",
-                Op::WriteTlasTransforms { offset, first, count, .. } => {
-                    log.transform_writes.push((offset, first, count));
-                    "WriteTlasTransforms"
-                }
-                _ => "other",
-            };
-            log.ops.push(name);
-            if log.fail_record == Some(log.records - 1) {
-                return Err(Error::Backend("fake record failure".into()));
-            }
-            Ok(())
-        }
-        fn debug_group(&mut self, cmd: GroupCmd<'_>) -> Result<()> {
-            let mut log = self.0.lock().unwrap();
-            let (op, text) = match cmd {
-                GroupCmd::Push { name, seq } => ("Push", format!("push {name} {seq}")),
-                GroupCmd::Pop { seq } => ("Pop", format!("pop {seq}")),
-                GroupCmd::Marker { name, seq } => ("Marker", format!("marker {name} {seq}")),
-            };
-            log.ops.push(op);
-            log.groups.push(text);
-            Ok(())
-        }
-        fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
-            if self.0.lock().unwrap().lose_on_submit {
-                return Err(Error::DeviceLost { reason: "fake removal".into(), report: None });
-            }
-            let mut log = self.0.lock().unwrap();
-            log.submits.push(full);
-            log.fixups.push(fixups.iter().map(|b| (b.resource.info().size, b.before.access, b.after.access)).collect());
-            Ok(log.fence())
-        }
-        fn set_label(&mut self, label: &str) {
-            self.0.lock().unwrap().labels.push(label.to_string());
-        }
-        fn finish(self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
-            if self.0.lock().unwrap().no_native {
-                return Ok(None);
-            }
-            Ok(Some(Box::new(FakeRecorded(self.0.clone()))))
-        }
-        fn wants_second_copy(&self) -> bool {
-            self.0.lock().unwrap().second_copy
-        }
-        fn finish_with_second(self: Box<Self>, _second: Box<dyn CommandListImpl>) -> Result<Option<Box<dyn RecordedImpl>>> {
-            self.0.lock().unwrap().second_copies += 1;
-            self.finish()
-        }
-    }
-
-    /// A finished reusable list of the fake backend.
-    struct FakeRecorded(Arc<Mutex<Log>>);
-
-    impl RecordedImpl for FakeRecorded {
-        fn ready(&self) -> bool {
-            !self.0.lock().unwrap().recorded_busy
-        }
-        fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
-            let accesses = fixups.iter().map(|b| (b.before.access, b.after.access)).collect();
-            let mut log = self.0.lock().unwrap();
-            log.recorded_submits.push((accesses, full));
-            Ok(log.fence())
-        }
-    }
-
-    impl Drop for FakeRecorded {
-        fn drop(&mut self) {
-            self.0.lock().unwrap().recorded_drops += 1;
-        }
-    }
-
-    struct FakeResource(ResourceInfo);
-
-    impl ResourceImpl for FakeResource {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn can_be_target(&self) -> bool {
-            self.0.texture.is_some_and(|t| !t.sparse)
-        }
-        fn info(&self) -> &ResourceInfo {
-            &self.0
-        }
-        fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
-            unimplemented!()
-        }
-        fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
-            unimplemented!()
-        }
-    }
-
-    struct FakeCompute;
-
-    impl ComputeImpl for FakeCompute {
-        fn snapshot(&self) -> RecordedBindings {
-            Arc::new(())
-        }
-        fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    struct FakeRasterizer;
-
-    impl RasterizerImpl for FakeRasterizer {
-        fn snapshot(&self) -> RecordedBindings {
-            Arc::new(())
-        }
-        fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    struct FakeRayTracer;
-
-    impl RayTracerImpl for FakeRayTracer {
-        fn snapshot(&self) -> RecordedBindings {
-            Arc::new(())
-        }
-        fn bind(&self, _class: BindingClass, _index: u32, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    struct FakeDevice {
-        info: DeviceInfo,
-        log: Arc<Mutex<Log>>,
-    }
-
-    impl DeviceImpl for FakeDevice {
-        fn backend(&self) -> BackendKind {
-            BackendKind::Vulkan
-        }
-        fn info(&self) -> &DeviceInfo {
-            &self.info
-        }
-        fn capabilities(&self) -> Capabilities {
-            let log = self.log.lock().unwrap();
-            Capabilities { rasterizer: !log.no_rasterizer, bindless: true, raytracing: log.raytracing, raytracing_pipeline: !log.no_rt_pipeline, reusable_lists: true, ..Default::default() }
-        }
-        fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
-            let info = ResourceInfo { texture: None, buffer: None, size: 256, heap_size: 256, row_pitch: 0, heap_type: HeapType::Default };
-            Ok(Arc::new(FakeResource(info)))
-        }
-        fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
-            let info = ResourceInfo { texture: None, buffer: None, size: 256, heap_size: 256, row_pitch: 0, heap_type: HeapType::Default };
-            Ok(Arc::new(FakeResource(info)))
-        }
-        fn create_tlas_instances(&self, _max: u32) -> Result<Arc<dyn crate::backend::TlasInstancesImpl>> {
-            Ok(Arc::new(FakeInstances(self.log.clone())))
-        }
-        fn limits(&self) -> crate::Limits {
-            if let Some(l) = self.log.lock().unwrap().limits {
-                return l;
-            }
-            crate::Limits {
-                max_texture_2d: 16384,
-                max_texture_array_layers: 2048,
-                max_buffer_size: 1 << 31,
-                max_structured_buffer_range: 1 << 31,
-                max_texel_buffer_elements: 1 << 27,
-                max_constant_buffer_range: 65536,
-                max_color_targets: 8,
-                max_color_target_bytes_per_sample: 64,
-                max_compute_workgroup_size_x: 1024,
-                max_compute_workgroups_per_dimension: 65535,
-                max_srv_per_stage: 128,
-                max_uav_per_stage: 64,
-                max_samplers_per_stage: 16,
-            }
-        }
-        fn shader_binary_type(&self) -> ShaderBinaryType {
-            ShaderBinaryType::Spirv
-        }
-        fn create_heap(&self, _heap_type: HeapType, _size: u64) -> Result<Arc<dyn HeapImpl>> {
-            unimplemented!()
-        }
-        fn create_buffer(&self, desc: &BufferDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
-            let info = ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: desc.size, row_pitch: 0, heap_type: desc.heap_type };
-            Ok(Arc::new(FakeResource(info)))
-        }
-        fn create_texture(&self, desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
-            let size = desc.width as u64 * desc.height as u64 * desc.depth as u64 * 4;
-            let info = ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch: desc.width * 4, heap_type: HeapType::Default };
-            Ok(Arc::new(FakeResource(info)))
-        }
-        fn format_caps(&self, format: Format) -> FormatCaps {
-            crate::backend::legacy_caps(format)
-        }
-        fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
-            unimplemented!()
-        }
-        fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
-            Ok(Arc::new(FakeCompute))
-        }
-        fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
-            Ok(Arc::new(FakeRasterizer))
-        }
-        fn create_raytracer(&self, _library: &ShaderBlob, _desc: &RayTracerDescImpl<'_>) -> Result<Arc<dyn RayTracerImpl>> {
-            Ok(Arc::new(FakeRayTracer))
-        }
-        #[allow(private_interfaces)]
-        fn rays_indirect_args_access(&self) -> (Access, Stages) {
-            self.log.lock().unwrap().rays_access.unwrap_or((Access::Indirect, Stages::INDIRECT))
-        }
-        fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>> {
-            self.log.lock().unwrap().created.push(desc.reusable);
-            Ok(Box::new(FakeList(self.log.clone())))
-        }
-    }
-
-    fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
-        let log = Arc::new(Mutex::new(Log { fail_record, ..Default::default() }));
-        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() }), false), log)
-    }
 
     fn buffer(device: &Device) -> Resource {
         device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap()
@@ -2926,7 +2807,7 @@ mod tests {
     /// A fake device whose reusable lists have no native body (Metal and wgpu).
     fn replaying(breadcrumbs: bool) -> (Device, Arc<Mutex<Log>>) {
         let log = Arc::new(Mutex::new(Log { no_native: true, ..Default::default() }));
-        (Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log: log.clone() }), breadcrumbs), log)
+        (Device::wrap(Arc::new(FakeDevice::new(log.clone())), breadcrumbs), log)
     }
 
     /// The backend calls since the last `take`, and the group commands.
@@ -3125,7 +3006,7 @@ mod tests {
     #[test]
     fn each_submission_has_its_own_number() {
         let log = Arc::new(Mutex::new(Log::default()));
-        let device = Device::wrap(Arc::new(FakeDevice { info: DeviceInfo::default(), log }), true);
+        let device = Device::wrap(Arc::new(FakeDevice::new(log)), true);
         let mut list = device.create_reusable_command_list().unwrap();
         list.set_label("tick");
         list.push_group("frame");
@@ -3176,7 +3057,7 @@ mod tests {
     /// A fake device with ray tracing, and TLAS instances of room for 4.
     fn rt_fake() -> (Device, Arc<Mutex<Log>>, TlasInstances) {
         let (device, log) = fake(None);
-        log.lock().unwrap().raytracing = true;
+        log.lock().unwrap().no_raytracing = false;
         let instances = device.create_tlas_instances(4).unwrap();
         (device, log, instances)
     }
@@ -3192,7 +3073,7 @@ mod tests {
     fn transform_write_checks() {
         let (device, log, instances) = rt_fake();
         let (other, other_log) = fake(None);
-        other_log.lock().unwrap().raytracing = true;
+        other_log.lock().unwrap().no_raytracing = false;
         let foreign_instances = other.create_tlas_instances(4).unwrap();
         let foreign = buffer(&other);
         let src = buffer(&device);
@@ -3213,9 +3094,9 @@ mod tests {
         begin(&mut list, &t);
         assert!(value(list.write_tlas_transforms(&instances, &src, 0, 0, 1)), "in a pass");
         list.end_render().unwrap();
-        log.lock().unwrap().raytracing = false;
+        log.lock().unwrap().no_raytracing = true;
         assert!(matches!(list.write_tlas_transforms(&instances, &src, 0, 0, 1), Err(Error::Unsupported(_))), "no ray tracing");
-        log.lock().unwrap().raytracing = true;
+        log.lock().unwrap().no_raytracing = false;
         let before = ops(&log).len();
         list.write_tlas_transforms(&instances, &src, 0, 4, 0).unwrap();
         assert_eq!(ops(&log).len(), before, "count 0 records nothing");
@@ -3270,7 +3151,7 @@ mod tests {
         device.submit_recorded(&recorded).unwrap();
         // Without a native body every submission replays the log.
         let (device, log) = replaying(false);
-        log.lock().unwrap().raytracing = true;
+        log.lock().unwrap().no_raytracing = false;
         let instances = device.create_tlas_instances(4).unwrap();
         let src = buffer(&device);
         let mut list = device.create_reusable_command_list().unwrap();
@@ -3341,7 +3222,7 @@ mod tests {
         assert!(value(instances.write_range(2, &[at(&b1, 2), at(&b1, 3), at(&b1, 4)])), "past max_instances");
         assert!(value(instances.write_range(u32::MAX, &[at(&b1, 2)])), "overflow");
         let (other, other_log) = fake(None);
-        other_log.lock().unwrap().raytracing = true;
+        other_log.lock().unwrap().no_raytracing = false;
         let foreign = fake_blas(&other);
         assert!(value(instances.write_range(0, &[at(&foreign, 0)])), "another device's BLAS");
         let generation = instances.shared.lock().generation;

@@ -100,6 +100,38 @@ impl BackendKind {
 /// physical queue.
 pub type QueueIndex = usize;
 
+/// A GPU wait a submission makes before it runs: for value `.1` of physical queue `.0`'s
+/// timeline (spec 2026-12-02-async-queues §4.2). The core never passes one of the submission's
+/// own queue, nor one already known complete.
+pub type Wait = (QueueIndex, u64);
+
+/// One of a device's extra queues, as the backend created it (spec 2026-12-02-async-queues
+/// §4.1, §4.3). A kind without one aliases the main queue.
+pub trait QueueImpl: Send + Sync {
+    /// The queue's physical index: an extra queue that exists has its own, or shares another
+    /// extra queue's (Vulkan copy on the compute queue). Never 0 (that is main's).
+    fn index(&self) -> QueueIndex;
+    /// Every resource a list on this queue touches is in COMMON once the list completes (D3D12
+    /// COPY queues): the core then records `State::COMMON` for them at commit.
+    fn decays_to_common(&self) -> bool {
+        false
+    }
+}
+
+/// What a first use on another queue needs, besides the waits of its accesses (spec
+/// 2026-12-02-async-queues §4.3, `DeviceImpl::cross_queue`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CrossQueue {
+    /// Nothing more: a read waits for the last write only.
+    Same,
+    /// The use waits like a write: for the last write and every reader on other queues.
+    Differs,
+    /// The receiving queue's lists cannot take the resource from its state: the core first
+    /// submits a transition list on the main queue (`CommandListImpl::settle` of the
+    /// subresources), which the use then waits for.
+    Transition,
+}
+
 /// Global backend switches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackendOptions {
@@ -265,6 +297,29 @@ pub trait DeviceImpl: Send + Sync {
     fn completed(&self, _queue: QueueIndex) -> u64 {
         0
     }
+    /// The extra queue of `kind` (never asked for `QueueKind::Main`). `None`, the default: the
+    /// kind aliases the main queue (physical index 0), whose lists and fences it uses.
+    fn queue(&self, _kind: crate::QueueKind) -> Option<Arc<dyn QueueImpl>> {
+        None
+    }
+    /// A first use of `sub` of `resource` on physical queue `to` by `list` (the receiving list:
+    /// it says which explicit transitions it records; `None` for a recorded list's body), after
+    /// the device state `before` that a list on queue `from` left (spec 2026-12-02-async-queues
+    /// §4.3). The core asks it when `from` is another queue, and for a read when another queue
+    /// read the resource since the last write and is not known to be done.
+    #[allow(clippy::too_many_arguments, private_interfaces)]
+    fn cross_queue(
+        &self,
+        _list: Option<&dyn CommandListImpl>,
+        _resource: &dyn ResourceImpl,
+        _sub: crate::tracker::Sub,
+        _before: crate::tracker::State,
+        _from: QueueIndex,
+        _after: crate::tracker::State,
+        _to: QueueIndex,
+    ) -> CrossQueue {
+        CrossQueue::Same
+    }
 }
 
 /// What a backend can tell about a loss, with breadcrumbs (spec §6.2).
@@ -420,6 +475,9 @@ pub struct BarrierImpl<'a> {
     pub sub: crate::tracker::Sub,
     pub before: crate::tracker::State,
     pub after: crate::tracker::State,
+    /// The physical queue whose list left `before` (spec 2026-12-02-async-queues §4.3): the
+    /// list's own queue for its in-list barriers, the device state's holder for fix-ups.
+    pub holder: QueueIndex,
 }
 
 impl BarrierImpl<'_> {
@@ -439,8 +497,10 @@ pub trait CommandListImpl: Send {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()>;
     fn full_barrier(&mut self) -> Result<()>;
     fn record(&mut self, op: Op<'_>) -> Result<()>;
-    /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility barrier, submit.
-    fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
+    /// Prepend `fixups` (and a full barrier if `full`), end the list with the host-visibility
+    /// barrier, submit after the GPU `waits` (other queues' values: none while every kind
+    /// aliases the main queue).
+    fn submit(self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>>;
     /// Close a reusable list (created with `CommandListImplDesc::reusable`) into a body that
     /// `RecordedImpl::submit` executes again at every submission. `None` (the default): the
     /// backend's lists run only once, so the core replays the list's operation log at every
@@ -541,6 +601,9 @@ pub trait CommandListImpl: Send {
 pub struct CommandListImplDesc {
     /// The list may be closed by `CommandListImpl::finish` and submitted many times.
     pub reusable: bool,
+    /// The queue kind the list is for (spec 2026-12-02-async-queues §3). A kind the backend
+    /// aliases to the main queue (`DeviceImpl::queue` is `None`) gets a main list.
+    pub kind: crate::QueueKind,
 }
 
 /// A finished reusable list's native body (spec 2026-12-02-reusable-command-lists §5): it
@@ -553,8 +616,9 @@ pub trait RecordedImpl: Send + Sync {
     }
     /// Execute the body again behind a fresh prefix built from `fixups` (and a full barrier
     /// when `full`), and re-ticket what the body holds with the new fence value. Called under
-    /// the device state lock, possibly while earlier submissions of the body are in flight.
-    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>>;
+    /// the device state lock, possibly while earlier submissions of the body are in flight,
+    /// after the GPU `waits` (see `CommandListImpl::submit`).
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>>;
 }
 
 /// A backend's timestamp slots.

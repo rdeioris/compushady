@@ -55,6 +55,17 @@ impl Fence {
         Self { inner, _keep: Arc::new(keep), queue, waits: waits.clone(), lost: lost.clone() }
     }
 
+    /// The fence belongs to `device`.
+    pub(crate) fn of(&self, device: &crate::Device) -> bool {
+        Arc::ptr_eq(&self.lost, &device.lost)
+    }
+
+    /// The physical queue and value the fence waits for (`None`: work already done, or a
+    /// backend without timelines).
+    pub(crate) fn point(&self) -> Option<(QueueIndex, u64)> {
+        self.inner.point()
+    }
+
     /// Has the work completed? Never blocks.
     pub fn is_done(&self) -> bool {
         self.inner.is_done()

@@ -558,6 +558,35 @@ fn updates() {
     }
 }
 
+/// A trace through a TLAS, then a refit of one of its BLASes, in one list (spec
+/// 2026-12-02-async-queues §4.5): the trace reads the BLAS through the TLAS, so the refit waits
+/// for it. The trace sees the triangle where it was (t = 10), a later trace where it moved
+/// (t = 9).
+#[test]
+fn trace_then_refit_in_one_list() {
+    for device in rt_devices() {
+        let updatable = AccelFlags { allow_update: true, ..Default::default() };
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let v = gpu_buffer(&device, &tri_at(0.0, 0.0), 0);
+        let geometry = || BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+        let (blas, tlas) = scene_with(&device, desc, geometry(), InstanceFlags::default(), updatable);
+        let up = device.create_buffer(BufferDesc { size: 36, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload(&tri_at(0.0, 1.0), 0).unwrap();
+        let origins = gpu_buffer(&device, &bytes(&[[0.25f32, 0.25]]), 8);
+        let out = device.create_buffer(BufferDesc { size: 32, stride: 16, ..Default::default() }).unwrap();
+        let c = device.create_compute(&query_shader("RAY_FLAG_NONE", false, 0xff), ComputeDesc { srv: &[tlas.resource(), &origins], uav: &[&out], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.copy(&up, &v, &CopyRegion::default()).unwrap();
+        list.build_blas(&blas, &[geometry()], BuildMode::Update).unwrap();
+        list.build_tlas(&tlas, &[TlasInstance::new(&blas, TlasInstance::IDENTITY, 5)], BuildMode::Update).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_close(&floats_of(&device, &out)[..1], &[10.0], &format!("{:?}: traced before the refit", device.backend()));
+        assert_close(&trace(&device, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0][..1], &[9.0], &format!("{:?}: traced after the refit", device.backend()));
+        clean(&device);
+    }
+}
+
 /// An update refused outside the backend (geometry of another device) leaves no submit-time
 /// check behind: a rebuild of the BLAS by another list doesn't fail the refusing list.
 #[test]

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::backend::{self, FenceImpl, ResourceImpl, TlasInstancesImpl};
 use crate::command_list::Keep;
-use crate::tracker::KeyMap;
+use crate::tracker::{Access, DeviceState, ExtraUse, KeyMap, KeySet, ResourceKey, Stages, State, Sub, TlasBlases};
 use crate::{Buffer, Device, Error, IndexFormat, Resource, Result, TrackGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -247,6 +247,23 @@ pub(crate) struct AccelList {
     /// reads BLASes the list's tracker does not know. Also set by a transform write the backend
     /// runs on that buffer: the list's submissions then begin with a full barrier.
     native_from: bool,
+    /// The BLASes of each TLAS (by resource key) this list built, from its last build here
+    /// (`None`: from instances read at submit) (spec 2026-12-02-async-queues §4.5).
+    tlas_local: KeyMap<ResourceKey, Option<TlasBlases>>,
+    /// Uses of a TLAS whose BLASes came from the submitted builds when recorded: the TLAS, the
+    /// BLASes seen then (`None`: no build), the stages and the operation (`ListTracker::ops`).
+    tlas_reads: Vec<(ResourceKey, Option<TlasBlases>, Stages, u64)>,
+    /// BLAS builds and refits of the list: the BLAS and the operation.
+    blas_writes: Vec<(ResourceKey, u64)>,
+}
+
+/// Resources by tracker key.
+pub(crate) type Resources = KeyMap<ResourceKey, Arc<dyn ResourceImpl>>;
+
+/// The unique BLASes of `instances`' BLAS resources.
+pub(crate) fn blas_set<'a>(blases: impl Iterator<Item = &'a Arc<dyn ResourceImpl>>) -> TlasBlases {
+    let mut seen = KeySet::default();
+    blases.filter(|b| seen.insert(crate::resource_key(b))).map(|b| (crate::resource_key(b), b.clone())).collect::<Vec<_>>().into()
 }
 
 /// What a list's submit-time checks resolved, held from the checks to the end of the backend
@@ -314,6 +331,90 @@ impl AccelList {
     pub(crate) fn record_write(&mut self, instances: &TlasInstances, native: bool) {
         self.native_from |= native;
         self.steps.push(Step::Write(instances.clone()));
+    }
+
+    /// The list built the TLAS `tlas` (by resource key) from `blases` (`None`: from instances
+    /// read at submit).
+    pub(crate) fn built_tlas(&mut self, tlas: ResourceKey, blases: Option<TlasBlases>) {
+        self.tlas_local.insert(tlas, blases);
+    }
+
+    /// The list builds or refits the BLAS `blas` as operation `op`.
+    pub(crate) fn wrote_blas(&mut self, blas: ResourceKey, op: u64) {
+        self.blas_writes.push((blas, op));
+    }
+
+    /// The BLASes a use of `tlas` reads (spec 2026-12-02-async-queues §4.5): those of its last
+    /// build in this list (`.0` true), else of its submitted build (`state`, the device's),
+    /// which the submit checks again (`note_read`). `None` for a structure that is not a TLAS
+    /// built so far, or one built here from instances read at submit (the list then treats
+    /// everything after the build as unknown).
+    pub(crate) fn tlas_blases(&self, tlas: ResourceKey, state: impl FnOnce() -> Option<TlasBlases>) -> (bool, Option<TlasBlases>) {
+        match self.tlas_local.get(&tlas) {
+            Some(local) => (true, local.clone()),
+            None => (false, state()),
+        }
+    }
+
+    /// A use of `tlas` in `stages` at operation `op` read the submitted build's BLASes `seen`.
+    pub(crate) fn note_read(&mut self, tlas: ResourceKey, seen: Option<TlasBlases>, stages: Stages, op: u64) {
+        let same = |s: &Option<TlasBlases>| match (s, &seen) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        // One entry per TLAS and build seen: the earliest operation decides the refusal.
+        match self.tlas_reads.iter_mut().find(|r| r.0 == tlas && same(&r.1)) {
+            Some(r) => r.2 = r.2.union(stages),
+            None => self.tlas_reads.push((tlas, seen, stages, op)),
+        }
+    }
+
+    /// At submit, under the device state lock: the BLASes of TLASes another submission rebuilt
+    /// since this list read them (spec 2026-12-02-async-queues §4.5), as extra first uses, with
+    /// their resources. `Error::Value` when the list refits one of those BLASes after reading it
+    /// through the TLAS: its in-list barrier was recorded against the old build.
+    pub(crate) fn stale_reads(&self, state: &DeviceState) -> Result<(Vec<ExtraUse>, Resources)> {
+        let mut extra = Vec::new();
+        let mut resources = Resources::default();
+        for (tlas, seen, stages, op) in &self.tlas_reads {
+            let now = state.tlas_blases.get(tlas);
+            let same = match (seen, now) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
+                continue;
+            }
+            let Some(now) = now else { continue };
+            for (key, blas) in now.iter() {
+                if self.blas_writes.iter().any(|(k, at)| k == key && at > op) {
+                    return Err(Error::Value("a TLAS this list traces through was rebuilt by another submission since the list was recorded, and the list then builds or refits one of its BLASes: record the list again".into()));
+                }
+                if resources.insert(*key, blas.clone()).is_none() {
+                    extra.push((*key, Sub::Whole, 1, State::new(Access::AccelRead, *stages)));
+                } else if let Some(e) = extra.iter_mut().find(|e| e.0 == *key) {
+                    e.3.stages = e.3.stages.union(*stages);
+                }
+            }
+        }
+        Ok((extra, resources))
+    }
+
+    /// At commit: the device records the BLASes of each TLAS this list built (`held`: those
+    /// read from instances at submit, by TLAS key).
+    pub(crate) fn commit_blases(&self, state: &mut DeviceState, held: &KeyMap<ResourceKey, TlasBlases>) {
+        for (tlas, blases) in &self.tlas_local {
+            match blases.as_ref().or_else(|| held.get(tlas)) {
+                Some(b) => {
+                    state.tlas_blases.insert(*tlas, b.clone());
+                }
+                None => {
+                    state.tlas_blases.remove(tlas);
+                }
+            }
+        }
     }
 
     /// The list builds or updates at least one structure.
@@ -461,6 +562,19 @@ impl AccelList {
 }
 
 impl Resolved<'_> {
+    /// The BLASes of each TLAS built from instances read at execution, by TLAS resource key.
+    pub(crate) fn held_blases(&self) -> KeyMap<ResourceKey, TlasBlases> {
+        let mut out = KeyMap::default();
+        if let Some(last) = &self.last {
+            for (_, _, held) in last.values() {
+                if let Some((tlas, blases)) = held {
+                    out.insert(crate::resource_key(&tlas.resource.inner), blas_set(blases.iter()));
+                }
+            }
+        }
+        out
+    }
+
     /// The backend submitted the list with `fence`: each instances read or written records it as
     /// its last user (a `write` waits for it, review I-3), the TLASes built from instances read at
     /// execution reference their BLASes (in submission order: the device state lock is held),

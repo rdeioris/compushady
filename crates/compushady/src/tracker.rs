@@ -3,6 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
+
+use crate::backend::{CrossQueue, FenceImpl, QueueIndex, ResourceImpl, Wait};
+use crate::stamps::{MAIN, QUEUES};
 
 pub(crate) type ResourceKey = usize;
 
@@ -196,6 +200,9 @@ pub(crate) struct Barrier {
     pub sub: Sub,
     pub before: State,
     pub after: State,
+    /// The physical queue whose list left `before` (spec 2026-12-02-async-queues §4.3): the
+    /// list's own for in-list barriers, the device record's holder for fix-ups.
+    pub holder: QueueIndex,
 }
 
 /// `after` must wait for `before` (memory and execution dependency).
@@ -238,6 +245,7 @@ pub(crate) struct Use {
     pub state: State,
 }
 
+#[cfg(test)]
 pub(crate) struct Recorded {
     pub barriers: Vec<Barrier>,
     /// Emit a full memory barrier before the operation as well.
@@ -275,13 +283,13 @@ fn step(key: ResourceKey, sub: Sub, prev: State, next: State) -> (State, Option<
         // `Access::Reads`): a merge across operations would leave a list's first use, compared
         // with the device at submit, short of the state the fix-ups move the resource to.
         let merged = State { access: next.access, stages: prev.stages.union(next.stages), dirty: false, unflushed: prev.unflushed };
-        let barrier = (merged != prev).then_some(Barrier { key, sub, before: prev, after: merged });
+        let barrier = (merged != prev).then_some(Barrier { key, sub, before: prev, after: merged, holder: MAIN });
         return (merged, barrier);
     }
     // A read after a write (or after unknown accesses) sees it only where this barrier makes
     // it visible.
     let after = State { unflushed: !next.access.writes() && (prev.dirty || prev.access.writes()), ..next };
-    (after, Some(Barrier { key, sub, before: prev, after }))
+    (after, Some(Barrier { key, sub, before: prev, after, holder: MAIN }))
 }
 
 /// Per-subresource states collapse to one whole state only when every subresource agrees: a union would
@@ -412,11 +420,20 @@ pub(crate) struct ListTracker {
     /// A full barrier before the first operation.
     pub leading_full: bool,
     ops: u64,
+    /// The physical queue the list runs on: the holder of its in-list barriers.
+    queue: QueueIndex,
 }
 
 impl ListTracker {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::on(MAIN)
+    }
+
+    /// The tracker of a list for physical queue `queue`.
+    pub fn on(queue: QueueIndex) -> Self {
         Self {
+            queue,
             first: Vec::new(),
             last: KeyMap::default(),
             forced: KeySet::default(),
@@ -440,6 +457,15 @@ impl ListTracker {
     /// memory barrier before it as well.
     pub fn record_into(&mut self, uses: &[Use], barriers: &mut Vec<Barrier>) -> bool {
         self.ops += 1;
+        let start = barriers.len();
+        let full = self.record_uses(uses, barriers);
+        for b in &mut barriers[start..] {
+            b.holder = self.queue;
+        }
+        full
+    }
+
+    fn record_uses(&mut self, uses: &[Use], barriers: &mut Vec<Barrier>) -> bool {
         let mut full = false;
         for u in uses {
             if u.state.access.writes() || self.forced.contains(&u.key) {
@@ -511,25 +537,201 @@ impl ListTracker {
     }
 }
 
-/// The state every resource was left in by the submitted lists (one per device).
+/// Which queues used a (key, sub) since its last write (spec 2026-12-02-async-queues §4.2).
+/// Kept beside `State`, never inside it: `State`'s equality decides barriers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Record {
+    /// The last write or unknown access: its physical queue and fence value (0: none).
+    pub write: (QueueIndex, u64),
+    /// Per queue, the highest value that read it since that write (0: none).
+    pub reads: [u64; QUEUES],
+    /// The queue of the list that left the current `State`.
+    pub holder: QueueIndex,
+}
+
+impl Record {
+    fn written(queue: QueueIndex, value: u64, holder: QueueIndex) -> Record {
+        Record { write: (queue, value), reads: [0; QUEUES], holder }
+    }
+}
+
+/// The records of one key, whole or per subresource (split independently of `Entry`).
+#[derive(Clone, PartialEq)]
+enum REntry {
+    Whole(Record),
+    Subs(Vec<Record>),
+}
+
+impl REntry {
+    /// The record of subresource `m` (a whole record covers them all).
+    fn at(&self, m: usize) -> Record {
+        match self {
+            REntry::Whole(r) => *r,
+            REntry::Subs(v) => v.get(m).copied().unwrap_or_default(),
+        }
+    }
+    fn all(&self) -> &[Record] {
+        match self {
+            REntry::Whole(r) => std::slice::from_ref(r),
+            REntry::Subs(v) => v,
+        }
+    }
+    /// The records of the subresources `sub` covers, split into `subs` records if needed.
+    fn get_mut(&mut self, sub: Sub, subs: usize) -> &mut [Record] {
+        if let (Sub::Sub(_), REntry::Whole(r)) = (sub, &*self) {
+            *self = REntry::Subs(vec![*r; subs.max(1)]);
+        }
+        match (sub, self) {
+            (Sub::Whole, REntry::Whole(r)) => std::slice::from_mut(r),
+            (Sub::Whole, REntry::Subs(v)) => v,
+            (Sub::Sub(m), REntry::Subs(v)) => {
+                let m = m as usize;
+                if m >= v.len() {
+                    v.resize(m + 1, Record::default());
+                }
+                std::slice::from_mut(&mut v[m])
+            }
+            (Sub::Sub(_), REntry::Whole(_)) => unreachable!("split above"),
+        }
+    }
+    fn collapse(&mut self) {
+        if let REntry::Subs(v) = self
+            && let Some(first) = v.first().copied()
+            && v.iter().all(|r| *r == first)
+        {
+            *self = REntry::Whole(first);
+        }
+    }
+}
+
+/// The BLASes of a TLAS's last build, deduplicated (spec 2026-12-02-async-queues §4.5): a use
+/// of the TLAS reads them.
+pub(crate) type TlasBlases = Arc<[(ResourceKey, Arc<dyn ResourceImpl>)]>;
+
+/// A first use the list did not record: a BLAS read through a TLAS rebuilt since the list was
+/// recorded (spec §4.5), added to the fix-ups at submit.
+pub(crate) type ExtraUse = FirstUse;
+
+/// A subresource the receiving list's queue cannot take from its state (`CrossQueue::Transition`):
+/// the key, the subresource, the state it is in and the queue that left it.
+pub(crate) type Transition = (ResourceKey, Sub, State, QueueIndex);
+
+/// The device side of a submission: the fix-ups, the GPU waits, and the subresources a
+/// transition list must move first.
+pub(crate) struct Fixups {
+    pub barriers: Vec<Barrier>,
+    pub full: bool,
+    pub waits: Vec<Wait>,
+    pub transitions: Vec<Transition>,
+}
+
+/// How `DeviceState::fixups_on` reaches the backend: the completed value of a queue, and
+/// `DeviceImpl::cross_queue` for a first use of (key, sub) after `before` (left by queue
+/// `from`) as `after`.
+pub(crate) trait QueueOracle {
+    fn completed(&mut self, queue: QueueIndex) -> u64;
+    fn cross_queue(&mut self, key: ResourceKey, sub: Sub, before: State, from: QueueIndex, after: State) -> CrossQueue;
+}
+
+/// One queue: nothing is ever asked (tests and the one-queue wrappers).
+#[cfg(test)]
+struct OneQueue;
+
+#[cfg(test)]
+impl QueueOracle for OneQueue {
+    fn completed(&mut self, _queue: QueueIndex) -> u64 {
+        0
+    }
+    fn cross_queue(&mut self, _key: ResourceKey, _sub: Sub, _before: State, _from: QueueIndex, _after: State) -> CrossQueue {
+        CrossQueue::Same
+    }
+}
+
+/// The waits of a submission on queue `queue`, collapsed to one value per other queue.
+struct Waits {
+    queue: QueueIndex,
+    values: [u64; QUEUES],
+}
+
+impl Waits {
+    fn add(&mut self, queue: QueueIndex, value: u64) {
+        if queue != self.queue && value > self.values[queue] {
+            self.values[queue] = value;
+        }
+    }
+    /// Wait for `r`'s write, and for its readers too when `write`.
+    fn record(&mut self, r: &Record, write: bool) {
+        self.add(r.write.0, r.write.1);
+        if write {
+            for (q, v) in r.reads.iter().enumerate() {
+                self.add(q, *v);
+            }
+        }
+    }
+    /// The waits not known complete.
+    fn finish(self, oracle: &mut dyn QueueOracle) -> Vec<Wait> {
+        self.values.iter().enumerate().filter(|(q, v)| **v > 0 && **v > oracle.completed(*q)).map(|(q, v)| (q, *v)).collect()
+    }
+}
+
+/// The state every resource was left in by the submitted lists (one per device), and which
+/// queues used it (spec 2026-12-02-async-queues §4.2).
 pub(crate) struct DeviceState {
     states: KeyMap<ResourceKey, Entry>,
-    /// Resources this map has never seen count as dirty (a list ended after a heap operation).
-    fresh_dirty: bool,
+    /// Per (key, sub): the queues that used it since its last write. Never part of `states`.
+    records: KeyMap<ResourceKey, REntry>,
+    /// Per queue, resources this map has never seen count as dirty (a list on that queue ended
+    /// after a heap operation): while any flag is set.
+    fresh_dirty: [bool; QUEUES],
+    /// Per queue, the last submitted fence value.
+    latest: [u64; QUEUES],
+    /// Per queue, the waits `Queue::wait` stored for its next submission (by queue waited for).
+    stored: [[u64; QUEUES]; QUEUES],
+    /// Per TLAS (by key), the BLASes of its last submitted build.
+    pub tlas_blases: KeyMap<ResourceKey, TlasBlases>,
+    /// Per queue, the fence of the last submission (`Device::wait_idle`).
+    pub last_fence: [Option<Arc<dyn FenceImpl>>; QUEUES],
 }
 
 impl DeviceState {
     pub fn new() -> Self {
-        Self { states: KeyMap::default(), fresh_dirty: false }
+        Self {
+            states: KeyMap::default(),
+            records: KeyMap::default(),
+            fresh_dirty: [false; QUEUES],
+            latest: [0; QUEUES],
+            stored: [[0; QUEUES]; QUEUES],
+            tlas_blases: KeyMap::default(),
+            last_fence: Default::default(),
+        }
     }
 
+    /// The fix-ups of a list on the one queue (tests).
+    #[cfg(test)]
     pub fn fixups(&self, list: &ListTracker) -> Recorded {
-        let mut out = Recorded { barriers: Vec::new(), full: list.leading_full };
-        for (key, sub, subs, state) in &list.first {
+        let f = self.fixups_on(list, MAIN, &[], &mut OneQueue, true);
+        Recorded { barriers: f.barriers, full: f.full }
+    }
+
+    /// The fix-ups from the device state to `list`'s first uses (and `extra`, BLASes read
+    /// through a TLAS rebuilt since recording) for a submission on queue `queue`, with the GPU
+    /// waits they need (spec 2026-12-02-async-queues §4.2). `transitions`: a first use the
+    /// backend answers `CrossQueue::Transition` for is returned in `Fixups::transitions` (the
+    /// caller submits a transition list and asks again); otherwise it counts as `Differs`.
+    pub fn fixups_on(&self, list: &ListTracker, queue: QueueIndex, extra: &[ExtraUse], oracle: &mut dyn QueueOracle, transitions: bool) -> Fixups {
+        let mut out = Fixups { barriers: Vec::new(), full: list.leading_full, waits: Vec::new(), transitions: Vec::new() };
+        let fresh = self.fresh_dirty.iter().any(|f| *f);
+        // Waits for every other queue's latest work (spec §4.2): the list reaches resources the
+        // tracker cannot see, or follows unknown accesses.
+        let mut wait_all = list.leading_full || list.unknown;
+        // First uses that wait like writes (`CrossQueue::Differs`).
+        let mut differs: Vec<(ResourceKey, Sub)> = Vec::new();
+        for (key, sub, subs, state) in list.first.iter().chain(extra.iter().filter(|e| !list.last.contains_key(&e.0))) {
             let mut entry = match self.states.get(key) {
                 Some(e) => e.clone(),
                 None => {
-                    out.full |= self.fresh_dirty;
+                    out.full |= fresh;
+                    wait_all |= fresh;
                     Entry::Whole(State::COMMON)
                 }
             };
@@ -537,9 +739,169 @@ impl DeviceState {
             if list.forced.contains(key) || pending {
                 entry.dirty();
             }
+            wait_all |= match (&entry, sub) {
+                (Entry::Whole(s), _) => s.dirty,
+                (Entry::Subs(v), Sub::Whole) => v.iter().any(|s| s.dirty),
+                (Entry::Subs(v), Sub::Sub(m)) => v.get(*m as usize).is_some_and(|s| s.dirty),
+            };
+            if let Some(records) = self.records.get(key) {
+                self.ask(*key, *sub, *subs, &entry, records, *state, queue, oracle, transitions, &mut out.transitions, &mut differs);
+            }
+            let start = out.barriers.len();
             apply(&mut entry, &Use { key: *key, sub: *sub, subs: *subs, state: *state }, &mut out.barriers);
+            if let Some(records) = self.records.get(key) {
+                for b in &mut out.barriers[start..] {
+                    b.holder = records.at(match b.sub {
+                        Sub::Whole => 0,
+                        Sub::Sub(m) => m as usize,
+                    })
+                    .holder;
+                }
+            }
         }
+        let mut waits = Waits { queue, values: [0; QUEUES] };
+        if wait_all {
+            for (q, v) in self.latest.iter().enumerate() {
+                waits.add(q, *v);
+            }
+        }
+        // Every key the list uses: a key written anywhere in the list (or whose first use
+        // differs) waits for the last write and every reader, a read for the last write.
+        let writes = |key: ResourceKey, m: Option<u32>| {
+            list.written.contains(&(key, Sub::Whole))
+                || differs.contains(&(key, Sub::Whole))
+                || m.is_some_and(|m| list.written.contains(&(key, Sub::Sub(m))) || differs.contains(&(key, Sub::Sub(m))))
+        };
+        for (key, entry) in &list.last {
+            let Some(records) = self.records.get(key) else { continue };
+            match (entry, records) {
+                (LEntry::Whole(_), REntry::Whole(r)) => waits.record(r, writes(*key, None)),
+                (LEntry::Whole(_), REntry::Subs(v)) => {
+                    for (m, r) in v.iter().enumerate() {
+                        waits.record(r, writes(*key, Some(m as u32)));
+                    }
+                }
+                (LEntry::Subs(v), records) => {
+                    for (m, slot) in v.iter().enumerate() {
+                        if slot.is_some() {
+                            waits.record(&records.at(m), writes(*key, Some(m as u32)));
+                        }
+                    }
+                }
+            }
+        }
+        // `barrier()` on keys the list never used: their next use is ordered after this list.
+        for (key, _) in &list.written {
+            if !list.last.contains_key(key)
+                && let Some(records) = self.records.get(key)
+            {
+                for r in records.all() {
+                    waits.record(r, true);
+                }
+            }
+        }
+        for (key, sub, _, _) in extra {
+            if !list.last.contains_key(key)
+                && let Some(records) = self.records.get(key)
+            {
+                let m = match sub {
+                    Sub::Whole => 0,
+                    Sub::Sub(m) => *m as usize,
+                };
+                waits.record(&records.at(m), differs.contains(&(*key, *sub)));
+            }
+        }
+        for (q, v) in self.stored[queue].iter().enumerate() {
+            waits.add(q, *v);
+        }
+        out.waits = waits.finish(oracle);
         out
+    }
+
+    /// Ask the backend about a first use of `key` (spec §4.3): when another queue left its
+    /// state, or another queue's read since the last write may still run.
+    #[allow(clippy::too_many_arguments)]
+    fn ask(
+        &self,
+        key: ResourceKey,
+        sub: Sub,
+        subs: u32,
+        entry: &Entry,
+        records: &REntry,
+        after: State,
+        queue: QueueIndex,
+        oracle: &mut dyn QueueOracle,
+        transitions: bool,
+        out: &mut Vec<Transition>,
+        differs: &mut Vec<(ResourceKey, Sub)>,
+    ) {
+        let one = |s: Sub, m: usize| -> (Sub, State, Record) {
+            let state = match entry {
+                Entry::Whole(st) => *st,
+                Entry::Subs(v) => v.get(m).copied().unwrap_or(State::COMMON),
+            };
+            (s, state, records.at(m))
+        };
+        let parts: Vec<(Sub, State, Record)> = match (sub, entry, records) {
+            (Sub::Whole, Entry::Whole(_), REntry::Whole(_)) => vec![one(Sub::Whole, 0)],
+            (Sub::Whole, _, _) => (0..subs.max(1) as usize).map(|m| one(Sub::Sub(m as u32), m)).collect(),
+            (Sub::Sub(m), _, _) => vec![one(sub, m as usize)],
+        };
+        for (s, before, r) in parts {
+            let in_flight_read = !after.access.writes() && (0..QUEUES).any(|q| q != queue && r.reads[q] > 0 && r.reads[q] > oracle.completed(q));
+            if r.holder == queue && !in_flight_read {
+                continue;
+            }
+            match oracle.cross_queue(key, s, before, r.holder, after) {
+                CrossQueue::Same => {}
+                CrossQueue::Transition if transitions => out.push((key, s, before, r.holder)),
+                CrossQueue::Differs | CrossQueue::Transition => differs.push((key, sub)),
+            }
+        }
+    }
+
+    /// The waits of a transition list on the main queue that moves `items` (spec §4.3): a state
+    /// change waits like a write.
+    pub fn transition_waits(&self, items: &[Transition], oracle: &mut dyn QueueOracle) -> Vec<Wait> {
+        let mut waits = Waits { queue: MAIN, values: [0; QUEUES] };
+        for (key, sub, _, _) in items {
+            if let Some(records) = self.records.get(key) {
+                let m = match sub {
+                    Sub::Whole => 0,
+                    Sub::Sub(m) => *m as usize,
+                };
+                waits.record(&records.at(m), true);
+            }
+        }
+        waits.finish(oracle)
+    }
+
+    /// A transition list on the main queue, submitted at `value`, moved `items` to COMMON.
+    pub fn commit_transition(&mut self, items: &[Transition], value: u64) {
+        self.latest[MAIN] = self.latest[MAIN].max(value);
+        for (key, sub, _, _) in items {
+            let subs = match self.states.get(key) {
+                Some(Entry::Subs(v)) => v.len(),
+                _ => 1,
+            };
+            match sub {
+                Sub::Whole => {
+                    self.states.insert(*key, Entry::Whole(State::COMMON));
+                }
+                Sub::Sub(m) => {
+                    let n = subs.max(*m as usize + 1);
+                    self.subs_of(*key, n)[*m as usize] = State::COMMON;
+                }
+            }
+            let records = self.records.entry(*key).or_insert(REntry::Whole(Record::default()));
+            let n = match records {
+                REntry::Subs(v) => v.len(),
+                REntry::Whole(_) => subs,
+            };
+            for r in records.get_mut(*sub, n) {
+                *r = Record::written(MAIN, value, MAIN);
+            }
+        }
     }
 
     /// The device entry for `key`, split into `subs` per-subresource states if it was whole.
@@ -554,10 +916,23 @@ impl DeviceState {
         }
     }
 
+    /// Commit a list on the one queue (tests).
+    #[cfg(test)]
     pub fn commit(&mut self, list: &ListTracker, submitted_with_full: bool) {
+        let v = self.latest[MAIN] + 1;
+        self.commit_on(list, submitted_with_full, MAIN, v, false, &[]);
+    }
+
+    /// Commit `list`, submitted on queue `queue` as fence value `value` (with a full barrier
+    /// first when `submitted_with_full`; `decays`: the queue leaves what it touched in COMMON;
+    /// `extra`: the BLASes its fix-ups added).
+    pub fn commit_on(&mut self, list: &ListTracker, submitted_with_full: bool, queue: QueueIndex, value: u64, decays: bool, extra: &[ExtraUse]) {
+        self.latest[queue] = self.latest[queue].max(value);
         if submitted_with_full {
-            self.states.values_mut().for_each(Entry::clean);
-            self.fresh_dirty = false;
+            // A full barrier on this queue orders only this queue's work (spec §4.2 "Dirt is
+            // per queue"): dirt whose write is on another queue stays.
+            self.clean_on(queue);
+            self.fresh_dirty[queue] = false;
         }
         // The list ended with a host barrier: its writes are visible everywhere. A subresource the list
         // only read continues the device's state (its first read merged with it at submit);
@@ -603,6 +978,19 @@ impl DeviceState {
             };
             self.states.insert(*key, new);
         }
+        // BLASes read through a TLAS rebuilt since recording: reads, as a first read merges.
+        for (key, sub, subs, state) in extra {
+            if list.last.contains_key(key) {
+                continue;
+            }
+            let mut entry = self.states.get(key).cloned().unwrap_or(Entry::Whole(State::COMMON));
+            apply(&mut entry, &Use { key: *key, sub: *sub, subs: *subs, state: *state }, &mut Vec::new());
+            match &mut entry {
+                Entry::Whole(s) => s.unflushed = false,
+                Entry::Subs(v) => v.iter_mut().for_each(|s| s.unflushed = false),
+            }
+            self.states.insert(*key, entry);
+        }
         // barrier_on named a subresource the list never used: the device's copy stays dirty.
         for (key, i) in &list.pending {
             if let Some(LEntry::Subs(v)) = list.last.get(key)
@@ -627,14 +1015,191 @@ impl DeviceState {
                 Some(LEntry::Whole(_)) => {}
             }
         }
+        self.commit_records(list, queue, value, extra);
+        if decays {
+            // Every resource the list touched is in COMMON once it completes (D3D12 COPY).
+            for (key, entry) in &list.last {
+                match entry {
+                    LEntry::Whole(_) => {
+                        self.states.insert(*key, Entry::Whole(State::COMMON));
+                    }
+                    LEntry::Subs(v) => {
+                        let dev = self.subs_of(*key, v.len());
+                        for (m, slot) in v.iter().enumerate() {
+                            if slot.is_some() {
+                                dev[m] = State::COMMON;
+                            }
+                        }
+                        if let Some(Entry::Subs(d)) = self.states.get(key)
+                            && let Some(s) = collapse(d)
+                        {
+                            self.states.insert(*key, Entry::Whole(s));
+                        }
+                    }
+                }
+            }
+        }
         if list.unknown {
             self.states.values_mut().for_each(Entry::dirty);
-            self.fresh_dirty = true;
+            self.fresh_dirty[queue] = true;
+            // The list waited for every other queue: its unknown accesses come after them all.
+            let keys: Vec<ResourceKey> = self.states.keys().copied().collect();
+            for key in keys {
+                let records = self.records.entry(key).or_insert(REntry::Whole(Record::default()));
+                match records {
+                    REntry::Whole(r) => *r = Record::written(queue, value, r.holder),
+                    REntry::Subs(v) => v.iter_mut().for_each(|r| *r = Record::written(queue, value, r.holder)),
+                }
+                records.collapse();
+            }
+        }
+    }
+
+    /// The records after `list` ran on `queue` as `value` (spec §4.2 "Commit").
+    fn commit_records(&mut self, list: &ListTracker, queue: QueueIndex, value: u64, extra: &[ExtraUse]) {
+        let mut counts: KeyMap<ResourceKey, usize> = KeyMap::default();
+        for f in &list.first {
+            counts.entry(f.0).or_insert(f.2.max(1) as usize);
+        }
+        for (key, entry) in &list.last {
+            let n = counts.get(key).copied().unwrap_or(1);
+            let writes = |m: Option<usize>| list.written.contains(&(*key, Sub::Whole)) || m.is_some_and(|m| list.written.contains(&(*key, Sub::Sub(m as u32))));
+            let records = self.records.entry(*key).or_insert(REntry::Whole(Record::default()));
+            let touched: Vec<Sub> = match entry {
+                LEntry::Whole(_) if n <= 1 || writes(None) || !(0..n).any(|m| writes(Some(m))) => vec![Sub::Whole],
+                LEntry::Whole(_) => (0..n as u32).map(Sub::Sub).collect(),
+                LEntry::Subs(v) => v.iter().enumerate().filter(|(_, s)| s.is_some()).map(|(m, _)| Sub::Sub(m as u32)).collect(),
+            };
+            for sub in touched {
+                let wrote = writes(match sub {
+                    Sub::Whole => None,
+                    Sub::Sub(m) => Some(m as usize),
+                });
+                if sub == Sub::Whole && wrote {
+                    *records = REntry::Whole(Record::written(queue, value, queue));
+                    continue;
+                }
+                for r in records.get_mut(sub, n) {
+                    if wrote {
+                        *r = Record::written(queue, value, queue);
+                    } else {
+                        r.reads[queue] = r.reads[queue].max(value);
+                        r.holder = queue;
+                    }
+                }
+            }
+            records.collapse();
+        }
+        // `barrier()` on keys the list never used: ordered after this list from now on.
+        for (key, _) in &list.written {
+            if list.last.contains_key(key) {
+                continue;
+            }
+            let records = self.records.entry(*key).or_insert(REntry::Whole(Record::default()));
+            let holder = records.all().first().map_or(queue, |r| r.holder);
+            *records = REntry::Whole(Record::written(queue, value, holder));
+        }
+        for (key, sub, subs, _) in extra {
+            if list.last.contains_key(key) {
+                continue;
+            }
+            let records = self.records.entry(*key).or_insert(REntry::Whole(Record::default()));
+            for r in records.get_mut(*sub, *subs as usize) {
+                r.reads[queue] = r.reads[queue].max(value);
+                r.holder = queue;
+            }
+            records.collapse();
+        }
+    }
+
+    /// Clean the dirt a full barrier on `queue` covers: the dirt whose write is on `queue` (a
+    /// resource without a record was last written on the main queue, or never).
+    fn clean_on(&mut self, queue: QueueIndex) {
+        for (key, entry) in self.states.iter_mut() {
+            let Some(records) = self.records.get(key) else {
+                if queue == MAIN {
+                    entry.clean();
+                }
+                continue;
+            };
+            let on = |m: usize| records.at(m).write.0 == queue;
+            match (&mut *entry, records) {
+                (Entry::Whole(s), REntry::Whole(r)) => {
+                    if r.write.0 == queue {
+                        s.dirty = false;
+                    }
+                }
+                (Entry::Subs(v), _) => {
+                    for (m, s) in v.iter_mut().enumerate() {
+                        if on(m) {
+                            s.dirty = false;
+                        }
+                    }
+                }
+                (Entry::Whole(s), REntry::Subs(rv)) => {
+                    if rv.iter().all(|r| r.write.0 == queue) {
+                        s.dirty = false;
+                    } else if rv.iter().any(|r| r.write.0 == queue) {
+                        let mut v = vec![*s; rv.len()];
+                        for (m, x) in v.iter_mut().enumerate() {
+                            if on(m) {
+                                x.dirty = false;
+                            }
+                        }
+                        *entry = Entry::Subs(v);
+                    }
+                }
+            }
         }
     }
 
     pub fn mark_dirty(&mut self, key: ResourceKey) {
         self.states.entry(key).or_insert(Entry::Whole(State::COMMON)).dirty();
+    }
+
+    /// A write the tracker did not see, at `value` on `queue` (a sparse bind on the main
+    /// queue): dirty, and later uses on any queue wait for it.
+    pub fn record_write(&mut self, key: ResourceKey, queue: QueueIndex, value: u64) {
+        self.mark_dirty(key);
+        self.latest[queue] = self.latest[queue].max(value);
+        let records = self.records.entry(key).or_insert(REntry::Whole(Record::default()));
+        let holder = records.all().first().map_or(MAIN, |r| r.holder);
+        *records = REntry::Whole(Record::written(queue, value, holder));
+    }
+
+    /// A read the tracker did not see, at `value` on `queue` (the present).
+    pub fn record_read(&mut self, key: ResourceKey, queue: QueueIndex, value: u64) {
+        self.latest[queue] = self.latest[queue].max(value);
+        let records = self.records.entry(key).or_insert(REntry::Whole(Record::default()));
+        match records {
+            REntry::Whole(r) => {
+                r.reads[queue] = r.reads[queue].max(value);
+                r.holder = queue;
+            }
+            REntry::Subs(v) => v.iter_mut().for_each(|r| {
+                r.reads[queue] = r.reads[queue].max(value);
+                r.holder = queue;
+            }),
+        }
+        records.collapse();
+    }
+
+    /// A fence value for a submission on `queue` whose fence has none (backends without
+    /// timelines: their extra queues alias the main one, so it only orders the records).
+    pub fn next_value(&self, queue: QueueIndex) -> u64 {
+        self.latest[queue] + 1
+    }
+
+    /// `Queue::wait`: the next list submission on `queue` waits for `value` of `on`.
+    pub fn store_wait(&mut self, queue: QueueIndex, on: QueueIndex, value: u64) {
+        if queue != on {
+            self.stored[queue][on] = self.stored[queue][on].max(value);
+        }
+    }
+
+    /// A list submission on `queue` consumed the stored waits.
+    pub fn clear_stored(&mut self, queue: QueueIndex) {
+        self.stored[queue] = [0; QUEUES];
     }
 
     /// The state submitted lists left `key` in, whole or per subresource (empty for a resource no list
@@ -653,6 +1218,8 @@ impl DeviceState {
 
     pub fn forget(&mut self, key: ResourceKey) {
         self.states.remove(&key);
+        self.records.remove(&key);
+        self.tlas_blases.remove(&key);
     }
 }
 

@@ -123,6 +123,42 @@ pub struct Capabilities {
     pub int64_atomics: bool,
     /// `int64_atomics`, and on group-shared memory too.
     pub int64_atomics_shared: bool,
+    /// [`QueueKind::Compute`] runs concurrently with the main queue (where it doesn't, the
+    /// compute queue aliases the main one: same API and results, no overlap).
+    pub async_compute: bool,
+    /// [`QueueKind::Copy`] runs concurrently with the main queue (where it doesn't, it aliases
+    /// another queue).
+    pub copy_queue: bool,
+    /// Copy lists can write and resolve timestamps. Where the copy queue aliases the main one,
+    /// it equals `timestamps`.
+    pub copy_timestamps: bool,
+}
+
+/// The kind of a device queue and of the command lists submitted to it (spec
+/// docs/superpowers/specs/2026-12-02-async-queues-design.md §3).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum QueueKind {
+    /// Everything: render passes, draws, dispatches, ray tracing, copies. Presents run here.
+    #[default]
+    Main = 0,
+    /// Dispatches, ray tracing, acceleration-structure builds and copies.
+    Compute = 1,
+    /// Copies only.
+    Copy = 2,
+}
+
+impl QueueKind {
+    /// Every kind, in index order.
+    pub const ALL: [QueueKind; 3] = [QueueKind::Main, QueueKind::Compute, QueueKind::Copy];
+
+    /// The kind's lower-case name.
+    pub fn name(self) -> &'static str {
+        match self {
+            QueueKind::Main => "main",
+            QueueKind::Compute => "compute",
+            QueueKind::Copy => "copy",
+        }
+    }
 }
 
 /// Sizes and counts a renderer needs to plan around ([`Device::limits`](crate::Device::limits)).

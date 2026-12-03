@@ -568,7 +568,7 @@ impl CommandListImpl for MetalCommandList {
         result
     }
 
-    fn submit(mut self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(mut self: Box<Self>, _fixups: &[BarrierImpl<'_>], _full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         // A failure nobody waited on (the completed handler recorded it): the device is lost.
         if let Some(reason) = self.gpu.lost.lock().unwrap().clone() {
             return Err(Error::DeviceLost { reason, report: None });

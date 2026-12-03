@@ -1934,6 +1934,11 @@ impl DeviceImpl for VulkanDevice {
             reusable_lists: true,
             int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
             int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
+            // The extra queues alias the main one until the backend creates them (spec
+            // 2026-12-02-async-queues §3.3); `Device::capabilities` sets `copy_timestamps`.
+            async_compute: false,
+            copy_queue: false,
+            copy_timestamps: false,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

@@ -158,7 +158,7 @@ pub(crate) struct VulkanRecorded {
 }
 
 impl RecordedImpl for VulkanRecorded {
-    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         let list = self.list.as_ref().ok_or_else(|| Error::Backend("recorded list already dropped".into()))?;
         let logical = &self.logical;
         // As `VulkanCommandList::submit`: the list's trailing host barrier does not order later
@@ -578,7 +578,7 @@ impl CommandListImpl for VulkanCommandList {
         Ok(())
     }
 
-    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool) -> Result<Arc<dyn FenceImpl>> {
+    fn submit(mut self: Box<Self>, fixups: &[BarrierImpl<'_>], full: bool, _waits: &[crate::backend::Wait]) -> Result<Arc<dyn FenceImpl>> {
         self.flush_builds()?;
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let logical = self.logical.clone();
