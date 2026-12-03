@@ -72,6 +72,12 @@ use crate::raster_state::RasterState;
 use crate::{BindingClass, BlendState, Buffer, ColorTarget, DepthTarget, IndexFormat, Load, RenderPassDesc, CullMode, DepthState, Device, Error, Format, Resource, Result, Sampler, Texture, Topology};
 
 /// Targets, resources and state of a [`Rasterizer`].
+///
+/// Every resource the shader reads (its reflection: what its entry point uses) must be bound,
+/// by name or by slot, or creation is refused naming each one. By slot this is checked where
+/// the reflection is known: [`Shader`](crate::Shader)s and SPIR-V blobs; on D3D12 from the DXIL of HLSL
+/// sources. Precompiled MSL and DXIL blobs carry no reflection and are not checked. Bindless
+/// and descriptor heap pipelines are not checked.
 #[derive(Default, Clone, Copy)]
 pub struct RasterizerDesc<'a> {
     /// Read every resource and sampler from this heap instead of slots (see `ComputeDesc::heap`).
@@ -221,7 +227,7 @@ pub struct Rasterizer {
     pub(crate) targets: Vec<Texture>,
     pub(crate) depth_target: Option<Texture>,
     pub(crate) _samplers: Vec<Arc<dyn SamplerImpl>>,
-    reflection: Option<Arc<crate::shaders::Reflection>>,
+    reflection: Option<Arc<crate::Names>>,
     /// Mesh pipelines: the device's limits.
     mesh: Option<crate::MeshShaderLimits>,
     pub(crate) heap: Option<crate::DescriptorHeap>,
@@ -327,6 +333,14 @@ impl Device {
                 }
                 Ok(Arc::new(merged))
             },
+            // Only asked whether a stage declares a name: every stage's, side by side.
+            || {
+                let mut all = crate::shaders::Reflection::default();
+                for s in stages {
+                    all.bindings.extend(s.declared_reflection()?.bindings.iter().cloned());
+                }
+                Ok(Arc::new(all))
+            },
             desc.cbv,
             desc.srv,
             desc.uav,
@@ -339,6 +353,7 @@ impl Device {
         let depth_target = desc.dsv.cloned();
         let rtv: Vec<_> = desc.rtv.iter().map(|r| r.backend_impl().clone()).collect();
         let dsv = desc.dsv.map(|r| r.backend_impl().clone());
+        lists.check_reads(self, stages, desc.bindless > 0 || desc.heap.is_some(), true)?;
         let (cbv, srv, uav, samplers) = lists.backend_lists();
         let registers = self.stage_registers(stages, &blobs, &lists, desc.push_size, desc.bindless, desc.heap.is_some())?;
         let inner = self.observe(create(
@@ -568,7 +583,7 @@ impl Rasterizer {
 
     /// Rebind the resource called `name` (pipelines created with named bindings).
     pub fn bind_named(&self, name: &str, r: &Resource) -> Result<()> {
-        let (class, slot) = crate::named_slot(&self.reflection, name)?;
+        let Some((class, slot)) = crate::named_slot(&self.reflection, name)? else { return Ok(()) };
         self.bind(class, slot, r)
     }
 

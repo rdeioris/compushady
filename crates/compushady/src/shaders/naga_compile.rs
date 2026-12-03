@@ -83,6 +83,23 @@ pub fn validate(module: &Module) -> Result<naga::valid::ModuleInfo> {
         .map_err(|e| shader_error(format!("{:?}", e.into_inner()), Vec::new()))
 }
 
+/// The resources of `module` (remapped) that `entry_point` uses; every declared one when the
+/// module does not validate or has no such entry point (compiling it reports why).
+pub fn reflect_entry(module: &Module, entry_point: &str) -> crate::shaders::Reflection {
+    let found = validate(module).ok().and_then(|info| {
+        let ep = any_entry(module, entry_point).ok()?;
+        let index = module.entry_points.iter().position(|e| std::ptr::eq(e, ep))?;
+        Some((info, index))
+    });
+    match found {
+        Some((info, index)) => {
+            let uses = info.get_entry_point(index);
+            crate::shaders::reflect::reflect_naga(module, Some(&|h| !uses[h].is_empty()))
+        }
+        None => crate::shaders::reflect::reflect_naga(module, None),
+    }
+}
+
 /// Any entry point (compute, vertex or fragment) by name; `main` also selects a module's only one.
 fn any_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::EntryPoint> {
     module

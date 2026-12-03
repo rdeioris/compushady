@@ -180,6 +180,18 @@ fn ray_tracing_pipeline() {
         // unknown entry points are reported
         let bad = device.create_raytracer(&shaders::hlsl(LIBRARY, "", "lib_6_3"), RayTracerDesc { raygen: "nope", srv: &[tlas.resource()], uav: &[&out], ..Default::default() });
         assert!(bad.is_err(), "{}", backend.name());
+        // The library reads u0: left out by slot, Vulkan refuses it by name (Metal does not
+        // check libraries by slot, D3D12 refuses it at its root signature).
+        if backend == BackendKind::Vulkan {
+            let unbound = device.create_raytracer(
+                &shaders::hlsl(LIBRARY, "", "lib_6_3"),
+                RayTracerDesc { raygen: "raygen", miss: &["miss"], hit_groups: &[HitGroup::closest_hit("first"), HitGroup::closest_hit("second")], srv: &[tlas.resource()], ..Default::default() },
+            );
+            match unbound {
+                Err(Error::Value(m)) => assert!(m.contains("no resource for u0 ('result', stage 0)"), "{m}"),
+                other => panic!("expected a refusal, got {:?}", other.err()),
+            }
+        }
     }
 }
 

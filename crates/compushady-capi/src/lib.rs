@@ -2312,6 +2312,53 @@ pub unsafe extern "C" fn compushady_reflect_spirv(code: *const u8, code_len: usi
     guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv(bytes_arg(code, code_len))) })
 }
 
+// Used view: the resources a shader uses, what a pipeline must be given (the functions above
+// give the declared view, every declared one): of HLSL source, of WGSL/GLSL source for one
+// entry point, of SPIR-V. Each `_used` function mirrors `compushady::shaders::reflect_*_used`.
+
+/// `compushady_reflect_hlsl`, only the resources the shader uses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_reflect_hlsl_used(source: *const c_char, entry_point: *const c_char, target: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    unsafe { compushady_reflect_hlsl_used_with(source, entry_point, target, ptr::null(), out_string) }
+}
+
+/// `compushady_reflect_hlsl_with`, only the resources the shader uses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_reflect_hlsl_used_with(
+    source: *const c_char,
+    entry_point: *const c_char,
+    target: *const c_char,
+    options: *const CompushadyCompileOptions,
+    out_string: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        let (s, e, t) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
+        let o = unsafe { compile_options(options)? };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_hlsl_used_with(s, e, t, &o)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_reflect_wgsl_used(source: *const c_char, entry_point: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_wgsl_used(s, e)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_reflect_glsl_used(source: *const c_char, entry_point: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        unsafe { reflection_out(out_string, cs::shaders::reflect_glsl_used(s, e)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_reflect_spirv_used(code: *const u8, code_len: usize, out_string: *mut *mut c_char) -> i32 {
+    guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv_used(bytes_arg(code, code_len))) })
+}
+
 /// A shader blob with its threadgroup size (`workgroup_size`: 3 x u32, may be NULL; Metal needs
 /// it for amplification and mesh shaders, as for compute).
 unsafe fn blob_with_size(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char, workgroup_size: *const u32) -> Result<cs::ShaderBlob, i32> {

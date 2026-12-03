@@ -1,5 +1,6 @@
 //! Resources by name instead of slot.
 use compushady::*;
+use compushady::shaders::{CompileOptions, Optimization, Reflection};
 
 fn devices() -> Vec<Device> {
     let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
@@ -110,7 +111,7 @@ fn named_errors() {
         };
         assert!(err(&[("frist", &a)]).contains("no resource called 'frist'"));
         // t1 bound, t0 missing
-        assert!(err(&[("second", &a)]).contains("t0 ('first')"));
+        assert!(err(&[("second", &a)]).contains("t0 ('first', stage 0)"));
         assert!(err(&[("first", &a), ("first", &a)]).contains("bound twice"));
         // names and slots together
         let mixed = device.create_compute(&shader, ComputeDesc { srv: &[&a], named: &[("second", &a)], ..Default::default() });
@@ -163,4 +164,53 @@ fn rasterizer_by_name() {
         let pixels = rb.readback2d(target.row_pitch(), 8, 8, 4).unwrap();
         assert_eq!(&pixels[..4], [0, 255, 0, 255], "{:?}", device.backend());
     }
+}
+
+/// Two entry points: `clear` uses `out` only, `fill` uses `src` and `out`.
+const TWO_ENTRIES: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn clear() { out[0] = 5u; }
+@compute @workgroup_size(1) fn fill() { out[0] = src[0]; }
+"#;
+
+/// `unused` is declared and never read: an unoptimized compile keeps it in the SPIR-V.
+const DECLARED_ONLY: &str = r#"
+RWStructuredBuffer<uint> used;
+RWStructuredBuffer<uint> unused;
+[numthreads(1, 1, 1)]
+void main() { used[0] = 3; }
+"#;
+
+#[test]
+fn reflection_lists_what_the_entry_point_uses() {
+    // A module's reflection has every resource, a shader's those of its entry point.
+    let names = |r: &Reflection| r.bindings.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&shaders::reflect_wgsl(TWO_ENTRIES).unwrap()), ["src", "out"]);
+    assert_eq!(names(&shaders::wgsl(TWO_ENTRIES, "clear").reflect().unwrap()), ["out"]);
+    assert_eq!(names(&shaders::wgsl(TWO_ENTRIES, "fill").reflect().unwrap()), ["src", "out"]);
+    // `out` keeps its slot (u0) in both.
+    assert_eq!(shaders::wgsl(TWO_ENTRIES, "clear").reflect().unwrap().get("out").map(|b| (b.class, b.slot)), Some((BindingClass::Uav, 0)));
+    if !shaders::dxc::available() {
+        return;
+    }
+    // Unoptimized SPIR-V declares `unused` (u1): what the shader uses leaves it out, from the
+    // source or the blob; the declared view (the public reflect functions) keeps it.
+    let o0 = shaders::hlsl_with(DECLARED_ONLY, "main", "cs_6_0", CompileOptions::default().optimization(Optimization::O0));
+    assert_eq!(names(&o0.reflect().unwrap()), ["used"]);
+    assert_eq!(names(&o0.reflect_declared().unwrap()), ["used", "unused"]);
+    assert_eq!(names(&shaders::reflect_hlsl_used(DECLARED_ONLY, "main", "cs_6_0").unwrap()), ["used"]);
+    let blob = o0.compile(ShaderBinaryType::Spirv).unwrap();
+    assert_eq!(names(&blob.reflect_used().unwrap()), ["used"]);
+    assert_eq!(names(&blob.reflect().unwrap()), ["used", "unused"]);
+    // A Shader made from the blob reflects the used view, as every Shader does.
+    assert_eq!(names(&Shader::from((*blob).clone()).reflect().unwrap()), ["used"]);
+    assert_eq!(names(&shaders::reflect_spirv_used(&blob.code).unwrap()), ["used"]);
+    // With debug info (line numbers among the operands) and many lines, whatever ids they are.
+    let padded = format!("{}{DECLARED_ONLY}", "\n".repeat(400));
+    let debug = shaders::hlsl_with(padded, "main", "cs_6_0", CompileOptions::default().optimization(Optimization::O0).debug_info());
+    assert_eq!(names(&debug.reflect().unwrap()), ["used"]);
+    assert_eq!(names(&shaders::reflect_hlsl_with(DECLARED_ONLY, "main", "cs_6_0", &CompileOptions::default().optimization(Optimization::O0)).unwrap()), ["used", "unused"]);
+    // Per entry point, from WGSL source through the public function too.
+    assert_eq!(names(&shaders::reflect_wgsl_used(TWO_ENTRIES, "clear").unwrap()), ["out"]);
 }
