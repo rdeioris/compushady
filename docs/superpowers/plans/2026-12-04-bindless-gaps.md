@@ -36,7 +36,9 @@
 
 ---
 
-## Open questions (need the user; each has a recommended default the plan assumes)
+## Decisions (Q1–Q6)
+
+Decided 2026-12-04: every question takes its recommended default, as written below.
 
 **Q1. How is the dynamic CBV window size known?** (spec §4.1 says "from reflection")
 - `Reflection`/`ShaderBinding` (`crates/compushady/src/shaders/reflect.rs:11-21`) hold name/class/slot only, with no cbuffer sizes.
