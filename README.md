@@ -1428,6 +1428,11 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
   `D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`.
 * A buffer bigger than the CBV limit binds as a CBV of its first bytes: an HLSL `cbuffer` holds
   at most 64 KiB.
+* **Behaviour change on D3D12.** Earlier releases bound typed views of more than 2^27 texels
+  (512 MiB of `R32_UINT`, 2 GiB of `R32G32B32A32_FLOAT`) without complaint, and the driver
+  dropped or wrapped the accesses past the limit. They are now refused with `ValueError`
+  (`Error::Value`). Bind such data as a `StructuredBuffer` or `ByteAddressBuffer` (up to
+  2^32 - 1 bytes), or split it over several buffers.
 * A typed buffer past the texel limit can still be created (Vulkan and Metal then give it no
   texel view), copied and bound as a CBV.
 * Bind smaller buffers to address more: views always start at offset 0 of their buffer. In Rust,
