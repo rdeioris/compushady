@@ -255,6 +255,17 @@ fn check_entry(class: BindingClass, r: &Resource) -> Result<()> {
     Ok(())
 }
 
+/// A bindless pipeline's slots are in its bindless table: an acceleration structure there needs
+/// `Capabilities::heap_acceleration_structures`, as in a heap (Metal would leave the slot empty).
+pub(crate) fn check_bindless_slots(bindless: u32, srv: &[&Resource]) -> Result<()> {
+    match srv.iter().find(|r| r.inner.is_acceleration_structure()) {
+        Some(r) if bindless > 0 && !r.device.capabilities().heap_acceleration_structures => {
+            Err(Error::Unsupported(format!("acceleration structures in bindless pipelines on this {} device", r.device.backend().name())))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Pipelines reading a heap get nothing from slots, and have no dynamic constant buffers
 /// (`dynamic_cbv`: they are slots; plan 2026-12-04-bindless-gaps Q2).
 pub(crate) fn check_heap_pipeline(heap: Option<&DescriptorHeap>, slot_items: usize, bindless: u32, dynamic_cbv: usize) -> Result<()> {

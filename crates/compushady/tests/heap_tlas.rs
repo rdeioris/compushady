@@ -152,12 +152,19 @@ fn heap_tlas_capability_matches_backend() {
         if !caps.raytracing {
             continue;
         }
+        let tlas = device.create_tlas(1).unwrap();
+        if caps.bindless && !caps.heap_acceleration_structures && shaders::dxc::available() {
+            // A bindless pipeline's slots are its bindless table: refused as in a heap (Metal used
+            // to leave the slot empty).
+            let out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
+            let c = device.create_compute(&shaders::hlsl(format!("{TRACE}{BINDLESS}"), "main", "cs_6_6"), ComputeDesc { srv: &[tlas.resource()], uav: &[&out], bindless: 1, ..Default::default() });
+            assert!(matches!(c, Err(Error::Unsupported(_))), "{backend:?}: {:?}", c.err());
+        }
         let heap = match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
             Ok(h) => h,
             Err(Error::Unsupported(_)) => continue,
             Err(e) => panic!("{backend:?}: {e}"),
         };
-        let tlas = device.create_tlas(1).unwrap();
         let added = heap.add_srv(tlas.resource());
         if caps.heap_acceleration_structures {
             added.unwrap();

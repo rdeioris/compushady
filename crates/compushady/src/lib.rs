@@ -456,6 +456,7 @@ impl Device {
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
         self.alive()?;
         heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
+        heap::check_bindless_slots(desc.bindless, desc.srv)?;
         let lists = binding_lists(|| shader.reflection(), || shader.declared_reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, &[shader as &dyn ShaderSource], desc.bindless > 0)?;
         let blob = self.pipeline_blob(shader)?;

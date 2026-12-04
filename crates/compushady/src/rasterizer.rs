@@ -331,6 +331,7 @@ impl Device {
         let target_depth = desc.dsv.and_then(|t| t.info().texture.map(|x| x.format));
         let state = Arc::new(crate::raster_state::resolve(&desc, (&target_colors, target_depth), self.capabilities().dual_source_blending, mesh)?);
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
+        crate::heap::check_bindless_slots(desc.bindless, desc.srv)?;
         // Names are looked up in every stage.
         let lists = crate::binding_lists(
             || {
