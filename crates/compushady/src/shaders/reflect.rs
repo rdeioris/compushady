@@ -354,6 +354,12 @@ pub(crate) fn spirv_msl_slots(code: &[u8]) -> Result<Vec<MslSlot>> {
     Ok(declared.bindings.into_iter().map(|b| MslSlot { kind: kind(&b), binding: b }).collect())
 }
 
+/// Every binding SPIR-V declares in set 0, named or not (an unnamed one is called by its slot,
+/// `b0`): which slots a blob without debug names (naga's SPIR-V in the browser) has.
+pub(crate) fn reflect_spirv_slots(code: &[u8]) -> Result<Reflection> {
+    reflect_spirv_inner(code, false, true)
+}
+
 fn reflect_spirv_with(code: &[u8], used_only: bool) -> Result<Reflection> {
     reflect_spirv_inner(code, used_only, false)
 }

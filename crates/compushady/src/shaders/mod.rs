@@ -210,6 +210,11 @@ pub trait ShaderSource {
     fn declared_reflection(&self) -> Result<Arc<Reflection>> {
         self.reflection()
     }
+    /// Every slot the shader declares, named or not: what checks of slots (not of names) read.
+    #[doc(hidden)]
+    fn declared_slots(&self) -> Result<Arc<Reflection>> {
+        self.declared_reflection()
+    }
     /// The DXIL has each resource at the register of its slot (WGSL/GLSL through naga): D3D12
     /// may leave holes in its tables.
     #[doc(hidden)]
@@ -262,6 +267,12 @@ impl ShaderSource for ShaderBlob {
     }
     fn declared_reflection(&self) -> Result<Arc<Reflection>> {
         self.reflect().map(Arc::new)
+    }
+    fn declared_slots(&self) -> Result<Arc<Reflection>> {
+        match self.binary_type {
+            ShaderBinaryType::Spirv => reflect::reflect_spirv_slots(&self.code).map(Arc::new),
+            _ => self.declared_reflection(),
+        }
     }
 }
 

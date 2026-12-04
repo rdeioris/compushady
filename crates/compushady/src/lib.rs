@@ -1101,7 +1101,7 @@ pub(crate) fn check_dynamic_cbv(device: &Device, dynamic: &[u32], cbv: &[Option<
     // Where it is known (every stage has a reflection), each dynamic slot is a CBV of a stage.
     let mut slots = Vec::new();
     for stage in stages {
-        let Ok(reflection) = stage.declared_reflection() else { return Ok(()) };
+        let Ok(reflection) = stage.declared_slots() else { return Ok(()) };
         slots.extend(reflection.bindings.iter().filter(|b| b.class == BindingClass::Cbv).map(|b| b.slot));
     }
     if let Some(i) = (0..dynamic.len() as u32).find(|i| !slots.contains(i)) {
