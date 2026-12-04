@@ -110,11 +110,11 @@ impl VulkanCommandList {
         Ok(address)
     }
 
-    /// Bind `c` with its binding version `bindings` (unless the command buffer already has
+    /// Bind `c` with its binding version `bindings` and the operation's dynamic offsets (unless the command buffer already has
     /// them), which the list stamps at submit.
-    fn bind(&mut self, c: &VulkanCompute, cmd: vk::CommandBuffer, bindings: &RecordedBindings) -> Result<()> {
+    fn bind(&mut self, c: &VulkanCompute, cmd: vk::CommandBuffer, bindings: &RecordedBindings, offsets: &[u32]) -> Result<()> {
         let v = bindings.clone().downcast::<VulkanBindingVersion>().map_err(|_| Error::Value("Expected vulkan bindings".into()))?;
-        c.bind_into(&self.logical.device, cmd, v.set, &mut self.bound);
+        c.bind_into(&self.logical.device, cmd, &v, offsets, &mut self.bound);
         // One stamp per version is enough.
         if !self.versions.last().is_some_and(|last| Arc::ptr_eq(last, &v)) {
             self.versions.push(v);
@@ -495,44 +495,44 @@ impl CommandListImpl for VulkanCommandList {
         let logical = self.logical.clone();
         let d = &logical.device;
         match op {
-            Op::Dispatch { pipeline: p, bindings, groups, push, .. } => {
+            Op::Dispatch { pipeline: p, bindings, groups, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch(d, cmd, groups, push);
             }
-            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, .. } => {
+            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_indirect(d, cmd, args, offset, push)?;
             }
-            Op::DispatchRays { pipeline: p, bindings, size, push, .. } => {
+            Op::DispatchRays { pipeline: p, bindings, size, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_rays(d, cmd, size, push)?;
             }
-            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, .. } => {
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_rays_indirect(d, cmd, args, offset, push)?;
             }
-            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, .. } => {
+            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_draw(d, cmd, self.in_pass, vertices, instances, first_vertex, first_instance, push)?;
             }
-            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_draw_indirect(d, cmd, self.in_pass, args, offset, draw_count, stride, count, push)?;
             }
-            Op::DispatchMesh { pipeline: p, bindings, groups, push, .. } => {
+            Op::DispatchMesh { pipeline: p, bindings, groups, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_mesh(d, cmd, self.in_pass, groups, push)?;
             }
-            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_mesh_indirect(d, cmd, self.in_pass, args, offset, draw_count, stride, count, push)?;
             }
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
@@ -589,14 +589,14 @@ impl CommandListImpl for VulkanCommandList {
                 let b = resource(buffer)?.buffer().ok_or_else(|| Error::Value("the index buffer must be a Buffer".into()))?;
                 unsafe { d.cmd_bind_index_buffer(cmd, b, offset, render_pass::index_type(format)) };
             }
-            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, .. } => {
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_draw_indexed(d, cmd, indices, instances, first_index, base_vertex, first_instance, push);
             }
-            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
-                self.bind(c, cmd, bindings)?;
+                self.bind(c, cmd, bindings, offsets)?;
                 c.record_draw_indexed_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
             }
         }

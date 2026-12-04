@@ -223,6 +223,41 @@ pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, rea
     Some(out)
 }
 
+/// Move the variables of set 0 at `binding` to descriptor set `set` (their `OpDecorate
+/// DescriptorSet`): dynamic constant buffers live in a set of their own. `None` when no variable
+/// of set 0 has that binding.
+pub fn patch_descriptor_set(words: &[u32], binding: u32, set: u32) -> Option<Vec<u32>> {
+    let decorations = || {
+        let mut offset = 5;
+        std::iter::from_fn(move || {
+            while offset < words.len() {
+                let len = (words[offset] >> 16) as usize;
+                if len == 0 || offset + len > words.len() {
+                    return None;
+                }
+                let at = offset;
+                offset += len;
+                // OpDecorate (71) %id Decoration Value
+                if words[at] & 0xffff == 71 && len == 4 {
+                    return Some(at);
+                }
+            }
+            None
+        })
+    };
+    // Decorations 33: Binding, 34: DescriptorSet.
+    let vars: Vec<u32> = decorations().filter(|&at| words[at + 2] == 33 && words[at + 3] == binding).map(|at| words[at + 1]).collect();
+    let sets: Vec<usize> = decorations().filter(|&at| words[at + 2] == 34 && words[at + 3] == 0 && vars.contains(&words[at + 1])).collect();
+    if sets.is_empty() {
+        return None;
+    }
+    let mut out = words.to_vec();
+    for at in sets {
+        out[at + 3] = set;
+    }
+    Some(out)
+}
+
 /// Mark the storage image at `binding` NonReadable (needed for BGRA8 UAVs on drivers without
 /// `shaderStorageImageReadWithoutFormat`, see legacy `vulkan_patch_spirv_unknown_uav`).
 pub fn patch_non_readable(words: &[u32], binding: u32) -> Option<Vec<u32>> {
@@ -303,7 +338,8 @@ impl SetPool {
 
     fn create_pool(&self, sets: u32) -> Result<vk::DescriptorPool> {
         let sizes: Vec<_> = self.sizes.iter().map(|s| vk::DescriptorPoolSize { ty: s.ty, descriptor_count: s.descriptor_count * sets }).collect();
-        let lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES); sizes.len()];
+        // The layouts' list (`bindless_layout`).
+        let lists = vec![vk::MutableDescriptorTypeListEXT::default().descriptor_types(&self.logical.mutable_types); sizes.len()];
         let mut mutable = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
         let mut info = vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&sizes);
         if self.update_after_bind {
@@ -355,12 +391,15 @@ impl Drop for SetPool {
     }
 }
 
-/// What a command buffer has bound at one bind point (null handles: nothing known).
+/// What a command buffer has bound at one bind point (null handles: nothing known): the
+/// pipeline, and the sets with the dynamic offsets of set 1.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct BoundSlot {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     set: vk::DescriptorSet,
+    dynamic: vk::DescriptorSet,
+    offsets: [u32; MAX_DYNAMIC_CBV],
 }
 
 /// What a command buffer has bound at the compute, graphics and ray tracing bind points, so
@@ -384,6 +423,9 @@ pub(crate) struct VulkanBindingVersion {
     pub set: vk::DescriptorSet,
     /// `None` for pipelines reading an application descriptor heap (its set is the heap's).
     pool: Option<Arc<SetPool>>,
+    /// Set 1 of a pipeline with dynamic constant buffers (null and `None` without).
+    dynamic: vk::DescriptorSet,
+    dynamic_pool: Option<Arc<SetPool>>,
     /// Timeline values (per queue) of the last submitted work using the set.
     last_use: Stamps,
 }
@@ -397,8 +439,12 @@ impl VulkanBindingVersion {
 
 impl Drop for VulkanBindingVersion {
     fn drop(&mut self) {
+        let last_use = self.last_use.get_mut();
         if let Some(pool) = &self.pool {
-            pool.release(self.set, self.last_use.get_mut());
+            pool.release(self.set, last_use);
+        }
+        if let Some(pool) = &self.dynamic_pool {
+            pool.release(self.dynamic, last_use);
         }
     }
 }
@@ -408,6 +454,8 @@ impl Drop for VulkanBindingVersion {
 struct Bindings {
     current: Arc<VulkanBindingVersion>,
     written: BTreeSet<(u32, u32)>,
+    /// The bindings written in set 1 (dynamic constant buffers).
+    dynamic_written: BTreeSet<u32>,
 }
 
 pub struct VulkanCompute {
@@ -420,6 +468,10 @@ pub struct VulkanCompute {
     pipeline: vk::Pipeline,
     push_size: u32,
     bindless: u32,
+    /// The window of each dynamic constant buffer (CBV slots `0..len`, in set 1).
+    dynamic_cbv: Vec<u32>,
+    /// Set 1's pool (`None` without dynamic constant buffers).
+    dynamic_sets: Option<Arc<SetPool>>,
     /// Descriptor type per binding (non-bindless pipelines must keep types stable).
     types: Mutex<HashMap<u32, vk::DescriptorType>>,
     /// Stages that see descriptors and push constants.
@@ -464,18 +516,9 @@ struct Graphics {
     dsv: Option<Target>,
 }
 
-/// Types a bindless SRV/UAV slot can hold: the one list of every mutable binding.
-pub(crate) const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
-    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-    vk::DescriptorType::UNIFORM_BUFFER,
-    vk::DescriptorType::SAMPLED_IMAGE,
-    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-    vk::DescriptorType::STORAGE_BUFFER,
-    vk::DescriptorType::STORAGE_IMAGE,
-];
-
 /// The set layout of a bindless pipeline: `bindless` CBV (uniform buffer), SRV and UAV (mutable)
-/// slots, the ResourceDescriptorHeap array mirroring them and the samplers at `sampler_slots`.
+/// slots, the ResourceDescriptorHeap array mirroring them and the samplers at `sampler_slots`;
+/// every mutable binding takes the device's `types` (`Logical::mutable_types`).
 /// Returns pBindings, sorted by binding number, and its pBindingFlags and
 /// pMutableDescriptorTypeLists: one entry per binding, at the binding's pBindings index.
 ///
@@ -488,7 +531,12 @@ pub(crate) const MUTABLE_TYPES: [vk::DescriptorType; 6] = [
 /// number, 4097 for 13 bindings, and 1.4.341 crashed now and then). Layers up to 1.4.328 (1.3.280
 /// included) look the lists up by binding number when writing descriptors and report a false
 /// VUID-VkWriteDescriptorSet-dstSet-04611, as for DescriptorHeap.
-fn bindless_layout(bindless: u32, sampler_slots: &[u32], stage: vk::ShaderStageFlags) -> (Vec<vk::DescriptorSetLayoutBinding<'static>>, Vec<vk::DescriptorBindingFlags>, Vec<vk::MutableDescriptorTypeListEXT<'static>>) {
+fn bindless_layout<'a>(
+    bindless: u32,
+    sampler_slots: &[u32],
+    stage: vk::ShaderStageFlags,
+    types: &'a [vk::DescriptorType],
+) -> (Vec<vk::DescriptorSetLayoutBinding<'static>>, Vec<vk::DescriptorBindingFlags>, Vec<vk::MutableDescriptorTypeListEXT<'a>>) {
     let binding = |number: u32, count: u32, t: vk::DescriptorType| vk::DescriptorSetLayoutBinding::default().binding(number).descriptor_count(count).descriptor_type(t).stage_flags(stage);
     let partially = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
     let mut layout = Vec::new();
@@ -507,7 +555,7 @@ fn bindless_layout(bindless: u32, sampler_slots: &[u32], stage: vk::ShaderStageF
     let lists = layout
         .iter()
         .map(|(b, _)| match b.descriptor_type {
-            vk::DescriptorType::MUTABLE_EXT => vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES),
+            vk::DescriptorType::MUTABLE_EXT => vk::MutableDescriptorTypeListEXT::default().descriptor_types(types),
             _ => vk::MutableDescriptorTypeListEXT::default(),
         })
         .collect();
@@ -802,8 +850,27 @@ impl VulkanCompute {
                 None => srv.push((i as u32, as_vk(r)?)),
             }
         }
-        if desc.bindless > 0 && !accels.is_empty() {
-            return Err(Error::Unsupported("acceleration structures in bindless pipelines".into()));
+        // Bindless TLASes are mutable descriptors: where the device takes them there.
+        if desc.bindless > 0 && !accels.is_empty() && !logical.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) {
+            return Err(Error::Unsupported("acceleration structures in bindless pipelines on this vulkan device (not in its mutable descriptor types)".into()));
+        }
+        // Dynamic constant buffers (CBV slots `0..dynamic`) are UNIFORM_BUFFER_DYNAMIC
+        // descriptors in a set of their own, set 1, bound with the operation's offsets: an
+        // update-after-bind layout (bindless) cannot hold them (VUID-VkDescriptorSetLayoutCreateInfo-descriptorType-03001).
+        // The shaders read them there (`patch_descriptor_set`). A bindless pipeline keeps their
+        // slots in set 0 too, as plain uniform buffers, for `ResourceDescriptorHeap` (read at
+        // offset 0, as on D3D12).
+        let dynamic = desc.dynamic_cbv.len() as u32;
+        if dynamic > 0 {
+            if desc.heap.is_some() {
+                return Err(Error::Unsupported("dynamic constant buffers on heap pipelines".into()));
+            }
+            if dynamic > logical.max_dynamic_uniform_buffers {
+                return Err(Error::Unsupported(format!("{dynamic} dynamic constant buffers on this vulkan device (maxDescriptorSetUniformBuffersDynamic {})", logical.max_dynamic_uniform_buffers)));
+            }
+            if let Some((i, _)) = cbv.iter().find(|(i, r)| *i < dynamic && r.buffer().is_none()) {
+                return Err(Error::Value(format!("dynamic constant buffer {i} is not a buffer")));
+            }
         }
         let uav: Vec<(u32, &VulkanResource)> = desc.uav.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| as_vk(r).map(|r| (i as u32, r)))).collect::<Result<_>>()?;
         let samplers: Vec<(u32, &VulkanSampler)> = desc
@@ -833,7 +900,8 @@ impl VulkanCompute {
 
         if desc.bindless == 0 {
             let mut slots: Vec<(u32, vk::DescriptorType)> = Vec::new();
-            for (i, r) in &cbv {
+            // Dynamic constant buffers are in set 1 only.
+            for (i, r) in cbv.iter().filter(|(i, _)| *i >= dynamic) {
                 slots.push((BindingClass::Cbv.spirv_base() + i, descriptor_type(r, BindingClass::Cbv)));
             }
             for (i, r) in &srv {
@@ -855,12 +923,17 @@ impl VulkanCompute {
             }
         } else {
             let sampler_slots: Vec<u32> = samplers.iter().map(|(i, _)| *i).collect();
-            (bindings, flags, mutable_lists) = bindless_layout(desc.bindless, &sampler_slots, stage);
+            (bindings, flags, mutable_lists) = bindless_layout(desc.bindless, &sampler_slots, stage, &logical.mutable_types);
         }
 
         // Storage images take the format of the texture bound to them, whatever the compiler
         // inferred (old DXC: Rgba32f for RWTexture2D<float4>); drivers do not convert.
         for (words, _, _) in sources.iter_mut() {
+            for i in 0..dynamic {
+                if let Some(patched) = patch_descriptor_set(words, BindingClass::Cbv.spirv_base() + i, 1) {
+                    *words = patched;
+                }
+            }
             if desc.bindless == 0 {
                 for (i, r) in &uav {
                     // Typed buffers (RWBuffer<T>) too: their texel buffer views have a format, and
@@ -928,20 +1001,44 @@ impl VulkanCompute {
         }
         let pool_sizes: Vec<_> = counts.iter().map(|(t, n)| vk::DescriptorPoolSize { ty: *t, descriptor_count: *n }).collect();
 
+        // Set 1: the dynamic constant buffers, by binding number (the order of the offsets).
+        let dynamic_sets = if dynamic > 0 {
+            let dynamic_bindings: Vec<_> = (0..dynamic)
+                .map(|i| vk::DescriptorSetLayoutBinding::default().binding(BindingClass::Cbv.spirv_base() + i).descriptor_count(1).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).stage_flags(stage))
+                .collect();
+            let dynamic_layout = match unsafe { d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&dynamic_bindings), None) } {
+                Ok(l) => l,
+                Err(e) => {
+                    unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+                    return Err(vkerr(e));
+                }
+            };
+            Some(Arc::new(SetPool::new(logical.clone(), dynamic_layout, vec![vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: dynamic }], false)))
+        } else {
+            None
+        };
+        let dynamic_set = match &dynamic_sets {
+            Some(pool) => pool.acquire()?,
+            None => vk::DescriptorSet::null(),
+        };
+
         // A pipeline reading an application DescriptorHeap uses the heap's set (as set 0) instead
         // of its own (empty) one.
-        let (sets, current, set_layouts) = match desc.heap {
+        let (sets, current, mut set_layouts) = match desc.heap {
             Some(h) => {
                 unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
                 let h = h.as_any().downcast_ref::<super::heap::VulkanDescriptorHeap>().ok_or_else(|| Error::Value("Expected a vulkan DescriptorHeap".into()))?;
-                (None, VulkanBindingVersion { set: h.set, pool: None, last_use: Stamps::default() }, [h.layout])
+                (None, VulkanBindingVersion { set: h.set, pool: None, dynamic: vk::DescriptorSet::null(), dynamic_pool: None, last_use: Stamps::default() }, vec![h.layout])
             }
             None => {
                 let pool = Arc::new(SetPool::new(logical.clone(), set_layout, pool_sizes, desc.bindless > 0));
                 let set = pool.acquire()?;
-                (Some(pool.clone()), VulkanBindingVersion { set, pool: Some(pool), last_use: Stamps::default() }, [set_layout])
+                (Some(pool.clone()), VulkanBindingVersion { set, pool: Some(pool), dynamic: dynamic_set, dynamic_pool: dynamic_sets.clone(), last_use: Stamps::default() }, vec![set_layout])
             }
         };
+        if let Some(pool) = &dynamic_sets {
+            set_layouts.push(pool.layout);
+        }
         let ranges = [vk::PushConstantRange { stage_flags: stage, offset: 0, size: desc.push_size }];
         let mut pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
         if desc.push_size > 0 {
@@ -969,11 +1066,13 @@ impl VulkanCompute {
             logical: logical.clone(),
             modules,
             sets,
-            bindings: Mutex::new(Bindings { current: Arc::new(current), written: BTreeSet::new() }),
+            bindings: Mutex::new(Bindings { current: Arc::new(current), written: BTreeSet::new(), dynamic_written: BTreeSet::new() }),
             layout,
             pipeline,
             push_size: desc.push_size,
             bindless: desc.bindless,
+            dynamic_cbv: desc.dynamic_cbv.to_vec(),
+            dynamic_sets,
             types: Mutex::new(types),
             stages: stage,
             graphics,
@@ -1030,18 +1129,40 @@ impl VulkanCompute {
             if !copies.is_empty() {
                 unsafe { self.logical.device.update_descriptor_sets(&[], &copies) };
             }
-            b.current = Arc::new(VulkanBindingVersion { set, pool: Some(pool.clone()), last_use: Stamps::default() });
+            let dynamic = match &self.dynamic_sets {
+                Some(dynamic_pool) => {
+                    let dynamic = dynamic_pool.acquire()?;
+                    let copies: Vec<_> = b
+                        .dynamic_written
+                        .iter()
+                        .map(|&binding| vk::CopyDescriptorSet::default().src_set(b.current.dynamic).src_binding(binding).dst_set(dynamic).dst_binding(binding).descriptor_count(1))
+                        .collect();
+                    if !copies.is_empty() {
+                        unsafe { self.logical.device.update_descriptor_sets(&[], &copies) };
+                    }
+                    dynamic
+                }
+                None => vk::DescriptorSet::null(),
+            };
+            b.current = Arc::new(VulkanBindingVersion { set, pool: Some(pool.clone()), dynamic, dynamic_pool: self.dynamic_sets.clone(), last_use: Stamps::default() });
         }
         Ok(b)
     }
 
-    /// A TLAS at SRV `index`.
+    /// A TLAS at SRV `index` (bindless: a mutable descriptor, and its `ResourceDescriptorHeap`
+    /// entry; `build` refused them where the device's mutable types lack them).
     fn write_accel(&self, b: &mut Bindings, index: u32, a: &VulkanAccelerationStructure) -> Result<()> {
         let binding = BindingClass::Srv.spirv_base() + index;
-        match self.types.lock().unwrap().get(&binding) {
-            Some(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) => {}
-            Some(_) => return Err(Error::Value(format!("incompatible resource for binding {binding}"))),
-            None => return Err(Error::Value(format!("invalid binding index {index}"))),
+        if self.bindless == 0 {
+            match self.types.lock().unwrap().get(&binding) {
+                Some(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) => {}
+                Some(_) => return Err(Error::Value(format!("incompatible resource for binding {binding}"))),
+                None => return Err(Error::Value(format!("invalid binding index {index}"))),
+            }
+        } else if index >= self.bindless {
+            return Err(Error::Value(format!("invalid bindless index {index} (max {})", self.bindless)));
+        } else if !self.logical.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) {
+            return Err(Error::Unsupported("acceleration structures in bindless pipelines on this vulkan device (not in its mutable descriptor types)".into()));
         }
         let handles = [a.handle];
         let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
@@ -1053,12 +1174,37 @@ impl VulkanCompute {
         write.descriptor_count = 1;
         unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
         b.written.insert((binding, 0));
+        if self.bindless > 0 {
+            let element = self.bindless + index;
+            let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
+            let mut heap = vk::WriteDescriptorSet::default()
+                .dst_set(b.current.set)
+                .dst_binding(SPIRV_RESOURCE_HEAP_BINDING)
+                .dst_array_element(element)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .push_next(&mut accel);
+            heap.descriptor_count = 1;
+            unsafe { self.logical.device.update_descriptor_sets(&[heap], &[]) };
+            b.written.insert((SPIRV_RESOURCE_HEAP_BINDING, element));
+        }
         Ok(())
     }
 
     fn write_descriptor(&self, b: &mut Bindings, class: BindingClass, index: u32, r: &VulkanResource) -> Result<()> {
         let binding = class.spirv_base() + index;
         let t = descriptor_type(r, class);
+        if class == BindingClass::Cbv && (index as usize) < self.dynamic_cbv.len() {
+            // Set 1, a window of the operation's offset (plus a view's).
+            let buffer = r.buffer().ok_or_else(|| Error::Value(format!("dynamic constant buffer {index} is not a buffer")))?;
+            let info = [vk::DescriptorBufferInfo { buffer, offset: r.buffer_offset(), range: self.dynamic_cbv[index as usize] as u64 }];
+            let write = vk::WriteDescriptorSet::default().dst_set(b.current.dynamic).dst_binding(binding).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&info);
+            unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
+            b.dynamic_written.insert(binding);
+            // Bindless: the slot (and its heap entry) shows the buffer too.
+            if self.bindless == 0 {
+                return Ok(());
+            }
+        }
         if self.bindless == 0 {
             match self.types.lock().unwrap().get(&binding) {
                 Some(expected) if *expected == t => {}
@@ -1079,7 +1225,7 @@ impl VulkanCompute {
                 write = write.texel_buffer_view(&texel);
             }
             Kind::Buffer { buffer, .. } => {
-                buffer_info = [vk::DescriptorBufferInfo { buffer: *buffer, offset: 0, range: r.descriptor_range(t) }];
+                buffer_info = [vk::DescriptorBufferInfo { buffer: *buffer, offset: r.buffer_offset(), range: r.descriptor_range(t) }];
                 write = write.buffer_info(&buffer_info);
             }
             Kind::Image { view, .. } => {
@@ -1106,19 +1252,30 @@ impl VulkanCompute {
         Ok(())
     }
 
-    /// Bind the pipeline and descriptor set `set` (a binding version), skipping what `bound`
+    /// Bind the pipeline and the descriptor sets of binding version `v` (set 1 at the dynamic
+    /// `offsets`, one per dynamic constant buffer: missing ones are 0), skipping what `bound`
     /// says the command buffer already has at this bind point.
-    pub(crate) fn bind_into(&self, d: &ash::Device, cmd: vk::CommandBuffer, set: vk::DescriptorSet, bound: &mut Bound) {
+    pub(crate) fn bind_into(&self, d: &ash::Device, cmd: vk::CommandBuffer, v: &VulkanBindingVersion, offsets: &[u32], bound: &mut Bound) {
         let point = self.bind_point;
         let slot = bound.slot(point);
+        let n = self.dynamic_cbv.len();
+        let mut dynamic_offsets = [0u32; MAX_DYNAMIC_CBV];
+        for (o, given) in dynamic_offsets[..n].iter_mut().zip(offsets) {
+            *o = *given;
+        }
         unsafe {
             if slot.pipeline != self.pipeline {
                 d.cmd_bind_pipeline(cmd, point, self.pipeline);
                 slot.pipeline = self.pipeline;
             }
-            if (slot.layout, slot.set) != (self.layout, set) {
-                d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[set], &[]);
-                (slot.layout, slot.set) = (self.layout, set);
+            // The same sets at other offsets bind again.
+            if (slot.layout, slot.set, slot.dynamic, slot.offsets) != (self.layout, v.set, v.dynamic, dynamic_offsets) {
+                if v.dynamic == vk::DescriptorSet::null() {
+                    d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[v.set], &[]);
+                } else {
+                    d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[v.set, v.dynamic], &dynamic_offsets[..n]);
+                }
+                (slot.layout, slot.set, slot.dynamic, slot.offsets) = (self.layout, v.set, v.dynamic, dynamic_offsets);
             }
         }
     }
@@ -1489,12 +1646,33 @@ mod tests {
         assert_eq!(spirv_entry_point_of(&words, 5).as_deref(), Some("main"));
     }
 
+    /// Dynamic constant buffers move to set 1: only set 0's variables at that binding.
+    #[test]
+    fn descriptor_set_patch_moves_one_binding() {
+        // OpDecorate (4 words): %10 set 0 binding 0, %11 set 0 binding 1, %12 set 2 binding 0.
+        let decorate = |id: u32, decoration: u32, value: u32| [(4 << 16) | 71, id, decoration, value];
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 20, 0];
+        for (id, set, binding) in [(10, 0, 0), (11, 0, 1), (12, 2, 0)] {
+            words.extend(decorate(id, 34, set));
+            words.extend(decorate(id, 33, binding));
+        }
+        let patched = patch_descriptor_set(&words, 0, 1).unwrap();
+        let set = |w: &[u32], id: u32| w[5..].chunks(4).find(|d| d[1] == id && d[2] == 34).map(|d| d[3]);
+        assert_eq!((set(&patched, 10), set(&patched, 11), set(&patched, 12)), (Some(1), Some(0), Some(2)));
+        assert_eq!(set(&words, 10), Some(0));
+        assert!(patch_descriptor_set(&words, 5, 1).is_none());
+    }
+
     #[test]
     fn bindless_layout_has_one_list_and_flags_per_binding() {
         let partially = vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
-        for (bindless, samplers) in [(1, vec![]), (4, vec![0]), (4, vec![0, 2, 5]), (16, vec![1, 3]), (340, vec![]), (341, vec![0, 1]), (1024, vec![7])] {
-            let (bindings, flags, lists) = bindless_layout(bindless, &samplers, vk::ShaderStageFlags::COMPUTE);
-            let case = format!("bindless {bindless}, samplers {samplers:?}");
+        // The device's mutable types: the base six, or those and acceleration structures.
+        let base = super::super::BASE_MUTABLE_TYPES.to_vec();
+        let with_accel: Vec<_> = base.iter().copied().chain([vk::DescriptorType::ACCELERATION_STRUCTURE_KHR]).collect();
+        let cases = [(1, vec![]), (4, vec![0]), (4, vec![0, 2, 5]), (16, vec![1, 3]), (340, vec![]), (341, vec![0, 1]), (1024, vec![7])];
+        for ((bindless, samplers), mutable_types) in cases.iter().flat_map(|c| [(c.clone(), &base), (c.clone(), &with_accel)]) {
+            let (bindings, flags, lists) = bindless_layout(bindless, &samplers, vk::ShaderStageFlags::COMPUTE, mutable_types);
+            let case = format!("bindless {bindless}, samplers {samplers:?}, {} mutable types", mutable_types.len());
             assert_eq!(bindings.len(), 3 * bindless as usize + 1 + samplers.len(), "{case}");
             assert_eq!(flags.len(), bindings.len(), "{case}: pBindingFlags");
             assert_eq!(lists.len(), bindings.len(), "{case}: pMutableDescriptorTypeLists");
@@ -1502,7 +1680,7 @@ mod tests {
             for (k, ((b, f), l)) in bindings.iter().zip(&flags).zip(&lists).enumerate() {
                 let types: &[vk::DescriptorType] = if l.descriptor_type_count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(l.p_descriptor_types, l.descriptor_type_count as usize) } };
                 let (expected_types, expected_flags): (&[vk::DescriptorType], _) = match b.descriptor_type {
-                    vk::DescriptorType::MUTABLE_EXT => (&MUTABLE_TYPES, partially),
+                    vk::DescriptorType::MUTABLE_EXT => (&mutable_types[..], partially),
                     vk::DescriptorType::UNIFORM_BUFFER => (&[], partially),
                     vk::DescriptorType::SAMPLER => (&[], vk::DescriptorBindingFlags::empty()),
                     t => panic!("{case}: pBindings[{k}] is {t:?}"),

@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use ash::vk;
 
-use super::compute::{MUTABLE_TYPES, VulkanSampler, descriptor_type};
+use super::compute::{VulkanSampler, descriptor_type};
+use super::raytracing::VulkanAccelerationStructure;
 use super::resource::{Kind, VulkanResource};
 use super::{Logical, vkerr};
 use crate::backend::{DescriptorHeapImpl, ResourceImpl, SamplerImpl};
@@ -55,7 +56,7 @@ impl VulkanDescriptorHeap {
         // order, the same here). Not more entries than bindings: validation layer 1.4.341 reads
         // past pBindings for the extra ones and crashes. (Layer 1.3.280 looks the lists up by
         // binding number when writing descriptors and reports a false VUID-...-dstSet-04611.)
-        let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES), vk::MutableDescriptorTypeListEXT::default()];
+        let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&logical.mutable_types), vk::MutableDescriptorTypeListEXT::default()];
         let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut mutable_info = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
@@ -69,7 +70,7 @@ impl VulkanDescriptorHeap {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::MUTABLE_EXT, descriptor_count: resources },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: sampler_slots },
         ];
-        let pool_lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&MUTABLE_TYPES), vk::MutableDescriptorTypeListEXT::default()];
+        let pool_lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&logical.mutable_types), vk::MutableDescriptorTypeListEXT::default()];
         let mut pool_mutable = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&pool_lists);
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
@@ -124,10 +125,25 @@ impl DescriptorHeapImpl for VulkanDescriptorHeap {
         if index >= self.resources {
             return Err(Error::Value(format!("resource index {index} out of the heap ({} descriptors)", self.resources)));
         }
-        let r = resource
-            .as_any()
-            .downcast_ref::<VulkanResource>()
-            .ok_or_else(|| Error::Unsupported("only buffers and textures in a Vulkan DescriptorHeap (acceleration structures are not mutable descriptors)".into()))?;
+        if let Some(a) = resource.as_any().downcast_ref::<VulkanAccelerationStructure>() {
+            // Where the device's mutable descriptors take them (`Logical::mutable_types`; the
+            // core checked `heap_acceleration_structures`).
+            if class != BindingClass::Srv || !self.logical.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) {
+                return Err(Error::Unsupported("acceleration structures in this Vulkan DescriptorHeap (not in the device's mutable descriptor types)".into()));
+            }
+            let handles = [a.handle];
+            let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
+            let mut write = vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(SPIRV_RESOURCE_HEAP_BINDING)
+                .dst_array_element(index)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .push_next(&mut accel);
+            write.descriptor_count = 1;
+            unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
+            return Ok(());
+        }
+        let r = resource.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
         let t = descriptor_type(r, class);
         let mut write = vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(SPIRV_RESOURCE_HEAP_BINDING).dst_array_element(index).descriptor_type(t);
         let buffer_info;
@@ -139,7 +155,7 @@ impl DescriptorHeapImpl for VulkanDescriptorHeap {
                 write = write.texel_buffer_view(&texel);
             }
             Kind::Buffer { buffer, .. } => {
-                buffer_info = [vk::DescriptorBufferInfo { buffer: *buffer, offset: 0, range: r.descriptor_range(t) }];
+                buffer_info = [vk::DescriptorBufferInfo { buffer: *buffer, offset: r.buffer_offset(), range: r.descriptor_range(t) }];
                 write = write.buffer_info(&buffer_info);
             }
             Kind::Image { view, .. } => {

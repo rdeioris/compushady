@@ -149,6 +149,10 @@ pub struct VulkanResource {
     /// Set on mip views: the level they show and the texture they view (kept alive; its
     /// image and memory are not destroyed with the view).
     view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
+    /// Set on buffer views: the range they show and the buffer they view (kept alive; its
+    /// `vk::Buffer`, in `Kind::Buffer`, is not destroyed with the view). `info` is the view's
+    /// (`buffer_view_info`), and `Kind::Buffer`'s `view` its own texel view (typed views).
+    buffer_view: Option<(crate::view::ResolvedBufferView, Arc<dyn ResourceImpl>)>,
     /// Mip level 0 alone, for textures with mipmaps: storage images and framebuffer
     /// attachments need single-level views (null otherwise: `view` is single-level).
     level0: vk::ImageView,
@@ -189,6 +193,7 @@ impl VulkanResource {
     /// first `maxStorageBufferRange` bytes of a storage buffer (the core refused the views whose
     /// whole elements do not fit; past the limit the driver wraps or drops accesses).
     pub(crate) fn descriptor_range(&self, t: vk::DescriptorType) -> u64 {
+        // A buffer view's own size (`info`).
         let size = self.info.size;
         match t {
             vk::DescriptorType::UNIFORM_BUFFER => size.min(self.logical.max_uniform_buffer_range),
@@ -248,6 +253,7 @@ impl VulkanResource {
             tiles: TileInfo::default(),
             _heap: None,
             view_of: None,
+            buffer_view: None,
             level0: vk::ImageView::null(),
             extended_usage: None,
             address: std::sync::OnceLock::new(),
@@ -411,6 +417,7 @@ impl VulkanResource {
             tiles: TileInfo::default(),
             _heap: None,
             view_of: None,
+            buffer_view: None,
             level0: vk::ImageView::null(),
             extended_usage: None,
             address: std::sync::OnceLock::new(),
@@ -592,6 +599,12 @@ impl VulkanResource {
         Ok(*self.address.get_or_init(|| a))
     }
 
+    /// Where the descriptors of this buffer start in its `vk::Buffer`: a buffer view's offset, 0
+    /// otherwise.
+    pub(crate) fn buffer_offset(&self) -> u64 {
+        self.buffer_view.as_ref().map_or(0, |(v, _)| v.offset)
+    }
+
     pub(crate) fn buffer(&self) -> Option<vk::Buffer> {
         match self.kind {
             Kind::Buffer { buffer, .. } => Some(buffer),
@@ -722,7 +735,10 @@ impl Drop for VulkanResource {
                     if view != vk::BufferView::null() {
                         d.destroy_buffer_view(view, None);
                     }
-                    d.destroy_buffer(buffer, None);
+                    // A buffer view shares its buffer's.
+                    if self.buffer_view.is_none() {
+                        d.destroy_buffer(buffer, None);
+                    }
                 }
                 Kind::Image { image, view, .. } => {
                     // Framebuffers that attach a view go first (devices without dynamic rendering).
@@ -754,7 +770,10 @@ impl ResourceImpl for VulkanResource {
         let l = &self.logical;
         match self.kind {
             Kind::Buffer { buffer, view } => {
-                l.name(buffer, label);
+                // A buffer view shares its buffer's: naming it would rename the buffer.
+                if self.buffer_view.is_none() {
+                    l.name(buffer, label);
+                }
                 l.name(view, label);
             }
             Kind::Image { image, view, .. } => {
@@ -790,7 +809,7 @@ impl ResourceImpl for VulkanResource {
     }
 
     fn is_view(&self) -> bool {
-        self.view_of.is_some()
+        self.view_of.is_some() || self.buffer_view.is_some()
     }
 
     fn can_be_target(&self) -> bool {
@@ -850,10 +869,47 @@ impl ResourceImpl for VulkanResource {
             tiles: TileInfo::default(),
             _heap: None,
             view_of: Some((v.clone(), this.clone())),
+            buffer_view: None,
             level0: vk::ImageView::null(),
             extended_usage: self.extended_usage,
             address: std::sync::OnceLock::new(),
         }))
+    }
+
+    fn buffer_view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>> {
+        let (Kind::Buffer { buffer, .. }, None) = (&self.kind, &self.buffer_view) else { return Err(Error::Value("buffer views are views of buffers".into())) };
+        let info = crate::view::buffer_view_info(&self.info, v);
+        // A typed view gets a texel view of its own range (none past maxTexelBufferElements, as
+        // for buffers: the core refuses its SRVs and UAVs).
+        let mut view = vk::BufferView::null();
+        if let Some(f) = v.format {
+            let format = vk_format(f).ok_or_else(|| Error::Value(format!("{f:?} has no vulkan format")))?;
+            let texels = f.pixel_size().map_or(0, |p| v.size / p as u64);
+            if texels <= self.logical.max_texel_buffer_elements {
+                let create = vk::BufferViewCreateInfo::default().buffer(*buffer).format(format).offset(v.offset).range(v.size);
+                view = unsafe { self.logical.device.create_buffer_view(&create, None) }.map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer View: {e}")))?;
+            }
+        }
+        Ok(Arc::new(VulkanResource {
+            logical: self.logical.clone(),
+            kind: Kind::Buffer { buffer: *buffer, view },
+            owned_memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::null(),
+            mapping: None,
+            offset: 0,
+            info,
+            tiles: TileInfo::default(),
+            _heap: None,
+            view_of: None,
+            buffer_view: Some((*v, this.clone())),
+            level0: vk::ImageView::null(),
+            extended_usage: None,
+            address: std::sync::OnceLock::new(),
+        }))
+    }
+
+    fn buffer_view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedBufferView)> {
+        self.buffer_view.as_ref().map(|(v, buffer)| (buffer, v))
     }
 
     fn bind_tiles_submit(&self, tiles: &[crate::backend::TileMappingImpl<'_>]) -> Result<Arc<dyn crate::backend::FenceImpl>> {

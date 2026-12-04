@@ -381,20 +381,20 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 
 **Files:** `backend/vulkan/compute.rs`, `resource.rs`, `mod.rs`.
 
-- [ ] **6.1 Dynamic CBVs.**
+- [x] **6.1 Dynamic CBVs.**
   - In `build` (layout 829-915), dynamic slots in the slot set use `UNIFORM_BUFFER_DYNAMIC`.
   - Pools (917-936; `SetPool::create_pool` 304-313) count `UNIFORM_BUFFER_DYNAMIC`.
   - `descriptor_type` (262) needs a dynamic flag.
   - `write_descriptor` (1051) writes `range = window size`. Offset 0 is at 1074; it becomes the view offset, see 6.2.
   - `bind_into` (1103) passes `pDynamicOffsets`. It skips `cmd_bind_descriptor_sets` when (layout, set) is unchanged, so the cache key must include the offsets, or rebind the set whenever the offsets differ.
   - Check `maxDescriptorSetUniformBuffersDynamic` (≥ 8 everywhere in practice) and refuse above it.
-- [ ] **6.2 Buffer views.**
+- [x] **6.2 Buffer views.**
   - `ResourceImpl::buffer_view` creates a `VulkanResource` with `Kind::Buffer{ buffer: parent's, view }` plus `offset` and `size` fields (121).
   - For typed views, a new `VkBufferView` with `offset` and `range` (the whole-buffer one is made at 262).
   - `descriptor_range` (179) returns `(offset, size)`.
   - `write_descriptor` and `vulkan/heap.rs` `write` (offset 0 at 142) use it.
   - Fill `Limits::min_buffer_view_offset_alignment` = max(minStorage, minUniform, minTexel, 16) from the properties read in `mod.rs` (942-1050).
-- [ ] **6.3 Declarations.** Nothing backend-specific. Vulkan barriers come from the core. Verify with sync validation that undeclared resources still get the full barrier.
+- [x] **6.3 Declarations.** Nothing backend-specific. Vulkan barriers come from the core. Verify with sync validation that undeclared resources still get the full barrier.
 
 **Tests:** the Task 5 files, which are already written backend-neutral. Add `vulkan_dynamic_offsets_rebind_cache`: two dispatches with the same pipeline and set but different offsets → different results. This guards the `bind_into` cache.
 
@@ -406,9 +406,9 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 
 There is no product change unless issues appear.
 
-- [ ] Run `tests/heap_accesses.rs` on W Vulkan and L RADV with debug and sync validation.
-- [ ] Declared operations now get precise barriers instead of `full_barrier`, so any missing access in the mapping (e.g. `AccelRead` stage masks for ray query in compute) shows up as SYNC-HAZARD here. Fix it in the core mapping (Task 2.3) or in the Vulkan access-to-stage table.
-- [ ] Add `sync_validation.rs` case `declared_heap_ops_have_no_hazards`: the ping-pong test under the sync validation harness, asserting zero `SYNC-HAZARD`.
+- [x] Run `tests/heap_accesses.rs` on W Vulkan and L RADV with debug and sync validation.
+- [x] Declared operations now get precise barriers instead of `full_barrier`, so any missing access in the mapping (e.g. `AccelRead` stage masks for ray query in compute) shows up as SYNC-HAZARD here. Fix it in the core mapping (Task 2.3) or in the Vulkan access-to-stage table.
+- [x] Add `sync_validation.rs` case `declared_heap_ops_have_no_hazards`: the ping-pong test under the sync validation harness, asserting zero `SYNC-HAZARD`.
 
 **Verified on:** W Vulkan, L RADV.
 
@@ -418,16 +418,16 @@ There is no product change unless issues appear.
 
 **Files:** `backend/vulkan/compute.rs`, `heap.rs`, `mod.rs`.
 
-- [ ] **8.1** Replace the `MUTABLE_TYPES` const (compute.rs:468-475) with `Logical::mutable_types(&self) -> &[vk::DescriptorType]`.
+- [x] **8.1** Replace the `MUTABLE_TYPES` const (compute.rs:468-475) with `Logical::mutable_types(&self) -> &[vk::DescriptorType]`.
   - The function returns the 6 base types, plus `ACCELERATION_STRUCTURE_KHR` when all of these hold:
     - raytracing (ray query) is enabled (mod.rs:1026-1033);
     - `descriptorBindingAccelerationStructureUpdateAfterBind` is supported (probe it in 942-1050 next to `bindless = mutable && indexing` at 995, and enable it in the device create chain);
     - `vkGetDescriptorSetLayoutSupport` accepts the list.
   - Update every user: `vulkan/heap.rs:58,72`; `compute.rs:306,510`; the test at 1497 (`bindless_layout_has_one_list_and_flags_per_binding`, 1485).
-- [ ] **8.2** Remove the refusal at compute.rs:805-806 when the AS type is supported. Put bindless TLAS through `write_accel` (1031, currently non-bindless only) with `WriteDescriptorSetAccelerationStructureKHR` into the mutable binding at the slot index.
-- [ ] **8.3** In `vulkan/heap.rs` `write` (123), accept the acceleration structure at 127-130 when supported; otherwise keep the error.
-- [ ] **8.4** Set the capability `heap_acceleration_structures = logical.mutable_types().contains(&ACCELERATION_STRUCTURE_KHR)`. In `heap.rs:129` `add`, refuse a TLAS when the capability is false.
-- [ ] **8.5 Pool sizes:** the mutable pool size counts are unchanged (mutable descriptors), but the pool's `MutableDescriptorTypeCreateInfoEXT` list must match the layout list exactly. Use the same function for both.
+- [x] **8.2** Remove the refusal at compute.rs:805-806 when the AS type is supported. Put bindless TLAS through `write_accel` (1031, currently non-bindless only) with `WriteDescriptorSetAccelerationStructureKHR` into the mutable binding at the slot index.
+- [x] **8.3** In `vulkan/heap.rs` `write` (123), accept the acceleration structure at 127-130 when supported; otherwise keep the error.
+- [x] **8.4** Set the capability `heap_acceleration_structures = logical.mutable_types().contains(&ACCELERATION_STRUCTURE_KHR)`. In `heap.rs:129` `add`, refuse a TLAS when the capability is false.
+- [x] **8.5 Pool sizes:** the mutable pool size counts are unchanged (mutable descriptors), but the pool's `MutableDescriptorTypeCreateInfoEXT` list must match the layout list exactly. Use the same function for both.
 
 **Tests:**
 - `tests/heap_tlas.rs` (Task 5) now runs on Vulkan.
@@ -435,6 +435,12 @@ There is no product change unless issues appear.
 - `heap_tlas_capability_matches_backend`: assert that the capability is true on W Vulkan and D3D12. On RADV, check against the answer from spike 1.2.
 
 **Verified on:** W Vulkan, L RADV (debug + sync validation).
+
+**Tasks 6-8 results** (2026-12-04; `cargo test -p compushady --no-fail-fast -- --test-threads=1`, passed/failed/ignored):
+- W Vulkan (RTX 3070): 698/0/7 before, 700/0/7 after (`declared_heap_ops_have_no_hazards`, `descriptor_set_patch_moves_one_binding`); with `COMPUSHADY_TEST_DEBUG=1` (sync validation, layer 1.4.363) 700/0/7, no VUID or SYNC-HAZARD. Every test of `heap_accesses`, `dynamic_offsets`, `buffer_views` and `heap_tlas` runs (`heap_acceleration_structures` true).
+- W D3D12: 700/0/7.
+- L Vulkan (RADV, Mesa 26.0.8): 686/0/7 before, 688/0/7 after; debug (layer 1.4.341) on `heap_accesses dynamic_offsets buffer_views heap_tlas sync_validation heap bindless reusable reusable_tlas`: 63/0/0, clean. `heap_acceleration_structures` is false there: the three TLAS tests skip, `add_srv(tlas)` is `Unsupported`.
+- M: `cargo check -p compushady --tests` passes (MoltenVK has no bindless, so the mutable types are never probed there).
 
 ---
 
@@ -578,6 +584,11 @@ There is no product change unless issues appear.
 | E39 | 5.1: a `segment_count()` accessor | `CommandList::debug_segment_count()` (doc hidden; `CommandListImpl::debug_segment_count`, 0 off D3D12): the segments holding work so far. `prefix` needed no change: declared resources are tracked uses like slot bindings, so first-segment buffers are promoted by their first use (through the heap too) and later barriers start from the tracked state | d3d12/command_list.rs `begin_op`, `set_declared` |
 | E40 | Task 5 tests: "a structured view at element 10"; "two views of one buffer written in one list are ordered" | View offsets in the shared tests are multiples of `min_buffer_view_offset_alignment` (up to 256 off D3D12), not element 10. One operation cannot read view A and write view B of one buffer (tracked as the whole buffer: SRV and UAV of one resource), so `two_views_of_one_buffer_are_ordered` chains write A, read A into another buffer, write B | tests/buffer_views.rs |
 | E41 | 5 Tests: "every test runs with GBV and `clean()` returns no messages" (implying GBV catches a missing declaration) | It does: no reports on D3D12. But GBV is no oracle for declarations: dropping the writer's declaration in `declared_heap_write_then_read` (heap write of a buffer, slot read) still passed with no report. The results are the check | tests/heap_accesses.rs |
+| E42 | Q2/6.1: dynamic CBVs of a bindless pipeline live "in the non-bindless (slot) set, the normal set 0"; dynamic slots "in the slot set use `UNIFORM_BUFFER_DYNAMIC`" | A Vulkan bindless pipeline has one set, set 0, created with `UPDATE_AFTER_BIND_POOL`, which cannot hold dynamic descriptors (E20). On every pipeline the dynamic CBVs are `UNIFORM_BUFFER_DYNAMIC` in a set of their own, set 1 (range = the window, offset = a view's offset), and the shader modules read them there (`patch_descriptor_set` moves set 0's variables at those bindings). A bindless pipeline keeps the slots in set 0 too, as plain uniform buffers, for `ResourceDescriptorHeap` (read at offset 0, as on D3D12). Binding versions hold both sets (copy on write copies set 1). `bind_into` caches (layout, set 0, set 1, offsets), so the same sets at other offsets bind again. More than `maxDescriptorSetUniformBuffersDynamic` is `Unsupported`, and so is `dynamic_cbv` on heap pipelines (the core refuses those first) | vulkan/compute.rs `build`, `write_descriptor`, `writable`, `bind_into` |
+| E43 | 6 Tests: add `vulkan_dynamic_offsets_rebind_cache` | Covered by the shared tests: `dynamic_offsets_compute` runs 16 dispatches of one pipeline and one binding version at 16 offsets, `dynamic_offsets_through_a_view` rebinds the dynamic slot mid-list. No separate test | tests/dynamic_offsets.rs |
+| E44 | 7: `declared_heap_ops_have_no_hazards` asserts zero `SYNC-HAZARD`, as a check of the declarations | Synchronization validation does not track accesses through partially bound or update-after-bind descriptors (every heap entry and bindless slot): with empty declarations (nothing orders the heap dispatches) layer 1.4.363 reports nothing either. As on D3D12 (E41) the results are the check. The test (a heap-only ping-pong, declared) asserts the results and a clean report; no Vulkan product change was needed | tests/sync_validation.rs |
+| E45 | 8.1: `Logical::mutable_types(&self) -> &[vk::DescriptorType]`; the `MUTABLE_TYPES` const | A field, `Logical::mutable_types`, decided once at device creation (`vulkan::mutable_types`: vkGetDescriptorSetLayoutSupport of a 4096-entry partially bound, update-after-bind mutable binding with the AS type added). `descriptorBindingAccelerationStructureUpdateAfterBind` is probed with ray tracing and enabled in the create chain. The six base types are `vulkan::BASE_MUTABLE_TYPES`; `bindless_layout` takes the list, which layouts and pools (bindless and `DescriptorHeap`) share. A heap entry of an acceleration structure other than an SRV is `Unsupported` | vulkan/mod.rs, compute.rs, heap.rs |
+| E46 | 6.2: buffer views carry `offset` and `size` fields on `VulkanResource` | They carry the `ResolvedBufferView` and the buffer (kept alive), like D3D12; `buffer_offset()` is the descriptor offset and `info` the view's own (so `descriptor_range` is the view's). A typed view gets a `VkBufferView` of its range (none past `maxTexelBufferElements`, as for buffers). Views never destroy or name the buffer's `vk::Buffer` | vulkan/resource.rs `buffer_view` |
 
 ---
 

@@ -526,6 +526,12 @@ pub(crate) struct Logical {
     pub max_uniform_buffer_range: u64,
     pub max_texel_buffer_elements: u64,
     pub bindless: bool,
+    /// The types a mutable descriptor (bindless SRV/UAV slot, `ResourceDescriptorHeap` entry)
+    /// can hold: the six buffer and image types, plus ACCELERATION_STRUCTURE_KHR where the
+    /// device takes it there (`mutable_types`). Layouts and pools use this one list.
+    pub mutable_types: Vec<vk::DescriptorType>,
+    /// `maxDescriptorSetUniformBuffersDynamic`: most dynamic constant buffers of a pipeline.
+    pub max_dynamic_uniform_buffers: u32,
     pub swapchain: bool,
     /// Display buffers can be imported as DMA-BUFs (KMS presentation).
     #[allow(dead_code)]
@@ -1031,6 +1037,13 @@ impl VulkanDevice {
                 i.get_physical_device_features2(self.physical, &mut f2);
                 a.acceleration_structure != 0 && q.ray_query != 0 && b.buffer_device_address != 0
             };
+            // Acceleration structures in update-after-bind (bindless and heap) sets.
+            let accel_update_after_bind = raytracing && bindless && {
+                let mut a = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                a.descriptor_binding_acceleration_structure_update_after_bind != 0
+            };
             if raytracing {
                 for name in rt_extensions {
                     extensions.push(name.as_ptr());
@@ -1184,7 +1197,9 @@ impl VulkanDevice {
             let api = i.get_physical_device_properties(self.physical).api_version;
             let timeline = timeline_supported(i, self.physical);
             let mut timeline_features = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-            let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+            let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(true)
+                .descriptor_binding_acceleration_structure_update_after_bind(accel_update_after_bind);
             let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
             let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true).ray_tracing_pipeline_trace_rays_indirect(true);
@@ -1398,6 +1413,7 @@ impl VulkanDevice {
             }
             let concurrent = if in_use.len() > 1 { in_use.clone() } else { Vec::new() };
             let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
+            let mutable_types = if bindless { mutable_types(&device, accel_update_after_bind) } else { BASE_MUTABLE_TYPES.to_vec() };
             let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
@@ -1429,6 +1445,8 @@ impl VulkanDevice {
                 max_uniform_buffer_range: device_limits.max_uniform_buffer_range as u64,
                 max_texel_buffer_elements: device_limits.max_texel_buffer_elements as u64,
                 bindless,
+                mutable_types,
+                max_dynamic_uniform_buffers: device_limits.max_descriptor_set_uniform_buffers_dynamic,
                 swapchain,
                 dmabuf_import,
                 raytracing,
@@ -1457,6 +1475,50 @@ impl VulkanDevice {
             })
         }
     }
+}
+
+/// The types every mutable descriptor can hold (bindless SRV/UAV slots, heap entries).
+pub(crate) const BASE_MUTABLE_TYPES: [vk::DescriptorType; 6] = [
+    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+    vk::DescriptorType::UNIFORM_BUFFER,
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+    vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::STORAGE_IMAGE,
+];
+
+/// The mutable descriptor types of a bindless device: `BASE_MUTABLE_TYPES`, plus
+/// ACCELERATION_STRUCTURE_KHR when acceleration structures can be update-after-bind
+/// (`accel_update_after_bind`) and the device takes them in a mutable list of an update-after-bind
+/// layout (vkGetDescriptorSetLayoutSupport). NVIDIA does; RADV (Mesa 26) does not (plan
+/// 2026-12-04-bindless-gaps, Task 1 findings).
+fn mutable_types(device: &ash::Device, accel_update_after_bind: bool) -> Vec<vk::DescriptorType> {
+    let mut types = BASE_MUTABLE_TYPES.to_vec();
+    if !accel_update_after_bind {
+        return types;
+    }
+    types.push(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR);
+    let bindings = [vk::DescriptorSetLayoutBinding::default()
+        .binding(crate::types::SPIRV_RESOURCE_HEAP_BINDING)
+        .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+        .descriptor_count(4096)
+        .stage_flags(vk::ShaderStageFlags::ALL)];
+    let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
+    let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&types)];
+    let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+    let mut mutable_info = vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
+    let info = vk::DescriptorSetLayoutCreateInfo::default()
+        .bindings(&bindings)
+        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+        .push_next(&mut flags_info)
+        .push_next(&mut mutable_info);
+    let mut support = vk::DescriptorSetLayoutSupport::default();
+    unsafe { device.get_descriptor_set_layout_support(&info, &mut support) };
+    let supported = support.supported != 0;
+    if !supported {
+        types.pop();
+    }
+    types
 }
 
 /// Records the submit-time fix-ups into a command buffer of their own (see `Logical::submit_list`).
@@ -2258,10 +2320,10 @@ impl DeviceImpl for VulkanDevice {
             async_compute: l.is_some() && self.plan.compute != MAIN,
             copy_queue: l.is_some() && self.plan.copy != MAIN,
             copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
-            // Not bound yet: pipelines with `dynamic_cbv` are refused.
-            dynamic_constant_buffers: false,
-            // Not in the mutable descriptor types yet (plan 2026-12-04-bindless-gaps Task 8).
-            heap_acceleration_structures: false,
+            // UNIFORM_BUFFER_DYNAMIC descriptors in a set of their own (`VulkanCompute::build`).
+            dynamic_constant_buffers: l.is_some(),
+            // Where the device takes them in its mutable descriptors (`mutable_types`).
+            heap_acceleration_structures: l.as_ref().is_some_and(|l| l.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

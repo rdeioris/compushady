@@ -133,8 +133,20 @@ fn heap_tlas_capability_matches_backend() {
         let caps = device.capabilities();
         match backend {
             BackendKind::D3D12 => assert_eq!(caps.heap_acceleration_structures, caps.raytracing && caps.bindless, "D3D12: TLAS SRVs in heaps with ray tracing"),
-            // Vulkan decides per device (plan 2026-12-04-bindless-gaps Task 8).
-            BackendKind::Vulkan => {}
+            // Vulkan decides per device, by vkGetDescriptorSetLayoutSupport of a mutable list
+            // with acceleration structures (plan 2026-12-04-bindless-gaps Task 1 findings, Task 8).
+            BackendKind::Vulkan => {
+                let info = device.info();
+                if caps.heap_acceleration_structures {
+                    assert!(caps.raytracing && caps.bindless, "Vulkan: heap TLASes need ray tracing and bindless");
+                }
+                if info.vendor_id == 0x10de && caps.raytracing && caps.bindless {
+                    assert!(caps.heap_acceleration_structures, "Vulkan: NVIDIA takes acceleration structures in mutable descriptors ({})", info.name);
+                }
+                if info.name.contains("RADV") {
+                    assert!(!caps.heap_acceleration_structures, "Vulkan: RADV (Mesa 26) refused acceleration structures in mutable descriptors; a newer Mesa may take them ({})", info.name);
+                }
+            }
             _ => assert!(!caps.heap_acceleration_structures, "{backend:?}"),
         }
         if !caps.raytracing {
