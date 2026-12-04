@@ -266,6 +266,80 @@ class _RasterizerDesc(ctypes.Structure):
     ]
 
 
+class _RasterizerDesc2(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32)]
+
+
+class _ComputeDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("cbv", ctypes.POINTER(_vp)),
+        ("cbv_count", ctypes.c_uint32),
+        ("srv", ctypes.POINTER(_vp)),
+        ("srv_count", ctypes.c_uint32),
+        ("uav", ctypes.POINTER(_vp)),
+        ("uav_count", ctypes.c_uint32),
+        ("samplers", ctypes.POINTER(_vp)),
+        ("samplers_count", ctypes.c_uint32),
+        ("push_size", ctypes.c_uint32),
+        ("bindless", ctypes.c_uint32),
+        ("heap", _vp),
+        ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)),
+        ("dynamic_cbv_count", ctypes.c_uint32),
+    ]
+
+
+class _RayTracerDesc(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("raygen", ctypes.c_char_p),
+        ("miss", ctypes.POINTER(ctypes.c_char_p)),
+        ("miss_count", ctypes.c_uint32),
+        ("hit_closest", ctypes.POINTER(ctypes.c_char_p)),
+        ("hit_any", ctypes.POINTER(ctypes.c_char_p)),
+        ("hit_intersection", ctypes.POINTER(ctypes.c_char_p)),
+        ("hit_count", ctypes.c_uint32),
+        ("callable", ctypes.POINTER(ctypes.c_char_p)),
+        ("callable_count", ctypes.c_uint32),
+        ("max_payload_size", ctypes.c_uint32),
+        ("max_attribute_size", ctypes.c_uint32),
+        ("max_recursion", ctypes.c_uint32),
+        ("cbv", ctypes.POINTER(_vp)),
+        ("cbv_count", ctypes.c_uint32),
+        ("srv", ctypes.POINTER(_vp)),
+        ("srv_count", ctypes.c_uint32),
+        ("uav", ctypes.POINTER(_vp)),
+        ("uav_count", ctypes.c_uint32),
+        ("samplers", ctypes.POINTER(_vp)),
+        ("samplers_count", ctypes.c_uint32),
+        ("push_size", ctypes.c_uint32),
+        ("heap", _vp),
+        ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)),
+        ("dynamic_cbv_count", ctypes.c_uint32),
+    ]
+
+
+class _BufferViewDesc(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_size_t), ("offset", ctypes.c_uint64), ("size", ctypes.c_uint64), ("stride", ctypes.c_uint32), ("format", ctypes.c_uint32)]
+
+
+class _HeapAccess(ctypes.Structure):
+    _fields_ = [("resource", _vp), ("access", ctypes.c_uint32)]
+
+
+def _sized(struct_type):
+    """A zeroed ``struct_type`` with its ``struct_size`` set."""
+    desc = struct_type()
+    desc.struct_size = ctypes.sizeof(struct_type)
+    return desc
+
+
+def _u32_array(values):
+    """(pointer, count) of a uint32 array of ``values``."""
+    values = list(values)
+    return (ctypes.c_uint32 * max(len(values), 1))(*values), len(values)
+
+
 class _ColorTarget(ctypes.Structure):
     _fields_ = [("view", _vp), ("load", ctypes.c_uint32), ("clear", ctypes.c_float * 4), ("store", ctypes.c_uint32)]
 
@@ -414,6 +488,21 @@ _sig(
     + [_u32, _u32, _vp, _out],
 )
 _sig("compushady_compute_free", [_vp], None)
+_sig("compushady_device_create_compute2", [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_u32), ctypes.POINTER(_ComputeDesc), _out])
+_sig("compushady_device_create_raytracer2", [_vp, _vp, _usize, _u32, ctypes.POINTER(_RayTracerDesc), _out])
+_sig("compushady_device_create_rasterizer3", [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_RasterizerDesc2), _out])
+_sig(
+    "compushady_device_create_mesh_rasterizer2",
+    [_vp, _vp, _usize, _u32, _cstr, ctypes.POINTER(_u32), _vp, _usize, _u32, _cstr, ctypes.POINTER(_u32), _vp, _usize, _u32, _cstr, ctypes.POINTER(_RasterizerDesc2), _out],
+)
+_sig("compushady_buffer_view", [_vp, ctypes.POINTER(_BufferViewDesc), _out])
+_sig("compushady_device_has_dynamic_constant_buffers", [_vp], _u32)
+_sig("compushady_device_has_heap_acceleration_structures", [_vp], _u32)
+_sig("compushady_device_min_buffer_view_offset_alignment", [_vp], _u64)
+_sig("compushady_command_list_heap_accesses", [_vp, ctypes.POINTER(_HeapAccess), _usize])
+_sig("compushady_command_list_set_heap_accesses", [_vp, ctypes.POINTER(_HeapAccess), _usize])
+_sig("compushady_command_list_clear_heap_accesses", [_vp])
+_sig("compushady_command_list_set_dynamic_offsets", [_vp, ctypes.POINTER(_u32), _usize])
 _sig("compushady_compute_dispatch", [_vp, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_compute_dispatch_indirect", [_vp, _vp, _u64, _vp, _usize])
 _sig("compushady_compute_bind", [_vp, _u32, _u32, _vp])
@@ -891,7 +980,7 @@ class Device(_Handle):
         _check(_lib.compushady_device_format_caps(self, format, ctypes.byref(caps)))
         return {name: bool(getattr(caps, name)) for name, _ in _FormatCaps._fields_}
 
-    def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0, heap=None):
+    def create_compute(self, shader, cbv=(), srv=(), uav=(), samplers=(), push_size=0, bindless=0, heap=None, dynamic_cbv=()):
         code, length, keep = _readable(shader)
         binary_type = getattr(shader, "binary_type", None)
         if binary_type is None:
@@ -902,21 +991,27 @@ class Device(_Handle):
 
         def handles(items):
             items = list(items)
-            return (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items]), len(items)
+            array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
+            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
 
-        lists = [handles(cbv), handles(srv), handles(uav), handles(samplers)]
-        args = []
-        for array, count in lists:
-            args += [ctypes.cast(array, ctypes.POINTER(_vp)), count]
+        desc = _sized(_ComputeDesc)
+        desc.cbv, desc.cbv_count = handles(cbv)
+        desc.srv, desc.srv_count = handles(srv)
+        desc.uav, desc.uav_count = handles(uav)
+        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.push_size = push_size
+        desc.bindless = bindless
+        desc.heap = heap._as_parameter_ if heap is not None else None
+        desc.dynamic_cbv, desc.dynamic_cbv_count = _u32_array(dynamic_cbv)
         handle = _create(
-            _lib.compushady_device_create_compute,
+            _lib.compushady_device_create_compute2,
             self,
             code,
             length,
             binary_type,
             entry_point.encode("utf8") if entry_point else None,
             workgroup_array,
-            *(tuple(args) + (push_size, bindless, heap))
+            ctypes.byref(desc),
         )
         compute = Compute(handle)
         compute._heap = heap
@@ -944,6 +1039,7 @@ class Device(_Handle):
         depth=None,
         cull=0,
         topology=0,
+        dynamic_cbv=(),
     ):
         """``blend``: one ((src, dst, op), (src, dst, op), write_mask) per colour target (colour,
         then alpha); ``depth``: (compare, write, bias constant, bias slope, bias clamp) or None
@@ -992,13 +1088,16 @@ class Device(_Handle):
             desc.depth_write_disable = 0 if write else 1
         desc.cull = cull
         desc.topology = topology
-        rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer2, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc),))))
+        desc2 = _sized(_RasterizerDesc2)
+        desc2.desc = desc
+        desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
+        rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer3, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc2),))))
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         rasterizer._heap = heap
         return rasterizer
 
     def create_mesh_rasterizer(
-        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None
+        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None, dynamic_cbv=()
     ):
         """A mesh pipeline: ``amplification`` (may be None), ``ms`` and ``ps`` shader blobs."""
 
@@ -1019,7 +1118,7 @@ class Device(_Handle):
         def handles(items):
             items = list(items)
             array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return [ctypes.cast(array, ctypes.POINTER(_vp)), len(items)]
+            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
 
         if amplification:
             as_args, as_keep = blob(amplification, True)
@@ -1027,11 +1126,21 @@ class Device(_Handle):
             as_args, as_keep = [None, 0, 0, None, None], None
         ms_args, ms_keep = blob(ms, True)
         ps_args, ps_keep = blob(ps, False)
-        args = as_args + ms_args + ps_args + handles(rtv) + [dsv]
-        args += handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
-        handle = _create(
-            _lib.compushady_device_create_mesh_rasterizer, self, *(tuple(args) + (push_size, 1 if wireframe else 0, 1 if ccw else 0, bindless, heap))
-        )
+        desc2 = _sized(_RasterizerDesc2)
+        desc = desc2.desc
+        desc.rtv, desc.rtv_count = handles(rtv)
+        desc.dsv = dsv._as_parameter_ if dsv is not None else None
+        desc.cbv, desc.cbv_count = handles(cbv)
+        desc.srv, desc.srv_count = handles(srv)
+        desc.uav, desc.uav_count = handles(uav)
+        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.push_size = push_size
+        desc.wireframe = 1 if wireframe else 0
+        desc.ccw = 1 if ccw else 0
+        desc.bindless = bindless
+        desc.heap = heap._as_parameter_ if heap is not None else None
+        desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
+        handle = _create(_lib.compushady_device_create_mesh_rasterizer2, self, *(tuple(as_args + ms_args + ps_args) + (ctypes.byref(desc2),)))
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         rasterizer._heap = heap
@@ -1089,6 +1198,21 @@ class Device(_Handle):
     def has_int64_atomics_shared(self):
         """64-bit integer atomics on group-shared memory too (``Capabilities::int64_atomics_shared``)."""
         return bool(_lib.compushady_device_has_int64_atomics_shared(self))
+
+    @property
+    def has_dynamic_constant_buffers(self):
+        """Pipelines take ``dynamic_cbv`` (``Capabilities::dynamic_constant_buffers``)."""
+        return bool(_lib.compushady_device_has_dynamic_constant_buffers(self))
+
+    @property
+    def has_heap_acceleration_structures(self):
+        """TLASes go in descriptor heaps and bindless slots (``Capabilities::heap_acceleration_structures``)."""
+        return bool(_lib.compushady_device_has_heap_acceleration_structures(self))
+
+    @property
+    def min_buffer_view_offset_alignment(self):
+        """What every buffer view offset is a multiple of (``Limits::min_buffer_view_offset_alignment``)."""
+        return _lib.compushady_device_min_buffer_view_offset_alignment(self)
 
     @property
     def is_lost(self):
@@ -1175,6 +1299,7 @@ class Device(_Handle):
         samplers=(),
         push_size=0,
         heap=None,
+        dynamic_cbv=(),
     ):
         """``hit_groups``: (closest_hit, any_hit, intersection) tuples, None for unused."""
         code, length, keep = _readable(shader)
@@ -1196,29 +1321,22 @@ class Device(_Handle):
         def handles(items):
             items = list(items)
             array = (_vp * max(len(items), 1))(*[i._as_parameter_ for i in items])
-            return [ctypes.cast(array, ctypes.POINTER(_vp)), len(items)]
+            return ctypes.cast(array, ctypes.POINTER(_vp)), len(items)
 
-        args = handles(cbv) + handles(srv) + handles(uav) + handles(samplers)
-        handle = _create(
-            _lib.compushady_device_create_raytracer,
-            self,
-            code,
-            length,
-            binary_type,
-            raygen.encode("utf8"),
-            miss_array,
-            miss_count,
-            closest,
-            any_hit,
-            intersection,
-            hit_count,
-            callable_array,
-            callable_count,
-            max_payload_size,
-            max_attribute_size,
-            max_recursion,
-            *(tuple(args) + (push_size, heap))
-        )
+        desc = _sized(_RayTracerDesc)
+        desc.raygen = raygen.encode("utf8")
+        desc.miss, desc.miss_count = miss_array, miss_count
+        desc.hit_closest, desc.hit_any, desc.hit_intersection, desc.hit_count = closest, any_hit, intersection, hit_count
+        desc.callable, desc.callable_count = callable_array, callable_count
+        desc.max_payload_size, desc.max_attribute_size, desc.max_recursion = max_payload_size, max_attribute_size, max_recursion
+        desc.cbv, desc.cbv_count = handles(cbv)
+        desc.srv, desc.srv_count = handles(srv)
+        desc.uav, desc.uav_count = handles(uav)
+        desc.samplers, desc.samplers_count = handles(samplers)
+        desc.push_size = push_size
+        desc.heap = heap._as_parameter_ if heap is not None else None
+        desc.dynamic_cbv, desc.dynamic_cbv_count = _u32_array(dynamic_cbv)
+        handle = _create(_lib.compushady_device_create_raytracer2, self, code, length, binary_type, ctypes.byref(desc))
         raytracer = RayTracer(handle)
         raytracer._heap = heap
         raytracer._keep = [list(cbv), list(srv), list(uav), list(samplers)]
@@ -1407,6 +1525,13 @@ class Resource(_Labelled):
     def view(self, mip_start=0, mip_count=0, slice_start=0, slice_count=0, format=0, plane=0, array=0):
         desc = _ViewDesc(mip_start, mip_count, slice_start, slice_count, format, plane, array)
         view = Resource(_create(_lib.compushady_texture_view, self, ctypes.byref(desc)))
+        view._parent = self
+        return view
+
+    def buffer_view(self, offset=0, size=0, stride=0, format=0):
+        desc = _sized(_BufferViewDesc)
+        desc.offset, desc.size, desc.stride, desc.format = offset, size, stride, format
+        view = Resource(_create(_lib.compushady_buffer_view, self, ctypes.byref(desc)))
         view._parent = self
         return view
 
@@ -1867,6 +1992,28 @@ class CommandList(_Handle):
         count = len(resources)
         handles = (_vp * max(count, 1))(*[r._as_parameter_ for r in resources])
         _check(_lib.compushady_command_list_barrier(self, ctypes.cast(handles, ctypes.POINTER(_vp)), count))
+
+    @staticmethod
+    def _accesses(uses):
+        uses = list(uses)
+        items = (_HeapAccess * max(len(uses), 1))(*[_HeapAccess(r._as_parameter_, int(a)) for r, a in uses])
+        return items, len(uses)
+
+    def heap_accesses(self, uses):
+        """``uses``: (resource, access) pairs, access 0 Read, 1 Write, 2 ReadWrite."""
+        items, count = self._accesses(uses)
+        _check(_lib.compushady_command_list_heap_accesses(self, items, count))
+
+    def set_heap_accesses(self, uses):
+        items, count = self._accesses(uses)
+        _check(_lib.compushady_command_list_set_heap_accesses(self, items, count))
+
+    def clear_heap_accesses(self):
+        _check(_lib.compushady_command_list_clear_heap_accesses(self))
+
+    def set_dynamic_offsets(self, offsets):
+        array, count = _u32_array(offsets)
+        _check(_lib.compushady_command_list_set_dynamic_offsets(self, array, count))
 
     def begin_render(self, color=(), depth=None):
         """``color``: (resource, load, clear (4 floats), store) per target; ``depth``: (resource, load, clear (a float), store,

@@ -15,8 +15,10 @@ from compushady import (
     Buffer,
     CommandList,
     Compute,
+    DescriptorHeap,
     HEAP_READBACK,
     HEAP_UPLOAD,
+    HeapAccess,
     TLAS,
     TLASInstance,
     TlasInstances,
@@ -37,6 +39,24 @@ StructuredBuffer<uint> src : register(t0);
 RWStructuredBuffer<uint> dst : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x] * 2; }
+"""
+
+ADD = """
+cbuffer Record : register(b0) { uint value; };
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(1, 1, 1)]
+void main() { data[0] += value; }
+"""
+
+HEAP_COUNT = """
+struct Push { uint target; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    RWStructuredBuffer<uint> t = ResourceDescriptorHeap[push.target];
+    t[0] += 1;
+}
 """
 
 # A ray from the origin along +x: result gets the hit distance and the instance id, or -1.
@@ -154,6 +174,43 @@ class ReusableTests(unittest.TestCase):
         count.bind_uav(0, b)
         recorded.submit().wait()
         self.assertEqual((read(a), read(b)), ([1], [0]))
+
+    def test_declarations_and_offsets_are_recorded(self):
+        """A recorded list keeps its dynamic offsets and heap declarations: each submission
+        adds the records at the recorded offsets, and runs the declared heap dispatch again."""
+        device = compushady.get_current_device()
+        if not device.has_dynamic_constant_buffers:
+            self.skipTest("no dynamic constant buffers on this device")
+        data = bytearray(1024)
+        for i in range(4):
+            struct.pack_into("<I", data, i * 256, 1 << (i * 8))
+        staging = Buffer(1024, HEAP_UPLOAD)
+        staging.upload(bytes(data))
+        cb = Buffer(1024)
+        staging.copy_to(cb)
+        out = gpu_u32([0])
+        add = Compute(hlsl.compile(ADD), cbv=[cb], uav=[out], dynamic_cbv=[16])
+        cl = CommandList(reusable=True)
+        for i in (1, 3):
+            cl.set_dynamic_offsets([i * 256])
+            cl.dispatch(add, 1, 1, 1)
+        heap_data = None
+        try:
+            heap = DescriptorHeap(4, 0)
+        except NotImplementedError:
+            heap = None
+        if heap is not None:
+            heap_data = gpu_u32([0])
+            index = heap.add_uav(heap_data)
+            heap_count = Compute(hlsl.compile(HEAP_COUNT, target="cs_6_6"), heap=heap, push_size=4)
+            cl.heap_accesses([(heap_data, HeapAccess.READ_WRITE)])
+            cl.dispatch(heap_count, 1, 1, 1, struct.pack("<I", index))
+        recorded = cl.finish()
+        for k in (1, 2):
+            recorded.submit().wait()
+            self.assertEqual(read(out), [k * 0x01000100])
+            if heap_data is not None:
+                self.assertEqual(read(heap_data), [k])
 
     def test_labels(self):
         cl = CommandList(reusable=True)

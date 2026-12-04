@@ -215,6 +215,17 @@ impl Device {
         self.inner.capabilities().copy_timestamps
     }
 
+    #[wasm_bindgen(getter, js_name = hasDynamicConstantBuffers)]
+    pub fn has_dynamic_constant_buffers(&self) -> bool {
+        self.inner.capabilities().dynamic_constant_buffers
+    }
+
+    /// What every buffer view offset is a multiple of.
+    #[wasm_bindgen(getter, js_name = minBufferViewOffsetAlignment)]
+    pub fn min_buffer_view_offset_alignment(&self) -> f64 {
+        self.inner.limits().min_buffer_view_offset_alignment as f64
+    }
+
     #[wasm_bindgen(getter, js_name = hasReusableLists)]
     pub fn has_reusable_lists(&self) -> bool {
         self.inner.capabilities().reusable_lists
@@ -295,20 +306,25 @@ impl Device {
         [c.sampled, c.filterable, c.storage, c.storage_read_write, c.render, c.blend, c.depth, c.copy].iter().enumerate().map(|(i, &b)| (b as u32) << i).sum()
     }
 
+    /// `dynamic_cbv`: window sizes in bytes of the dynamic constant buffers, CBV slots
+    /// `0..dynamic_cbv.length` (offsets from `CommandList.setDynamicOffsets`).
     #[wasm_bindgen(js_name = createCompute)]
-    pub fn create_compute(&self, shader: &Shader, bindings: &Bindings, push_size: u32, bindless: u32) -> Result<Compute, JsValue> {
+    pub fn create_compute(&self, shader: &Shader, bindings: &Bindings, push_size: u32, bindless: u32, dynamic_cbv: Option<Vec<u32>>) -> Result<Compute, JsValue> {
         let cbv: Vec<_> = bindings.cbv.iter().collect();
         let srv: Vec<_> = bindings.srv.iter().collect();
         let uav: Vec<_> = bindings.uav.iter().collect();
         let samplers: Vec<_> = bindings.samplers.iter().collect();
-        let desc = cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, ..Default::default() };
+        let dynamic_cbv = dynamic_cbv.unwrap_or_default();
+        let desc = cs::ComputeDesc { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, push_size, bindless, dynamic_cbv: &dynamic_cbv, ..Default::default() };
         let inner = self.inner.create_compute(&shader.blob, desc).map_err(js_err)?;
         Ok(Compute { inner, device: self.inner.clone() })
     }
 
     /// A graphics pipeline drawing into the `rtv`/`dsv` targets of `bindings`.
     #[wasm_bindgen(js_name = createRasterizer)]
-    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool) -> Result<Rasterizer, JsValue> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool, dynamic_cbv: Option<Vec<u32>>) -> Result<Rasterizer, JsValue> {
+        let dynamic_cbv = dynamic_cbv.unwrap_or_default();
         let rtv: Vec<_> = bindings.rtv.iter().collect();
         let cbv: Vec<_> = bindings.cbv.iter().collect();
         let srv: Vec<_> = bindings.srv.iter().collect();
@@ -330,6 +346,7 @@ impl Device {
             depth: bindings.depth.unwrap_or_default(),
             cull: bindings.cull.unwrap_or_default(),
             topology: bindings.topology.unwrap_or_default(),
+            dynamic_cbv: &dynamic_cbv,
             ..Default::default()
         };
         let inner = self.inner.create_rasterizer(&vs.blob, &ps.blob, desc).map_err(js_err)?;
@@ -672,6 +689,17 @@ impl Resource {
         Ok(Resource { inner: self.inner.view(&d).map_err(js_err)?, device: self.device.clone() })
     }
 
+    /// A range view of a buffer. `desc`: offset, size (0: to the end), stride (0: the
+    /// buffer's), format (0: the buffer's); missing values are 0.
+    #[wasm_bindgen(js_name = bufferView)]
+    pub fn buffer_view(&self, desc: &[f64]) -> Result<Resource, JsValue> {
+        let v = |i: usize| desc.get(i).copied().unwrap_or(0.0);
+        let (offset, size) = (uint64(v(0), "view offset")?, uint64(v(1), "view size")?);
+        let (stride, format) = (uint(v(2), "view stride")?, uint(v(3), "view format")?);
+        let d = cs::BufferViewDesc { offset, size, stride, format: if format == 0 { None } else { Some(cs::Format(format)) } };
+        Ok(Resource { inner: self.inner.buffer_view(&d).map_err(js_err)?, device: self.device.clone() })
+    }
+
     /// width, height, blocks wide, blocks high, block size, row pitch, size.
     #[wasm_bindgen(js_name = planeLayout)]
     pub fn plane_layout(&self, mip: f64, plane_id: f64) -> Result<Vec<f64>, JsValue> {
@@ -929,6 +957,13 @@ impl CommandList {
     #[wasm_bindgen(js_name = endRender)]
     pub fn end_render(&mut self) -> Result<(), JsValue> {
         self.list()?.end_render().map_err(js_err)
+    }
+
+    /// The byte offsets (multiples of 256) of the dynamic constant buffers of the following
+    /// operations, until the next call.
+    #[wasm_bindgen(js_name = setDynamicOffsets)]
+    pub fn set_dynamic_offsets(&mut self, offsets: &[u32]) -> Result<(), JsValue> {
+        self.list()?.set_dynamic_offsets(offsets).map_err(js_err)
     }
 
     #[wasm_bindgen(js_name = setViewport)]

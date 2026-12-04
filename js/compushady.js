@@ -35,6 +35,11 @@ export const PLANE_STENCIL = 2;
 export const PLANE_Y = 3;
 export const PLANE_UV = 4;
 
+/** At most this many dynamic constant buffers per pipeline (`dynamicCbv`). */
+export const MAX_DYNAMIC_CBV = 8;
+/** Dynamic offsets (`CommandList.setDynamicOffsets`) are multiples of this. */
+export const DYNAMIC_OFFSET_ALIGNMENT = 256;
+
 let currentDevice = null;
 let loaded = null;
 
@@ -146,6 +151,14 @@ export class Device {
   get hasCopyTimestamps() {
     return this.handle.hasCopyTimestamps;
   }
+  /** Pipelines take `dynamicCbv` (true on WebGPU). */
+  get hasDynamicConstantBuffers() {
+    return this.handle.hasDynamicConstantBuffers;
+  }
+  /** What every buffer view offset (`Buffer.view`) is a multiple of (256 on WebGPU). */
+  get minBufferViewOffsetAlignment() {
+    return this.handle.minBufferViewOffsetAlignment;
+  }
   /** Whether `new CommandList({ reusable: true })` works on this device. */
   get hasReusableLists() {
     return this.handle.hasReusableLists;
@@ -218,6 +231,11 @@ const CULL_MODES = ['none', 'front', 'back'];
 const TOPOLOGIES = ['triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list'];
 const INDEX_FORMATS = ['u16', 'u32'];
 const QUEUE_KINDS = ['main', 'compute', 'copy'];
+
+function dynamicCbv(options) {
+  const sizes = opt(options, 'dynamic_cbv', undefined);
+  return sizes === undefined || sizes === null ? undefined : Uint32Array.from(sizes);
+}
 
 function named(table, name, what) {
   const i = table.indexOf(name);
@@ -340,6 +358,20 @@ export class Buffer extends Resource {
   readback(size = 0, offset = 0) {
     return this.handle.readback(size, offset);
   }
+  /**
+   * A range view of the buffer: `{offset, size, stride, format}` (all optional; `size` 0 is to
+   * the end, `stride` and `format` 0 the buffer's), bound like a buffer as CBV, SRV or UAV.
+   * `offset` is a multiple of `device.minBufferViewOffsetAlignment` (256) and of the element
+   * size. The view keeps the buffer alive; it cannot be copied, uploaded to or read back, and a
+   * view of a view throws.
+   */
+  view(options = {}) {
+    const view = Object.create(Object.getPrototypeOf(this));
+    view.device = this.device;
+    view.handle = this.handle.bufferView(Float64Array.of(options.offset ?? 0, options.size ?? 0, options.stride ?? 0, options.format ?? 0));
+    view.parent = this;
+    return view;
+  }
   /** Resolves to tightly packed rows read from a buffer laid out with `pitch` bytes per row. */
   async readback2d(pitch, width, height, bytesPerPixel) {
     const row = width * bytesPerPixel;
@@ -437,7 +469,12 @@ export class Compute {
   setLabel(label) {
     this.handle.setLabel(label);
   }
-  /** `new Compute(shader, {cbv, srv, uav, samplers, push_size, bindless, max_bindless, device})`. */
+  /**
+   * `new Compute(shader, {cbv, srv, uav, samplers, push_size, bindless, max_bindless, dynamic_cbv, device})`.
+   * `dynamic_cbv` (or `dynamicCbv`): window sizes in bytes of dynamic constant buffers, CBV slots
+   * `0..dynamic_cbv.length`, read at the offsets `CommandList.setDynamicOffsets` sets (one-shot
+   * dispatches read offset 0).
+   */
   constructor(shader, options = {}) {
     this.device = options.device || getCurrentDevice();
     const bindings = new native.Bindings();
@@ -447,7 +484,7 @@ export class Compute {
     for (const s of opt(options, 'samplers', [])) bindings.sampler(s.handle);
     const bindless = opt(options, 'bindless', false) ? opt(options, 'max_bindless', 64) : 0;
     try {
-      this.handle = this.device.handle.createCompute(shader.handle, bindings, opt(options, 'push_size', 0), bindless);
+      this.handle = this.device.handle.createCompute(shader.handle, bindings, opt(options, 'push_size', 0), bindless, dynamicCbv(options));
     } finally {
       bindings.free();
     }
@@ -539,6 +576,7 @@ export class Rasterizer {
         opt(options, 'push_size', 0),
         !!opt(options, 'wireframe', false),
         !!opt(options, 'ccw', false),
+        dynamicCbv(options),
       );
     } finally {
       bindings.free();
@@ -678,6 +716,16 @@ export class CommandList {
   }
   endRender() {
     this.handle.endRender();
+  }
+  /**
+   * The byte offsets (multiples of 256, at most 8) of the dynamic constant buffers of the
+   * following operations, one per `dynamicCbv` slot of their pipelines, until the next call.
+   * Inside a render pass each draw keeps the offsets set when it is recorded. There are no heap
+   * access declarations (`heap_accesses` in Python) here: WebGPU has no descriptor heaps or
+   * bindless pipelines.
+   */
+  setDynamicOffsets(offsets) {
+    this.handle.setDynamicOffsets(Uint32Array.from(offsets));
   }
   /** Viewport in pixels (default depth range 0 to 1) of the open pass. */
   setViewport(x, y, width, height, minDepth = 0, maxDepth = 1) {

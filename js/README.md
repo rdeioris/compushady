@@ -79,6 +79,18 @@ level and as `compushady.formats` (`getPixelSize(format)` included).
 - A render pass depth target takes `stencil: 'load' | 'dont-care' | 0..255` (default
   `'dont-care'`).
 
+## Buffer views and dynamic constant buffers
+
+- `buffer.view({ offset, size, stride, format })` binds a range of a buffer (as CBV, SRV or UAV)
+  with its own stride or format; `offset` is a multiple of `device.minBufferViewOffsetAlignment`
+  (256 on WebGPU). Views keep their buffer alive and cannot be copied or read back.
+- `new Compute(shader, { cbv, dynamicCbv: [16] })` (and `Rasterizer`) makes CBV slots
+  `0..dynamicCbv.length` dynamic: `list.setDynamicOffsets([offset, ...])` (multiples of
+  `DYNAMIC_OFFSET_ALIGNMENT`, 256) picks the window each following dispatch or draw reads;
+  one-shot calls read offset 0.
+- There are no heap access declarations (Python's `heap_accesses`): WebGPU has no descriptor
+  heaps or bindless pipelines.
+
 `formats.js` (and `formats.d.ts`) are generated from the Python `formats.py` by
 `node gen-formats.mjs`.
 

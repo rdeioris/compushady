@@ -1,4 +1,5 @@
 import collections
+import enum
 import functools
 import importlib
 from . import config
@@ -77,6 +78,19 @@ LOAD, DONT_CARE = "load", "dont_care"
 INDEX_U16, INDEX_U32 = 0, 1
 DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
 DISPATCH_RAYS_ARGS_SIZE = 12
+# Dynamic constant buffers: at most MAX_DYNAMIC_CBV per pipeline (``dynamic_cbv``), their offsets
+# (``CommandList.set_dynamic_offsets``) multiples of DYNAMIC_OFFSET_ALIGNMENT.
+MAX_DYNAMIC_CBV = 8
+DYNAMIC_OFFSET_ALIGNMENT = 256
+
+
+class HeapAccess(enum.IntEnum):
+    """How an operation reaches a resource through a descriptor heap or bindless slots
+    (``CommandList.heap_accesses``)."""
+
+    READ = 0
+    WRITE = 1
+    READ_WRITE = 2
 
 
 class UnknownBackend(Exception):
@@ -463,6 +477,21 @@ class Buffer(Resource):
         pitch, width, height, bytes_per_pixel = _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane)
         return self.handle.readback2d(pitch, width, height, bytes_per_pixel)
 
+    def view(self, offset=0, size=0, stride=0, format=0):
+        """A range view of the buffer: ``size`` bytes (0: to the end) at ``offset``, with its own
+        ``stride`` (structured) or ``format`` (typed; 0: the buffer's), bound like a buffer as
+        CBV, SRV or UAV, by name and in a ``DescriptorHeap``. ``offset`` is a multiple of
+        ``device.min_buffer_view_offset_alignment`` and of the element size, and of 256 to be
+        bound as a CBV. The view keeps the buffer alive and is tracked as the whole buffer; it
+        cannot be copied, read back, uploaded to, or used for indirect arguments or index
+        buffers, and a view of a view is an error (ValueError)."""
+        view = self.__class__.__new__(self.__class__)
+        view.device = self.device
+        view.heap = None
+        view.handle = self.handle.buffer_view(offset, size, stride, format)
+        view._parent = self
+        return view
+
 
 class Texture1D(Resource):
     def __init__(
@@ -847,10 +876,14 @@ class Compute(_NamedBind):
         device=None,
         bindings=None,
         heap=None,
+        dynamic_cbv=None,
     ):
         """``bindings``: resources and samplers by name ({"name": resource}), instead of
         ``cbv``/``srv``/``uav``/``samplers`` by slot. ``heap``: a ``DescriptorHeap`` the shader
-        reads every resource from (then no slots, names or bindless)."""
+        reads every resource from (then no slots, names or bindless). ``dynamic_cbv``: window
+        sizes in bytes (multiples of 16) of dynamic constant buffers, CBV slots
+        ``0..len(dynamic_cbv)``, read at the offsets ``CommandList.set_dynamic_offsets`` sets
+        (``device.has_dynamic_constant_buffers``; not with ``heap``)."""
         cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         self.handle = self.device.create_compute(
@@ -862,10 +895,19 @@ class Compute(_NamedBind):
             push_size=push_size,
             bindless=max_bindless if bindless else 0,
             heap=heap.handle if heap is not None else None,
+            dynamic_cbv=list(dynamic_cbv or []),
         )
 
-    def dispatch(self, x, y, z, push=None):
-        self.handle.dispatch(x, y, z, push if push else b"")
+    def dispatch(self, x, y, z, push=None, dynamic_offsets=None):
+        """Dispatch ``x * y * z`` thread groups and wait. ``dynamic_offsets``: the byte offsets
+        of the dynamic constant buffers (one per ``dynamic_cbv`` slot; None: all 0)."""
+        if dynamic_offsets is None:
+            self.handle.dispatch(x, y, z, push if push else b"")
+            return
+        command_list = self.device.create_command_list()
+        command_list.set_dynamic_offsets(list(dynamic_offsets))
+        command_list.dispatch(self.handle, x, y, z, push if push else b"")
+        self.device.submit(command_list).wait()
 
     def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
         self.handle.dispatch_indirect(
@@ -1053,6 +1095,7 @@ class Rasterizer(_NamedBind):
         depth=None,
         cull=CULL_BACK,
         topology=TOPOLOGY_TRIANGLE_LIST,
+        dynamic_cbv=None,
     ):
         if ms and vs:
             raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
@@ -1093,6 +1136,7 @@ class Rasterizer(_NamedBind):
             ccw=ccw,
             bindless=max_bindless if bindless else 0,
             heap=heap.handle if heap is not None else None,
+            dynamic_cbv=list(dynamic_cbv or []),
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
@@ -1416,6 +1460,7 @@ class RayTracer(_NamedBind):
         device=None,
         bindings=None,
         heap=None,
+        dynamic_cbv=None,
     ):
         cbv, srv, uav, samplers, self._names = _resolve_bindings([shader], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
@@ -1440,6 +1485,7 @@ class RayTracer(_NamedBind):
             samplers=[sampler.handle for sampler in samplers],
             push_size=push_size,
             heap=heap.handle if heap is not None else None,
+            dynamic_cbv=list(dynamic_cbv or []),
         )
 
     def dispatch_rays(self, x, y, z, push=None):
@@ -1673,6 +1719,33 @@ class CommandList:
     def barrier(self, *resources):
         """Make the next use of each resource wait for everything recorded before it."""
         self.handle.barrier([r.handle for r in resources])
+
+    def heap_accesses(self, uses):
+        """Declare what the next operation on a heap or bindless pipeline reaches through the
+        heap or its bindless slots: ``uses`` is a list of ``(resource, HeapAccess)``. The
+        operation is then tracked like one with slot bindings instead of being fenced. An empty
+        list declares that it reaches nothing beyond its slots. Operations on other pipelines
+        leave the declaration for the next heap or bindless one; inside a render pass it applies
+        to the next draw. ValueError for an acceleration structure declared written."""
+        self.handle.heap_accesses([(r.handle, HeapAccess(a)) for r, a in uses])
+
+    def set_heap_accesses(self, uses):
+        """Declare what every following heap or bindless operation reaches through the heap
+        (added to a ``heap_accesses`` one), until replaced or ``clear_heap_accesses``."""
+        self.handle.set_heap_accesses([(r.handle, HeapAccess(a)) for r, a in uses])
+
+    def clear_heap_accesses(self):
+        """Drop the ``set_heap_accesses`` declaration."""
+        self.handle.clear_heap_accesses()
+
+    def set_dynamic_offsets(self, offsets):
+        """The byte offsets of the dynamic constant buffers (``dynamic_cbv``) for the following
+        operations, one per dynamic slot of their pipelines, until the next call: at most
+        MAX_DYNAMIC_CBV, each a multiple of DYNAMIC_OFFSET_ALIGNMENT. An operation on a pipeline
+        with ``n`` dynamic constant buffers needs ``n`` offsets set, each keeping the window in
+        the buffer bound there (ValueError otherwise); inside a render pass each draw keeps the
+        offsets set when it is recorded."""
+        self.handle.set_dynamic_offsets(list(offsets))
 
     def begin_render(self, color=[], depth=None):
         """Open a render pass: the draws until ``end_render`` go to its targets. ``color`` is a

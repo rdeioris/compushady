@@ -944,6 +944,67 @@ test('queues: compute writes, main reads (aliased on WebGPU)', async () => {
   assertEqual(u32(await rb.readback(4)), [n + 3]);
 });
 
+test('dynamic offsets', async () => {
+  const device = cs.getCurrentDevice();
+  assert(device.hasDynamicConstantBuffers, 'dynamic constant buffers');
+  const shader = cs.wgsl.compile(`
+struct Record { value: u32 }
+@group(0) @binding(0) var<uniform> record: Record;
+@group(0) @binding(1) var<storage, read_write> output: array<u32>;
+@compute @workgroup_size(1)
+fn main() { output[0] += record.value; }`);
+  const records = new Uint32Array(256);
+  for (let i = 0; i < 4; i++) records[i * 64] = 100 + i;
+  const up = new cs.Buffer(1024, cs.HEAP_UPLOAD);
+  up.upload(records);
+  const cb = new cs.Buffer(1024);
+  up.copyTo(cb);
+  const output = new cs.Buffer(4, { stride: 4 });
+  const compute = new cs.Compute(shader, { cbv: [cb], uav: [output], dynamicCbv: [16] });
+  const list = new cs.CommandList();
+  for (const i of [1, 3]) {
+    list.setDynamicOffsets([i * cs.DYNAMIC_OFFSET_ALIGNMENT]);
+    list.dispatch(compute, 1, 1, 1);
+  }
+  await assertRejects(() => list.setDynamicOffsets([100]), /multiple of 256|256/);
+  await list.submit();
+  compute.dispatch(1, 1, 1); // one-shot: offset 0
+  const rb = new cs.Buffer(4, cs.HEAP_READBACK);
+  output.copyTo(rb);
+  assertEqual(u32(await rb.readback()), [101 + 103 + 100]);
+  const none = new cs.CommandList();
+  await assertRejects(() => none.dispatch(compute, 1, 1, 1), /offset/);
+});
+
+test('buffer view offset', async () => {
+  const device = cs.getCurrentDevice();
+  const offset = device.minBufferViewOffsetAlignment;
+  assert(offset >= 16 && (offset & (offset - 1)) === 0, `alignment ${offset}`);
+  const shader = cs.wgsl.compile(`
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { data[id.x] = id.x + arrayLength(&data) * 100u; }`);
+  const words = (offset + 256) / 4;
+  const up = new cs.Buffer(words * 4, cs.HEAP_UPLOAD);
+  up.upload(new Uint32Array(words).fill(0xdeadbeef));
+  const b = new cs.Buffer(words * 4, { stride: 4 });
+  up.copyTo(b);
+  const view = b.view({ offset, size: 64 });
+  assert(view.size === 64, `view size ${view.size}`);
+  new cs.Compute(shader, { uav: [view] }).dispatch(1, 1, 1);
+  const rb = new cs.Buffer(words * 4, cs.HEAP_READBACK);
+  b.copyTo(rb);
+  const got = u32(await rb.readback());
+  const first = offset / 4;
+  for (let i = 0; i < words; i++) {
+    const want = i >= first && i < first + 16 ? 1600 + i - first : 0xdeadbeef;
+    assert(got[i] === want, `word ${i}: expected ${want}, got ${got[i]}`);
+  }
+  await assertRejects(() => view.view({ size: 16 }), /view of a view/);
+  await assertRejects(() => b.view({ offset: 4, size: 16 }), /offset|align/);
+  await assertRejects(() => view.copyTo(rb), /view/);
+});
+
 export async function run(log) {
   const started = performance.now();
   await cs.init();

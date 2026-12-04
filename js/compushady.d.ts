@@ -23,6 +23,10 @@ export declare const PLANE_STENCIL: 2;
 export declare const PLANE_Y: 3;
 export declare const PLANE_UV: 4;
 export type Plane = 0 | 1 | 2 | 3 | 4;
+/** At most this many dynamic constant buffers per pipeline (`dynamicCbv`). */
+export declare const MAX_DYNAMIC_CBV: 8;
+/** Dynamic offsets (`CommandList.setDynamicOffsets`) are multiples of this. */
+export declare const DYNAMIC_OFFSET_ALIGNMENT: 256;
 
 export interface FormatCaps {
   sampled: boolean;
@@ -132,6 +136,10 @@ export declare class Device {
   readonly hasCopyTimestamps: boolean;
   /** Whether reusable command lists work on this device. */
   readonly hasReusableLists: boolean;
+  /** Pipelines take `dynamicCbv` (true on WebGPU). */
+  readonly hasDynamicConstantBuffers: boolean;
+  /** What every buffer view offset (`Buffer.view`) is a multiple of (256 on WebGPU). */
+  readonly minBufferViewOffsetAlignment: number;
   /** `count` timestamp slots for `CommandList.writeTimestamp`; throws Unsupported without `hasTimestamps` (browsers have none inside encoders). */
   createTimestamps(count: number): Timestamps;
   /** Nanoseconds per tick of resolved timestamps (0 without timestamps). */
@@ -205,6 +213,17 @@ export interface BufferOptions {
   device?: Device;
 }
 
+/** A range of a buffer (`Buffer.view`); zero means the buffer's (`size`: to the end). */
+export interface BufferViewOptions {
+  /** Byte offset: a multiple of `device.minBufferViewOffsetAlignment` and of the element size. */
+  offset?: number;
+  size?: number;
+  /** Element size of a structured view. */
+  stride?: number;
+  /** Texel format of a typed view. */
+  format?: number;
+}
+
 export declare class Buffer extends Resource {
   constructor(size: number, heapType?: HeapType, stride?: number, format?: number, device?: Device);
   constructor(size: number, options: BufferOptions);
@@ -214,6 +233,9 @@ export declare class Buffer extends Resource {
   /** `size` bytes at `offset` (0 = up to the end) of an upload or readback buffer. */
   readback(size?: number, offset?: number): Promise<Uint8Array>;
   readback2d(pitch: number, width: number, height: number, bytesPerPixel: number): Promise<Uint8Array>;
+  /** A range view to bind as CBV, SRV or UAV; it keeps the buffer alive and cannot be copied,
+   * uploaded to or read back. */
+  view(options?: BufferViewOptions): this;
 }
 
 export interface TextureOptions {
@@ -298,6 +320,10 @@ export interface ComputeOptions {
   pushSize?: number;
   bindless?: boolean;
   max_bindless?: number;
+  /** Window sizes in bytes of dynamic constant buffers, CBV slots `0..length` (offsets from
+   * `CommandList.setDynamicOffsets`; one-shot calls read offset 0). */
+  dynamic_cbv?: number[];
+  dynamicCbv?: number[];
   device?: Device;
 }
 
@@ -392,6 +418,10 @@ export declare class CommandList {
   /** Open a render pass on up to 8 colour targets and an optional depth target (all of one size). */
   beginRender(desc: RenderPassDesc): void;
   endRender(): void;
+  /** Byte offsets (multiples of 256, at most 8) of the dynamic constant buffers of the following
+   * operations, one per `dynamicCbv` slot, until the next call. (There are no heap access
+   * declarations: WebGPU has no descriptor heaps or bindless pipelines.) */
+  setDynamicOffsets(offsets: ArrayLike<number>): void;
   /** Viewport in pixels of the open pass (depth range default 0 to 1). */
   setViewport(x: number, y: number, width: number, height: number, minDepth?: number, maxDepth?: number): void;
   setScissor(x: number, y: number, width: number, height: number): void;
