@@ -71,9 +71,12 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 /// ([`heap_accesses`](Self::heap_accesses) for the next one, [`set_heap_accesses`](Self::set_heap_accesses)
 /// for all of them until [`clear_heap_accesses`](Self::clear_heap_accesses)): then its declared
 /// resources, with its slot bindings, are tracked like any other operation's, and it gets only
-/// the barriers they need. The declaration is a promise: a resource the operation reaches
-/// through the heap without declaring it is the caller's responsibility (debug validation
-/// reports the race). Declarations of draws inside a render pass take effect at the pass's
+/// the barriers they need, without splitting the list (D3D12) or waiting for every other queue.
+/// The declaration is a promise: a resource the operation reaches through the heap without
+/// declaring it is the caller's responsibility, and debug validation does not catch the race
+/// (Vulkan synchronization validation does not track accesses through partially bound or
+/// update-after-bind descriptors, and D3D12 GPU-based validation reported nothing for a
+/// missing declaration either). Declarations of draws inside a render pass take effect at the pass's
 /// start, with its other barriers.
 pub struct CommandList {
     device: Device,

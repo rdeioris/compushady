@@ -912,8 +912,7 @@ impl Resource {
 
     /// A range view of this buffer (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md
     /// §5): a CBV, SRV or UAV of `desc.size` bytes at `desc.offset`, with its own stride or
-    /// format, bound like a buffer in slots, by name and in a
-    /// [`DescriptorHeap`](crate::DescriptorHeap). It keeps the buffer alive, is tracked as the
+    /// format, bound like a buffer in slots, by name and in a [`DescriptorHeap`]. It keeps the buffer alive, is tracked as the
     /// whole buffer, and cannot be copied, mapped, used as indirect arguments, an index buffer
     /// or acceleration-structure input (give the buffer and an offset there). A view of a view,
     /// of a texture or of an acceleration structure is `Error::Value`; see [`BufferViewDesc`]

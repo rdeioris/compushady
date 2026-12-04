@@ -321,6 +321,29 @@ For which you specify the format parameter:
 typed_buffer = Buffer(size=32, format=compushady.formats.R32G32B32A32_FLOAT)
 ```
 
+`buffer.view(offset=0, size=0, stride=0, format=0)` makes a view of a range of a buffer, with its
+own stride (structured) or format (typed); `size=0` goes to the end, and stride and format 0 keep
+the buffer's. A view binds anywhere a buffer does (`cbv`, `srv`, `uav`, `bindings` and a
+`DescriptorHeap`), and `GetDimensions` in the shader reports the view's size:
+
+```py
+meshes = Buffer(1024 * 1024, stride=16)
+# 1024 elements at byte 65536, as a StructuredBuffer of 16-byte elements
+mesh = meshes.view(offset=65536, size=16384)
+compute = Compute(shader, srv=[mesh], uav=[target])
+```
+
+* `offset` is a multiple of `device.min_buffer_view_offset_alignment` (16 on D3D12; 16 to 256 on
+  Vulkan, 64 on an RTX 3070; 256 on Metal and wgpu) and of what the view needs: 16 for raw
+  (`ByteAddressBuffer`) views, the stride, or the texel size. `size` is whole elements (4 bytes
+  for raw views).
+* Bound as a CBV, a view starts at a multiple of 256 and shows at most the device's constant
+  buffer range (64 KiB on D3D12).
+* A view keeps its buffer alive and is tracked as the whole buffer: two views of one buffer
+  written in one command list are still ordered by a barrier.
+* Views cannot be copied, uploaded to, read back, or used as indirect arguments or index
+  buffers (`ValueError`): use the buffer and an offset. A view of a view is a `ValueError`.
+
 ### compushady.Texture2D
 
 A Texture2D object is a two-dimensional (width and height) texture living in GPU memory. You can
@@ -526,6 +549,8 @@ Other Compute features:
   right after the last CBV, `b<number of cbvs>`.
 * `bind_cbv(index, resource)`, `bind_srv(...)`, `bind_uav(...)`: swap a resource without
   recreating the pipeline
+* `dynamic_cbv=[size, ...]` and `dispatch(x, y, z, dynamic_offsets=[...])`: dynamic constant
+  buffers, see [Dynamic constant buffers](#dynamic-constant-buffers)
 
 Note: on Vulkan any shader compiler that generates SPIR-V works with compushady. You can even
 precompile your shaders, store the SPIR-V blobs in files, and pass the bytes to `Compute`.
@@ -887,8 +912,50 @@ the push constants are at `b0`.
 * `heap.remove(index)` keeps the slot reserved until the GPU work already submitted has
   completed.
 * `set_srv`/`set_uav`/`set_cbv`/`set_sampler` overwrite an index in place.
+* Descriptor heaps need D3D12 or Vulkan (not MoltenVK). Metal has bindless slots only.
 
 See [examples/bindless_heap.py](https://github.com/rdeioris/compushady/blob/main/examples/bindless_heap.py).
+
+**Declaring heap accesses.** compushady can't see which resources a shader reaches through a heap
+or bindless slots, so in a `CommandList` every operation on such a pipeline gets a full barrier
+before it and leaves every resource's state unknown after it. On D3D12 that also splits the list
+into several submissions, and with [compute and copy queues](#compute-and-copy-queues) the list
+waits for everything on the other queues. A declaration lists what the operation reaches
+through the heap; the operation is then tracked like one binding those resources in slots, and
+gets only the barriers they need:
+
+```py
+from compushady import CommandList, HeapAccess
+
+commands = CommandList()
+# every following heap or bindless operation reads albedo and writes gbuffer
+commands.set_heap_accesses([(albedo, HeapAccess.READ), (gbuffer, HeapAccess.WRITE)])
+commands.dispatch(shade, 64, 64, 1, push=indices)
+# only the next heap or bindless operation (added to the one above)
+commands.heap_accesses([(output, HeapAccess.WRITE)])
+commands.dispatch(blur, 64, 64, 1, push=indices)
+commands.clear_heap_accesses()
+commands.submit().wait()
+```
+
+* `heap_accesses` applies to the next operation on a heap or bindless pipeline (others leave it
+  in place), `set_heap_accesses` to all of them until replaced or `clear_heap_accesses`.
+  `heap_accesses([])` declares that the operation reaches nothing beyond its slots.
+* `HeapAccess.READ` is a shader read (a TLAS also reads its BLASes); `WRITE` and `READ_WRITE` are
+  storage writes. An acceleration structure declared written is a `ValueError`.
+* In a render pass, the declarations of its draws take effect at the pass start.
+* Recorded (reusable) lists repeat their declarations at every submission.
+* **The declaration is a promise.** A resource reached through the heap without being declared
+  is a data race, and the validation layers don't report it: Vulkan synchronization validation
+  doesn't track accesses through heap entries and bindless slots, and D3D12 GPU-based validation
+  reported nothing for a missing declaration either. Only wrong results show it.
+
+**Acceleration structures in the heap.** Where `device.has_heap_acceleration_structures` is
+True, `heap.add_srv(tlas)` puts a TLAS in the heap (and a bindless pipeline takes one in its SRV
+slots), for ray queries with `RaytracingAccelerationStructure scene = ResourceDescriptorHeap[i]`.
+It is True on D3D12 with ray tracing and on Vulkan where the driver allows acceleration
+structures among its mutable descriptors (NVIDIA yes, RADV no), and False on Metal and wgpu.
+Elsewhere `add_srv(tlas)` raises `NotImplementedError`.
 
 ### Asynchronous work: Fence and asyncio
 
@@ -932,6 +999,38 @@ Lists also record `dispatch_indirect`, `draw`, `draw_indirect`, `dispatch_mesh`,
 [Render passes](#render-passes)). Rust (`Device::create_command_list`), C
 (`compushady_device_create_command_list`, `compushady_command_list_*` and
 `compushady_device_submit`) and JavaScript (`CommandList`) have the same feature.
+
+### Dynamic constant buffers
+
+Per-dispatch or per-draw constants bigger than push constants can live in one buffer, with each
+operation reading its own window of it. `dynamic_cbv` (on `Compute`, `Rasterizer` and
+`RayTracer`) gives the window size in bytes of CBV slots `0..len(dynamic_cbv)`, and
+`CommandList.set_dynamic_offsets` picks where each window starts for the following operations:
+
+```py
+records = Buffer(4096)  # 16 records of 256 bytes; the shader's cbuffer at b0 is 16 bytes
+compute = Compute(shader, cbv=[records], uav=[target], dynamic_cbv=[16])
+commands = CommandList()
+for i in range(16):
+    commands.set_dynamic_offsets([i * 256])
+    commands.dispatch(compute, 1, 1, 1)
+commands.submit().wait()
+
+compute.dispatch(1, 1, 1, dynamic_offsets=[512])  # one-shot, waits
+```
+
+* At most `MAX_DYNAMIC_CBV` (8) dynamic slots, each window a non-zero multiple of 16 bytes. The
+  slots must be bound when the pipeline is created, to buffers (or buffer views) of at least
+  the window.
+* Offsets are multiples of `DYNAMIC_OFFSET_ALIGNMENT` (256) and stay set until the next call. An
+  operation on a pipeline with `n` dynamic slots needs exactly `n` offsets, each keeping its
+  window inside the buffer bound there (`ValueError` otherwise). Inside a render pass each draw
+  keeps the offsets set when it is recorded; recorded lists repeat them at every submission.
+* `Compute.dispatch(..., dynamic_offsets=...)` records, submits and waits for a list of its own.
+  The other one-shot calls (`dispatch` without it, `draw`, the `_submit` and `_async` variants)
+  read offset 0.
+* Not with `heap=` (`NotImplementedError`). `device.has_dynamic_constant_buffers` is True on
+  every backend.
 
 ### Reusable command lists
 
@@ -1053,8 +1152,8 @@ device.wait_idle()                 # every queue
   kind.
 * **Waits:** a read waits for the last write on another queue; a write waits for the last write
   and every reader; two queues reading one resource don't wait for each other. Lists that reach
-  resources compushady can't see (heap and bindless pipelines, builds from `TlasInstances` on
-  D3D12 and Vulkan) wait for everything on the other queues. `Queue.wait(fence)` orders what
+  resources compushady can't see (heap and bindless operations without a declaration, see
+  [Bindless](#bindless); builds from `TlasInstances` on D3D12 and Vulkan) wait for everything on the other queues. `Queue.wait(fence)` orders what
   compushady can't see, such as data written through a mapped buffer.
 * **Fences** cover the work submitted before them **on their queue**. `Device.wait_idle()` waits
   for every queue. Destroying an object waits for every queue that may still use it.
@@ -1348,6 +1447,13 @@ match device.submit(list)?.wait() {
 back as `Error::Backend` now come back as `DeviceLost`. `BackendOptions` has a new `breadcrumbs`
 field, so full literals such as `BackendOptions { debug: true }` need `..Default::default()`.
 
+Heap access declarations (`CommandList::heap_accesses`), dynamic constant buffers
+(`dynamic_cbv`, `CommandList::set_dynamic_offsets`), buffer views (`Resource::buffer_view`) and
+acceleration structures in descriptor heaps are described in the
+[Rust crate's README](https://github.com/rdeioris/compushady/blob/main/crates/compushady/README.md#bindless-resources),
+with the C functions. `Capabilities`, `Limits`, `ComputeDesc`, `RasterizerDesc` and
+`RayTracerDesc` gained fields for them: full struct literals need `..Default::default()`.
+
 Cargo features select the backends (`vulkan`, `d3d12`, `metal`, `wgpu`, `kms`) and the shader
 compilers (`dxc`, `naga`, `spirv-cross`). All of them are on by default, as is `dxc-download`. Swapchains take any
 `raw-window-handle` window: winit (`cargo run -p compushady --example red_screen`), glfw or SDL3
@@ -1427,7 +1533,7 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
   RTX 3070 addresses (a view of 2^32 bytes loses its last word). Its typed limit is
   `D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`.
 * A buffer bigger than the CBV limit binds as a CBV of its first bytes: an HLSL `cbuffer` holds
-  at most 64 KiB.
+  at most 64 KiB. A buffer view bound as a CBV past the limit is a `ValueError`.
 * **Behaviour change on D3D12.** Earlier releases bound typed views of more than 2^27 texels
   (512 MiB of `R32_UINT`, 2 GiB of `R32G32B32A32_FLOAT`) without complaint, and the driver
   dropped or wrapped the accesses past the limit. They are now refused with `ValueError`
@@ -1435,9 +1541,10 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
   2^32 - 1 bytes), or split it over several buffers.
 * A typed buffer past the texel limit can still be created (Vulkan and Metal then give it no
   texel view), copied and bound as a CBV.
-* Bind smaller buffers to address more: views always start at offset 0 of their buffer. In Rust,
-  `Device::limits()` has the three limits (`max_structured_buffer_range`,
-  `max_texel_buffer_elements`, `max_constant_buffer_range`).
+* Bind [buffer views](#compushadybuffer) (`buffer.view(offset=..., size=...)`) to address more:
+  each view is checked with its own size, so a buffer past the limits binds through views of the
+  ranges a shader needs. In Rust, `Device::limits()` has the three limits
+  (`max_structured_buffer_range`, `max_texel_buffer_elements`, `max_constant_buffer_range`).
 
 ### wgpu / WebGPU limits
 
@@ -1482,6 +1589,12 @@ on local machines) and the third party libraries.
 ## Known issues
 
 * Vulkan on macOS (MoltenVK) has no bindless and no ray tracing: use the metal backend.
+* Metal has no `DescriptorHeap` (bindless slots only). On Metal, `GetDimensions` of a buffer read
+  through `ResourceDescriptorHeap` is not supported, and a compute shader that calls
+  `GetDimensions` on slot buffers can use at most 28 buffers (push constants included): the
+  sizes are bound at buffer index 28. Before this release `GetDimensions` of slot buffers
+  returned 0 on Metal. MSL of compute shaders reading `ResourceDescriptorHeap`, translated by
+  an earlier release, must be translated again (their buffer and texture indices changed).
 * Metal has no sparse resources and no GPU-side draw counts.
 * Ray tracing on Metal is emulated with inline ray queries: a closest hit shader can trace rays
   with a different payload type (for example shadow rays), but cannot recurse with its own.

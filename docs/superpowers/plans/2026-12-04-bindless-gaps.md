@@ -538,8 +538,8 @@ There is no product change unless issues appear.
 
 ## Task 13: Docs and spec errata
 
-- [ ] Append "Errata (2026-12-04)" to the spec with the table below and the resolutions of Q1-Q6.
-- [ ] Update the README and the docs pages on bindless, heaps and buffers.
+- [x] Append "Errata (2026-12-04)" to the spec with the table below and the resolutions of Q1-Q6.
+- [x] Update the README and the docs pages on bindless, heaps and buffers.
 - [ ] Final full run on all machines and backends against the baseline.
 
 ---

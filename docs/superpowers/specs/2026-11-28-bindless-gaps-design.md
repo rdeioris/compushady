@@ -204,3 +204,48 @@ These run on Windows (D3D12, Vulkan), Linux (Vulkan) and Mac (Metal; MoltenVK la
   - D3D12 enhanced barriers;
   - descriptor heaps on MoltenVK;
   - automatic declaration from shader reflection of heap indices, which are dynamic and can't be known.
+
+## Errata (2026-12-04)
+
+Built on branch `bindless-gaps`. The full list of differences, with code locations, is in the plan's "Errata against the spec" table (`docs/superpowers/plans/2026-12-04-bindless-gaps.md`, E1–E46, E-M1–E-M6, E-W1–E-W3, E-F1–E-F4). This is what a reader of this spec needs.
+
+### Resolutions of the plan's questions
+
+| | Question | Resolution |
+|---|---|---|
+| Q1 | How is the dynamic CBV window size known? (§4.1 says from reflection) | Given explicitly: `dynamic_cbv: &[u32]` on `ComputeDesc`, `RasterizerDesc` (vertex and mesh) and `RayTracerDesc`, the window size in bytes of CBV slots `0..len`. Each a non-zero multiple of 16, at most `max_constant_buffer_range`; at most 8 (`MAX_DYNAMIC_CBV`). The slots must be bound at creation to buffers of at least the window. |
+| Q2 | Dynamic CBVs on heap and bindless pipelines | Allowed on bindless-slot pipelines, refused on `DescriptorHeap` pipelines with `Error::Unsupported("dynamic constant buffers on heap pipelines")`. |
+| Q3 | Buffer view offset alignment | `Limits::min_buffer_view_offset_alignment` on top of the per-kind rules: D3D12 16; Vulkan max(16, `min{Storage,Uniform,Texel}BufferOffsetAlignment`) (64 on an RTX 3070, 16 on RADV); Metal 256; wgpu 256. |
+| Q4 | Metal: TLAS in bindless, declared residency | `heap_acceleration_structures` is false on Metal. §3.2 is dropped: Metal has no `DescriptorHeap`, every bindless slot resource is known and stays resident; declarations on Metal only stop the fencing. |
+| Q5 | C ABI | New size-prefixed functions: `compushady_device_create_compute2`, `_create_raytracer2`, `_create_rasterizer3`, `_create_mesh_rasterizer2`. The old functions are unchanged. |
+| Q6 | Lifetime of offsets and declarations | Both apply to the operations recorded after the call. `heap_accesses` is consumed by the next heap or bindless operation; `set_heap_accesses` lasts until replaced or `clear_heap_accesses`. `set_dynamic_offsets` lasts until the next call; an operation on a pipeline with `n` dynamic CBVs needs exactly `n` offsets set (`Error::Value`), except in one-shot calls, which read offset 0. A draw in a render pass keeps the offsets set when it is recorded. |
+
+### Where the build differs from this spec
+
+| § | Spec says | Built |
+|---|---|---|
+| 3.1 | Without a declaration, a full barrier and *unknown* | Also: the D3D12 list splits into `ExecuteCommandLists` segments, and with async queues the list waits for every other queue. A declared operation does neither (no full barrier, no split, no unknown state). |
+| 3.1 | Declarations of draws are per draw | A render pass's barriers all come before it: declarations made between draws of one pass take effect at the pass start. The pass is fenced only if one of its heap or bindless draws is undeclared. |
+| 3.1 | `heap_accesses` applies to the next heap or bindless operation | As written; operations on other pipelines, copies and builds leave it in place. An empty list (`heap_accesses(&[])`) is a declaration: nothing beyond the slots. `set_heap_accesses(&[])` likewise, until cleared. |
+| 3.1 | A TLAS `Read` is `AccelRead` | Also the BLASes of its last build, as for a TLAS in a slot. Any acceleration structure declared `Write` or `ReadWrite` is `Error::Value`. A texture view declares only its own subresources; a buffer view declares its whole buffer. |
+| 3.1 | "In debug mode, Vulkan synchronization validation and D3D12 GPU-based validation report it" | They don't. Vulkan synchronization validation does not track accesses through partially bound or update-after-bind descriptors (every heap entry and bindless slot), and D3D12 GPU-based validation reported nothing for a dropped declaration in the tests. A missing declaration is a silent race; only results show it. |
+| 3.2 | Metal residency limited to declared resources | Dropped (Q4). |
+| 4.1 | `dynamic_cbv: u32`, size from reflection | `dynamic_cbv: &[u32]` with explicit sizes (Q1). Pipeline descs are `ComputeDesc`, `RasterizerDesc` (shared by vertex and mesh pipelines) and `RayTracerDesc`. |
+| 4.1 | Offsets stay until the next call "or pipeline change"; no offsets set means 0 | Offsets stay until the next `set_dynamic_offsets`, whatever the pipeline. Outside one-shot calls a count mismatch is `Error::Value` (Q6). `set_dynamic_offsets` checks count (≤ 8) and alignment (256); each operation checks `offset + window` against the size of what is bound at the slot then (a view's own size). |
+| 4.1 | Too many dynamic CBVs is `Error::Value` | Yes; a backend limit below 8 (Vulkan `maxDescriptorSetUniformBuffersDynamic`, wgpu `max_dynamic_uniform_buffers_per_pipeline_layout`) is `Error::Unsupported`. A device without the feature: `Capabilities::dynamic_constant_buffers` (true on all four backends). |
+| 4.1 | One-shot calls gain a `dynamic_offsets` argument | Only Python's waiting `Compute.dispatch(..., dynamic_offsets=)`. Rust and C one-shot calls read offset 0; for others, record a list. |
+| 4.2 | D3D12: root CBVs replace the table entries | Root CBVs, one per stage that reads the slot; the table keeps the descriptors so bindless indices don't move. The 64-DWORD root signature budget is checked for every pipeline (`Error::Unsupported`, was a `Backend` serialization error). |
+| 4.2 | Vulkan: `UNIFORM_BUFFER_DYNAMIC` | In a descriptor set of their own, set 1, on every pipeline (an update-after-bind bindless set can't hold them); compushady moves the shader's set-0 bindings there. A bindless pipeline also keeps them in set 0 as plain uniform buffers for `ResourceDescriptorHeap`, read at offset 0, as on D3D12. |
+| 4.2 | Metal: reserved buffer index per dynamic slot | The CBV keeps its index and is bound with `setBuffer:offset:atIndex:` at view offset + dynamic offset. |
+| 4.2 | wgpu: `has_dynamic_offset` | Yes, group 0, one offset per dynamic slot a stage reads; a dynamic slot the shader doesn't read as a uniform buffer is `Error::Value`. |
+| 5.1 | `Buffer::view(&self, desc) -> Result<Buffer>` | `Resource::buffer_view(&BufferViewDesc)` (`Buffer` is `Resource`); `view` stays texture-only. `BufferViewDesc { offset, size, stride, format: Option<Format> }`, `Default` = the whole buffer. |
+| 5.1 | Alignment table | Kept, plus `min_buffer_view_offset_alignment` (Q3). The CBV rule (offset % 256, size ≤ `max_constant_buffer_range`) is checked where a view is bound as a CBV, not at creation. Each view is checked against the view limits with its own size, so a buffer too big to bind whole binds through smaller views. |
+| 5.1 | Views can't be copied | Also refused (`Error::Value`): map, upload, readback, indirect arguments and counts, index buffers, BLAS inputs, the `write_tlas_transforms` source, the `resolve_timestamps` destination. |
+| 5.2 | Metal `GetDimensions` uses the existing buffer-size table | There was none, and `GetDimensions` of slot buffers returned 0 on Metal (and aborted under the debug layer). The table now exists, at buffer index 28; a classic compute shader that reads buffer sizes takes at most 28 buffers, push constants included. `GetDimensions` of a buffer read through `ResourceDescriptorHeap` is `Error::Unsupported` on Metal (SPIRV-Cross's C API lacks the option). |
+| 5.2 | Metal typed views: texture buffers | Yes, of the view's range. |
+| 5.2 | wgpu | `BufferBinding { offset, size }`; typed views (emulated) need no change to the emulation. |
+| 6 | Capability true on Metal with ray tracing | False on Metal (Q4) and wgpu. D3D12 with ray tracing. Vulkan per device, probed with `vkGetDescriptorSetLayoutSupport` (and `descriptorBindingAccelerationStructureUpdateAfterBind`): true on NVIDIA, false on RADV (Mesa 26), false on MoltenVK (no bindless). |
+| 7 | C: fields in the pipeline structs | New size-prefixed structs and functions (Q5). `compushady_buffer_view(resource, desc, &view)` returns the view through an out argument. Capability getters `compushady_device_has_dynamic_constant_buffers`, `_has_heap_acceleration_structures`, `compushady_device_min_buffer_view_offset_alignment`. |
+| 7 | JS mirrors Python | Without heap declarations (no bindless on WebGPU). |
+| — | Recordings not covered | Declarations and offsets are part of the recorded list: every submission of a `RecordedList` repeats them. |
+| — | (new) Metal heap compute shaders | Compute shaders reading `ResourceDescriptorHeap` on Metal now take the fixed per-class buffer and texture indices of graphics shaders (before, a CBV and a UAV of one slot number collided). MSL of such shaders translated before this change must be translated again. |

@@ -139,8 +139,9 @@ pub struct Capabilities {
     /// Acceleration structures (TLAS) in a [`DescriptorHeap`](crate::DescriptorHeap)
     /// (`add_srv`, read as `ResourceDescriptorHeap[i]`) and in bindless slots (spec
     /// docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §6). D3D12 with ray tracing;
-    /// Vulkan where the device takes them in its mutable descriptors; never on Metal or wgpu.
-    /// Where it is false, `add_srv` of an acceleration structure is `Error::Unsupported`.
+    /// Vulkan where the device takes them in its mutable descriptors (NVIDIA does, RADV in Mesa
+    /// 26 does not); never on Metal or wgpu. Where it is false, `add_srv` of an acceleration
+    /// structure is `Error::Unsupported`, and so is one in a Vulkan bindless pipeline.
     pub heap_acceleration_structures: bool,
 }
 
@@ -189,8 +190,11 @@ impl QueueKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum HeapAccess {
+    /// The operation only reads the resource (SRV, CBV, or a TLAS it traces).
     Read = 0,
+    /// The operation writes the resource (UAV). Tracked like `ReadWrite`, as a storage access.
     Write = 1,
+    /// The operation reads and writes the resource (UAV).
     ReadWrite = 2,
 }
 
