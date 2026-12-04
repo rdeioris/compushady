@@ -878,12 +878,25 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn scratch_size(&self, _mode: crate::BuildMode) -> u64 {
         0
     }
-    /// True for views ([`view`](Self::view)): they cannot be copied or tiled.
+    /// A range view of this buffer (`this` is this buffer, to keep it alive) to bind as a CBV,
+    /// SRV or UAV, in slots and in descriptor heaps (spec 2026-11-28-bindless-gaps §5). The core
+    /// validated `v` (range, alignments, view limits). Its `info` is `view::buffer_view_info`:
+    /// a buffer of the view's size, stride and format. The default refuses: `Error::Unsupported`.
+    fn buffer_view(&self, _this: &Arc<dyn ResourceImpl>, _v: &crate::view::ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported("buffer views on this backend".into()))
+    }
+    /// True for views ([`view`](Self::view), [`buffer_view`](Self::buffer_view)): they cannot
+    /// be copied, mapped or tiled.
     fn is_view(&self) -> bool {
         false
     }
-    /// `(parent, view)` for a view; `None` for a whole resource.
+    /// `(parent, view)` for a texture view; `None` for a whole resource or a buffer view.
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        None
+    }
+    /// `(buffer, view)` for a buffer view; `None` otherwise. The tracker tracks a buffer view as
+    /// its whole buffer.
+    fn buffer_view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedBufferView)> {
         None
     }
     fn tiles(&self) -> TileInfo {

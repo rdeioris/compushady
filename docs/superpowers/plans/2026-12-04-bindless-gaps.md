@@ -294,21 +294,21 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 **Files:** `view.rs`, `lib.rs`, `backend/mod.rs`, `command_list.rs`, `copy.rs`, `rasterizer.rs`, `fake.rs`, `types.rs`.
 
 **Changes:**
-- [ ] **4.1 API.**
+- [x] **4.1 API.**
   - `pub struct BufferViewDesc { pub offset: u64, pub size: u64, pub stride: u32, pub format: Format }`, with Default and `size: 0` = to the end.
   - `Resource::buffer_view(&self, desc: &BufferViewDesc) -> Result<Resource>`, and the spec's `Buffer::view` name if `Buffer` is a distinct type. Check `lib.rs:874` `view`: the texture `view` stays texture-only and buffers get the new method; refuse a buffer in `view` with a message that points to `buffer_view`.
-- [ ] **4.2 Validation (`view.rs`).** New `check_buffer_range_view(limits, parent, desc)`:
+- [x] **4.2 Validation (`view.rs`).** New `check_buffer_range_view(limits, parent, desc)`:
   - Refuse an acceleration structure, a view of a view, or offset+size > parent size.
   - Kind alignment (Q3): raw → offset % 16 (D3D12 raw) and size % 4; structured → offset % stride and size % stride; typed → offset % format size.
   - Device alignment: `% limits.min_buffer_view_offset_alignment`.
   - Then call the existing `check_buffer_view_with(...)` (203) for each kind in `buffer_view_kinds` (179), **with the view's size**, so each view is checked against its own size, as the spec requires.
   - CBV: offset % 256 and size ≤ `max_constant_buffer_range`.
   - A buffer whose whole size exceeds the structured/typed limits becomes bindable through a smaller view. This is the point of the feature; state it in the doc.
-- [ ] **4.3 `ResourceImpl`.**
+- [x] **4.3 `ResourceImpl`.**
   - Add `fn buffer_view(&self, offset: u64, size: u64, stride: u32, format: Format) -> Result<Self>` (default Unsupported) and `fn buffer_view_of(&self) -> Option<(&Self, u64, u64)>`.
   - `is_view()` (859) returns true for buffer views.
   - `info()` returns the view's own BufferDesc (size, stride, format), so `check_bindable` (230) automatically checks the view's own size.
-- [ ] **4.4 Core call sites that assume a view is a texture view** (from the exploration). Each must handle buffer views:
+- [x] **4.4 Core call sites that assume a view is a texture view** (from the exploration). Each must handle buffer views:
   - `lib.rs:108` `tracked_key`: the parent key with `Sub::Whole`. Buffer views are tracked as the whole parent buffer; ranges are not tracked separately (keep it conservative and say so in docs).
   - `command_list.rs:745` `touch`; `:1402`; `:1415`; `:1798`; `:2095` (barrier); `:2187`.
   - `lib.rs:803` / `:876` / `:905`; `check_copy` (799) keeps refusing views.
@@ -317,7 +317,7 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
   - `binding_lists` (lib.rs:1048-1053): add `check_bindable` for CBVs (`BufferViewKind::Constant`, a new variant or a separate check) for both views and whole buffers. Whole-buffer CBVs larger than `max_constant_buffer_range` are refused today on no path, so this is a behaviour tightening. Make it a refusal only for views, and keep whole buffers as before to avoid breaking callers (flag in the commit message).
   - `heap.rs:129` `add`: accept buffer views (check_bindable already runs).
   - `map`/`upload`/`readback` of a view: refuse.
-- [ ] **4.5 Fake.** `FakeResource` stores `(parent_id, offset, size)` and logs the offset in the bind record.
+- [x] **4.5 Fake.** `FakeResource` stores `(parent_id, offset, size)` and logs the offset in the bind record.
 
 **Tests** (fake + `view.rs` unit tests):
 - `buffer_view_checked_with_own_size`: a 2^31 + 16 byte buffer is unbindable as structured, but its 1 MB view is bindable.
@@ -568,6 +568,11 @@ There is no product change unless issues appear.
 | E29 | 3.2: the window at the largest offset is checked at `set_dynamic_offsets` time against the bound buffer | `set_dynamic_offsets` does not know the pipeline: it checks only count (≤ 8) and alignment (256). Each operation checks, before anything moves, the count against the pipeline's (Q6) and `offset + window <= size` of what is bound at the slot then. Pipeline creation needs the dynamic slots bound to buffers at least the window. The reflection check uses each stage's declared reflection, and is skipped for bindless pipelines and for stages without one | lib.rs `check_dynamic_cbv`; command_list.rs `check_offsets`, `op_offsets` |
 | E30 | Q6 (a count mismatch is an error) vs spec §4.2 (one-shot calls use offset 0) | Both: lists made by `Device::one_shot` (`Compute::dispatch`, `Rasterizer::draw`, ...) read every dynamic slot at 0 when no offsets were set; other lists need exactly the pipeline's count | command_list.rs `zero_offsets` |
 | E31 | 3.4: an `offsets: &[u32]` field on the pipeline `Op`s and the draw `PassCommand`s | Done for all ten pipeline ops (`Dispatch*`, `DispatchRays*`, `Draw*`, `DrawIndexed*`, `DispatchMesh*`). Pass commands keep a by-value `DynamicOffsets` (≤ 8, no allocation). Until a backend's own task, `Capabilities::dynamic_constant_buffers` is false there, so pipelines with `dynamic_cbv` are refused (`Unsupported`) and backends always get empty offsets | backend/mod.rs `Op`; render_pass.rs |
+| E32 | 4.1: `BufferViewDesc { .., format: Format }` with Default; 4.3: `fn buffer_view(&self, offset, size, stride, format) -> Result<Self>` and `buffer_view_of() -> Option<(&Self, u64, u64)>` | `format: Option<Format>` as in the spec and `BufferDesc` (stride 0 / `None`: the buffer's). The hooks are object safe, like the texture `view`: `buffer_view(&self, this: &Arc<dyn ResourceImpl>, v: &ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>>` and `buffer_view_of() -> Option<(&Arc<dyn ResourceImpl>, &ResolvedBufferView)>`; `view_of` stays texture-only, and backends give the view `view::buffer_view_info` as its `info` | view.rs, backend/mod.rs |
+| E33 | 4.2: the CBV rule (offset % 256, size ≤ `max_constant_buffer_range`) in `check_buffer_range_view` | A view does not know at creation that it will be a CBV: `check_bindable(Cbv, view)` checks it wherever a view is bound as one (slots, named, rebinds, `DescriptorHeap::add_cbv`); `binding_lists` now runs `check_bindable` on CBVs too, which changes nothing for whole buffers. Size 0 is "to the end" and that size must also be whole elements; an empty view or an offset at or past the end is refused | view.rs `resolve_buffer_view`, `check_bindable`; lib.rs `binding_lists` |
+| E34 | 4.4 lists the call sites that assume texture views | Also refused for buffer views (`Error::Value`, "give its buffer and an offset"): indirect arguments and counts, index buffers, BLAS inputs, the `write_tlas_transforms` source; and every view (texture or buffer) for `upload`/`readback` (`check_host_visible`). `barrier`, `settle` and `tracked_key` use the buffer of a buffer view (`tracked_parent`) | lib.rs `not_a_buffer_view`, `tracked_parent`; command_list.rs; rasterizer.rs |
+| E35 | Q3: `min_buffer_view_offset_alignment` per device | Filled on every backend now: D3D12 16; Vulkan max(16, minStorage, minUniform, minTexel BufferOffsetAlignment); Metal 256 (constant buffers and the linear texture alignment of typed views; Task 9 may lower it); wgpu 256. `tests/limits.rs` checks it is a power of two ≥ 16 | backend `limits()` |
+| E36 | 4.5: the fake logs the offset "in the bind record" | Fake pipelines keep no binds; `Log::view_binds` records (class, offset, size) of each buffer view a created compute pipeline binds | fake.rs |
 
 ---
 

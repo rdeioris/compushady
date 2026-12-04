@@ -798,6 +798,8 @@ impl DeviceImpl for MetalDevice {
             max_srv_per_stage: slots::BUFFER_COUNT[1],
             max_uav_per_stage: slots::BUFFER_COUNT[2],
             max_samplers_per_stage: slots::SAMPLER_COUNT,
+            // Covers constant buffers and the linear texture alignment of typed views.
+            min_buffer_view_offset_alignment: 256,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

@@ -2027,6 +2027,8 @@ impl DeviceImpl for WgpuDevice {
             max_srv_per_stage: l.max_sampled_textures_per_shader_stage.min(l.max_storage_buffers_per_shader_stage),
             max_uav_per_stage: l.max_storage_textures_per_shader_stage.min(l.max_storage_buffers_per_shader_stage),
             max_samplers_per_stage: l.max_samplers_per_shader_stage,
+            // WebGPU's storage and uniform binding offsets.
+            min_buffer_view_offset_alignment: 256,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

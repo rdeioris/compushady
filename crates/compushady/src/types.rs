@@ -231,6 +231,12 @@ pub struct Limits {
     pub max_uav_per_stage: u32,
     /// Sampler slots (`s#`) a pipeline binds, per shader stage.
     pub max_samplers_per_stage: u32,
+    /// The `offset` of a buffer view ([`Resource::buffer_view`](crate::Resource::buffer_view))
+    /// is a multiple of this many bytes, on top of what its kind needs (16 for raw views, the
+    /// stride, the texel size, 256 where it is bound as a CBV). A power of two, at least 16:
+    /// D3D12 16; Vulkan the largest of 16 and `minStorageBufferOffsetAlignment`,
+    /// `minUniformBufferOffsetAlignment` and `minTexelBufferOffsetAlignment`; Metal and wgpu 256.
+    pub min_buffer_view_offset_alignment: u64,
 }
 
 /// What a device can do with a format (spec §5). An unknown format has every field false.

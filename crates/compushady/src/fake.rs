@@ -48,6 +48,8 @@ pub(crate) struct Log {
     pub(crate) dynamic_offsets: Vec<Vec<u32>>,
     /// The device reports no dynamic constant buffers.
     pub(crate) no_dynamic_cbv: bool,
+    /// (class, offset, size) of each buffer view a created compute pipeline binds.
+    pub(crate) view_binds: Vec<(BindingClass, u64, u64)>,
     /// `CommandListImplDesc::reusable` of each list created.
     pub(crate) created: Vec<bool>,
     /// `FakeRecorded::ready` returns false.
@@ -393,6 +395,9 @@ impl ResourceImpl for FakeResource {
     fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(FakeView { parent: this.clone(), view: v.clone() }))
     }
+    fn buffer_view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(FakeBufferView { info: crate::view::buffer_view_info(&self.0, v), parent: this.clone(), view: *v }))
+    }
     /// A bind on the main queue, as D3D12 and Vulkan do.
     fn bind_tiles_submit(&self, _tiles: &[TileMappingImpl<'_>]) -> Result<Arc<dyn FenceImpl>> {
         let mut log = self.1.lock().unwrap();
@@ -426,6 +431,34 @@ impl ResourceImpl for FakeView {
         true
     }
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        Some((&self.parent, &self.view))
+    }
+}
+
+/// A buffer view of the fake backend: its own info, its buffer and its range.
+pub(crate) struct FakeBufferView {
+    info: ResourceInfo,
+    parent: Arc<dyn ResourceImpl>,
+    view: crate::view::ResolvedBufferView,
+}
+
+impl ResourceImpl for FakeBufferView {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn info(&self) -> &ResourceInfo {
+        &self.info
+    }
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+        unimplemented!()
+    }
+    fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+        unimplemented!()
+    }
+    fn is_view(&self) -> bool {
+        true
+    }
+    fn buffer_view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedBufferView)> {
         Some((&self.parent, &self.view))
     }
 }
@@ -521,6 +554,7 @@ impl DeviceImpl for FakeDevice {
             max_srv_per_stage: 128,
             max_uav_per_stage: 64,
             max_samplers_per_stage: 16,
+            min_buffer_view_offset_alignment: 16,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -548,7 +582,13 @@ impl DeviceImpl for FakeDevice {
     fn create_descriptor_heap(&self, _resources: u32, _samplers: u32) -> Result<Arc<dyn crate::backend::DescriptorHeapImpl>> {
         Ok(Arc::new(FakeDescriptorHeap))
     }
-    fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
+    fn create_compute(&self, _shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
+        let mut log = self.log.lock().unwrap();
+        for (class, list) in [(BindingClass::Cbv, desc.cbv), (BindingClass::Srv, desc.srv), (BindingClass::Uav, desc.uav)] {
+            for (_, v) in list.iter().flatten().filter_map(|r| r.buffer_view_of()) {
+                log.view_binds.push((class, v.offset, v.size));
+            }
+        }
         Ok(Arc::new(FakeCompute))
     }
     fn create_rasterizer(&self, _vs: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {

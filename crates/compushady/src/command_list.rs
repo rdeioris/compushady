@@ -776,9 +776,18 @@ impl CommandList {
         Ok(())
     }
 
-    /// Add the uses of `r` to `uses`: a view adds one per subresource it shows, under its
-    /// texture's key (`Sub::Whole` when it shows them all).
+    /// Add the uses of `r` to `uses`: a texture view adds one per subresource it shows, under
+    /// its texture's key (`Sub::Whole` when it shows them all); a buffer view one of its whole
+    /// buffer (ranges are not tracked apart).
     fn touch(&mut self, uses: &mut Vec<Use>, r: &Arc<dyn ResourceImpl>, access: Access, stages: Stages) {
+        if let Some((parent, _)) = r.buffer_view_of() {
+            if self.kept.insert(Arc::as_ptr(r) as *const () as usize) {
+                self.keep.push(keep(r.clone()));
+            }
+            add_use(uses, resource_key(parent), Sub::Whole, parent.info().subresources(), access, stages);
+            self.resources.entry(resource_key(parent)).or_insert_with(|| parent.clone());
+            return;
+        }
         let target = match r.view_of() {
             Some((parent, v)) => {
                 // The view itself is what the backend binds: keep it too.
@@ -1862,6 +1871,7 @@ impl CommandList {
         if !buffer.info().is_buffer() {
             return Err(Error::Value("the index buffer must be a Buffer".into()));
         }
+        crate::not_a_buffer_view(buffer, "set_index_buffer")?;
         if buffer.info().heap_type == HeapType::Readback {
             return Err(Error::Value("a READBACK buffer cannot be an index buffer".into()));
         }
@@ -2083,6 +2093,7 @@ impl CommandList {
             };
             for b in buffers.into_iter().flatten() {
                 self.check_device(&b.device)?;
+                crate::not_a_buffer_view(b, "build_blas")?;
             }
         }
         if mode == BuildMode::Update {
@@ -2293,6 +2304,7 @@ impl CommandList {
         if !info.is_buffer() || src.inner.is_acceleration_structure() {
             return Err(Error::Value("the source of write_tlas_transforms must be a Buffer".into()));
         }
+        crate::not_a_buffer_view(src, "write_tlas_transforms")?;
         if info.heap_type == HeapType::Readback {
             return Err(Error::Value("a READBACK buffer cannot be the source of write_tlas_transforms".into()));
         }
@@ -2333,10 +2345,7 @@ impl CommandList {
         let mut keys = Vec::with_capacity(resources.len());
         for r in resources {
             self.check_device(&r.device)?;
-            keys.push(match r.inner.view_of() {
-                Some((parent, _)) => resource_key(parent),
-                None => resource_key(&r.inner),
-            });
+            keys.push(crate::tracked_key(&r.inner));
         }
         self.tracker.barrier_on(&keys);
         if self.reusable {
@@ -2425,10 +2434,7 @@ impl CommandList {
     pub(crate) fn settle(&mut self, r: &Resource, sub: Sub, from: State, holder: QueueIndex) -> Result<()> {
         self.usable()?;
         self.check_device(&r.device)?;
-        let target = match r.inner.view_of() {
-            Some((parent, _)) => parent.clone(),
-            None => r.inner.clone(),
-        };
+        let target = crate::tracked_parent(&r.inner).unwrap_or(&r.inner).clone();
         let result = self.inner.settle(target.as_ref(), sub, from, holder);
         self.resources.entry(resource_key(&target)).or_insert(target);
         if let Err(e) = result {
@@ -4140,5 +4146,167 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Buffer range views (spec 2026-11-28-bindless-gaps §5, plan 2026-12-04 Task 4).
+
+    fn view_of(b: &Resource, offset: u64, size: u64) -> Resource {
+        b.buffer_view(&crate::BufferViewDesc { offset, size, ..Default::default() }).unwrap()
+    }
+
+    #[test]
+    fn buffer_view_checked_with_own_size() {
+        let (device, log) = fake(None);
+        // Before the device asks (it keeps the first answer).
+        let mut limits = fake(None).0.limits();
+        (limits.max_buffer_size, limits.max_structured_buffer_range) = (1 << 40, u32::MAX as u64);
+        log.lock().unwrap().limits = Some(limits);
+        let big = device.create_buffer(BufferDesc { size: (1 << 32) + 16, stride: 16, ..Default::default() }).unwrap();
+        let e = device.create_compute(&blob(), ComputeDesc { srv: &[&big], ..Default::default() }).err().unwrap();
+        assert!(matches!(&e, Error::Value(m) if m.contains("max_structured_buffer_range")), "{e}");
+        // A view of 1 MiB of it binds: it is checked with its own size.
+        let view = view_of(&big, 1 << 32, 16);
+        assert_eq!((view.size(), view.info().buffer.unwrap().stride), (16, 16));
+        let window = view_of(&big, 1 << 20, 1 << 20);
+        device.create_compute(&blob(), ComputeDesc { srv: &[&window], uav: &[&view], ..Default::default() }).unwrap();
+        assert_eq!(log.lock().unwrap().view_binds, [(BindingClass::Srv, 1 << 20, 1 << 20), (BindingClass::Uav, 1 << 32, 16)]);
+        // A view as big as the limit allows.
+        assert!(big.buffer_view(&crate::BufferViewDesc { offset: 16, ..Default::default() }).is_err(), "2^32 bytes is past the limit");
+    }
+
+    #[test]
+    fn buffer_view_alignment() {
+        let (device, _log) = fake(None);
+        let raw = sized_buffer(&device, 4096);
+        let structured = device.create_buffer(BufferDesc { size: 4800, stride: 12, ..Default::default() }).unwrap();
+        let typed = device.create_buffer(BufferDesc { size: 4096, format: Some(crate::Format::R32G32B32A32_FLOAT), ..Default::default() }).unwrap();
+        let desc = |offset, size| crate::BufferViewDesc { offset, size, ..Default::default() };
+        let refused = |b: &Resource, d: crate::BufferViewDesc| matches!(b.buffer_view(&d), Err(Error::Value(_)));
+        assert!(refused(&raw, desc(8, 64)), "raw views start at 16 bytes");
+        assert!(refused(&raw, desc(16, 6)), "raw views show whole words");
+        assert!(!refused(&raw, desc(16, 64)));
+        assert!(refused(&structured, desc(16, 48)), "a structured view starts at an element");
+        assert!(refused(&structured, desc(48, 40)), "a structured view shows whole elements");
+        assert!(!refused(&structured, desc(48, 48)));
+        // A view's own stride (here of a raw buffer).
+        assert!(!refused(&raw, crate::BufferViewDesc { offset: 64, size: 64, stride: 32, format: None }));
+        assert!(refused(&typed, desc(8, 64)), "a typed view starts at a texel");
+        assert!(!refused(&typed, desc(32, 64)));
+        assert!(refused(&raw, crate::BufferViewDesc { offset: 0, size: 64, stride: 0, format: Some(crate::Format::BC1_UNORM) }), "not a texel format");
+        // As a CBV: 256-byte offsets, at most max_constant_buffer_range bytes.
+        let cbv = |r: &Resource| device.create_compute(&blob(), ComputeDesc { cbv: &[r], ..Default::default() }).map(|_| ());
+        assert!(value(cbv(&view_of(&raw, 128, 256))));
+        cbv(&view_of(&raw, 256, 256)).unwrap();
+        let large = sized_buffer(&device, 1 << 20);
+        assert!(value(cbv(&view_of(&large, 0, 65536 + 256))));
+        cbv(&large).unwrap();
+        let heap = device.create_descriptor_heap(crate::DescriptorHeapDesc { resources: 4, samplers: 0 }).unwrap();
+        assert!(matches!(heap.add_cbv(&view_of(&raw, 128, 256)), Err(Error::Value(_))));
+        heap.add_cbv(&view_of(&raw, 512, 256)).unwrap();
+        heap.add_srv(&view_of(&raw, 128, 256)).unwrap();
+    }
+
+    #[test]
+    fn buffer_view_device_alignment() {
+        let (device, log) = fake(None);
+        // Before the device asks (it keeps the first answer).
+        let mut limits = fake(None).0.limits();
+        limits.min_buffer_view_offset_alignment = 64;
+        log.lock().unwrap().limits = Some(limits);
+        let raw = sized_buffer(&device, 4096);
+        assert!(raw.buffer_view(&crate::BufferViewDesc { offset: 16, size: 64, ..Default::default() }).is_err());
+        view_of(&raw, 64, 64);
+    }
+
+    #[test]
+    fn buffer_view_out_of_range() {
+        let (device, _log) = fake(None);
+        let b = sized_buffer(&device, 1024);
+        let refused = |offset, size| matches!(b.buffer_view(&crate::BufferViewDesc { offset, size, ..Default::default() }), Err(Error::Value(_)));
+        assert!(refused(1024, 0));
+        assert!(refused(512, 528));
+        assert!(refused(16, u64::MAX - 8));
+        assert!(!refused(512, 512));
+        assert_eq!(view_of(&b, 512, 0).size(), 512, "0: to the end");
+    }
+
+    #[test]
+    fn buffer_view_of_view_refused() {
+        let (device, _log) = fake(None);
+        let b = sized_buffer(&device, 1024);
+        let v = view_of(&b, 256, 256);
+        assert!(matches!(v.buffer_view(&crate::BufferViewDesc::default()), Err(Error::Value(_))));
+        assert!(matches!(v.view(&crate::ViewDesc::new()), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn buffer_view_of_accel_refused() {
+        let (device, _log, _instances) = rt_fake();
+        let tlas = device.create_tlas(4).unwrap();
+        assert!(matches!(tlas.resource().buffer_view(&crate::BufferViewDesc::default()), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn texture_view_api_refuses_buffer() {
+        let (device, _log) = fake(None);
+        let b = sized_buffer(&device, 1024);
+        let e = b.view(&crate::ViewDesc::new()).err().unwrap();
+        assert!(matches!(&e, Error::Value(m) if m.contains("buffer_view")), "{e}");
+        let e = texture(&device).buffer_view(&crate::BufferViewDesc::default()).err().unwrap();
+        assert!(matches!(&e, Error::Value(m) if m.contains("with view")), "{e}");
+    }
+
+    #[test]
+    fn buffer_view_tracks_parent() {
+        let (device, log) = fake(None);
+        let (a, b) = (sized_buffer(&device, 1024), sized_buffer(&device, 1024));
+        let (low, high) = (view_of(&a, 0, 512), view_of(&a, 512, 512));
+        let write_low = device.create_compute(&blob(), ComputeDesc { uav: &[&low], ..Default::default() }).unwrap();
+        let write_high = device.create_compute(&blob(), ComputeDesc { uav: &[&high], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&write_low, 1, 1, 1, &[]).unwrap();
+        // Disjoint ranges of one buffer: tracked as the whole buffer, so ordered by a barrier.
+        list.dispatch(&write_high, 1, 1, 1, &[]).unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        device.submit(list).unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.barrier_log, [(Access::Storage, Access::Storage, Sub::Whole), (Access::Storage, Access::CopySrc, Sub::Whole)]);
+        assert_eq!(log.ops, ["Dispatch", "barriers", "Dispatch", "barriers", "Copy"]);
+        assert_eq!(log.fixups.last().unwrap().iter().filter(|(size, _, _)| *size == 1024).count(), 2, "the submit fix-ups name the buffers, not the views");
+    }
+
+    #[test]
+    fn buffer_view_keeps_parent_alive() {
+        let (device, _log) = fake(None);
+        let parent = sized_buffer(&device, 1024);
+        let view = view_of(&parent, 256, 256);
+        drop(parent);
+        let c = device.create_compute(&blob(), ComputeDesc { uav: &[&view], ..Default::default() }).unwrap();
+        drop(view);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        c.dispatch(1, 1, 1, &[]).unwrap();
+    }
+
+    #[test]
+    fn buffer_view_copy_refused() {
+        let (device, _log) = fake(None);
+        let (a, b) = (sized_buffer(&device, 1024), sized_buffer(&device, 1024));
+        let v = view_of(&a, 256, 256);
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.copy(&v, &b, &CopyRegion::default())));
+        assert!(value(list.copy(&b, &v, &CopyRegion::default())));
+        let c = device.create_compute(&blob(), ComputeDesc::default()).unwrap();
+        assert!(value(list.dispatch_indirect(&c, &v, 0, &[])), "indirect arguments take the buffer and an offset");
+        let t = texture(&device);
+        begin(&mut list, &t);
+        assert!(value(list.set_index_buffer(&v, 0, IndexFormat::U32)));
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
+        let upload = device.create_buffer(BufferDesc { size: 1024, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        let uv = view_of(&upload, 256, 256);
+        assert!(matches!(uv.upload(&[0; 4], 0), Err(Error::Value(_))));
+        assert!(matches!(uv.readback(4, 0), Err(Error::Value(_))));
     }
 }

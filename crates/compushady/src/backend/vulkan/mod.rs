@@ -2502,6 +2502,7 @@ impl DeviceImpl for VulkanDevice {
             max_srv_per_stage: l.max_per_stage_descriptor_sampled_images.min(l.max_per_stage_descriptor_storage_buffers),
             max_uav_per_stage: l.max_per_stage_descriptor_storage_images.min(l.max_per_stage_descriptor_storage_buffers),
             max_samplers_per_stage: l.max_per_stage_descriptor_samplers,
+            min_buffer_view_offset_alignment: [l.min_storage_buffer_offset_alignment, l.min_uniform_buffer_offset_alignment, l.min_texel_buffer_offset_alignment].into_iter().fold(16, u64::max),
         }
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {

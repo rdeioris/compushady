@@ -164,6 +164,7 @@ fn validate_indirect(args: &Resource, offset: u64, draw_count: u32, stride: u32,
     if !args.info().is_buffer() {
         return Err(Error::Value("indirect arguments must be in a Buffer".into()));
     }
+    crate::not_a_buffer_view(args, "indirect arguments")?;
     if offset % 4 != 0 || stride < size || stride % 4 != 0 {
         return Err(Error::Value(format!("invalid indirect offset ({offset}) or stride ({stride}): multiples of 4, stride at least {size}")));
     }
@@ -177,6 +178,7 @@ fn validate_indirect(args: &Resource, offset: u64, draw_count: u32, stride: u32,
         }
     }
     if let Some((count, offset)) = count {
+        crate::not_a_buffer_view(count, "an indirect count")?;
         if !count.info().is_buffer() || offset % 4 != 0 || offset.checked_add(4).is_none_or(|end| end > count.size()) {
             return Err(Error::Value("invalid draw count buffer or offset".into()));
         }

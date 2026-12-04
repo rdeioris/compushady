@@ -33,6 +33,7 @@ fn limits_are_set() {
         // HLSL addresses buffer views with 32-bit byte offsets on every backend.
         assert!(l.max_structured_buffer_range <= u32::MAX as u64, "{name}: {l:?}");
         assert!(l.max_constant_buffer_range >= 65536, "{name}: {l:?}");
+        assert!(l.min_buffer_view_offset_alignment >= 16 && l.min_buffer_view_offset_alignment.is_power_of_two(), "{name}: {l:?}");
         assert_eq!(l, device.limits(), "{name}: limits are stable");
     }
 }

@@ -73,7 +73,7 @@ pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget,
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
 pub use timestamps::TimestampQueries;
 pub use types::*;
-pub use view::ViewDesc;
+pub use view::{BufferViewDesc, ViewDesc};
 
 /// A GPU.
 #[derive(Clone)]
@@ -104,12 +104,23 @@ pub(crate) fn resource_key(r: &Arc<dyn ResourceImpl>) -> usize {
     Arc::as_ptr(r) as *const () as usize
 }
 
-/// The tracker key of what `r` shows: its texture for a mip view, itself otherwise.
-fn tracked_key(r: &Arc<dyn ResourceImpl>) -> usize {
-    match r.view_of() {
-        Some((parent, _)) => resource_key(parent),
-        None => resource_key(r),
+/// The tracker key of what `r` shows: its texture for a texture view, its buffer for a buffer
+/// view, itself otherwise.
+pub(crate) fn tracked_key(r: &Arc<dyn ResourceImpl>) -> usize {
+    tracked_parent(r).map_or_else(|| resource_key(r), resource_key)
+}
+
+/// The texture of a texture view, the buffer of a buffer view; `None` for a whole resource.
+pub(crate) fn tracked_parent(r: &Arc<dyn ResourceImpl>) -> Option<&Arc<dyn ResourceImpl>> {
+    r.view_of().map(|(p, _)| p).or_else(|| r.buffer_view_of().map(|(p, _)| p))
+}
+
+/// Refuse a buffer view where an operation takes a whole buffer (with offsets of its own).
+pub(crate) fn not_a_buffer_view(r: &Resource, what: &str) -> Result<()> {
+    if r.inner.buffer_view_of().is_some() {
+        return Err(Error::Value(format!("{what}: a buffer view cannot be used here: give its buffer (and an offset)")));
     }
+    Ok(())
 }
 
 /// Forgets the tracked state of a resource when its backend object is freed, so that a later
@@ -662,6 +673,9 @@ impl Resource {
     }
 
     fn check_host_visible(&self) -> Result<()> {
+        if self.inner.is_view() {
+            return Err(Error::Value("views cannot be mapped: upload to or read the resource itself (with an offset)".into()));
+        }
         if self.info().heap_type == HeapType::Default {
             return Err(Error::Value("resource is not CPU visible (use HEAP_UPLOAD or HEAP_READBACK)".into()));
         }
@@ -815,7 +829,7 @@ impl Resource {
             return Err(Error::Value("acceleration structures cannot be copied".into()));
         }
         if self.inner.is_view() || dst.inner.is_view() {
-            return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane".into()));
+            return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane, or the buffer with offsets".into()));
         }
         let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
         let placement = self.device.inner.buffer_copy_offset_alignment();
@@ -887,13 +901,37 @@ impl Resource {
     /// they cannot be copied, and a view of a view is an error.
     pub fn view(&self, desc: &ViewDesc) -> Result<Texture> {
         self.device.alive()?;
-        let t = self.info().texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
+        let t = self.info().texture.ok_or_else(|| Error::Value("view takes views of textures: take views of buffers with buffer_view".into()))?;
         if self.inner.is_view() {
             return Err(Error::Value("a view of a view: take views from the texture".into()));
         }
         let v = view::resolve_view(&t, desc)?;
         // A view is tracked through its texture (`view_of`): no guard of its own.
         Ok(Resource { inner: self.device.observe(self.inner.view(&self.inner, &v))?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None, label: Arc::default() })
+    }
+
+    /// A range view of this buffer (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md
+    /// §5): a CBV, SRV or UAV of `desc.size` bytes at `desc.offset`, with its own stride or
+    /// format, bound like a buffer in slots, by name and in a
+    /// [`DescriptorHeap`](crate::DescriptorHeap). It keeps the buffer alive, is tracked as the
+    /// whole buffer, and cannot be copied, mapped, used as indirect arguments, an index buffer
+    /// or acceleration-structure input (give the buffer and an offset there). A view of a view,
+    /// of a texture or of an acceleration structure is `Error::Value`; see [`BufferViewDesc`]
+    /// for the alignment rules. `Error::Unsupported` on backends without them.
+    pub fn buffer_view(&self, desc: &BufferViewDesc) -> Result<Buffer> {
+        self.device.alive()?;
+        if self.inner.is_acceleration_structure() {
+            return Err(Error::Value("acceleration structures have no buffer views".into()));
+        }
+        if self.inner.is_view() {
+            return Err(Error::Value("a view of a view: take views from the buffer".into()));
+        }
+        if !self.info().is_buffer() {
+            return Err(Error::Value("buffer_view takes views of buffers: take views of textures with view".into()));
+        }
+        let v = view::resolve_buffer_view(&self.device.limits(), self.info(), desc)?;
+        // Tracked through its buffer (`buffer_view_of`): no guard of its own.
+        Ok(Resource { inner: self.device.observe(self.inner.buffer_view(&self.inner, &v))?, _heap: self._heap.clone(), device: self.device.clone(), _tracked: None, label: Arc::default() })
     }
 
     /// A view of mip level `mip` (every slice): `view(&ViewDesc::new().with_mips(mip..mip + 1))`
@@ -1110,6 +1148,9 @@ pub(crate) fn binding_lists<'a>(
     } else {
         named_lists(reflection, declared, cbv, srv, uav, samplers, named, named_samplers)?
     };
+    for r in lists.cbv.iter().flatten() {
+        view::check_bindable(BindingClass::Cbv, r)?;
+    }
     for r in lists.srv.iter().flatten() {
         view::check_bindable(BindingClass::Srv, r)?;
     }
@@ -1331,6 +1372,7 @@ pub(crate) fn check_indirect_args(args: &Resource, offset: u64, size: u64, what:
     if !info.is_buffer() {
         return Err(Error::Value(format!("{what}: the arguments must be in a Buffer")));
     }
+    not_a_buffer_view(args, what)?;
     // D3D12 keeps Readback buffers in COPY_DEST: neither indirect arguments nor a copy source.
     if info.heap_type == HeapType::Readback {
         return Err(Error::Value(format!("{what}: the arguments cannot be in a Readback buffer: use a Default or Upload one")));

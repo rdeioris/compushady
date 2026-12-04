@@ -1053,6 +1053,8 @@ impl DeviceImpl for D3d12Device {
             max_srv_per_stage: if tier >= 2 { 1_000_000 } else { 128 },
             max_uav_per_stage: if tier >= 3 { 1_000_000 } else { 64 },
             max_samplers_per_stage: if tier >= 2 { 2048 } else { 16 },
+            // Views start at a whole element (FirstElement); raw views at 16 bytes.
+            min_buffer_view_offset_alignment: 16,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

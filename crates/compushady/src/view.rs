@@ -1,5 +1,6 @@
 //! Texture views: any mip range, slice range, family format and plane
-//! (spec docs/superpowers/specs/2026-11-28-formats-views-samplers-design.md §4).
+//! (spec docs/superpowers/specs/2026-11-28-formats-views-samplers-design.md §4), and buffer range
+//! views (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §5).
 
 use std::ops::Range;
 
@@ -161,6 +162,98 @@ pub(crate) fn view_info(parent: &ResourceInfo, v: &ResolvedView, align: u32) -> 
     }
 }
 
+/// A range of a buffer, bound like a buffer ([`Resource::buffer_view`](crate::Resource::buffer_view)):
+/// in slots, by name and in a [`DescriptorHeap`](crate::DescriptorHeap). `Default` is the whole
+/// buffer as it is.
+///
+/// The view is checked against the device's view limits with its own size, so a buffer too big
+/// to bind whole (past `Limits::max_structured_buffer_range` or `max_texel_buffer_elements`) can
+/// be bound through smaller views. Views are tracked as their whole buffer: two views of
+/// disjoint ranges of one buffer written in one list are ordered by a barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferViewDesc {
+    /// Byte offset of the view in the buffer: a multiple of 16 for raw views, of the stride for
+    /// structured views, of the texel size for typed views, of 256 to be bound as a CBV, and of
+    /// `Limits::min_buffer_view_offset_alignment`.
+    pub offset: u64,
+    /// Bytes the view shows; 0: to the end of the buffer. A multiple of 4 for raw views, of the
+    /// stride or of the texel size; at most `Limits::max_constant_buffer_range` to be bound as a
+    /// CBV.
+    pub size: u64,
+    /// Element size of a structured view (`StructuredBuffer<T>`); 0: the buffer's.
+    pub stride: u32,
+    /// Texel format of a typed view (`Buffer<float4>`); `None`: the buffer's.
+    pub format: Option<Format>,
+}
+
+/// A validated buffer view: the byte range it shows in its buffer, and its stride and format
+/// (the buffer's where the description left them). What backends build their view objects
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedBufferView {
+    pub offset: u64,
+    pub size: u64,
+    pub stride: u32,
+    pub format: Option<Format>,
+}
+
+/// Validate a view `v` of the buffer `parent` (not a view, not an acceleration structure).
+pub(crate) fn resolve_buffer_view(limits: &crate::Limits, parent: &ResourceInfo, v: &BufferViewDesc) -> Result<ResolvedBufferView> {
+    let b = parent.buffer.ok_or_else(|| Error::Value("buffer views are views of buffers".into()))?;
+    let total = parent.size;
+    if v.offset >= total {
+        return Err(Error::Value(format!("a buffer view at offset {} of a {total}-byte buffer", v.offset)));
+    }
+    let size = if v.size == 0 { total - v.offset } else { v.size };
+    if v.offset.checked_add(size).is_none_or(|end| end > total) {
+        return Err(Error::Value(format!("a buffer view of {size} bytes at offset {} ends past the {total} bytes of the buffer", v.offset)));
+    }
+    let stride = if v.stride == 0 { b.stride } else { v.stride };
+    let format = v.format.or(b.format);
+    if let Some(f) = format {
+        if f.pixel_size().is_none() {
+            return Err(Error::Value(format!("{f:?} is not a texel format of typed buffer views")));
+        }
+    }
+    let desc = crate::BufferDesc { size, stride, format, ..b };
+    for kind in buffer_view_kinds(&desc) {
+        let (offset_unit, size_unit, what) = match kind {
+            BufferViewKind::Raw => (16, 4, "a raw view".to_string()),
+            BufferViewKind::Structured(s) => (s as u64, s as u64, format!("a structured view (stride {s})")),
+            BufferViewKind::Typed(f) => {
+                let texel = f.pixel_size().unwrap_or(1) as u64;
+                (texel, texel, format!("a typed view of {}", f.name().unwrap_or("?")))
+            }
+        };
+        if v.offset % offset_unit != 0 {
+            return Err(Error::Value(format!("{what} starts at a multiple of {offset_unit} bytes (offset {} given)", v.offset)));
+        }
+        if size % size_unit != 0 {
+            return Err(Error::Value(format!("{what} shows a multiple of {size_unit} bytes ({size} given)")));
+        }
+        check_buffer_view(limits, size, kind)?;
+    }
+    let device = limits.min_buffer_view_offset_alignment;
+    if v.offset % device != 0 {
+        return Err(Error::Value(format!("buffer views start at a multiple of this device's min_buffer_view_offset_alignment ({device} bytes; offset {} given)", v.offset)));
+    }
+    Ok(ResolvedBufferView { offset: v.offset, size, stride, format })
+}
+
+/// The `ResourceInfo` of a buffer view: a buffer of its size, stride and format.
+#[allow(dead_code)] // used by the backends' own buffer views (later tasks)
+pub(crate) fn buffer_view_info(parent: &ResourceInfo, v: &ResolvedBufferView) -> ResourceInfo {
+    let b = parent.buffer.expect("buffer views are views of buffers");
+    ResourceInfo {
+        texture: None,
+        buffer: Some(crate::BufferDesc { size: v.size, stride: v.stride, format: v.format, ..b }),
+        size: v.size,
+        heap_size: 0,
+        row_pitch: 0,
+        heap_type: parent.heap_type,
+    }
+}
+
 /// How a shader reads a buffer SRV or UAV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferViewKind {
@@ -226,8 +319,20 @@ pub(crate) fn check_buffer_view_with(max_structured_buffer_range: u64, max_texel
 /// The use rules of spec §4.1 that do not depend on a pipeline: sampling a multi-plane texture
 /// needs a plane view; storage needs one mip and a format with `storage`. Render-target rules
 /// are in `CommandList::check_target`. Buffer SRVs and UAVs must fit the device's view limits
-/// (`check_buffer_view`); CBVs show at most `max_constant_buffer_range` bytes.
+/// (`check_buffer_view`); CBVs show at most `max_constant_buffer_range` bytes. A buffer view
+/// bound as a CBV starts at a multiple of 256 bytes and shows at most `max_constant_buffer_range`
+/// bytes (a whole buffer is bound as a CBV of its first `max_constant_buffer_range` bytes).
 pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
+    if let (Some((_, v)), BindingClass::Cbv) = (r.backend_impl().buffer_view_of(), class) {
+        let max = r.device.limits().max_constant_buffer_range;
+        if v.offset % crate::DYNAMIC_OFFSET_ALIGNMENT as u64 != 0 {
+            return Err(Error::Value(format!("a buffer view bound as a CBV starts at a multiple of 256 bytes (offset {} given)", v.offset)));
+        }
+        if v.size > max as u64 {
+            return Err(Error::Value(format!("a buffer view of {} bytes bound as a CBV: at most max_constant_buffer_range ({max} bytes)", v.size)));
+        }
+        return Ok(());
+    }
     if let (Some(b), BindingClass::Srv | BindingClass::Uav) = (r.info().buffer, class) {
         let limits = r.device.limits();
         for kind in buffer_view_kinds(&b) {
@@ -286,6 +391,7 @@ mod tests {
             max_srv_per_stage: 128,
             max_uav_per_stage: 64,
             max_samplers_per_stage: 16,
+            min_buffer_view_offset_alignment: 16,
         }
     }
 
@@ -327,6 +433,32 @@ mod tests {
         assert_eq!(buffer_view_kinds(&b(12, None)), vec![BufferViewKind::Structured(12)]);
         assert_eq!(buffer_view_kinds(&b(0, Some(Format::R32_FLOAT))), vec![BufferViewKind::Typed(Format::R32_FLOAT)]);
         assert_eq!(buffer_view_kinds(&b(4, Some(Format::R32_FLOAT))), vec![BufferViewKind::Typed(Format::R32_FLOAT), BufferViewKind::Structured(4)]);
+    }
+
+    fn buffer_info(size: u64, stride: u32, format: Option<Format>) -> ResourceInfo {
+        let b = crate::BufferDesc { size, stride, format, ..Default::default() };
+        ResourceInfo { texture: None, buffer: Some(b), size, heap_size: size, row_pitch: 0, heap_type: crate::HeapType::Default }
+    }
+
+    #[test]
+    fn buffer_views_resolve() {
+        let l = limits(u32::MAX as u64, 1 << 27);
+        let d = |offset, size, stride, format| BufferViewDesc { offset, size, stride, format };
+        // The buffer's stride and format unless the view gives its own; size 0 to the end.
+        let v = resolve_buffer_view(&l, &buffer_info(4800, 12, None), &d(48, 0, 0, None)).unwrap();
+        assert_eq!(v, ResolvedBufferView { offset: 48, size: 4752, stride: 12, format: None });
+        let v = resolve_buffer_view(&l, &buffer_info(4096, 0, Some(Format::R32_FLOAT)), &d(64, 64, 16, None)).unwrap();
+        assert_eq!((v.stride, v.format), (16, Some(Format::R32_FLOAT)));
+        let info = buffer_view_info(&buffer_info(4096, 0, Some(Format::R32_FLOAT)), &v);
+        assert_eq!((info.size, info.buffer.unwrap().stride, info.buffer.unwrap().format), (64, 16, Some(Format::R32_FLOAT)));
+        // Each kind it binds as: here typed (4-byte texels) and structured (16-byte elements).
+        assert!(resolve_buffer_view(&l, &buffer_info(4096, 0, Some(Format::R32_FLOAT)), &d(4, 64, 0, None)).is_err(), "raw/device: 16");
+        assert!(resolve_buffer_view(&l, &buffer_info(4096, 0, Some(Format::R32_FLOAT)), &d(16, 24, 16, None)).is_err(), "whole elements");
+        // Each view against the limits with its own size.
+        let small = limits(1 << 20, 1 << 18);
+        assert!(resolve_buffer_view(&small, &buffer_info(4 << 20, 0, None), &d(1 << 20, 1 << 20, 0, None)).is_ok());
+        assert!(resolve_buffer_view(&small, &buffer_info(4 << 20, 0, None), &d(1 << 20, (1 << 20) + 4, 0, None)).is_err());
+        assert!(resolve_buffer_view(&small, &buffer_info(4 << 20, 0, Some(Format::R8_UNORM)), &d(0, (1 << 18) + 1, 0, None)).is_err(), "texels");
     }
 
     fn rgba() -> TextureDesc {
