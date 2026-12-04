@@ -751,7 +751,9 @@ impl DeviceImpl for MetalDevice {
             // Emulated with inline ray queries (the HLSL library is rewritten).
             raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some(), reusable_lists: true, int64_atomics: false, int64_atomics_shared: false, async_compute: true, copy_queue: true,
             // Copy lists sample at their blit encoders' boundaries, as the others.
-            copy_timestamps: self.gpu.timestamp_set.is_some() }
+            copy_timestamps: self.gpu.timestamp_set.is_some(),
+            // Not bound yet: pipelines with `dynamic_cbv` are refused.
+            dynamic_constant_buffers: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

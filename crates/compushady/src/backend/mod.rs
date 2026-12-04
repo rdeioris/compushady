@@ -363,17 +363,23 @@ pub struct LostInfo {
 pub type RecordedBindings = Arc<dyn Any + Send + Sync>;
 
 /// One command of a command list; borrows everything it refers to.
+///
+/// `offsets` of the pipeline operations: the byte offset of each dynamic constant buffer of the
+/// pipeline (`ComputeDescImpl::dynamic_cbv`), one per dynamic slot, for this operation only;
+/// empty for a pipeline without them. Backends without `Capabilities::dynamic_constant_buffers`
+/// never get any.
 pub enum Op<'a> {
-    Dispatch { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, groups: [u32; 3], push: &'a [u8] },
-    DispatchIndirect { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
-    DispatchRays { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, size: [u32; 3], push: &'a [u8] },
+    Dispatch { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, offsets: &'a [u32], groups: [u32; 3], push: &'a [u8] },
+    DispatchIndirect { pipeline: &'a Arc<dyn ComputeImpl>, bindings: &'a RecordedBindings, offsets: &'a [u32], args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
+    DispatchRays { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, offsets: &'a [u32], size: [u32; 3], push: &'a [u8] },
     /// `DispatchRays` with width, height and depth read (3 x u32) from `args` at `offset` when the
     /// GPU runs it (spec 2026-12-02-dispatch-rays-indirect-design §4).
-    DispatchRaysIndirect { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
-    Draw { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &'a [u8] },
+    DispatchRaysIndirect { pipeline: &'a Arc<dyn RayTracerImpl>, bindings: &'a RecordedBindings, offsets: &'a [u32], args: &'a dyn ResourceImpl, offset: u64, push: &'a [u8] },
+    Draw { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, offsets: &'a [u32], vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &'a [u8] },
     DrawIndirect {
         pipeline: &'a Arc<dyn RasterizerImpl>,
         bindings: &'a RecordedBindings,
+        offsets: &'a [u32],
         args: &'a dyn ResourceImpl,
         offset: u64,
         draw_count: u32,
@@ -381,10 +387,11 @@ pub enum Op<'a> {
         count: Option<(&'a dyn ResourceImpl, u64)>,
         push: &'a [u8],
     },
-    DispatchMesh { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, groups: [u32; 3], push: &'a [u8] },
+    DispatchMesh { pipeline: &'a Arc<dyn RasterizerImpl>, bindings: &'a RecordedBindings, offsets: &'a [u32], groups: [u32; 3], push: &'a [u8] },
     DispatchMeshIndirect {
         pipeline: &'a Arc<dyn RasterizerImpl>,
         bindings: &'a RecordedBindings,
+        offsets: &'a [u32],
         args: &'a dyn ResourceImpl,
         offset: u64,
         draw_count: u32,
@@ -422,6 +429,7 @@ pub enum Op<'a> {
     DrawIndexed {
         pipeline: &'a Arc<dyn RasterizerImpl>,
         bindings: &'a RecordedBindings,
+        offsets: &'a [u32],
         indices: u32,
         instances: u32,
         first_index: u32,
@@ -432,6 +440,7 @@ pub enum Op<'a> {
     DrawIndexedIndirect {
         pipeline: &'a Arc<dyn RasterizerImpl>,
         bindings: &'a RecordedBindings,
+        offsets: &'a [u32],
         args: &'a dyn ResourceImpl,
         offset: u64,
         draw_count: u32,
@@ -952,6 +961,14 @@ pub struct ComputeDescImpl<'a> {
     /// An application descriptor heap: the pipeline reads every resource and sampler from it
     /// (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`); the lists above are then empty.
     pub heap: Option<&'a Arc<dyn DescriptorHeapImpl>>,
+    /// Dynamic constant buffers: CBV slots `0..dynamic_cbv.len()` are read at a byte offset
+    /// given per operation (the `offsets` of the pipeline `Op`s), and `dynamic_cbv[i]` is the
+    /// size in bytes of the window slot `i` shows there. Empty unless the backend reports
+    /// `Capabilities::dynamic_constant_buffers`; never with `heap`. The core checked the sizes
+    /// (non-zero multiples of 16, at most `max_constant_buffer_range`), that the slots are
+    /// bound to buffers at least that big, and every offset (a multiple of 256, the window
+    /// within the bound buffer).
+    pub dynamic_cbv: &'a [u32],
 }
 
 /// A device-level descriptor heap (see `compushady::DescriptorHeap`): one index space of

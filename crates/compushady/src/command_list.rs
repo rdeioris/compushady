@@ -7,13 +7,13 @@ use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
 use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RasterizerImpl, RayTracerImpl, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
-use crate::bindings::{BindingTable, Snapshot};
+use crate::bindings::{BindingTable, Bindings, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
 use crate::groups::{GroupEvent, GroupLog, stored_name};
 use crate::oplog::{LoggedOp, LoggedPass, PipeRef, RasterRef};
 use crate::recorded::RecordedList;
-use crate::render_pass::{OpenPass, PassCommand, overlaps};
+use crate::render_pass::{DynamicOffsets, OpenPass, PassCommand, overlaps};
 use crate::stamps::MAIN;
 use crate::timestamps::Slot;
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, QueueOracle, ResourceKey, Stages, State, Sub, Transition, Use, subresource, view_subs};
@@ -134,6 +134,11 @@ pub struct CommandList {
     declared_sticky: Option<Vec<(Resource, HeapAccess)>>,
     /// The operation `run` records next has a declaration (for `CommandListImpl::set_declared`).
     op_declared: bool,
+    /// The dynamic constant-buffer offsets of the following operations (`set_dynamic_offsets`).
+    dynamic_offsets: DynamicOffsets,
+    /// A one-shot call's list (`Device::one_shot`): with no offsets set, a pipeline's dynamic
+    /// constant buffers are read at offset 0 (spec §4.2 "One-shot calls").
+    zero_offsets: bool,
 }
 
 /// What a submission of a list needs once its recording is over: the device-state dependent
@@ -242,6 +247,8 @@ impl Device {
             declared_once: None,
             declared_sticky: None,
             op_declared: false,
+            dynamic_offsets: DynamicOffsets::default(),
+            zero_offsets: false,
         })
     }
 
@@ -442,6 +449,7 @@ impl Device {
     /// A one-shot call: `record` one operation in a new list and submit it.
     pub(crate) fn one_shot(&self, record: impl FnOnce(&mut CommandList) -> Result<()>) -> Result<Fence> {
         let mut list = self.create_command_list()?;
+        list.zero_offsets = true;
         record(&mut list)?;
         self.submit(list)
     }
@@ -1213,6 +1221,65 @@ impl CommandList {
         Ok(owned_accesses(uses))
     }
 
+    /// The byte offsets of the dynamic constant buffers (`dynamic_cbv` of the pipeline
+    /// descriptions) for the following operations, one per dynamic slot, until the next call
+    /// (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §4). Each is a multiple
+    /// of [`DYNAMIC_OFFSET_ALIGNMENT`](crate::DYNAMIC_OFFSET_ALIGNMENT) (256), at most
+    /// [`MAX_DYNAMIC_CBV`](crate::MAX_DYNAMIC_CBV) of them (`Error::Value` otherwise).
+    ///
+    /// An operation on a pipeline with `n` dynamic constant buffers needs exactly `n` offsets
+    /// set, each leaving the slot's window inside the buffer bound there (`Error::Value`
+    /// otherwise); pipelines without them ignore the offsets. Inside a render pass each draw
+    /// keeps the offsets set when it is recorded. One-shot calls (`Compute::dispatch`, ...) use
+    /// offset 0 for every dynamic slot.
+    pub fn set_dynamic_offsets(&mut self, offsets: &[u32]) -> Result<()> {
+        let result = self.dynamic_offsets_checked(offsets).map(|o| self.dynamic_offsets = o);
+        self.logged(result, || LoggedOp::SetDynamicOffsets(offsets.to_vec()))
+    }
+
+    fn dynamic_offsets_checked(&self, offsets: &[u32]) -> Result<DynamicOffsets> {
+        self.usable()?;
+        if offsets.len() > crate::MAX_DYNAMIC_CBV {
+            return Err(Error::Value(format!("{} dynamic offsets: at most {}", offsets.len(), crate::MAX_DYNAMIC_CBV)));
+        }
+        if let Some(o) = offsets.iter().find(|o| *o % crate::DYNAMIC_OFFSET_ALIGNMENT != 0) {
+            return Err(Error::Value(format!("dynamic offset {o} is not a multiple of {}", crate::DYNAMIC_OFFSET_ALIGNMENT)));
+        }
+        Ok(DynamicOffsets::new(offsets))
+    }
+
+    /// The offsets an operation on a pipeline whose dynamic constant buffers have windows
+    /// `dynamic` reads them at: those set, or zeros in a one-shot call that set none. Refuses
+    /// (`Error::Value`, before anything moves) a count that is not the pipeline's.
+    fn op_offsets(&self, dynamic: &[u32]) -> Result<DynamicOffsets> {
+        if dynamic.is_empty() {
+            return Ok(DynamicOffsets::default());
+        }
+        let set = self.dynamic_offsets.as_slice();
+        if set.is_empty() && self.zero_offsets {
+            return Ok(DynamicOffsets::new(&[0; crate::MAX_DYNAMIC_CBV][..dynamic.len()]));
+        }
+        if set.len() != dynamic.len() {
+            return Err(Error::Value(format!("dynamic offsets: expected {}, {} set (set_dynamic_offsets)", dynamic.len(), set.len())));
+        }
+        Ok(self.dynamic_offsets)
+    }
+
+    /// `op_offsets`, and each offset leaves its slot's window (`dynamic[i]` bytes) inside the
+    /// buffer bound at the slot now (`bindings`, the pipeline's).
+    fn check_offsets(&self, dynamic: &[u32], bindings: &Bindings) -> Result<()> {
+        let offsets = self.op_offsets(dynamic)?;
+        for (i, (&offset, &window)) in offsets.as_slice().iter().zip(dynamic).enumerate() {
+            if let Some(r) = bindings.get(BindingClass::Cbv, i as u32) {
+                let size = r.info().size;
+                if offset as u64 + window as u64 > size {
+                    return Err(Error::Value(format!("dynamic offset {offset} of b{i}: its {window}-byte window ends past the {size} bytes of the buffer bound there")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Run `c` on an `x * y * z` grid of thread groups.
     pub fn dispatch(&mut self, c: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
@@ -1220,6 +1287,7 @@ impl CommandList {
         self.kind_allows("dispatch", true, false)?;
         self.check_device(&c.device)?;
         c.check_push(push)?;
+        self.check_offsets(&c.dynamic_cbv, &c.bindings)?;
         let snap = self.snapped(c.bindings.stamp(), &|| c.snapshot(), |l, stamp, take| l.dispatch_with(c.pipe_ref(), stamp, take, [x, y, z], push))?;
         self.log_snapped(snap, |s| LoggedOp::dispatch(c, s, [x, y, z], push));
         Ok(())
@@ -1227,10 +1295,11 @@ impl CommandList {
 
     /// `dispatch` after its validation, with the bindings snapshot from `take` (see `snapped`).
     pub(crate) fn dispatch_with(&mut self, c: PipeRef<'_, dyn ComputeImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, groups: [u32; 3], push: &[u8]) -> Result<()> {
+        let offsets = self.op_offsets(c.dynamic_cbv)?;
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::COMPUTE, take, &mut uses);
         let declared = self.declared_uses(&mut uses, c.untracked(), Stages::COMPUTE);
-        self.run(&uses, c.untracked() && !declared, Op::Dispatch { pipeline: c.inner, bindings: &bindings, groups, push })?;
+        self.run(&uses, c.untracked() && !declared, Op::Dispatch { pipeline: c.inner, bindings: &bindings, offsets: offsets.as_slice(), groups, push })?;
         self.declared(declared);
         self.hold(c.inner, Some(bindings), c.samplers, c.heap);
         self.uses = uses;
@@ -1245,17 +1314,19 @@ impl CommandList {
         self.kind_allows("dispatch_indirect", true, false)?;
         self.check_device(&c.device)?;
         c.check_indirect(args, offset, push)?;
+        self.check_offsets(&c.dynamic_cbv, &c.bindings)?;
         let snap = self.snapped(c.bindings.stamp(), &|| c.snapshot(), |l, stamp, take| l.dispatch_indirect_with(c.pipe_ref(), stamp, take, args, offset, push))?;
         self.log_snapped(snap, |s| LoggedOp::dispatch_indirect(c, s, args, offset, push));
         Ok(())
     }
 
     pub(crate) fn dispatch_indirect_with(&mut self, c: PipeRef<'_, dyn ComputeImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        let offsets = self.op_offsets(c.dynamic_cbv)?;
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::COMPUTE, take, &mut uses);
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
         let declared = self.declared_uses(&mut uses, c.untracked(), Stages::COMPUTE);
-        self.run(&uses, c.untracked() && !declared, Op::DispatchIndirect { pipeline: c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        self.run(&uses, c.untracked() && !declared, Op::DispatchIndirect { pipeline: c.inner, bindings: &bindings, offsets: offsets.as_slice(), args: args.inner.as_ref(), offset, push })?;
         self.declared(declared);
         self.hold(c.inner, Some(bindings), c.samplers, c.heap);
         self.uses = uses;
@@ -1273,16 +1344,18 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
         }
         rt.check_push(push)?;
+        self.check_offsets(&rt.dynamic_cbv, &rt.bindings)?;
         let snap = self.snapped(rt.bindings.stamp(), &|| rt.snapshot(), |l, stamp, take| l.dispatch_rays_with(rt.pipe_ref(), stamp, take, [x, y, z], push))?;
         self.log_snapped(snap, |s| LoggedOp::dispatch_rays(rt, s, [x, y, z], push));
         Ok(())
     }
 
     pub(crate) fn dispatch_rays_with(&mut self, rt: PipeRef<'_, dyn RayTracerImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, size: [u32; 3], push: &[u8]) -> Result<()> {
+        let offsets = self.op_offsets(rt.dynamic_cbv)?;
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::RAY_TRACING, take, &mut uses);
         let declared = self.declared_uses(&mut uses, rt.untracked(), Stages::RAY_TRACING);
-        self.run(&uses, rt.untracked() && !declared, Op::DispatchRays { pipeline: rt.inner, bindings: &bindings, size, push })?;
+        self.run(&uses, rt.untracked() && !declared, Op::DispatchRays { pipeline: rt.inner, bindings: &bindings, offsets: offsets.as_slice(), size, push })?;
         self.declared(declared);
         self.hold(rt.inner, Some(bindings), rt.samplers, rt.heap);
         self.uses = uses;
@@ -1306,18 +1379,20 @@ impl CommandList {
             return Err(Error::Unsupported("ray tracing pipelines on this device".into()));
         }
         rt.check_indirect(args, offset, push)?;
+        self.check_offsets(&rt.dynamic_cbv, &rt.bindings)?;
         let snap = self.snapped(rt.bindings.stamp(), &|| rt.snapshot(), |l, stamp, take| l.dispatch_rays_indirect_with(rt.pipe_ref(), stamp, take, args, offset, push))?;
         self.log_snapped(snap, |s| LoggedOp::dispatch_rays_indirect(rt, s, args, offset, push));
         Ok(())
     }
 
     pub(crate) fn dispatch_rays_indirect_with(&mut self, rt: PipeRef<'_, dyn RayTracerImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, args: &Resource, offset: u64, push: &[u8]) -> Result<()> {
+        let offsets = self.op_offsets(rt.dynamic_cbv)?;
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::RAY_TRACING, take, &mut uses);
         let (access, stages) = self.device.inner.rays_indirect_args_access();
         self.resource_use(&mut uses, args, access, stages)?;
         let declared = self.declared_uses(&mut uses, rt.untracked(), Stages::RAY_TRACING);
-        self.run(&uses, rt.untracked() && !declared, Op::DispatchRaysIndirect { pipeline: rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        self.run(&uses, rt.untracked() && !declared, Op::DispatchRaysIndirect { pipeline: rt.inner, bindings: &bindings, offsets: offsets.as_slice(), args: args.inner.as_ref(), offset, push })?;
         self.declared(declared);
         self.hold(rt.inner, Some(bindings), rt.samplers, rt.heap);
         self.uses = uses;
@@ -1358,8 +1433,9 @@ impl CommandList {
         stamp: u64,
         take: &dyn Fn() -> Snapshot,
         indirect: Option<(&Resource, Option<(&Resource, u64)>)>,
-        command: impl FnOnce(Arc<dyn RasterizerImpl>, RecordedBindings) -> PassCommand,
+        command: impl FnOnce(Arc<dyn RasterizerImpl>, RecordedBindings, DynamicOffsets) -> PassCommand,
     ) -> Result<()> {
+        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let pass = self.pass.as_ref().ok_or_else(|| Error::Value("no render pass is open".into()))?;
         if r.state.rtv_formats != pass.formats.0 || r.state.dsv_format != pass.formats.1 {
             return Err(Error::Value(format!(
@@ -1382,7 +1458,7 @@ impl CommandList {
         pass.add_uses(&uses)?;
         pass.untracked |= r.pipe.untracked() && !declared;
         pass.declared |= declared;
-        pass.commands.push(command(r.pipe.inner.clone(), bindings.clone()));
+        pass.commands.push(command(r.pipe.inner.clone(), bindings.clone(), offsets));
         self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
@@ -1399,6 +1475,7 @@ impl CommandList {
         self.check_device(&r.device)?;
         r.check_vertex()?;
         r.check_push(push)?;
+        self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_with(r.raster_ref(), stamp, take, vertices, instances, first_vertex, first_instance, push))?;
         self.log_snapped(snap, |s| LoggedOp::draw(r, s, vertices, instances, first_vertex, first_instance, push));
         Ok(())
@@ -1407,12 +1484,13 @@ impl CommandList {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: push.to_vec() });
+            return self.pass_draw(r, stamp, take, None, |pipeline, bindings, offsets| PassCommand::Draw { pipeline, bindings, offsets, vertices, instances, first_vertex, first_instance, push: push.to_vec() });
         }
         self.check_baked(r)?;
+        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
-        self.run(&uses, r.pipe.untracked() && !declared, Op::Draw { pipeline: r.pipe.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
+        self.run(&uses, r.pipe.untracked() && !declared, Op::Draw { pipeline: r.pipe.inner, bindings: &bindings, offsets: offsets.as_slice(), vertices, instances, first_vertex, first_instance, push })?;
         self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
@@ -1427,6 +1505,7 @@ impl CommandList {
         self.kind_allows("draw_indirect", false, false)?;
         self.check_device(&r.device)?;
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDIRECT_ARGS_SIZE)?;
+        self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
         self.log_snapped(snap, |s| LoggedOp::draw_indirect(r, s, &indirect, push));
         Ok(())
@@ -1434,9 +1513,10 @@ impl CommandList {
 
     pub(crate) fn draw_indirect_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndirect {
+            return self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings, offsets| PassCommand::DrawIndirect {
                 pipeline,
                 bindings,
+                offsets,
                 args: indirect.args.inner.clone(),
                 offset: indirect.offset,
                 draw_count: indirect.draw_count,
@@ -1446,6 +1526,7 @@ impl CommandList {
             });
         }
         self.check_baked(r)?;
+        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
         let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
@@ -1455,6 +1536,7 @@ impl CommandList {
             Op::DrawIndirect {
                 pipeline: r.pipe.inner,
                 bindings: &bindings,
+                offsets: offsets.as_slice(),
                 args: indirect.args.inner.as_ref(),
                 offset: indirect.offset,
                 draw_count: indirect.draw_count,
@@ -1476,6 +1558,7 @@ impl CommandList {
         self.kind_allows("dispatch_mesh", false, false)?;
         self.check_device(&r.device)?;
         r.check_mesh(x, y, z, push)?;
+        self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.dispatch_mesh_with(r.raster_ref(), stamp, take, [x, y, z], push))?;
         self.log_snapped(snap, |s| LoggedOp::dispatch_mesh(r, s, [x, y, z], push));
         Ok(())
@@ -1483,12 +1566,13 @@ impl CommandList {
 
     pub(crate) fn dispatch_mesh_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, groups: [u32; 3], push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::DispatchMesh { pipeline, bindings, groups, push: push.to_vec() });
+            return self.pass_draw(r, stamp, take, None, |pipeline, bindings, offsets| PassCommand::DispatchMesh { pipeline, bindings, offsets, groups, push: push.to_vec() });
         }
         self.check_baked(r)?;
+        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
-        self.run(&uses, r.pipe.untracked() && !declared, Op::DispatchMesh { pipeline: r.pipe.inner, bindings: &bindings, groups, push })?;
+        self.run(&uses, r.pipe.untracked() && !declared, Op::DispatchMesh { pipeline: r.pipe.inner, bindings: &bindings, offsets: offsets.as_slice(), groups, push })?;
         self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
@@ -1502,6 +1586,7 @@ impl CommandList {
         self.kind_allows("dispatch_mesh_indirect", false, false)?;
         self.check_device(&r.device)?;
         r.check_mesh_indirect(&indirect, push)?;
+        self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.dispatch_mesh_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
         self.log_snapped(snap, |s| LoggedOp::dispatch_mesh_indirect(r, s, &indirect, push));
         Ok(())
@@ -1509,9 +1594,10 @@ impl CommandList {
 
     pub(crate) fn dispatch_mesh_indirect_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, indirect: DispatchMeshIndirect<'_>, push: &[u8]) -> Result<()> {
         if self.pass.is_some() {
-            return self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DispatchMeshIndirect {
+            return self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings, offsets| PassCommand::DispatchMeshIndirect {
                 pipeline,
                 bindings,
+                offsets,
                 args: indirect.args.inner.clone(),
                 offset: indirect.offset,
                 draw_count: indirect.draw_count,
@@ -1521,6 +1607,7 @@ impl CommandList {
             });
         }
         self.check_baked(r)?;
+        let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
         let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
@@ -1530,6 +1617,7 @@ impl CommandList {
             Op::DispatchMeshIndirect {
                 pipeline: r.pipe.inner,
                 bindings: &bindings,
+                offsets: offsets.as_slice(),
                 args: indirect.args.inner.as_ref(),
                 offset: indirect.offset,
                 draw_count: indirect.draw_count,
@@ -1808,6 +1896,7 @@ impl CommandList {
         if end > size {
             return Err(Error::Value(format!("{indices} indices from index {first_index} at offset {offset} need {end} bytes, the index buffer has {size}")));
         }
+        self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| {
             l.draw_indexed_with(r.raster_ref(), stamp, take, indices, instances, first_index, base_vertex, first_instance, push)
         })?;
@@ -1830,7 +1919,7 @@ impl CommandList {
         first_instance: u32,
         push: &[u8],
     ) -> Result<()> {
-        self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push: push.to_vec() })
+        self.pass_draw(r, stamp, take, None, |pipeline, bindings, offsets| PassCommand::DrawIndexed { pipeline, bindings, offsets, indices, instances, first_index, base_vertex, first_instance, push: push.to_vec() })
     }
 
     /// Indexed draws with arguments from a GPU buffer ([`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)
@@ -1844,15 +1933,17 @@ impl CommandList {
             return Err(Error::Value("draw_indexed_indirect needs set_index_buffer first (in this pass)".into()));
         }
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
+        self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indexed_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
         self.log_snapped(snap, |s| LoggedOp::draw_indexed_indirect(r, s, &indirect, push));
         Ok(())
     }
 
     pub(crate) fn draw_indexed_indirect_with(&mut self, r: RasterRef<'_>, stamp: u64, take: &dyn Fn() -> Snapshot, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
-        self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings| PassCommand::DrawIndexedIndirect {
+        self.pass_draw(r, stamp, take, Some((indirect.args, indirect.count)), |pipeline, bindings, offsets| PassCommand::DrawIndexedIndirect {
             pipeline,
             bindings,
+            offsets,
             args: indirect.args.inner.clone(),
             offset: indirect.offset,
             draw_count: indirect.draw_count,
@@ -3883,6 +3974,171 @@ mod tests {
             }
             assert_eq!(log.lock().unwrap().full_barriers, 0);
             assert!(log.lock().unwrap().submitted.iter().all(|s| !s.full), "{second_copy}");
+        }
+    }
+
+    // Dynamic constant-buffer offsets (spec 2026-11-28-bindless-gaps §4, plan 2026-12-04 Task 3).
+
+    fn sized_buffer(device: &Device, size: u64) -> Resource {
+        device.create_buffer(BufferDesc { size, ..Default::default() }).unwrap()
+    }
+
+    /// A compute pipeline whose CBVs `cbv` are dynamic with windows `windows`.
+    fn dynamic_compute(device: &Device, cbv: &[&Resource], windows: &[u32]) -> Result<Compute> {
+        device.create_compute(&blob(), ComputeDesc { cbv, dynamic_cbv: windows, ..Default::default() })
+    }
+
+    fn offsets_log(log: &Arc<Mutex<Log>>) -> Vec<Vec<u32>> {
+        std::mem::take(&mut log.lock().unwrap().dynamic_offsets)
+    }
+
+    #[test]
+    fn dynamic_offsets_reach_backend() {
+        let (device, log) = fake(None);
+        let cb = sized_buffer(&device, 1024);
+        let c = dynamic_compute(&device, &[&cb], &[256]).unwrap();
+        let plain = device.create_compute(&blob(), ComputeDesc { cbv: &[&cb], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        for offset in [0, 256, 512] {
+            list.set_dynamic_offsets(&[offset]).unwrap();
+            list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        }
+        // A pipeline without dynamic constant buffers ignores the offsets.
+        list.dispatch(&plain, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(offsets_log(&log), [vec![0], vec![256], vec![512], vec![]]);
+    }
+
+    #[test]
+    fn dynamic_offsets_must_be_aligned() {
+        let (device, _log) = fake(None);
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.set_dynamic_offsets(&[100])));
+        assert!(value(list.set_dynamic_offsets(&[0, 128])));
+        assert!(value(list.set_dynamic_offsets(&[0; 9])), "at most MAX_DYNAMIC_CBV");
+        list.set_dynamic_offsets(&[0, 256, 65536]).unwrap();
+        list.set_dynamic_offsets(&[]).unwrap();
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn dynamic_offsets_count_mismatch() {
+        let (device, log) = fake(None);
+        let (a, b) = (sized_buffer(&device, 1024), sized_buffer(&device, 1024));
+        let c = dynamic_compute(&device, &[&a, &b], &[256, 256]).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.dispatch(&c, 1, 1, 1, &[])), "none set");
+        list.set_dynamic_offsets(&[0]).unwrap();
+        let e = list.dispatch(&c, 1, 1, 1, &[]).unwrap_err();
+        assert!(matches!(&e, Error::Value(m) if m.contains("expected 2")), "{e}");
+        // A validation error: the list stays usable.
+        list.set_dynamic_offsets(&[0, 512]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(offsets_log(&log), [vec![0, 512]]);
+    }
+
+    #[test]
+    fn dynamic_offsets_out_of_range() {
+        let (device, log) = fake(None);
+        let cb = sized_buffer(&device, 1024);
+        let c = dynamic_compute(&device, &[&cb], &[256]).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.set_dynamic_offsets(&[768]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        list.set_dynamic_offsets(&[1024]).unwrap();
+        assert!(value(list.dispatch(&c, 1, 1, 1, &[])), "the window ends past the buffer");
+        // Checked against what is bound when the operation is recorded.
+        c.bind_cbv(0, &sized_buffer(&device, 512)).unwrap();
+        list.set_dynamic_offsets(&[512]).unwrap();
+        assert!(value(list.dispatch(&c, 1, 1, 1, &[])));
+        list.set_dynamic_offsets(&[256]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(offsets_log(&log), [vec![768], vec![256]]);
+    }
+
+    #[test]
+    fn dynamic_cbv_refused_on_heap_pipeline() {
+        let (device, _log) = fake(None);
+        let heap = device.create_descriptor_heap(crate::DescriptorHeapDesc { resources: 4, samplers: 0 }).unwrap();
+        let e = device.create_compute(&blob(), ComputeDesc { heap: Some(&heap), dynamic_cbv: &[256], ..Default::default() }).err().unwrap();
+        assert!(matches!(&e, Error::Unsupported(m) if m.contains("heap")), "{e}");
+        let e = device.create_rasterizer(&blob(), &blob(), RasterizerDesc { heap: Some(&heap), rtv_formats: &[RGBA], dynamic_cbv: &[256], ..Default::default() }).err().unwrap();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        let e = device.create_raytracer(&blob(), RayTracerDesc { heap: Some(&heap), dynamic_cbv: &[256], ..Default::default() }).err().unwrap();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        // Bindless pipelines may have them (in the slot set).
+        let cb = sized_buffer(&device, 1024);
+        device.create_compute(&blob(), ComputeDesc { cbv: &[&cb], bindless: 4, dynamic_cbv: &[256], ..Default::default() }).unwrap();
+    }
+
+    #[test]
+    fn dynamic_cbv_window_validation() {
+        let (device, log) = fake(None);
+        let cb = sized_buffer(&device, 1 << 20);
+        for windows in [&[0][..], &[8], &[65536 + 16], &[256; 9]] {
+            let cbv = vec![&cb; windows.len()];
+            assert!(matches!(dynamic_compute(&device, &cbv, windows), Err(Error::Value(_))), "{windows:?}");
+        }
+        dynamic_compute(&device, &[&cb], &[65536]).unwrap();
+        // The slots are bound when the pipeline is created, to buffers of at least the window.
+        assert!(matches!(dynamic_compute(&device, &[], &[256]), Err(Error::Value(_))));
+        assert!(matches!(dynamic_compute(&device, &[&sized_buffer(&device, 128)], &[256]), Err(Error::Value(_))));
+        log.lock().unwrap().no_dynamic_cbv = true;
+        assert!(matches!(dynamic_compute(&device, &[&cb], &[256]), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn dynamic_offsets_per_draw_in_pass() {
+        let (device, log) = fake(None);
+        let cb = sized_buffer(&device, 4096);
+        let t = texture(&device);
+        let r = device.create_rasterizer(&blob(), &blob(), RasterizerDesc { rtv_formats: &[RGBA], cbv: &[&cb], dynamic_cbv: &[256], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        begin(&mut list, &t);
+        for offset in [0, 256, 512] {
+            list.set_dynamic_offsets(&[offset]).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        }
+        list.set_dynamic_offsets(&[1024]).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap();
+        assert_eq!(offsets_log(&log), [vec![0], vec![256], vec![512]], "each draw keeps the offsets it was recorded with");
+    }
+
+    #[test]
+    fn one_shot_calls_use_offset_zero() {
+        let (device, log) = fake(None);
+        let cb = sized_buffer(&device, 1024);
+        let c = dynamic_compute(&device, &[&cb, &cb], &[256, 512]).unwrap();
+        c.dispatch(1, 1, 1, &[]).unwrap();
+        assert_eq!(offsets_log(&log), [vec![0, 0]]);
+    }
+
+    #[test]
+    fn recorded_dynamic_offsets_replay() {
+        for second_copy in [false, true] {
+            let (device, log) = if second_copy { fake(None) } else { replaying(false) };
+            log.lock().unwrap().second_copy = second_copy;
+            let cb = sized_buffer(&device, 1024);
+            let c = dynamic_compute(&device, &[&cb], &[256]).unwrap();
+            let mut list = device.create_reusable_command_list().unwrap();
+            list.set_dynamic_offsets(&[256]).unwrap();
+            list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+            list.set_dynamic_offsets(&[768]).unwrap();
+            list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+            assert_eq!(offsets_log(&log), [vec![256], vec![768]]);
+            let recorded = list.finish().unwrap();
+            if second_copy {
+                assert_eq!(offsets_log(&log), [vec![256], vec![768]], "the second copy records the same offsets");
+            }
+            for _ in 0..2 {
+                device.submit_recorded(&recorded).unwrap();
+                if !second_copy {
+                    assert_eq!(offsets_log(&log), [vec![256], vec![768]], "each replay records the same offsets");
+                }
+            }
         }
     }
 }

@@ -21,6 +21,8 @@ pub(crate) struct PipeRef<'a, T: ?Sized> {
     pub heap: Option<&'a DescriptorHeap>,
     /// Bindless slots per class (0: classic binding; always 0 for ray tracing pipelines).
     pub bindless: u32,
+    /// The window sizes of its dynamic constant buffers (empty: none).
+    pub dynamic_cbv: &'a [u32],
 }
 
 impl<T: ?Sized> Clone for PipeRef<'_, T> {
@@ -44,15 +46,16 @@ pub(crate) struct Pipe<T: ?Sized> {
     samplers: Vec<Arc<dyn SamplerImpl>>,
     heap: Option<DescriptorHeap>,
     bindless: u32,
+    dynamic_cbv: Vec<u32>,
 }
 
 impl<T: ?Sized> Pipe<T> {
     fn of(p: PipeRef<'_, T>) -> Self {
-        Self { inner: p.inner.clone(), samplers: p.samplers.to_vec(), heap: p.heap.cloned(), bindless: p.bindless }
+        Self { inner: p.inner.clone(), samplers: p.samplers.to_vec(), heap: p.heap.cloned(), bindless: p.bindless, dynamic_cbv: p.dynamic_cbv.to_vec() }
     }
 
     fn as_ref(&self) -> PipeRef<'_, T> {
-        PipeRef { inner: &self.inner, samplers: &self.samplers, heap: self.heap.as_ref(), bindless: self.bindless }
+        PipeRef { inner: &self.inner, samplers: &self.samplers, heap: self.heap.as_ref(), bindless: self.bindless, dynamic_cbv: &self.dynamic_cbv }
     }
 }
 
@@ -88,20 +91,20 @@ impl LoggedRaster {
 
 impl Compute {
     pub(crate) fn pipe_ref(&self) -> PipeRef<'_, dyn ComputeImpl> {
-        PipeRef { inner: &self.inner, samplers: &self._samplers, heap: self.heap.as_ref(), bindless: self.bindless }
+        PipeRef { inner: &self.inner, samplers: &self._samplers, heap: self.heap.as_ref(), bindless: self.bindless, dynamic_cbv: &self.dynamic_cbv }
     }
 }
 
 impl RayTracer {
     pub(crate) fn pipe_ref(&self) -> PipeRef<'_, dyn RayTracerImpl> {
-        PipeRef { inner: &self.inner, samplers: &self._samplers, heap: self.heap.as_ref(), bindless: 0 }
+        PipeRef { inner: &self.inner, samplers: &self._samplers, heap: self.heap.as_ref(), bindless: 0, dynamic_cbv: &self.dynamic_cbv }
     }
 }
 
 impl Rasterizer {
     pub(crate) fn raster_ref(&self) -> RasterRef<'_> {
         RasterRef {
-            pipe: PipeRef { inner: &self.inner, samplers: &self._samplers, heap: self.heap.as_ref(), bindless: self.bindless },
+            pipe: PipeRef { inner: &self.inner, samplers: &self._samplers, heap: self.heap.as_ref(), bindless: self.bindless, dynamic_cbv: &self.dynamic_cbv },
             state: &self.state,
             targets: &self.targets,
             depth_target: self.depth_target.as_ref(),
@@ -232,6 +235,8 @@ pub(crate) enum LoggedOp {
     HeapAccesses(Vec<(Resource, HeapAccess)>),
     SetHeapAccesses(Vec<(Resource, HeapAccess)>),
     ClearHeapAccesses,
+    /// `set_dynamic_offsets`: a replay sets the same before the same operations.
+    SetDynamicOffsets(Vec<u32>),
     /// Group events keep the number they were recorded with: a replay reports the same events.
     PushGroup { seq: u32, name: String },
     PopGroup { seq: u32 },
@@ -355,6 +360,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
             LoggedOp::HeapAccesses(uses) => list.heap_accesses(&borrowed_accesses(uses))?,
             LoggedOp::SetHeapAccesses(uses) => list.set_heap_accesses(&borrowed_accesses(uses))?,
             LoggedOp::ClearHeapAccesses => list.clear_heap_accesses(),
+            LoggedOp::SetDynamicOffsets(offsets) => list.set_dynamic_offsets(offsets)?,
             LoggedOp::PushGroup { seq, name } => list.push_group_with(*seq, name),
             LoggedOp::PopGroup { seq } => list.pop_group_with(*seq)?,
             LoggedOp::Marker { seq, name } => list.marker_with(*seq, name),

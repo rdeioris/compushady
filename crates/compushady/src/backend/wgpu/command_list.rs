@@ -216,15 +216,15 @@ impl CommandListImpl for WgpuCommandList {
 
     fn record(&mut self, op: Op<'_>) -> Result<()> {
         match op {
-            Op::Dispatch { pipeline, bindings, groups: [x, y, z], push } => {
+            Op::Dispatch { pipeline, bindings, groups: [x, y, z], push, .. } => {
                 let (c, groups) = (compute(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
                 c.record(self.pass()?, groups, push, |p| p.dispatch_workgroups(x, y, z));
             }
-            Op::DispatchIndirect { pipeline, bindings, args, offset, push } => {
+            Op::DispatchIndirect { pipeline, bindings, args, offset, push, .. } => {
                 let (c, groups, buffer) = (compute(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
                 c.record(self.pass()?, groups, push, |p| p.dispatch_workgroups_indirect(buffer, offset));
             }
-            Op::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push } => {
+            Op::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push, .. } => {
                 let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
                 let draw = |p: &mut wgpu::RenderPass<'_>| p.draw(first_vertex..first_vertex + vertices, first_instance..first_instance + instances);
                 match self.render.as_mut() {
@@ -237,7 +237,7 @@ impl CommandListImpl for WgpuCommandList {
                     None => r.record_draw(self.encoder()?, groups, push, draw),
                 }
             }
-            Op::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push } => {
+            Op::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push, .. } => {
                 if count.is_some() {
                     return Err(Error::Unsupported("indirect draw counts on wgpu/WebGPU".into()));
                 }
@@ -256,14 +256,14 @@ impl CommandListImpl for WgpuCommandList {
                     None => r.record_draw(self.encoder()?, groups, push, draw),
                 }
             }
-            Op::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push } => {
+            Op::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push, .. } => {
                 let (r, groups) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?);
                 let index = self.index_format;
                 let pass = self.render()?;
                 r.prepare(pass, groups, push, index);
                 pass.draw_indexed(first_index..first_index + indices, base_vertex, first_instance..first_instance + instances);
             }
-            Op::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push } => {
+            Op::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push, .. } => {
                 if count.is_some() {
                     return Err(Error::Unsupported("indexed indirect draw counts on wgpu/WebGPU".into()));
                 }

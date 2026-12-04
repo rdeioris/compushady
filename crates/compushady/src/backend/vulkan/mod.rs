@@ -2258,6 +2258,8 @@ impl DeviceImpl for VulkanDevice {
             async_compute: l.is_some() && self.plan.compute != MAIN,
             copy_queue: l.is_some() && self.plan.copy != MAIN,
             copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
+            // Not bound yet: pipelines with `dynamic_cbv` are refused.
+            dynamic_constant_buffers: false,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

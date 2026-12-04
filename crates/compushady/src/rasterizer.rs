@@ -119,6 +119,9 @@ pub struct RasterizerDesc<'a> {
     pub cull: CullMode,
     /// Default: `TriangleList`.
     pub topology: Topology,
+    /// Dynamic constant buffers: the window size of CBV slots `0..dynamic_cbv.len()`, which
+    /// take an offset per draw (see [`ComputeDesc::dynamic_cbv`](crate::ComputeDesc::dynamic_cbv)).
+    pub dynamic_cbv: &'a [u32],
 }
 
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
@@ -231,6 +234,8 @@ pub struct Rasterizer {
     /// Mesh pipelines: the device's limits.
     mesh: Option<crate::MeshShaderLimits>,
     pub(crate) heap: Option<crate::DescriptorHeap>,
+    /// The window sizes of its dynamic constant buffers (`RasterizerDesc::dynamic_cbv`).
+    pub(crate) dynamic_cbv: Vec<u32>,
     pub(crate) device: Device,
 }
 
@@ -323,7 +328,7 @@ impl Device {
         let target_colors: Vec<Format> = desc.rtv.iter().filter_map(|t| t.info().texture.map(|x| x.format)).collect();
         let target_depth = desc.dsv.and_then(|t| t.info().texture.map(|x| x.format));
         let state = Arc::new(crate::raster_state::resolve(&desc, (&target_colors, target_depth), self.capabilities().dual_source_blending, mesh)?);
-        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
+        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
         // Names are looked up in every stage.
         let lists = crate::binding_lists(
             || {
@@ -348,6 +353,7 @@ impl Device {
             desc.named,
             desc.named_samplers,
         )?;
+        crate::check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, stages, desc.bindless > 0)?;
         let blobs = stages.iter().map(|s| self.pipeline_blob(*s)).collect::<Result<Vec<_>>>()?;
         let color_targets: Vec<Texture> = desc.rtv.iter().map(|t| (*t).clone()).collect();
         let depth_target = desc.dsv.cloned();
@@ -370,6 +376,7 @@ impl Device {
                     push_size: desc.push_size,
                     bindless: desc.bindless,
                     heap: desc.heap.map(|h| &h.inner),
+                    dynamic_cbv: desc.dynamic_cbv,
                 },
                 wireframe: desc.wireframe,
                 ccw: desc.ccw,
@@ -389,6 +396,7 @@ impl Device {
             reflection: lists.reflection,
             mesh: mesh.then(|| self.inner.mesh_shader_limits()).flatten(),
             heap: desc.heap.cloned(),
+            dynamic_cbv: desc.dynamic_cbv.to_vec(),
             device: self.clone(),
         })
     }

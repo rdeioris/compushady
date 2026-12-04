@@ -245,8 +245,12 @@ impl DescriptorHeap {
     }
 }
 
-/// Pipelines reading a heap get nothing from slots.
-pub(crate) fn check_heap_pipeline(heap: Option<&DescriptorHeap>, slot_items: usize, bindless: u32) -> Result<()> {
+/// Pipelines reading a heap get nothing from slots, and have no dynamic constant buffers
+/// (`dynamic_cbv`: they are slots; plan 2026-12-04-bindless-gaps Q2).
+pub(crate) fn check_heap_pipeline(heap: Option<&DescriptorHeap>, slot_items: usize, bindless: u32, dynamic_cbv: usize) -> Result<()> {
+    if heap.is_some() && dynamic_cbv > 0 {
+        return Err(Error::Unsupported("dynamic constant buffers on heap pipelines".into()));
+    }
     if heap.is_some() && (slot_items > 0 || bindless > 0) {
         return Err(Error::Value(
             "a pipeline using a DescriptorHeap reads every resource from it: leave cbv/srv/uav/samplers, named and bindless empty (pass indices in push constants or buffers)".into(),

@@ -444,8 +444,9 @@ impl Device {
     /// precompiled [`ShaderBlob`].
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
         self.alive()?;
-        heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless)?;
+        heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
         let lists = binding_lists(|| shader.reflection(), || shader.declared_reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, &[shader as &dyn ShaderSource], desc.bindless > 0)?;
         let blob = self.pipeline_blob(shader)?;
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
@@ -481,6 +482,7 @@ impl Device {
                 push_size: desc.push_size,
                 bindless: desc.bindless,
                 heap: desc.heap.map(|h| &h.inner),
+                dynamic_cbv: desc.dynamic_cbv,
             },
         ))?;
         let bindings = BindingTable::new(&cbv, &srv, &uav);
@@ -492,6 +494,7 @@ impl Device {
             _samplers: samplers.into_iter().flatten().collect(),
             reflection: lists.reflection,
             heap: desc.heap.cloned(),
+            dynamic_cbv: desc.dynamic_cbv.to_vec(),
             device: self.clone(),
         })
     }
@@ -1016,6 +1019,57 @@ pub struct ComputeDesc<'a> {
     pub named: &'a [(&'a str, &'a Resource)],
     /// Samplers by name, instead of `samplers`.
     pub named_samplers: &'a [(&'a str, &'a Sampler)],
+    /// Dynamic constant buffers (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md
+    /// §4): CBV slots `0..dynamic_cbv.len()` take a byte offset per operation
+    /// ([`CommandList::set_dynamic_offsets`]), and `dynamic_cbv[i]` is the size in bytes of the
+    /// window slot `i` shows at its offset. At most [`MAX_DYNAMIC_CBV`]; each size a non-zero
+    /// multiple of 16, at most `Limits::max_constant_buffer_range`. The slots must be bound
+    /// when the pipeline is created, to buffers of at least the window. Not on descriptor heap
+    /// pipelines (`Error::Unsupported`); needs `Capabilities::dynamic_constant_buffers`.
+    pub dynamic_cbv: &'a [u32],
+}
+
+/// Refuse a `dynamic_cbv` the device or the pipeline cannot have (see [`ComputeDesc::dynamic_cbv`]).
+/// `cbv` is the pipeline's CBV list, `stages` its shaders: where every stage has a reflection
+/// (not bindless), each dynamic slot must be a constant buffer a stage declares.
+pub(crate) fn check_dynamic_cbv(device: &Device, dynamic: &[u32], cbv: &[Option<&Resource>], stages: &[&dyn ShaderSource], bindless: bool) -> Result<()> {
+    if dynamic.is_empty() {
+        return Ok(());
+    }
+    if !device.capabilities().dynamic_constant_buffers {
+        return Err(Error::Unsupported(format!("dynamic constant buffers on the {} backend", device.backend().name())));
+    }
+    if dynamic.len() > MAX_DYNAMIC_CBV {
+        return Err(Error::Value(format!("{} dynamic constant buffers: at most {MAX_DYNAMIC_CBV}", dynamic.len())));
+    }
+    let max = device.limits().max_constant_buffer_range;
+    for (i, &size) in dynamic.iter().enumerate() {
+        if size == 0 || size % 16 != 0 || size > max {
+            return Err(Error::Value(format!("dynamic constant buffer b{i}: a window of {size} bytes (a non-zero multiple of 16, at most max_constant_buffer_range, {max})")));
+        }
+        let Some(Some(r)) = cbv.get(i) else {
+            return Err(Error::Value(format!("dynamic constant buffer b{i} is not bound: bind a buffer of at least {size} bytes when creating the pipeline")));
+        };
+        if !r.info().is_buffer() || r.inner.is_acceleration_structure() {
+            return Err(Error::Value(format!("dynamic constant buffer b{i} must be a buffer")));
+        }
+        if r.size() < size as u64 {
+            return Err(Error::Value(format!("dynamic constant buffer b{i}: the buffer bound ({} bytes) is smaller than its window ({size} bytes)", r.size())));
+        }
+    }
+    if bindless {
+        return Ok(());
+    }
+    // Where it is known (every stage has a reflection), each dynamic slot is a CBV of a stage.
+    let mut slots = Vec::new();
+    for stage in stages {
+        let Ok(reflection) = stage.declared_reflection() else { return Ok(()) };
+        slots.extend(reflection.bindings.iter().filter(|b| b.class == BindingClass::Cbv).map(|b| b.slot));
+    }
+    if let Some(i) = (0..dynamic.len() as u32).find(|i| !slots.contains(i)) {
+        return Err(Error::Value(format!("dynamic constant buffer b{i}: the shader declares no constant buffer there")));
+    }
+    Ok(())
 }
 
 /// The slot lists of a pipeline: given by slot, or resolved from names against the shader
@@ -1301,6 +1355,8 @@ pub struct Compute {
     reflection: Option<Arc<Names>>,
     /// The descriptor heap the pipeline reads from (kept alive, told about submitted work).
     heap: Option<DescriptorHeap>,
+    /// The window sizes of its dynamic constant buffers (`ComputeDesc::dynamic_cbv`).
+    dynamic_cbv: Vec<u32>,
     device: Device,
 }
 

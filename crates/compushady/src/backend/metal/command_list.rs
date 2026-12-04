@@ -805,12 +805,12 @@ impl CommandListImpl for MetalCommandList {
 impl MetalCommandList {
     fn record_op(&mut self, op: Op<'_>) -> Result<()> {
         match op {
-            Op::Dispatch { pipeline: p, bindings, groups, push } => {
+            Op::Dispatch { pipeline: p, bindings, groups, push, .. } => {
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 self.compute_op(c.is_bindless() || v.untracked().0, |enc, residency| c.encode_dispatch(enc, residency, v, groups, push))
             }
-            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push } => {
+            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, .. } => {
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let touches = c.is_bindless() || v.untracked().0 || is_untracked(args);
@@ -819,13 +819,13 @@ impl MetalCommandList {
                 self.split |= self.untracked_hazards.contains(&address(args));
                 self.compute_op(touches, |enc, residency| c.encode_dispatch_indirect(enc, residency, v, args, offset, push))
             }
-            Op::DispatchRays { pipeline: p, bindings, size, push } => {
+            Op::DispatchRays { pipeline: p, bindings, size, push, .. } => {
                 // The RayTracer is emulated by a compute pipeline (see `shaders::rt_emulation`).
                 let rt = (p.as_ref() as &dyn Any).downcast_ref::<MetalRayTracer>().ok_or_else(|| Error::Value("Expected a metal RayTracer".into()))?;
                 let v = version(bindings)?;
                 self.compute_op(rt.compute().is_bindless() || v.untracked().0, |enc, residency| rt.encode_rays(enc, residency, v, size, push))
             }
-            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push } => {
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, .. } => {
                 let rt = (p.as_ref() as &dyn Any).downcast_ref::<MetalRayTracer>().ok_or_else(|| Error::Value("Expected a metal RayTracer".into()))?;
                 let v = version(bindings)?;
                 let args_buffer = resource(args)?.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be in a Buffer".into()))?;
@@ -838,34 +838,34 @@ impl MetalCommandList {
                 let touches = rt.compute().is_bindless() || v.untracked().0 || is_untracked(args);
                 self.compute_op(touches, |enc, residency| rt.encode_rays_indirect(enc, residency, v, &args_buffer, offset, &slot, slot_offset as usize, push))
             }
-            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push } => {
+            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, .. } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 self.draw_op(r, v, &[], RenderOp::Draw { vertices, instances, first_vertex, first_instance }, push)
             }
-            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
+            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::DrawIndirect { args, offset, draw_count, stride, count: count.is_some() };
                 self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push)
             }
-            Op::DispatchMesh { pipeline: p, bindings, groups, push } => {
+            Op::DispatchMesh { pipeline: p, bindings, groups, push, .. } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 self.draw_op(r, v, &[], RenderOp::Mesh { groups }, push)
             }
-            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
+            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::MeshIndirect { args, offset, draw_count, stride, count: count.is_some() };
                 self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push)
             }
-            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push } => {
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, .. } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 self.pass_draw(r, v, &[], RenderOp::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, push)
             }
-            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push } => {
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::DrawIndexedIndirect { args, offset, draw_count, stride, count: count.is_some() };

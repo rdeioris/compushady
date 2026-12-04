@@ -1025,6 +1025,8 @@ impl DeviceImpl for D3d12Device {
             async_compute: l.is_some(),
             copy_queue: l.is_some(),
             copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
+            // Not bound yet: pipelines with `dynamic_cbv` are refused.
+            dynamic_constant_buffers: false,
         }
     }
     fn int64_ops(&self) -> bool {

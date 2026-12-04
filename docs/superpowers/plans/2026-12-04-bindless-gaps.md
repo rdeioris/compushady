@@ -254,7 +254,7 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 **Files:** `lib.rs` (ComputeDesc 990-1008, `create_compute` 434-480), `rasterizer.rs` (RasterizerDesc 82 derives Default), `raytracer.rs` (RayTracerDesc 42, manual Default; add the field there), the mesh rasterizer desc, `backend/mod.rs` (`ComputeDescImpl` 926-941, Op 360-430), `command_list.rs`, `oplog.rs`, `fake.rs`, `types.rs`.
 
 **Changes:**
-- [ ] **3.1 Descriptors.**
+- [x] **3.1 Descriptors.**
   - Add `pub dynamic_cbv: &'a [u32]` to the four descs (Q1), defaulting to empty.
   - Validate:
     - length ≤ 8;
@@ -263,17 +263,17 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
   - Refuse on heap pipelines (Q2), in `check_heap_pipeline` (heap.rs:249).
   - Refuse when `!capabilities().dynamic_constant_buffers` (new capability, true on all four backends once they are done; the fake reports true).
   - Pass the sizes to `ComputeDescImpl`.
-- [ ] **3.2 Binding check.** Dynamic CBV slots must bind a buffer (or a buffer view) whose size ≥ window. The window at the largest offset is checked at `set_dynamic_offsets` time against the bound buffer: `offset + window <= bound.size()`. `binding_lists` (lib.rs:1032-1053) gains a CBV check (see Task 4.4).
-- [ ] **3.3 `CommandList::set_dynamic_offsets(&mut self, offsets: &[u32]) -> Result<()>`.**
+- [x] **3.2 Binding check.** Dynamic CBV slots must bind a buffer (or a buffer view) whose size ≥ window. The window at the largest offset is checked at `set_dynamic_offsets` time against the bound buffer: `offset + window <= bound.size()`. `binding_lists` (lib.rs:1032-1053) gains a CBV check (see Task 4.4).
+- [x] **3.3 `CommandList::set_dynamic_offsets(&mut self, offsets: &[u32]) -> Result<()>`.**
   - Each offset must be a multiple of 256 (spec §4.2; that is also the D3D12 CBV, Vulkan worst-case and wgpu requirement).
   - Store it in `self.dynamic_offsets: SmallVec<[u32; 8]>`.
   - Log `LoggedOp::SetDynamicOffsets(Vec<u32>)`.
-- [ ] **3.4 Emission.** Before each operation of a pipeline whose `dynamic_cbv.len() == n > 0`:
+- [x] **3.4 Emission.** Before each operation of a pipeline whose `dynamic_cbv.len() == n > 0`:
   - check `self.dynamic_offsets.len() == n` (Q6), else `InvalidArgument`;
   - bounds-check each offset against the pipeline's bound CBV size (the bindings are on the pipeline);
   - emit `Op::SetDynamicOffsets(&offsets)` right before the op through the same `run` call. The cleanest way is to add an `offsets: &[u32]` field to `Op::Dispatch`, `DispatchIndirect`, `TraceRays` and the draw `PassCommand`s rather than a separate op, so backends cannot see stale offsets.
   - **Recommended:** add the field. It is one edit in the Op enum (360-430) and the PassCommand enum, and every backend match must take it (compile errors guide the work).
-- [ ] **3.5 Tracker.** The CBV is already a slot binding (`Constant` access, via `binding_uses` 767), so offsets need no tracker change. The whole buffer is tracked, which is correct and conservative.
+- [x] **3.5 Tracker.** The CBV is already a slot binding (`Constant` access, via `binding_uses` 767), so offsets need no tracker change. The whole buffer is tracked, which is correct and conservative.
 
 **Tests** (fake):
 - `dynamic_offsets_reach_backend`: three dispatches with offsets 0/256/512 → the fake log records those offsets per op. Add `dynamic_offsets: Vec<Vec<u32>>` to the fake Log.
@@ -564,6 +564,10 @@ There is no product change unless issues appear.
 | E25 | 2.6: `finish()` must reset the sticky and one-shot sets | Nothing to reset: `finish` consumes the list, and the replay and the D3D12 second copy record into fresh lists that get the declarations from the log | command_list.rs `finish` |
 | E26 | 2.5: call `set_declared` before the backend op in `run`/`run_with` | `run_with` calls it for every operation (false for undeclared ones and for copies), before the barriers. `flush_pass` calls it with `declared && !untracked` before the pass's barriers | command_list.rs `run_with`, `flush_pass` |
 | E27 | 2.2: refuse a *TLAS* with `Write`/`ReadWrite` | Refused for any acceleration structure. A BLAS is not a public `Resource`, so in practice this is the TLAS | command_list.rs `declaration` |
+| E28 | Q1/3.1: `dynamic_cbv` on "the four descs", including a mesh rasterizer desc | There are three: `ComputeDesc`, `RasterizerDesc` (vertex and mesh pipelines share it, through `build_rasterizer`) and `RayTracerDesc` | lib.rs, rasterizer.rs, raytracer.rs |
+| E29 | 3.2: the window at the largest offset is checked at `set_dynamic_offsets` time against the bound buffer | `set_dynamic_offsets` does not know the pipeline: it checks only count (≤ 8) and alignment (256). Each operation checks, before anything moves, the count against the pipeline's (Q6) and `offset + window <= size` of what is bound at the slot then. Pipeline creation needs the dynamic slots bound to buffers at least the window. The reflection check uses each stage's declared reflection, and is skipped for bindless pipelines and for stages without one | lib.rs `check_dynamic_cbv`; command_list.rs `check_offsets`, `op_offsets` |
+| E30 | Q6 (a count mismatch is an error) vs spec §4.2 (one-shot calls use offset 0) | Both: lists made by `Device::one_shot` (`Compute::dispatch`, `Rasterizer::draw`, ...) read every dynamic slot at 0 when no offsets were set; other lists need exactly the pipeline's count | command_list.rs `zero_offsets` |
+| E31 | 3.4: an `offsets: &[u32]` field on the pipeline `Op`s and the draw `PassCommand`s | Done for all ten pipeline ops (`Dispatch*`, `DispatchRays*`, `Draw*`, `DrawIndexed*`, `DispatchMesh*`). Pass commands keep a by-value `DynamicOffsets` (≤ 8, no allocation). Until a backend's own task, `Capabilities::dynamic_constant_buffers` is false there, so pipelines with `dynamic_cbv` are refused (`Unsupported`) and backends always get empty offsets | backend/mod.rs `Op`; render_pass.rs |
 
 ---
 

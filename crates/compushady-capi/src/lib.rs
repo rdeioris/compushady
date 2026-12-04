@@ -1903,6 +1903,7 @@ pub unsafe extern "C" fn compushady_device_create_raytracer(
                     named: &[],
                     named_samplers: &[],
                     push_size,
+                    dynamic_cbv: &[],
                 },
             )
             .check()?;

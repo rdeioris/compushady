@@ -83,6 +83,11 @@ impl Bindings {
         Snapshot { stamp: self.stamp.load(Ordering::Relaxed), recorded: recorded(), table: table.clone() }
     }
 
+    /// What slot `slot` of `class` holds now (`None`: nothing, or a hole).
+    pub fn get(&self, class: BindingClass, slot: u32) -> Option<Arc<dyn ResourceImpl>> {
+        self.table.lock().unwrap().slots.get(&(class, slot)).cloned()
+    }
+
     /// Bind `r` with `backend` (the backend's own bind) under the table lock, and change the stamp.
     pub fn bind(&self, class: BindingClass, index: u32, r: &Arc<dyn ResourceImpl>, backend: impl FnOnce() -> crate::Result<()>) -> crate::Result<()> {
         let mut table = self.table.lock().unwrap();

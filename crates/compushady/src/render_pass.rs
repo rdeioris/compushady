@@ -98,18 +98,40 @@ impl IndexFormat {
     }
 }
 
+/// The dynamic constant-buffer offsets of one operation (`CommandList::set_dynamic_offsets`),
+/// by value: up to `MAX_DYNAMIC_CBV`, so a draw buffered in a pass keeps its own without an
+/// allocation.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct DynamicOffsets {
+    len: u8,
+    values: [u32; crate::MAX_DYNAMIC_CBV],
+}
+
+impl DynamicOffsets {
+    /// `offsets` (at most `MAX_DYNAMIC_CBV`, checked by `set_dynamic_offsets`).
+    pub fn new(offsets: &[u32]) -> Self {
+        let mut values = [0; crate::MAX_DYNAMIC_CBV];
+        values[..offsets.len()].copy_from_slice(offsets);
+        Self { len: offsets.len() as u8, values }
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.values[..self.len as usize]
+    }
+}
+
 /// A command buffered inside an open pass (owned: the pass reaches the backend at `end_render`).
 pub(crate) enum PassCommand {
     SetViewport(Viewport),
     SetScissor(Rect),
     SetBlendConstant([f32; 4]),
     SetIndexBuffer { buffer: Arc<dyn ResourceImpl>, offset: u64, format: IndexFormat },
-    Draw { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: Vec<u8> },
-    DrawIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
-    DrawIndexed { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: Vec<u8> },
-    DrawIndexedIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
-    DispatchMesh { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, groups: [u32; 3], push: Vec<u8> },
-    DispatchMeshIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+    Draw { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: Vec<u8> },
+    DrawIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+    DrawIndexed { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: Vec<u8> },
+    DrawIndexedIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
+    DispatchMesh { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, groups: [u32; 3], push: Vec<u8> },
+    DispatchMeshIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
     /// A debug group event, with its device-wide number.
     Group { seq: u32, event: crate::groups::GroupEvent },
 }
@@ -122,15 +144,16 @@ impl PassCommand {
             Self::SetScissor(r) => Op::SetScissor(*r),
             Self::SetBlendConstant(c) => Op::SetBlendConstant(*c),
             Self::SetIndexBuffer { buffer, offset, format } => Op::SetIndexBuffer { buffer: &**buffer, offset: *offset, format: *format },
-            Self::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push } => {
-                Op::Draw { pipeline, bindings, vertices: *vertices, instances: *instances, first_vertex: *first_vertex, first_instance: *first_instance, push }
+            Self::Draw { pipeline, bindings, offsets, vertices, instances, first_vertex, first_instance, push } => {
+                Op::Draw { pipeline, bindings, offsets: offsets.as_slice(), vertices: *vertices, instances: *instances, first_vertex: *first_vertex, first_instance: *first_instance, push }
             }
-            Self::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
-                Op::DrawIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
+            Self::DrawIndirect { pipeline, bindings, offsets, args, offset, draw_count, stride, count: c, push } => {
+                Op::DrawIndirect { pipeline, bindings, offsets: offsets.as_slice(), args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
             }
-            Self::DrawIndexed { pipeline, bindings, indices, instances, first_index, base_vertex, first_instance, push } => Op::DrawIndexed {
+            Self::DrawIndexed { pipeline, bindings, offsets, indices, instances, first_index, base_vertex, first_instance, push } => Op::DrawIndexed {
                 pipeline,
                 bindings,
+                offsets: offsets.as_slice(),
                 indices: *indices,
                 instances: *instances,
                 first_index: *first_index,
@@ -138,12 +161,12 @@ impl PassCommand {
                 first_instance: *first_instance,
                 push,
             },
-            Self::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
-                Op::DrawIndexedIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
+            Self::DrawIndexedIndirect { pipeline, bindings, offsets, args, offset, draw_count, stride, count: c, push } => {
+                Op::DrawIndexedIndirect { pipeline, bindings, offsets: offsets.as_slice(), args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
             }
-            Self::DispatchMesh { pipeline, bindings, groups, push } => Op::DispatchMesh { pipeline, bindings, groups: *groups, push },
-            Self::DispatchMeshIndirect { pipeline, bindings, args, offset, draw_count, stride, count: c, push } => {
-                Op::DispatchMeshIndirect { pipeline, bindings, args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
+            Self::DispatchMesh { pipeline, bindings, offsets, groups, push } => Op::DispatchMesh { pipeline, bindings, offsets: offsets.as_slice(), groups: *groups, push },
+            Self::DispatchMeshIndirect { pipeline, bindings, offsets, args, offset, draw_count, stride, count: c, push } => {
+                Op::DispatchMeshIndirect { pipeline, bindings, offsets: offsets.as_slice(), args: &**args, offset: *offset, draw_count: *draw_count, stride: *stride, count: count(c), push }
             }
             Self::Group { .. } => unreachable!("flush_pass sends groups to debug_group"),
         }

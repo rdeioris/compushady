@@ -44,6 +44,10 @@ pub(crate) struct Log {
     pub(crate) barrier_log: Vec<(Access, Access, Sub)>,
     /// Each `set_declared` of a list, in order.
     pub(crate) declared: Vec<bool>,
+    /// The dynamic offsets of each pipeline operation (dispatch, draw, ray dispatch), in order.
+    pub(crate) dynamic_offsets: Vec<Vec<u32>>,
+    /// The device reports no dynamic constant buffers.
+    pub(crate) no_dynamic_cbv: bool,
     /// `CommandListImplDesc::reusable` of each list created.
     pub(crate) created: Vec<bool>,
     /// `FakeRecorded::ready` returns false.
@@ -230,6 +234,19 @@ impl CommandListImpl for FakeList {
     fn record(&mut self, op: Op<'_>) -> Result<()> {
         let mut log = self.0.lock().unwrap();
         log.records += 1;
+        if let Op::Dispatch { offsets, .. }
+        | Op::DispatchIndirect { offsets, .. }
+        | Op::DispatchRays { offsets, .. }
+        | Op::DispatchRaysIndirect { offsets, .. }
+        | Op::Draw { offsets, .. }
+        | Op::DrawIndirect { offsets, .. }
+        | Op::DrawIndexed { offsets, .. }
+        | Op::DrawIndexedIndirect { offsets, .. }
+        | Op::DispatchMesh { offsets, .. }
+        | Op::DispatchMeshIndirect { offsets, .. } = &op
+        {
+            log.dynamic_offsets.push(offsets.to_vec());
+        }
         let name = match op {
             Op::BeginRender { pass } => {
                 log.untracked = Some(pass.untracked);
@@ -482,6 +499,7 @@ impl DeviceImpl for FakeDevice {
             copy_timestamps: log.copy_timestamps,
             async_compute: log.queues >= 2,
             copy_queue: log.queues >= 3,
+            dynamic_constant_buffers: !log.no_dynamic_cbv,
             ..Default::default()
         }
     }
@@ -526,6 +544,9 @@ impl DeviceImpl for FakeDevice {
     }
     fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         unimplemented!()
+    }
+    fn create_descriptor_heap(&self, _resources: u32, _samplers: u32) -> Result<Arc<dyn crate::backend::DescriptorHeapImpl>> {
+        Ok(Arc::new(FakeDescriptorHeap))
     }
     fn create_compute(&self, _shader: &ShaderBlob, _desc: &ComputeDescImpl<'_>) -> Result<Arc<dyn ComputeImpl>> {
         Ok(Arc::new(FakeCompute))
@@ -584,6 +605,21 @@ impl DeviceImpl for FakeDevice {
         let mut log = self.log.lock().unwrap();
         log.asked.push((before.access, from, after.access, to));
         log.cross.unwrap_or(CrossQueue::Same)
+    }
+}
+
+/// A descriptor heap of the fake backend: writes succeed and are forgotten.
+struct FakeDescriptorHeap;
+
+impl crate::backend::DescriptorHeapImpl for FakeDescriptorHeap {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn write(&self, _index: u32, _class: BindingClass, _resource: &Arc<dyn ResourceImpl>) -> Result<()> {
+        Ok(())
+    }
+    fn write_sampler(&self, _index: u32, _sampler: &Arc<dyn SamplerImpl>) -> Result<()> {
+        Ok(())
     }
 }
 

@@ -132,7 +132,21 @@ pub struct Capabilities {
     /// Copy lists can write and resolve timestamps. Where the copy queue aliases the main one,
     /// it equals `timestamps`.
     pub copy_timestamps: bool,
+    /// Dynamic constant buffers: `dynamic_cbv` on pipeline descriptions and
+    /// [`CommandList::set_dynamic_offsets`](crate::CommandList::set_dynamic_offsets) (spec
+    /// docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §4).
+    pub dynamic_constant_buffers: bool,
 }
+
+/// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
+/// descriptions): what fits D3D12's root signature and Vulkan's guaranteed
+/// `maxDescriptorSetUniformBuffersDynamic`.
+pub const MAX_DYNAMIC_CBV: usize = 8;
+
+/// Dynamic constant-buffer offsets ([`CommandList::set_dynamic_offsets`](crate::CommandList::set_dynamic_offsets))
+/// are multiples of this many bytes (D3D12's CBV placement; it covers every Vulkan device's
+/// `minUniformBufferOffsetAlignment`, Metal and WebGPU).
+pub const DYNAMIC_OFFSET_ALIGNMENT: u32 = 256;
 
 /// The kind of a device queue and of the command lists submitted to it (spec
 /// docs/superpowers/specs/2026-12-02-async-queues-design.md §3).
