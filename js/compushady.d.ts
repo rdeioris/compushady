@@ -87,6 +87,8 @@ export interface DeviceLostReport {
   faultAddress: bigint | null;
   faultResources: string[];
   details: string;
+  /** The queue of `list` ('main' on WebGPU, whose one queue runs every kind of list). */
+  queue: 'main' | 'compute' | 'copy';
 }
 
 /** The GPU device was lost (removed, hung, reset): every later call on it throws this. */

@@ -44,6 +44,15 @@ fn js_err<E: std::fmt::Display + 'static>(e: E) -> JsValue {
                 set("faultAddress", r.fault_address.map_or(JsValue::NULL, |a| js_sys::BigInt::from(a).into()));
                 set("faultResources", r.fault_resources.iter().map(JsValue::from).collect::<js_sys::Array>().into());
                 set("details", r.details.clone().into());
+                set(
+                    "queue",
+                    match r.queue {
+                        cs::QueueKind::Main => "main",
+                        cs::QueueKind::Compute => "compute",
+                        cs::QueueKind::Copy => "copy",
+                    }
+                    .into(),
+                );
                 o.into()
             }
         };

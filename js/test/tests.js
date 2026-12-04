@@ -818,10 +818,10 @@ test('a lost device with breadcrumbs carries a report', async () => {
   assert(error instanceof cs.DeviceLost, `got ${error}`);
   const r = error.report;
   const keys = JSON.stringify(Object.keys(r).sort());
-  assert(keys === JSON.stringify(['details', 'faultAddress', 'faultResources', 'lastCompleted', 'list', 'openGroups']), keys);
+  assert(keys === JSON.stringify(['details', 'faultAddress', 'faultResources', 'lastCompleted', 'list', 'openGroups', 'queue']), keys);
   // wgpu: every fence reads done, so the last list is named; a core-only report (no details).
   assert(r.list === 'frame' && r.openGroups.length === 0 && r.lastCompleted === null, JSON.stringify(r));
-  assert(r.faultAddress === null && r.faultResources.length === 0 && r.details === '', JSON.stringify(r));
+  assert(r.faultAddress === null && r.faultResources.length === 0 && r.details === '' && r.queue === 'main', JSON.stringify(r));
 });
 
 const COUNT_WGSL = `

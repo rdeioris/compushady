@@ -39,7 +39,7 @@ let currentDevice = null;
 let loaded = null;
 
 /** The GPU device was lost (removed, hung, reset): every later call on it throws this. `report` is
- * null, or `{list, openGroups, lastCompleted, faultAddress, faultResources, details}` with breadcrumbs. */
+ * null, or `{list, openGroups, lastCompleted, faultAddress, faultResources, details, queue}` with breadcrumbs. */
 export class DeviceLost extends Error {
   constructor(message, reason, report) {
     super(message);
