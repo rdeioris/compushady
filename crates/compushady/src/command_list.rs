@@ -534,12 +534,13 @@ fn add_use(uses: &mut Vec<Use>, key: ResourceKey, sub: Sub, count: u32, access: 
     }
 }
 
-/// The subresource a copy touches on `r` (spec §7): `Sub::Whole` for buffers and for textures
-/// with a single subresource, else the one at `(mip, slice, plane)`.
+/// A declaration's resources, owned (held by the list).
 fn owned_accesses(uses: &[(&Resource, HeapAccess)]) -> Vec<(Resource, HeapAccess)> {
     uses.iter().map(|(r, a)| ((*r).clone(), *a)).collect()
 }
 
+/// The subresource a copy touches on `r` (spec §7): `Sub::Whole` for buffers and for textures
+/// with a single subresource, else the one at `(mip, slice, plane)`.
 fn copy_sub(r: &Arc<dyn ResourceImpl>, mip: u32, slice: u32, plane: Plane) -> Result<Sub> {
     let info = r.info();
     let Some(t) = info.texture else { return Ok(Sub::Whole) };
