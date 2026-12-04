@@ -1,5 +1,6 @@
 //! Render passes, raster state and index buffers
 //! (spec docs/superpowers/specs/2026-11-28-render-passes-design.md §7).
+mod debug_common;
 use compushady::*;
 
 /// Every backend with command lists (debug devices with `COMPUSHADY_TEST_DEBUG=1`).
@@ -1025,9 +1026,8 @@ fn one_shot_draw_indexed() {
 fn reported(m: &str) -> bool {
     let simultaneous_uav = m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
     let hazard = !simultaneous_uav && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
-    // Validation layer 1.3.280 (the Windows SDK's) looks mutable descriptor type lists up by
-    // binding number and reports a false dstSet-04611 for heap pipelines (see vulkan/heap.rs).
-    let known_false = m.contains("VUID-VkWriteDescriptorSet-dstSet-04611");
+    // Reports of older validation layers known to be false (debug_common::old_layer_false).
+    let known_false = debug_common::old_layer_false(m);
     (hazard || m.contains("VUID-")) && !known_false
 }
 

@@ -695,7 +695,7 @@ In short:
 * **Metal** waits for other queues through an `MTLSharedEvent` per queue; each list starts behind
   a gate event that a small command buffer opens once the list's waits are met.
 
-**Validation.** The Vulkan validation layers of the Windows Vulkan SDK 1.3.280 report false
+**Validation.** Vulkan validation layers 1.3.280 (the Mac's SDK; Windows now has 1.4.363) report false
 synchronization hazards between queues that are ordered by timeline semaphore waits (layers
 1.4.341 don't); the tests' validation check skips exactly those (`*-RACING-*` hazards against
 another queue, with a layer of 1.3.280 or older). D3D12 GPU-based validation (`COMPUSHADY_SYNC_VALIDATION=1`) runs the queues one

@@ -17,21 +17,27 @@ pub fn devices() -> Vec<Device> {
 pub fn clean(device: &Device) {
     let simultaneous_uav = |m: &str| m.contains("Incompatible texture barrier layout") && m.contains("Binding Type In Descriptor: UAV") && m.contains("Layout: D3D12_BARRIER_LAYOUT_COMMON");
     let hazard = |m: &str| !simultaneous_uav(m) && (m.contains("SYNC-HAZARD") || m.starts_with("D3D12 ERROR") || m.starts_with("D3D12 CORRUPTION") || m.contains("ResourceBarrier") || m.contains("RESOURCE_BARRIER"));
-    // Validation layer 1.3.280 reports a false dstSet-04611 for heap and bindless pipelines (see
-    // vulkan/heap.rs and bindless_layout in vulkan/compute.rs),
-    // and a false None-08608 when begin_render's viewport, scissor and blend constants precede a
-    // compute or ray tracing bind (it clears its set-since-bind bits only on a graphics bind).
-    // Only the compute and ray tracing bind points' commands are filtered: on draws, 08608 is a
-    // real check.
-    const FALSE_08608: &[&str] = &["VUID-vkCmdTraceRaysKHR-None-08608", "VUID-vkCmdTraceRaysIndirectKHR-None-08608", "VUID-vkCmdDispatch-None-08608", "VUID-vkCmdDispatchIndirect-None-08608", "VUID-vkCmdDispatchBase-None-08608"];
-    // Layer 1.3.280's synchronization validation also reports a write-after-write between two
-    // VK_AMD_buffer_marker writes (the breadcrumbs). VK_AMD_buffer_marker orders a marker write
-    // after the earlier ones at the same or an earlier stage, which compushady's are; layer
-    // 1.4.341 doesn't report them.
-    let amd_markers = |m: &str| m.contains("SYNC-HAZARD-WRITE-AFTER-WRITE") && m.contains("vkCmdWriteBufferMarkerAMD():") && m.contains("command: vkCmdWriteBufferMarkerAMD,");
-    let known_false = |m: &str| m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") || FALSE_08608.iter().any(|v| m.contains(v)) || amd_markers(m) || old_layer_cross_queue(m);
+    let known_false = old_layer_false;
     let reports: Vec<String> = device.debug_messages().into_iter().filter(|m| (hazard(m) || m.contains("VUID-")) && !known_false(m)).collect();
     assert!(reports.is_empty(), "{:?} validation reports:\n{reports:#?}", device.backend());
+}
+
+/// A false report of a validation layer older than the Windows SDK's (1.4.363); none for newer
+/// layers. The Mac's SDK is still 1.3.280.
+/// - Up to 1.4.328 (1.3.280 included): a false VUID-VkWriteDescriptorSet-dstSet-04611 for heap and
+///   bindless pipelines (the mutable type lists looked up by binding number: vulkan/heap.rs and
+///   bindless_layout in vulkan/compute.rs).
+/// - 1.3.280: a false None-08608 when begin_render's viewport, scissor and blend constants precede
+///   a compute or ray tracing bind (it clears its set-since-bind bits only on a graphics bind).
+///   Only the compute and ray tracing bind points' commands: on draws, 08608 is a real check.
+/// - 1.3.280: a write-after-write between two VK_AMD_buffer_marker writes (the breadcrumbs),
+///   which VK_AMD_buffer_marker orders (same or earlier stage); 1.4.341 doesn't report them.
+/// - 1.3.280: the cross-queue hazards of `old_layer_cross_queue`.
+pub fn old_layer_false(m: &str) -> bool {
+    const FALSE_08608: &[&str] = &["VUID-vkCmdTraceRaysKHR-None-08608", "VUID-vkCmdTraceRaysIndirectKHR-None-08608", "VUID-vkCmdDispatch-None-08608", "VUID-vkCmdDispatchIndirect-None-08608", "VUID-vkCmdDispatchBase-None-08608"];
+    let up_to = |minor: u32, patch: u32| validation_layer_version().is_some_and(|v| v <= (1 << 22) | (minor << 12) | patch);
+    let amd_markers = || m.contains("SYNC-HAZARD-WRITE-AFTER-WRITE") && m.contains("vkCmdWriteBufferMarkerAMD():") && m.contains("command: vkCmdWriteBufferMarkerAMD,");
+    (m.contains("VUID-VkWriteDescriptorSet-dstSet-04611") && up_to(4, 328)) || ((FALSE_08608.iter().any(|v| m.contains(v)) || amd_markers()) && up_to(3, 280)) || old_layer_cross_queue(m)
 }
 
 /// The `specVersion` of the validation layer the Vulkan loader offers (`None`: no loader or no
@@ -51,7 +57,7 @@ fn validation_layer_version() -> Option<u32> {
     None
 }
 
-/// A cross-queue hazard that validation layer 1.3.280 (the Windows SDK's) reports although a
+/// A cross-queue hazard that validation layer 1.3.280 (the Mac's SDK) reports although a
 /// timeline semaphore wait orders the two accesses (spec 2026-12-02-async-queues §12,
 /// "Validation"): its synchronization validation ignores the wait (traced on
 /// queues::depth_to_compute: the compute read is reported as racing the render pass the same
