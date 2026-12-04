@@ -1,4 +1,5 @@
 import unittest
+from unsupported import skip_unsupported
 from compushady import (
     Heap,
     Buffer,
@@ -17,6 +18,7 @@ import compushady.config
 compushady.config.set_debug(True)
 
 
+@skip_unsupported
 class HeapTests(unittest.TestCase):
     def test_heap_size(self):
         heap = Heap(HEAP_DEFAULT, 256 * 1024)

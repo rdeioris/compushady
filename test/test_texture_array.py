@@ -1,4 +1,5 @@
 import unittest
+from unsupported import skip_unsupported
 from compushady import Texture1D, Buffer, HEAP_UPLOAD, HEAP_READBACK, Compute, Texture2D
 from compushady.shaders import hlsl
 from compushady.formats import (
@@ -15,6 +16,7 @@ compushady.config.set_debug(True)
 
 class TextureArrayTests(unittest.TestCase):
 
+    @skip_unsupported
     def test_simple(self):
         t0 = Texture1D(2, R32_UINT, slices=4)
         b0 = Buffer(t0.size, HEAP_UPLOAD)
@@ -38,6 +40,7 @@ class TextureArrayTests(unittest.TestCase):
         t0.copy_to(b1, src_slice=3)
         self.assertEqual(struct.unpack("<II", b1.readback(8)), (7, 8))
 
+    @skip_unsupported
     def test_texture_to_texture(self):
         t0 = Texture1D(2, R32_UINT, slices=4)
         t1 = Texture1D(t0.width, R32_UINT, slices=t0.slices)

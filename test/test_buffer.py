@@ -1,4 +1,5 @@
 import unittest
+from unsupported import skip_unsupported
 from compushady import (
     Buffer,
     Heap,
@@ -105,6 +106,7 @@ class BufferTests(unittest.TestCase):
     @unittest.skipIf(
         platform.system() == "Darwin", "Tests meaningless on Apple platform"
     )
+    @skip_unsupported
     def test_sparse(self):
         heap = Heap(HEAP_DEFAULT, 1024 * 1024)
         b0 = Buffer(1024 * 1024 * 2, sparse=True)

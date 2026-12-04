@@ -1,6 +1,7 @@
 import numpy
 import struct
 import unittest
+from unsupported import skip_unsupported
 from compushady import Buffer, Compute, HEAP_UPLOAD, HEAP_READBACK, Texture2D, Texture3D
 from compushady.shaders import hlsl
 from compushady.formats import (
@@ -296,6 +297,7 @@ class ComputeTests(unittest.TestCase):
             (100, 100, 100, 100, 200, 200, 200, 200),
         )
 
+    @skip_unsupported
     def test_bindless(self):
         try:
             shader = hlsl.compile(
@@ -339,6 +341,7 @@ class ComputeTests(unittest.TestCase):
     @unittest.skipIf(
         platform.system() == "Darwin", "Tests meaningless on Apple platform"
     )
+    @skip_unsupported
     def test_bindless_legacy(self):
         shader = hlsl.compile(
             """
@@ -379,6 +382,7 @@ class ComputeTests(unittest.TestCase):
     @unittest.skipIf(
         platform.system() == "Darwin", "Tests meaningless on Apple platform"
     )
+    @skip_unsupported
     def test_bindless_legacy_mixed(self):
         shader = hlsl.compile(
             """
@@ -428,6 +432,7 @@ class ComputeTests(unittest.TestCase):
     @unittest.skipIf(
         compushady.get_backend().name == "vulkan", "Tests meaningless on Vulkan backend"
     )
+    @skip_unsupported
     def test_bindless_legacy_structured(self):
         shader = hlsl.compile(
             """

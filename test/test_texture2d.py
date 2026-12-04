@@ -1,4 +1,5 @@
 import unittest
+from unsupported import skip_unsupported
 from compushady import Texture2D, Buffer, HEAP_UPLOAD, HEAP_READBACK, Heap, HEAP_DEFAULT
 from compushady.formats import (
     R8G8B8A8_UINT,
@@ -87,6 +88,7 @@ class Texture2DTests(unittest.TestCase):
     @unittest.skipIf(
         platform.system() == "Darwin", "Tests meaningless on Apple platform"
     )
+    @skip_unsupported
     def test_sparse(self):
         heap = Heap(HEAP_DEFAULT, 1024 * 1024)
         t0 = Texture2D(1024, 1024, format=R8G8B8A8_UNORM, sparse=True)
