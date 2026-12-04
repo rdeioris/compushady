@@ -128,7 +128,7 @@ impl DescriptorHeap {
 
     fn add(&self, class: BindingClass, r: &Resource) -> Result<u32> {
         self.lost.check()?;
-        crate::view::check_bindable(class, r)?;
+        check_entry(class, r)?;
         let mut state = self.state.lock().unwrap();
         let index = state.resources.allocate(self.desc.resources, "resource")?;
         if let Err(e) = self.inner.write(index, class, r.backend_impl()) {
@@ -178,7 +178,7 @@ impl DescriptorHeap {
 
     fn set(&self, index: u32, class: BindingClass, r: &Resource) -> Result<()> {
         self.lost.check()?;
-        crate::view::check_bindable(class, r)?;
+        check_entry(class, r)?;
         if !self.state.lock().unwrap().resources.held.contains_key(&index) {
             return Err(Error::Value(format!("resource index {index} is not in use in this DescriptorHeap")));
         }
@@ -243,6 +243,16 @@ impl DescriptorHeap {
     pub(crate) fn track(&self, queue: QueueIndex, fence: &Arc<dyn FenceImpl>) {
         self.state.lock().unwrap().last[queue] = Some(fence.clone());
     }
+}
+
+/// What a heap entry of `class` may hold: what `class` binds (`check_bindable`), and an
+/// acceleration structure only with `Capabilities::heap_acceleration_structures`.
+fn check_entry(class: BindingClass, r: &Resource) -> Result<()> {
+    crate::view::check_bindable(class, r)?;
+    if r.inner.is_acceleration_structure() && !r.device.capabilities().heap_acceleration_structures {
+        return Err(Error::Unsupported(format!("acceleration structures in descriptor heaps on this {} device", r.device.backend().name())));
+    }
+    Ok(())
 }
 
 /// Pipelines reading a heap get nothing from slots, and have no dynamic constant buffers

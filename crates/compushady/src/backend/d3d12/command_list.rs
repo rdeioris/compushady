@@ -42,6 +42,13 @@
 //! known state. Each segment has its own prefix, from COMMON to the state the segment starts
 //! from (in the first one, buffers excepted), and the submit-time fix-ups go in the first one.
 //!
+//! An operation with a declaration of what it reaches through the heap
+//! (`CommandList::heap_accesses`, `CommandListImpl::set_declared`) is not cut out: the core
+//! tracks its declared resources like slot bindings (their barriers, implicit promotion and
+//! prefixes are those of any tracked operation), and the rest of the heap is the caller's
+//! promise (spec 2026-11-28-bindless-gaps §3.1). So is a pass whose draws are all declared
+//! (`RenderPassImpl::untracked` is false then).
+//!
 //! A render pass is `OMSetRenderTargets` and its dynamic state, set at `BeginRender` and used by
 //! every draw of the pass. A segment never ends inside a pass (a new list would lose all of
 //! that): a pass with a heap or bindless draw (`RenderPassImpl::untracked`, which the core
@@ -207,6 +214,9 @@ pub(crate) struct D3d12CommandList {
     in_pass: bool,
     /// The open pass is `untracked`: its segment ends after it.
     pass_untracked: bool,
+    /// The next pipeline operation has a declaration (`CommandListImpl::set_declared`): the
+    /// core tracks it, so it needs no segment of its own even on a heap or bindless pipeline.
+    declared: bool,
     /// Subresources of the open pass's targets that are not stored (discarded at `EndRender`).
     discards: Vec<(ID3D12Resource, u32)>,
     rtvs: TargetHeap,
@@ -244,6 +254,7 @@ impl D3d12CommandList {
             scratch: Vec::new(),
             in_pass: false,
             pass_untracked: false,
+            declared: false,
             discards: Vec::new(),
             rtvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
             dsvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16),
@@ -380,10 +391,11 @@ impl D3d12CommandList {
     /// Before a pipeline operation: its binding version, whether it reaches untracked resources
     /// (then it starts a segment: one before it, if any, ends; the first segment always ends, so
     /// that the submit-time fix-ups run before it), and the list to record into. Inside a pass
-    /// the pass is the segment: nothing splits (see `BeginRender`).
+    /// the pass is the segment: nothing splits (see `BeginRender`). A declared operation
+    /// (`set_declared`) is tracked like any other: it stays in the current segment.
     fn begin_op(&mut self, p: &dyn Any, bindings: &RecordedBindings) -> Result<(Arc<D3d12BindingVersion>, bool, ID3D12GraphicsCommandList)> {
         let v = self.version(bindings)?;
-        let untracked = !self.in_pass && compute(p)?.reaches_untracked(&v);
+        let untracked = !self.in_pass && !self.declared && compute(p)?.reaches_untracked(&v);
         if untracked {
             self.start_segment()?;
         }
@@ -1073,6 +1085,14 @@ impl CommandListImpl for D3d12CommandList {
         Ok(())
     }
 
+    fn set_declared(&mut self, declared: bool) {
+        self.declared = declared;
+    }
+
+    fn debug_segment_count(&self) -> usize {
+        self.done.len() + self.content as usize
+    }
+
     fn full_barrier(&mut self) -> Result<()> {
         // Resource states around heap and bindless operations are the segments' business (see
         // the module comment): this orders the memory accesses.
@@ -1085,26 +1105,26 @@ impl CommandListImpl for D3d12CommandList {
         let logical = self.logical.clone();
         let mut untracked = false;
         match op {
-            Op::Dispatch { pipeline: p, bindings, groups: [x, y, z], push, .. } => {
+            Op::Dispatch { pipeline: p, bindings, groups: [x, y, z], push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, false, |l| unsafe { l.Dispatch(x, y, z) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, false, |l| unsafe { l.Dispatch(x, y, z) })?;
             }
-            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, .. } => {
+            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, false, |l| unsafe { l.ExecuteIndirect(&logical.dispatch_signature, 1, &args, offset, None, 0) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, false, |l| unsafe { l.ExecuteIndirect(&logical.dispatch_signature, 1, &args, offset, None, 0) })?;
             }
-            Op::DispatchRays { pipeline: p, bindings, size, push, .. } => {
+            Op::DispatchRays { pipeline: p, bindings, size, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let desc = c.dispatch_rays_desc(size)?;
                 let list4: ID3D12GraphicsCommandList4 = list.cast().map_err(|_| Error::Unsupported("ray tracing (ID3D12GraphicsCommandList4)".into()))?;
-                c.record_into(&list, &v, &mut self.bound, push, false, |_| unsafe { list4.DispatchRays(&desc) })?;
+                c.record_into(&list, &v, &mut self.bound, push, offsets, false, |_| unsafe { list4.DispatchRays(&desc) })?;
             }
-            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, .. } => {
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let c = compute(p.as_ref() as &dyn Any)?;
@@ -1124,40 +1144,40 @@ impl CommandListImpl for D3d12CommandList {
                 }
                 self.emit(&list, &[transition(&chunk, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
                 self.patch_indirect[i] = true;
-                c.record_into(&list, &v, &mut self.bound, push, false, |l| unsafe { l.ExecuteIndirect(&signature, 1, &chunk, slot, None, 0) })?;
+                c.record_into(&list, &v, &mut self.bound, push, offsets, false, |l| unsafe { l.ExecuteIndirect(&signature, 1, &chunk, slot, None, 0) })?;
             }
-            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, .. } => {
+            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
             }
-            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.draw_signature(stride)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe {
                     match &count {
                         Some((c, o)) => l.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
                         None => l.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
                     }
                 })?;
             }
-            Op::DispatchMesh { pipeline: p, bindings, groups: [x, y, z], push, .. } => {
+            Op::DispatchMesh { pipeline: p, bindings, groups: [x, y, z], push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 // Mesh pipelines exist only on devices whose command lists are ID3D12GraphicsCommandList6.
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(|_| Error::Unsupported("mesh shaders (ID3D12GraphicsCommandList6)".into()))?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |_| unsafe { list6.DispatchMesh(x, y, z) })?;
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |_| unsafe { list6.DispatchMesh(x, y, z) })?;
             }
-            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.dispatch_mesh_signature(stride)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe {
                     match &count {
                         Some((c, o)) => l.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
                         None => l.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),
@@ -1281,20 +1301,20 @@ impl CommandListImpl for D3d12CommandList {
                 let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: unsafe { r.resource.GetGPUVirtualAddress() } + offset, SizeInBytes: size, Format: super::compute::index_format(format) };
                 unsafe { self.list()?.IASetIndexBuffer(Some(&view)) };
             }
-            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, .. } => {
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe {
                     l.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance)
                 })?;
             }
-            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
                 let count = count.map(|(c, o)| buffer(c).map(|c| (c, o))).transpose()?;
                 let signature = logical.draw_indexed_signature(stride)?;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, self.in_pass, |l| unsafe {
+                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe {
                     match &count {
                         Some((c, o)) => l.ExecuteIndirect(&signature, draw_count, &args, offset, c, *o),
                         None => l.ExecuteIndirect(&signature, draw_count, &args, offset, None, 0),

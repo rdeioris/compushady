@@ -336,18 +336,18 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 
 **Files:** `backend/d3d12/compute.rs`, `command_list.rs`, `heap.rs`, `resource.rs`, the device capabilities, and the D3D12 rasterizer and raytracer pipeline builders that share `build` (963-1181).
 
-- [ ] **5.1 Declarations.** Implement `set_declared`. In `begin_op` (command_list.rs:384-391), skip `start_segment` (395) when the op is declared, even if `reaches_untracked(&v)` (compute.rs:1314) is true. Do the same in `begin_render` (410-423) through `RenderPassImpl.untracked` (already false after Task 2). The `native_copy` second list replays through the log, so recordings pick this up for free.
+- [x] **5.1 Declarations.** Implement `set_declared`. In `begin_op` (command_list.rs:384-391), skip `start_segment` (395) when the op is declared, even if `reaches_untracked(&v)` (compute.rs:1314) is true. Do the same in `begin_render` (410-423) through `RenderPassImpl.untracked` (already false after Task 2). The `native_copy` second list replays through the log, so recordings pick this up for free.
   - **Implicit promotion:** decaying buffer and simultaneous-access textures promote from COMMON. Declared resources get explicit barriers from the core, so they are no longer in the "unknown" set. Verify that `prefix` (512) does not rely on `unknown` to emit COMMON transitions for them. If it does, gate that on `declared == false`.
-- [ ] **5.2 Dynamic CBVs.**
+- [x] **5.2 Dynamic CBVs.**
   - In `build`, replace the CBV table entries for slots `0..n` with root CBV parameters (`D3D12_ROOT_PARAMETER_TYPE_CBV`, 2 DWORDs each).
   - Recompute the DWORD budget: tables 1 each, root constants N, root CBVs 2 each. Refuse with `Unsupported("root signature too large")` when it is over 64.
   - In `record_into` (1330-1442), call `SetComputeRootConstantBufferView` / `SetGraphicsRootConstantBufferView(param, GetGPUVirtualAddress + view_offset + dynamic_offset)` per op.
   - The window size isn't needed on D3D12 because root CBVs have no size; the shader reads within the window.
-- [ ] **5.3 Buffer views.**
+- [x] **5.3 Buffer views.**
   - `create_view` (1485): `FirstElement = offset / element_size` (raw: /4, structured: /stride, typed: /format size) and `NumElements = size / element_size`.
   - CBV: `BufferLocation = VA + offset`, `SizeInBytes = align256(size)`.
   - `buffer_view()` (1573): call `check_buffer_view_with(MAX_VIEW_BYTES, MAX_TEXELS, view_size, kind)` with the view size.
-- [ ] **5.4 Capability.** `heap_acceleration_structures = raytracing` (`d3d12/heap.rs` `write` 68-91 already handles accel). `dynamic_constant_buffers = true`.
+- [x] **5.4 Capability.** `heap_acceleration_structures = raytracing` (`d3d12/heap.rs` `write` 68-91 already handles accel). `dynamic_constant_buffers = true`.
 
 **Tests** (new GPU files, using `debug_common::devices()`; each test skips unsupported backends via the capabilities):
 - `tests/heap_accesses.rs`:
@@ -573,6 +573,11 @@ There is no product change unless issues appear.
 | E34 | 4.4 lists the call sites that assume texture views | Also refused for buffer views (`Error::Value`, "give its buffer and an offset"): indirect arguments and counts, index buffers, BLAS inputs, the `write_tlas_transforms` source; and every view (texture or buffer) for `upload`/`readback` (`check_host_visible`). `barrier`, `settle` and `tracked_key` use the buffer of a buffer view (`tracked_parent`) | lib.rs `not_a_buffer_view`, `tracked_parent`; command_list.rs; rasterizer.rs |
 | E35 | Q3: `min_buffer_view_offset_alignment` per device | Filled on every backend now: D3D12 16; Vulkan max(16, minStorage, minUniform, minTexel BufferOffsetAlignment); Metal 256 (constant buffers and the linear texture alignment of typed views; Task 9 may lower it); wgpu 256. `tests/limits.rs` checks it is a power of two ≥ 16 | backend `limits()` |
 | E36 | 4.5: the fake logs the offset "in the bind record" | Fake pipelines keep no binds; `Log::view_binds` records (class, offset, size) of each buffer view a created compute pipeline binds | fake.rs |
+| E37 | 5.4 sets `heap_acceleration_structures`; the File structure puts it in `types.rs` | Tasks 2-4 did not add it: Task 5 adds the field on every backend (D3D12 `raytracing && bindless`; Vulkan false until Task 8; Metal, wgpu false; fake `!no_raytracing`) and 8.4's core check: `DescriptorHeap::add_*` and `set_*` refuse an acceleration structure with `Unsupported` where it is false. Bindless slots get no core check (Vulkan keeps its own refusal until Task 8) | types.rs; heap.rs `check_entry`; backend `capabilities()` |
+| E38 | 5.2: replace the CBV table entries of slots `0..n` with root CBVs | The descriptors keep their positions in the resource table and only the ranges leave them out (explicit `OffsetInDescriptorsFromTableStart`): bindless `ResourceDescriptorHeap[i]` indices do not move and binds write them as before. The root CBV's address (buffer VA + view offset) lives in the binding version (`root_cbvs`, copied on write) and is set on every operation plus its offset. One root CBV per stage segment that reads the slot, `DATA_VOLATILE`. The 64-DWORD budget is checked for every pipeline (`Unsupported("root signature too large ...")`; before, serialization failed with `Backend`) | d3d12/compute.rs `build`, `record_into`, `write_view` |
+| E39 | 5.1: a `segment_count()` accessor | `CommandList::debug_segment_count()` (doc hidden; `CommandListImpl::debug_segment_count`, 0 off D3D12): the segments holding work so far. `prefix` needed no change: declared resources are tracked uses like slot bindings, so first-segment buffers are promoted by their first use (through the heap too) and later barriers start from the tracked state | d3d12/command_list.rs `begin_op`, `set_declared` |
+| E40 | Task 5 tests: "a structured view at element 10"; "two views of one buffer written in one list are ordered" | View offsets in the shared tests are multiples of `min_buffer_view_offset_alignment` (up to 256 off D3D12), not element 10. One operation cannot read view A and write view B of one buffer (tracked as the whole buffer: SRV and UAV of one resource), so `two_views_of_one_buffer_are_ordered` chains write A, read A into another buffer, write B | tests/buffer_views.rs |
+| E41 | 5 Tests: "every test runs with GBV and `clean()` returns no messages" (implying GBV catches a missing declaration) | It does: no reports on D3D12. But GBV is no oracle for declarations: dropping the writer's declaration in `declared_heap_write_then_read` (heap write of a buffer, slot read) still passed with no report. The results are the check | tests/heap_accesses.rs |
 
 ---
 

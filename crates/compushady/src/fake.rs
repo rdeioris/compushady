@@ -533,6 +533,7 @@ impl DeviceImpl for FakeDevice {
             async_compute: log.queues >= 2,
             copy_queue: log.queues >= 3,
             dynamic_constant_buffers: !log.no_dynamic_cbv,
+            heap_acceleration_structures: !log.no_raytracing,
             ..Default::default()
         }
     }

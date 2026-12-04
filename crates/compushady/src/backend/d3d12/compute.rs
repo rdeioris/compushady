@@ -281,6 +281,9 @@ pub(crate) struct D3d12BindingVersion {
     samplers: Option<ID3D12DescriptorHeap>,
     /// The heaps of an application DescriptorHeap (shaders index them directly: no tables).
     global: bool,
+    /// The GPU address each dynamic constant buffer slot shows at offset 0 (its root CBV's,
+    /// before the operation's offset): the bound buffer's, plus a buffer view's offset.
+    root_cbvs: Vec<AtomicU64>,
     /// Fence values (per queue) of the last submitted work using the heaps.
     last_use: Stamps,
 }
@@ -482,16 +485,44 @@ fn as_d3d12(r: &Arc<dyn ResourceImpl>) -> Result<&D3d12Resource> {
     r.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Resource object".into()))
 }
 
-fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, base: u32, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) -> D3D12_DESCRIPTOR_RANGE1 {
+/// `count` registers from `base`, at descriptor `offset` of the table (`None`: right after the
+/// previous range).
+fn range(kind: D3D12_DESCRIPTOR_RANGE_TYPE, base: u32, count: u32, flags: D3D12_DESCRIPTOR_RANGE_FLAGS, offset: Option<u32>) -> D3D12_DESCRIPTOR_RANGE1 {
     D3D12_DESCRIPTOR_RANGE1 {
         RangeType: kind,
         NumDescriptors: count,
         BaseShaderRegister: base,
         RegisterSpace: 0,
         Flags: flags,
-        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        OffsetInDescriptorsFromTableStart: offset.unwrap_or(D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND),
     }
 }
+
+/// A root CBV at `b<register>` (dynamic constant buffers: its address is set per operation).
+/// Volatile: other operations of the list may write the buffer while it is set.
+fn root_cbv(register: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE } },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// The DWORDs of a root signature of `params` (at most `MAX_ROOT_DWORDS`): a table costs one,
+/// root constants one per value, a root descriptor two.
+fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            _ => 2,
+        })
+        .sum()
+}
+
+/// D3D12's root signature size, in DWORDs.
+const MAX_ROOT_DWORDS: u32 = 64;
 
 fn table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
     D3D12_ROOT_PARAMETER1 {
@@ -512,6 +543,8 @@ enum Param {
     Samplers(u32),
     /// The push constants.
     Push,
+    /// A root CBV showing dynamic constant buffer slot `n` (`ComputeDescImpl::dynamic_cbv`).
+    RootCbv(u32),
 }
 
 /// What a set of stages (`visibility`) reads, by register: one table of resources, one of
@@ -1005,12 +1038,22 @@ impl D3d12Compute {
         let segments = segments(shaders.len(), visibility, desc, counts)?;
         let volatile = if desc.bindless > 0 { D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE } else { D3D12_DESCRIPTOR_RANGE_FLAG_NONE };
         let shader_bindings: Vec<_> = shaders.iter().map(|s| dxil_bindings(&s.code)).collect();
+        // Dynamic constant buffers (CBV slots `0..dynamic`) are root CBVs, set per operation
+        // with the operation's offsets (spec 2026-11-28-bindless-gaps §4.2). Their descriptors
+        // stay in the resource table, where no range shows them: a bindless shader still finds
+        // every slot at its index (reading it at offset 0).
+        let dynamic = desc.dynamic_cbv.len() as u32;
+        if dynamic > 0 && global_heaps.is_some() {
+            return Err(Error::Unsupported("dynamic constant buffers on heap pipelines".into()));
+        }
         // The descriptor tables of every segment, laid out one after the other in one resource
         // table and one sampler heap, and the root parameters reading them.
         let mut positions: Vec<(BindingClass, Option<u32>)> = Vec::new();
         let mut declared = Vec::new();
         let mut sampler_positions: Vec<Option<u32>> = Vec::new();
         let mut tables: Vec<(Vec<D3D12_DESCRIPTOR_RANGE1>, D3D12_SHADER_VISIBILITY, Param)> = Vec::new();
+        // (register, visibility, dynamic slot) of each root CBV.
+        let mut root_cbvs: Vec<(u32, D3D12_SHADER_VISIBILITY, u32)> = Vec::new();
         for segment in &segments {
             let first = positions.len() as u32;
             let mut ranges = Vec::new();
@@ -1019,26 +1062,35 @@ impl D3d12Compute {
                 .enumerate()
             {
                 let registers = &segment.resources[c];
-                // One range per run of registers, leaving out the push constants' (a CBV
-                // register too): the root constants hold it.
+                // The push constants' register (a CBV register too) has no descriptor: the
+                // root constants hold it.
                 let skip = if class == BindingClass::Cbv { segment.push } else { None };
-                let len = registers.len() as u32;
-                let mut start = 0;
-                while start < len {
-                    if Some(start) == skip {
-                        start += 1;
+                let rooted = |register: u32| class == BindingClass::Cbv && registers[register as usize].is_some_and(|slot| slot < dynamic);
+                // One range per run of registers with a descriptor and no root CBV.
+                let mut run: Option<(u32, u32)> = None;
+                let close = |run: &mut Option<(u32, u32)>, ranges: &mut Vec<D3D12_DESCRIPTOR_RANGE1>, end: u32| {
+                    if let Some((start, offset)) = run.take() {
+                        ranges.push(range(kind, start, end - start, volatile, Some(offset)));
+                    }
+                };
+                for register in 0..registers.len() as u32 {
+                    if Some(register) == skip {
+                        close(&mut run, &mut ranges, register);
                         continue;
                     }
-                    let end = (start..len).find(|r| Some(*r) == skip).unwrap_or(len);
-                    ranges.push(range(kind, start, end - start, volatile));
-                    for register in start..end {
-                        positions.push((class, registers[register as usize]));
-                        // The view kind the stage declares at that register (bindless: none).
-                        let kinds = segment.shader.map_or(&shader_bindings[..], |i| &shader_bindings[i..=i]);
-                        declared.push((desc.bindless == 0).then(|| kinds.iter().flatten().find(|(c, lo, hi, _)| *c == class && register >= *lo && register <= *hi).map(|d| d.3)).flatten());
+                    let position = positions.len() as u32;
+                    positions.push((class, registers[register as usize]));
+                    // The view kind the stage declares at that register (bindless: none).
+                    let kinds = segment.shader.map_or(&shader_bindings[..], |i| &shader_bindings[i..=i]);
+                    declared.push((desc.bindless == 0).then(|| kinds.iter().flatten().find(|(c, lo, hi, _)| *c == class && register >= *lo && register <= *hi).map(|d| d.3)).flatten());
+                    if rooted(register) {
+                        close(&mut run, &mut ranges, register);
+                        root_cbvs.push((register, segment.visibility, registers[register as usize].unwrap()));
+                    } else if run.is_none() {
+                        run = Some((register, position - first));
                     }
-                    start = end;
                 }
+                close(&mut run, &mut ranges, registers.len() as u32);
             }
             if !ranges.is_empty() {
                 tables.push((ranges, segment.visibility, Param::Resources(first)));
@@ -1046,7 +1098,7 @@ impl D3d12Compute {
             if !segment.samplers.is_empty() {
                 let first = sampler_positions.len() as u32;
                 sampler_positions.extend(&segment.samplers);
-                tables.push((vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, segment.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE)], segment.visibility, Param::Samplers(first)));
+                tables.push((vec![range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, segment.samplers.len() as u32, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, None)], segment.visibility, Param::Samplers(first)));
             }
         }
         let mut params = Vec::new();
@@ -1058,6 +1110,16 @@ impl D3d12Compute {
         for (register, visibility) in push_constants(&segments) {
             params.push(root_constants(register, desc.push_size, visibility));
             param_kinds.push(Param::Push);
+        }
+        for &(register, visibility, slot) in &root_cbvs {
+            params.push(root_cbv(register, visibility));
+            param_kinds.push(Param::RootCbv(slot));
+        }
+        let dwords = root_dwords(&params);
+        if dwords > MAX_ROOT_DWORDS {
+            return Err(Error::Unsupported(format!(
+                "root signature too large: {dwords} DWORDs (at most {MAX_ROOT_DWORDS}; tables cost 1, push constants 1 per 4 bytes per stage that reads them, dynamic constant buffers 2 each)"
+            )));
         }
         let root_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -1122,7 +1184,16 @@ impl D3d12Compute {
 
         let version = match global_heaps {
             Some([resources, samplers]) => {
-                D3d12BindingVersion { logical: logical.clone(), resources: Some(resources), table: None, offset: 0, samplers: Some(samplers), global: true, last_use: Stamps::default() }
+                D3d12BindingVersion {
+                    logical: logical.clone(),
+                    resources: Some(resources),
+                    table: None,
+                    offset: 0,
+                    samplers: Some(samplers),
+                    global: true,
+                    root_cbvs: Vec::new(),
+                    last_use: Stamps::default(),
+                }
             }
             None => {
                 let table = first_page.as_ref().map(|page| (page.clone(), page.take().unwrap()));
@@ -1133,6 +1204,7 @@ impl D3d12Compute {
                     table,
                     samplers: samplers_heap,
                     global: false,
+                    root_cbvs: (0..dynamic).map(|_| AtomicU64::new(0)).collect(),
                     last_use: Stamps::default(),
                 }
             }
@@ -1209,6 +1281,7 @@ impl D3d12Compute {
                 offset,
                 samplers: current.samplers.clone(),
                 global: false,
+                root_cbvs: current.root_cbvs.iter().map(|a| AtomicU64::new(a.load(Ordering::Relaxed))).collect(),
                 last_use: Stamps::default(),
             });
         }
@@ -1291,6 +1364,13 @@ impl D3d12Compute {
             let declared = self.declared[position as usize];
             self.write_slot(position, |handle| create_view(&self.logical, class, r, declared, handle))?;
         }
+        // A dynamic constant buffer a stage reads: its root CBV's address too.
+        if class == BindingClass::Cbv && self.params.contains(&Param::RootCbv(index)) {
+            let current = self.writable()?;
+            if let Some(address) = current.root_cbvs.get(index as usize) {
+                address.store(unsafe { r.resource.GetGPUVirtualAddress() } + r.buffer_offset(), Ordering::Relaxed);
+            }
+        }
         Ok(())
     }
 
@@ -1333,6 +1413,7 @@ impl D3d12Compute {
         version: &D3d12BindingVersion,
         bound: &mut Bound,
         push: &[u8],
+        offsets: &[u32],
         in_pass: bool,
         f: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> Result<()> {
@@ -1391,12 +1472,23 @@ impl D3d12Compute {
                     let (heap, first) = match *p {
                         Param::Resources(first) => (0, first),
                         Param::Samplers(first) => (1, first),
-                        Param::Push => return None,
+                        Param::Push | Param::RootCbv(_) => return None,
                     };
                     addresses[heap].map(|base| (i as u32, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base + first as u64 * increments[heap] }))
                 })
             };
             let push_params = || self.params.iter().enumerate().filter(|(_, p)| **p == Param::Push).map(|(i, _)| i as u32);
+            // Dynamic constant buffers: the slot's address plus the operation's offset (the core
+            // gives one per dynamic slot), set on every operation.
+            let root_cbvs = || {
+                self.params.iter().enumerate().filter_map(|(i, p)| match *p {
+                    Param::RootCbv(slot) => {
+                        let base = version.root_cbvs.get(slot as usize).map_or(0, |a| a.load(Ordering::Relaxed));
+                        Some((i as u32, base + offsets.get(slot as usize).copied().unwrap_or(0) as u64))
+                    }
+                    _ => None,
+                })
+            };
             if let Some(g) = &self.graphics {
                 if new_root {
                     list.SetGraphicsRootSignature(&self.root_signature);
@@ -1410,6 +1502,9 @@ impl D3d12Compute {
                     for param in push_params() {
                         list.SetGraphicsRoot32BitConstants(param, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
                     }
+                }
+                for (param, address) in root_cbvs() {
+                    list.SetGraphicsRootConstantBufferView(param, address);
                 }
                 if !in_pass {
                     let rtvs = g.rtv_handles(&self.logical);
@@ -1434,6 +1529,9 @@ impl D3d12Compute {
                     for param in push_params() {
                         list.SetComputeRoot32BitConstants(param, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
                     }
+                }
+                for (param, address) in root_cbvs() {
+                    list.SetComputeRootConstantBufferView(param, address);
                 }
             }
         }
@@ -1494,21 +1592,22 @@ pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resou
                     }
                     // A cbuffer addresses at most 4096 vectors: a bigger buffer shows its first
                     // 64 KiB (a bigger SizeInBytes is invalid, and past 4 GiB the u32 wrapped).
+                    // A buffer view starts at its offset (a multiple of 256, checked by the core).
                     let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                        BufferLocation: r.resource.GetGPUVirtualAddress(),
+                        BufferLocation: r.resource.GetGPUVirtualAddress() + r.buffer_offset(),
                         SizeInBytes: size.next_multiple_of(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64).min(super::MAX_CBV_BYTES as u64) as u32,
                     };
                     d.CreateConstantBufferView(Some(&desc), handle);
                 }
                 BindingClass::Srv => match buffer {
                     Some(b) => {
-                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared)?;
+                        let (format, first, elements, stride, flags) = buffer_view(r, &b, size, declared)?;
                         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAGS(flags) },
+                                Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: elements, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAGS(flags) },
                             },
                         };
                         d.CreateShaderResourceView(&r.resource, Some(&desc), handle);
@@ -1522,13 +1621,13 @@ pub(crate) fn create_view(logical: &Logical, class: BindingClass, r: &D3d12Resou
                 },
                 BindingClass::Uav => match buffer {
                     Some(b) => {
-                        let (format, elements, stride, flags) = buffer_view(r, &b, size, declared)?;
+                        let (format, first, elements, stride, flags) = buffer_view(r, &b, size, declared)?;
                         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
-                                    FirstElement: 0,
+                                    FirstElement: first,
                                     NumElements: elements,
                                     StructureByteStride: stride,
                                     CounterOffsetInBytes: 0,
@@ -1565,12 +1664,14 @@ pub(crate) fn create_accel_view(logical: &Logical, accel: &D3d12AccelerationStru
     unsafe { logical.device.CreateShaderResourceView(None, Some(&desc), handle) };
 }
 
-/// (format, elements, stride, flags) of a buffer view: the kind the shader declares when known
-/// (from PSV0), otherwise guessed from the buffer (structured if it has a stride, typed if it has
-/// a format, raw otherwise). A view past `MAX_VIEW_BYTES` or `MAX_TEXELS` is refused: the
-/// driver drops or wraps its accesses past them without any error (the core checked the kinds
-/// the buffer can have; the shader's may differ).
-fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<Declared>) -> Result<(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32, u32, i32)> {
+/// (format, first element, elements, stride, flags) of a buffer view: the kind the shader
+/// declares when known (from PSV0), otherwise guessed from the buffer (structured if it has a
+/// stride, typed if it has a format, raw otherwise). A view past `MAX_VIEW_BYTES` or
+/// `MAX_TEXELS` is refused: the driver drops or wraps its accesses past them without any error
+/// (the core checked the kinds the buffer can have; the shader's may differ). `size` and `b`
+/// are a buffer view's own (`info`), whose first element is at its offset (a multiple of 16
+/// and of its stride or texel size: `resolve_buffer_view`).
+fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<Declared>) -> Result<(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u64, u32, u32, i32)> {
     use crate::view::BufferViewKind;
     let kind = match declared {
         Some(Declared::Raw) => BufferViewKind::Raw,
@@ -1579,12 +1680,16 @@ fn buffer_view(r: &D3d12Resource, b: &BufferDesc, size: u64, declared: Option<De
         _ => b.format.map_or(BufferViewKind::Raw, BufferViewKind::Typed),
     };
     crate::view::check_buffer_view_with(super::MAX_VIEW_BYTES, super::MAX_TEXELS, size, kind)?;
+    let offset = r.buffer_offset();
     // The check keeps every count below 2^32.
     Ok(match kind {
-        BufferViewKind::Structured(stride) => (DXGI_FORMAT_UNKNOWN, (size / stride as u64) as u32, stride, 0),
-        BufferViewKind::Typed(f) => (r.format, (size / f.pixel_size().unwrap() as u64) as u32, 0, 0),
+        BufferViewKind::Structured(stride) => (DXGI_FORMAT_UNKNOWN, offset / stride as u64, (size / stride as u64) as u32, stride, 0),
+        BufferViewKind::Typed(f) => {
+            let texel = f.pixel_size().unwrap() as u64;
+            (r.format, offset / texel, (size / texel) as u32, 0, 0)
+        }
         // RAW flags have the same value for SRV and UAV.
-        BufferViewKind::Raw => (DXGI_FORMAT_R32_TYPELESS, (size / 4) as u32, 0, D3D12_BUFFER_SRV_FLAG_RAW.0),
+        BufferViewKind::Raw => (DXGI_FORMAT_R32_TYPELESS, offset / 4, (size / 4) as u32, 0, D3D12_BUFFER_SRV_FLAG_RAW.0),
     })
 }
 
@@ -1822,5 +1927,32 @@ mod tests {
         assert_eq!(d.CallableShaderTable.StartAddress, 0x10000 + 192);
         let bytes = unsafe { std::slice::from_raw_parts(&d as *const D3D12_DISPATCH_RAYS_DESC as *const u8, RAYS_DESC_BYTES as usize) };
         assert_eq!(&bytes[RAYS_TABLES_BYTES as usize..][..12], [13u32, 7, 2].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().as_slice());
+    }
+    #[test]
+    fn root_signature_budget_counts_parameters() {
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, None)];
+        // Push constants per stage (128 bytes each) and a root CBV.
+        let params = [table(&ranges), root_constants(1, 128, D3D12_SHADER_VISIBILITY_VERTEX), root_constants(2, 128, D3D12_SHADER_VISIBILITY_PIXEL), root_cbv(0, D3D12_SHADER_VISIBILITY_ALL)];
+        assert_eq!(root_dwords(&params), 1 + 32 + 32 + 2);
+    }
+
+    /// Dynamic constant buffers are root CBVs; their descriptors keep their table positions, out
+    /// of every range.
+    #[test]
+    fn dynamic_constant_buffers_are_root_cbvs() {
+        let Ok(device) = Device::best(BackendKind::D3D12) else { return };
+        const TWO: &str = "cbuffer A : register(b0) { uint a; };
+cbuffer B : register(b1) { uint b; };
+RWStructuredBuffer<uint> o : register(u0);
+[numthreads(1, 1, 1)]
+void main() { o[0] = a + b; }";
+        let cb = device.create_buffer(BufferDesc { size: 512, ..Default::default() }).unwrap();
+        let out = zeroed(&device);
+        let c = device.create_compute(&shaders::hlsl(TWO, "main", "cs_6_0"), ComputeDesc { cbv: &[&cb, &cb], uav: &[&out], dynamic_cbv: &[16], ..Default::default() }).unwrap();
+        let p = d3d12(&c);
+        assert_eq!(p.params, [Param::Resources(0), Param::RootCbv(0)]);
+        assert_eq!(p.positions.len(), 3, "b0 keeps its descriptor");
+        let address = unsafe { as_d3d12(cb.backend_impl()).unwrap().resource.GetGPUVirtualAddress() };
+        assert_eq!(p.bindings.lock().unwrap().root_cbvs[0].load(Ordering::Relaxed), address);
     }
 }

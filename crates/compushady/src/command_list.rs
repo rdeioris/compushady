@@ -1083,6 +1083,13 @@ impl CommandList {
         self.inner.debug_encoder_count()
     }
 
+    /// D3D12 segments (each its own ExecuteCommandLists, around undeclared heap and bindless
+    /// operations) holding work so far (tests); 0 elsewhere.
+    #[doc(hidden)]
+    pub fn debug_segment_count(&self) -> usize {
+        self.inner.debug_segment_count()
+    }
+
     /// The last group event number at each Metal encoder's open and close so far, one entry per
     /// encoder (tests); empty elsewhere.
     #[doc(hidden)]

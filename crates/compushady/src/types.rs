@@ -136,6 +136,12 @@ pub struct Capabilities {
     /// [`CommandList::set_dynamic_offsets`](crate::CommandList::set_dynamic_offsets) (spec
     /// docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §4).
     pub dynamic_constant_buffers: bool,
+    /// Acceleration structures (TLAS) in a [`DescriptorHeap`](crate::DescriptorHeap)
+    /// (`add_srv`, read as `ResourceDescriptorHeap[i]`) and in bindless slots (spec
+    /// docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §6). D3D12 with ray tracing;
+    /// Vulkan where the device takes them in its mutable descriptors; never on Metal or wgpu.
+    /// Where it is false, `add_srv` of an acceleration structure is `Error::Unsupported`.
+    pub heap_acceleration_structures: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline

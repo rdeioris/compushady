@@ -2260,6 +2260,8 @@ impl DeviceImpl for VulkanDevice {
             copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
             // Not bound yet: pipelines with `dynamic_cbv` are refused.
             dynamic_constant_buffers: false,
+            // Not in the mutable descriptor types yet (plan 2026-12-04-bindless-gaps Task 8).
+            heap_acceleration_structures: false,
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

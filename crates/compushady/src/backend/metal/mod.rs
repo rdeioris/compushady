@@ -753,7 +753,10 @@ impl DeviceImpl for MetalDevice {
             // Copy lists sample at their blit encoders' boundaries, as the others.
             copy_timestamps: self.gpu.timestamp_set.is_some(),
             // Not bound yet: pipelines with `dynamic_cbv` are refused.
-            dynamic_constant_buffers: false }
+            dynamic_constant_buffers: false,
+            // No descriptor heaps; bindless argument buffers skip acceleration structures (plan
+            // 2026-12-04-bindless-gaps Q4).
+            heap_acceleration_structures: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

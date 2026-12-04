@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, D
 use super::{Logical, dsv_format, dxgi_format, get_name, hr, plane_srv_format, set_name, typeless};
 use crate::backend::{FenceImpl, HeapImpl, ResourceImpl, ResourceInfo, TileInfo, TileMappingImpl};
 use crate::copy::ResolvedCopy;
-use crate::view::{ResolvedView, ViewDesc};
+use crate::view::{ResolvedBufferView, ResolvedView, ViewDesc};
 use crate::types::*;
 use crate::{Error, Format, Plane, Result};
 
@@ -83,6 +83,9 @@ pub struct D3d12Resource {
     heaps: Mutex<Vec<Arc<dyn HeapImpl>>>,
     /// Set on views: what they show (and the texture they view, kept alive).
     pub(crate) view: Option<(ResolvedView, Arc<dyn ResourceImpl>)>,
+    /// Set on buffer views: the range they show (and the buffer, kept alive). `info` is the
+    /// view's (`buffer_view_info`) and `resource` the buffer's.
+    pub(crate) buffer_view: Option<(ResolvedBufferView, Arc<dyn ResourceImpl>)>,
 }
 
 unsafe impl Send for D3d12Resource {}
@@ -272,6 +275,7 @@ impl D3d12Resource {
             logical,
             heaps: Mutex::new(heaps),
             view: None,
+            buffer_view: None,
         })
     }
 
@@ -382,11 +386,18 @@ impl D3d12Resource {
             logical,
             heaps: Mutex::new(heaps),
             view: None,
+            buffer_view: None,
         })
     }
 
     pub(crate) fn is_buffer(&self) -> bool {
         self.info.buffer.is_some()
+    }
+
+    /// Where the descriptors of this buffer start in its `ID3D12Resource`: a buffer view's
+    /// offset, 0 otherwise.
+    pub(crate) fn buffer_offset(&self) -> u64 {
+        self.buffer_view.as_ref().map_or(0, |(v, _)| v.offset)
     }
 
     /// Copy layout of subresource `sub` (D3D12's index, see `subresource`).
@@ -612,7 +623,7 @@ impl ResourceImpl for D3d12Resource {
     }
 
     fn is_view(&self) -> bool {
-        self.view.is_some()
+        self.view.is_some() || self.buffer_view.is_some()
     }
 
     fn can_be_target(&self) -> bool {
@@ -626,14 +637,14 @@ impl ResourceImpl for D3d12Resource {
 
     fn set_label(&self, label: &str) {
         // A view shares its texture's ID3D12Resource: naming it would rename the texture.
-        if self.view.is_none() {
+        if !self.is_view() {
             set_name(&self.resource, label);
         }
     }
 
     fn debug_native_label(&self) -> Option<String> {
         // A view has no object of its own (see `set_label`).
-        if self.view.is_some() {
+        if self.is_view() {
             return None;
         }
         get_name(&self.resource)
@@ -661,7 +672,36 @@ impl ResourceImpl for D3d12Resource {
             uav: self.uav,
             heaps: Mutex::new(Vec::new()),
             view: Some((v.clone(), this.clone())),
+            buffer_view: None,
         }))
+    }
+
+    fn buffer_view(&self, this: &Arc<dyn ResourceImpl>, v: &ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>> {
+        if !self.is_buffer() || self.buffer_view.is_some() {
+            return Err(Error::Value("buffer views are views of buffers".into()));
+        }
+        // The descriptors of a typed view read its own format.
+        let format = match v.format {
+            Some(f) => dxgi_format(f).ok_or_else(|| Error::Value(format!("{f:?} has no D3D12 format")))?,
+            None => DXGI_FORMAT_UNKNOWN,
+        };
+        Ok(Arc::new(D3d12Resource {
+            logical: self.logical.clone(),
+            resource: self.resource.clone(),
+            format,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+            info: crate::view::buffer_view_info(&self.info, v),
+            tiles: TileInfo::default(),
+            explicit_states: false,
+            uav: self.uav,
+            heaps: Mutex::new(Vec::new()),
+            view: None,
+            buffer_view: Some((*v, this.clone())),
+        }))
+    }
+
+    fn buffer_view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &ResolvedBufferView)> {
+        self.buffer_view.as_ref().map(|(v, buffer)| (buffer, v))
     }
 
     fn bind_tile(&self, x: u32, y: u32, z: u32, heap: Option<(&Arc<dyn HeapImpl>, u64)>, slice: u32) -> Result<()> {

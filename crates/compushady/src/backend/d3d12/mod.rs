@@ -1025,8 +1025,10 @@ impl DeviceImpl for D3d12Device {
             async_compute: l.is_some(),
             copy_queue: l.is_some(),
             copy_timestamps: l.as_ref().is_some_and(|l| l.copy_timestamps),
-            // Not bound yet: pipelines with `dynamic_cbv` are refused.
-            dynamic_constant_buffers: false,
+            // Root CBVs (`D3d12Compute::build`).
+            dynamic_constant_buffers: l.is_some(),
+            // TLAS SRVs in a shader-visible heap are standard; heaps need bindless.
+            heap_acceleration_structures: l.as_ref().is_some_and(|l| l.raytracing && l.bindless),
         }
     }
     fn int64_ops(&self) -> bool {
