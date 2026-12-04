@@ -863,7 +863,15 @@ impl VulkanCompute {
         for (words, _, _) in sources.iter_mut() {
             if desc.bindless == 0 {
                 for (i, r) in &uav {
-                    if let Kind::Image { format, .. } = r.kind {
+                    // Typed buffers (RWBuffer<T>) too: their texel buffer views have a format, and
+                    // an unformatted write needs shaderStorageImageWriteWithoutFormat, which
+                    // MoltenVK lacks (VUID-...-OpTypeImage-07029).
+                    let format = match r.kind {
+                        Kind::Image { format, .. } => Some(format),
+                        Kind::Buffer { view, .. } if view != vk::BufferView::null() => r.info().buffer.as_ref().and_then(|b| b.format).and_then(super::format::vk_format),
+                        Kind::Buffer { .. } => None,
+                    };
+                    if let Some(format) = format {
                         if let Some(patched) = patch_storage_format(words, BindingClass::Uav.spirv_base() + i, format, logical.features.shader_storage_image_read_without_format != 0) {
                             *words = patched;
                         }

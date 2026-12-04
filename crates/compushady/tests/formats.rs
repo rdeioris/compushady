@@ -577,3 +577,47 @@ fn mixed_depth_copies_are_refused() {
         clean(&device);
     }
 }
+
+/// Typed UAV buffers written with no `[[vk::image_format]]`: Vulkan gives their storage texel
+/// buffers the format of the bound buffer (as it does for storage images), so devices without
+/// `shaderStorageImageWriteWithoutFormat` (MoltenVK) write them cleanly too
+/// (VUID-...-OpTypeImage-07029 before).
+const TYPED_WRITES: &str = r#"
+RWBuffer<uint> a : register(u0);
+RWBuffer<float4> b : register(u1);
+[numthreads(4, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    a[id.x] = id.x * 3;
+    b[id.x] = float4(id.x, 1, 2, 3);
+}
+"#;
+
+#[test]
+fn typed_uav_buffers_without_format() {
+    if no_dxc() {
+        return;
+    }
+    for device in devices() {
+        if lacks(&device, Format::R32_UINT, |c| c.storage) || lacks(&device, Format::R32G32B32A32_FLOAT, |c| c.storage) {
+            clean(&device);
+            continue;
+        }
+        let a = device.create_buffer(BufferDesc { size: 16, format: Some(Format::R32_UINT), ..Default::default() }).unwrap();
+        let b = device.create_buffer(BufferDesc { size: 64, format: Some(Format::R32G32B32A32_FLOAT), ..Default::default() }).unwrap();
+        let c = match device.create_compute(&shaders::hlsl(TYPED_WRITES, "main", "cs_6_0"), ComputeDesc { uav: &[&a, &b], ..Default::default() }) {
+            Err(Error::Unsupported(e)) => {
+                println!("skipped: {:?}: {e}", device.backend());
+                clean(&device);
+                continue;
+            }
+            c => c.unwrap(),
+        };
+        c.dispatch(1, 1, 1, &[]).unwrap();
+        let ints: Vec<u32> = floats(&device, &a, 4).iter().map(|f| f.to_bits()).collect();
+        assert_eq!(ints, [0, 3, 6, 9], "{:?}", device.backend());
+        let fs = floats(&device, &b, 16);
+        assert_eq!(fs, [0.0, 1.0, 2.0, 3.0, 1.0, 1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 3.0, 1.0, 2.0, 3.0], "{:?}", device.backend());
+        clean(&device);
+    }
+}
