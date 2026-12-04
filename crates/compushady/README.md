@@ -494,6 +494,8 @@ the Mac (ranges are the spread between rounds), in ms per tick:
   (nothing at larger K). Windows Vulkan shows 0.01–0.05 ms more than the CPU
   write, varying from run to run with the GPU clock (1,455–1,965 MHz in these runs; the clocks
   were not pinned).
+  A rerun at a steady 1,815 MHz (the GPU 2–15% busy) put the transform write at about 0.005 ms
+  per tick: the rest is run-to-run noise, as large in the re-record rows, and doesn't grow with K.
 * **The RX 6650 XT's clock** follows the load: sampled every 0.5 s (`pp_dpm_sclk`), it moved
   between 700 and 2,765 MHz, and stayed near 700 MHz for most of one run, which is where its
   re-record ranges (and the 0.28 ms GPU ticks) come from. The GPU-transform rows were the same
@@ -643,7 +645,7 @@ number (the second ratio), as ranges over two full runs where they differed.
 | Workload | D3D12, RTX 3070 | Vulkan, RTX 3070 | Vulkan, RX 6650 XT (RADV) | Metal, M2 Pro |
 |---|---|---|---|---|
 | 1. a 10 ms ray query dispatch (main) and a TLAS rebuild of 10,000 instances (compute) | 0.96–1.02x / 1.03–1.04x (0.94x) | 0.98–0.99x / 1.05–1.06x (1.06x) | 1.05–1.11x / 0.72–1.00x (1.06x) | 1.07x / 1.08x (1.08x) |
-| 2. the same dispatch and a 256 MB upload (copy) | 1.86x / 1.83–1.86x (1.95x) | 1.85–1.88x / 1.78–1.87x (2.15x) | 1.03–1.09x / 1.04–1.09x (1.28x) | 1.04–1.05x / 1.05–1.06x (1.02x) |
+| 2. the same dispatch and a 256 MB upload (copy) | 1.86x / 1.83–1.86x (1.95x) | 1.85–1.88x / 1.78–1.87x (2.15x) | 1.27x / 1.28x (1.28x) | 1.04–1.05x / 1.05–1.06x (1.02x) |
 | 3. two independent 5 ms dispatches (main, compute) | 0.99–1.01x / 0.99–1.02x (1.05x) | 1.00x / 1.01x (1.08x) | 0.99–1.00x / 1.05x (1.06x) | 1.05–1.07x / 1.01x (1.07x) |
 
 On MoltenVK (no ray tracing, so a 10 ms spin dispatch stands in for A, and no timestamps) the
@@ -659,8 +661,10 @@ shares itself between them.
   builds none, overlap is 1.00). In workload 3 the driver ran the two dispatches one after the
   other with no wait. So on that driver async compute gains nothing for acceleration-structure
   builds; D3D12 on the same GPU, RADV and Metal overlap.
-* On the RX 6650 XT the upload doesn't hide the dispatch as it did natively (1.28x): the two
-  queues share the GPU and the dispatch stretches over the whole upload.
+* On the RX 6650 XT (no resizable BAR: 256 MiB of host-visible VRAM) the upload first gave
+  1.03–1.09x: the 256 MB upload buffer went to host-visible VRAM, which it filled, and the
+  dispatch beside it took 45 ms instead of 10. Uploads larger than 3/4 of that heap now go to
+  system memory, as Task 1's did, and the row above is from after that change.
 * Clocks during the runs: the RTX 3070 at 1815–1965 MHz (P0); the RX 6650 XT's aren't readable
   without root, and one run's clock dropped midway (workload 1's low second ratio); the M2 Pro's
   aren't readable either.

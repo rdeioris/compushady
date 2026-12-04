@@ -59,7 +59,19 @@ fn address_flags<'a>(logical: &Logical, info: vk::MemoryAllocateInfo<'a>, flags:
 /// is out of memory (a full BAR heap falls back to system memory). Returns the memory and its
 /// type index.
 fn allocate(logical: &Logical, bits: u32, heap_type: HeapType, size: u64) -> std::result::Result<(vk::DeviceMemory, u32), String> {
-    let types = logical.memory_types(bits, heap_type);
+    let mut types = logical.memory_types(bits, heap_type);
+    // An upload that would fill most of a small BAR heap (256 MiB without resizable BAR) goes to
+    // system memory: the kernel can't keep it in VRAM, and moving it in and out at each
+    // submission evicts the driver's own host-visible VRAM (RADV: a 10 ms dispatch on another
+    // queue took 45 ms beside a 256 MB copy).
+    if types.len() > 1 {
+        let props = &logical.mem_props;
+        types.retain(|&i| {
+            let t = props.memory_types[i as usize];
+            !t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
+                || size <= props.memory_heaps[t.heap_index as usize].size / 4 * 3
+        });
+    }
     let mut last = String::from("no compatible vulkan memory type");
     for index in types {
         let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
