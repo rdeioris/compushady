@@ -470,6 +470,8 @@ pub struct RenderPassImpl<'a> {
     /// (D3D12). Metal ignores it: a pass's encoder always waits for the device fence when it opens
     /// (its draws are not known yet) and updates it at the end if anything in the pass touched an
     /// untracked resource, which orders the pass against every other encoder already.
+    /// False when every heap or bindless draw of the pass has a declaration
+    /// (`CommandList::heap_accesses`): the core tracks the pass like any other.
     pub untracked: bool,
 }
 
@@ -537,6 +539,12 @@ pub trait CommandListImpl: Send {
     fn finish_with_second(self: Box<Self>, _second: Box<dyn CommandListImpl>) -> Result<Option<Box<dyn RecordedImpl>>> {
         self.finish()
     }
+    /// The next `record` of a pipeline operation on a heap or bindless pipeline has a
+    /// declaration of what it reaches through the heap (`CommandList::heap_accesses`): the core
+    /// tracks it (no full barriers around it), so a backend that splits its work around untracked
+    /// operations (D3D12) does not split there. Called before every pipeline operation's
+    /// barriers and `record`, with `false` for undeclared ones. The default ignores it.
+    fn set_declared(&mut self, _declared: bool) {}
     /// The list as `Any`, where a backend needs its concrete type back (D3D12's second copy).
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None

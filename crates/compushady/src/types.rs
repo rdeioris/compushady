@@ -161,6 +161,19 @@ impl QueueKind {
     }
 }
 
+/// How an operation on a heap or bindless pipeline accesses a resource it reaches through the
+/// heap or its bindless arrays ([`CommandList::heap_accesses`](crate::CommandList::heap_accesses),
+/// spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §3.1). The tracker records
+/// `Read` as a shader read (an acceleration-structure read for a TLAS, with its BLASes), and
+/// `Write` and `ReadWrite` as a storage (UAV) access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum HeapAccess {
+    Read = 0,
+    Write = 1,
+    ReadWrite = 2,
+}
+
 /// Sizes and counts a renderer needs to plan around ([`Device::limits`](crate::Device::limits)).
 /// Never zero. The per-stage slot counts are what compushady's own pipeline layouts give (D3D12
 /// root signature ranges, Vulkan descriptor set layouts, Metal argument tables), not the

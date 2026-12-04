@@ -525,6 +525,12 @@ impl ListTracker {
         }
     }
 
+    /// `mark_unknown_after` was called (tests).
+    #[cfg(test)]
+    pub fn is_unknown(&self) -> bool {
+        self.unknown
+    }
+
     pub fn mark_unknown_after(&mut self) {
         self.unknown = true;
         self.written.extend(self.last.keys().map(|k| (*k, Sub::Whole)));

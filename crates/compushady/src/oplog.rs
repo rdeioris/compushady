@@ -10,7 +10,7 @@ use crate::backend::{ComputeImpl, RasterizerImpl, RayTracerImpl, SamplerImpl};
 use crate::bindings::Snapshot;
 use crate::raster_state::RasterState;
 use crate::{
-    Blas, BlasGeometry, Buffer, BuildMode, CommandList, Compute, CopyRegion, DepthTarget, DescriptorHeap, DispatchMeshIndirect, DrawIndirect, IndexFormat, InstanceFlags, Load, Rasterizer, RayTracer, Rect,
+    Blas, BlasGeometry, Buffer, BuildMode, CommandList, Compute, CopyRegion, DepthTarget, DescriptorHeap, DispatchMeshIndirect, DrawIndirect, HeapAccess, IndexFormat, InstanceFlags, Load, Rasterizer, RayTracer, Rect,
     RenderPassDesc, Resource, Result, Texture, TimestampQueries, Tlas, TlasInstance, TlasInstances, Viewport,
 };
 
@@ -227,6 +227,11 @@ pub(crate) enum LoggedOp {
     BuildTlasFrom { tlas: Tlas, instances: TlasInstances, mode: BuildMode },
     WriteTlasTransforms { instances: TlasInstances, src: Buffer, offset: u64, first: u32, count: u32 },
     Barrier(Vec<Resource>),
+    /// Heap access declarations (`heap_accesses`, `set_heap_accesses`, `clear_heap_accesses`):
+    /// a replay declares the same before the same operations.
+    HeapAccesses(Vec<(Resource, HeapAccess)>),
+    SetHeapAccesses(Vec<(Resource, HeapAccess)>),
+    ClearHeapAccesses,
     /// Group events keep the number they were recorded with: a replay reports the same events.
     PushGroup { seq: u32, name: String },
     PopGroup { seq: u32 },
@@ -296,6 +301,10 @@ fn given(snap: &Snapshot) -> impl Fn() -> Snapshot + '_ {
     || snap.clone()
 }
 
+fn borrowed_accesses(uses: &[(Resource, HeapAccess)]) -> Vec<(&Resource, HeapAccess)> {
+    uses.iter().map(|(r, a)| (r, *a)).collect()
+}
+
 /// Record `log` again into `list` (a fresh one-shot list) through the same code that recorded it
 /// (spec §5.1). Validation that depends only on the arguments ran when the entries were logged;
 /// what depends on the device (update checks, timestamp slots written since) runs again.
@@ -343,6 +352,9 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
                 let resources: Vec<&Resource> = resources.iter().collect();
                 list.barrier(&resources)?
             }
+            LoggedOp::HeapAccesses(uses) => list.heap_accesses(&borrowed_accesses(uses))?,
+            LoggedOp::SetHeapAccesses(uses) => list.set_heap_accesses(&borrowed_accesses(uses))?,
+            LoggedOp::ClearHeapAccesses => list.clear_heap_accesses(),
             LoggedOp::PushGroup { seq, name } => list.push_group_with(*seq, name),
             LoggedOp::PopGroup { seq } => list.pop_group_with(*seq)?,
             LoggedOp::Marker { seq, name } => list.marker_with(*seq, name),

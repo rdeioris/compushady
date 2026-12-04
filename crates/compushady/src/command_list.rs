@@ -18,7 +18,7 @@ use crate::stamps::MAIN;
 use crate::timestamps::Slot;
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, QueueOracle, ResourceKey, Stages, State, Sub, Transition, Use, subresource, view_subs};
 use crate::{
-    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
+    BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapAccess, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
     RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, TlasInstances, Viewport, resource_key,
 };
 
@@ -61,7 +61,20 @@ fn keep<T: ?Sized + Send + Sync + 'static>(a: Arc<T>) -> Keep {
 /// UAV written by one and read by the next) is refused with `Error::Value`. Consecutive writes
 /// to the pass's targets are ordered by the hardware and need nothing. A pass with a draw on a
 /// descriptor heap or bindless slots is fenced as a whole: a full barrier before it, everything
-/// unknown after it.
+/// unknown after it, unless every such draw has a declaration (see below).
+///
+/// # Heap and bindless operations
+///
+/// The tracker cannot see what a pipeline reaches through a descriptor heap or bindless slots.
+/// Such an operation gets a full barrier before it and leaves every resource unknown after it
+/// (and a list with one waits for every other queue), unless it has a declaration
+/// ([`heap_accesses`](Self::heap_accesses) for the next one, [`set_heap_accesses`](Self::set_heap_accesses)
+/// for all of them until [`clear_heap_accesses`](Self::clear_heap_accesses)): then its declared
+/// resources, with its slot bindings, are tracked like any other operation's, and it gets only
+/// the barriers they need. The declaration is a promise: a resource the operation reaches
+/// through the heap without declaring it is the caller's responsibility (debug validation
+/// reports the race). Declarations of draws inside a render pass take effect at the pass's
+/// start, with its other barriers.
 pub struct CommandList {
     device: Device,
     /// The device's number for this list (from 1), for device-lost reports.
@@ -113,6 +126,14 @@ pub struct CommandList {
     /// A reusable list's operation log (spec 2026-12-02-reusable-command-lists §5.1): every
     /// successful recording call, to record the list again. Empty for one-shot lists.
     log: Vec<LoggedOp>,
+    /// What the next operation on a heap or bindless pipeline reaches through the heap
+    /// (`heap_accesses`): `Some(empty)` is a declaration too (nothing beyond its slots).
+    declared_once: Option<Vec<(Resource, HeapAccess)>>,
+    /// What every operation on a heap or bindless pipeline reaches through the heap, until
+    /// replaced or cleared (`set_heap_accesses`).
+    declared_sticky: Option<Vec<(Resource, HeapAccess)>>,
+    /// The operation `run` records next has a declaration (for `CommandListImpl::set_declared`).
+    op_declared: bool,
 }
 
 /// What a submission of a list needs once its recording is over: the device-state dependent
@@ -218,6 +239,9 @@ impl Device {
             resolved_late: KeySet::default(),
             reusable,
             log: Vec::new(),
+            declared_once: None,
+            declared_sticky: None,
+            op_declared: false,
         })
     }
 
@@ -512,6 +536,10 @@ fn add_use(uses: &mut Vec<Use>, key: ResourceKey, sub: Sub, count: u32, access: 
 
 /// The subresource a copy touches on `r` (spec §7): `Sub::Whole` for buffers and for textures
 /// with a single subresource, else the one at `(mip, slice, plane)`.
+fn owned_accesses(uses: &[(&Resource, HeapAccess)]) -> Vec<(Resource, HeapAccess)> {
+    uses.iter().map(|(r, a)| ((*r).clone(), *a)).collect()
+}
+
 fn copy_sub(r: &Arc<dyn ResourceImpl>, mip: u32, slice: u32, plane: Plane) -> Result<Sub> {
     let info = r.info();
     let Some(t) = info.texture else { return Ok(Sub::Whole) };
@@ -798,6 +826,53 @@ impl CommandList {
         }
     }
 
+    /// The declared uses (`heap_accesses`, `set_heap_accesses`: their union) of the next
+    /// operation, in `stages`, added to `uses`, when its pipeline reaches resources the tracker
+    /// cannot see (`untracked`). Returns whether the operation has a declaration: then it is
+    /// tracked like any other (no full barriers, nothing unknown after it), and `declared`
+    /// consumes the one-shot one once it is recorded. Operations on other pipelines ignore
+    /// declarations and leave them for the next heap or bindless one.
+    ///
+    /// `Read` is a shader read (a TLAS: an acceleration-structure read, with the BLASes of its
+    /// last build, as a TLAS in a slot), `Write` and `ReadWrite` a storage access. A view declares
+    /// its own subresources only (`touch`), and a resource also bound in a slot gets the merged
+    /// access (`add_use`).
+    fn declared_uses(&mut self, uses: &mut Vec<Use>, untracked: bool, stages: Stages) -> bool {
+        if !untracked || (self.declared_once.is_none() && self.declared_sticky.is_none()) {
+            return false;
+        }
+        // Taken out while `touch` borrows the list, then put back.
+        let (once, sticky) = (self.declared_once.take(), self.declared_sticky.take());
+        for (r, access) in once.iter().chain(sticky.iter()).flatten() {
+            let r = &r.inner;
+            let access = match access {
+                HeapAccess::Read if r.is_acceleration_structure() => {
+                    let key = resource_key(r);
+                    let (local, blases) = self.tlas_blases(key);
+                    if !local {
+                        self.accel.note_read(key, blases.clone(), stages, self.tracker.ops());
+                    }
+                    self.blas_uses(uses, blases.as_ref(), stages);
+                    Access::AccelRead
+                }
+                HeapAccess::Read => Access::ShaderRead,
+                HeapAccess::Write | HeapAccess::ReadWrite => Access::Storage,
+            };
+            self.touch(uses, r, access, stages);
+        }
+        (self.declared_once, self.declared_sticky) = (once, sticky);
+        self.op_declared = true;
+        true
+    }
+
+    /// After an operation `declared_uses` found a declaration for (`declared`) was recorded:
+    /// the one-shot declaration is used up.
+    fn declared(&mut self, declared: bool) {
+        if declared {
+            self.declared_once = None;
+        }
+    }
+
     fn target_uses(&mut self, uses: &mut Vec<Use>, r: RasterRef<'_>) {
         for t in r.targets {
             self.touch(uses, t.backend_impl(), Access::ColorTarget, Stages::GRAPHICS);
@@ -900,7 +975,8 @@ impl CommandList {
     }
 
     /// Record `op` after the barriers `uses` need. `fenced`: the pipeline reaches resources
-    /// the tracker cannot see (a heap or bindless slots), so full barriers go around it.
+    /// the tracker cannot see (a heap or bindless slots) and the operation has no declaration
+    /// (`heap_accesses`), so full barriers go around it.
     ///
     /// The tracker moves on before the backend calls, so any error from here on poisons the
     /// list (validation errors happen before and leave it usable).
@@ -920,7 +996,9 @@ impl CommandList {
 
     /// `run` with a backend call in place of an operation.
     fn run_with(&mut self, uses: &[Use], fenced: bool, call: impl FnOnce(&mut dyn CommandListImpl) -> Result<()>) -> Result<()> {
+        let declared = std::mem::take(&mut self.op_declared);
         self.not_resolved_late(uses)?;
+        self.inner.set_declared(declared);
         let result = self.barriers_before(uses, fenced).and_then(|_| call(self.inner.as_mut()));
         match result {
             Ok(()) => {
@@ -1087,6 +1165,53 @@ impl CommandList {
         Ok(())
     }
 
+    /// Declare what the next operation on a heap or bindless pipeline reaches through the heap
+    /// or its bindless slots (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md
+    /// §3.1): it is then tracked instead of fenced (see [`CommandList`], "Heap and bindless
+    /// operations"). Resources bound in ordinary slots need no declaration. An empty list is a
+    /// declaration too: the operation reaches nothing beyond its slots. With a
+    /// [`set_heap_accesses`](Self::set_heap_accesses) declaration too, the operation uses the
+    /// union. Operations on other pipelines leave the declaration for the next heap or bindless
+    /// one. Inside a render pass it applies to the next draw, and takes effect at the pass's
+    /// start.
+    ///
+    /// `Error::Value` for a resource of another device, or an acceleration structure declared
+    /// `Write` or `ReadWrite` (builds write them).
+    pub fn heap_accesses(&mut self, uses: &[(&Resource, HeapAccess)]) -> Result<()> {
+        let result = self.declaration(uses).map(|d| self.declared_once = Some(d));
+        self.logged(result, || LoggedOp::HeapAccesses(owned_accesses(uses)))
+    }
+
+    /// Declare what every following operation on a heap or bindless pipeline reaches through
+    /// the heap, until replaced or [`clear_heap_accesses`](Self::clear_heap_accesses) (see
+    /// [`heap_accesses`](Self::heap_accesses), which an operation adds to this one).
+    pub fn set_heap_accesses(&mut self, uses: &[(&Resource, HeapAccess)]) -> Result<()> {
+        let result = self.declaration(uses).map(|d| self.declared_sticky = Some(d));
+        self.logged(result, || LoggedOp::SetHeapAccesses(owned_accesses(uses)))
+    }
+
+    /// Drop the [`set_heap_accesses`](Self::set_heap_accesses) declaration: later heap and
+    /// bindless operations are fenced again (unless they have a
+    /// [`heap_accesses`](Self::heap_accesses) one, which this leaves alone).
+    pub fn clear_heap_accesses(&mut self) {
+        self.declared_sticky = None;
+        if self.reusable {
+            self.log.push(LoggedOp::ClearHeapAccesses);
+        }
+    }
+
+    /// A declaration's resources, checked, held by the list until it is used or replaced.
+    fn declaration(&self, uses: &[(&Resource, HeapAccess)]) -> Result<Vec<(Resource, HeapAccess)>> {
+        self.usable()?;
+        for (r, access) in uses {
+            self.check_device(&r.device)?;
+            if r.inner.is_acceleration_structure() && *access != HeapAccess::Read {
+                return Err(Error::Value(format!("an acceleration structure declared {access:?}: heap operations only read them (builds write them)")));
+            }
+        }
+        Ok(owned_accesses(uses))
+    }
+
     /// Run `c` on an `x * y * z` grid of thread groups.
     pub fn dispatch(&mut self, c: &Compute, x: u32, y: u32, z: u32, push: &[u8]) -> Result<()> {
         self.usable()?;
@@ -1103,7 +1228,9 @@ impl CommandList {
     pub(crate) fn dispatch_with(&mut self, c: PipeRef<'_, dyn ComputeImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, groups: [u32; 3], push: &[u8]) -> Result<()> {
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::COMPUTE, take, &mut uses);
-        self.run(&uses, c.untracked(), Op::Dispatch { pipeline: c.inner, bindings: &bindings, groups, push })?;
+        let declared = self.declared_uses(&mut uses, c.untracked(), Stages::COMPUTE);
+        self.run(&uses, c.untracked() && !declared, Op::Dispatch { pipeline: c.inner, bindings: &bindings, groups, push })?;
+        self.declared(declared);
         self.hold(c.inner, Some(bindings), c.samplers, c.heap);
         self.uses = uses;
         Ok(())
@@ -1126,7 +1253,9 @@ impl CommandList {
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::COMPUTE, take, &mut uses);
         self.resource_use(&mut uses, args, Access::Indirect, Stages::INDIRECT)?;
-        self.run(&uses, c.untracked(), Op::DispatchIndirect { pipeline: c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        let declared = self.declared_uses(&mut uses, c.untracked(), Stages::COMPUTE);
+        self.run(&uses, c.untracked() && !declared, Op::DispatchIndirect { pipeline: c.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        self.declared(declared);
         self.hold(c.inner, Some(bindings), c.samplers, c.heap);
         self.uses = uses;
         Ok(())
@@ -1151,7 +1280,9 @@ impl CommandList {
     pub(crate) fn dispatch_rays_with(&mut self, rt: PipeRef<'_, dyn RayTracerImpl>, stamp: u64, take: &dyn Fn() -> Snapshot, size: [u32; 3], push: &[u8]) -> Result<()> {
         let mut uses = self.take_uses();
         let bindings = self.bindings_of(stamp, Stages::RAY_TRACING, take, &mut uses);
-        self.run(&uses, rt.untracked(), Op::DispatchRays { pipeline: rt.inner, bindings: &bindings, size, push })?;
+        let declared = self.declared_uses(&mut uses, rt.untracked(), Stages::RAY_TRACING);
+        self.run(&uses, rt.untracked() && !declared, Op::DispatchRays { pipeline: rt.inner, bindings: &bindings, size, push })?;
+        self.declared(declared);
         self.hold(rt.inner, Some(bindings), rt.samplers, rt.heap);
         self.uses = uses;
         Ok(())
@@ -1184,7 +1315,9 @@ impl CommandList {
         let bindings = self.bindings_of(stamp, Stages::RAY_TRACING, take, &mut uses);
         let (access, stages) = self.device.inner.rays_indirect_args_access();
         self.resource_use(&mut uses, args, access, stages)?;
-        self.run(&uses, rt.untracked(), Op::DispatchRaysIndirect { pipeline: rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        let declared = self.declared_uses(&mut uses, rt.untracked(), Stages::RAY_TRACING);
+        self.run(&uses, rt.untracked() && !declared, Op::DispatchRaysIndirect { pipeline: rt.inner, bindings: &bindings, args: args.inner.as_ref(), offset, push })?;
+        self.declared(declared);
         self.hold(rt.inner, Some(bindings), rt.samplers, rt.heap);
         self.uses = uses;
         Ok(())
@@ -1240,11 +1373,16 @@ impl CommandList {
         if let Some((args, count)) = indirect {
             self.indirect_uses(&mut uses, args, count)?;
         }
+        // Declared uses join the pass's: their barriers go before the pass, with the others.
+        let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
+        self.op_declared = false;
         self.not_resolved_late(&uses)?;
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
-        pass.untracked |= r.pipe.untracked();
+        pass.untracked |= r.pipe.untracked() && !declared;
+        pass.declared |= declared;
         pass.commands.push(command(r.pipe.inner.clone(), bindings.clone()));
+        self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
@@ -1271,8 +1409,10 @@ impl CommandList {
             return self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::Draw { pipeline, bindings, vertices, instances, first_vertex, first_instance, push: push.to_vec() });
         }
         self.check_baked(r)?;
-        let (bindings, uses) = self.draw_uses(r, stamp, take);
-        self.run(&uses, r.pipe.untracked(), Op::Draw { pipeline: r.pipe.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
+        let (bindings, mut uses) = self.draw_uses(r, stamp, take);
+        let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
+        self.run(&uses, r.pipe.untracked() && !declared, Op::Draw { pipeline: r.pipe.inner, bindings: &bindings, vertices, instances, first_vertex, first_instance, push })?;
+        self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
@@ -1307,9 +1447,10 @@ impl CommandList {
         self.check_baked(r)?;
         let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
+        let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
         self.run(
             &uses,
-            r.pipe.untracked(),
+            r.pipe.untracked() && !declared,
             Op::DrawIndirect {
                 pipeline: r.pipe.inner,
                 bindings: &bindings,
@@ -1321,6 +1462,7 @@ impl CommandList {
                 push,
             },
         )?;
+        self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
@@ -1343,8 +1485,10 @@ impl CommandList {
             return self.pass_draw(r, stamp, take, None, |pipeline, bindings| PassCommand::DispatchMesh { pipeline, bindings, groups, push: push.to_vec() });
         }
         self.check_baked(r)?;
-        let (bindings, uses) = self.draw_uses(r, stamp, take);
-        self.run(&uses, r.pipe.untracked(), Op::DispatchMesh { pipeline: r.pipe.inner, bindings: &bindings, groups, push })?;
+        let (bindings, mut uses) = self.draw_uses(r, stamp, take);
+        let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
+        self.run(&uses, r.pipe.untracked() && !declared, Op::DispatchMesh { pipeline: r.pipe.inner, bindings: &bindings, groups, push })?;
+        self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
@@ -1378,9 +1522,10 @@ impl CommandList {
         self.check_baked(r)?;
         let (bindings, mut uses) = self.draw_uses(r, stamp, take);
         self.indirect_uses(&mut uses, indirect.args, indirect.count)?;
+        let declared = self.declared_uses(&mut uses, r.pipe.untracked(), Stages::GRAPHICS);
         self.run(
             &uses,
-            r.pipe.untracked(),
+            r.pipe.untracked() && !declared,
             Op::DispatchMeshIndirect {
                 pipeline: r.pipe.inner,
                 bindings: &bindings,
@@ -1392,6 +1537,7 @@ impl CommandList {
                 push,
             },
         )?;
+        self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
         Ok(())
@@ -1547,8 +1693,9 @@ impl CommandList {
     }
 
     /// `run` for a whole pass: one operation for the tracker (the merged uses of every command),
-    /// fenced if any draw reaches resources the tracker cannot see.
+    /// fenced if any draw reaches resources the tracker cannot see without a declaration.
     fn flush_pass(&mut self, pass: &OpenPass) -> Result<()> {
+        self.inner.set_declared(pass.declared && !pass.untracked);
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
@@ -2085,7 +2232,9 @@ impl CommandList {
     }
 
     /// Mark `resources` so that their next use waits for everything before it (an escape
-    /// hatch; heap and bindless pipelines are already fenced automatically).
+    /// hatch; heap and bindless pipelines are already fenced automatically, unless the
+    /// operation has a declaration ([`heap_accesses`](Self::heap_accesses)), in which case
+    /// undeclared heap resources are the caller's responsibility).
     pub fn barrier(&mut self, resources: &[&Resource]) -> Result<()> {
         self.usable()?;
         self.not_in_pass("barrier")?;
@@ -3465,5 +3614,274 @@ mod tests {
         let mixed = device.create_tlas_instances(4).unwrap();
         mixed.write(&[at(&b1, 0), at(&b1, 11), at(&b2, 12), at(&b1, 13)]).unwrap();
         assert!(w.built(4) != mixed.shared.lock().built(4));
+    }
+
+    // Declared heap accesses (spec 2026-11-28-bindless-gaps §3, plan 2026-12-04 Task 2): a
+    // declared heap or bindless operation is tracked like a slot operation instead of fenced.
+
+    /// A heap or bindless operation declaring `uses` once.
+    fn declare(list: &mut CommandList, uses: &[(&Resource, HeapAccess)]) {
+        list.heap_accesses(uses).unwrap();
+    }
+
+    #[test]
+    fn declared_bindless_dispatch_is_not_fenced() {
+        let (device, log) = fake(None);
+        let (x, other) = (buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&other, &x, &CopyRegion::default()).unwrap();
+        log.lock().unwrap().barrier_log.clear();
+        declare(&mut list, &[(&x, HeapAccess::Write)]);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        declare(&mut list, &[(&x, HeapAccess::Read)]);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.full_barriers, 0);
+            assert_eq!(log.barrier_log, [(Access::CopyDst, Access::Storage, Sub::Whole), (Access::Storage, Access::ShaderRead, Sub::Whole)]);
+            assert_eq!(log.ops, ["Copy", "barriers", "Dispatch", "barriers", "Dispatch"]);
+            assert_eq!(log.declared, [false, true, true], "the backend hears which operations are declared");
+        }
+        assert!(!list.tracker.is_unknown());
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits, [false]);
+    }
+
+    #[test]
+    fn undeclared_bindless_dispatch_still_fences() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().full_barriers, 1);
+        assert!(list.tracker.is_unknown());
+        assert_eq!(log.lock().unwrap().declared, [false, false]);
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn empty_declaration_is_not_fenced() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        declare(&mut list, &[]);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().full_barriers, 0);
+        assert!(!list.tracker.is_unknown());
+        device.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submits, [false]);
+    }
+
+    #[test]
+    fn one_shot_declaration_applies_once() {
+        let (device, log) = fake(None);
+        let (a, b) = (buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let plain = device.create_compute(&blob(), ComputeDesc { uav: &[&b], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        declare(&mut list, &[(&a, HeapAccess::Read)]);
+        // An operation on another pipeline leaves the declaration for the next heap one.
+        list.dispatch(&plain, 1, 1, 1, &[]).unwrap();
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().full_barriers, 0);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().full_barriers, 1, "the second heap dispatch is fenced");
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn sticky_declaration_applies_until_cleared() {
+        let (device, log) = fake(None);
+        let (a, b, c) = (buffer(&device), buffer(&device), buffer(&device));
+        let compute = bindless_compute(&device);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        list.set_heap_accesses(&[(&a, HeapAccess::Read), (&c, HeapAccess::Write)]).unwrap();
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        // A one-shot declaration adds to the sticky one.
+        declare(&mut list, &[(&b, HeapAccess::Read)]);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().full_barriers, 0);
+        // a (copied from) read by the first; then b (copied to) read by the second, and c
+        // written by both (a UAV barrier between them).
+        assert_eq!(log.lock().unwrap().barrier_log, [(Access::CopySrc, Access::ShaderRead, Sub::Whole), (Access::CopyDst, Access::ShaderRead, Sub::Whole), (Access::Storage, Access::Storage, Sub::Whole)]);
+        list.clear_heap_accesses();
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().full_barriers, 1, "only the third is fenced");
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn declared_texture_view_tracks_only_its_mips() {
+        let (device, log) = fake(None);
+        let t = device.create_texture(TextureDesc::d2(16, 16, RGBA).with_mips(4)).unwrap();
+        let mip2 = t.mip_view(2).unwrap();
+        let compute = bindless_compute(&device);
+        let reader = device.create_compute(&blob(), ComputeDesc { srv: &[&t], ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        declare(&mut list, &[(&mip2, HeapAccess::Write)]);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        declare(&mut list, &[(&mip2, HeapAccess::ReadWrite)]);
+        list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().barrier_log, [(Access::Storage, Access::Storage, Sub::Sub(2))]);
+        log.lock().unwrap().barrier_log.clear();
+        // The whole texture read: only mip 2 was written in the list; the others are first uses
+        // (fix-ups at submit).
+        list.dispatch(&reader, 1, 1, 1, &[]).unwrap();
+        assert_eq!(log.lock().unwrap().barrier_log, [(Access::Storage, Access::ShaderRead, Sub::Sub(2))]);
+        assert_eq!(log.lock().unwrap().full_barriers, 0);
+        device.submit(list).unwrap();
+        let fixups = log.lock().unwrap().submitted.last().unwrap().fixups.clone();
+        let storage = fixups.iter().filter(|f| f.1 == Access::Storage).count();
+        let reads = fixups.iter().filter(|f| f.1 == Access::ShaderRead).count();
+        assert_eq!((storage, reads), (1, 3), "{fixups:?}");
+    }
+
+    #[test]
+    fn declared_tlas_reads_blases() {
+        // The same list twice: once with the TLAS in a slot, once declared on a bindless dispatch.
+        let run = |declared: bool| {
+            let (device, log, instances) = rt_fake();
+            let blas = fake_blas(&device);
+            let aabbs = buffer(&device);
+            instances.write(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 0)]).unwrap();
+            let tlas = device.create_tlas(4).unwrap();
+            let compute = if declared { bindless_compute(&device) } else { device.create_compute(&blob(), ComputeDesc { srv: &[tlas.resource()], ..Default::default() }).unwrap() };
+            let mut list = device.create_command_list().unwrap();
+            list.build_blas(&blas, &[crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }], BuildMode::Build).unwrap();
+            list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+            log.lock().unwrap().barrier_log.clear();
+            if declared {
+                declare(&mut list, &[(tlas.resource(), HeapAccess::Read)]);
+            }
+            list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+            let l = log.lock().unwrap();
+            assert_eq!(l.full_barriers, 0);
+            l.barrier_log.clone()
+        };
+        let slot = run(false);
+        assert_eq!(slot.iter().filter(|b| b.1 == Access::AccelRead).count(), 2, "the TLAS and its BLAS: {slot:?}");
+        assert_eq!(run(true), slot);
+    }
+
+    #[test]
+    fn declared_tlas_write_is_refused() {
+        let (device, _log, _instances) = rt_fake();
+        let tlas = device.create_tlas(4).unwrap();
+        let (other, _) = fake(None);
+        let foreign = buffer(&other);
+        let mut list = device.create_command_list().unwrap();
+        for access in [HeapAccess::Write, HeapAccess::ReadWrite] {
+            assert!(value(list.heap_accesses(&[(tlas.resource(), access)])));
+            assert!(value(list.set_heap_accesses(&[(tlas.resource(), access)])));
+        }
+        assert!(value(list.heap_accesses(&[(&foreign, HeapAccess::Read)])), "another device's resource");
+        // Refusals declare nothing: the next heap dispatch is fenced.
+        list.heap_accesses(&[(tlas.resource(), HeapAccess::Read)]).unwrap();
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn declared_draws_do_not_fence_pass() {
+        let (device, log) = fake(None);
+        let (a, b, c) = (buffer(&device), buffer(&device), buffer(&device));
+        let t = texture(&device);
+        let r = raster(&device, &[], &[], 4);
+        let mut list = device.create_command_list().unwrap();
+        list.copy(&a, &b, &CopyRegion::default()).unwrap();
+        begin(&mut list, &t);
+        declare(&mut list, &[(&b, HeapAccess::Read)]);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        declare(&mut list, &[(&c, HeapAccess::Read)]);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        // A write declared by one draw and read by another of the pass would need a barrier
+        // inside it: refused, as for slots.
+        declare(&mut list, &[(&c, HeapAccess::Write)]);
+        assert!(value(list.draw(&r, 3, 1, 0, 0, &[])));
+        list.clear_heap_accesses();
+        list.end_render().unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.untracked, Some(false));
+            assert_eq!(log.full_barriers, 0);
+            // b's barrier (copy, then read by the first draw) is hoisted before the pass.
+            assert_eq!(log.ops, ["Copy", "barriers", "BeginRender", "Draw", "Draw", "EndRender"]);
+            assert_eq!(log.declared.last(), Some(&true));
+        }
+        assert!(!list.tracker.is_unknown());
+        // One undeclared draw fences the whole pass.
+        begin(&mut list, &t);
+        declare(&mut list, &[(&b, HeapAccess::Read)]);
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        assert_eq!(log.lock().unwrap().untracked, Some(true));
+        assert_eq!(log.lock().unwrap().declared.last(), Some(&false));
+        assert!(list.tracker.is_unknown());
+        device.submit(list).unwrap();
+    }
+
+    #[test]
+    fn declared_list_does_not_wait_all_queues() {
+        let waits = |declared: bool| {
+            let (device, log) = fake_queues(2);
+            let (a, b, c) = (buffer(&device), buffer(&device), buffer(&device));
+            // Pending work on the main queue, on resources the compute list does not use.
+            let mut main = device.create_command_list().unwrap();
+            main.copy(&a, &b, &CopyRegion::default()).unwrap();
+            device.submit(main).unwrap();
+            let mut list = device.create_command_list_for(QueueKind::Compute).unwrap();
+            if declared {
+                declare(&mut list, &[(&c, HeapAccess::Write)]);
+            }
+            list.dispatch(&bindless_compute(&device), 1, 1, 1, &[]).unwrap();
+            device.submit(list).unwrap();
+            let log = log.lock().unwrap();
+            log.submitted.last().unwrap().waits.clone()
+        };
+        assert_eq!(waits(false), [(0, 1)], "a fenced list waits for every other queue");
+        assert_eq!(waits(true), []);
+    }
+
+    #[test]
+    fn recorded_declarations_replay() {
+        for second_copy in [false, true] {
+            let (device, log) = if second_copy { fake(None) } else { replaying(false) };
+            log.lock().unwrap().second_copy = second_copy;
+            let (a, b, c) = (buffer(&device), buffer(&device), buffer(&device));
+            let compute = bindless_compute(&device);
+            let mut list = device.create_reusable_command_list().unwrap();
+            list.set_heap_accesses(&[(&a, HeapAccess::Read)]).unwrap();
+            declare(&mut list, &[(&b, HeapAccess::Write)]);
+            list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+            declare(&mut list, &[(&b, HeapAccess::Read), (&c, HeapAccess::Write)]);
+            list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+            list.clear_heap_accesses();
+            declare(&mut list, &[]);
+            list.dispatch(&compute, 1, 1, 1, &[]).unwrap();
+            let recorded_ops = take_ops(&log);
+            let barriers = std::mem::take(&mut log.lock().unwrap().barrier_log);
+            assert_eq!(barriers, [(Access::Storage, Access::ShaderRead, Sub::Whole)]);
+            let recorded = list.finish().unwrap();
+            if second_copy {
+                assert_eq!(take_ops(&log), recorded_ops, "the second copy records the same calls");
+                assert_eq!(std::mem::take(&mut log.lock().unwrap().barrier_log), barriers);
+            }
+            for _ in 0..2 {
+                device.submit_recorded(&recorded).unwrap();
+                if !second_copy {
+                    assert_eq!(take_ops(&log), recorded_ops, "each replay records the same calls");
+                    assert_eq!(std::mem::take(&mut log.lock().unwrap().barrier_log), barriers);
+                }
+            }
+            assert_eq!(log.lock().unwrap().full_barriers, 0);
+            assert!(log.lock().unwrap().submitted.iter().all(|s| !s.full), "{second_copy}");
+        }
     }
 }

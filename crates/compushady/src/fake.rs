@@ -40,6 +40,10 @@ pub(crate) struct Log {
     pub(crate) rays_access: Option<(Access, Stages)>,
     /// The `after` access of every barrier the backend got, in order.
     pub(crate) barrier_after: Vec<Access>,
+    /// The (before, after, subresource) of every barrier the backend got, in order.
+    pub(crate) barrier_log: Vec<(Access, Access, Sub)>,
+    /// Each `set_declared` of a list, in order.
+    pub(crate) declared: Vec<bool>,
     /// `CommandListImplDesc::reusable` of each list created.
     pub(crate) created: Vec<bool>,
     /// `FakeRecorded::ready` returns false.
@@ -214,6 +218,7 @@ impl CommandListImpl for FakeList {
         let mut log = self.0.lock().unwrap();
         log.ops.push("barriers");
         log.barrier_after.extend(barriers.iter().map(|b| b.after.access));
+        log.barrier_log.extend(barriers.iter().map(|b| (b.before.access, b.after.access, b.sub)));
         Ok(())
     }
     fn full_barrier(&mut self) -> Result<()> {
@@ -298,6 +303,9 @@ impl CommandListImpl for FakeList {
     fn set_label(&mut self, label: &str) {
         self.0.lock().unwrap().labels.push(label.to_string());
     }
+    fn set_declared(&mut self, declared: bool) {
+        self.0.lock().unwrap().declared.push(declared);
+    }
     fn finish(self: Box<Self>) -> Result<Option<Box<dyn RecordedImpl>>> {
         if self.0.lock().unwrap().no_native {
             return Ok(None);
@@ -365,6 +373,9 @@ impl ResourceImpl for FakeResource {
     fn is_acceleration_structure(&self) -> bool {
         self.2
     }
+    fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(FakeView { parent: this.clone(), view: v.clone() }))
+    }
     /// A bind on the main queue, as D3D12 and Vulkan do.
     fn bind_tiles_submit(&self, _tiles: &[TileMappingImpl<'_>]) -> Result<Arc<dyn FenceImpl>> {
         let mut log = self.1.lock().unwrap();
@@ -372,6 +383,33 @@ impl ResourceImpl for FakeResource {
         let value = log.values[MAIN];
         log.submitted.push(Submitted { queue: MAIN, value, waits: Vec::new(), fixups: Vec::new(), full: false, settles: 0 });
         Ok(fence)
+    }
+}
+
+/// A texture view of the fake backend.
+pub(crate) struct FakeView {
+    parent: Arc<dyn ResourceImpl>,
+    view: crate::view::ResolvedView,
+}
+
+impl ResourceImpl for FakeView {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn info(&self) -> &ResourceInfo {
+        self.parent.info()
+    }
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+        unimplemented!()
+    }
+    fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+        unimplemented!()
+    }
+    fn is_view(&self) -> bool {
+        true
+    }
+    fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
+        Some((&self.parent, &self.view))
     }
 }
 

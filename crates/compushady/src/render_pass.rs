@@ -165,8 +165,12 @@ pub(crate) struct OpenPass {
     pub size: (u32, u32),
     /// The index buffer bound by `set_index_buffer`: (format, offset, buffer size).
     pub index: Option<(IndexFormat, u64, u64)>,
-    /// A draw reaches resources the tracker cannot see (a heap or bindless slots).
+    /// A draw reaches resources the tracker cannot see (a heap or bindless slots) without a
+    /// declaration (`CommandList::heap_accesses`).
     pub untracked: bool,
+    /// A draw on a heap or bindless pipeline has a declaration: its declared uses are among
+    /// the pass's, so they get their barriers before the pass begins.
+    pub declared: bool,
     pub commands: Vec<PassCommand>,
     uses: Vec<Use>,
 }
@@ -179,7 +183,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, depth, formats, size, index: None, untracked: false, commands: Vec::new(), uses: target_uses }
+        Self { color, depth, formats, size, index: None, untracked: false, declared: false, commands: Vec::new(), uses: target_uses }
     }
 
     /// Merge one command's uses into the pass. A use that would need a barrier against an
