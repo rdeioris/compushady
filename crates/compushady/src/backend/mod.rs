@@ -281,6 +281,12 @@ pub trait DeviceImpl: Send + Sync {
     fn sync_validation(&self) -> bool {
         false
     }
+    /// Fill 4 bytes of buffer `r` on the main and on the compute queue, submitted with nothing
+    /// ordering them, and wait for both (tests, Vulkan with a separate compute queue only): a
+    /// cross-queue hazard for synchronization validation.
+    fn debug_cross_queue_hazard(&self, _r: &dyn ResourceImpl) -> Result<()> {
+        Err(crate::Error::Unsupported(format!("debug_cross_queue_hazard on the {} backend", self.backend().name())))
+    }
     /// Why the device is lost, if a cheap query can tell (readbacks ask it): D3D12's removed
     /// reason, a failing Vulkan timeline query, wgpu's lost callback.
     fn lost_reason(&self) -> Option<String> {

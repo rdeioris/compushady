@@ -2329,6 +2329,52 @@ impl DeviceImpl for VulkanDevice {
     fn sync_validation(&self) -> bool {
         self.instance.sync_validation
     }
+    fn debug_cross_queue_hazard(&self, r: &dyn ResourceImpl) -> Result<()> {
+        let buffer = r.as_any().downcast_ref::<resource::VulkanResource>().and_then(|r| r.buffer()).ok_or_else(|| Error::Value("debug_cross_queue_hazard needs a buffer".into()))?;
+        let compute = self.queue_index(crate::QueueKind::Compute);
+        if compute == MAIN {
+            return Err(Error::Unsupported("debug_cross_queue_hazard without a separate compute queue".into()));
+        }
+        let logical = self.logical()?;
+        let d = &logical.device;
+        // One pool, command buffer and fence per queue, made and destroyed here: the queues'
+        // own command buffers and timelines stay untouched. Each queue's mutex is held only
+        // while submitting to it (external synchronization).
+        let mut made = Vec::new();
+        let result = (|| -> Result<()> {
+            for (value, q) in [(0u32, MAIN), (1, compute)] {
+                let queue = logical.queue(q);
+                unsafe {
+                    let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(queue.family), None).map_err(vkerr)?;
+                    let fence = match d.create_fence(&vk::FenceCreateInfo::default(), None) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            d.destroy_command_pool(pool, None);
+                            return Err(vkerr(e));
+                        }
+                    };
+                    made.push((pool, fence));
+                    let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vkerr)?[0];
+                    d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
+                    d.cmd_fill_buffer(cmd, buffer, 0, 4, value);
+                    d.end_command_buffer(cmd).map_err(vkerr)?;
+                    let cmds = [cmd];
+                    let _guard = queue.cmd.lock().unwrap();
+                    d.queue_submit(queue.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence).map_err(vkerr)?;
+                }
+            }
+            Ok(())
+        })();
+        unsafe {
+            let fences: Vec<vk::Fence> = made.iter().map(|m| m.1).collect();
+            let waited = if fences.is_empty() { Ok(()) } else { d.wait_for_fences(&fences, true, u64::MAX).map_err(vkerr) };
+            for (pool, fence) in made {
+                d.destroy_fence(fence, None);
+                d.destroy_command_pool(pool, None);
+            }
+            result.and(waited)
+        }
+    }
     fn framebuffer_count(&self) -> usize {
         match self.logical.get() {
             Some(Ok(l)) => l.framebuffers.lock().unwrap().len(),

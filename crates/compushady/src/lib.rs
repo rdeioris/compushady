@@ -340,6 +340,17 @@ impl Device {
     pub fn debug_sync_validation(&self) -> bool {
         self.inner.sync_validation()
     }
+    /// Write `buffer` on the main and the compute queue with nothing between the two
+    /// submissions, and wait for both (tests, Vulkan with a separate compute queue only): a
+    /// cross-queue hazard for synchronization validation. The core doesn't see the writes.
+    #[doc(hidden)]
+    pub fn debug_cross_queue_hazard(&self, buffer: &Resource) -> Result<()> {
+        self.alive()?;
+        if !Arc::ptr_eq(&buffer.device.inner, &self.inner) {
+            return Err(Error::Value("the buffer belongs to another device".into()));
+        }
+        self.inner.debug_cross_queue_hazard(buffer.inner.as_ref())
+    }
 
     pub fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Heap> {
         self.alive()?;
