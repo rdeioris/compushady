@@ -495,11 +495,11 @@ There is no product change unless issues appear.
 
 **Files:** `crates/compushady-capi/src/lib.rs`, the C header, the C tests (`test_capi.py` exercises them).
 
-- [ ] `compushady_command_list_heap_accesses(list, const CompushadyHeapAccess* items, size_t count)`, where `items` is `{ resource handle, uint32 access }`. Also `_set_heap_accesses` and `_clear_heap_accesses`. A `NULL` pointer with `count == 0` means the explicit empty declaration.
-- [ ] `compushady_command_list_set_dynamic_offsets(list, const uint32_t*, size_t)`. The one-shot `compushady_compute_dispatch` (999) gets no new argument (positional ABI, erratum E12). Callers set the offsets on the list first.
-- [ ] `compushady_buffer_view(resource, const CompushadyBufferViewDesc*)`, with the desc as `{ size_t struct_size; uint64 offset, size; uint32 stride, format; }`.
-- [ ] `compushady_device_create_compute2` (`CompushadyComputeDesc` with `struct_size`, including bindless, max_bindless, heap, dynamic_cbv pointer + count), `compushady_device_create_raytracer2`, `compushady_device_create_rasterizer3` (`CompushadyRasterizerDesc2` = old fields + struct_size + dynamic_cbv), `compushady_device_create_mesh_rasterizer2` (Q5).
-- [ ] Capability getters for `heap_acceleration_structures` and `dynamic_constant_buffers`, plus the limit `min_buffer_view_offset_alignment`. Follow the pattern of the existing capability accessors.
+- [x] `compushady_command_list_heap_accesses(list, const CompushadyHeapAccess* items, size_t count)`, where `items` is `{ resource handle, uint32 access }`. Also `_set_heap_accesses` and `_clear_heap_accesses`. A `NULL` pointer with `count == 0` means the explicit empty declaration.
+- [x] `compushady_command_list_set_dynamic_offsets(list, const uint32_t*, size_t)`. The one-shot `compushady_compute_dispatch` (999) gets no new argument (positional ABI, erratum E12). Callers set the offsets on the list first.
+- [x] `compushady_buffer_view(resource, const CompushadyBufferViewDesc*)`, with the desc as `{ size_t struct_size; uint64 offset, size; uint32 stride, format; }`.
+- [x] `compushady_device_create_compute2` (`CompushadyComputeDesc` with `struct_size`, including bindless, max_bindless, heap, dynamic_cbv pointer + count), `compushady_device_create_raytracer2`, `compushady_device_create_rasterizer3` (`CompushadyRasterizerDesc2` = old fields + struct_size + dynamic_cbv), `compushady_device_create_mesh_rasterizer2` (Q5).
+- [x] Capability getters for `heap_acceleration_structures` and `dynamic_constant_buffers`, plus the limit `min_buffer_view_offset_alignment`. Follow the pattern of the existing capability accessors.
 
 **Tests:** the C tests are run through Python ctypes in `test/test_capi.py`:
 - `test_capi_heap_accesses`
@@ -514,23 +514,23 @@ There is no product change unless issues appear.
 ## Task 12: Python and JS
 
 **Python** (`python/compushady/__init__.py`, `_native.py`):
-- [ ] `HeapAccess` IntEnum.
-- [ ] `CommandList.heap_accesses(list_of_tuples)`, `set_heap_accesses`, `clear_heap_accesses`, `set_dynamic_offsets(list)` (CommandList 1478).
-- [ ] `Buffer.view(offset=0, size=0, stride=0, format=0)` (Buffer 419). `Resource.view` (347) stays texture-only.
-- [ ] `Compute(..., dynamic_cbv=[...])` (Compute 836). Switch `_native.create_compute` (894) to `compushady_device_create_compute2`. Do the same for rasterizer and raytracer.
-- [ ] The one-shot `Compute.dispatch(..., dynamic_offsets=[...])` sets the offsets on its internal list, which satisfies spec §4.1 for Python.
-- [ ] Tests:
+- [x] `HeapAccess` IntEnum.
+- [x] `CommandList.heap_accesses(list_of_tuples)`, `set_heap_accesses`, `clear_heap_accesses`, `set_dynamic_offsets(list)` (CommandList 1478).
+- [x] `Buffer.view(offset=0, size=0, stride=0, format=0)` (Buffer 419). `Resource.view` (347) stays texture-only.
+- [x] `Compute(..., dynamic_cbv=[...])` (Compute 836). Switch `_native.create_compute` (894) to `compushady_device_create_compute2`. Do the same for rasterizer and raytracer.
+- [x] The one-shot `Compute.dispatch(..., dynamic_offsets=[...])` sets the offsets on its internal list, which satisfies spec §4.1 for Python.
+- [x] Tests:
   - `test/test_heap_accesses.py` (mirrors declared_heap_write_then_read);
   - `test/test_dynamic_offsets.py` (compute + one-shot);
   - `test/test_buffer_views.py` (raw/structured/typed + GetDimensions);
   - extend `test_reusable.py` with a recorded list using declarations and offsets.
 
 **JS/WASM** (`crates/compushady-wasm/src/lib.rs`, wgpu only):
-- [ ] `create_compute(shader, bindings, push_size, bindless, dynamic_cbv?: Uint32Array)` (290), as an optional trailing argument.
-- [ ] `CommandList.set_dynamic_offsets(Uint32Array)` (next to `dispatch` 889).
-- [ ] `Buffer.view(desc: Float64Array [offset, size, stride, format])`, following the `view(desc: &[f64])` convention at 647.
-- [ ] No heap_accesses in JS (no bindless on wgpu). Document it.
-- [ ] Tests in `js/test/tests.js`: `test('dynamic offsets', ...)`, `test('buffer view offset', ...)`.
+- [x] `create_compute(shader, bindings, push_size, bindless, dynamic_cbv?: Uint32Array)` (290), as an optional trailing argument.
+- [x] `CommandList.set_dynamic_offsets(Uint32Array)` (next to `dispatch` 889).
+- [x] `Buffer.view(desc: Float64Array [offset, size, stride, format])`, following the `view(desc: &[f64])` convention at 647.
+- [x] No heap_accesses in JS (no bindless on wgpu). Document it.
+- [x] Tests in `js/test/tests.js`: `test('dynamic offsets', ...)`, `test('buffer view offset', ...)`.
 
 **Verified on:** Python on W (D3D12, Vulkan), L and M. JS in Chrome/WebGPU on W (`js` test runner as used by the existing tests).
 
@@ -603,6 +603,10 @@ There is no product change unless issues appear.
 | E-W1 | 10.2: typed views pass "the base element offset" through the texel-buffer emulation, adding one to its uniform if it has none | Not needed: on wgpu every buffer view is a `BufferBinding` of its range (offset = the view's, 256-aligned; size = the view's rounded up to whole words, as storage bindings need), so the emulated typed buffer, a storage buffer of words, starts at the view and `arrayLength` (`GetDimensions`) is the view's. The shader is specialized on the view's format (`info.buffer.format`), as for whole buffers. No change to `texel_buffers.rs` | wgpu/mod.rs `buffer_view`, `binding_range`, `bind_groups` |
 | E-W2 | 10.1: `set_bind_group(i, g, &offsets)` "in group binding order" | Dynamic offsets go to group 0 (the CBVs) only, by binding number (WebGPU's order), one per dynamic slot the layout has: a dynamic slot no stage reads is left out of the layout and gets none. The layout entry is `has_dynamic_offset` with `min_binding_size` = the window, the bind group entry the window at the bound view's offset. A dynamic slot the shader does not read as a uniform buffer is `Error::Value`; more than `max_dynamic_uniform_buffers_per_pipeline_layout` is `Unsupported` | wgpu/mod.rs `Bindings::new`, `dynamic_offsets`, `WgpuCompute::record`, `WgpuRasterizer::prepare` |
 | E-W3 | 10 Tests: `buffer_views.rs` runs its typed cases on wgpu | They were gated on `Capabilities::typed_buffers`, which wgpu does not report although it emulates typed buffers; a `typed()` helper adds wgpu, so `typed_view_offset` and the typed half of `get_dimensions_reports_view_size` run there. Verified on W (wgpu-dx12, wgpu-vulkan); wgpu-metal (M) not run in this task | tests/buffer_views.rs |
+| E-F1 | Q5/11: the new create functions take a `CompushadyComputeDesc`/`CompushadyRayTracerDesc` "including bindless, max_bindless"; `CompushadyRasterizerDesc2` = "old fields + struct_size + dynamic_cbv"; `compushady_buffer_view(resource, desc)` | As `compushady_device_create_rasterizer2`, the shader blobs stay positional and the desc holds the rest. `bindless` is the slot count, as in the old functions (no separate max). `CompushadyRasterizerDesc2` is `{ size_t struct_size; CompushadyRasterizerDesc desc; const uint32_t* dynamic_cbv; uint32_t dynamic_cbv_count; }` (the old struct nested, not flattened). A `struct_size` below this version's size is `COMPUSHADY_ERROR_VALUE` before anything else is read; a bigger one is read up to this version's fields. NULL desc = all zero (the raytracer needs one: raygen). `compushady_buffer_view` returns the view through a third (out) argument; NULL desc = the whole buffer. Getters: `compushady_device_has_dynamic_constant_buffers`, `_has_heap_acceleration_structures` (u32), `compushady_device_min_buffer_view_offset_alignment` (u64) | crates/compushady-capi/src/lib.rs |
+| E-F2 | 11 Tests: "the C tests are run through Python ctypes in `test/test_capi.py`" | Both: `test_capi_heap_accesses`, `test_capi_dynamic_offsets`, `test_capi_buffer_view`, `test_capi_struct_size_too_small_rejected` in test_capi.py, and Rust tests in the capi crate on every backend (`heap_accesses_from_c`, `dynamic_offsets_from_c`, `buffer_view_from_c`, `struct_size_too_small_rejected`). Those create one device at a time: on Windows a wgpu device (D3D12, debug layer) created while a D3D12 device is alive removes the latter (DXGI_ERROR_DEVICE_REMOVED at its next call) | crates/compushady-capi/src/lib.rs `c_devices`; test/test_capi.py |
+| E-F3 | 3.x: `check_dynamic_cbv` checks each dynamic slot is a CBV of the stages' declared reflection | That reflection lists only SPIR-V bindings with a debug name, and naga's SPIR-V in the browser (wasm) has none: a WGSL pipeline with `dynamic_cbv` was refused ("declares no constant buffer there"). The check now reads a hidden `ShaderSource::declared_slots` (SPIR-V blobs: every binding of set 0, named or not; otherwise the declared reflection) | shaders/mod.rs, shaders/reflect.rs `reflect_spirv_slots`, lib.rs `check_dynamic_cbv` |
+| E-F4 | 12: Python and JS surface | Python: `HeapAccess` (READ, WRITE, READ_WRITE), `MAX_DYNAMIC_CBV`, `DYNAMIC_OFFSET_ALIGNMENT`; `device.has_dynamic_constant_buffers`, `has_heap_acceleration_structures`, `min_buffer_view_offset_alignment`; `dynamic_cbv=` on `Compute`, `Rasterizer` (vertex and mesh, through `create_rasterizer3`/`create_mesh_rasterizer2`) and `RayTracer`; `Buffer.view` overrides the texture `Resource.view` for buffers; `dynamic_offsets=` only on the waiting `Compute.dispatch` (a list of its own: set, dispatch, submit, wait), not on the `_submit`/indirect variants or draws. Mesh pipelines still take no raster state from Python. JS: `dynamicCbv` on `Compute` and `Rasterizer` (trailing optional argument of `createCompute`/`createRasterizer`), `CommandList.setDynamicOffsets`, `Buffer.view({offset, size, stride, format})` (wasm `bufferView(Float64Array)`), `device.hasDynamicConstantBuffers`/`minBufferViewOffsetAlignment`, the two constants; js/README documents them and the absence of heap declarations | python/compushady; js |
 
 ---
 
