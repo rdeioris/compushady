@@ -215,8 +215,11 @@ fn write_while_in_flight_is_refused() {
         let recorded = list.finish().unwrap();
         s.instances.write(&[at(&blas, 2.0, 1)]).unwrap();
         let fence = device.submit_recorded(&recorded).unwrap();
+        // Refused while the submission runs; accepted only once it is done (D3D12 GPU-based
+        // validation can finish the 50 ms before the write is tried).
         match s.instances.write(&[at(&blas, 3.0, 1)]) {
             Err(Error::Value(_)) => {}
+            Ok(()) => assert!(fence.is_done(), "{backend:?}: a write accepted while a submission reads the instances"),
             other => panic!("{backend:?}: a write while a submission reads the instances: {other:?}"),
         }
         fence.wait().unwrap();
@@ -228,7 +231,8 @@ fn write_while_in_flight_is_refused() {
         one_shot.dispatch(&long, 64, 1, 1, &[]).unwrap();
         one_shot.build_tlas_from(&s.tlas, &s.instances, BuildMode::Build).unwrap();
         let fence = device.submit(one_shot).unwrap();
-        assert!(matches!(s.instances.write(&[at(&blas, 4.0, 1)]), Err(Error::Value(_))), "{backend:?}: one-shot reader");
+        let write = s.instances.write(&[at(&blas, 4.0, 1)]);
+        assert!(matches!(write, Err(Error::Value(_))) || fence.is_done(), "{backend:?}: one-shot reader: {write:?}");
         fence.wait().unwrap();
         s.instances.write(&[at(&blas, 4.0, 1)]).unwrap();
         clean(&device);

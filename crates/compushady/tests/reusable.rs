@@ -453,9 +453,17 @@ fn three_deep_replays() {
         let recorded = list.finish().unwrap();
         let fences: Vec<Fence> = (0..3).map(|_| device.submit_recorded(&recorded).unwrap()).collect();
         fences.last().unwrap().wait().unwrap();
+        // With every native copy busy, the third submission replays. D3D12 GPU-based validation
+        // can finish the 50 ms submissions before the next one is made, leaving a copy free:
+        // fewer replays then, never more.
         let replays = 3u64.saturating_sub(native_copies(&device));
-        assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());
-        assert_eq!(recorded.debug_submit_count(), 3 - replays, "{:?}", device.backend());
+        let gbv = device.backend() == BackendKind::D3D12 && std::env::var("COMPUSHADY_SYNC_VALIDATION").as_deref() == Ok("1") && std::env::var("COMPUSHADY_TEST_DEBUG").as_deref() == Ok("1");
+        if gbv {
+            assert!(recorded.debug_replays() <= replays, "{:?}", device.backend());
+        } else {
+            assert_eq!(recorded.debug_replays(), replays, "{:?}", device.backend());
+        }
+        assert_eq!(recorded.debug_submit_count() + recorded.debug_replays(), 3, "{:?}", device.backend());
         // The same work as three one-shot lists.
         let (c2, expected) = long_on_zeros(&device, 25 << 20);
         for _ in 0..3 {

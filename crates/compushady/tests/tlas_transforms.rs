@@ -516,9 +516,21 @@ fn gpu_writes_persist_and_cpu_wins() {
         list.write_tlas_transforms(&s.instances, &src, 0, 0, 1).unwrap();
         let only_writes = list.finish().unwrap();
         let fence = device.submit_recorded(&only_writes).unwrap();
-        assert!(matches!(s.instances.write(&[at(&blas, 2.0, 0.0, 10)]), Err(Error::Value(_))), "{backend:?}: write while a transform write is in flight");
-        assert!(matches!(s.instances.write_range(0, &[at(&blas, 2.0, 0.0, 10)]), Err(Error::Value(_))), "{backend:?}: write_range while a transform write is in flight");
+        // Refused while the transform write runs; accepted only once it is done (D3D12 GPU-based
+        // validation can finish the 50 ms first, and then the rest can't be checked).
+        let write = s.instances.write(&[at(&blas, 2.0, 0.0, 10)]);
+        let in_flight = !matches!(write, Ok(()));
+        assert!(matches!(write, Err(Error::Value(_))) || fence.is_done(), "{backend:?}: write while a transform write is in flight: {write:?}");
+        if in_flight {
+            let range = s.instances.write_range(0, &[at(&blas, 2.0, 0.0, 10)]);
+            assert!(matches!(range, Err(Error::Value(_))) || fence.is_done(), "{backend:?}: write_range while a transform write is in flight: {range:?}");
+        }
         fence.wait().unwrap();
+        if !in_flight {
+            println!("skipped the rest: {backend:?}: the transform write finished before the CPU's write (GPU-based validation)");
+            clean(&device);
+            continue;
+        }
         device.submit_recorded(&build).unwrap().wait().unwrap();
         assert_hits(backend, &hits(&device, &s.out), &[(4.5, 10), PLACED[1], PLACED[2]], "after the transform-only submission");
         s.place(&blas);
