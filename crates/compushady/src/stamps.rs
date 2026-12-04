@@ -17,7 +17,8 @@ pub(crate) const MAIN: QueueIndex = 0;
 /// A snapshot of [`Stamps`]: the last fence value per physical queue (0: unused).
 pub(crate) type Stamp = [u64; QUEUES];
 
-/// The stamp of work on one queue: `value` on `queue`, nothing on the others.
+/// The stamp of work on one queue: `value` on `queue`, nothing on the others. Only D3D12 uses it.
+#[cfg_attr(not(all(windows, feature = "d3d12")), allow(dead_code))]
 pub(crate) fn single(queue: QueueIndex, value: u64) -> Stamp {
     let mut stamp = [0; QUEUES];
     stamp[queue] = value;
