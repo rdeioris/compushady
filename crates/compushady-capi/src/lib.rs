@@ -591,6 +591,25 @@ pub unsafe extern "C" fn compushady_device_has_int64_atomics_shared(device: *con
 }
 
 /// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
+/// Dynamic constant buffers (`dynamic_cbv` of the create functions, `Capabilities::dynamic_constant_buffers`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_dynamic_constant_buffers(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().dynamic_constant_buffers) as u32
+}
+
+/// TLASes in descriptor heaps and bindless slots (`Capabilities::heap_acceleration_structures`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_heap_acceleration_structures(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().heap_acceleration_structures) as u32
+}
+
+/// What every buffer view offset is a multiple of (`Limits::min_buffer_view_offset_alignment`);
+/// 0 for a NULL device.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_min_buffer_view_offset_alignment(device: *const CompushadyDevice) -> u64 {
+    unsafe { device.as_ref() }.map_or(0, |d| d.0.limits().min_buffer_view_offset_alignment)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_buffer(
     device: *const CompushadyDevice,
@@ -1020,6 +1039,94 @@ pub unsafe extern "C" fn compushady_compute_bind(compute: *const CompushadyCompu
             _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid binding class {class}"))),
         }
         .check()
+    })
+}
+
+/// The struct at `p` (NULL: `None`) whose first field, `struct_size`, says how big the caller's
+/// version is: smaller than this library's `T` is `COMPUSHADY_ERROR_VALUE`, bigger is read up to
+/// `T`'s fields (a later version's extra fields are not seen).
+unsafe fn sized<'a, T>(p: *const T, what: &str) -> Result<Option<&'a T>, i32> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    let size = unsafe { *(p as *const usize) };
+    if size < std::mem::size_of::<T>() {
+        return Err(value_error(format!("{what}.struct_size is {size}, less than the {} bytes of this version", std::mem::size_of::<T>())));
+    }
+    Ok(Some(unsafe { &*p }))
+}
+
+/// Dynamic constant buffer window sizes (`dynamic_cbv` of the descs).
+unsafe fn dynamic_cbv_arg<'a>(p: *const u32, count: u32) -> Result<&'a [u32], i32> {
+    unsafe { array_arg(p, count, "dynamic_cbv") }
+}
+
+/// What `compushady_device_create_compute2` takes after the shader. Set `struct_size` to
+/// `sizeof(CompushadyComputeDesc)`; a zeroed desc (with `struct_size`) is a pipeline with no
+/// bindings.
+#[repr(C)]
+pub struct CompushadyComputeDesc {
+    pub struct_size: usize,
+    pub cbv: *const *const CompushadyResource,
+    pub cbv_count: u32,
+    pub srv: *const *const CompushadyResource,
+    pub srv_count: u32,
+    pub uav: *const *const CompushadyResource,
+    pub uav_count: u32,
+    pub samplers: *const *const CompushadySampler,
+    pub samplers_count: u32,
+    pub push_size: u32,
+    /// Bindless slots per class (0: not bindless).
+    pub bindless: u32,
+    /// Read every resource from this descriptor heap (NULL: none).
+    pub heap: *const CompushadyDescriptorHeap,
+    /// Window sizes in bytes of the dynamic constant buffers, CBV slots `0..dynamic_cbv_count`
+    /// (`ComputeDesc::dynamic_cbv`); their offsets come from
+    /// `compushady_command_list_set_dynamic_offsets`.
+    pub dynamic_cbv: *const u32,
+    pub dynamic_cbv_count: u32,
+}
+
+/// `compushady_device_create_compute` with its bindings in a size-prefixed `desc` (NULL: no
+/// bindings), which also takes dynamic constant buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_compute2(
+    device: *const CompushadyDevice,
+    code: *const u8,
+    code_len: usize,
+    binary_type: u32,
+    entry_point: *const c_char,
+    workgroup_size: *const u32,
+    desc: *const CompushadyComputeDesc,
+    compute: *mut *mut CompushadyCompute,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let blob = unsafe { blob_with_size(code, code_len, binary_type, entry_point, workgroup_size)? };
+        let x = unsafe { sized(desc, "CompushadyComputeDesc")? };
+        let c = match x {
+            None => d.0.create_compute(&blob, cs::ComputeDesc::default()),
+            Some(x) => {
+                let cbv: Vec<&cs::Resource> = unsafe { handles(x.cbv, x.cbv_count)? }.into_iter().map(|r| &r.0).collect();
+                let srv: Vec<&cs::Resource> = unsafe { handles(x.srv, x.srv_count)? }.into_iter().map(|r| &r.0).collect();
+                let uav: Vec<&cs::Resource> = unsafe { handles(x.uav, x.uav_count)? }.into_iter().map(|r| &r.0).collect();
+                let samplers: Vec<&cs::Sampler> = unsafe { handles(x.samplers, x.samplers_count)? }.into_iter().map(|s| &s.0).collect();
+                let desc = cs::ComputeDesc {
+                    cbv: &cbv,
+                    srv: &srv,
+                    uav: &uav,
+                    samplers: &samplers,
+                    push_size: x.push_size,
+                    bindless: x.bindless,
+                    heap: unsafe { descriptor_heap_arg(x.heap)? },
+                    dynamic_cbv: unsafe { dynamic_cbv_arg(x.dynamic_cbv, x.dynamic_cbv_count)? },
+                    ..Default::default()
+                };
+                d.0.create_compute(&blob, desc)
+            }
+        }
+        .check()?;
+        unsafe { out(compute, CompushadyCompute(c)) }
     })
 }
 
@@ -1911,6 +2018,94 @@ pub unsafe extern "C" fn compushady_device_create_raytracer(
     })
 }
 
+/// What `compushady_device_create_raytracer2` takes after the shader library: the arguments of
+/// `compushady_device_create_raytracer` after `binary_type`, plus dynamic constant buffers. Set
+/// `struct_size` to `sizeof(CompushadyRayTracerDesc)`.
+#[repr(C)]
+pub struct CompushadyRayTracerDesc {
+    pub struct_size: usize,
+    pub raygen: *const c_char,
+    pub miss: *const *const c_char,
+    pub miss_count: u32,
+    pub hit_closest: *const *const c_char,
+    pub hit_any: *const *const c_char,
+    pub hit_intersection: *const *const c_char,
+    pub hit_count: u32,
+    pub callable: *const *const c_char,
+    pub callable_count: u32,
+    pub max_payload_size: u32,
+    pub max_attribute_size: u32,
+    pub max_recursion: u32,
+    pub cbv: *const *const CompushadyResource,
+    pub cbv_count: u32,
+    pub srv: *const *const CompushadyResource,
+    pub srv_count: u32,
+    pub uav: *const *const CompushadyResource,
+    pub uav_count: u32,
+    pub samplers: *const *const CompushadySampler,
+    pub samplers_count: u32,
+    pub push_size: u32,
+    pub heap: *const CompushadyDescriptorHeap,
+    /// As in `CompushadyComputeDesc`.
+    pub dynamic_cbv: *const u32,
+    pub dynamic_cbv_count: u32,
+}
+
+/// `compushady_device_create_raytracer` with its arguments in a size-prefixed `desc` (not NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_raytracer2(
+    device: *const CompushadyDevice,
+    code: *const u8,
+    code_len: usize,
+    binary_type: u32,
+    desc: *const CompushadyRayTracerDesc,
+    raytracer: *mut *mut CompushadyRayTracer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let x = unsafe { sized(desc, "CompushadyRayTracerDesc")? }.ok_or_else(|| value_error("unexpected NULL CompushadyRayTracerDesc".into()))?;
+        let blob = unsafe { blob_arg(code, code_len, binary_type, ptr::null())? };
+        let raygen = unsafe { str_arg(x.raygen)? };
+        let miss: Vec<&str> = unsafe { names(x.miss, x.miss_count)? }.into_iter().map(|m| m.unwrap_or_default()).collect();
+        let callable: Vec<&str> = unsafe { names(x.callable, x.callable_count)? }.into_iter().map(|c| c.unwrap_or_default()).collect();
+        let closest = unsafe { names(x.hit_closest, x.hit_count)? };
+        let any = unsafe { names(x.hit_any, x.hit_count)? };
+        let intersection = unsafe { names(x.hit_intersection, x.hit_count)? };
+        let hit_groups: Vec<cs::HitGroup<'_>> = (0..x.hit_count as usize)
+            .map(|i| cs::HitGroup { closest_hit: closest[i], any_hit: any[i], intersection: intersection[i] })
+            .collect();
+        let cbv: Vec<&cs::Resource> = unsafe { handles(x.cbv, x.cbv_count)? }.into_iter().map(|r| &r.0).collect();
+        let srv: Vec<&cs::Resource> = unsafe { handles(x.srv, x.srv_count)? }.into_iter().map(|r| &r.0).collect();
+        let uav: Vec<&cs::Resource> = unsafe { handles(x.uav, x.uav_count)? }.into_iter().map(|r| &r.0).collect();
+        let samplers: Vec<&cs::Sampler> = unsafe { handles(x.samplers, x.samplers_count)? }.into_iter().map(|s| &s.0).collect();
+        let r = d
+            .0
+            .create_raytracer(
+                &blob,
+                cs::RayTracerDesc {
+                    heap: unsafe { descriptor_heap_arg(x.heap)? },
+                    raygen,
+                    miss: &miss,
+                    hit_groups: &hit_groups,
+                    callable: &callable,
+                    max_payload_size: x.max_payload_size,
+                    max_attribute_size: x.max_attribute_size,
+                    max_recursion: x.max_recursion,
+                    cbv: &cbv,
+                    srv: &srv,
+                    uav: &uav,
+                    samplers: &samplers,
+                    named: &[],
+                    named_samplers: &[],
+                    push_size: x.push_size,
+                    dynamic_cbv: unsafe { dynamic_cbv_arg(x.dynamic_cbv, x.dynamic_cbv_count)? },
+                },
+            )
+            .check()?;
+        unsafe { out(raytracer, CompushadyRayTracer(r)) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_raytracer_free(raytracer: *mut CompushadyRayTracer) {
     unsafe { free(raytracer) }
@@ -2215,6 +2410,32 @@ unsafe fn array_arg<'a, T>(p: *const T, count: u32, what: &str) -> Result<&'a [T
     }
 }
 
+/// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `dynamic_cbv`.
+unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, dynamic_cbv: &[u32], create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
+    // SAFETY: every field is an integer, a float or a nullable pointer: all zeros is valid.
+    let zeroed: CompushadyRasterizerDesc = unsafe { std::mem::zeroed() };
+    let x = x.unwrap_or(&zeroed);
+    let lists = unsafe { RasterizerLists::new(x.rtv, x.rtv_count, x.dsv, x.cbv, x.cbv_count, x.srv, x.srv_count, x.uav, x.uav_count, x.samplers, x.samplers_count, x.heap)? };
+    let rtv_formats: Vec<cs::Format> = unsafe { array_arg(x.rtv_formats, x.rtv_formats_count, "rtv_formats")? }.iter().map(|f| cs::Format(*f)).collect();
+    let blend = unsafe { array_arg(x.blend, x.blend_count, "blend")? }.iter().map(blend_state).collect::<Result<Vec<_>, _>>()?;
+    let depth = cs::DepthState {
+        compare: compare_op(x.depth_compare)?,
+        write: x.depth_write_disable == 0,
+        bias: cs::DepthBias { constant: x.depth_bias_constant, slope: x.depth_bias_slope, clamp: x.depth_bias_clamp },
+    };
+    let desc = cs::RasterizerDesc {
+        rtv_formats: &rtv_formats,
+        dsv_format: if x.dsv_format == 0 { None } else { Some(cs::Format(x.dsv_format)) },
+        blend: &blend,
+        depth,
+        cull: cull_mode(x.cull)?,
+        topology: topology(x.topology)?,
+        dynamic_cbv,
+        ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
+    };
+    create(desc).check()
+}
+
 /// Create a graphics pipeline with raster state (`desc` may be NULL: all zero). Shaders as in
 /// `compushady_device_create_rasterizer`. A pipeline with `rtv_formats`/`dsv_format` and no
 /// targets draws only inside command list render passes.
@@ -2236,27 +2457,52 @@ pub unsafe extern "C" fn compushady_device_create_rasterizer2(
         let d = unsafe { obj(device)? };
         let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
-        // SAFETY: every field is an integer, a float or a nullable pointer: all zeros is valid.
-        let zeroed: CompushadyRasterizerDesc = unsafe { std::mem::zeroed() };
-        let x = unsafe { desc.as_ref() }.unwrap_or(&zeroed);
-        let lists = unsafe { RasterizerLists::new(x.rtv, x.rtv_count, x.dsv, x.cbv, x.cbv_count, x.srv, x.srv_count, x.uav, x.uav_count, x.samplers, x.samplers_count, x.heap)? };
-        let rtv_formats: Vec<cs::Format> = unsafe { array_arg(x.rtv_formats, x.rtv_formats_count, "rtv_formats")? }.iter().map(|f| cs::Format(*f)).collect();
-        let blend = unsafe { array_arg(x.blend, x.blend_count, "blend")? }.iter().map(blend_state).collect::<Result<Vec<_>, _>>()?;
-        let depth = cs::DepthState {
-            compare: compare_op(x.depth_compare)?,
-            write: x.depth_write_disable == 0,
-            bias: cs::DepthBias { constant: x.depth_bias_constant, slope: x.depth_bias_slope, clamp: x.depth_bias_clamp },
-        };
-        let desc = cs::RasterizerDesc {
-            rtv_formats: &rtv_formats,
-            dsv_format: if x.dsv_format == 0 { None } else { Some(cs::Format(x.dsv_format)) },
-            blend: &blend,
-            depth,
-            cull: cull_mode(x.cull)?,
-            topology: topology(x.topology)?,
-            ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
-        };
-        let r = d.0.create_rasterizer(&vs, &ps, desc).check()?;
+        let r = unsafe { with_raster_desc(desc.as_ref(), &[], |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
+        unsafe { out(rasterizer, CompushadyRasterizer(r)) }
+    })
+}
+
+/// `CompushadyRasterizerDesc` with a size prefix and the fields added since. Set `struct_size`
+/// to `sizeof(CompushadyRasterizerDesc2)`.
+#[repr(C)]
+pub struct CompushadyRasterizerDesc2 {
+    pub struct_size: usize,
+    pub desc: CompushadyRasterizerDesc,
+    /// As in `CompushadyComputeDesc`.
+    pub dynamic_cbv: *const u32,
+    pub dynamic_cbv_count: u32,
+}
+
+/// The `CompushadyRasterizerDesc` and dynamic constant buffers of `desc` (NULL: all zero).
+unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, &'a [u32]), i32> {
+    match unsafe { sized(desc, "CompushadyRasterizerDesc2")? } {
+        None => Ok((None, &[])),
+        Some(x) => Ok((Some(&x.desc), unsafe { dynamic_cbv_arg(x.dynamic_cbv, x.dynamic_cbv_count)? })),
+    }
+}
+
+/// `compushady_device_create_rasterizer2` with a size-prefixed `desc` (NULL: all zero), which
+/// also takes dynamic constant buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_rasterizer3(
+    device: *const CompushadyDevice,
+    vs_code: *const u8,
+    vs_len: usize,
+    vs_binary_type: u32,
+    vs_entry_point: *const c_char,
+    ps_code: *const u8,
+    ps_len: usize,
+    ps_binary_type: u32,
+    ps_entry_point: *const c_char,
+    desc: *const CompushadyRasterizerDesc2,
+    rasterizer: *mut *mut CompushadyRasterizer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
+        let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
+        let (x, dynamic_cbv) = unsafe { raster_desc2(desc)? };
+        let r = unsafe { with_raster_desc(x, dynamic_cbv, |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
@@ -2526,6 +2772,43 @@ pub unsafe extern "C" fn compushady_device_create_mesh_rasterizer(
     })
 }
 
+/// `compushady_device_create_mesh_rasterizer` with targets, bindings and raster state in a
+/// size-prefixed `desc` (NULL: all zero), as `compushady_device_create_rasterizer3`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_mesh_rasterizer2(
+    device: *const CompushadyDevice,
+    as_code: *const u8,
+    as_len: usize,
+    as_binary_type: u32,
+    as_entry_point: *const c_char,
+    as_workgroup_size: *const u32,
+    ms_code: *const u8,
+    ms_len: usize,
+    ms_binary_type: u32,
+    ms_entry_point: *const c_char,
+    ms_workgroup_size: *const u32,
+    ps_code: *const u8,
+    ps_len: usize,
+    ps_binary_type: u32,
+    ps_entry_point: *const c_char,
+    desc: *const CompushadyRasterizerDesc2,
+    rasterizer: *mut *mut CompushadyRasterizer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let amplification = if as_code.is_null() {
+            None
+        } else {
+            Some(unsafe { blob_with_size(as_code, as_len, as_binary_type, as_entry_point, as_workgroup_size)? })
+        };
+        let ms = unsafe { blob_with_size(ms_code, ms_len, ms_binary_type, ms_entry_point, ms_workgroup_size)? };
+        let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
+        let (x, dynamic_cbv) = unsafe { raster_desc2(desc)? };
+        let r = unsafe { with_raster_desc(x, dynamic_cbv, |desc| d.0.create_mesh_rasterizer(amplification.as_ref().map(|a| a as &dyn cs::ShaderSource), &ms, &ps, desc))? };
+        unsafe { out(rasterizer, CompushadyRasterizer(r)) }
+    })
+}
+
 /// Limits of mesh pipelines (`compushady_device_mesh_shader_limits`).
 #[repr(C)]
 pub struct CompushadyMeshShaderLimits {
@@ -2733,6 +3016,39 @@ pub unsafe extern "C" fn compushady_texture_view(resource: *const CompushadyReso
         }
         let t = r.0.view(&v).check()?;
         unsafe { out(view, CompushadyResource(t)) }
+    })
+}
+
+/// A range view of a buffer (`compushady_buffer_view`). Set `struct_size` to
+/// `sizeof(CompushadyBufferViewDesc)`.
+#[repr(C)]
+pub struct CompushadyBufferViewDesc {
+    pub struct_size: usize,
+    /// Byte offset in the buffer: a multiple of `compushady_device_min_buffer_view_offset_alignment`
+    /// and of the element size, and of 256 to be bound as a CBV.
+    pub offset: u64,
+    /// Bytes the view shows; 0: to the end of the buffer.
+    pub size: u64,
+    /// Element size of a structured view; 0: the buffer's.
+    pub stride: u32,
+    /// Texel format of a typed view; 0: the buffer's.
+    pub format: u32,
+}
+
+/// A range view of a buffer (`desc` NULL: all of it), bound like a buffer in slots and
+/// descriptor heaps; free it with `compushady_resource_free`. It keeps the buffer alive and
+/// cannot be copied, mapped or used as indirect arguments, index buffer or acceleration
+/// structure input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_buffer_view(resource: *const CompushadyResource, desc: *const CompushadyBufferViewDesc, view: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let v = match unsafe { sized(desc, "CompushadyBufferViewDesc")? } {
+            None => cs::BufferViewDesc::default(),
+            Some(d) => cs::BufferViewDesc { offset: d.offset, size: d.size, stride: d.stride, format: if d.format == 0 { None } else { Some(cs::Format(d.format)) } },
+        };
+        let b = r.0.buffer_view(&v).check()?;
+        unsafe { out(view, CompushadyResource(b)) }
     })
 }
 
@@ -3240,6 +3556,77 @@ pub unsafe extern "C" fn compushady_command_list_barrier(list: *mut CompushadyCo
         let rs = unsafe { handles(resources, u32::try_from(count).map_err(|_| set_error(COMPUSHADY_ERROR_VALUE, "too many resources".into()))?)? };
         let rs: Vec<&cs::Resource> = rs.into_iter().map(|r| &r.0).collect();
         unsafe { with_list(list, |l| l.barrier(&rs).check()) }
+    })
+}
+
+/// A resource reached through a descriptor heap or bindless slots, and how
+/// (`compushady_command_list_heap_accesses`). `access`: 0 Read, 1 Write, 2 ReadWrite.
+#[repr(C)]
+pub struct CompushadyHeapAccess {
+    pub resource: *const CompushadyResource,
+    pub access: u32,
+}
+
+/// The `count` declarations at `items` (NULL with `count` 0: the explicit empty declaration).
+unsafe fn heap_accesses_arg<'a>(items: *const CompushadyHeapAccess, count: usize) -> Result<Vec<(&'a cs::Resource, cs::HeapAccess)>, i32> {
+    let items = unsafe { array_arg(items, u32::try_from(count).map_err(|_| value_error("too many heap accesses".into()))?, "heap accesses")? };
+    items
+        .iter()
+        .map(|a| {
+            let access = match a.access {
+                0 => cs::HeapAccess::Read,
+                1 => cs::HeapAccess::Write,
+                2 => cs::HeapAccess::ReadWrite,
+                n => return Err(value_error(format!("invalid heap access {n} (0 Read, 1 Write, 2 ReadWrite)"))),
+            };
+            Ok((&unsafe { obj(a.resource)? }.0, access))
+        })
+        .collect()
+}
+
+/// Declare what the next operation on a heap or bindless pipeline reaches through the heap or
+/// its bindless slots (`CommandList::heap_accesses`): it is then tracked instead of fenced.
+/// `items` may be NULL with `count` 0: the operation reaches nothing beyond its slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_heap_accesses(list: *mut CompushadyCommandList, items: *const CompushadyHeapAccess, count: usize) -> i32 {
+    guard(|| {
+        let uses = unsafe { heap_accesses_arg(items, count)? };
+        unsafe { with_list(list, |l| l.heap_accesses(&uses).check()) }
+    })
+}
+
+/// Declare what every following heap or bindless operation reaches through the heap, until
+/// replaced or `compushady_command_list_clear_heap_accesses` (`CommandList::set_heap_accesses`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_heap_accesses(list: *mut CompushadyCommandList, items: *const CompushadyHeapAccess, count: usize) -> i32 {
+    guard(|| {
+        let uses = unsafe { heap_accesses_arg(items, count)? };
+        unsafe { with_list(list, |l| l.set_heap_accesses(&uses).check()) }
+    })
+}
+
+/// Drop the `compushady_command_list_set_heap_accesses` declaration.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_clear_heap_accesses(list: *mut CompushadyCommandList) -> i32 {
+    guard(|| {
+        unsafe {
+            with_list(list, |l| {
+                l.clear_heap_accesses();
+                Ok(())
+            })
+        }
+    })
+}
+
+/// The byte offsets (multiples of 256, at most 8) of the dynamic constant buffers of the
+/// following operations, one per `dynamic_cbv` slot of their pipelines, until the next call
+/// (`CommandList::set_dynamic_offsets`). The one-shot calls (`compushady_compute_dispatch`, ...)
+/// read every dynamic slot at offset 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_dynamic_offsets(list: *mut CompushadyCommandList, offsets: *const u32, count: usize) -> i32 {
+    guard(|| {
+        let offsets = unsafe { array_arg(offsets, u32::try_from(count).map_err(|_| value_error("too many dynamic offsets".into()))?, "dynamic offsets")? };
+        unsafe { with_list(list, |l| l.set_dynamic_offsets(offsets).check()) }
     })
 }
 
@@ -4550,5 +4937,323 @@ void raygen()
                 assert_eq!(read(&dims), vec![13, 7, 2, u32::MAX], "{}: submit {submit}", backend.name());
             }
         }
+    }
+
+    // Bindless gaps (spec docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §7, plan Task 11).
+
+    /// A device of each tested backend, as a C handle, each created once the one before is
+    /// dropped (wgpu's D3D12 device with the debug layer would remove a D3D12 device alive then).
+    fn c_devices() -> impl Iterator<Item = CompushadyDevice> {
+        test_backends().into_iter().filter_map(|b| cs::Device::best(b).ok()).map(CompushadyDevice)
+    }
+
+    /// `source` compiled through the C API for `device`, and its code, binary type, entry point
+    /// and workgroup size as `compushady_shader_info` gives them.
+    struct CShader(*mut CompushadyShader);
+
+    impl CShader {
+        fn new(device: &CompushadyDevice, source: &str, entry: &CStr, target: &CStr) -> CShader {
+            let source = CString::new(source).unwrap();
+            let mut shader = ptr::null_mut();
+            let code = unsafe { compushady_compile_hlsl(source.as_ptr(), entry.as_ptr(), target.as_ptr(), device.0.shader_binary_type() as u32, &mut shader) };
+            assert_eq!(code, COMPUSHADY_OK, "{}", unsafe { CStr::from_ptr(compushady_last_error()) }.to_string_lossy());
+            CShader(shader)
+        }
+
+        /// `compushady_device_create_compute2` of this shader with `desc`.
+        fn compute2(&self, device: &CompushadyDevice, desc: *const CompushadyComputeDesc) -> Result<*mut CompushadyCompute, i32> {
+            let s = unsafe { &*self.0 };
+            let entry = s.blob.entry_point.as_ref().map(|e| CString::new(e.as_str()).unwrap());
+            let mut c = ptr::null_mut();
+            let code = unsafe {
+                compushady_device_create_compute2(
+                    device,
+                    s.blob.code.as_ptr(),
+                    s.blob.code.len(),
+                    s.blob.binary_type as u32,
+                    entry.as_ref().map_or(ptr::null(), |e| e.as_ptr()),
+                    s.blob.workgroup_size.as_ptr(),
+                    desc,
+                    &mut c,
+                )
+            };
+            if code == COMPUSHADY_OK { Ok(c) } else { Err(code) }
+        }
+    }
+
+    impl Drop for CShader {
+        fn drop(&mut self) {
+            unsafe { compushady_shader_free(self.0) }
+        }
+    }
+
+    fn compute_desc() -> CompushadyComputeDesc {
+        // SAFETY: integers and nullable pointers.
+        CompushadyComputeDesc { struct_size: std::mem::size_of::<CompushadyComputeDesc>(), ..unsafe { std::mem::zeroed() } }
+    }
+
+    fn last_error() -> String {
+        unsafe { CStr::from_ptr(compushady_last_error()) }.to_string_lossy().into_owned()
+    }
+
+    fn c_submit_wait(device: &CompushadyDevice, list: *mut CompushadyCommandList) {
+        let mut fence = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_submit(device, list, &mut fence) }, COMPUSHADY_OK, "{}", last_error());
+        unsafe { compushady_command_list_free(list) };
+        c_wait(fence);
+    }
+
+    fn c_list(device: &CompushadyDevice) -> *mut CompushadyCommandList {
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_create_command_list(device, &mut list) }, COMPUSHADY_OK);
+        list
+    }
+
+    /// `out[push.index] += value` from the dynamic constant buffer at b0.
+    const DYNAMIC_ADD: &str = r#"
+cbuffer Record : register(b0) { uint value; };
+struct Push { uint index; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b1);
+RWStructuredBuffer<uint> out_buffer : register(u0);
+[numthreads(1, 1, 1)]
+void main() { out_buffer[push.index] += value; }
+"#;
+
+    /// Dynamic constant buffers from C: `compushady_device_create_compute2` with `dynamic_cbv`,
+    /// offsets set on the list per dispatch, offset 0 for the one-shot dispatch, and the
+    /// refusals.
+    #[test]
+    fn dynamic_offsets_from_c() {
+        for d in c_devices() {
+            let backend = d.0.backend();
+            if unsafe { compushady_device_has_dynamic_constant_buffers(&d) } == 0 {
+                println!("skipped: {backend:?} has no dynamic constant buffers");
+                continue;
+            }
+            let mut records = vec![0u32; 1024];
+            for i in 0..16 {
+                records[i * 64] = 100 + i as u32;
+            }
+            let cb = CompushadyResource(gpu_words_with(&d.0, &records, 0));
+            let out = CompushadyResource(gpu_words(&d.0, &[0; 16]));
+            let shader = CShader::new(&d, DYNAMIC_ADD, c"main", c"cs_6_0");
+            let (cbv, uav) = ([&cb as *const CompushadyResource], [&out as *const CompushadyResource]);
+            let windows = [16u32];
+            let mut desc = compute_desc();
+            (desc.cbv, desc.cbv_count, desc.uav, desc.uav_count, desc.push_size) = (cbv.as_ptr(), 1, uav.as_ptr(), 1, 4);
+            (desc.dynamic_cbv, desc.dynamic_cbv_count) = (windows.as_ptr(), 1);
+            let c = shader.compute2(&d, &desc).unwrap_or_else(|e| panic!("{backend:?}: {e}: {}", last_error()));
+            let list = c_list(&d);
+            for i in 0..4u32 {
+                let offset = [i * 256];
+                assert_eq!(unsafe { compushady_command_list_set_dynamic_offsets(list, offset.as_ptr(), 1) }, COMPUSHADY_OK);
+                assert_eq!(unsafe { compushady_command_list_dispatch(list, c, 1, 1, 1, i.to_le_bytes().as_ptr(), 4) }, COMPUSHADY_OK, "{}", last_error());
+            }
+            assert_eq!(unsafe { compushady_command_list_set_dynamic_offsets(list, [100u32].as_ptr(), 1) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: unaligned");
+            assert_eq!(unsafe { compushady_command_list_set_dynamic_offsets(list, ptr::null(), 1) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: NULL");
+            c_submit_wait(&d, list);
+            // One-shot: offset 0.
+            assert_eq!(unsafe { compushady_compute_dispatch(c, 1, 1, 1, 5u32.to_le_bytes().as_ptr(), 4) }, COMPUSHADY_OK);
+            let mut want = vec![0; 16];
+            want[..4].copy_from_slice(&[100, 101, 102, 103]);
+            want[5] = 100;
+            assert_eq!(read_words(&d.0, &out.0), want, "{backend:?}");
+            // A list without offsets (none set, then an empty set) refuses the dispatch.
+            let list = c_list(&d);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, c, 1, 1, 1, 0u32.to_le_bytes().as_ptr(), 4) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: no offsets");
+            assert_eq!(unsafe { compushady_command_list_set_dynamic_offsets(list, ptr::null(), 0) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, c, 1, 1, 1, 0u32.to_le_bytes().as_ptr(), 4) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: no offsets");
+            unsafe { compushady_command_list_free(list) };
+            unsafe { compushady_compute_free(c) };
+        }
+    }
+
+    /// Heap mode: `o[i] = i * 3 + 1` into `ResourceDescriptorHeap[push.out]`.
+    const HEAP_WRITE: &str = r#"
+struct Push { uint out_index; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RWStructuredBuffer<uint> o = ResourceDescriptorHeap[push.out_index];
+    o[id.x] = id.x * 3 + 1;
+}
+"#;
+
+    /// Slots: `o[i] = s[i] * 2`.
+    const SLOT_DOUBLE: &str = r#"
+StructuredBuffer<uint> s : register(t0);
+RWStructuredBuffer<uint> o : register(u0);
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { o[id.x] = s[id.x] * 2; }
+"#;
+
+    /// Declared heap accesses from C (spec §9 test 2): a heap dispatch writes X, declared Write,
+    /// and a slot dispatch then reads it in the same list; the set/clear calls and the
+    /// refusals.
+    #[test]
+    fn heap_accesses_from_c() {
+        for d in c_devices() {
+            let backend = d.0.backend();
+            let mut heap = ptr::null_mut();
+            match unsafe { compushady_device_create_descriptor_heap(&d, 8, 0, &mut heap) } {
+                COMPUSHADY_OK => {}
+                COMPUSHADY_ERROR_UNSUPPORTED => {
+                    println!("skipped: {backend:?}: {}", last_error());
+                    continue;
+                }
+                e => panic!("{backend:?}: {e}: {}", last_error()),
+            }
+            let x = CompushadyResource(gpu_words(&d.0, &[0; 16]));
+            let mut index = 0;
+            assert_eq!(unsafe { compushady_descriptor_heap_add(heap, 2, &x, &mut index) }, COMPUSHADY_OK);
+            let write_shader = CShader::new(&d, HEAP_WRITE, c"main", c"cs_6_6");
+            let mut desc = compute_desc();
+            (desc.heap, desc.push_size) = (heap, 4);
+            let write = match write_shader.compute2(&d, &desc) {
+                Ok(c) => c,
+                Err(COMPUSHADY_ERROR_UNSUPPORTED) => {
+                    println!("skipped: {backend:?}: {}", last_error());
+                    unsafe { compushady_descriptor_heap_free(heap) };
+                    continue;
+                }
+                Err(e) => panic!("{backend:?}: {e}: {}", last_error()),
+            };
+            let out = CompushadyResource(gpu_words(&d.0, &[0; 16]));
+            let (srv, uav) = ([&x as *const CompushadyResource], [&out as *const CompushadyResource]);
+            let mut desc = compute_desc();
+            (desc.srv, desc.srv_count, desc.uav, desc.uav_count) = (srv.as_ptr(), 1, uav.as_ptr(), 1);
+            let double = CShader::new(&d, SLOT_DOUBLE, c"main", c"cs_6_0").compute2(&d, &desc).unwrap();
+
+            let list = c_list(&d);
+            let accesses = [CompushadyHeapAccess { resource: &x, access: 1 }];
+            assert_eq!(unsafe { compushady_command_list_heap_accesses(list, accesses.as_ptr(), 1) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, write, 1, 1, 1, index.to_le_bytes().as_ptr(), 4) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_dispatch(list, double, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK);
+            // Sticky declarations, the explicit empty one, and clear.
+            assert_eq!(unsafe { compushady_command_list_set_heap_accesses(list, ptr::null(), 0) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_clear_heap_accesses(list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_set_heap_accesses(list, accesses.as_ptr(), 1) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_clear_heap_accesses(list) }, COMPUSHADY_OK);
+            let bad = [CompushadyHeapAccess { resource: &x, access: 3 }];
+            assert_eq!(unsafe { compushady_command_list_heap_accesses(list, bad.as_ptr(), 1) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: access 3");
+            assert_eq!(unsafe { compushady_command_list_heap_accesses(list, ptr::null(), 1) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: NULL");
+            let null = [CompushadyHeapAccess { resource: ptr::null(), access: 0 }];
+            assert_eq!(unsafe { compushady_command_list_heap_accesses(list, null.as_ptr(), 1) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: NULL resource");
+            c_submit_wait(&d, list);
+            let want: Vec<u32> = (0..16).map(|i| (i * 3 + 1) * 2).collect();
+            assert_eq!(read_words(&d.0, &out.0), want, "{backend:?}");
+            unsafe {
+                compushady_compute_free(write);
+                compushady_compute_free(double);
+                compushady_descriptor_heap_free(heap);
+            }
+        }
+    }
+
+    const RAW_WRITE: &str = r#"
+RWByteAddressBuffer b : register(u0);
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { b.Store(id.x * 4, id.x + 1); }
+"#;
+
+    fn view_desc(offset: u64, size: u64) -> CompushadyBufferViewDesc {
+        CompushadyBufferViewDesc { struct_size: std::mem::size_of::<CompushadyBufferViewDesc>(), offset, size, stride: 0, format: 0 }
+    }
+
+    /// Buffer views from C: a raw view at the device's alignment written by a dispatch stays in
+    /// its range; the refusals.
+    #[test]
+    fn buffer_view_from_c() {
+        for d in c_devices() {
+            let backend = d.0.backend();
+            let b = CompushadyResource(gpu_words(&d.0, &[0xdead_beef; 256]));
+            let offset = unsafe { compushady_device_min_buffer_view_offset_alignment(&d) };
+            assert!(offset >= 16 && offset.is_power_of_two(), "{backend:?}: {offset}");
+            let mut view = ptr::null_mut();
+            match unsafe { compushady_buffer_view(&b, &view_desc(offset, 64), &mut view) } {
+                COMPUSHADY_OK => {}
+                COMPUSHADY_ERROR_UNSUPPORTED => {
+                    println!("skipped: {backend:?}: {}", last_error());
+                    continue;
+                }
+                e => panic!("{backend:?}: {e}: {}", last_error()),
+            }
+            let uav = [view as *const CompushadyResource];
+            let mut desc = compute_desc();
+            (desc.uav, desc.uav_count) = (uav.as_ptr(), 1);
+            let c = CShader::new(&d, RAW_WRITE, c"main", c"cs_6_0").compute2(&d, &desc).unwrap();
+            assert_eq!(unsafe { compushady_compute_dispatch(c, 1, 1, 1, ptr::null(), 0) }, COMPUSHADY_OK, "{}", last_error());
+            let first = offset as usize / 4;
+            let got = read_words(&d.0, &b.0);
+            for (i, v) in got.iter().enumerate() {
+                let want = if (first..first + 16).contains(&i) { (i - first) as u32 + 1 } else { 0xdead_beef };
+                assert_eq!(*v, want, "{backend:?}: word {i}");
+            }
+            // NULL: the whole buffer; a view of a view, a misaligned offset and a texture are refused.
+            let mut whole = ptr::null_mut();
+            assert_eq!(unsafe { compushady_buffer_view(&b, ptr::null(), &mut whole) }, COMPUSHADY_OK);
+            let mut info: CompushadyResourceInfo = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { compushady_resource_info(whole, &mut info) }, COMPUSHADY_OK);
+            assert_eq!(info.size, 1024, "{backend:?}");
+            assert_eq!(unsafe { compushady_resource_info(view, &mut info) }, COMPUSHADY_OK);
+            assert_eq!(info.size, 64, "{backend:?}");
+            let mut bad = ptr::null_mut();
+            assert_eq!(unsafe { compushady_buffer_view(view, &view_desc(0, 16), &mut bad) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: view of a view");
+            assert_eq!(unsafe { compushady_buffer_view(&b, &view_desc(4, 16), &mut bad) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: offset 4");
+            let t = CompushadyResource(d.0.create_texture(cs::TextureDesc::d2(4, 4, cs::Format::R8G8B8A8_UNORM)).unwrap());
+            assert_eq!(unsafe { compushady_buffer_view(&t, ptr::null(), &mut bad) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: texture");
+            unsafe {
+                compushady_compute_free(c);
+                compushady_resource_free(view);
+                compushady_resource_free(whole);
+            }
+        }
+    }
+
+    /// The size-prefixed descs refuse a `struct_size` smaller than their own, before anything
+    /// else is read; NULL descs are the zero defaults.
+    #[test]
+    fn struct_size_too_small_rejected() {
+        let d = CompushadyDevice(cs::Device::best(BackendKind::available()[0]).unwrap());
+        let mut handle: *mut c_void = ptr::null_mut();
+        let b = CompushadyResource(d.0.create_buffer(cs::BufferDesc { size: 256, ..Default::default() }).unwrap());
+        let mut v = view_desc(0, 16);
+        v.struct_size -= 1;
+        assert_eq!(unsafe { compushady_buffer_view(&b, &v, &mut handle as *mut _ as *mut *mut CompushadyResource) }, COMPUSHADY_ERROR_VALUE);
+        assert!(last_error().contains("struct_size"), "{}", last_error());
+        let mut c = compute_desc();
+        c.struct_size = 8;
+        assert_eq!(unsafe { compushady_device_create_compute2(&d, ptr::null(), 0, 1, ptr::null(), ptr::null(), &c, &mut handle as *mut _ as *mut *mut CompushadyCompute) }, COMPUSHADY_ERROR_VALUE);
+        assert!(last_error().contains("CompushadyComputeDesc.struct_size is 8"), "{}", last_error());
+        // SAFETY: integers, floats and nullable pointers.
+        let mut r: CompushadyRayTracerDesc = unsafe { std::mem::zeroed() };
+        r.struct_size = std::mem::size_of::<CompushadyRayTracerDesc>() - 8;
+        assert_eq!(unsafe { compushady_device_create_raytracer2(&d, ptr::null(), 0, 1, &r, &mut handle as *mut _ as *mut *mut CompushadyRayTracer) }, COMPUSHADY_ERROR_VALUE);
+        assert!(last_error().contains("struct_size"), "{}", last_error());
+        assert_eq!(unsafe { compushady_device_create_raytracer2(&d, ptr::null(), 0, 1, ptr::null(), &mut handle as *mut _ as *mut *mut CompushadyRayTracer) }, COMPUSHADY_ERROR_VALUE);
+        let mut g: CompushadyRasterizerDesc2 = unsafe { std::mem::zeroed() };
+        g.struct_size = std::mem::size_of::<CompushadyRasterizerDesc>();
+        let out = &mut handle as *mut _ as *mut *mut CompushadyRasterizer;
+        assert_eq!(unsafe { compushady_device_create_rasterizer3(&d, ptr::null(), 0, 1, ptr::null(), ptr::null(), 0, 1, ptr::null(), &g, out) }, COMPUSHADY_ERROR_VALUE);
+        assert!(last_error().contains("CompushadyRasterizerDesc2.struct_size"), "{}", last_error());
+        let none = ptr::null();
+        assert_eq!(
+            unsafe { compushady_device_create_mesh_rasterizer2(&d, none, 0, 1, ptr::null(), ptr::null(), none, 0, 1, ptr::null(), ptr::null(), none, 0, 1, ptr::null(), &g, out) },
+            COMPUSHADY_ERROR_VALUE
+        );
+        assert!(last_error().contains("CompushadyRasterizerDesc2.struct_size"), "{}", last_error());
+        // A bigger struct (a later version's) is read up to this version's fields.
+        #[repr(C)]
+        struct Later {
+            desc: CompushadyBufferViewDesc,
+            extra: u64,
+        }
+        let mut later = Later { desc: view_desc(0, 16), extra: 7 };
+        later.desc.struct_size = std::mem::size_of::<Later>();
+        let mut view = ptr::null_mut();
+        assert_eq!(unsafe { compushady_buffer_view(&b, &later.desc, &mut view) }, COMPUSHADY_OK, "{}", last_error());
+        unsafe { compushady_resource_free(view) };
+        assert_eq!(later.extra, 7);
     }
 }

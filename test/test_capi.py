@@ -240,3 +240,111 @@ class CApiTests(unittest.TestCase):
         bad_flags = (GeometryDesc * 1)(GeometryDesc(0, 0, 6, 2, 0, 0, 4))
         self.assertEqual(call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(bad_flags, 1, 0, 0)))[0], ERROR_VALUE, "unknown geometry flag bit")
         self.assertEqual(call(_new.compushady_device_create_blas_with, self.device, ctypes.byref(BlasDesc(descs, 1, 0, 2)))[0], ERROR_VALUE, "allow_update must be 0 or 1")
+
+    # Bindless gaps (plan Task 11): declarations, dynamic offsets, buffer views and the size-prefixed descs.
+
+    def command_list(self):
+        code, cl = call(_lib.compushady_device_create_command_list, self.device)
+        self.assertEqual(code, 0)
+        self.addCleanup(_lib.compushady_command_list_free, cl)
+        return cl
+
+    def test_capi_heap_accesses(self):
+        cl = self.command_list()
+        x = Buffer(64, stride=4)
+        items = (_native._HeapAccess * 2)(_native._HeapAccess(x.handle._as_parameter_, 1), _native._HeapAccess(x.handle._as_parameter_, 0))
+        self.assertEqual(_lib.compushady_command_list_heap_accesses(cl, items, 2), 0)
+        self.assertEqual(_lib.compushady_command_list_heap_accesses(cl, None, 0), 0, "the explicit empty declaration")
+        self.assertEqual(_lib.compushady_command_list_heap_accesses(cl, None, 1), ERROR_VALUE)
+        self.assertEqual(_lib.compushady_command_list_set_heap_accesses(cl, items, 1), 0)
+        self.assertEqual(_lib.compushady_command_list_set_heap_accesses(cl, None, 0), 0)
+        self.assertEqual(_lib.compushady_command_list_clear_heap_accesses(cl), 0)
+        items[0].access = 3
+        self.assertEqual(_lib.compushady_command_list_heap_accesses(cl, items, 1), ERROR_VALUE)
+        items[0].resource = None
+        self.assertEqual(_lib.compushady_command_list_heap_accesses(cl, items, 1), ERROR_VALUE)
+
+    def test_capi_dynamic_offsets(self):
+        if not _lib.compushady_device_has_dynamic_constant_buffers(self.device):
+            self.skipTest("no dynamic constant buffers on {0}".format(self.device.backend))
+        from compushady.shaders import hlsl
+
+        shader = hlsl.compile(
+            "cbuffer R : register(b0) { uint value; };\n"
+            "RWStructuredBuffer<uint> o : register(u0);\n"
+            "[numthreads(1, 1, 1)] void main() { o[0] += value; }\n"
+        )
+        data = bytearray(1024)
+        for i in range(4):
+            struct.pack_into("<I", data, i * 256, 1 << (i * 4))
+        staging = Buffer(1024, HEAP_UPLOAD)
+        staging.upload(bytes(data))
+        cb, out = Buffer(1024), Buffer(4, stride=4)
+        staging.copy_to(cb)
+        desc = _native._sized(_native._ComputeDesc)
+        cbv, uav = (_vp * 1)(cb.handle._as_parameter_), (_vp * 1)(out.handle._as_parameter_)
+        desc.cbv, desc.cbv_count = ctypes.cast(cbv, ctypes.POINTER(_vp)), 1
+        desc.uav, desc.uav_count = ctypes.cast(uav, ctypes.POINTER(_vp)), 1
+        desc.dynamic_cbv, desc.dynamic_cbv_count = (_u32 * 1)(16), 1
+        workgroup = (_u32 * 3)(*(shader.workgroup_size or (0, 0, 0)))
+        entry = shader.entry_point.encode("utf8") if shader.entry_point else None
+        code, compute = call(_lib.compushady_device_create_compute2, self.device, bytes(shader), len(shader), shader.binary_type, entry, workgroup, ctypes.byref(desc))
+        self.assertEqual(code, 0)
+        self.addCleanup(_lib.compushady_compute_free, compute)
+        code, cl = call(_lib.compushady_device_create_command_list, self.device)
+        self.assertEqual(code, 0)
+        for i in (1, 3):
+            self.assertEqual(_lib.compushady_command_list_set_dynamic_offsets(cl, (_u32 * 1)(i * 256), 1), 0)
+            self.assertEqual(_lib.compushady_command_list_dispatch(cl, compute, 1, 1, 1, None, 0), 0)
+        self.assertEqual(_lib.compushady_command_list_set_dynamic_offsets(cl, (_u32 * 1)(8), 1), ERROR_VALUE)
+        code, fence = call(_lib.compushady_device_submit, self.device, cl)
+        _lib.compushady_command_list_free(cl)
+        self.assertEqual(code, 0)
+        self.assertEqual(_lib.compushady_fence_wait(fence), 0)
+        _lib.compushady_fence_free(fence)
+        self.assertEqual(_lib.compushady_compute_dispatch(compute, 1, 1, 1, None, 0), 0)  # one-shot: offset 0
+        rb = Buffer(4, compushady.HEAP_READBACK)
+        out.copy_to(rb)
+        self.assertEqual(struct.unpack("<I", rb.readback())[0], 0x1010 + 0x0001)
+
+    def test_capi_buffer_view(self):
+        b = Buffer(1024)
+        align = _lib.compushady_device_min_buffer_view_offset_alignment(self.device)
+        self.assertGreaterEqual(align, 16)
+        desc = _native._sized(_native._BufferViewDesc)
+        desc.offset, desc.size, desc.stride = align, 64, 16
+        code, view = call(_lib.compushady_buffer_view, b.handle, ctypes.byref(desc))
+        if code == ERROR_UNSUPPORTED:
+            self.skipTest("buffer views on {0}".format(self.device.backend))
+        self.assertEqual(code, 0)
+        info = _native._ResourceInfo()
+        self.assertEqual(_lib.compushady_resource_info(view, ctypes.byref(info)), 0)
+        self.assertEqual((info.size, info.stride), (64, 16))
+        self.assertEqual(call(_lib.compushady_buffer_view, view, ctypes.byref(desc))[0], ERROR_VALUE, "a view of a view")
+        _lib.compushady_resource_free(view)
+        code, whole = call(_lib.compushady_buffer_view, b.handle, None)
+        self.assertEqual(code, 0)
+        self.assertEqual(_lib.compushady_resource_info(whole, ctypes.byref(info)), 0)
+        self.assertEqual(info.size, 1024)
+        _lib.compushady_resource_free(whole)
+        desc.offset = 4
+        self.assertEqual(call(_lib.compushady_buffer_view, b.handle, ctypes.byref(desc))[0], ERROR_VALUE, "misaligned")
+
+    def test_capi_struct_size_too_small_rejected(self):
+        b = Buffer(256)
+        desc = _native._sized(_native._BufferViewDesc)
+        desc.struct_size -= 1
+        self.assertEqual(call(_lib.compushady_buffer_view, b.handle, ctypes.byref(desc))[0], ERROR_VALUE)
+        self.assertIn(b"struct_size", _lib.compushady_last_error())
+        compute = _native._sized(_native._ComputeDesc)
+        compute.struct_size = 8
+        self.assertEqual(call(_lib.compushady_device_create_compute2, self.device, None, 0, 1, None, None, ctypes.byref(compute))[0], ERROR_VALUE)
+        raytracer = _native._sized(_native._RayTracerDesc)
+        raytracer.struct_size -= 8
+        self.assertEqual(call(_lib.compushady_device_create_raytracer2, self.device, None, 0, 1, ctypes.byref(raytracer))[0], ERROR_VALUE)
+        raster = _native._sized(_native._RasterizerDesc2)
+        raster.struct_size = ctypes.sizeof(_native._RasterizerDesc)
+        self.assertEqual(call(_lib.compushady_device_create_rasterizer3, self.device, None, 0, 1, None, None, 0, 1, None, ctypes.byref(raster))[0], ERROR_VALUE)
+        mesh = [None, 0, 1, None, None] * 2 + [None, 0, 1, None]
+        self.assertEqual(call(_lib.compushady_device_create_mesh_rasterizer2, self.device, *mesh, ctypes.byref(raster))[0], ERROR_VALUE)
+        self.assertIn(b"CompushadyRasterizerDesc2.struct_size", _lib.compushady_last_error())
