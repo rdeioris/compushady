@@ -3,7 +3,9 @@
 //! `shaders::spirv_cross_compile` turns DXC's heap arrays into one tier 2 argument buffer at
 //! `[[buffer(MSL_RESOURCE_HEAP_BUFFER)]]` whose entries are 8 bytes: a texture's `gpuResourceID`
 //! or a buffer's `gpuAddress`. In a bindless pipeline with `n` slots per class, CBV `i` is entry
-//! `i`, SRV `i` entry `n + i` and UAV `i` entry `2n + i` (as the D3D12 heap). A fresh table is
+//! `i`, SRV `i` entry `n + i` and UAV `i` entry `2n + i` (as the D3D12 heap). A buffer view's
+//! entry is its buffer's address plus the view offset (a typed view: its own texture buffer).
+//! Dynamic constant buffers are read there at offset 0, as on D3D12 and Vulkan. A fresh table is
 //! built for every recorded operation (from the bindings it recorded), and the resources it points
 //! to are made resident with `useResource` and kept alive by the command list until its command
 //! buffer completes (`useResource` does not retain them).
@@ -24,6 +26,12 @@ use crate::{Error, Result};
 /// Whether generated MSL reads the resource heap (`spirv_cross_compile` names it set 1).
 pub(crate) fn uses_heap(msl: &str) -> bool {
     msl.contains("spvDescriptorSet1")
+}
+
+/// Whether generated MSL reads buffer sizes (`GetDimensions` of a raw or structured buffer):
+/// SPIRV-Cross's `spvBufferSizeConstants`, at `[[buffer(MSL_BUFFER_SIZES)]]`.
+pub(crate) fn uses_buffer_sizes(msl: &str) -> bool {
+    msl.contains("spvBufferSizeConstants")
 }
 
 /// The heap needs tier 2 argument buffers (Apple silicon, recent AMD/Intel Macs).
@@ -54,7 +62,8 @@ impl HeapTable {
                     let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**t);
                     used.push(r.retain());
                 } else if let Some(b) = &m.buffer {
-                    *entry = b.gpuAddress();
+                    // A buffer view's range starts at its offset.
+                    *entry = b.gpuAddress() + m.buffer_offset();
                     let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**b);
                     used.push(r.retain());
                 }

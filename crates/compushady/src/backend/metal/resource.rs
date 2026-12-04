@@ -60,6 +60,10 @@ pub struct MetalResource {
     _heap: Option<Arc<dyn HeapImpl>>,
     /// Set on views: what they show and the texture they view (kept alive).
     view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
+    /// Set on buffer views: the range they show and the buffer they view (kept alive). `buffer`
+    /// is the parent's `MTLBuffer` (bound at the view's offset), `texture` the texture buffer of
+    /// a typed view's own range, and `info` the view's (`buffer_view_info`).
+    buffer_view: Option<(crate::view::ResolvedBufferView, Arc<dyn ResourceImpl>)>,
     /// Placed in a heap: Metal does not track its hazards (see `is_untracked`).
     untracked: bool,
 }
@@ -135,28 +139,7 @@ impl MetalResource {
             // Past the texture buffer width the buffer has no typed view: it can still be copied
             // or bound as a CBV, and the core refuses its SRVs and UAVs.
             Some(f) if f.pixel_size().is_some_and(|p| desc.size / p as u64 > MAX_TEXTURE_BUFFER_WIDTH as u64) => None,
-            Some(f) => {
-                // texture buffers keep the formats they had before step 3 (the core allows only
-                // formats with a pixel size)
-                let (Some(pixel), Some(format)) = (f.pixel_size().filter(|_| crate::backend::legacy_caps(f).sampled), mtl_format(f)) else {
-                    return Err(Error::Buffer("invalid pixel format".into()));
-                };
-                let pixel = pixel as usize;
-                let width = desc.size as usize / pixel;
-                let tdesc = unsafe {
-                    MTLTextureDescriptor::textureBufferDescriptorWithPixelFormat_width_resourceOptions_usage(
-                        format,
-                        width,
-                        options,
-                        MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
-                    )
-                };
-                let align = gpu.device.minimumLinearTextureAlignmentForPixelFormat(format).max(1);
-                let bytes_per_row = (width * pixel).next_multiple_of(align);
-                let t = buffer.newTextureWithDescriptor_offset_bytesPerRow(&tdesc, 0, bytes_per_row)
-                    .ok_or_else(|| Error::Buffer("unable to create the texture view of a typed Buffer".into()))?;
-                Some(t)
-            }
+            Some(f) => Some(texture_buffer(&gpu, &buffer, f, 0, desc.size as usize, options)?),
             None => None,
         };
         Ok(Self {
@@ -168,6 +151,7 @@ impl MetalResource {
             untracked: heap_keep.is_some(),
             _heap: heap_keep,
             view_of: None,
+            buffer_view: None,
         })
     }
 
@@ -291,7 +275,14 @@ impl MetalResource {
             untracked: heap_keep.is_some(),
             _heap: heap_keep,
             view_of: None,
+            buffer_view: None,
         })
+    }
+
+    /// Where this buffer's bindings start in its `MTLBuffer`: a buffer view's offset, 0
+    /// otherwise.
+    pub(crate) fn buffer_offset(&self) -> u64 {
+        self.buffer_view.as_ref().map_or(0, |(v, _)| v.offset)
     }
 
     /// Placed in a heap (or a view of such a texture): heaps use untracked hazard mode, so
@@ -382,7 +373,8 @@ impl ResourceImpl for MetalResource {
     fn set_label(&self, label: &str) {
         // Views are textures of their own (newTextureView): naming one leaves its texture alone.
         let label = NSString::from_str(label);
-        if let Some(b) = &self.buffer {
+        // A buffer view shares its buffer's MTLBuffer: naming it would rename the buffer.
+        if let Some(b) = self.buffer.as_ref().filter(|_| self.buffer_view.is_none()) {
             b.setLabel(Some(&label));
         }
         for t in [&self.texture, &self.uv].into_iter().flatten() {
@@ -390,6 +382,9 @@ impl ResourceImpl for MetalResource {
         }
     }
     fn debug_native_label(&self) -> Option<String> {
+        if self.buffer_view.is_some() {
+            return self.texture.as_ref().and_then(|t| t.label()).map(|s| s.to_string());
+        }
         self.buffer.as_ref().and_then(|b| b.label()).or_else(|| self.texture.as_ref().and_then(|t| t.label())).map(|s| s.to_string())
     }
     fn info(&self) -> &ResourceInfo {
@@ -414,7 +409,7 @@ impl ResourceImpl for MetalResource {
     }
 
     fn is_view(&self) -> bool {
-        self.view_of.is_some()
+        self.view_of.is_some() || self.buffer_view.is_some()
     }
 
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
@@ -445,9 +440,66 @@ impl ResourceImpl for MetalResource {
             info: crate::view::view_info(&self.info, v, 1),
             _heap: None,
             view_of: Some((v.clone(), this.clone())),
+            buffer_view: None,
             untracked: self.untracked,
         }))
     }
+
+    fn buffer_view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>> {
+        let (Some(buffer), None) = (&self.buffer, &self.buffer_view) else { return Err(Error::Value("buffer views are views of buffers".into())) };
+        // A typed view reads its own range as a texture buffer (none past the texture buffer
+        // width, as for buffers: the core refuses its SRVs and UAVs).
+        let texture = match v.format {
+            Some(f) if f.pixel_size().is_some_and(|p| v.size / p as u64 > MAX_TEXTURE_BUFFER_WIDTH as u64) => None,
+            Some(f) => Some(texture_buffer(&self.gpu, buffer, f, v.offset as usize, v.size as usize, storage_options(self.info.heap_type))?),
+            None => None,
+        };
+        Ok(Arc::new(MetalResource {
+            gpu: self.gpu.clone(),
+            buffer: Some(buffer.clone()),
+            texture,
+            uv: None,
+            info: crate::view::buffer_view_info(&self.info, v),
+            _heap: None,
+            view_of: None,
+            buffer_view: Some((*v, this.clone())),
+            untracked: self.untracked,
+        }))
+    }
+
+    fn buffer_view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedBufferView)> {
+        self.buffer_view.as_ref().map(|(v, buffer)| (buffer, v))
+    }
+}
+
+/// The texture buffer reading `size` bytes of `buffer` at `offset` as texels of `f` (the typed
+/// view of a typed buffer, or of a typed buffer view). Metal wants the offset aligned to the
+/// format's linear texture alignment (at most 256 bytes on Apple GPUs, which
+/// `min_buffer_view_offset_alignment` covers).
+fn texture_buffer(
+    gpu: &Gpu,
+    buffer: &ProtocolObject<dyn MTLBuffer>,
+    f: Format,
+    offset: usize,
+    size: usize,
+    options: MTLResourceOptions,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    // texture buffers keep the formats they had before step 3 (the core allows only formats
+    // with a pixel size)
+    let (Some(pixel), Some(format)) = (f.pixel_size().filter(|_| crate::backend::legacy_caps(f).sampled), mtl_format(f)) else {
+        return Err(Error::Buffer("invalid pixel format".into()));
+    };
+    let pixel = pixel as usize;
+    let width = size / pixel;
+    let tdesc = unsafe {
+        MTLTextureDescriptor::textureBufferDescriptorWithPixelFormat_width_resourceOptions_usage(format, width, options, MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite)
+    };
+    let align = gpu.device.minimumLinearTextureAlignmentForPixelFormat(format).max(1);
+    if offset % align != 0 {
+        return Err(Error::Value(format!("a typed view of {} starts at a multiple of {align} bytes on this Metal device (offset {offset} given)", f.name().unwrap_or("?"))));
+    }
+    let bytes_per_row = (width * pixel).next_multiple_of(align);
+    buffer.newTextureWithDescriptor_offset_bytesPerRow(&tdesc, offset, bytes_per_row).ok_or_else(|| Error::Buffer("unable to create the texture view of a typed Buffer".into()))
 }
 
 /// A resource Metal does not track hazards of (placed in a heap).

@@ -752,8 +752,8 @@ impl DeviceImpl for MetalDevice {
             raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some(), reusable_lists: true, int64_atomics: false, int64_atomics_shared: false, async_compute: true, copy_queue: true,
             // Copy lists sample at their blit encoders' boundaries, as the others.
             copy_timestamps: self.gpu.timestamp_set.is_some(),
-            // Not bound yet: pipelines with `dynamic_cbv` are refused.
-            dynamic_constant_buffers: false,
+            // Bound with setBuffer:offset: at the view offset plus the operation's offset.
+            dynamic_constant_buffers: true,
             // No descriptor heaps; bindless argument buffers skip acceleration structures (plan
             // 2026-12-04-bindless-gaps Q4).
             heap_acceleration_structures: false }

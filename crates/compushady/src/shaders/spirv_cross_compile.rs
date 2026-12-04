@@ -5,6 +5,8 @@
 //! texel buffers `[[texture(n)]]`, samplers `[[sampler(n)]]`; push constants take the buffer index
 //! after the last buffer. The Metal backend binds resources in the same order.
 //! `ResourceDescriptorHeap` becomes a tier 2 argument buffer (see `use_resource_heap`).
+//! `GetDimensions` of raw and structured buffers reads their sizes from a table at
+//! `[[buffer(MSL_BUFFER_SIZES)]]`, which the Metal backend binds.
 
 use spirv_cross2::compile::CompilableTarget;
 use spirv_cross2::compile::msl::{BindTarget, MslVersion, ResourceBinding};
@@ -17,6 +19,18 @@ use crate::{Error, Result};
 
 fn err(e: impl std::fmt::Display) -> Error {
     crate::shaders::shader_error(format!("SPIRV-Cross: {e}"), Vec::new())
+}
+
+/// `err` for `compile`: `GetDimensions` (OpArrayLength) of a buffer read through
+/// `ResourceDescriptorHeap` needs SPIRV-Cross's `runtime_array_rich_descriptor` MSL option, which
+/// its C API (spirv-cross-sys 0.7) does not expose: unsupported on Metal (plan
+/// 2026-12-04-bindless-gaps, erratum E-M3).
+fn compile_err(e: impl std::fmt::Display) -> Error {
+    let message = e.to_string();
+    if message.contains("rich descriptor") {
+        return Error::Unsupported(format!("GetDimensions of buffers read through ResourceDescriptorHeap on Metal (SPIRV-Cross: {message})"));
+    }
+    err(message)
 }
 
 fn words(spirv: &[u8]) -> Result<Vec<u32>> {
@@ -95,7 +109,13 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     let (mut buffer, mut texture, mut sampler) = (0u32, 0u32, 0u32);
     let mut targets = Vec::new();
     // Per class (the sort keeps CBV < SRV < UAV < sampler), buffers and textures counted apart.
+    // Heap shaders run in bindless pipelines, whose slots are not sequential: they take the
+    // fixed slots of graphics shaders, which the backend binds the same way.
     for (binding, kind) in found {
+        if bindless {
+            targets.push((binding, fixed_target(binding, kind, "compute shaders reading ResourceDescriptorHeap")?));
+            continue;
+        }
         let target = match kind {
             Kind::Buffer => {
                 buffer += 1;
@@ -133,10 +153,19 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     options.version = if ray_query { MslVersion::new(2, 4, 0) } else { MslVersion::new(2, 3, 0) };
     // Typed buffers (Buffer<T>/RWBuffer<T>) as real Metal texture buffers.
     options.texture_buffer_native = true;
+    options.buffer_size_buffer_index = crate::backend::MSL_BUFFER_SIZES;
     if bindless {
         heap_options(&mut options);
     }
-    let msl = compiler.compile(&options).map_err(err)?;
+    let msl = compiler.compile(&options).map_err(compile_err)?;
+    // Classic shaders number their buffers (and the push constants after them) from 0: the
+    // size table must come after them.
+    if !bindless && msl.buffer_requirements().needs_buffer_size_buffer && buffer + has_push as u32 > crate::backend::MSL_BUFFER_SIZES {
+        return Err(crate::shaders::shader_error(
+            format!("GetDimensions of a buffer on Metal needs fewer than {} buffers (push constants included); this shader has {}", crate::backend::MSL_BUFFER_SIZES, buffer + has_push as u32),
+            Vec::new(),
+        ));
+    }
     // The MSL name of the entry point is only known once compiled ("main" becomes "main0").
     let entry = msl
         .cleansed_entry_point_name(name.as_str(), spirv::ExecutionModel::GLCompute)
@@ -164,34 +193,7 @@ fn graphics_msl(
 ) -> Result<(String, String, [u32; 3])> {
     use crate::backend::msl_graphics as slots;
     for (binding, kind) in found {
-        let (class, slot) = match binding {
-            b if b >= 3072 => (3, b - 3072),
-            b if b >= 2048 => (2, b - 2048),
-            b if b >= 1024 => (1, b - 1024),
-            b => (0, b),
-        };
-        let too_many = |what: &str, max: u32| crate::shaders::shader_error(format!("graphics shaders on Metal take at most {max} {what} (register {slot} used)"), Vec::new());
-        let target = match kind {
-            Kind::Sampler => {
-                if slot >= slots::SAMPLER_COUNT {
-                    return Err(too_many("samplers", slots::SAMPLER_COUNT));
-                }
-                BindTarget { buffer: 0, texture: 0, sampler: slot, count: None }
-            }
-            Kind::Buffer if class < 3 => {
-                if slot >= slots::BUFFER_COUNT[class] {
-                    return Err(too_many("buffers of this class", slots::BUFFER_COUNT[class]));
-                }
-                BindTarget { buffer: slots::BUFFER_BASE[class] + slot, texture: 0, sampler: 0, count: None }
-            }
-            Kind::Texture if (1..3).contains(&class) => {
-                if slot >= slots::TEXTURE_COUNT[class] {
-                    return Err(too_many("textures of this class", slots::TEXTURE_COUNT[class]));
-                }
-                BindTarget { buffer: 0, texture: slots::TEXTURE_BASE[class] + slot, sampler: 0, count: None }
-            }
-            _ => return Err(crate::shaders::shader_error(format!("unexpected resource at binding {binding}"), Vec::new())),
-        };
+        let target = fixed_target(binding, kind, "graphics shaders")?;
         compiler.add_resource_binding(model, ResourceBinding::Qualified { set: 0, binding }, &target).map_err(err)?;
     }
     if has_push {
@@ -217,16 +219,51 @@ fn graphics_msl(
         MslVersion::new(2, 3, 0)
     };
     options.texture_buffer_native = true;
+    options.buffer_size_buffer_index = crate::backend::MSL_BUFFER_SIZES;
     if bindless {
         heap_options(&mut options);
     }
-    let msl = compiler.compile(&options).map_err(err)?;
+    let msl = compiler.compile(&options).map_err(compile_err)?;
     let entry = msl.cleansed_entry_point_name(name, model).map_err(err)?.map(|s| s.to_string()).unwrap_or_else(|| name.to_string());
     let mut msl = msl.to_string();
     if ray_query {
         msl = mask_user_ids(&msl);
     }
     Ok((msl, entry, workgroup))
+}
+
+/// The fixed Metal slot of SPIR-V `binding` (`backend::msl_graphics`), for graphics shaders and
+/// compute shaders reading the resource heap. `what` names them in errors.
+fn fixed_target(binding: u32, kind: Kind, what: &str) -> Result<BindTarget> {
+    use crate::backend::msl_graphics as slots;
+    let (class, slot) = match binding {
+        b if b >= 3072 => (3, b - 3072),
+        b if b >= 2048 => (2, b - 2048),
+        b if b >= 1024 => (1, b - 1024),
+        b => (0, b),
+    };
+    let too_many = |of: &str, max: u32| crate::shaders::shader_error(format!("{what} on Metal take at most {max} {of} (register {slot} used)"), Vec::new());
+    Ok(match kind {
+        Kind::Sampler => {
+            if slot >= slots::SAMPLER_COUNT {
+                return Err(too_many("samplers", slots::SAMPLER_COUNT));
+            }
+            BindTarget { buffer: 0, texture: 0, sampler: slot, count: None }
+        }
+        Kind::Buffer if class < 3 => {
+            if slot >= slots::BUFFER_COUNT[class] {
+                return Err(too_many("buffers of this class", slots::BUFFER_COUNT[class]));
+            }
+            BindTarget { buffer: slots::BUFFER_BASE[class] + slot, texture: 0, sampler: 0, count: None }
+        }
+        Kind::Texture if (1..3).contains(&class) => {
+            if slot >= slots::TEXTURE_COUNT[class] {
+                return Err(too_many("textures of this class", slots::TEXTURE_COUNT[class]));
+            }
+            BindTarget { buffer: 0, texture: slots::TEXTURE_BASE[class] + slot, sampler: 0, count: None }
+        }
+        _ => return Err(crate::shaders::shader_error(format!("unexpected resource at binding {binding}"), Vec::new())),
+    })
 }
 
 /// SM 6.6 `ResourceDescriptorHeap`: DXC declares one runtime array per resource type, all at

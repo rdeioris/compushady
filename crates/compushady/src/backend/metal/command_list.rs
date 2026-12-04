@@ -13,10 +13,17 @@
 //!   queue. That covers the hazards between encoders and between lists of one queue (the
 //!   submit-time fix-ups add nothing).
 //!   Inside a compute encoder a hazard on such a resource is a `memoryBarrierWithScope`. Operations
-//!   on bindless pipelines may reach any resource: they count as touching untracked ones.
+//!   on bindless pipelines may reach any resource: they count as touching untracked ones, unless
+//!   they have a declaration (`CommandList::heap_accesses`, `CommandListImpl::set_declared`):
+//!   the core then tracks the declared resources like slot bindings, and the operation touches
+//!   untracked resources only if a slot holds one. Residency stays complete either way: every
+//!   bindless slot's resource is made resident with `useResource` (plan 2026-12-04-bindless-gaps
+//!   Q4: Metal has no descriptor heaps, and declarations never shrink residency).
 //! - A render pass's encoder always waits for the fence when it opens (its draws are not known
 //!   yet) and updates it when the pass ends if a target, an index buffer or a draw of the pass
-//!   touched an untracked resource. Hazards inside a pass are refused by the core.
+//!   touched an untracked resource (a bindless draw counts unless the pass is tracked,
+//!   `RenderPassImpl::untracked` false: every bindless draw of it was declared). Hazards inside
+//!   a pass are refused by the core.
 //!
 //! Timestamps (spec §3.3, Q5) are samples at encoder boundaries: a timestamp takes the end of the
 //! encoder before it (every encoder after the list's first timestamp carries a speculative end
@@ -167,6 +174,12 @@ pub(crate) struct MetalCommandList {
     untracked_hazards: Vec<usize>,
     /// The next operation must start a new encoder (the fence orders it after the open one).
     split: bool,
+    /// The next pipeline operation has a declaration (`set_declared`): a bindless pipeline
+    /// does not count as touching untracked resources.
+    declared: bool,
+    /// The open pass is untracked (`RenderPassImpl::untracked`): some bindless draw of it has
+    /// no declaration.
+    pass_untracked: bool,
     keep: Vec<Retained<ProtocolObject<dyn MTLResource>>>,
     /// The BLASes of each recorded TLAS build, handed to the TLAS at submit.
     tlas_builds: Vec<PendingTlas>,
@@ -230,6 +243,8 @@ impl MetalCommandList {
             untracked_hazard: false,
             untracked_hazards: Vec::new(),
             split: false,
+            declared: false,
+            pass_untracked: false,
             keep: Vec::new(),
             tlas_builds: Vec::new(),
             accel_scratch: ListScratch::new(crate::scratch::cap(), 256),
@@ -523,9 +538,10 @@ fn address(r: &dyn ResourceImpl) -> usize {
     r as *const dyn ResourceImpl as *const () as usize
 }
 
-/// Whether a graphics operation touches untracked resources: targets, bindings, indirect buffers.
-fn render_touches(r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, buffers: &[Option<&dyn ResourceImpl>]) -> bool {
-    r.targets_untracked() || r.is_bindless() || bindings.is_some_and(|b| b.untracked().0) || buffers.iter().flatten().any(|b| is_untracked(*b))
+/// Whether a graphics operation touches untracked resources: targets, bindings, indirect buffers,
+/// and anything for an undeclared bindless one.
+fn render_touches(r: &MetalRasterizer, declared: bool, bindings: Option<&MetalBindingVersion>, buffers: &[Option<&dyn ResourceImpl>]) -> bool {
+    r.targets_untracked() || (r.is_bindless() && !declared) || bindings.is_some_and(|b| b.untracked().0) || buffers.iter().flatten().any(|b| is_untracked(*b))
 }
 
 impl CommandListImpl for MetalCommandList {
@@ -597,6 +613,10 @@ impl CommandListImpl for MetalCommandList {
         Ok(())
     }
 
+    fn set_declared(&mut self, declared: bool) {
+        self.declared = declared;
+    }
+
     fn full_barrier(&mut self) -> Result<()> {
         // The next operation starts a new encoder: Metal orders tracked resources between
         // encoders, and the fence covers untracked ones when it touches them. (The core never
@@ -612,6 +632,7 @@ impl CommandListImpl for MetalCommandList {
         self.untracked_hazard = false;
         self.untracked_hazards.clear();
         self.split = false;
+        self.declared = false;
         result
     }
 
@@ -805,27 +826,29 @@ impl CommandListImpl for MetalCommandList {
 impl MetalCommandList {
     fn record_op(&mut self, op: Op<'_>) -> Result<()> {
         match op {
-            Op::Dispatch { pipeline: p, bindings, groups, push, .. } => {
+            Op::Dispatch { pipeline: p, bindings, groups, push, offsets } => {
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                self.compute_op(c.is_bindless() || v.untracked().0, |enc, residency| c.encode_dispatch(enc, residency, v, groups, push))
+                let touches = self.undeclared(c.is_bindless()) || v.untracked().0;
+                self.compute_op(touches, |enc, residency| c.encode_dispatch(enc, residency, v, groups, push, offsets))
             }
-            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, .. } => {
+            Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
                 let c = compute(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                let touches = c.is_bindless() || v.untracked().0 || is_untracked(args);
+                let touches = self.undeclared(c.is_bindless()) || v.untracked().0 || is_untracked(args);
                 // Memory barriers order shader accesses, not the fetch of indirect arguments:
                 // arguments written earlier in the open encoder need a new one.
                 self.split |= self.untracked_hazards.contains(&address(args));
-                self.compute_op(touches, |enc, residency| c.encode_dispatch_indirect(enc, residency, v, args, offset, push))
+                self.compute_op(touches, |enc, residency| c.encode_dispatch_indirect(enc, residency, v, args, offset, push, offsets))
             }
-            Op::DispatchRays { pipeline: p, bindings, size, push, .. } => {
+            Op::DispatchRays { pipeline: p, bindings, size, push, offsets } => {
                 // The RayTracer is emulated by a compute pipeline (see `shaders::rt_emulation`).
                 let rt = (p.as_ref() as &dyn Any).downcast_ref::<MetalRayTracer>().ok_or_else(|| Error::Value("Expected a metal RayTracer".into()))?;
                 let v = version(bindings)?;
-                self.compute_op(rt.compute().is_bindless() || v.untracked().0, |enc, residency| rt.encode_rays(enc, residency, v, size, push))
+                let touches = self.undeclared(rt.compute().is_bindless()) || v.untracked().0;
+                self.compute_op(touches, |enc, residency| rt.encode_rays(enc, residency, v, size, push, offsets))
             }
-            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, .. } => {
+            Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
                 let rt = (p.as_ref() as &dyn Any).downcast_ref::<MetalRayTracer>().ok_or_else(|| Error::Value("Expected a metal RayTracer".into()))?;
                 let v = version(bindings)?;
                 let args_buffer = resource(args)?.buffer.clone().ok_or_else(|| Error::Value("indirect arguments must be in a Buffer".into()))?;
@@ -835,41 +858,41 @@ impl MetalCommandList {
                 // The patch kernel reads the arguments as a shader: an untracked (heap) buffer
                 // written earlier in the encoder is ordered by the memory barrier the tracker's
                 // barrier brings, so no split is needed (spec 2026-12-02 §4.3).
-                let touches = rt.compute().is_bindless() || v.untracked().0 || is_untracked(args);
-                self.compute_op(touches, |enc, residency| rt.encode_rays_indirect(enc, residency, v, &args_buffer, offset, &slot, slot_offset as usize, push))
+                let touches = self.undeclared(rt.compute().is_bindless()) || v.untracked().0 || is_untracked(args);
+                self.compute_op(touches, |enc, residency| rt.encode_rays_indirect(enc, residency, v, &args_buffer, offset, &slot, slot_offset as usize, push, offsets))
             }
-            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, .. } => {
+            Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, offsets } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                self.draw_op(r, v, &[], RenderOp::Draw { vertices, instances, first_vertex, first_instance }, push)
+                self.draw_op(r, v, &[], RenderOp::Draw { vertices, instances, first_vertex, first_instance }, push, offsets)
             }
-            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::DrawIndirect { args, offset, draw_count, stride, count: count.is_some() };
-                self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push)
+                self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push, offsets)
             }
-            Op::DispatchMesh { pipeline: p, bindings, groups, push, .. } => {
+            Op::DispatchMesh { pipeline: p, bindings, groups, push, offsets } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                self.draw_op(r, v, &[], RenderOp::Mesh { groups }, push)
+                self.draw_op(r, v, &[], RenderOp::Mesh { groups }, push, offsets)
             }
-            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::MeshIndirect { args, offset, draw_count, stride, count: count.is_some() };
-                self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push)
+                self.draw_op(r, v, &[Some(args), count.map(|c| c.0)], op, push, offsets)
             }
-            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, .. } => {
+            Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
-                self.pass_draw(r, v, &[], RenderOp::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, push)
+                self.pass_draw(r, v, &[], RenderOp::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, push, offsets)
             }
-            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, .. } => {
+            Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 let v = version(bindings)?;
                 let op = RenderOp::DrawIndexedIndirect { args, offset, draw_count, stride, count: count.is_some() };
-                self.pass_draw(r, v, &[Some(args), count.map(|c| c.0)], op, push)
+                self.pass_draw(r, v, &[Some(args), count.map(|c| c.0)], op, push, offsets)
             }
             Op::BeginRender { pass } => self.begin_render(pass),
             Op::EndRender => {
@@ -905,7 +928,7 @@ impl MetalCommandList {
             }
             Op::Clear { pipeline: p, color, depth } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
-                self.render_op(r, None, &[], RenderOp::Clear { color, depth }, &[])
+                self.render_op(r, None, &[], RenderOp::Clear { color, depth }, &[], &[])
             }
             Op::Copy { src, dst, copy } => {
                 let s = resource(src)?;
@@ -1006,10 +1029,11 @@ impl MetalCommandList {
     /// Open a render pass (`Op::BeginRender`): one render encoder over its targets, with the
     /// viewport and scissor of the whole target and a zero blend constant.
     ///
-    /// `pass.untracked` is ignored: it is for backends that split their work around untracked
-    /// operations (D3D12 segments). Metal needs no split: the pass's encoder always waits for the
-    /// device fence and updates it when a draw touched an untracked resource (F8), which orders
-    /// heap-placed and bindless work against the encoders around the pass.
+    /// Metal needs no split around untracked operations (D3D12 segments): the pass's encoder
+    /// always waits for the device fence and updates it when a draw touched an untracked resource
+    /// (F8), which orders heap-placed and bindless work against the encoders around the pass.
+    /// `pass.untracked` false (every bindless draw declared) lets its bindless draws count as
+    /// tracked.
     fn begin_render(&mut self, pass: &RenderPassImpl<'_>) -> Result<()> {
         if self.in_pass {
             return Err(Error::Value("a render pass is already open".into()));
@@ -1094,24 +1118,32 @@ impl MetalCommandList {
         enc.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, 0.0);
         self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches, end_sample: planned.and_then(|p| p.end) });
         self.in_pass = true;
+        self.pass_untracked = pass.untracked;
         self.index = None;
         Ok(())
     }
 
     /// A draw: in the open pass, or in a render pass of its own over the pipeline's targets.
-    fn draw_op(&mut self, r: &MetalRasterizer, bindings: &MetalBindingVersion, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8]) -> Result<()> {
+    fn draw_op(&mut self, r: &MetalRasterizer, bindings: &MetalBindingVersion, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8], offsets: &[u32]) -> Result<()> {
         if self.in_pass {
-            self.pass_draw(r, bindings, buffers, op, push)
+            self.pass_draw(r, bindings, buffers, op, push, offsets)
         } else {
-            self.render_op(r, Some(bindings), buffers, op, push)
+            self.render_op(r, Some(bindings), buffers, op, push, offsets)
         }
     }
 
+    /// Whether an operation on a pipeline that is `bindless` counts as touching untracked
+    /// resources for that alone: without a declaration (`set_declared`).
+    fn undeclared(&self, bindless: bool) -> bool {
+        bindless && !self.declared
+    }
+
     /// A draw in the open pass, on its encoder.
-    fn pass_draw(&mut self, r: &MetalRasterizer, bindings: &MetalBindingVersion, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8]) -> Result<()> {
+    fn pass_draw(&mut self, r: &MetalRasterizer, bindings: &MetalBindingVersion, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8], offsets: &[u32]) -> Result<()> {
         let indexed = matches!(op, RenderOp::DrawIndexed { .. } | RenderOp::DrawIndexedIndirect { .. });
         // The pipeline's baked targets are not drawn into: the pass's were counted at BeginRender.
-        let touches = r.is_bindless()
+        // In a tracked pass every bindless draw was declared.
+        let touches = (r.is_bindless() && self.pass_untracked)
             || bindings.untracked().0
             || buffers.iter().flatten().any(|b| is_untracked(*b))
             || (indexed && self.index.as_ref().is_some_and(|i| i.untracked));
@@ -1120,7 +1152,7 @@ impl MetalCommandList {
             return Err(Error::Value("draws of a render pass need the pass open".into()));
         };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-        r.encode_in_pass(enc, &mut residency, bindings, op, push, index)?;
+        r.encode_in_pass(enc, &mut residency, bindings, op, push, offsets, index)?;
         *touched |= touches;
         Ok(())
     }
@@ -1140,11 +1172,11 @@ impl MetalCommandList {
     }
 
     /// A graphics operation in a render pass (and encoder) of its own.
-    fn render_op(&mut self, r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8]) -> Result<()> {
+    fn render_op(&mut self, r: &MetalRasterizer, bindings: Option<&MetalBindingVersion>, buffers: &[Option<&dyn ResourceImpl>], op: RenderOp<'_>, push: &[u8], offsets: &[u32]) -> Result<()> {
         if self.in_pass {
             return Err(Error::Value("this operation cannot run inside a render pass".into()));
         }
-        let touches = render_touches(r, bindings, buffers);
+        let touches = render_touches(r, self.declared, bindings, buffers);
         if self.open.is_some() && self.hazard {
             self.barriers_emitted += 1;
         }
@@ -1153,7 +1185,7 @@ impl MetalCommandList {
         // After a timestamp, the pass is chained on the fence (module docs).
         let fence = if touches || self.samples.seen { Some(&*self.gpu.queues[self.queue].fence) } else { None };
         let mut residency = Residency { pending: &self.tlas_builds, keep: &mut self.keep };
-        r.encode_pass(&self.cb, &mut residency, bindings, op, push, fence, self.groups.last().map(String::as_str), planned.as_ref().map(|p| &p.attachment))?;
+        r.encode_pass(&self.cb, &mut residency, bindings, op, push, offsets, fence, self.groups.last().map(String::as_str), planned.as_ref().map(|p| &p.attachment))?;
         // The pass exists: count it, and let it carry the pending timestamp (review m-5). Its
         // number entry closes where it opened: no group event comes inside it.
         self.note_encoder();
@@ -1163,5 +1195,56 @@ impl MetalCommandList {
         // `encode_pass` ended its encoder: a timestamp that follows takes its end.
         self.last_end = planned.and_then(|p| p.end);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+
+    const BINDLESS: &str = r#"
+static const uint SLOTS = 2;
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RWStructuredBuffer<uint> src = ResourceDescriptorHeap[2 * SLOTS + 0];
+    RWStructuredBuffer<uint> dst = ResourceDescriptorHeap[2 * SLOTS + 1];
+    dst[id.x] = src[id.x] + 1;
+}
+"#;
+
+    const CLASSIC: &str = r#"
+RWStructuredBuffer<uint> b : register(u0);
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { b[id.x] = id.x; }
+"#;
+
+    /// Plan 2026-12-04-bindless-gaps 9.1: a declared bindless dispatch does not count as
+    /// touching untracked resources, so it continues the compute encoder of a classic dispatch
+    /// (which did not wait for the fence); an undeclared one is fenced (a new encoder).
+    #[test]
+    fn metal_declared_bindless_not_untracked() {
+        if !shaders::dxc::available() {
+            println!("skipped: DXC not available");
+            return;
+        }
+        let Some(device) = Device::discover(BackendKind::Metal).ok().and_then(|d| d.into_iter().next()) else {
+            println!("skipped: no Metal device");
+            return;
+        };
+        let buffer = |words: u32| device.create_buffer(BufferDesc { size: words as u64 * 4, stride: 4, ..Default::default() }).unwrap();
+        let (a, b, other) = (buffer(16), buffer(16), buffer(16));
+        let classic = device.create_compute(&shaders::hlsl(CLASSIC, "main", "cs_6_0"), ComputeDesc { uav: &[&other], ..Default::default() }).unwrap();
+        let bindless = device.create_compute(&shaders::hlsl(BINDLESS, "main", "cs_6_6"), ComputeDesc { uav: &[&a, &b], bindless: 2, ..Default::default() }).unwrap();
+        for declared in [true, false] {
+            let mut list = device.create_command_list().unwrap();
+            list.dispatch(&classic, 1, 1, 1, &[]).unwrap();
+            if declared {
+                list.heap_accesses(&[]).unwrap();
+            }
+            list.dispatch(&bindless, 1, 1, 1, &[]).unwrap();
+            assert_eq!(list.debug_encoder_count(), if declared { 1 } else { 2 }, "declared: {declared}");
+            device.submit(list).unwrap().wait().unwrap();
+        }
     }
 }

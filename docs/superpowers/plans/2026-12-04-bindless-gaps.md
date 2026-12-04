@@ -448,13 +448,13 @@ There is no product change unless issues appear.
 
 **Files:** `backend/metal/compute.rs`, `rasterizer.rs`, `resource.rs`, `bindless.rs`, `command_list.rs`, `shaders/spirv_cross_compile.rs`.
 
-- [ ] **9.1 Declarations.**
+- [x] **9.1 Declarations.**
   - At `command_list.rs:808-839`, change `compute_op(c.is_bindless() || v.untracked().0, ...)` to `compute_op((c.is_bindless() || v.untracked().0) && !declared, ...)`. Use the `set_declared` hook state.
   - Do the same for render encoders using `RenderPassImpl.untracked`.
   - Residency is unchanged (Q4): `encode_into` (194-272) keeps `useResource` on every slot resource (208-215), and `bind_heap` (rasterizer.rs:609) is unchanged.
   - Update the hazard doc at command_list.rs:1-20.
-- [ ] **9.2 Dynamic offsets.** In `encode_into`, for dynamic CBV slots, call `setBuffer:offset:atIndex:` with `view_offset + dynamic_offset`. CBVs use sequential `buffer_index`, so keep the same index assignment. Do the same in the rasterizer vertex and fragment binding.
-- [ ] **9.3 Buffer views.**
+- [x] **9.2 Dynamic offsets.** In `encode_into`, for dynamic CBV slots, call `setBuffer:offset:atIndex:` with `view_offset + dynamic_offset`. CBVs use sequential `buffer_index`, so keep the same index assignment. Do the same in the rasterizer vertex and fragment binding.
+- [x] **9.3 Buffer views.**
   - `MetalResource` (52-65) gains `offset` and `size`.
   - Slot binding uses `setBuffer:offset:`.
   - A typed view creates a texture buffer with `newTextureWithDescriptor_offset_bytesPerRow` (resource.rs:156) at the view offset. Metal requires the offset aligned to `minimumLinearTextureAlignmentForPixelFormat`; fold that into `min_buffer_view_offset_alignment`.
@@ -464,11 +464,16 @@ There is no product change unless issues appear.
     - bind a small `[u32]` of the view sizes per op, at an index next to `MSL_RESOURCE_HEAP_BUFFER` (backend/mod.rs:989);
     - for bindless or heap entries, put the size into the argument buffer per SPIRV-Cross's `argument_buffers` size layout.
   - This is the largest Metal item. If it proves too large, make `get_dimensions_reports_view_size` Metal-skip with an issue and document it (flag to the user).
-- [ ] **9.4 Capabilities:** `heap_acceleration_structures = false` (Q4), `dynamic_constant_buffers = true`.
+- [x] **9.4 Capabilities:** `heap_acceleration_structures = false` (Q4), `dynamic_constant_buffers = true`.
 
 **Tests:** all four new files on M with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`. Add `metal_declared_bindless_not_untracked`, a unit test in the metal module asserting that `compute_op` gets `false` for a declared bindless op.
 
 **Verified on:** M Metal.
+
+**Task 9 results** (2026-12-04, M2 Pro; `cargo test -p compushady --no-fail-fast -- --test-threads=1`, passed/failed/ignored, doctests included):
+- M Metal: 694/0/7 before, 695/0/7 after (`metal_declared_bindless_not_untracked`). Every test of `heap_accesses`, `dynamic_offsets`, `buffer_views` runs and passes on Metal now (`dynamic_offsets_bindless` included; `view_in_heap` and the `DescriptorHeap` cases of `heap_accesses` skip: no descriptor heaps on Metal); `heap_tlas` skips (`heap_acceleration_structures` false; `heap_tlas_capability_matches_backend` passes unchanged, its `_` arm already expects false).
+- M Metal with `COMPUSHADY_TEST_DEBUG=1 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`: `heap_accesses dynamic_offsets buffer_views heap_tlas bindless heap reusable reusable_tlas sync_validation` 63/0/0, full suite 695/0/7, no validation reports. `get_dimensions_reports_view_size` returns `[64, 20, 16]` (it was `[0, 0, 16]`, and an abort under the debug layer, on main: Task 1 findings).
+- M MoltenVK (`COMPUSHADY_TEST_BACKEND=vulkan`) 695/0/7; M wgpu-metal (`--features wgpu`) 695/0/7. W: `cargo check -p compushady --tests` passes.
 
 ---
 
@@ -589,6 +594,12 @@ There is no product change unless issues appear.
 | E44 | 7: `declared_heap_ops_have_no_hazards` asserts zero `SYNC-HAZARD`, as a check of the declarations | Synchronization validation does not track accesses through partially bound or update-after-bind descriptors (every heap entry and bindless slot): with empty declarations (nothing orders the heap dispatches) layer 1.4.363 reports nothing either. As on D3D12 (E41) the results are the check. The test (a heap-only ping-pong, declared) asserts the results and a clean report; no Vulkan product change was needed | tests/sync_validation.rs |
 | E45 | 8.1: `Logical::mutable_types(&self) -> &[vk::DescriptorType]`; the `MUTABLE_TYPES` const | A field, `Logical::mutable_types`, decided once at device creation (`vulkan::mutable_types`: vkGetDescriptorSetLayoutSupport of a 4096-entry partially bound, update-after-bind mutable binding with the AS type added). `descriptorBindingAccelerationStructureUpdateAfterBind` is probed with ray tracing and enabled in the create chain. The six base types are `vulkan::BASE_MUTABLE_TYPES`; `bindless_layout` takes the list, which layouts and pools (bindless and `DescriptorHeap`) share. A heap entry of an acceleration structure other than an SRV is `Unsupported` | vulkan/mod.rs, compute.rs, heap.rs |
 | E46 | 6.2: buffer views carry `offset` and `size` fields on `VulkanResource` | They carry the `ResolvedBufferView` and the buffer (kept alive), like D3D12; `buffer_offset()` is the descriptor offset and `info` the view's own (so `descriptor_range` is the view's). A typed view gets a `VkBufferView` of its range (none past `maxTexelBufferElements`, as for buffers). Views never destroy or name the buffer's `vk::Buffer` | vulkan/resource.rs `buffer_view` |
+| E-M1 | 9.1: `compute_op((c.is_bindless() \|\| v.untracked().0) && !declared, ...)` | That would also drop the fence for slot resources placed in an `MTLHeap` (untracked hazard mode whatever the declaration says). A declaration removes only the bindless part: `(bindless && !declared) \|\| v.untracked().0` (plus indirect buffers, targets). Draws outside a pass use `set_declared`; in a pass a bindless draw counts only while `RenderPassImpl::untracked` (set at `BeginRender`) is true. Residency is unchanged: every slot is still `useResource`d (Q4) | metal/command_list.rs `undeclared`, `render_touches`, `pass_draw` |
+| E-M2 | 9.3: bind the buffer sizes "at an index next to `MSL_RESOURCE_HEAP_BUFFER`"; "put the size into the argument buffer" for bindless entries | 29 (push constants) and 30 (heap) are taken; the table is at `MSL_BUFFER_SIZES` = 28 (`buffer_size_buffer_index`, compute and graphics), the first index past the fixed graphics buffers. One u32 per buffer index below it: the size in bytes of the buffer or view bound there, set with `setBytes` when the MSL reads `spvBufferSizeConstants`. A classic compute shader that reads sizes takes at most 28 buffers including the push constants (a shader error otherwise); a bindless pipeline then loses argument-table slot 28 (heap only). Heap entries carry no size: see E-M3 | backend/mod.rs `MSL_BUFFER_SIZES`; shaders/spirv_cross_compile.rs; metal/compute.rs `encode_into`, rasterizer.rs `bind_all` |
+| E-M3 | 9.3: `GetDimensions` through the heap via SPIRV-Cross's argument buffer size layout | Needs the MSL option `runtime_array_rich_descriptor`, which spirv-cross-sys 0.7.4's C API does not expose (not patched). Translating such a shader to MSL is now `Error::Unsupported("GetDimensions of buffers read through ResourceDescriptorHeap on Metal ...")` instead of a shader error. No shared test reaches it on Metal: `view_in_heap` skips (no `DescriptorHeap`). Follow-up: expose the option in the C API | shaders/spirv_cross_compile.rs `compile_err` |
+| E-M4 | 9.2: "CBVs use sequential `buffer_index`, so keep the same index assignment" | Heap (bindless) compute shaders bound slot `i` of every class at buffer `i` (CBV 0 and UAV 0 both at 0) while SPIRV-Cross numbered the shader's registers sequentially: `dynamic_offsets_bindless` read its UAV as the dynamic CBV. Compute shaders reading `ResourceDescriptorHeap` now take the fixed per-class slots of graphics shaders (`msl_graphics`: `b#` at #, `t#` at 8 + #, `u#` at 18 + #, textures `t#`/`u#` at #/64 + #, samplers by slot), in translation and in binding. MSL of heap compute shaders translated before must be translated again. Classic and non-heap bindless pipelines are unchanged | shaders/spirv_cross_compile.rs `fixed_target`; metal/compute.rs `encode_into` |
+| E-M5 | 9.3: fold the linear texture alignment into `min_buffer_view_offset_alignment`; `MetalResource` gains `offset` and `size` | The alignment stays 256 (E35): constant buffers need it and it covers `minimumLinearTextureAlignmentForPixelFormat` on Apple GPUs; a typed view checks the format's alignment anyway (`Error::Value`). Views carry the `ResolvedBufferView` and the buffer (kept alive), like D3D12 and Vulkan: `buffer` is the parent's `MTLBuffer` bound at `buffer_offset()`, `texture` a texture buffer of the typed view's range, `info` the view's. A view never names the parent's `MTLBuffer`. A dynamic CBV's heap entry is the buffer at its view offset (offset 0 of the window), as on D3D12 and Vulkan | metal/resource.rs `buffer_view`, `texture_buffer`; metal/bindless.rs |
+| E-M6 | 9 Tests: `metal_declared_bindless_not_untracked` asserts that `compute_op` gets `false` | Asserted through `debug_encoder_count`: a declared bindless dispatch continues the compute encoder of a classic dispatch before it (1 encoder), an undeclared one gets its own (2) | metal/command_list.rs tests |
 
 ---
 

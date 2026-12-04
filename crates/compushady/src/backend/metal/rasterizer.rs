@@ -20,7 +20,7 @@ use super::compute::{BoundSlots, MetalBindingVersion, MetalSampler, Slots};
 use super::raytracing::MetalAccel;
 use super::resource::{MetalResource, is_untracked};
 use crate::backend::msl_graphics as slots;
-use crate::backend::{MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{MSL_BUFFER_SIZES, MSL_RESOURCE_HEAP_BUFFER, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl};
 use crate::types::*;
 use crate::{BlendFactor, BlendOp, CompareOp, CullMode, DepthBias, Error, Format, IndexFormat, Result, Topology};
 
@@ -48,6 +48,10 @@ pub struct MetalRasterizer {
     bindless: u32,
     /// A stage reads `ResourceDescriptorHeap` (see `bindless`).
     heap: bool,
+    /// A stage reads buffer sizes (`GetDimensions`), bound at `MSL_BUFFER_SIZES` for every stage.
+    sizes: bool,
+    /// Dynamic constant buffers: CBV slots `0..dynamic` are bound at the operation's offsets.
+    dynamic: usize,
     /// A target is placed in a heap (untracked by Metal).
     targets_untracked: bool,
 }
@@ -186,6 +190,10 @@ fn msl_uses_heap(blob: &ShaderBlob) -> bool {
     std::str::from_utf8(&blob.code).is_ok_and(uses_heap)
 }
 
+fn msl_uses_sizes(blob: &ShaderBlob) -> bool {
+    std::str::from_utf8(&blob.code).is_ok_and(super::bindless::uses_buffer_sizes)
+}
+
 /// Check a resource fits its fixed slot (bindless: its heap slot; the fixed slots it fits are
 /// also bound for classic registers). A TLAS takes an SRV buffer slot, outside mesh pipelines.
 fn check_slot(class: usize, index: usize, r: &Arc<dyn ResourceImpl>, bindless: u32, mesh: bool) -> Result<()> {
@@ -240,6 +248,11 @@ impl MetalRasterizer {
         if heap {
             check_support(&gpu)?;
         }
+        let sizes = msl_uses_sizes(ps)
+            || match geometry {
+                GraphicsStages::Vertex(vs) => msl_uses_sizes(vs),
+                GraphicsStages::Mesh(a, ms) => a.is_some_and(msl_uses_sizes) || msl_uses_sizes(ms),
+            };
 
         if b.samplers.len() as u32 > slots::SAMPLER_COUNT {
             return Err(Error::Value(format!("Metal graphics pipelines take at most {} samplers", slots::SAMPLER_COUNT)));
@@ -328,12 +341,14 @@ impl MetalRasterizer {
             mesh,
             bindless: b.bindless,
             heap,
+            sizes,
+            dynamic: b.dynamic_cbv.len(),
             targets_untracked,
         })
     }
 
     /// Pipeline, depth and rasterizer state of a draw, then the resources.
-    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], residency: &mut Residency<'_>) {
+    fn prepare(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], offsets: &[u32], residency: &mut Residency<'_>) {
         enc.setRenderPipelineState(&self.pipeline);
         enc.setDepthStencilState(Some(&self.depth_stencil));
         enc.setCullMode(self.cull);
@@ -343,7 +358,7 @@ impl MetalRasterizer {
         let b = self.bias;
         let clamp = if b.constant != 0 || b.slope != 0.0 { b.clamp } else { 0.0 };
         enc.setDepthBias_slopeScale_clamp(b.constant as f32, b.slope, clamp);
-        self.bind_all(enc, resources, push, residency);
+        self.bind_all(enc, resources, push, offsets, residency);
     }
 
     fn check_push(&self, push: &[u8]) -> Result<()> {
@@ -375,7 +390,7 @@ impl MetalRasterizer {
     }
 
     /// Check a draw and gather what it needs, before anything is encoded.
-    fn plan<'a>(&self, resources: &'a MetalBindingVersion, op: RenderOp<'_>, push: &[u8], index: Option<&IndexBinding>) -> Result<Planned<'a>> {
+    fn plan<'a>(&self, resources: &'a MetalBindingVersion, op: RenderOp<'_>, push: &[u8], offsets: &'a [u32], index: Option<&IndexBinding>) -> Result<Planned<'a>> {
         self.check_push(push)?;
         let mesh_threads = match op {
             RenderOp::Mesh { .. } | RenderOp::MeshIndirect { .. } => Some(self.mesh_threads()?),
@@ -400,7 +415,7 @@ impl MetalRasterizer {
             return Err(Error::Value("indexed draws need an index buffer (set_index_buffer in the pass)".into()));
         }
         let heap = if self.heap { Some(HeapTable::new(&self.gpu, self.bindless, &resources.slots)?) } else { None };
-        Ok(Planned { resources: &resources.slots, indirect, mesh_threads, heap })
+        Ok(Planned { resources: &resources.slots, offsets, indirect, mesh_threads, heap })
     }
 
     /// Encode a planned draw on `enc` (the encoder of a render pass, or of a pass of its own).
@@ -416,7 +431,7 @@ impl MetalRasterizer {
         if let Some(table) = planned.heap {
             self.bind_heap(enc, table, residency);
         }
-        self.prepare(enc, planned.resources, push, residency);
+        self.prepare(enc, planned.resources, push, planned.offsets, residency);
         let primitive = self.primitive;
         match op {
             RenderOp::Clear { .. } => {}
@@ -501,12 +516,13 @@ impl MetalRasterizer {
         resources: &MetalBindingVersion,
         op: RenderOp<'_>,
         push: &[u8],
+        offsets: &[u32],
         index: Option<&IndexBinding>,
     ) -> Result<()> {
         if matches!(op, RenderOp::Clear { .. }) {
             return Err(Error::Value("a clear is not a draw of a render pass".into()));
         }
-        let planned = self.plan(resources, op, push, index)?;
+        let planned = self.plan(resources, op, push, offsets, index)?;
         self.encode_draw(enc, residency, planned, op, push, index);
         Ok(())
     }
@@ -522,6 +538,7 @@ impl MetalRasterizer {
         resources: Option<&MetalBindingVersion>,
         op: RenderOp<'_>,
         push: &[u8],
+        offsets: &[u32],
         fence: Option<&ProtocolObject<dyn MTLFence>>,
         label: Option<&str>,
         samples: Option<&Attachment>,
@@ -536,7 +553,7 @@ impl MetalRasterizer {
         };
         let planned = match (resources, clear) {
             (_, Some(_)) => None,
-            (Some(r), None) => Some(self.plan(r, op, push, None)?),
+            (Some(r), None) => Some(self.plan(r, op, push, offsets, None)?),
             (None, None) => return Err(Error::Value("a draw needs the pipeline's bindings".into())),
         };
 
@@ -625,8 +642,10 @@ impl MetalRasterizer {
         residency.keep.extend(table.used);
     }
 
-    fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], residency: &mut Residency<'_>) {
+    fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], offsets: &[u32], residency: &mut Residency<'_>) {
         let mesh = self.mesh.is_some();
+        // The size in bytes of the buffer at each fixed index (a view's own), for `GetDimensions`.
+        let mut sizes = [0u32; MSL_BUFFER_SIZES as usize];
         for (class, list) in resources.iter().enumerate() {
             for (i, slot) in list.iter().enumerate() {
                 let Some(r) = slot else { continue };
@@ -653,13 +672,18 @@ impl MetalRasterizer {
                         enc.setFragmentTexture_atIndex(Some(t), index);
                     } else if let Some(b) = &r.buffer {
                         let index = (slots::BUFFER_BASE[class] as usize) + i;
+                        let dynamic = if class == 0 && i < self.dynamic { offsets.get(i).copied().unwrap_or(0) as u64 } else { 0 };
+                        let offset = (r.buffer_offset() + dynamic) as usize;
                         if mesh {
-                            enc.setObjectBuffer_offset_atIndex(Some(b), 0, index);
-                            enc.setMeshBuffer_offset_atIndex(Some(b), 0, index);
+                            enc.setObjectBuffer_offset_atIndex(Some(b), offset, index);
+                            enc.setMeshBuffer_offset_atIndex(Some(b), offset, index);
                         } else {
-                            enc.setVertexBuffer_offset_atIndex(Some(b), 0, index);
+                            enc.setVertexBuffer_offset_atIndex(Some(b), offset, index);
                         }
-                        enc.setFragmentBuffer_offset_atIndex(Some(b), 0, index);
+                        enc.setFragmentBuffer_offset_atIndex(Some(b), offset, index);
+                        if let Some(s) = sizes.get_mut(index) {
+                            *s = r.info().size.min(u32::MAX as u64) as u32;
+                        }
                     }
                 }
             }
@@ -675,6 +699,20 @@ impl MetalRasterizer {
                     enc.setVertexSamplerState_atIndex(Some(&s.sampler), i);
                 }
                 enc.setFragmentSamplerState_atIndex(Some(&s.sampler), i);
+            }
+        }
+        if self.sizes {
+            // SPIRV-Cross indexes the table by buffer index (`spvBufferSizeConstants[n]`).
+            let ptr = NonNull::new(sizes.as_ptr() as *mut _).unwrap();
+            let (len, index) = (std::mem::size_of_val(&sizes), MSL_BUFFER_SIZES as usize);
+            unsafe {
+                if mesh {
+                    enc.setObjectBytes_length_atIndex(ptr, len, index);
+                    enc.setMeshBytes_length_atIndex(ptr, len, index);
+                } else {
+                    enc.setVertexBytes_length_atIndex(ptr, len, index);
+                }
+                enc.setFragmentBytes_length_atIndex(ptr, len, index);
             }
         }
         if !push.is_empty() {
@@ -695,6 +733,8 @@ impl MetalRasterizer {
 /// What a draw needs besides the encoder, checked before anything is encoded.
 struct Planned<'a> {
     resources: &'a Slots,
+    /// The operation's dynamic constant buffer offsets.
+    offsets: &'a [u32],
     indirect: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     mesh_threads: Option<(MTLSize, MTLSize)>,
     heap: Option<HeapTable>,

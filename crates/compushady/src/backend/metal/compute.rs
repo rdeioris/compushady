@@ -12,7 +12,7 @@ use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
 use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
-use crate::backend::{MSL_HEAP_PUSH_CONSTANTS, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl};
+use crate::backend::{MSL_BUFFER_SIZES, MSL_HEAP_PUSH_CONSTANTS, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl, msl_graphics as slots};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -68,7 +68,8 @@ impl SamplerImpl for MetalSampler {
 }
 
 /// Argument table sizes for bindless slots: the last two buffers are the push constants and the
-/// heap (`MSL_HEAP_PUSH_CONSTANTS`, `MSL_RESOURCE_HEAP_BUFFER`).
+/// heap (`MSL_HEAP_PUSH_CONSTANTS`, `MSL_RESOURCE_HEAP_BUFFER`), and the buffer sizes
+/// (`MSL_BUFFER_SIZES`) take the one before them when the shader reads them.
 const MAX_BUFFERS: usize = MSL_HEAP_PUSH_CONSTANTS as usize;
 const MAX_TEXTURES: usize = 128;
 
@@ -110,6 +111,11 @@ pub struct MetalCompute {
     bindless: u32,
     /// The shader reads `ResourceDescriptorHeap` (see `bindless`).
     heap: bool,
+    /// The shader reads buffer sizes (`GetDimensions`: SPIRV-Cross's `spvBufferSizeConstants`),
+    /// bound at `MSL_BUFFER_SIZES`.
+    sizes: bool,
+    /// Dynamic constant buffers: CBV slots `0..dynamic` are bound at the operation's offsets.
+    dynamic: usize,
 }
 
 unsafe impl Send for MetalCompute {}
@@ -140,6 +146,7 @@ impl MetalCompute {
         }
         let source = std::str::from_utf8(&shader.code).map_err(|_| Error::Value("MSL source must be UTF-8".into()))?;
         let heap = uses_heap(source);
+        let sizes = super::bindless::uses_buffer_sizes(source);
         if heap && desc.bindless == 0 {
             return Err(Error::Value("shaders using ResourceDescriptorHeap need a bindless pipeline".into()));
         }
@@ -180,6 +187,8 @@ impl MetalCompute {
             push_size: desc.push_size,
             bindless,
             heap,
+            sizes,
+            dynamic: desc.dynamic_cbv.len(),
         })
     }
 
@@ -190,7 +199,10 @@ impl MetalCompute {
 
     /// Set the pipeline, `resources`, the samplers and the push constants on `enc`, then
     /// encode the work with `f`. `constants`: a constant buffer set inline right after the
-    /// CBVs (the emulated RayTracer's dispatch size).
+    /// CBVs (the emulated RayTracer's dispatch size). `offsets`: the operation's dynamic
+    /// constant buffer offsets (missing ones are 0), added to the view offsets of CBV slots
+    /// `0..dynamic`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_into(
         &self,
         enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -198,6 +210,7 @@ impl MetalCompute {
         resources: &MetalBindingVersion,
         constants: Option<RayConstants<'_>>,
         push: &[u8],
+        offsets: &[u32],
         f: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
     ) -> Result<()> {
         if push.len() as u32 > self.push_size {
@@ -214,6 +227,10 @@ impl MetalCompute {
             residency.keep.extend(table.used);
         }
         let (mut buffer_index, mut texture_index) = (0usize, 0usize);
+        // With buffer sizes, their table takes the last bindless buffer slot.
+        let max_buffers = if self.sizes { MSL_BUFFER_SIZES as usize } else { MAX_BUFFERS };
+        // The size in bytes of the buffer at each index (a view's own), for `GetDimensions`.
+        let mut sizes = [0u32; MSL_BUFFER_SIZES as usize];
         for (class, list) in resources.iter().enumerate() {
             if class == 1 {
                 if let Some(c) = &constants {
@@ -227,11 +244,24 @@ impl MetalCompute {
             }
             for (i, slot) in list.iter().enumerate() {
                 let Some(r) = slot else { continue };
+                // Where slot `i` goes: heap shaders take the fixed slots of graphics shaders
+                // (`msl_graphics`), other bindless pipelines index `i`, classic ones count the
+                // buffers and textures they have. Bindless slots past the argument table are
+                // only reachable through the heap.
+                let mut buffer_at = || {
+                    let index = if self.heap {
+                        (i < slots::BUFFER_COUNT[class] as usize).then(|| slots::BUFFER_BASE[class] as usize + i)
+                    } else if self.bindless > 0 {
+                        Some(i)
+                    } else {
+                        buffer_index += 1;
+                        Some(buffer_index - 1)
+                    };
+                    index.filter(|i| *i < max_buffers)
+                };
                 if let Some(a) = r.as_any().downcast_ref::<MetalAccel>() {
                     // Acceleration structures take a buffer slot.
-                    let index = if self.bindless > 0 { i } else { buffer_index };
-                    buffer_index += 1;
-                    if index < MAX_BUFFERS {
+                    if let Some(index) = buffer_at() {
                         a.bind(enc, index, residency);
                     }
                     continue;
@@ -239,27 +269,39 @@ impl MetalCompute {
                 let r = r.as_any().downcast_ref::<MetalResource>().unwrap();
                 unsafe {
                     if let Some(t) = &r.texture {
-                        let index = if self.bindless > 0 { i } else { texture_index };
-                        texture_index += 1;
-                        // Bindless slots past the argument table are only reachable
-                        // through the heap.
-                        if index < MAX_TEXTURES {
+                        let index = if self.heap {
+                            (i < slots::TEXTURE_COUNT[class] as usize).then(|| slots::TEXTURE_BASE[class] as usize + i)
+                        } else if self.bindless > 0 {
+                            Some(i)
+                        } else {
+                            texture_index += 1;
+                            Some(texture_index - 1)
+                        };
+                        if let Some(index) = index.filter(|i| *i < MAX_TEXTURES) {
                             enc.setTexture_atIndex(Some(t), index);
                         }
                     } else if let Some(b) = &r.buffer {
-                        let index = if self.bindless > 0 { i } else { buffer_index };
-                        buffer_index += 1;
-                        if index < MAX_BUFFERS {
-                            enc.setBuffer_offset_atIndex(Some(b), 0, index);
+                        if let Some(index) = buffer_at() {
+                            let dynamic = if class == 0 && i < self.dynamic { offsets.get(i).copied().unwrap_or(0) as u64 } else { 0 };
+                            enc.setBuffer_offset_atIndex(Some(b), (r.buffer_offset() + dynamic) as usize, index);
+                            if let Some(s) = sizes.get_mut(index) {
+                                *s = r.info().size.min(u32::MAX as u64) as u32;
+                            }
                         }
                     }
                 }
             }
         }
-        // Sequential, as the MSL numbers the samplers the shader has.
-        for (i, s) in self.samplers.iter().flatten().enumerate() {
+        if self.sizes {
+            // SPIRV-Cross indexes the table by buffer index (`spvBufferSizeConstants[n]`).
+            unsafe { enc.setBytes_length_atIndex(NonNull::new(sizes.as_ptr() as *mut _).unwrap(), std::mem::size_of_val(&sizes), MSL_BUFFER_SIZES as usize) };
+        }
+        // Sequential, as the MSL numbers the samplers the shader has (by slot in heap shaders,
+        // as graphics shaders).
+        let samplers = self.samplers.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i, s)));
+        for (n, (i, s)) in samplers.enumerate() {
             let s = s.as_any().downcast_ref::<MetalSampler>().unwrap();
-            unsafe { enc.setSamplerState_atIndex(Some(&s.sampler), i) };
+            unsafe { enc.setSamplerState_atIndex(Some(&s.sampler), if self.heap { i } else { n }) };
         }
         if !push.is_empty() {
             // Push constants follow the last buffer (as the generated MSL expects), at a
@@ -279,9 +321,10 @@ impl MetalCompute {
         resources: &MetalBindingVersion,
         groups: [u32; 3],
         push: &[u8],
+        offsets: &[u32],
     ) -> Result<()> {
         let [x, y, z] = groups;
-        self.encode_into(enc, residency, resources, None, push, |enc| {
+        self.encode_into(enc, residency, resources, None, push, offsets, |enc| {
             enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: x as usize, height: y as usize, depth: z as usize }, self.threads)
         })
     }
@@ -295,10 +338,11 @@ impl MetalCompute {
         args: &dyn ResourceImpl,
         offset: u64,
         push: &[u8],
+        offsets: &[u32],
     ) -> Result<()> {
         let r = args.as_any().downcast_ref::<MetalResource>().ok_or_else(|| Error::Value("Expected a metal Resource object".into()))?;
         let buffer = r.buffer.clone().ok_or_else(|| Error::Value("Expected a Buffer object".into()))?;
-        self.encode_into(enc, residency, resources, None, push, |enc| unsafe {
+        self.encode_into(enc, residency, resources, None, push, offsets, |enc| unsafe {
             enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(&buffer, offset as usize, self.threads)
         })
     }
@@ -378,11 +422,12 @@ impl MetalRayTracer {
         resources: &MetalBindingVersion,
         size: [u32; 3],
         push: &[u8],
+        offsets: &[u32],
     ) -> Result<()> {
         let [x, y, z] = size;
         let t = self.compute.threads;
         let groups = MTLSize { width: (x as usize).div_ceil(t.width), height: (y as usize).div_ceil(t.height), depth: (z as usize).div_ceil(t.depth) };
-        self.compute.encode_into(enc, residency, resources, Some(RayConstants::Inline([x, y, z, 0])), push, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
+        self.compute.encode_into(enc, residency, resources, Some(RayConstants::Inline([x, y, z, 0])), push, offsets, |enc| enc.dispatchThreadgroups_threadsPerThreadgroup(groups, t))
     }
 
     /// Encode rays whose size is read from `args` at `offset` (spec 2026-12-02 §4.3): the patch
@@ -400,6 +445,7 @@ impl MetalRayTracer {
         slot: &ProtocolObject<dyn MTLBuffer>,
         slot_offset: usize,
         push: &[u8],
+        offsets: &[u32],
     ) -> Result<()> {
         let t = self.compute.threads;
         let patch = self.compute.gpu.rays_patch([t.width, t.height, t.depth])?;
@@ -410,7 +456,7 @@ impl MetalRayTracer {
         }
         let one = MTLSize { width: 1, height: 1, depth: 1 };
         enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
-        self.compute.encode_into(enc, residency, resources, Some(RayConstants::Buffer(slot, slot_offset)), push, |enc| unsafe {
+        self.compute.encode_into(enc, residency, resources, Some(RayConstants::Buffer(slot, slot_offset)), push, offsets, |enc| unsafe {
             enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(slot, slot_offset + 16, t)
         })
     }

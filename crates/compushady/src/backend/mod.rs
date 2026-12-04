@@ -476,9 +476,10 @@ pub struct RenderPassImpl<'a> {
     /// A draw of the pass reaches resources the tracker cannot see (a heap or bindless slots):
     /// the core put a full barrier before the pass and treats everything as unknown after it.
     /// Backends that split their work around such operations split around the whole pass
-    /// (D3D12). Metal ignores it: a pass's encoder always waits for the device fence when it opens
-    /// (its draws are not known yet) and updates it at the end if anything in the pass touched an
-    /// untracked resource, which orders the pass against every other encoder already.
+    /// (D3D12). Metal needs no split: a pass's encoder always waits for the device fence when it
+    /// opens (its draws are not known yet) and updates it at the end if anything in the pass
+    /// touched an untracked resource, which orders the pass against every other encoder already;
+    /// its bindless draws count as touching untracked resources only while this is true.
     /// False when every heap or bindless draw of the pass has a declaration
     /// (`CommandList::heap_accesses`): the core tracks the pass like any other.
     pub untracked: bool,
@@ -1038,6 +1039,12 @@ pub const MSL_RESOURCE_HEAP_BUFFER: u32 = 30;
 /// Metal buffer index of the push constants of compute shaders that read the resource heap (as
 /// `msl_graphics::PUSH_CONSTANTS`).
 pub const MSL_HEAP_PUSH_CONSTANTS: u32 = 29;
+/// Metal buffer index of the buffer sizes SPIRV-Cross reads for `GetDimensions` of raw and
+/// structured buffers (`spvBufferSizeConstants`, its `buffer_size_buffer_index`; compute and
+/// graphics): one u32 per buffer index below it, the size in bytes of the buffer (or buffer
+/// view) bound there. Compute shaders reading it take at most this many buffers (push
+/// constants included).
+pub const MSL_BUFFER_SIZES: u32 = 28;
 
 pub mod msl_graphics {
     /// First buffer index of CBVs, SRVs and UAVs.
