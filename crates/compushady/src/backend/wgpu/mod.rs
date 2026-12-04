@@ -599,6 +599,10 @@ pub struct WgpuResource {
     info: ResourceInfo,
     /// Set on mip views: the level they show and the texture they view (kept alive).
     view_of: Option<(crate::view::ResolvedView, Arc<dyn ResourceImpl>)>,
+    /// Set on buffer views: the range they show and the buffer they view (kept alive).
+    /// `Kind::Buffer` shares the buffer's `wgpu::Buffer` (no upload: views are never mapped)
+    /// and `info` is the view's (`buffer_view_info`).
+    buffer_view: Option<(crate::view::ResolvedBufferView, Arc<dyn ResourceImpl>)>,
 }
 
 impl WgpuResource {
@@ -627,6 +631,7 @@ impl WgpuResource {
             kind: Kind::Buffer { buffer, alloc, upload },
             info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: alloc, row_pitch: 0, heap_type: desc.heap_type },
             view_of: None,
+            buffer_view: None,
         })
     }
 
@@ -736,6 +741,7 @@ impl WgpuResource {
             kind: Kind::Texture { texture, view, single, format },
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch, heap_type: HeapType::Default },
             view_of: None,
+            buffer_view: None,
         })
     }
 
@@ -760,6 +766,20 @@ impl WgpuResource {
         let (bw, bh) = t.format.resolve_plane(plane)?.1.format.block_extent();
         let size = wgpu::Extent3d { width: l.width.next_multiple_of(bw), height: l.height.next_multiple_of(bh), depth_or_array_layers: self.extent(mip).depth_or_array_layers };
         Ok((wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(l.row_pitch), rows_per_image: Some(l.blocks_high) }, size))
+    }
+
+    /// The range of its `wgpu::Buffer` a buffer binds: a buffer view's (its size rounded up to
+    /// whole words, as storage bindings need: the view offset is 256-aligned and the buffer's
+    /// allocation whole words), the whole allocation otherwise.
+    fn binding_range(&self) -> (u64, u64) {
+        let alloc = match &self.kind {
+            Kind::Buffer { alloc, .. } => *alloc,
+            Kind::Texture { .. } => 0,
+        };
+        match &self.buffer_view {
+            Some((v, _)) => (v.offset, v.size.next_multiple_of(4).min(alloc - v.offset)),
+            None => (0, alloc),
+        }
     }
 
     /// The buffer of a buffer resource.
@@ -861,7 +881,7 @@ impl ResourceImpl for WgpuResource {
     }
 
     fn is_view(&self) -> bool {
-        self.view_of.is_some()
+        self.view_of.is_some() || self.buffer_view.is_some()
     }
 
     fn can_be_target(&self) -> bool {
@@ -916,7 +936,25 @@ impl ResourceImpl for WgpuResource {
             kind: Kind::Texture { texture: texture.clone(), view, single, format },
             info: crate::view::view_info(&self.info, v, ROW_ALIGN),
             view_of: Some((v.clone(), this.clone())),
+            buffer_view: None,
         }))
+    }
+
+    fn buffer_view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedBufferView) -> Result<Arc<dyn ResourceImpl>> {
+        let (Kind::Buffer { buffer, alloc, .. }, None) = (&self.kind, &self.buffer_view) else {
+            return Err(Error::Value("buffer views are views of buffers".into()));
+        };
+        Ok(Arc::new(WgpuResource {
+            gpu: self.gpu.clone(),
+            kind: Kind::Buffer { buffer: buffer.clone(), alloc: *alloc, upload: None },
+            info: crate::view::buffer_view_info(&self.info, v),
+            view_of: None,
+            buffer_view: Some((*v, this.clone())),
+        }))
+    }
+
+    fn buffer_view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedBufferView)> {
+        self.buffer_view.as_ref().map(|(v, buffer)| (buffer, v))
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
@@ -1445,6 +1483,11 @@ struct Bindings {
     /// The current version; `bind` drops it (never changes it), the next snapshot builds a new one.
     current: Mutex<Option<Arc<WgpuBindingVersion>>>,
     push_size: u32,
+    /// The window of each dynamic constant buffer (`ComputeDescImpl::dynamic_cbv`).
+    dynamic_cbv: Vec<u32>,
+    /// The dynamic CBV slots the layout has (group 0), by binding number: the order
+    /// `set_bind_group` takes dynamic offsets in. A dynamic slot no stage reads has none.
+    dynamic_slots: Vec<u32>,
 }
 
 impl Bindings {
@@ -1456,6 +1499,15 @@ impl Bindings {
             data.resize(self.push_size as usize, 0);
             data
         })
+    }
+
+    /// The dynamic offsets of group 0 for an operation's `offsets` (one per dynamic slot of the
+    /// pipeline), into `buf`.
+    fn dynamic_offsets<'b>(&self, offsets: &[u32], buf: &'b mut [u32; crate::MAX_DYNAMIC_CBV]) -> &'b [u32] {
+        for (o, slot) in buf.iter_mut().zip(&self.dynamic_slots) {
+            *o = offsets.get(*slot as usize).copied().unwrap_or(0);
+        }
+        &buf[..self.dynamic_slots.len()]
     }
 
     /// Remap the bindings of `modules` (one per stage) to compushady's bind groups and create
@@ -1504,7 +1556,14 @@ impl Bindings {
                     adopt_storage_format(module, h, r);
                 }
                 narrow_storage_access(module, h);
-                let ty = reflect(module, &module.global_variables[h], class, resource, sampler_filtering)?;
+                let mut ty = reflect(module, &module.global_variables[h], class, resource, sampler_filtering)?;
+                // Dynamic CBVs: the window is the binding size, moved per operation.
+                if let (BindingClass::Cbv, Some(&window)) = (class, desc.dynamic_cbv.get(index as usize)) {
+                    let wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, .. } = ty else {
+                        return Err(Error::Value(format!("dynamic constant buffer {index} is not a constant buffer in the shader")));
+                    };
+                    ty = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(window as u64) };
+                }
                 module.global_variables.get_mut(h).binding = Some(naga::ResourceBinding { group: group_of(class) as u32, binding: index });
                 let group = &mut slots[group_of(class)];
                 match group.iter_mut().find(|s| s.index == index) {
@@ -1524,6 +1583,12 @@ impl Bindings {
             }
         }
 
+        let mut dynamic_slots: Vec<u32> = slots[group_of(BindingClass::Cbv)].iter().map(|s| s.index).filter(|i| (*i as usize) < desc.dynamic_cbv.len()).collect();
+        dynamic_slots.sort_unstable();
+        let max_dynamic = gpu.device.limits().max_dynamic_uniform_buffers_per_pipeline_layout;
+        if dynamic_slots.len() as u32 > max_dynamic {
+            return Err(Error::Unsupported(format!("{} dynamic constant buffers on this wgpu device (at most {max_dynamic})", dynamic_slots.len())));
+        }
         let (layouts, layout) = gpu.checked(|| {
             let layouts: Vec<wgpu::BindGroupLayout> = slots
                 .iter()
@@ -1537,7 +1602,11 @@ impl Bindings {
             let layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &refs, immediate_size: desc.push_size });
             (layouts, layout)
         })?;
-        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), current: Mutex::new(None), push_size: desc.push_size };
+        let bindings = Self { gpu, layouts, slots, resources: Mutex::new(resources), samplers: desc.samplers.to_vec(), current: Mutex::new(None),
+            push_size: desc.push_size,
+            dynamic_cbv: desc.dynamic_cbv.to_vec(),
+            dynamic_slots,
+        };
         Ok((bindings, layout))
     }
 
@@ -1578,17 +1647,21 @@ impl Bindings {
                             .ok_or_else(|| Error::Value(format!("shader expects {class:?} {} but it was not supplied", slot.index)))?;
                         let r = r.as_any().downcast_ref::<WgpuResource>().unwrap();
                         match &r.kind {
-                            // At most the binding size limits: CBVs show their first bytes (a
-                            // uniform struct cannot address more), and the core refused the
-                            // storage views whose whole elements do not fit.
+                            // A buffer view's range, or the whole buffer. At most the binding size
+                            // limits: CBVs show their first bytes (a uniform struct cannot address
+                            // more), and the core refused the storage views whose whole elements
+                            // do not fit. A dynamic CBV shows its window, moved by the
+                            // operation's offset (`set_bind_group`).
                             Kind::Buffer { buffer, .. } => {
-                                let limits = self.gpu.device.limits();
-                                let max = if class == BindingClass::Cbv { limits.max_uniform_buffer_binding_size } else { limits.max_storage_buffer_binding_size } & !3;
-                                if buffer.size() > max {
-                                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(max) })
-                                } else {
-                                    buffer.as_entire_binding()
-                                }
+                                let (offset, size) = r.binding_range();
+                                let size = match self.dynamic_cbv.get(slot.index as usize) {
+                                    Some(&window) if class == BindingClass::Cbv => window as u64,
+                                    _ => {
+                                        let limits = self.gpu.device.limits();
+                                        size.min(if class == BindingClass::Cbv { limits.max_uniform_buffer_binding_size } else { limits.max_storage_buffer_binding_size } & !3)
+                                    }
+                                };
+                                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset, size: wgpu::BufferSize::new(size) })
                             }
                             // storage bindings need a single mip level; SRVs see the whole chain
                             Kind::Texture { single, .. } if class == BindingClass::Uav => wgpu::BindingResource::TextureView(single),
@@ -1647,11 +1720,14 @@ impl WgpuCompute {
         Ok(Self { bindings, pipeline })
     }
 
-    /// Set the pipeline, the recorded bind groups and `push` on `pass`, then run `f` on it.
-    fn record(&self, pass: &mut wgpu::ComputePass<'_>, groups: &[wgpu::BindGroup], push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
+    /// Set the pipeline, the recorded bind groups (with the operation's dynamic `offsets`) and
+    /// `push` on `pass`, then run `f` on it.
+    pub(crate) fn record(&self, pass: &mut wgpu::ComputePass<'_>, groups: &[wgpu::BindGroup], offsets: &[u32], push: &[u8], f: impl FnOnce(&mut wgpu::ComputePass<'_>)) {
         pass.set_pipeline(&self.pipeline);
+        let mut buf = [0; crate::MAX_DYNAMIC_CBV];
+        let dynamic = self.bindings.dynamic_offsets(offsets, &mut buf);
         for (i, g) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, &[]);
+            pass.set_bind_group(i as u32, g, if i == group_of(BindingClass::Cbv) { dynamic } else { &[] });
         }
         if let Some(data) = self.bindings.immediates(push) {
             pass.set_immediates(0, &data);
@@ -1806,7 +1882,7 @@ impl WgpuRasterizer {
 
     /// A render pass loading the targets (layer 0), drawing with `draw` after binding the
     /// pipeline, the recorded bind groups and `push`.
-    fn record_draw(&self, enc: &mut wgpu::CommandEncoder, groups: &[wgpu::BindGroup], push: &[u8], draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
+    fn record_draw(&self, enc: &mut wgpu::CommandEncoder, groups: &[wgpu::BindGroup], offsets: &[u32], push: &[u8], draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
         let load = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store };
         let attachments: Vec<_> =
             self.rtv.iter().map(|layers| Some(wgpu::RenderPassColorAttachment { view: &layers[0], depth_slice: None, resolve_target: None, ops: load })).collect();
@@ -1816,20 +1892,23 @@ impl WgpuRasterizer {
             stencil_ops: has_stencil(&layers[0]).then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
         });
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth, ..Default::default() });
-        self.prepare(&mut pass, groups, push, None);
+        self.prepare(&mut pass, groups, offsets, push, None);
         draw(&mut pass);
     }
 
     /// Bind the pipeline (with strip topologies, the variant for the index format of the pass),
-    /// the recorded bind groups and `push` on `pass`, before a draw.
-    pub(crate) fn prepare(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[wgpu::BindGroup], push: &[u8], index: Option<wgpu::IndexFormat>) {
+    /// the recorded bind groups (with the draw's dynamic `offsets`) and `push` on `pass`, before
+    /// a draw.
+    pub(crate) fn prepare(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[wgpu::BindGroup], offsets: &[u32], push: &[u8], index: Option<wgpu::IndexFormat>) {
         let pipeline = match (&self.strip16, index) {
             (Some(p), Some(wgpu::IndexFormat::Uint16)) => p,
             _ => &self.pipeline,
         };
         pass.set_pipeline(pipeline);
+        let mut buf = [0; crate::MAX_DYNAMIC_CBV];
+        let dynamic = self.bindings.dynamic_offsets(offsets, &mut buf);
         for (i, g) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, g, &[]);
+            pass.set_bind_group(i as u32, g, if i == group_of(BindingClass::Cbv) { dynamic } else { &[] });
         }
         if let Some(data) = self.bindings.immediates(push) {
             pass.set_immediates(0, &data);
@@ -2002,6 +2081,10 @@ impl DeviceImpl for WgpuDevice {
             // Metal and in browsers it is never there.
             int64_atomics: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
             int64_atomics_shared: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
+            // Uniform bindings with dynamic offsets (`set_bind_group`).
+            dynamic_constant_buffers: true,
+            // No descriptor heaps or bindless pipelines on wgpu.
+            heap_acceleration_structures: false,
             ..Default::default()
         }
     }

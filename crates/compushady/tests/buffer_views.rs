@@ -35,6 +35,12 @@ fn view(b: &Buffer, desc: BufferViewDesc) -> Option<Buffer> {
     }
 }
 
+/// Typed buffers: where the capability says so, and on wgpu, which emulates them on storage
+/// buffers of words (`backend/wgpu/texel_buffers.rs`) without reporting `typed_buffers`.
+fn typed(device: &Device) -> bool {
+    device.capabilities().typed_buffers || device.backend() == BackendKind::Wgpu
+}
+
 /// The smallest offset past 0 a view of elements of `unit` bytes can start at on `device`.
 fn first_offset(device: &Device, unit: u64) -> u64 {
     let align = device.limits().min_buffer_view_offset_alignment;
@@ -113,7 +119,7 @@ void main(uint3 id : SV_DispatchThreadID) { b[id.x] = id.x + 7; }
 #[test]
 fn typed_view_offset() {
     for device in view_devices() {
-        if !device.capabilities().typed_buffers {
+        if !typed(&device) {
             continue;
         }
         let backend = device.backend();
@@ -196,7 +202,7 @@ fn get_dimensions_reports_view_size() {
         let c = device.create_compute(&shaders::hlsl(DIMENSIONS, "main", "cs_6_0"), ComputeDesc { srv: &[&rv, &sv], uav: &[&out], ..Default::default() }).unwrap();
         c.dispatch(1, 1, 1, &[]).unwrap();
         assert_eq!(read(&device, &out), [64, 20, 16], "{backend:?}: raw bytes, structured elements and stride");
-        if device.capabilities().typed_buffers {
+        if typed(&device) {
             let typed = sentinels(&device, 256, 0, Some(Format::R32_UINT));
             let tv = view(&typed, BufferViewDesc { offset: first_offset(&device, 4), size: 48, ..Default::default() }).unwrap();
             let out = gpu_buffer(&device, &bytes(&[0u32]), 4);
