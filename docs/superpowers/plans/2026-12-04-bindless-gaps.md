@@ -137,18 +137,60 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 
 ## Task 1: Baseline and spikes (no product code)
 
-- [ ] **1.1** Create the worktree. Record the baseline counts listed in Global Constraints on W (D3D12, Vulkan, wgpu-dx12, wgpu-vulkan), L (Vulkan) and M (Metal, wgpu-metal).
-- [ ] **1.2 Vulkan spike** (W and L), as a throwaway test in the worktree, not committed:
+- [x] **1.1** Create the worktree. Record the baseline counts listed in Global Constraints on W (D3D12, Vulkan, wgpu-dx12, wgpu-vulkan), L (Vulkan) and M (Metal, wgpu-metal).
+- [x] **1.2 Vulkan spike** (W and L), as a throwaway test in the worktree, not committed:
   - Call `vkGetDescriptorSetLayoutSupport` on a mutable binding whose list is `MUTABLE_TYPES + ACCELERATION_STRUCTURE_KHR`, with `UPDATE_AFTER_BIND_POOL`.
   - Print `descriptorBindingAccelerationStructureUpdateAfterBind`.
   - Print the min{Storage,Uniform,Texel}BufferOffsetAlignment values.
   - Expected: NVIDIA supports it. RADV supports AS in mutable lists from Mesa 23.x. Record the answer in the task log.
-- [ ] **1.3 Metal spike** (M):
+- [x] **1.3 Metal spike** (M):
   - Compile an HLSL compute shader that calls `RWByteAddressBuffer::GetDimensions` and `StructuredBuffer::GetDimensions` through SPIRV-Cross with the current options (`shaders/spirv_cross_compile.rs:131-138`), and inspect the MSL.
   - Confirm whether it reads a `spvBufferSizeConstants` buffer, which needs `buffer_size_buffer_index` to be set. If it does, Task 9 must set up a buffer-size buffer. The spec says one exists; it does not (erratum E9).
   - Also try an argument buffer entry of type `MTLResourceID` for an acceleration structure (Q4).
-- [ ] **1.4 D3D12 spike** (W): print the root signature DWORD count of the largest pipeline in `tests/bindless.rs` and `tests/heap.rs`. Each root CBV costs 2 DWORDs, so this confirms there is room for 8 (16 DWORDs) under 64.
+- [x] **1.4 D3D12 spike** (W): print the root signature DWORD count of the largest pipeline in `tests/bindless.rs` and `tests/heap.rs`. Each root CBV costs 2 DWORDs, so this confirms there is room for 8 (16 DWORDs) under 64.
 - **Gate:** the answers are recorded. If 1.2 fails on RADV, Task 8 makes `heap_acceleration_structures` per-device (it is per-device anyway).
+
+### Task 1 findings (2026-12-04, worktree at ccab654)
+
+**Baseline** (`cargo test -p compushady --no-fail-fast -- --test-threads=1`, passed/failed/ignored; every run had 0 failures):
+
+| Machine / backend | All targets | `--lib` | `heap` | `bindless` | `reusable` | `reusable_tlas` | `sync_validation` |
+|---|---|---|---|---|---|---|---|
+| W D3D12 | 641/0/7 | 318/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| W Vulkan (RTX 3070, 610.88) | 641/0/7 | 318/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| W wgpu, `WGPU_BACKEND=dx12` | 641/0/7 | 318/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| W wgpu, `WGPU_BACKEND=vulkan` | 641/0/7 | 318/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| L Vulkan (RADV, Mesa 26.0.8) | 631/0/7 | 308/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| L wgpu | 631/0/7 | 308/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| M Metal | 637/0/7 | 314/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+| M wgpu | 637/0/7 | 314/0/0 | 6/0/0 | 3/0/0 | 18/0/0 | 9/0/0 | 2/0/0 |
+
+`cargo check -p compushady --features wgpu` passes on L and M. The `--lib` count differs per OS (platform-only unit tests).
+
+**1.2 Vulkan** (throwaway ash test: a one-binding mutable layout, PARTIALLY_BOUND (+ UPDATE_AFTER_BIND), counts 4096 and 500000):
+
+| | NVIDIA RTX 3070 (W, 610.88) | RADV RX 6650 XT (L, Mesa 26.0.8) |
+|---|---|---|
+| `descriptorBindingAccelerationStructureUpdateAfterBind` | 1 | 1 |
+| `vkGetDescriptorSetLayoutSupport`, 6 base types + UAB | supported | supported |
+| ... + `ACCELERATION_STRUCTURE_KHR`, UAB pool | **supported** | **not supported** |
+| ... + `ACCELERATION_STRUCTURE_KHR`, no UAB | supported | **not supported** |
+| min Storage / Uniform / Texel BufferOffsetAlignment | 16 / 64 / 16 | 4 / 4 / 4 |
+| `maxDescriptorSetUniformBuffersDynamic` | 15 | 16 |
+
+- RADV refuses acceleration structures in a mutable type list even though it has the UAB feature. So `heap_acceleration_structures` is **false on RADV** (Mesa 26): the gate's fallback applies, and Task 8 must decide per device through `vkGetDescriptorSetLayoutSupport`. `heap_tlas.rs` skips on L, and `heap_tlas_capability_matches_backend` expects false there.
+- `min_buffer_view_offset_alignment` (Q3) would be max(16, 64, 16, 16) = 64 on NVIDIA and 16 on RADV.
+
+**1.3 Metal** (M; HLSL -> SPIR-V -> MSL with the current options, then pipelines created at run time; the Mac has no offline Metal toolchain, `xcrun metal` is missing):
+- **Slot buffers:** `GetDimensions` on `RWByteAddressBuffer` and `StructuredBuffer` reads `spvBufferSizeConstants` at `[[buffer(25)]]`, SPIRV-Cross's default `buffer_size_buffer_index`. compushady binds nothing there. **This is a bug on main today:** Metal returns `[0, 0, 16]` where Vulkan (MoltenVK) and wgpu return `[256, 20, 16]`, and with `MTL_DEBUG_LAYER=1` the validation layer aborts with "missing Buffer binding at index 25 for spvBufferSizeConstants[0]". Task 9 must set `buffer_size_buffer_index` explicitly and bind a size buffer for every slot buffer, and for every view (erratum E9 confirmed).
+- **Heap buffers:** `GetDimensions` on a buffer from `ResourceDescriptorHeap` fails in SPIRV-Cross with "OpArrayLength requires rich descriptor format". That needs the MSL option `runtime_array_rich_descriptor`, which spirv-cross-sys 0.7.4's C API does not expose (it is in `spirv_msl.hpp` only). Unless Task 9 patches the C API, `get_dimensions_reports_view_size` through the heap is Metal-skip.
+- **TLAS through the heap:** SPIRV-Cross declares the heap as `raytracing::acceleration_structure<instancing>` in the argument buffer, but it uses `spvDescriptorArray<...>` without emitting the helper template. Pipeline creation fails with "no template named 'spvDescriptorArray'", so the `MTLResourceID` entry was never reached. Q4 stands: `heap_acceleration_structures = false` on Metal.
+
+**1.4 D3D12** (root signature DWORDs printed from `build` over `tests/heap.rs`, `bindless.rs`, `reusable.rs`, `command_list.rs`):
+- The largest is 8 DWORDs (32 bytes of push constants, no tables).
+- Bindless pipelines use 2 (two tables), and heap pipelines 3 (12 bytes of push constants).
+- So 8 root CBVs (16 DWORDs) fit easily in what the tests use.
+- **Note for Task 5's budget check:** push constants can be up to 128 bytes, which is 32 DWORDs per root-constant parameter. `push_constants()` emits one parameter per stage visibility when the stages' push registers differ (VS + PS: 64 DWORDs). The check must count the real parameters, not assume one.
 
 ---
 
@@ -159,8 +201,8 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
 - `types.rs`: `pub enum HeapAccess { Read, Write, ReadWrite }`, and `pub struct HeapUse<'a> { pub resource: &'a Resource, pub access: HeapAccess }`, or a tuple slice `&[(&Resource, HeapAccess)]` to match existing style.
 
 **Changes:**
-- [ ] **2.1 `CommandList` state.** Add `declared_once: Vec<(Resource, HeapAccess)>` and `declared_sticky: Vec<(Resource, HeapAccess)>`, holding clones so the list keeps the resources alive. The existing `hold` (command_list.rs:875) keeps them alive until completion.
-- [ ] **2.2 Public methods:**
+- [x] **2.1 `CommandList` state.** Add `declared_once: Vec<(Resource, HeapAccess)>` and `declared_sticky: Vec<(Resource, HeapAccess)>`, holding clones so the list keeps the resources alive. The existing `hold` (command_list.rs:875) keeps them alive until completion.
+- [x] **2.2 Public methods:**
   - `heap_accesses(&mut self, uses: &[(&Resource, HeapAccess)]) -> Result<()>` (one-shot).
   - `set_heap_accesses(..)` replaces the sticky set.
   - `clear_heap_accesses()`.
@@ -168,24 +210,24 @@ Decided 2026-12-04: every question takes its recommended default, as written bel
     - Refuse a resource from another device.
     - Refuse a TLAS with `Write`/`ReadWrite`, using `InvalidArgument`.
     - Refuse calls inside an open render pass, matching how other state calls inside passes are handled. See `pass_draw` 1221 for the pass state. Per-draw declarations are allowed through `heap_accesses` only between draws, which is the same rule.
-- [ ] **2.3 Mapping to tracker accesses** (spec §3.1), in a new `fn declared_uses(&self, uses: &mut Uses)` called from each `*_with` before `run`:
+- [x] **2.3 Mapping to tracker accesses** (spec §3.1), in a new `fn declared_uses(&self, uses: &mut Uses)` called from each `*_with` before `run`:
   - `Read` → `ShaderRead`. A TLAS becomes `AccelRead`, through the same path as `binding_uses` (command_list.rs:767): `note_read` + `blas_uses`.
   - `Write` / `ReadWrite` → `Storage`.
   - A texture view declares only its own subresources: go through `touch` (744), which already handles `view_of`.
   - Merge into the operation's existing uses with `add_use` (498), so a resource that is both a slot binding and declared gets the merged access.
-- [ ] **2.4 Fence decision.**
+- [x] **2.4 Fence decision.**
   - In `dispatch_with` (1103) and every other `*_with` (1125-1398, including dispatch_indirect, trace_rays and the copy-free ops that take a pipeline), change `self.run(&uses, c.untracked(), op)` to `self.run(&uses, c.untracked() && !declared, op)`.
   - `declared` is true when `declared_once` or `declared_sticky` is non-empty for that operation.
   - Then clear `declared_once`.
   - An explicit empty declaration `heap_accesses(&[])` is meaningful: it says the operation touches nothing beyond its slots. Represent it as `Option<Vec<..>>`, not as an empty Vec.
   - **Render passes:** in `pass_draw` (1246), change `pass.untracked |= r.pipe.untracked()` to `pass.untracked |= r.pipe.untracked() && !declared`. Merge the declared uses into the pass uses that `flush_pass` (1551) barriers before the pass begins. Declarations made between draws of one pass are therefore hoisted to the pass start (document this).
-- [ ] **2.5 Backend hook.** Add `CommandListImpl::set_declared(&mut self, declared: bool)` with a default no-op. Call it right before the backend op inside `run`/`run_with` (907/922). D3D12 (Task 5) uses it to skip `start_segment`. `RenderPassImpl.untracked` (`backend/mod.rs:461-467`) is now already false for fully declared passes, because 2.4 changes the source value.
-- [ ] **2.6 Recordings.**
+- [x] **2.5 Backend hook.** Add `CommandListImpl::set_declared(&mut self, declared: bool)` with a default no-op. Call it right before the backend op inside `run`/`run_with` (907/922). D3D12 (Task 5) uses it to skip `start_segment`. `RenderPassImpl.untracked` (`backend/mod.rs:461-467`) is now already false for fully declared passes, because 2.4 changes the source value.
+- [x] **2.6 Recordings.**
   - Add `LoggedOp::HeapAccesses(Option<Vec<(Resource, HeapAccess)>>)`, `SetHeapAccesses(Vec<..>)` and `ClearHeapAccesses` to `oplog.rs:204-236`.
   - In `replay` (302), call the public methods.
   - `finish()` (2135) must reset the sticky and one-shot sets after logging, so a recorded list starts clean at each submission.
-- [ ] **2.7 Async queues.** No new code. When every pipeline operation of a list is declared, `list.unknown` and `leading_full` stay false, so `fixups_on` (tracker.rs:764) no longer sets `wait_all`. `DescriptorHeap::track` (`heap.rs:243`, called from `submit_parts` 387-389) still records the heap fence per queue, and that is unchanged.
-- [ ] **2.8 Docs.** Update the header doc of command_list.rs (58-64) and the doc of `barrier` (2089, "heap and bindless pipelines are already fenced automatically") to say: "unless the operation has a declaration (heap_accesses), in which case undeclared heap resources are the caller's responsibility".
+- [x] **2.7 Async queues.** No new code. When every pipeline operation of a list is declared, `list.unknown` and `leading_full` stay false, so `fixups_on` (tracker.rs:764) no longer sets `wait_all`. `DescriptorHeap::track` (`heap.rs:243`, called from `submit_parts` 387-389) still records the heap fence per queue, and that is unchanged.
+- [x] **2.8 Docs.** Update the header doc of command_list.rs (58-64) and the doc of `barrier` (2089, "heap and bindless pipelines are already fenced automatically") to say: "unless the operation has a declaration (heap_accesses), in which case undeclared heap resources are the caller's responsibility".
 
 **Tests** (fake backend, `command_list.rs` test module from 2211, using the `bindless_compute` helper at 2227):
 - `declared_bindless_dispatch_is_not_fenced`: two declared bindless dispatches, A writes a buffer and B reads it.
@@ -515,6 +557,13 @@ There is no product change unless issues appear.
 | E18 | Test plan says to enable sync validation via `VK_LAYER_ENABLES` | It is now on by default on debug devices; `COMPUSHADY_SYNC_VALIDATION=0` turns it off | tests/sync_validation.rs; tests/debug_common/mod.rs |
 | E19 | `RayTracerDesc` "derives Default" | Manual Default impl; add the field there | crates/compushady/src/raytracer.rs:42 |
 | E20 | Vulkan "dynamic CBVs in the bindless set" | Forbidden with UPDATE_AFTER_BIND_POOL (VUID ...-03001); they must stay in the slot set | vulkan/compute.rs:491-516 |
+| E21 | Plan 2.2: refuse declarations inside an open render pass | 2.4 and `declared_draws_do_not_fence_pass` need per-draw declarations inside a pass. `heap_accesses`, `set_heap_accesses` and `clear_heap_accesses` are allowed anywhere (state calls, like `set_viewport`). Declarations of draws in a pass are hoisted to the pass start | command_list.rs `pass_draw` |
+| E22 | Plan says `Error::InvalidArgument` (Tasks 2, 3, Q6) | There is no such variant. `Error::Value` is the invalid-argument error (Python `ValueError`), so Tasks 3 and 4 use it too | error.rs |
+| E23 | Q6: the one-shot declaration "is consumed by the next operation" | Implemented as spec §3.1 says: by the next *heap or bindless* operation. Operations on other pipelines (and copies, builds) ignore declarations and leave both sets in place | command_list.rs `declared_uses` |
+| E24 | 2.6: `LoggedOp::HeapAccesses(Option<Vec<..>>)`; 2.4: "declared when declared_sticky is non-empty" | A logged call is always a declaration, so the log holds a `Vec` (empty = the explicit empty declaration). The sticky set is an `Option` too: `set_heap_accesses(&[])` declares "nothing beyond the slots" for every heap operation until `clear_heap_accesses`, which clears the sticky set only | command_list.rs, oplog.rs |
+| E25 | 2.6: `finish()` must reset the sticky and one-shot sets | Nothing to reset: `finish` consumes the list, and the replay and the D3D12 second copy record into fresh lists that get the declarations from the log | command_list.rs `finish` |
+| E26 | 2.5: call `set_declared` before the backend op in `run`/`run_with` | `run_with` calls it for every operation (false for undeclared ones and for copies), before the barriers. `flush_pass` calls it with `declared && !untracked` before the pass's barriers | command_list.rs `run_with`, `flush_pass` |
+| E27 | 2.2: refuse a *TLAS* with `Write`/`ReadWrite` | Refused for any acceleration structure. A BLAS is not a public `Resource`, so in practice this is the TLAS | command_list.rs `declaration` |
 
 ---
 
