@@ -389,6 +389,13 @@ pub struct WgpuDevice {
 }
 
 impl WgpuDevice {
+    /// The features the device has: those it was created with, which after a DX12 device fell
+    /// back to FXC are the FXC adapter's (no shader model 6 features), not this adapter's. The
+    /// device is opened to answer; if it can't be, the adapter's.
+    fn features(&self) -> wgpu::Features {
+        self.gpu().map(|g| g.device.features()).unwrap_or_else(|_| self.adapter.features())
+    }
+
     fn new(adapter: wgpu::Adapter) -> Self {
         let a = adapter.get_info();
         let is_discrete = a.device_type == wgpu::DeviceType::DiscreteGpu;
@@ -1978,22 +1985,23 @@ impl DeviceImpl for WgpuDevice {
         &self.info
     }
     fn capabilities(&self) -> Capabilities {
+        let features = self.features();
         Capabilities {
-            push_constants: self.adapter.features().contains(wgpu::Features::IMMEDIATES),
+            push_constants: features.contains(wgpu::Features::IMMEDIATES),
             texture1d: true,
             rasterizer: true,
             mesh_shader: false,
-            dual_source_blending: self.adapter.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+            dual_source_blending: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             // Requested at device creation whenever the adapter has it (`wanted`).
-            shader_16bit: self.adapter.features().contains(wgpu::Features::SHADER_F16),
+            shader_16bit: features.contains(wgpu::Features::SHADER_F16),
             // Both are requested at device creation (`wanted`); browsers lack the second (Q16).
-            timestamps: self.adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             reusable_lists: true,
             // Requested whenever the adapter has it (`wanted`). wgpu-hal sets it only on devices
             // with group-shared 64-bit atomics too, so it gives both. Over DX12 it needs DXC; over
             // Metal and in browsers it is never there.
-            int64_atomics: self.adapter.features().contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
-            int64_atomics_shared: self.adapter.features().contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
+            int64_atomics: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
+            int64_atomics_shared: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
             ..Default::default()
         }
     }
@@ -2001,7 +2009,7 @@ impl DeviceImpl for WgpuDevice {
         // The limits the device is created with: those of the adapter (`required_limits`). The
         // per-stage slots are WebGPU's: an SRV is a sampled texture or a read-only storage
         // buffer, a UAV a storage texture or buffer.
-        let l = self.adapter.limits();
+        let l = self.gpu().map(|g| g.device.limits()).unwrap_or_else(|_| self.adapter.limits());
         crate::Limits {
             max_texture_2d: l.max_texture_dimension_2d,
             max_texture_array_layers: l.max_texture_array_layers,
