@@ -159,25 +159,41 @@ impl Device {
         // 2026-12-08-native-adopt D11): the body stays as recorded, and a settle tail follows it
         // on its queue under the same lock. The tail is recorded first, so that once the body
         // is submitted only the tail's submit can fail.
-        let tail = self.prepare_rest_tail(&state, &r.parts)?;
+        let mut tail = self.prepare_rest_tail(&state, &r.parts)?;
+        let with_tail = tail.is_some();
         // Until after the lock: what the submissions release drops unlocked.
         let released = crate::backend::AfterLock::begin();
-        let (fence, read, mut state) = self.submit_parts_locked(
-            state,
-            &r.parts,
-            None,
-            Some(body),
-            |_, _| {},
-            |_, fixups, full, waits| {
-                // Under the device lock: the number follows the queue order (review I-7).
-                let n = r.submits.fetch_add(1, Ordering::Relaxed);
-                // Every execution builds in the same scratch memory: a full barrier orders this
-                // execution's builds after the previous one's.
-                body.submit(fixups, full || (has_builds && n > 0), waits)
-            },
-            |fence, submission| self.lost.record(queue, kind, r.id, submission, label, r.events.clone(), fence),
-        )?;
-        let tail = tail.map(|t| self.submit_rest_tail(&mut state, &r.parts, t));
+        let (mut state, mut label, mut out) = (Some(state), Some(label), None);
+        let mut submit = || {
+            let (Some(state), Some(label)) = (state.take(), label.take()) else { return };
+            let submitted = self.submit_parts_locked(
+                state,
+                &r.parts,
+                None,
+                Some(body),
+                |_, _| {},
+                |_, fixups, full, waits| {
+                    // Under the device lock: the number follows the queue order (review I-7).
+                    let n = r.submits.fetch_add(1, Ordering::Relaxed);
+                    // Every execution builds in the same scratch memory: a full barrier orders this
+                    // execution's builds after the previous one's.
+                    body.submit(fixups, full || (has_builds && n > 0), waits)
+                },
+                |fence, submission| self.lost.record(queue, kind, r.id, submission, label, r.events.clone(), fence),
+            );
+            out = Some(submitted.map(|(fence, read, mut state)| {
+                let tail = tail.take().map(|t| self.submit_rest_tail(&mut state, &r.parts, t));
+                (fence, read, tail, state)
+            }));
+        };
+        // With a tail, the queue stays held from the body's submit to the tail's (ruling R3):
+        // the other copy sharing the device submits before or after both, never between.
+        if with_tail {
+            self.inner.hold_queue(queue, &mut submit);
+        } else {
+            submit();
+        }
+        let (fence, read, tail, state) = out.ok_or_else(|| Error::Backend("the recorded list was not submitted".into()))??;
         drop(state);
         drop(released);
         let mut keep = vec![list.inner.clone() as Keep];

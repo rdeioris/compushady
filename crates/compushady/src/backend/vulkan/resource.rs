@@ -161,6 +161,9 @@ pub struct VulkanResource {
     extended_usage: Option<vk::ImageUsageFlags>,
     /// The buffer's device address, fetched on first use (`device_address`).
     address: std::sync::OnceLock<u64>,
+    /// The buffer or image of another copy of the crate (spec 2026-12-08-native-adopt, D13):
+    /// this copy destroys only the views it made, never the buffer, image or memory.
+    pub adopted: bool,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -185,6 +188,115 @@ fn texture_error(dim: TextureDimension, msg: String) -> Error {
         TextureDimension::D2 => Error::Texture2D(msg),
         TextureDimension::D3 => Error::Texture3D(msg),
     }
+}
+
+/// The row pitch and size a texture of `desc` reports.
+fn texture_size(desc: &TextureDesc) -> (u32, u64) {
+    match desc.format.pixel_size() {
+        Some(pixel) if crate::layout::is_legacy(desc.format) => {
+            let row_pitch = desc.width * pixel;
+            let size = match desc.dimension {
+                TextureDimension::D1 => row_pitch as u64,
+                TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
+                TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
+            };
+            (row_pitch, size)
+        }
+        // Mip 0 of plane 0, one slice (Global Constraints, the size rule).
+        _ => crate::layout::mip0_layout(desc, 1),
+    }
+}
+
+/// The usage and create flags of the image of a texture of `desc`. Both copies sharing a
+/// device compute the same from the same `desc` and device features: an adopter's views
+/// declare what the exporter's image has.
+fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsageFlags, vk::ImageCreateFlags)> {
+    let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+    let features = logical.format_features(format);
+    // The usage the format's optimal-tiling features allow (depth textures: depth targets
+    // and SRVs, no storage).
+    let usage_of = |f: vk::FormatFeatureFlags| {
+        let mut usage = vk::ImageUsageFlags::empty();
+        if f.contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST) {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        }
+        if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        }
+        if f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) && !desc.format.is_depth() {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        usage
+    };
+    let mut flags = vk::ImageCreateFlags::empty();
+    if desc.format.is_planar() && !logical.view_reinterpretation {
+        return Err(Error::Unsupported(format!("{} textures on this device (no imageViewFormatReinterpretation for plane views)", desc.format.name().unwrap_or("?"))));
+    }
+    let mut usage = if desc.format.is_planar() {
+        // NV12 is sampled, written and copied through its R8 and R8G8 plane views.
+        flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        if [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM].iter().all(|f| logical.format_features(*f).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        usage
+    } else if desc.mutable_format {
+        // Views may use any format of the family, with what that format allows.
+        flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        vk_family(desc.format).into_iter().fold(vk::ImageUsageFlags::empty(), |u, f| u | usage_of(logical.format_features(f)))
+    } else {
+        usage_of(features)
+    };
+    usage |= attachment_usage(desc, features);
+    if desc.sparse {
+        flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED;
+    }
+    Ok((usage, flags))
+}
+
+/// The views `new_texture` makes of `image` (also those of an adopted texture): the default
+/// view (NV12: plane 0 as R8_UNORM; depth-stencil: DEPTH | STENCIL), mip 0 alone for textures
+/// with mipmaps (null otherwise), and the image's usage when it has EXTENDED_USAGE.
+fn texture_views(logical: &Logical, image: vk::Image, desc: &TextureDesc, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Result<(vk::ImageView, vk::ImageView, Option<vk::ImageUsageFlags>)> {
+    let d = &logical.device;
+    let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+    let err = |m: String| texture_error(desc.dimension, m);
+    let view_type = match desc.dimension {
+        TextureDimension::D1 => if desc.slices > 1 { vk::ImageViewType::TYPE_1D_ARRAY } else { vk::ImageViewType::TYPE_1D },
+        TextureDimension::D2 => if desc.slices > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D },
+        TextureDimension::D3 => vk::ImageViewType::TYPE_3D,
+    };
+    // NV12: the default view is plane 0 as R8_UNORM (never bound: the core refuses binding
+    // the whole texture). Depth-stencil: the image's own format with DEPTH | STENCIL.
+    let (view_format, view_range) = if desc.format.is_planar() {
+        (vk::Format::R8_UNORM, range(format, 0, desc.slices).aspect_mask(plane_aspect(format, crate::Plane::Y)))
+    } else {
+        (format, range(format, 0, desc.slices).level_count(desc.mips.max(1)))
+    };
+    // An EXTENDED_USAGE image's usage is its family's: each view declares what its own format allows.
+    let extended = flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE);
+    let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(logical, view_format, usage));
+    let mut view_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(view_range);
+    if extended {
+        view_info = view_info.push_next(&mut view_usage_info);
+    }
+    let view = unsafe { d.create_image_view(&view_info, None) }.map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
+    let mut level0 = vk::ImageView::null();
+    if desc.mips > 1 {
+        let mut level0_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(logical, format, usage));
+        let mut level0_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, desc.slices));
+        if extended {
+            level0_info = level0_info.push_next(&mut level0_usage_info);
+        }
+        level0 = match unsafe { d.create_image_view(&level0_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { d.destroy_image_view(view, None) };
+                return Err(err(format!("unable to create vulkan Image View: {e}")));
+            }
+        };
+    }
+    Ok((view, level0, extended.then_some(usage)))
 }
 
 impl VulkanResource {
@@ -262,6 +374,7 @@ impl VulkanResource {
             level0: vk::ImageView::null(),
             extended_usage: None,
             address: std::sync::OnceLock::new(),
+            adopted: false,
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -332,51 +445,13 @@ impl VulkanResource {
         if desc.sparse && !sparse_supported {
             return Err(Error::Value("sparse resources are not supported".into()));
         }
-        let (image_type, view_type) = match desc.dimension {
-            TextureDimension::D1 => (vk::ImageType::TYPE_1D, if desc.slices > 1 { vk::ImageViewType::TYPE_1D_ARRAY } else { vk::ImageViewType::TYPE_1D }),
-            TextureDimension::D2 => (vk::ImageType::TYPE_2D, if desc.slices > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D }),
-            TextureDimension::D3 => (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D),
+        let image_type = match desc.dimension {
+            TextureDimension::D1 => vk::ImageType::TYPE_1D,
+            TextureDimension::D2 => vk::ImageType::TYPE_2D,
+            TextureDimension::D3 => vk::ImageType::TYPE_3D,
         };
         let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
-        let features = logical.format_features(format);
-        // The usage the format's optimal-tiling features allow (depth textures: depth targets
-        // and SRVs, no storage).
-        let usage_of = |f: vk::FormatFeatureFlags| {
-            let mut usage = vk::ImageUsageFlags::empty();
-            if f.contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST) {
-                usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-            }
-            if f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-                usage |= vk::ImageUsageFlags::SAMPLED;
-            }
-            if f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) && !desc.format.is_depth() {
-                usage |= vk::ImageUsageFlags::STORAGE;
-            }
-            usage
-        };
-        let mut flags = vk::ImageCreateFlags::empty();
-        if desc.format.is_planar() && !logical.view_reinterpretation {
-            return Err(Error::Unsupported(format!("{} textures on this device (no imageViewFormatReinterpretation for plane views)", desc.format.name().unwrap_or("?"))));
-        }
-        let mut usage = if desc.format.is_planar() {
-            // NV12 is sampled, written and copied through its R8 and R8G8 plane views.
-            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
-            let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-            if [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM].iter().all(|f| logical.format_features(*f).contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
-                usage |= vk::ImageUsageFlags::STORAGE;
-            }
-            usage
-        } else if desc.mutable_format {
-            // Views may use any format of the family, with what that format allows.
-            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
-            vk_family(desc.format).into_iter().fold(vk::ImageUsageFlags::empty(), |u, f| u | usage_of(logical.format_features(f)))
-        } else {
-            usage_of(features)
-        };
-        usage |= attachment_usage(desc, features);
-        if desc.sparse {
-            flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED;
-        }
+        let (usage, flags) = texture_usage(&logical, desc)?;
         // A format (or a usage of it) the device lacks is refused here, not by the validation layers.
         let supported = !usage.is_empty()
             && unsafe { logical.instance.instance.get_physical_device_image_format_properties(logical.physical, format, image_type, vk::ImageTiling::OPTIMAL, usage, flags) }.is_ok();
@@ -398,19 +473,7 @@ impl VulkanResource {
         let err = |m: String| texture_error(desc.dimension, m);
         let image = unsafe { d.create_image(&info, None) }.map_err(|e| err(format!("unable to create vulkan Image: {e}")))?;
         let req = unsafe { d.get_image_memory_requirements(image) };
-        let (row_pitch, size) = match desc.format.pixel_size() {
-            Some(pixel) if crate::layout::is_legacy(desc.format) => {
-                let row_pitch = desc.width * pixel;
-                let size = match desc.dimension {
-                    TextureDimension::D1 => row_pitch as u64,
-                    TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
-                    TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
-                };
-                (row_pitch, size)
-            }
-            // Mip 0 of plane 0, one slice (Global Constraints, the size rule).
-            _ => crate::layout::mip0_layout(desc, 1),
-        };
+        let (row_pitch, size) = texture_size(desc);
         let mut res = Self {
             logical: logical.clone(),
             kind: Kind::Image { image, view: vk::ImageView::null(), extent, format },
@@ -426,6 +489,7 @@ impl VulkanResource {
             level0: vk::ImageView::null(),
             extended_usage: None,
             address: std::sync::OnceLock::new(),
+            adopted: false,
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -449,33 +513,98 @@ impl VulkanResource {
             res.attach_memory(req, HeapType::Default, heap, e)?;
             unsafe { d.bind_image_memory(image, res.memory, res.offset) }.map_err(|e| err(format!("unable to bind vulkan Image memory: {e}")))?;
         }
-        // NV12: the default view is plane 0 as R8_UNORM (never bound: the core refuses binding
-        // the whole texture). Depth-stencil: the image's own format with DEPTH | STENCIL.
-        let (view_format, view_range) = if desc.format.is_planar() {
-            (vk::Format::R8_UNORM, range(format, 0, desc.slices).aspect_mask(plane_aspect(format, crate::Plane::Y)))
-        } else {
-            (format, range(format, 0, desc.slices).level_count(desc.mips.max(1)))
-        };
-        // An EXTENDED_USAGE image's usage is its family's: each view declares what its own format allows.
-        let extended = flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE);
-        res.extended_usage = extended.then_some(usage);
-        let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(&logical, view_format, usage));
-        let mut view_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(view_format).subresource_range(view_range);
-        if extended {
-            view_info = view_info.push_next(&mut view_usage_info);
-        }
-        let view = unsafe { d.create_image_view(&view_info, None) }.map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
+        let (view, level0, extended_usage) = texture_views(&logical, image, desc, usage, flags)?;
         res.kind = Kind::Image { image, view, extent, format };
-        if desc.mips > 1 {
-            let mut level0_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(&logical, format, usage));
-            let mut level0_info = vk::ImageViewCreateInfo::default().image(image).view_type(view_type).format(format).subresource_range(range(format, 0, desc.slices));
-            if extended {
-                level0_info = level0_info.push_next(&mut level0_usage_info);
-            }
-            res.level0 = unsafe { d.create_image_view(&level0_info, None) }.map_err(|e| err(format!("unable to create vulkan Image View: {e}")))?;
-        }
+        res.level0 = level0;
+        res.extended_usage = extended_usage;
         // The image is still UNDEFINED: the core records `record_init` before any use.
         Ok(res)
+    }
+
+    /// A buffer of another copy of the crate (spec 2026-12-08-native-adopt §3.2): its
+    /// `VkBuffer` bound at `native.offset` in its `VkDeviceMemory`, described by `desc`. Only
+    /// Default buffers (D12: the exporter owns the mapping of host-visible memory).
+    ///
+    /// # Safety
+    /// `native` names a live buffer of `desc` on this `VkDevice`, outliving the result.
+    pub unsafe fn adopt_buffer(logical: Arc<Logical>, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Self> {
+        if desc.heap_type != HeapType::Default {
+            return Err(Error::Unsupported("adopting an Upload or Readback buffer on Vulkan (its memory is mapped by the exporter)".into()));
+        }
+        use vk::Handle;
+        let buffer = vk::Buffer::from_raw(native.handles[0]);
+        let memory = vk::DeviceMemory::from_raw(native.handles[1]);
+        if buffer == vk::Buffer::null() || memory == vk::DeviceMemory::null() {
+            return Err(Error::Value("the native buffer has a null VkBuffer or VkDeviceMemory".into()));
+        }
+        let d = &logical.device;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let mut res = Self {
+            logical: logical.clone(),
+            kind: Kind::Buffer { buffer, view: vk::BufferView::null() },
+            owned_memory: vk::DeviceMemory::null(),
+            memory,
+            mapping: None,
+            offset: native.offset,
+            info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: req.size, row_pitch: 0, heap_type: desc.heap_type },
+            tiles: TileInfo::default(),
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+            level0: vk::ImageView::null(),
+            extended_usage: None,
+            address: std::sync::OnceLock::new(),
+            adopted: true,
+        };
+        // As `new_buffer`: a typed buffer gets its texel view (none past maxTexelBufferElements).
+        let format = match desc.format {
+            Some(f) => Some(vk_format(f).ok_or_else(|| Error::Buffer("invalid pixel format".into()))?),
+            None => None,
+        };
+        let texels = desc.format.and_then(|f| f.pixel_size()).map_or(0, |p| desc.size / p as u64);
+        if let Some(format) = format.filter(|_| texels <= logical.max_texel_buffer_elements) {
+            let view = unsafe { d.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).range(vk::WHOLE_SIZE), None) }
+                .map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer View: {e}")))?;
+            res.kind = Kind::Buffer { buffer, view };
+        }
+        Ok(res)
+    }
+
+    /// A texture of another copy of the crate: its `VkImage`, in GENERAL (it rests there, D10),
+    /// with views of this copy's own made as `new_texture` makes them, from the same usage.
+    ///
+    /// # Safety
+    /// `native` names a live image of `desc` on this `VkDevice`, outliving the result.
+    pub unsafe fn adopt_texture(logical: Arc<Logical>, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Self> {
+        use vk::Handle;
+        let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let image = vk::Image::from_raw(native.handles[0]);
+        let memory = vk::DeviceMemory::from_raw(native.handles[1]);
+        if image == vk::Image::null() {
+            return Err(Error::Value("the native texture has a null VkImage".into()));
+        }
+        let (usage, flags) = texture_usage(&logical, desc)?;
+        let req = unsafe { logical.device.get_image_memory_requirements(image) };
+        let (row_pitch, size) = texture_size(desc);
+        let (view, level0, extended_usage) = texture_views(&logical, image, desc, usage, flags)?;
+        let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
+        Ok(Self {
+            logical,
+            kind: Kind::Image { image, view, extent, format },
+            owned_memory: vk::DeviceMemory::null(),
+            memory,
+            mapping: None,
+            offset: native.offset,
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: req.size, row_pitch, heap_type: HeapType::Default },
+            tiles: TileInfo::default(),
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+            level0,
+            extended_usage,
+            address: std::sync::OnceLock::new(),
+            adopted: true,
+        })
     }
 
     /// Move a new image to GENERAL, the layout images live in between operations (as in the
@@ -741,7 +870,7 @@ impl Drop for VulkanResource {
                         d.destroy_buffer_view(view, None);
                     }
                     // A buffer view shares its buffer's.
-                    if self.buffer_view.is_none() {
+                    if self.buffer_view.is_none() && !self.adopted {
                         d.destroy_buffer(buffer, None);
                     }
                 }
@@ -755,7 +884,7 @@ impl Drop for VulkanResource {
                         self.logical.forget_view(self.level0);
                         d.destroy_image_view(self.level0, None);
                     }
-                    if self.view_of.is_none() {
+                    if self.view_of.is_none() && !self.adopted {
                         d.destroy_image(image, None);
                     }
                 }
@@ -776,14 +905,14 @@ impl ResourceImpl for VulkanResource {
         match self.kind {
             Kind::Buffer { buffer, view } => {
                 // A buffer view shares its buffer's: naming it would rename the buffer.
-                if self.buffer_view.is_none() {
+                if self.buffer_view.is_none() && !self.adopted {
                     l.name(buffer, label);
                 }
                 l.name(view, label);
             }
             Kind::Image { image, view, .. } => {
                 // A view shares its texture's image: naming it would rename the texture.
-                if self.view_of.is_none() {
+                if self.view_of.is_none() && !self.adopted {
                     l.name(image, label);
                 }
                 l.name(view, label);
@@ -811,6 +940,19 @@ impl ResourceImpl for VulkanResource {
 
     fn tiles(&self) -> TileInfo {
         self.tiles
+    }
+
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        let sparse = self.info.buffer.is_some_and(|b| b.sparse) || self.info.texture.is_some_and(|t| t.sparse);
+        if self._heap.is_some() || sparse || self.is_view() {
+            return Err(Error::Unsupported("exporting a heap-placed or sparse Vulkan resource".into()));
+        }
+        use vk::Handle;
+        let handle = match &self.kind {
+            Kind::Buffer { buffer, .. } => buffer.as_raw(),
+            Kind::Image { image, .. } => image.as_raw(),
+        };
+        Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [handle, self.memory.as_raw()], offset: self.offset, state: crate::NATIVE_STATE_COMMON })
     }
 
     fn is_view(&self) -> bool {
@@ -878,6 +1020,7 @@ impl ResourceImpl for VulkanResource {
             level0: vk::ImageView::null(),
             extended_usage: self.extended_usage,
             address: std::sync::OnceLock::new(),
+            adopted: false,
         }))
     }
 
@@ -910,6 +1053,7 @@ impl ResourceImpl for VulkanResource {
             level0: vk::ImageView::null(),
             extended_usage: None,
             address: std::sync::OnceLock::new(),
+            adopted: false,
         }))
     }
 
@@ -998,7 +1142,11 @@ impl ResourceImpl for VulkanResource {
                     let binds = [vk::SparseMemoryBind::default().resource_offset(x as u64 * tile).size(tile).memory(memory).memory_offset(memory_offset)];
                     let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
                     let info = [vk::BindSparseInfo::default().buffer_binds(&buffer_binds)];
-                    d.queue_bind_sparse(main.queue, &info, fence).map_err(vkerr)?;
+                    let bound = {
+                        let _q = self.logical.queue_lock.hold();
+                        d.queue_bind_sparse(main.queue, &info, fence)
+                    };
+                    bound.map_err(vkerr)?;
                 }
                 Kind::Image { image, .. } => {
                     let binds = [vk::SparseImageMemoryBind::default()
@@ -1009,7 +1157,11 @@ impl ResourceImpl for VulkanResource {
                         .memory_offset(memory_offset)];
                     let image_binds = [vk::SparseImageMemoryBindInfo::default().image(image).binds(&binds)];
                     let info = [vk::BindSparseInfo::default().image_binds(&image_binds)];
-                    d.queue_bind_sparse(main.queue, &info, fence).map_err(vkerr)?;
+                    let bound = {
+                        let _q = self.logical.queue_lock.hold();
+                        d.queue_bind_sparse(main.queue, &info, fence)
+                    };
+                    bound.map_err(vkerr)?;
                 }
             }
             d.wait_for_fences(&[fence], true, u64::MAX).map_err(vkerr)?;

@@ -25,7 +25,7 @@ use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImp
 use crate::stamps::{MAIN, Stamp};
 use crate::types::*;
 use crate::lost::note;
-use crate::{Error, Format, Result};
+use crate::{Error, Format, QueueLock, Result};
 
 pub(crate) use resource::{VulkanHeap, VulkanResource};
 
@@ -238,8 +238,43 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
 /// # Safety
 /// `native` comes from `Device::export_native` of a live Vulkan device.
 pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
-    let _ = native;
-    Err(crate::Error::Unsupported("native device adoption on the Vulkan backend".into()))
+    use vk::Handle;
+    unsafe {
+        let lock = QueueLock::foreign(native.queue_lock)?;
+        if native.handles[..4].contains(&0) || native.handles[4] == u64::MAX {
+            return Err(Error::Value("the native Vulkan device has null handles or no main queue".into()));
+        }
+        // The exporter's loader entry point: both copies call the same driver.
+        let gipa: vk::PFN_vkGetInstanceProcAddr = std::mem::transmute(native.handles[3] as usize);
+        let entry = ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: gipa });
+        let instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(native.handles[0]));
+        let physical = vk::PhysicalDevice::from_raw(native.handles[1]);
+        // What the exporter created the device with, never re-derived here (D6).
+        let mut chosen = Chosen::from_bits(native.features);
+        chosen.video_family = QueuePlan::decode(native.handles[7]).map(|(f, _)| f).filter(|_| chosen.video);
+        chosen.video = chosen.video_family.is_some();
+        let instance = Arc::new(Instance::foreign(entry, instance, &chosen));
+        let device = ash::Device::load(instance.instance.fp_v1_0(), vk::Device::from_raw(native.handles[2]));
+        let plan = QueuePlan::from_native(&native.handles[4..7]);
+        let mut d = VulkanDevice::with_plan(instance, physical, false, chosen.video, plan);
+        d.adopted = true;
+        let logical = {
+            let _driver = crate::backend::driver_lock();
+            d.finish_logical(device, chosen, false, lock)
+        }
+        .map_err(Error::Backend)?;
+        let _ = d.logical.set(Ok(Arc::new(logical)));
+        Ok(Arc::new(d))
+    }
+}
+
+impl Instance {
+    /// The instance of a device adopted from another copy of the crate. Never destroyed here
+    /// (`Instance` has no `Drop`): the exporter owns it. Validation messages go to the
+    /// exporter's messenger, so this one reports none.
+    fn foreign(entry: ash::Entry, instance: ash::Instance, chosen: &Chosen) -> Self {
+        Instance { entry, instance, debug: false, sync_validation: false, surfaces: chosen.surfaces, debug_utils: chosen.debug_utils }
+    }
 }
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
@@ -310,7 +345,22 @@ pub(crate) struct Queue {
     scratch_pool: Mutex<crate::scratch::Pool<raytracing::ScratchChunk, u64>>,
 }
 
+thread_local! {
+    /// The queue (its address) whose mutex this thread holds across a recorded body and its
+    /// settle tail (`VulkanDevice::hold_queue`): `Queue::lock_cmd` leaves it to that hold.
+    static HELD_QUEUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Queue {
+    /// The queue's mutex (external synchronization), unless this thread already holds it for
+    /// `VulkanDevice::hold_queue`.
+    fn lock_cmd(&self) -> Option<std::sync::MutexGuard<'_, vk::CommandBuffer>> {
+        if HELD_QUEUE.get() == self as *const Queue as usize {
+            return None;
+        }
+        Some(self.cmd.lock().unwrap())
+    }
+
     /// The timeline's value (`u64::MAX` without timeline semaphores: everything is synchronous;
     /// 0 when the query fails, a lost device).
     fn completed(&self, device: &ash::Device) -> u64 {
@@ -386,6 +436,45 @@ impl QueuePlan {
     /// The main queue alone (no timeline semaphores, or no family yet).
     fn main_only(main: u32) -> Self {
         Self { queues: vec![(main, 0)], compute: MAIN, copy: MAIN }
+    }
+
+    /// A queue as `NativeDevice::handles` carries it (D5): `family | index << 32`, `u64::MAX`
+    /// for none of its own.
+    fn encode(q: Option<(u32, u32)>) -> u64 {
+        q.map_or(u64::MAX, |(f, i)| f as u64 | (i as u64) << 32)
+    }
+
+    fn decode(v: u64) -> Option<(u32, u32)> {
+        (v != u64::MAX).then_some((v as u32, (v >> 32) as u32))
+    }
+
+    /// The exported main, compute and copy queues (`encode`).
+    fn to_native(&self) -> [u64; 3] {
+        let own = |i: QueueIndex| (i != MAIN).then(|| self.queues[i]);
+        [Self::encode(Some(self.queues[MAIN])), Self::encode(own(self.compute)), Self::encode(own(self.copy))]
+    }
+
+    /// The plan of an exporter, from its `to_native`: a kind without a queue of its own
+    /// aliases main, and a copy queue that is the compute one stays it.
+    fn from_native(h: &[u64]) -> Self {
+        let mut plan = Self::main_only(Self::decode(h[0]).map_or(0, |(f, _)| f));
+        plan.queues[MAIN] = Self::decode(h[0]).unwrap_or((0, 0));
+        for (kind, v) in [(0, h[1]), (1, h[2])] {
+            let Some(q) = Self::decode(v) else { continue };
+            let index = match plan.queues.iter().position(|x| *x == q) {
+                Some(i) => i,
+                None => {
+                    plan.queues.push(q);
+                    plan.queues.len() - 1
+                }
+            };
+            if kind == 0 {
+                plan.compute = index;
+            } else {
+                plan.copy = index;
+            }
+        }
+        plan
     }
 
     /// The distinct families in use, in physical queue order.
@@ -605,6 +694,13 @@ pub(crate) struct Logical {
     /// A command list was labelled: recycled lists get their names cleared (programs that
     /// never label pay nothing).
     pub(crate) names_used: std::sync::atomic::AtomicBool,
+    /// This copy created the device and destroys it; false on a device adopted from another
+    /// copy of the crate (spec 2026-12-08-native-adopt), which owns it.
+    pub owned: bool,
+    /// Held around every queue call (spec §4.1, D2, D3): this device's own, or the exporter's.
+    pub queue_lock: QueueLock,
+    /// What the device was created with (exported as `NativeDevice::features`).
+    pub chosen: Chosen,
 }
 
 /// Marker slots of VK_AMD_buffer_marker: one per command list, round robin.
@@ -886,6 +982,83 @@ fn end_value(ticket: u32) -> u32 {
     ticket.wrapping_add(1).max(1)
 }
 
+macro_rules! chosen {
+    ($($field:ident),* $(,)?) => {
+        /// What `VulkanDevice::choose` picked for the logical device (spec 2026-12-08-native-adopt
+        /// D6): the booleans travel to adopters as `NativeDevice::features` (`bits`, in
+        /// declaration order, bit 0 first), so they never re-derive them. The rest is the
+        /// creator's only.
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        pub(crate) struct Chosen {
+            $(pub $field: bool,)*
+            /// The device extensions (creator only: `create_device`).
+            pub extensions: Vec<&'static CStr>,
+            /// Breadcrumbs: `Some(true)` VK_AMD_buffer_marker, `Some(false)` NV checkpoints
+            /// (creator only, D8).
+            pub markers: Option<bool>,
+            /// VK_EXT_device_fault (creator only, D8).
+            pub fault: bool,
+            /// The video encode family (adopters: from the exported queues).
+            pub video_family: Option<u32>,
+        }
+
+        impl Chosen {
+            pub fn bits(&self) -> u64 {
+                let mut bits = 0u64;
+                let mut i = 0;
+                $(
+                    if self.$field {
+                        bits |= 1 << i;
+                    }
+                    i += 1;
+                )*
+                let _ = i;
+                bits
+            }
+
+            pub fn from_bits(bits: u64) -> Self {
+                let mut c = Self::default();
+                let mut i = 0;
+                $(
+                    c.$field = bits & (1 << i) != 0;
+                    i += 1;
+                )*
+                let _ = i;
+                c
+            }
+        }
+    };
+}
+
+chosen!(
+    bindless,
+    timeline,
+    raytracing,
+    accel_update_after_bind,
+    rt_pipeline,
+    micromap,
+    mesh,
+    dynamic_rendering,
+    astc_hdr,
+    ycbcr,
+    view_reinterpretation,
+    shader_16bit,
+    push_constant16,
+    input_output16,
+    int64_atomics,
+    int64_atomics_shared,
+    draw_indirect_count,
+    swapchain,
+    dmabuf_import,
+    video,
+    timestamps,
+    portability,
+    queue_sparse,
+    debug_utils,
+    surfaces,
+    indexing,
+);
+
 pub struct VulkanDevice {
     instance: Arc<Instance>,
     physical: vk::PhysicalDevice,
@@ -901,10 +1074,27 @@ pub struct VulkanDevice {
     /// The queues the logical device gets (spec 2026-12-02-async-queues §6.2), known without
     /// opening it.
     plan: QueuePlan,
+    /// A device of another copy of the crate (`adopt`): its logical device is set at once.
+    adopted: bool,
 }
 
 impl VulkanDevice {
     fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool, video: bool) -> Self {
+        let i = &instance.instance;
+        let families = unsafe { i.get_physical_device_queue_family_properties(physical) };
+        let plan = match main_family(&families) {
+            Some(main) => {
+                let infos: Vec<FamilyInfo> = families.iter().map(FamilyInfo::of).collect();
+                plan_queues(&infos, main, unsafe { timeline_supported(i, physical) })
+            }
+            // `create_logical` refuses the device.
+            None => QueuePlan::main_only(0),
+        };
+        Self::with_plan(instance, physical, breadcrumbs, video, plan)
+    }
+
+    /// `new` with the queues given (an adopted device's are the exporter's).
+    fn with_plan(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool, video: bool, plan: QueuePlan) -> Self {
         let i = &instance.instance;
         let props = unsafe { i.get_physical_device_properties(physical) };
         let mem = unsafe { i.get_physical_device_memory_properties(physical) };
@@ -928,16 +1118,7 @@ impl VulkanDevice {
             is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
             is_discrete,
         };
-        let families = unsafe { i.get_physical_device_queue_family_properties(physical) };
-        let plan = match main_family(&families) {
-            Some(main) => {
-                let infos: Vec<FamilyInfo> = families.iter().map(FamilyInfo::of).collect();
-                plan_queues(&infos, main, unsafe { timeline_supported(i, physical) })
-            }
-            // `create_logical` refuses the device.
-            None => QueuePlan::main_only(0),
-        };
-        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, video, plan }
+        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, video, plan, adopted: false }
     }
 
     /// The physical queue of `kind`.
@@ -959,23 +1140,32 @@ impl VulkanDevice {
     unsafe fn create_logical(&self) -> std::result::Result<Logical, String> {
         let _driver = crate::backend::driver_lock();
         unsafe {
+            let chosen = self.choose()?;
+            let device = self.create_device(&chosen)?;
+            self.finish_logical(device, chosen, true, QueueLock::new())
+        }
+    }
+
+    /// The extensions and features the logical device gets: what the device has, the options
+    /// and the environment allow.
+    unsafe fn choose(&self) -> std::result::Result<Chosen, String> {
+        unsafe {
             let i = &self.instance.instance;
             let features = i.get_physical_device_features(self.physical);
-            let mem_props = i.get_physical_device_memory_properties(self.physical);
             let available = i.enumerate_device_extension_properties(self.physical).unwrap_or_default();
             let has = |name: &CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-            let mut extensions = Vec::new();
+            let mut extensions: Vec<&'static CStr> = Vec::new();
             let mutable = has(ash::ext::mutable_descriptor_type::NAME);
             let indexing = has(ash::ext::descriptor_indexing::NAME);
             if mutable {
-                extensions.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+                extensions.push(ash::ext::mutable_descriptor_type::NAME);
             }
             if indexing {
-                extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
+                extensions.push(ash::ext::descriptor_indexing::NAME);
             }
             let portability = has(ash::khr::portability_subset::NAME);
             if portability {
-                extensions.push(ash::khr::portability_subset::NAME.as_ptr());
+                extensions.push(ash::khr::portability_subset::NAME);
             }
             // DMA-BUF import of display buffers (KMS presentation) and what it depends on.
             let mut dmabuf_import = true;
@@ -986,7 +1176,7 @@ impl VulkanDevice {
                 ash::ext::image_drm_format_modifier::NAME,
             ] {
                 if has(name) {
-                    extensions.push(name.as_ptr());
+                    extensions.push(name);
                 } else {
                     dmabuf_import = false;
                 }
@@ -1001,22 +1191,22 @@ impl VulkanDevice {
                 ash::ext::queue_family_foreign::NAME,
             ] {
                 if has(name) {
-                    extensions.push(name.as_ptr());
+                    extensions.push(name);
                 }
             }
             let draw_indirect_count = has(ash::khr::draw_indirect_count::NAME);
             if draw_indirect_count {
-                extensions.push(ash::khr::draw_indirect_count::NAME.as_ptr());
+                extensions.push(ash::khr::draw_indirect_count::NAME);
             }
             let swapchain = self.instance.surfaces && has(ash::khr::swapchain::NAME);
             if swapchain {
-                extensions.push(ash::khr::swapchain::NAME.as_ptr());
+                extensions.push(ash::khr::swapchain::NAME);
             }
             // SPIR-V compiled with CompileOptions::debug_info for Vulkan 1.2+ uses
             // SPV_KHR_non_semantic_info. It is core in Vulkan 1.3, but the instance asks for 1.2,
             // so the extension is enabled wherever the device has it.
             if has(ash::khr::shader_non_semantic_info::NAME) {
-                extensions.push(ash::khr::shader_non_semantic_info::NAME.as_ptr());
+                extensions.push(ash::khr::shader_non_semantic_info::NAME);
             }
             let bindless = mutable && indexing;
             // Breadcrumbs (spec §6.2): VK_AMD_buffer_marker, else VK_NV_device_diagnostic_checkpoints
@@ -1025,24 +1215,23 @@ impl VulkanDevice {
             let nv_first = std::env::var("COMPUSHADY_VULKAN_NV_CHECKPOINTS").is_ok_and(|v| v == "1");
             let amd = self.breadcrumbs && has(ash::amd::buffer_marker::NAME);
             let nv = self.breadcrumbs && has(ash::nv::device_diagnostic_checkpoints::NAME);
-            let markers_ext = if amd && !(nv_first && nv) {
-                extensions.push(ash::amd::buffer_marker::NAME.as_ptr());
+            let markers = if amd && !(nv_first && nv) {
+                extensions.push(ash::amd::buffer_marker::NAME);
                 Some(true)
             } else if nv {
-                extensions.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+                extensions.push(ash::nv::device_diagnostic_checkpoints::NAME);
                 Some(false)
             } else {
                 None
             };
-            let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
             let fault = self.breadcrumbs && has(ash::ext::device_fault::NAME) && {
+                let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fault_features);
                 i.get_physical_device_features2(self.physical, &mut f2);
                 fault_features.device_fault != 0
             };
             if fault {
-                extensions.push(ash::ext::device_fault::NAME.as_ptr());
-                fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+                extensions.push(ash::ext::device_fault::NAME);
             }
 
             // Inline ray tracing: the extensions, then the features they gate.
@@ -1066,19 +1255,19 @@ impl VulkanDevice {
             };
             if raytracing {
                 for name in rt_extensions {
-                    extensions.push(name.as_ptr());
+                    extensions.push(name);
                 }
                 if has(ash::khr::buffer_device_address::NAME) {
-                    extensions.push(ash::khr::buffer_device_address::NAME.as_ptr());
+                    extensions.push(ash::khr::buffer_device_address::NAME);
                 }
                 if has(ash::khr::spirv_1_4::NAME) {
-                    extensions.push(ash::khr::spirv_1_4::NAME.as_ptr());
+                    extensions.push(ash::khr::spirv_1_4::NAME);
                 }
                 if has(ash::khr::shader_float_controls::NAME) {
-                    extensions.push(ash::khr::shader_float_controls::NAME.as_ptr());
+                    extensions.push(ash::khr::shader_float_controls::NAME);
                 }
-                if !bindless && !extensions.contains(&ash::ext::descriptor_indexing::NAME.as_ptr()) {
-                    extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
+                if !bindless && !extensions.contains(&ash::ext::descriptor_indexing::NAME) {
+                    extensions.push(ash::ext::descriptor_indexing::NAME);
                 }
             }
             let rt_pipeline = raytracing && has(ash::khr::ray_tracing_pipeline::NAME) && {
@@ -1090,15 +1279,9 @@ impl VulkanDevice {
                 // rather than half of them (spec 2026-12-02 §3.3).
                 p.ray_tracing_pipeline != 0 && p.ray_tracing_pipeline_trace_rays_indirect != 0
             };
-            let rt_handle = if rt_pipeline {
-                extensions.push(ash::khr::ray_tracing_pipeline::NAME.as_ptr());
-                let mut props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
-                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
-                i.get_physical_device_properties2(self.physical, &mut p2);
-                (props.shader_group_handle_size, props.shader_group_handle_alignment, props.shader_group_base_alignment)
-            } else {
-                (0, 0, 0)
-            };
+            if rt_pipeline {
+                extensions.push(ash::khr::ray_tracing_pipeline::NAME);
+            }
             // Opacity micromaps: they need synchronization2, an extension at Vulkan 1.2.
             let micromap = raytracing
                 && std::env::var_os("COMPUSHADY_VULKAN_NO_MICROMAP").is_none()
@@ -1110,59 +1293,29 @@ impl VulkanDevice {
                     i.get_physical_device_features2(self.physical, &mut f2);
                     m.micromap != 0
                 };
-            let micromap_levels = if micromap {
-                extensions.push(ash::ext::opacity_micromap::NAME.as_ptr());
-                if !extensions.contains(&ash::khr::synchronization2::NAME.as_ptr()) {
-                    extensions.push(ash::khr::synchronization2::NAME.as_ptr());
+            if micromap {
+                extensions.push(ash::ext::opacity_micromap::NAME);
+                if !extensions.contains(&ash::khr::synchronization2::NAME) {
+                    extensions.push(ash::khr::synchronization2::NAME);
                 }
-                let mut props = vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
-                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
-                i.get_physical_device_properties2(self.physical, &mut p2);
-                (props.max_opacity2_state_subdivision_level, props.max_opacity4_state_subdivision_level)
-            } else {
-                (0, 0)
-            };
-            let mut micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
-            let scratch_alignment = if raytracing {
-                let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
-                i.get_physical_device_properties2(self.physical, &mut p2);
-                props.min_acceleration_structure_scratch_offset_alignment as u64
-            } else {
-                0
-            };
+            }
 
             // Mesh pipelines: VK_EXT_mesh_shader with both mesh and task shaders, SPIR-V 1.4.
-            let mesh_shader = vulkan12 && has(ash::ext::mesh_shader::NAME) && {
+            let mesh = vulkan12 && has(ash::ext::mesh_shader::NAME) && {
                 let mut m = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut m);
                 i.get_physical_device_features2(self.physical, &mut f2);
                 m.mesh_shader != 0 && m.task_shader != 0
             };
-            let mesh_limits = if mesh_shader {
-                extensions.push(ash::ext::mesh_shader::NAME.as_ptr());
-                if has(ash::khr::spirv_1_4::NAME) && !extensions.contains(&ash::khr::spirv_1_4::NAME.as_ptr()) {
-                    extensions.push(ash::khr::spirv_1_4::NAME.as_ptr());
+            if mesh {
+                extensions.push(ash::ext::mesh_shader::NAME);
+                if has(ash::khr::spirv_1_4::NAME) && !extensions.contains(&ash::khr::spirv_1_4::NAME) {
+                    extensions.push(ash::khr::spirv_1_4::NAME);
                 }
-                if has(ash::khr::shader_float_controls::NAME) && !extensions.contains(&ash::khr::shader_float_controls::NAME.as_ptr()) {
-                    extensions.push(ash::khr::shader_float_controls::NAME.as_ptr());
+                if has(ash::khr::shader_float_controls::NAME) && !extensions.contains(&ash::khr::shader_float_controls::NAME) {
+                    extensions.push(ash::khr::shader_float_controls::NAME);
                 }
-                let mut m = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
-                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m);
-                i.get_physical_device_properties2(self.physical, &mut p2);
-                let per_dimension = [0, 1, 2].map(|d| m.max_task_work_group_count[d].min(m.max_mesh_work_group_count[d]));
-                Some(crate::MeshShaderLimits {
-                    max_threads_per_group: m.max_task_work_group_invocations.min(m.max_mesh_work_group_invocations),
-                    max_output_vertices: m.max_mesh_output_vertices,
-                    max_output_primitives: m.max_mesh_output_primitives,
-                    max_payload_size: m.max_task_payload_size,
-                    max_groups_per_dimension: per_dimension,
-                    max_groups_total: m.max_task_work_group_total_count.min(m.max_mesh_work_group_total_count),
-                    indirect_count: draw_indirect_count,
-                })
-            } else {
-                None
-            };
+            }
             // Render passes: VK_KHR_dynamic_rendering (its dependencies are Vulkan 1.2 core).
             let dynamic_rendering = vulkan12
                 && has(ash::khr::dynamic_rendering::NAME)
@@ -1175,7 +1328,7 @@ impl VulkanDevice {
                     r.dynamic_rendering != 0
                 };
             if dynamic_rendering {
-                extensions.push(ash::khr::dynamic_rendering::NAME.as_ptr());
+                extensions.push(ash::khr::dynamic_rendering::NAME);
             }
             let families = i.get_physical_device_queue_family_properties(self.physical);
             let family = main_family(&families).ok_or("no compute queue")?;
@@ -1192,44 +1345,152 @@ impl VulkanDevice {
             };
             if video_family.is_some() {
                 for name in video::EXTENSIONS {
-                    extensions.push(name.as_ptr());
+                    extensions.push(name);
                 }
-                if !extensions.contains(&ash::khr::synchronization2::NAME.as_ptr()) {
-                    extensions.push(ash::khr::synchronization2::NAME.as_ptr());
+                if !extensions.contains(&ash::khr::synchronization2::NAME) {
+                    extensions.push(ash::khr::synchronization2::NAME);
                 }
             }
-            let plan = &self.plan;
-            debug_assert_eq!(plan.queues[0], (family, 0));
+            debug_assert_eq!(self.plan.queues[0], (family, 0));
             let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
             // Not on portability implementations: MoltenVK's timestamps on Apple GPUs are not GPU
             // times (a ~2 ms dispatch measured 0.0016 ms, and slots written earlier in a list
             // resolved to 0). Mac users get real timestamps from the Metal backend.
             let timestamps = !portability && i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
-            // The copy queue never refuses a texture copy for granularity: the selection only
-            // puts it on a family with a (1,1,1) one (spec 2026-12-02-async-queues §6.2).
-            if plan.copy != MAIN {
-                let g = families[plan.queues[plan.copy].0 as usize].min_image_transfer_granularity;
-                assert!((g.width, g.height, g.depth) == (1, 1, 1), "the copy queue's family has a transfer granularity of {g:?}");
-            }
-            // On a transfer-only family the query reset and copy are refused (spec §6.2).
-            let copy_timestamps = timestamps && plan.copy != MAIN && {
-                let f = FamilyInfo::of(&families[plan.queues[plan.copy].0 as usize]);
-                !f.transfer_only() && families[plan.queues[plan.copy].0 as usize].timestamp_valid_bits > 0
+            // Timeline semaphores (Vulkan 1.2 core) drive asynchronous submissions.
+            let timeline = timeline_supported(i, self.physical);
+            // ASTC HDR (spec §5.2). The instance asks for Vulkan 1.2, so the 1.3 core feature
+            // (VkPhysicalDeviceVulkan13Features) cannot be chained: only the extension enables it.
+            let astc_hdr = has(ash::ext::texture_compression_astc_hdr::NAME) && {
+                let mut a = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                a.texture_compression_astc_hdr != 0
             };
+            if astc_hdr {
+                extensions.push(ash::ext::texture_compression_astc_hdr::NAME);
+            }
+            // Sampler Y′CbCr conversion (Vulkan 1.1 core): NV12 images need it.
+            let vulkan11 = vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 1;
+            let ycbcr = vulkan11 && {
+                let mut y = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut y);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                y.sampler_ycbcr_conversion != 0
+            };
+            // Portability devices (MoltenVK): views with other components or bit sizes than their
+            // image (NV12's R8 and R8G8 plane views) need imageViewFormatReinterpretation, enabled
+            // when the device has it. Without the extension there is no such restriction.
+            let view_reinterpretation = !portability || {
+                let mut p = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut p);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                p.image_view_format_reinterpretation != 0
+            };
+            // 16-bit shader types: shaderInt16 (core), shaderFloat16 (VK_KHR_shader_float16_int8,
+            // core in 1.2), storageBuffer16BitAccess and uniformAndStorageBuffer16BitAccess
+            // (VK_KHR_16bit_storage, core in 1.1). DXC's default SPIR-V puts storage buffers in the
+            // Uniform storage class (BufferBlock), which needs the uniform one too. The float16
+            // struct may only be chained where 1.2 or the extension provides it.
+            let float16_available = vulkan12 || has(ash::khr::shader_float16_int8::NAME);
+            let storage16_available = vulkan11 || has(ash::khr::_16bit_storage::NAME);
+            // 16-bit push constants and stage inputs/outputs are optional on top (NVIDIA often
+            // lacks storageInputOutput16): enabled when present, checked per pipeline.
+            let (shader_16bit, push_constant16, input_output16) = if features.shader_int16 != 0 && float16_available && storage16_available {
+                let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+                let mut s16 = vk::PhysicalDevice16BitStorageFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f16).push_next(&mut s16);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                let on = f16.shader_float16 != 0 && s16.storage_buffer16_bit_access != 0 && s16.uniform_and_storage_buffer16_bit_access != 0;
+                (on, on && s16.storage_push_constant16 != 0, on && s16.storage_input_output16 != 0)
+            } else {
+                (false, false, false)
+            };
+            if shader_16bit {
+                let mut needed = Vec::new();
+                if !vulkan12 {
+                    needed.push(ash::khr::shader_float16_int8::NAME);
+                }
+                if !vulkan11 {
+                    needed.extend([ash::khr::_16bit_storage::NAME, ash::khr::storage_buffer_storage_class::NAME]);
+                }
+                for name in needed {
+                    if has(name) && !extensions.contains(&name) {
+                        extensions.push(name);
+                    }
+                }
+            }
+            // 64-bit atomics: shaderInt64 (core, already enabled with the base features) and
+            // VkPhysicalDeviceShaderAtomicInt64Features (core in 1.2, VK_KHR_shader_atomic_int64
+            // before), chained with exactly the supported bits. Never on portability devices:
+            // MoltenVK translates through SPIRV-Cross, which can't translate 64-bit atomics.
+            let atomic_int64_available = vulkan12 || has(ash::khr::shader_atomic_int64::NAME);
+            let (int64_atomics, int64_atomics_shared) = if !portability && features.shader_int64 != 0 && atomic_int64_available {
+                let mut a = vk::PhysicalDeviceShaderAtomicInt64Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                let buffer = a.shader_buffer_int64_atomics != 0;
+                (buffer, buffer && a.shader_shared_int64_atomics != 0)
+            } else {
+                (false, false)
+            };
+            if int64_atomics && !vulkan12 && !extensions.contains(&ash::khr::shader_atomic_int64::NAME) {
+                extensions.push(ash::khr::shader_atomic_int64::NAME);
+            }
+            Ok(Chosen {
+                bindless,
+                indexing,
+                timeline,
+                raytracing,
+                accel_update_after_bind,
+                rt_pipeline,
+                micromap,
+                mesh,
+                dynamic_rendering,
+                astc_hdr,
+                ycbcr,
+                view_reinterpretation,
+                shader_16bit,
+                push_constant16,
+                input_output16,
+                int64_atomics,
+                int64_atomics_shared,
+                draw_indirect_count,
+                swapchain,
+                dmabuf_import,
+                video: video_family.is_some(),
+                timestamps,
+                portability,
+                queue_sparse,
+                debug_utils: self.instance.debug_utils,
+                surfaces: self.instance.surfaces,
+                extensions,
+                markers,
+                fault,
+                video_family,
+            })
+        }
+    }
 
+    /// The logical device of `c`: its extensions, its features chained, the plan's queues.
+    unsafe fn create_device(&self, c: &Chosen) -> std::result::Result<ash::Device, String> {
+        unsafe {
+            let i = &self.instance.instance;
+            let features = i.get_physical_device_features(self.physical);
+            let plan = &self.plan;
             // One create info per family, with as many queues as the plan takes from it.
             let in_use = plan.families();
             let counts: Vec<u32> = in_use.iter().map(|f| plan.queues.iter().filter(|q| q.0 == *f).count() as u32).collect();
             let priorities = vec![1.0f32; counts.iter().copied().max().unwrap_or(1) as usize];
             let mut queues: Vec<vk::DeviceQueueCreateInfo> =
                 in_use.iter().zip(&counts).map(|(f, n)| vk::DeviceQueueCreateInfo::default().queue_family_index(*f).queue_priorities(&priorities[..*n as usize])).collect();
-            if let Some(f) = video_family {
+            if let Some(f) = c.video_family {
                 queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
             }
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
             // Non-uniform indexing (NonUniformResourceIndex): bindless shaders declare it, and
             // without the features enabled drivers may read the wrong descriptor (RADV does).
-            let non_uniform = if indexing {
+            let non_uniform = if c.indexing {
                 let mut q = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
                 i.get_physical_device_features2(self.physical, &mut f2);
@@ -1259,158 +1520,109 @@ impl VulkanDevice {
                 .descriptor_binding_storage_buffer_update_after_bind(true)
                 .descriptor_binding_uniform_texel_buffer_update_after_bind(true)
                 .descriptor_binding_storage_texel_buffer_update_after_bind(true);
-            // Timeline semaphores (Vulkan 1.2 core) drive asynchronous submissions.
-            let api = i.get_physical_device_properties(self.physical).api_version;
-            let timeline = timeline_supported(i, self.physical);
             let mut timeline_features = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
             let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
                 .acceleration_structure(true)
-                .descriptor_binding_acceleration_structure_update_after_bind(accel_update_after_bind);
+                .descriptor_binding_acceleration_structure_update_after_bind(c.accel_update_after_bind);
             let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut address_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
             let mut rt_pipeline_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true).ray_tracing_pipeline_trace_rays_indirect(true);
+            let mut micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
             let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true).task_shader(true);
             let mut rendering_features = vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
-            // ASTC HDR (spec §5.2). The instance asks for Vulkan 1.2, so the 1.3 core feature
-            // (VkPhysicalDeviceVulkan13Features) cannot be chained: only the extension enables it.
-            let astc_hdr = has(ash::ext::texture_compression_astc_hdr::NAME) && {
-                let mut a = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
-                i.get_physical_device_features2(self.physical, &mut f2);
-                a.texture_compression_astc_hdr != 0
-            };
-            if astc_hdr {
-                extensions.push(ash::ext::texture_compression_astc_hdr::NAME.as_ptr());
-            }
             let mut astc_hdr_features = vk::PhysicalDeviceTextureCompressionASTCHDRFeaturesEXT::default().texture_compression_astc_hdr(true);
-            // Sampler Y′CbCr conversion (Vulkan 1.1 core): NV12 images need it.
-            let vulkan11 = vk::api_version_major(api) > 1 || vk::api_version_minor(api) >= 1;
-            let ycbcr = vulkan11 && {
-                let mut y = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut y);
-                i.get_physical_device_features2(self.physical, &mut f2);
-                y.sampler_ycbcr_conversion != 0
-            };
             let mut ycbcr_features = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
-            // Portability devices (MoltenVK): views with other components or bit sizes than their
-            // image (NV12's R8 and R8G8 plane views) need imageViewFormatReinterpretation, enabled
-            // when the device has it. Without the extension there is no such restriction.
-            let view_reinterpretation = !portability || {
-                let mut p = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut p);
-                i.get_physical_device_features2(self.physical, &mut f2);
-                p.image_view_format_reinterpretation != 0
-            };
             let mut portability_features = vk::PhysicalDevicePortabilitySubsetFeaturesKHR::default().image_view_format_reinterpretation(true);
-            // 16-bit shader types: shaderInt16 (core), shaderFloat16 (VK_KHR_shader_float16_int8,
-            // core in 1.2), storageBuffer16BitAccess and uniformAndStorageBuffer16BitAccess
-            // (VK_KHR_16bit_storage, core in 1.1). DXC's default SPIR-V puts storage buffers in the
-            // Uniform storage class (BufferBlock), which needs the uniform one too. The float16
-            // struct may only be chained where 1.2 or the extension provides it.
-            let float16_available = vulkan12 || has(ash::khr::shader_float16_int8::NAME);
-            let storage16_available = vulkan11 || has(ash::khr::_16bit_storage::NAME);
-            // 16-bit push constants and stage inputs/outputs are optional on top (NVIDIA often
-            // lacks storageInputOutput16): enabled when present, checked per pipeline.
-            let (shader_16bit, push_constant16, input_output16) = if features.shader_int16 != 0 && float16_available && storage16_available {
-                let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
-                let mut s16 = vk::PhysicalDevice16BitStorageFeatures::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f16).push_next(&mut s16);
-                i.get_physical_device_features2(self.physical, &mut f2);
-                let on = f16.shader_float16 != 0 && s16.storage_buffer16_bit_access != 0 && s16.uniform_and_storage_buffer16_bit_access != 0;
-                (on, on && s16.storage_push_constant16 != 0, on && s16.storage_input_output16 != 0)
-            } else {
-                (false, false, false)
-            };
-            if shader_16bit {
-                let mut needed = Vec::new();
-                if !vulkan12 {
-                    needed.push(ash::khr::shader_float16_int8::NAME);
-                }
-                if !vulkan11 {
-                    needed.extend([ash::khr::_16bit_storage::NAME, ash::khr::storage_buffer_storage_class::NAME]);
-                }
-                for name in needed {
-                    if has(name) && !extensions.contains(&name.as_ptr()) {
-                        extensions.push(name.as_ptr());
-                    }
-                }
-            }
             let mut float16_features = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
             let mut storage16_features = vk::PhysicalDevice16BitStorageFeatures::default()
                 .storage_buffer16_bit_access(true)
                 .uniform_and_storage_buffer16_bit_access(true)
-                .storage_push_constant16(push_constant16)
-                .storage_input_output16(input_output16);
-            // 64-bit atomics: shaderInt64 (core, already enabled with the base features) and
-            // VkPhysicalDeviceShaderAtomicInt64Features (core in 1.2, VK_KHR_shader_atomic_int64
-            // before), chained with exactly the supported bits. Never on portability devices:
-            // MoltenVK translates through SPIRV-Cross, which can't translate 64-bit atomics.
-            let atomic_int64_available = vulkan12 || has(ash::khr::shader_atomic_int64::NAME);
-            let (int64_atomics, int64_atomics_shared) = if !portability && features.shader_int64 != 0 && atomic_int64_available {
-                let mut a = vk::PhysicalDeviceShaderAtomicInt64Features::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a);
-                i.get_physical_device_features2(self.physical, &mut f2);
-                let buffer = a.shader_buffer_int64_atomics != 0;
-                (buffer, buffer && a.shader_shared_int64_atomics != 0)
-            } else {
-                (false, false)
-            };
-            if int64_atomics && !vulkan12 && !extensions.contains(&ash::khr::shader_atomic_int64::NAME.as_ptr()) {
-                extensions.push(ash::khr::shader_atomic_int64::NAME.as_ptr());
-            }
+                .storage_push_constant16(c.push_constant16)
+                .storage_input_output16(c.input_output16);
+            let mut fault_features = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
             let mut atomic_int64_features = vk::PhysicalDeviceShaderAtomicInt64Features::default()
-                .shader_buffer_int64_atomics(int64_atomics)
-                .shader_shared_int64_atomics(int64_atomics_shared);
-            let device_limits = i.get_physical_device_properties(self.physical).limits;
-            let max_anisotropy = device_limits.max_sampler_anisotropy;
+                .shader_buffer_int64_atomics(c.int64_atomics)
+                .shader_shared_int64_atomics(c.int64_atomics_shared);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
-            if bindless {
+            if c.bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
             }
-            if timeline {
+            if c.timeline {
                 features2 = features2.push_next(&mut timeline_features);
             }
-            if raytracing {
+            if c.raytracing {
                 features2 = features2.push_next(&mut accel_features).push_next(&mut ray_query_features).push_next(&mut address_features);
             }
-            if rt_pipeline {
+            if c.rt_pipeline {
                 features2 = features2.push_next(&mut rt_pipeline_features);
             }
-            if micromap {
+            if c.micromap {
                 features2 = features2.push_next(&mut micromap_features);
             }
-            if mesh_limits.is_some() {
+            if c.mesh {
                 features2 = features2.push_next(&mut mesh_features);
             }
-            if dynamic_rendering {
+            if c.dynamic_rendering {
                 features2 = features2.push_next(&mut rendering_features);
             }
-            if astc_hdr {
+            if c.astc_hdr {
                 features2 = features2.push_next(&mut astc_hdr_features);
             }
-            if ycbcr {
+            if c.ycbcr {
                 features2 = features2.push_next(&mut ycbcr_features);
             }
-            let reinterpretation_on = portability && view_reinterpretation;
+            let reinterpretation_on = c.portability && c.view_reinterpretation;
             if reinterpretation_on {
                 features2 = features2.push_next(&mut portability_features);
             }
-            if shader_16bit {
+            if c.shader_16bit {
                 features2 = features2.push_next(&mut float16_features).push_next(&mut storage16_features);
             }
-            if fault {
+            if c.fault {
                 features2 = features2.push_next(&mut fault_features);
             }
-            if int64_atomics {
+            if c.int64_atomics {
                 features2 = features2.push_next(&mut atomic_int64_features);
             }
+            let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if bindless || timeline || raytracing || mesh_limits.is_some() || dynamic_rendering || astc_hdr || ycbcr || reinterpretation_on || shader_16bit || fault || int64_atomics {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
             }
-            let device = i.create_device(self.physical, &info, None).map_err(|e| format!("Unable to create vulkan device: {e}"))?;
+            i.create_device(self.physical, &info, None).map_err(|e| format!("Unable to create vulkan device: {e}"))
+        }
+    }
+
+    /// The `Logical` over `device`, created with `chosen` and this device's plan: its queues
+    /// with their pools, fences and timelines, the extension loaders, the limits. `owned`: this
+    /// copy created `device` (it destroys it, and only it has breadcrumbs, D8); else `device`
+    /// was adopted from another copy, whose queue lock `lock` is.
+    unsafe fn finish_logical(&self, device: ash::Device, chosen: Chosen, owned: bool, lock: QueueLock) -> std::result::Result<Logical, String> {
+        unsafe {
+            let i = &self.instance.instance;
+            let features = i.get_physical_device_features(self.physical);
+            let mem_props = i.get_physical_device_memory_properties(self.physical);
+            let families = i.get_physical_device_queue_family_properties(self.physical);
+            let plan = &self.plan;
+            let timestamps = chosen.timestamps;
+            // The copy queue never refuses a texture copy for granularity: the selection only
+            // puts it on a family with a (1,1,1) one (spec 2026-12-02-async-queues §6.2).
+            if plan.copy != MAIN {
+                let g = families[plan.queues[plan.copy].0 as usize].min_image_transfer_granularity;
+                assert!((g.width, g.height, g.depth) == (1, 1, 1), "the copy queue's family has a transfer granularity of {g:?}");
+            }
+            // On a transfer-only family the query reset and copy are refused (spec §6.2).
+            let copy_timestamps = timestamps && plan.copy != MAIN && {
+                let f = FamilyInfo::of(&families[plan.queues[plan.copy].0 as usize]);
+                !f.transfer_only() && families[plan.queues[plan.copy].0 as usize].timestamp_valid_bits > 0
+            };
+            let destroy_device = |device: &ash::Device| {
+                if owned {
+                    device.destroy_device(None);
+                }
+            };
             let mut made: Vec<Queue> = Vec::with_capacity(plan.queues.len());
             for &(f, index) in &plan.queues {
                 let made_queue = (|| -> std::result::Result<Queue, String> {
@@ -1434,7 +1646,7 @@ impl VulkanDevice {
                     };
                     // The main queue tolerates a failed timeline semaphore (synchronous
                     // submissions); an extra queue exists only with one.
-                    let timeline = if timeline {
+                    let timeline = if chosen.timeline {
                         let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
                         match device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) {
                             Ok(s) => Some(s),
@@ -1463,7 +1675,7 @@ impl VulkanDevice {
                             }
                             device.destroy_command_pool(q.pool, None);
                         }
-                        device.destroy_device(None);
+                        destroy_device(&device);
                         return Err(e);
                     }
                 }
@@ -1477,27 +1689,71 @@ impl VulkanDevice {
                     }
                     device.destroy_command_pool(q.pool, None);
                 }
-                device.destroy_device(None);
+                destroy_device(&device);
                 return Err("unable to create a vulkan timeline semaphore".into());
             }
+            let in_use = plan.families();
             let concurrent = if in_use.len() > 1 { in_use.clone() } else { Vec::new() };
-            let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
-            let mutable_types = if bindless { mutable_types(&device, accel_update_after_bind) } else { BASE_MUTABLE_TYPES.to_vec() };
-            let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
-            let micromap = micromap.then(|| (ash::ext::opacity_micromap::Device::new(i, &device), micromap_levels.0, micromap_levels.1));
-            let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
+            let rt_handle = if chosen.rt_pipeline {
+                let mut props = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                (props.shader_group_handle_size, props.shader_group_handle_alignment, props.shader_group_base_alignment)
+            } else {
+                (0, 0, 0)
+            };
+            let micromap_levels = if chosen.micromap {
+                let mut props = vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                (props.max_opacity2_state_subdivision_level, props.max_opacity4_state_subdivision_level)
+            } else {
+                (0, 0)
+            };
+            let scratch_alignment = if chosen.raytracing {
+                let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                props.min_acceleration_structure_scratch_offset_alignment as u64
+            } else {
+                0
+            };
+            let mesh_limits = if chosen.mesh {
+                let mut m = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                let per_dimension = [0, 1, 2].map(|d| m.max_task_work_group_count[d].min(m.max_mesh_work_group_count[d]));
+                Some(crate::MeshShaderLimits {
+                    max_threads_per_group: m.max_task_work_group_invocations.min(m.max_mesh_work_group_invocations),
+                    max_output_vertices: m.max_mesh_output_vertices,
+                    max_output_primitives: m.max_mesh_output_primitives,
+                    max_payload_size: m.max_task_payload_size,
+                    max_groups_per_dimension: per_dimension,
+                    max_groups_total: m.max_task_work_group_total_count.min(m.max_mesh_work_group_total_count),
+                    indirect_count: chosen.draw_indirect_count,
+                })
+            } else {
+                None
+            };
+            let device_limits = i.get_physical_device_properties(self.physical).limits;
+            let accel = chosen.raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
+            let mutable_types = if chosen.bindless { mutable_types(&device, chosen.accel_update_after_bind) } else { BASE_MUTABLE_TYPES.to_vec() };
+            let rt_pipeline = chosen.rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
+            let micromap = chosen.micromap.then(|| (ash::ext::opacity_micromap::Device::new(i, &device), micromap_levels.0, micromap_levels.1));
+            let draw_indirect_count = chosen.draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
-            let dynamic_rendering = dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
+            let dynamic_rendering = chosen.dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
             let debug_utils = self.instance.debug_utils.then(|| ash::ext::debug_utils::Device::new(i, &device));
-            let fault = fault.then(|| ash::ext::device_fault::Device::new(i, &device));
-            let markers = match markers_ext {
+            // Breadcrumbs are the creator's (D8): an adopted device has none.
+            let fault = (owned && chosen.fault).then(|| ash::ext::device_fault::Device::new(i, &device));
+            let markers = match chosen.markers.filter(|_| owned) {
                 // Buffers always have a HOST_VISIBLE | HOST_COHERENT memory type (the spec's
                 // memoryTypeBits guarantee): only a failed allocation or mapping leaves no markers.
                 Some(true) => Markers::amd(i, &device, &mem_props, &concurrent),
                 Some(false) => Some(Markers::Nv { loader: ash::nv::device_diagnostic_checkpoints::Device::new(i, &device) }),
                 None => None,
             };
-            let video = video_family.map(|f| video::VideoQueue {
+            let video = chosen.video_family.filter(|_| chosen.video).map(|f| video::VideoQueue {
                 queue: device.get_device_queue(f, 0),
                 family: f,
                 lock: Mutex::new(()),
@@ -1513,22 +1769,22 @@ impl VulkanDevice {
                 queues: made,
                 concurrent,
                 copy_timestamps,
-                queue_sparse,
+                queue_sparse: chosen.queue_sparse,
                 mem_props,
                 features,
-                astc_hdr,
-                ycbcr,
-                view_reinterpretation,
-                max_anisotropy,
+                astc_hdr: chosen.astc_hdr,
+                ycbcr: chosen.ycbcr,
+                view_reinterpretation: chosen.view_reinterpretation,
+                max_anisotropy: device_limits.max_sampler_anisotropy,
                 max_storage_buffer_range: device_limits.max_storage_buffer_range as u64,
                 max_uniform_buffer_range: device_limits.max_uniform_buffer_range as u64,
                 max_texel_buffer_elements: device_limits.max_texel_buffer_elements as u64,
-                bindless,
+                bindless: chosen.bindless,
                 mutable_types,
                 max_dynamic_uniform_buffers: device_limits.max_descriptor_set_uniform_buffers_dynamic,
-                swapchain,
-                dmabuf_import,
-                raytracing,
+                swapchain: chosen.swapchain,
+                dmabuf_import: chosen.dmabuf_import,
+                raytracing: chosen.raytracing,
                 accel,
                 rt_pipeline,
                 rt_handle,
@@ -1537,13 +1793,13 @@ impl VulkanDevice {
                 scratch_alignment,
                 mesh,
                 dynamic_rendering,
-                shader_16bit,
+                shader_16bit: chosen.shader_16bit,
                 timestamps,
-                portability,
-                int64_atomics,
-                int64_atomics_shared,
-                push_constant16,
-                input_output16,
+                portability: chosen.portability,
+                int64_atomics: chosen.int64_atomics,
+                int64_atomics_shared: chosen.int64_atomics_shared,
+                push_constant16: chosen.push_constant16,
+                input_output16: chosen.input_output16,
                 name: self.info.name.clone(),
                 nvidia: self.info.vendor_id == 0x10de,
                 render_passes: Mutex::new(HashMap::new()),
@@ -1553,6 +1809,9 @@ impl VulkanDevice {
                 fault,
                 name_lock: Mutex::new(()),
                 names_used: std::sync::atomic::AtomicBool::new(false),
+                owned,
+                queue_lock: lock,
+                chosen,
             })
         }
     }
@@ -1646,7 +1905,11 @@ impl Logical {
             Self::record(d, *cmd, f)?;
             let cmds = [*cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            d.queue_submit(main.queue, &submit, main.fence).map_err(submit_err)?;
+            let submitted = {
+                let _q = self.queue_lock.hold();
+                d.queue_submit(main.queue, &submit, main.fence)
+            };
+            submitted.map_err(submit_err)?;
             d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;
             d.reset_fences(&[main.fence]).map_err(vkerr)?;
         }
@@ -1871,12 +2134,16 @@ impl Logical {
         }
         let cmds: Vec<vk::CommandBuffer> = if with_prefix { vec![list.prefix, list.cmd] } else { vec![list.cmd] };
         // The queue's mutex guards it.
-        let _queue = queue.cmd.lock().unwrap();
+        let _queue = queue.lock_cmd();
         let mut inflight = queue.inflight.lock().unwrap();
         let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            let submitted = {
+                let _q = self.queue_lock.hold();
+                unsafe { d.queue_submit(queue.queue, &submit, queue.fence) }
+            };
             let r = unsafe {
-                d.queue_submit(queue.queue, &submit, queue.fence)
+                submitted
                     .map_err(submit_err)
                     .and_then(|_| d.wait_for_fences(&[queue.fence], true, u64::MAX).map_err(vkerr))
                     .and_then(|_| d.reset_fences(&[queue.fence]).map_err(vkerr))
@@ -1916,7 +2183,7 @@ impl Logical {
         let d = &self.device;
         let queue = self.queue(q);
         // The queue's mutex guards it and its command pool.
-        let _queue = queue.cmd.lock().unwrap();
+        let _queue = queue.lock_cmd();
         let mut inflight = queue.inflight.lock().unwrap();
         let prefix_cmd = match prefix {
             Some(prefix) => {
@@ -1951,8 +2218,12 @@ impl Logical {
         let cmds: Vec<vk::CommandBuffer> = prefix_cmd.into_iter().chain([body]).collect();
         let Some(timeline) = queue.timeline else {
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            let submitted = {
+                let _q = self.queue_lock.hold();
+                unsafe { d.queue_submit(queue.queue, &submit, queue.fence) }
+            };
             let r = unsafe {
-                d.queue_submit(queue.queue, &submit, queue.fence)
+                submitted
                     .map_err(submit_err)
                     .and_then(|_| d.wait_for_fences(&[queue.fence], true, u64::MAX).map_err(vkerr))
                     .and_then(|_| d.reset_fences(&[queue.fence]).map_err(vkerr))
@@ -1998,7 +2269,11 @@ impl Logical {
         let Some(timeline) = main.timeline else {
             let info = [vk::BindSparseInfo::default().buffer_binds(buffer_binds).image_binds(image_binds)];
             unsafe {
-                d.queue_bind_sparse(main.queue, &info, main.fence).map_err(vkerr)?;
+                let bound = {
+                    let _q = self.queue_lock.hold();
+                    d.queue_bind_sparse(main.queue, &info, main.fence)
+                };
+                bound.map_err(vkerr)?;
                 d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;
                 d.reset_fences(&[main.fence]).map_err(vkerr)?;
             }
@@ -2016,7 +2291,11 @@ impl Logical {
             .image_binds(image_binds)
             .signal_semaphores(&semaphores)
             .push_next(&mut timeline_info)];
-        unsafe { d.queue_bind_sparse(main.queue, &info, vk::Fence::null()) }.map_err(|e| Error::Backend(format!("unable to bind sparse memory: {e}")))?;
+        let bound = {
+            let _q = self.queue_lock.hold();
+            unsafe { d.queue_bind_sparse(main.queue, &info, vk::Fence::null()) }
+        };
+        bound.map_err(|e| Error::Backend(format!("unable to bind sparse memory: {e}")))?;
         inflight.value = value;
         inflight.sparse_wait = Some(value);
         Ok(value)
@@ -2085,6 +2364,7 @@ impl Logical {
     /// KMS, which only the main queue uses).
     pub fn wait_idle(&self) {
         let _queue = self.main().cmd.lock().unwrap();
+        let _q = self.queue_lock.hold();
         unsafe {
             let _ = self.device.queue_wait_idle(self.main().queue);
         }
@@ -2097,6 +2377,7 @@ impl Logical {
     pub fn wait_idle_all(&self) {
         for q in &self.queues {
             let _queue = q.cmd.lock().unwrap();
+            let _q = self.queue_lock.hold();
             unsafe {
                 let _ = self.device.queue_wait_idle(q.queue);
             }
@@ -2144,6 +2425,7 @@ impl Logical {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .push_next(&mut timeline_info)];
+        let _q = self.queue_lock.hold();
         unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }
     }
 
@@ -2329,7 +2611,23 @@ impl Drop for Logical {
     fn drop(&mut self) {
         let _driver = crate::backend::driver_lock();
         unsafe {
-            let _ = self.device.device_wait_idle();
+            if self.owned {
+                // Adopters are gone (D15): every queue is this copy's to wait on.
+                let _ = self.device.device_wait_idle();
+            } else {
+                // Another copy's device (spec 2026-12-08-native-adopt): only this copy's own
+                // submissions, through its timelines. vkDeviceWaitIdle would wait for the other
+                // copy's work too, and needs every queue externally synchronized. Without
+                // timelines every submission already waited.
+                for q in &self.queues {
+                    let value = q.inflight.lock().unwrap_or_else(|e| e.into_inner()).value;
+                    if let Some(t) = q.timeline.filter(|_| value > 0) {
+                        let semaphores = [t];
+                        let values = [value];
+                        let _ = self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), u64::MAX);
+                    }
+                }
+            }
             for q in &mut self.queues {
                 let inflight = std::mem::take(&mut *q.inflight.lock().unwrap());
                 for (_, h) in inflight.graveyard {
@@ -2362,7 +2660,9 @@ impl Drop for Logical {
                 self.device.destroy_buffer(*buffer, None);
                 self.device.free_memory(*memory, None);
             }
-            self.device.destroy_device(None);
+            if self.owned {
+                self.device.destroy_device(None);
+            }
         }
     }
 }
@@ -2417,6 +2717,50 @@ impl DeviceImpl for VulkanDevice {
     fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::new_buffer(self.logical()?, desc, heap)?))
     }
+    fn export_native(&self) -> Result<crate::NativeDevice> {
+        use vk::Handle;
+        let l = self.logical()?;
+        let [main, compute, copy] = self.plan.to_native();
+        Ok(crate::NativeDevice {
+            version: crate::NATIVE_VERSION,
+            backend: crate::NATIVE_BACKEND_VULKAN,
+            handles: [
+                self.instance.instance.handle().as_raw(),
+                self.physical.as_raw(),
+                l.device.handle().as_raw(),
+                self.instance.entry.static_fn().get_instance_proc_addr as *const () as usize as u64,
+                main,
+                compute,
+                copy,
+                QueuePlan::encode(l.video.as_ref().map(|v| (v.family, 0))),
+            ],
+            features: l.chosen.bits(),
+            queue_lock: l.queue_lock.native(),
+        })
+    }
+    unsafe fn adopt_buffer(&self, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { VulkanResource::adopt_buffer(self.logical()?, native, desc)? }))
+    }
+    unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { VulkanResource::adopt_texture(self.logical()?, native, desc)? }))
+    }
+    /// The queue's mutex, then the queue lock (the order of every queue call, D3), held across
+    /// `f`: the submits in `f` on this queue and thread take neither again (`Queue::lock_cmd`,
+    /// the lock's reentrancy).
+    fn hold_queue(&self, q: QueueIndex, f: &mut dyn FnMut()) {
+        let Some(Ok(l)) = self.logical.get() else { return f() };
+        let Some(queue) = l.queues.get(q) else { return f() };
+        let _cmd = queue.cmd.lock().unwrap();
+        let _lock = l.queue_lock.hold();
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HELD_QUEUE.set(self.0);
+            }
+        }
+        let _restore = Restore(HELD_QUEUE.replace(queue as *const Queue as usize));
+        f();
+    }
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::new_texture(self.logical()?, desc, heap)?))
     }
@@ -2461,6 +2805,10 @@ impl DeviceImpl for VulkanDevice {
         }
     }
     fn render_pass_fallback(&self) -> Option<Arc<dyn super::DeviceImpl>> {
+        // A second logical device of its own: not for another copy's device.
+        if self.adopted {
+            return None;
+        }
         Some(Arc::new(VulkanDevice {
             instance: self.instance.clone(),
             physical: self.physical,
@@ -2470,6 +2818,7 @@ impl DeviceImpl for VulkanDevice {
             breadcrumbs: self.breadcrumbs,
             video: self.video,
             plan: self.plan.clone(),
+            adopted: false,
         }))
     }
     fn portability(&self) -> bool {
@@ -2509,6 +2858,7 @@ impl DeviceImpl for VulkanDevice {
                     d.end_command_buffer(cmd).map_err(vkerr)?;
                     let cmds = [cmd];
                     let _guard = queue.cmd.lock().unwrap();
+                    let _q = logical.queue_lock.hold();
                     d.queue_submit(queue.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence).map_err(vkerr)?;
                 }
             }
@@ -2951,5 +3301,55 @@ mod tests {
         assert_eq!(slot_ended(0, 3, 0, 3, 0), Some(false));
         // Another list took the slot since.
         assert_eq!(slot_ended(MARKER_SLOTS, 4, 0, 3, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod queue_lock_tests {
+    /// Every queue call holds the queue lock (spec §4.1): within 3 lines after a `hold()`.
+    #[test]
+    fn every_queue_call_holds_the_lock() {
+        let calls = [".queue_submit(", "queue_bind_sparse(", ".queue_present(", ".queue_wait_idle("];
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("resource.rs", include_str!("resource.rs")),
+            ("swapchain.rs", include_str!("swapchain.rs")),
+            ("video.rs", include_str!("video.rs")),
+        ] {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if l.trim_start().starts_with("//") || l.contains("\"") || !calls.iter().any(|c| l.contains(c)) {
+                    continue;
+                }
+                let from = i.saturating_sub(3);
+                assert!(lines[from..i].iter().any(|p| p.contains("queue_lock.hold()")), "{name}:{} calls a queue without the queue lock", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_plans_round_trip_through_native_handles() {
+        use super::{MAIN, QueuePlan};
+        for plan in [
+            QueuePlan { queues: vec![(0, 0)], compute: MAIN, copy: MAIN },
+            QueuePlan { queues: vec![(0, 0), (2, 0), (1, 0)], compute: 1, copy: 2 },
+            QueuePlan { queues: vec![(0, 0), (2, 0)], compute: 1, copy: 1 },
+            QueuePlan { queues: vec![(0, 0), (0, 1), (0, 2)], compute: 1, copy: 2 },
+        ] {
+            assert_eq!(QueuePlan::from_native(&plan.to_native()), plan);
+        }
+    }
+
+    #[test]
+    fn chosen_bits_round_trip() {
+        let mut c = super::Chosen::from_bits(0);
+        assert_eq!(c.bits(), 0);
+        c.bindless = true;
+        c.indexing = true;
+        assert_eq!(c.bits(), 1 | 1 << 25);
+        c.timeline = true;
+        assert_eq!(super::Chosen::from_bits(c.bits()), super::Chosen { extensions: Vec::new(), ..c.clone() });
+        let all = (1u64 << 26) - 1;
+        assert_eq!(super::Chosen::from_bits(all).bits(), all);
     }
 }

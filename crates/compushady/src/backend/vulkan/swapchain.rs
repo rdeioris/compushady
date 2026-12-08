@@ -294,16 +294,26 @@ impl SwapchainImpl for VulkanSwapchain {
             let cmds = [*cmd];
             let signals = [self.rendered];
             let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
-            d.queue_submit(self.logical.main().queue, &submit, self.logical.main().fence).map_err(lost_or("unable to copy image to Swapchain"))?;
+            let submitted = {
+                let _q = self.logical.queue_lock.hold();
+                d.queue_submit(self.logical.main().queue, &submit, self.logical.main().fence)
+            };
+            submitted.map_err(lost_or("unable to copy image to Swapchain"))?;
 
             let swapchains = [state.swapchain];
             let indices = [index];
             let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices);
-            let presented = self.loader.queue_present(self.logical.main().queue, &present);
+            let presented = {
+                let _q = self.logical.queue_lock.hold();
+                self.loader.queue_present(self.logical.main().queue, &present)
+            };
             d.wait_for_fences(&[self.logical.main().fence], true, u64::MAX).map_err(vkerr)?;
             d.reset_fences(&[self.logical.main().fence]).map_err(vkerr)?;
             // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
-            let _ = d.queue_wait_idle(self.logical.main().queue);
+            {
+                let _q = self.logical.queue_lock.hold();
+                let _ = d.queue_wait_idle(self.logical.main().queue);
+            }
             drop(cmd);
             match presented {
                 // SUBOPTIMAL is only a hint: Android reports it on every present when the

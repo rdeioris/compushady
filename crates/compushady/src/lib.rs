@@ -66,7 +66,6 @@ pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
 pub use native::{NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeDevice, NativeLock, NativeResource};
-#[allow(unused_imports)]
 pub(crate) use native::QueueLock;
 pub use micromap::{
     BlasMicromap, MICROMAP_BUILD_ALIGNMENT, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_OPAQUE, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, MICROMAP_TRIANGLE_SIZE, Micromap, MicromapFormat, MicromapUsage, micro_triangle,
@@ -677,9 +676,18 @@ impl Swapchain {
                 Ok(())
             },
             |state, value| {
-                state.set_common(key);
-                // The present reads the texture on the main queue, after this list.
-                state.record_read(key, stamps::MAIN, value);
+                if state.is_resting(key) {
+                    // Shared with another copy (spec 2026-12-08-native-adopt, review M-6): the
+                    // Vulkan present moves the texture out of GENERAL and back, a write, so
+                    // later uses on other queues wait for it as for a settle.
+                    let subs: Vec<tracker::Sub> = state.states_of(key).into_iter().map(|(sub, _)| sub).collect();
+                    let count = subs.len() as u32;
+                    state.commit_rest(key, &subs, count, stamps::MAIN, value);
+                } else {
+                    state.set_common(key);
+                    // The present reads the texture on the main queue, after this list.
+                    state.record_read(key, stamps::MAIN, value);
+                }
             },
         )?;
         self.device.lost.observe(self.inner.present(texture.inner.as_ref(), x, y))

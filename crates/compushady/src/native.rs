@@ -2,10 +2,7 @@
 //! (spec 2026-12-08-native-adopt). The structs are the C ABI: `compushady-capi` and the Python
 //! module mirror them field for field.
 
-// The queue lock is taken by the backends' queue calls (Tasks 2 to 4); until then only the
-// fake backend uses it.
-#![cfg_attr(not(test), allow(dead_code))]
-
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -87,14 +84,23 @@ unsafe extern "C" fn raw_unlock(ctx: *const c_void) {
     l.free.notify_one();
 }
 
+thread_local! {
+    /// The queue locks (their `ctx`) this thread holds through this copy of the crate: a
+    /// nested `hold` of one of them is a no-op (a recorded body and its settle tail are
+    /// submitted under one hold, spec 2026-12-08-native-adopt R3).
+    static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The lock around every queue call of a device (spec §4.1): the device's own, or the one of the
-/// device it was adopted from. Not reentrant: held only around the queue call itself, innermost.
+/// device it was adopted from. Held around the queue call itself, innermost; reentrant on the
+/// thread that holds it (this copy's holds only: the other copy never runs on our stack).
 pub(crate) enum QueueLock {
     Own(Arc<RawLock>),
     Foreign(NativeLock),
 }
 
-pub(crate) struct QueueGuard<'a>(&'a QueueLock);
+/// `None`: a nested hold, which leaves the lock to the outer one.
+pub(crate) struct QueueGuard<'a>(Option<&'a QueueLock>);
 
 impl QueueLock {
     pub fn new() -> Self {
@@ -110,8 +116,13 @@ impl QueueLock {
 
     pub fn hold(&self) -> QueueGuard<'_> {
         let n = self.native();
+        let ctx = n.ctx as usize;
+        if HELD.with_borrow(|h| h.contains(&ctx)) {
+            return QueueGuard(None);
+        }
         unsafe { (n.lock.unwrap())(n.ctx) };
-        QueueGuard(self)
+        HELD.with_borrow_mut(|h| h.push(ctx));
+        QueueGuard(Some(self))
     }
 
     /// The lock as exported: ours points into this `QueueLock`, which must outlive the adopters.
@@ -125,7 +136,14 @@ impl QueueLock {
 
 impl Drop for QueueGuard<'_> {
     fn drop(&mut self) {
-        let n = self.0.native();
+        let Some(lock) = self.0 else { return };
+        let n = lock.native();
+        let ctx = n.ctx as usize;
+        HELD.with_borrow_mut(|h| {
+            if let Some(i) = h.iter().rposition(|c| *c == ctx) {
+                h.remove(i);
+            }
+        });
         unsafe { (n.unlock.unwrap())(n.ctx) };
     }
 }
@@ -190,6 +208,31 @@ mod tests {
         drop(g);
         t.join().unwrap();
         assert_eq!(taken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_nested_hold_is_a_no_op() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn l(_: *const c_void) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn u(_: *const c_void) {
+            CALLS.fetch_add(10, Ordering::SeqCst);
+        }
+        let lock = QueueLock::foreign(NativeLock { ctx: 0x1234 as *const c_void, lock: Some(l), unlock: Some(u) }).unwrap();
+        let outer = lock.hold();
+        drop(lock.hold());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        drop(outer);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 11);
+        // Held again from scratch once released.
+        drop(lock.hold());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 22);
+        // The own lock too: a nested hold on the same thread does not deadlock.
+        let own = QueueLock::new();
+        let g = own.hold();
+        drop(own.hold());
+        drop(g);
     }
 
     #[test]

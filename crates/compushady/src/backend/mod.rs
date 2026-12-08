@@ -240,6 +240,13 @@ pub trait DeviceImpl: Send + Sync {
         let _ = desc;
         Err(crate::Error::Unsupported(format!("video encoding on the {} backend", self.backend().name())))
     }
+    /// Run `f`, the submits of a recorded list's body and its settle tail, with physical queue
+    /// `q` held throughout (spec 2026-12-08-native-adopt, ruling R3): the other copy cannot
+    /// submit between them. Default: no queue lock to hold (wgpu, the fake).
+    fn hold_queue(&self, q: QueueIndex, f: &mut dyn FnMut()) {
+        let _ = q;
+        f()
+    }
     /// This device as another copy of the crate adopts it (spec §3.1).
     fn export_native(&self) -> Result<crate::NativeDevice> {
         Err(crate::Error::Unsupported(format!("native device export on the {} backend", self.backend().name())))

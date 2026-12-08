@@ -395,6 +395,7 @@ impl VulkanVideoEncoder {
             let cmds = [cmd];
             {
                 let _queue = main.cmd.lock().unwrap();
+                let _q = self.logical.queue_lock.hold();
                 d.queue_submit(main.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.copy_fence).map_err(lost_or("unable to copy the video picture"))?;
             }
             d.wait_for_fences(&[self.copy_fence], true, u64::MAX).map_err(lost_or("unable to copy the video picture"))?;
@@ -540,6 +541,7 @@ impl VideoEncoderImpl for VulkanVideoEncoder {
             let cmds = [self.cmd];
             {
                 let _queue = vq.lock.lock().unwrap();
+                let _q = self.logical.queue_lock.hold();
                 d.queue_submit(vq.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence).map_err(lost_or("unable to submit the video encode"))?;
             }
             d.wait_for_fences(&[self.fence], true, u64::MAX).map_err(lost_or("unable to encode the video frame"))?;
@@ -582,6 +584,7 @@ impl Drop for VulkanVideoEncoder {
         unsafe {
             if let Some(vq) = self.logical.video.as_ref() {
                 let _queue = vq.lock.lock().unwrap();
+                let _q = self.logical.queue_lock.hold();
                 let _ = d.queue_wait_idle(vq.queue);
                 let fns = vq.fns.fp();
                 if self.params != vk::VideoSessionParametersKHR::null() {
