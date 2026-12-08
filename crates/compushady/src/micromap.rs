@@ -60,6 +60,48 @@ pub const MICROMAP_FULLY_OPAQUE: u32 = -2i32 as u32;
 pub const MICROMAP_FULLY_UNKNOWN_TRANSPARENT: u32 = -3i32 as u32;
 pub const MICROMAP_FULLY_UNKNOWN_OPAQUE: u32 = -4i32 as u32;
 
+/// The barycentrics (u, v; the weights of the triangle's second and third vertices) of the
+/// corners of micro-triangle `index` of a triangle subdivided `level` times, in the micromap's
+/// bird-curve order: micro-triangle `index` is bit `index` of two-state data, bits `2 * index`
+/// and `2 * index + 1` of four-state data. The Vulkan specification's reference code.
+pub fn micro_triangle(index: u32, level: u32) -> [[f32; 2]; 3] {
+    if level == 0 {
+        return [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    }
+    fn even_bits(mut x: u32) -> u32 {
+        x &= 0x5555_5555;
+        x = (x | (x >> 1)) & 0x3333_3333;
+        x = (x | (x >> 2)) & 0x0f0f_0f0f;
+        x = (x | (x >> 4)) & 0x00ff_00ff;
+        (x | (x >> 8)) & 0x0000_ffff
+    }
+    fn prefix_xor(mut x: u32) -> u32 {
+        x ^= (x >> 1) & 0x7fff_7fff;
+        x ^= (x >> 2) & 0x3fff_3fff;
+        x ^= (x >> 4) & 0x0fff_0fff;
+        x ^= (x >> 8) & 0x00ff_00ff;
+        x
+    }
+    let b0 = even_bits(index);
+    let b1 = even_bits(index >> 1);
+    let fx = prefix_xor(b0);
+    let fy = prefix_xor(b0 & !b1);
+    let t = fy ^ b1;
+    let mask = (1u32 << level) - 1;
+    let mut iu = ((fx & !t) | (b0 & !t) | (!b0 & !fx & t)) & mask;
+    let mut iv = (fy ^ b0) & mask;
+    let iw = ((!fx & !t) | (b0 & !t) | (!b0 & fx & t)) & mask;
+    let upright = ((iu & 1) ^ (iv & 1) ^ (iw & 1)) != 0;
+    if !upright {
+        iu += 1;
+        iv += 1;
+    }
+    let scale = 1.0 / (1u32 << level) as f32;
+    let (u, v) = (iu as f32 * scale, iv as f32 * scale);
+    let d = if upright { scale } else { -scale };
+    [[u, v], [u + d, v], [u, v + d]]
+}
+
 /// An opacity micromap. [`Device::create_micromap`] creates it unbuilt;
 /// [`CommandList::build_micromap`](crate::CommandList::build_micromap) builds it.
 #[derive(Clone)]

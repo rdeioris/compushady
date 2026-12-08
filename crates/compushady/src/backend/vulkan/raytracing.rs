@@ -297,8 +297,7 @@ struct MicromapBinding {
     base_triangle: u32,
 }
 
-/// Link the micromaps of `bindings` to their triangle geometries (null micromaps and indices
-/// for sizing). The returned structures are what the geometries point to: keep them until the
+/// Link the micromaps of `bindings` to their triangle geometries (null indices for sizing). The returned structures are what the geometries point to: keep them until the
 /// build is recorded. The usage counts point into `bindings`.
 fn link_micromaps(geometries: &mut [vk::AccelerationStructureGeometryKHR<'static>], bindings: &[Option<MicromapBinding>], sizing: bool) -> Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>> {
     let mut out = Vec::new();
@@ -306,12 +305,14 @@ fn link_micromaps(geometries: &mut [vk::AccelerationStructureGeometryKHR<'static
         let Some(b) = b else { continue };
         let mut link = Box::new(vk::AccelerationStructureTrianglesOpacityMicromapEXT::default());
         link.index_type = b.index_type;
+        // Sizing ignores the index buffer's address but not the micromap: a BLAS sized without
+        // it is too small for the build that links it (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-10126).
         link.index_buffer = vk::DeviceOrHostAddressConstKHR { device_address: if sizing { 0 } else { b.indices } };
         link.index_stride = b.index_stride;
         link.base_triangle = b.base_triangle;
         link.usage_counts_count = b.usage.len() as u32;
         link.p_usage_counts = b.usage.as_ptr();
-        link.micromap = if sizing { vk::MicromapEXT::null() } else { b.micromap };
+        link.micromap = b.micromap;
         g.geometry.triangles.p_next = &*link as *const vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static> as *const std::ffi::c_void;
         out.push(link);
     }
