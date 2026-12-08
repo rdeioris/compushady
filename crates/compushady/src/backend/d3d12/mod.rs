@@ -264,6 +264,12 @@ pub(crate) struct Logical {
     pub resource_address_bits: u32,
     /// DXR tier 1.1 (inline ray queries).
     pub raytracing: bool,
+    /// DXR 1.2 opacity micromaps (ray tracing tier 1.2).
+    pub opacity_micromap: bool,
+    /// Whether the runtime takes the flags that let pre-Shader Model 6.9 ray queries honour
+    /// micromaps, for pipeline states and for state objects (`with_ray_query_omm_flag`):
+    /// 0 untried, 1 yes, 2 no.
+    ray_query_omm_flags: [std::sync::atomic::AtomicU8; 2],
     /// OPTIONS13 UnrestrictedBufferTextureCopyPitchSupported: buffer-texture copies may start at
     /// any offset (the core's texel and depth rules still apply), not only multiples of 512.
     pub unrestricted_copy_offsets: bool,
@@ -281,6 +287,52 @@ pub(crate) struct Logical {
     pub(crate) names_used: AtomicBool,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
+}
+
+/// Pipeline states and state objects (`Logical::with_ray_query_omm_flag`).
+#[derive(Clone, Copy)]
+pub(crate) enum OmmFlagFor {
+    PipelineState = 0,
+    StateObject = 1,
+}
+
+impl Logical {
+    /// Create a pipeline with (`create(true)`) the flag that lets its pre-Shader Model 6.9 ray
+    /// queries honour opacity micromaps, on devices with them. The spec leaves traversal of a
+    /// micromap by a ray query without it undefined; runtimes older than the flag refuse it
+    /// (E_INVALIDARG; the 10.0.26100 inbox runtime does) and honour micromaps without it. The
+    /// first try is quiet (a debug device stores no message for it) and its answer is kept.
+    pub(crate) fn with_ray_query_omm_flag<T>(&self, which: OmmFlagFor, mut create: impl FnMut(bool) -> windows::core::Result<T>) -> windows::core::Result<T> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let known = &self.ray_query_omm_flags[which as usize];
+        if !self.opacity_micromap {
+            return create(false);
+        }
+        match known.load(Relaxed) {
+            1 => return create(true),
+            2 => return create(false),
+            _ => {}
+        }
+        let mut severities = [D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR, D3D12_MESSAGE_SEVERITY_WARNING, D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE];
+        let deny_all = D3D12_INFO_QUEUE_FILTER {
+            DenyList: D3D12_INFO_QUEUE_FILTER_DESC { NumSeverities: severities.len() as u32, pSeverityList: severities.as_mut_ptr(), ..Default::default() },
+            ..Default::default()
+        };
+        let quiet = self.info_queue.as_ref().filter(|q| unsafe { q.PushStorageFilter(&deny_all) }.is_ok());
+        let flagged = create(true);
+        if let Some(q) = quiet {
+            unsafe { q.PopStorageFilter() };
+        }
+        if flagged.is_ok() {
+            known.store(1, Relaxed);
+            return flagged;
+        }
+        let plain = create(false);
+        if plain.is_ok() {
+            known.store(2, Relaxed);
+        }
+        plain
+    }
 }
 
 // COM objects are free threaded in D3D12; submissions are serialized by `state`.
@@ -916,6 +968,8 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &mut options5 as *mut _ as *mut _, std::mem::size_of_val(&options5) as u32)
                 .is_ok()
                 && options5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+            // D3D12_RAYTRACING_TIER_1_2 (DXR 1.2: opacity micromaps), newer than these headers.
+            let opacity_micromap = raytracing && options5.RaytracingTier.0 >= 12;
             let mut options13 = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
             let unrestricted_copy_offsets = device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &mut options13 as *mut _ as *mut _, std::mem::size_of_val(&options13) as u32)
@@ -966,6 +1020,8 @@ impl D3d12Device {
                 sampler_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
                 tiled_resources: options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,
                 raytracing,
+                opacity_micromap,
+                ray_query_omm_flags: Default::default(),
                 bindless: sm66 && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
                 binding_tier: options.ResourceBindingTier.0,
                 resource_address_bits,
@@ -1010,7 +1066,7 @@ impl DeviceImpl for D3d12Device {
             swapchain: true,
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
-            opacity_micromap: false,
+            opacity_micromap: l.as_ref().is_some_and(|l| l.opacity_micromap),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
             // Every D3D12 device blends with a second pixel shader output (on target 0).
@@ -1139,6 +1195,20 @@ impl DeviceImpl for D3d12Device {
             return Err(Error::Unsupported("ray tracing (DXR tier 1.1) on this device".into()));
         }
         Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas(logical, desc)?))
+    }
+    fn create_micromap(&self, usage: &[crate::MicromapUsage]) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        if !logical.opacity_micromap {
+            return Err(Error::Unsupported("opacity micromaps (DXR tier 1.2) on this device".into()));
+        }
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_micromap(logical, usage)?))
+    }
+    fn create_blas_with_micromaps(&self, desc: &crate::BlasDesc<'_>, micromaps: &[Option<super::BlasMicromapImpl<'_>>]) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        if !logical.opacity_micromap {
+            return Err(Error::Unsupported("opacity micromaps (DXR tier 1.2) on this device".into()));
+        }
+        Ok(Arc::new(raytracing::D3d12AccelerationStructure::new_blas_with_micromaps(logical, desc, micromaps)?))
     }
     fn create_tlas(&self, desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;

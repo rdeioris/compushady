@@ -703,16 +703,21 @@ impl PipelineStream {
 
 impl D3d12Compute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
+        let flags_logical = logical.clone();
         Self::build(logical, &[shader], &[D3D12_SHADER_VISIBILITY_ALL], desc, None, |d, root_signature| {
-            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.code.as_ptr() as *const _, BytecodeLength: shader.code.len() },
-                NodeMask: 0,
-                CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
-                Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
-            };
-            let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
-            let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
+            // Ray queries honour the opacity micromaps of the BLASes they meet (as on Vulkan).
+            let pipeline = flags_logical.with_ray_query_omm_flag(super::OmmFlagFor::PipelineState, |omm| {
+                let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.code.as_ptr() as *const _, BytecodeLength: shader.code.len() },
+                    NodeMask: 0,
+                    CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+                    Flags: if omm { super::raytracing::PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS } else { D3D12_PIPELINE_STATE_FLAG_NONE },
+                };
+                let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
+                let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
+                pipeline
+            });
             pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Compute Pipeline State: {e}")))
         })
     }
@@ -906,6 +911,7 @@ impl D3d12Compute {
     /// A ray tracing pipeline (DXR state object) from a DXIL library.
     pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
         let device5 = super::raytracing::device5(&logical)?;
+        let omm = logical.opacity_micromap;
         let table_logical = logical.clone();
         Self::build(logical, &[library], &[D3D12_SHADER_VISIBILITY_ALL], &desc.bindings, None, move |_, root_signature| {
             let names: Vec<String> = (0..desc.hit_groups.len()).map(|i| format!("compushady_hit_group_{i}")).collect();
@@ -931,21 +937,37 @@ impl D3d12Compute {
             };
             let global = D3D12_GLOBAL_ROOT_SIGNATURE { pGlobalRootSignature: unsafe { std::mem::transmute_copy(root_signature) } };
             let shader_config = D3D12_RAYTRACING_SHADER_CONFIG { MaxPayloadSizeInBytes: desc.max_payload_size, MaxAttributeSizeInBytes: desc.max_attribute_size };
-            let pipeline_config = D3D12_RAYTRACING_PIPELINE_CONFIG { MaxTraceRecursionDepth: desc.max_recursion };
-            let sub = |t, p: *const std::ffi::c_void| D3D12_STATE_SUBOBJECT { Type: t, pDesc: p };
-            let mut subobjects = vec![
-                sub(D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &dxil as *const _ as *const _),
-                sub(D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &global as *const _ as *const _),
-                sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shader_config as *const _ as *const _),
-                sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipeline_config as *const _ as *const _),
-            ];
-            subobjects.extend(hit_descs.iter().map(|h| sub(D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, h as *const _ as *const _)));
-            let state_desc = D3D12_STATE_OBJECT_DESC {
-                Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
-                NumSubobjects: subobjects.len() as u32,
-                pSubobjects: subobjects.as_ptr(),
+            // Traversal honours the opacity micromaps of the BLASes it meets, as on Vulkan: TraceRay
+            // by the pipeline flag, ray queries by the state object's (`with_ray_query_omm_flag`).
+            let pipeline_config = D3D12_RAYTRACING_PIPELINE_CONFIG1 {
+                MaxTraceRecursionDepth: desc.max_recursion,
+                Flags: if omm { super::raytracing::PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS } else { D3D12_RAYTRACING_PIPELINE_FLAGS(0) },
             };
-            let state = unsafe { device5.CreateStateObject::<ID3D12StateObject>(&state_desc) };
+            let object_config = D3D12_STATE_OBJECT_CONFIG { Flags: super::raytracing::STATE_OBJECT_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS };
+            let sub = |t, p: *const std::ffi::c_void| D3D12_STATE_SUBOBJECT { Type: t, pDesc: p };
+            let state = table_logical.with_ray_query_omm_flag(super::OmmFlagFor::StateObject, |query_flag| {
+                let mut subobjects = vec![
+                    sub(D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &dxil as *const _ as *const _),
+                    sub(D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &global as *const _ as *const _),
+                    sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shader_config as *const _ as *const _),
+                ];
+                if omm {
+                    subobjects.push(sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1, &pipeline_config as *const _ as *const _));
+                } else {
+                    // Without micromaps, the original subobject (CONFIG1 begins with its one field).
+                    subobjects.push(sub(D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipeline_config as *const _ as *const _));
+                }
+                if query_flag {
+                    subobjects.push(sub(D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &object_config as *const _ as *const _));
+                }
+                subobjects.extend(hit_descs.iter().map(|h| sub(D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, h as *const _ as *const _)));
+                let state_desc = D3D12_STATE_OBJECT_DESC {
+                    Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
+                    NumSubobjects: subobjects.len() as u32,
+                    pSubobjects: subobjects.as_ptr(),
+                };
+                unsafe { device5.CreateStateObject::<ID3D12StateObject>(&state_desc) }
+            });
             let _: ManuallyDrop<Option<ID3D12RootSignature>> = global.pGlobalRootSignature;
             let state = state.map_err(|e| Error::Value(format!("Unable to create Ray Tracing State Object: {e}")))?;
 

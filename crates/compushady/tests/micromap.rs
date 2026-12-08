@@ -1,4 +1,4 @@
-//! Opacity micromaps (VK_EXT_opacity_micromap) on non-opaque triangles, seen by ray queries.
+//! Opacity micromaps (VK_EXT_opacity_micromap, DXR 1.2) on non-opaque triangles, seen by ray queries.
 mod accel_common;
 
 use accel_common::*;

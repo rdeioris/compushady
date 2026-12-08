@@ -1,6 +1,6 @@
-//! Opacity micromaps (`VK_EXT_opacity_micromap`): per-triangle opacity masks that let ray
-//! traversal skip any-hit shaders over the fully opaque and fully transparent parts of
-//! alpha-tested triangles.
+//! Opacity micromaps (`VK_EXT_opacity_micromap`, D3D12 opacity micromap arrays of DXR 1.2):
+//! per-triangle opacity masks that let ray traversal skip any-hit shaders over the fully opaque
+//! and fully transparent parts of alpha-tested triangles.
 //!
 //! A [`Micromap`] is created for its usage (how many triangles at which subdivision level and
 //! format) and built on the GPU by [`CommandList::build_micromap`] from two buffers: the packed
@@ -10,7 +10,12 @@
 //! index buffer (one index per triangle, or a special index), and every build of the BLAS uses
 //! it. Ray tracing pipelines and ray queries then honour it with no shader change.
 //!
-//! Vulkan only (`Capabilities::opacity_micromap`); the other backends refuse.
+//! Vulkan and D3D12 (ray tracing tier 1.2) take the same records, data, special indices and
+//! micro-triangle order ([`micro_triangle`]): D3D12's `D3D12_RAYTRACING_OPACITY_MICROMAP_DESC`
+//! is the Vulkan record. D3D12 subdivides up to level 12. On D3D12, ray queries in shaders
+//! older than Shader Model 6.9 honour micromaps through a pipeline flag that runtimes older than
+//! the flag refuse; those runtimes (the 10.0.26100 inbox one) honour micromaps without it.
+//! The other backends refuse (`Capabilities::opacity_micromap`).
 //!
 //! [`VkMicromapTriangleEXT`]: https://registry.khronos.org/vulkan/specs/latest/man/html/VkMicromapTriangleEXT.html
 //! [`CommandList::build_micromap`]: crate::CommandList::build_micromap

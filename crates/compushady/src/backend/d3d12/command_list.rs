@@ -1243,7 +1243,14 @@ impl CommandListImpl for D3d12CommandList {
                 // from COMMON is error 527). After a transform write it is in that state already.
                 self.instance_states.insert(instances_key(i), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
-            Op::BuildMicromap { .. } => return Err(Error::Unsupported("opacity micromaps on this backend".into())),
+            Op::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => {
+                self.bound = Bound::default();
+                let m = acceleration_structure(micromap)?;
+                let data = unsafe { buffer(data)?.GetGPUVirtualAddress() } + data_offset;
+                let triangles = unsafe { buffer(triangles)?.GetGPUVirtualAddress() } + triangles_offset;
+                let scratch = self.scratch_region(m.scratch_size(crate::BuildMode::Build))?;
+                m.record_build_micromap(&self.list()?, data, triangles, scratch)?;
+            }
             Op::WriteTlasTransforms { instances, src, offset, first, count } => {
                 // The core tracks the instances' buffer (spec 2026-12-03-gpu-tlas-transforms,
                 // Errata "Tracked, not fenced") but its barriers on it map to nothing here: the

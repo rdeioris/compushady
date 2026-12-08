@@ -95,7 +95,8 @@ pub struct Capabilities {
     pub raytracing: bool,
     /// Ray tracing pipelines ([`RayTracer`](crate::RayTracer): raygen/miss/hit shaders, `TraceRay`).
     pub raytracing_pipeline: bool,
-    /// Opacity micromaps ([`Micromap`](crate::Micromap), `VK_EXT_opacity_micromap`).
+    /// Opacity micromaps ([`Micromap`](crate::Micromap): `VK_EXT_opacity_micromap`, or DXR 1.2
+    /// on D3D12).
     pub opacity_micromap: bool,
     /// Graphics pipelines ([`Rasterizer`](crate::Rasterizer)).
     pub rasterizer: bool,

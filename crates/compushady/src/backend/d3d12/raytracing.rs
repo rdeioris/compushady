@@ -15,9 +15,130 @@ use windows::core::Interface;
 
 use super::resource::D3d12Resource;
 use super::{Logical, hr, set_name};
-use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
+use crate::backend::{BlasGeometryImpl, BlasMicromapImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
 use crate::types::{BufferDesc, HeapType};
-use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
+use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, MicromapUsage, Result, TlasDesc, VertexFormat};
+
+// DXR 1.2 opacity micromaps, newer than the `windows` crate's headers (DirectX Raytracing
+// functional spec, "Opacity micromaps").
+const ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE(2);
+const GEOMETRY_TYPE_OMM_TRIANGLES: D3D12_RAYTRACING_GEOMETRY_TYPE = D3D12_RAYTRACING_GEOMETRY_TYPE(2);
+/// D3D12_RAYTRACING_OPACITY_MICROMAP_OC1_MAX_SUBDIVISION_LEVEL
+const OMM_MAX_SUBDIVISION_LEVEL: u32 = 12;
+/// D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS: TraceRay honours micromaps.
+pub(crate) const PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS: D3D12_RAYTRACING_PIPELINE_FLAGS = D3D12_RAYTRACING_PIPELINE_FLAGS(0x400);
+/// D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS: ray queries
+/// of a state object honour micromaps (from Shader Model 6.9 the RayQuery template says so).
+pub(crate) const STATE_OBJECT_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS: D3D12_STATE_OBJECT_FLAGS = D3D12_STATE_OBJECT_FLAGS(0x800);
+/// D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS: the same for
+/// a pipeline state.
+pub(crate) const PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS: D3D12_PIPELINE_STATE_FLAGS = D3D12_PIPELINE_STATE_FLAGS(0x80);
+
+/// D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OmmHistogramEntry {
+    count: u32,
+    subdivision_level: u32,
+    format: u32,
+}
+
+/// D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC. Its triangle records
+/// (D3D12_RAYTRACING_OPACITY_MICROMAP_DESC: u32 byte offset, u16 subdivision level, u16
+/// format) and special indices are VK_EXT_opacity_micromap's, and so is the micro-triangle order.
+#[repr(C)]
+struct OmmArrayDesc {
+    num_histogram_entries: u32,
+    histogram: *const OmmHistogramEntry,
+    input_buffer: u64,
+    per_omm_descs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
+}
+
+/// D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC
+#[repr(C)]
+struct OmmLinkageDesc {
+    index_buffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
+    index_format: DXGI_FORMAT,
+    base_location: u32,
+    array: u64,
+}
+
+/// D3D12_RAYTRACING_GEOMETRY_OMM_TRIANGLES_DESC: a member of the geometry descriptor's union.
+#[repr(C)]
+struct OmmTrianglesDesc {
+    triangles: *const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    linkage: *const OmmLinkageDesc,
+}
+
+const _: () = assert!(std::mem::size_of::<OmmTrianglesDesc>() <= std::mem::size_of::<D3D12_RAYTRACING_GEOMETRY_DESC_0>());
+
+/// A BLAS geometry's micromap: what its builds (and its sizing) link.
+struct MicromapBinding {
+    /// The micromap, alive as long as the BLAS that references it.
+    _keep: Arc<dyn ResourceImpl>,
+    array: u64,
+    /// GPU address of the first index.
+    indices: u64,
+    index_format: DXGI_FORMAT,
+    index_stride: u64,
+    base_triangle: u32,
+}
+
+/// What linked geometry descriptors point to: keep it until the call that reads them returns.
+/// Boxed: the descriptors point into them while the vectors grow.
+#[allow(clippy::vec_box)]
+struct Linked {
+    _triangles: Vec<Box<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC>>,
+    _linkage: Vec<Box<OmmLinkageDesc>>,
+}
+
+/// Turn the triangle geometries of `bindings` into OMM triangle geometries. Sizing links the
+/// real micromap and indices too: the BLAS must be sized for the micromap it is built with.
+fn link_micromaps(descs: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], bindings: &[Option<MicromapBinding>]) -> Linked {
+    let mut out = Linked { _triangles: Vec::new(), _linkage: Vec::new() };
+    for (d, b) in descs.iter_mut().zip(bindings) {
+        let Some(b) = b else { continue };
+        debug_assert!(d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES);
+        let triangles = Box::new(unsafe { d.Anonymous.Triangles });
+        let linkage = Box::new(OmmLinkageDesc {
+            index_buffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: b.indices, StrideInBytes: b.index_stride },
+            index_format: b.index_format,
+            base_location: b.base_triangle,
+            array: b.array,
+        });
+        d.Type = GEOMETRY_TYPE_OMM_TRIANGLES;
+        let omm = OmmTrianglesDesc { triangles: &*triangles, linkage: &*linkage };
+        unsafe { std::ptr::write(&mut d.Anonymous as *mut D3D12_RAYTRACING_GEOMETRY_DESC_0 as *mut OmmTrianglesDesc, omm) };
+        out._triangles.push(triangles);
+        out._linkage.push(linkage);
+    }
+    out
+}
+
+/// The histogram of `usage`, checked against the deepest subdivision level.
+fn micromap_histogram(usage: &[MicromapUsage]) -> Result<Vec<OmmHistogramEntry>> {
+    usage
+        .iter()
+        .filter(|u| u.count > 0)
+        .map(|u| {
+            if u.subdivision_level > OMM_MAX_SUBDIVISION_LEVEL {
+                return Err(Error::Value(format!("micromap subdivision level {}: D3D12 goes up to {OMM_MAX_SUBDIVISION_LEVEL}", u.subdivision_level)));
+            }
+            Ok(OmmHistogramEntry { count: u.count, subdivision_level: u.subdivision_level, format: u.format.raw() as u32 })
+        })
+        .collect()
+}
+
+fn micromap_inputs(desc: &OmmArrayDesc) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        // pOpacityMicromapArrayDesc
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: desc as *const OmmArrayDesc as *const D3D12_RAYTRACING_GEOMETRY_DESC },
+    }
+}
 
 pub(crate) fn buffer(logical: &Logical, size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
@@ -221,6 +342,10 @@ pub struct D3d12AccelerationStructure {
     /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
     descs: Vec<GeometryDesc>,
     flags: AccelFlags,
+    /// The opacity micromap of each geometry of a BLAS (empty: none).
+    micromaps: Vec<Option<MicromapBinding>>,
+    /// An opacity micromap array (not a BLAS or TLAS): its histogram.
+    micromap: Option<Vec<OmmHistogramEntry>>,
 }
 
 struct TlasState {
@@ -258,8 +383,41 @@ impl D3d12AccelerationStructure {
 
     /// A BLAS sized for `desc`, not built yet: a command list builds it (`record_build_blas`).
     pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
+        Self::new_blas_linked(logical, desc, Vec::new())
+    }
+
+    /// `new_blas` with one optional micromap per geometry, linked by every build.
+    pub fn new_blas_with_micromaps(logical: Arc<Logical>, desc: &BlasDesc<'_>, micromaps: &[Option<BlasMicromapImpl<'_>>]) -> Result<Self> {
+        let mut bindings = Vec::with_capacity(micromaps.len());
+        for m in micromaps {
+            let Some(m) = m else {
+                bindings.push(None);
+                continue;
+            };
+            let Some(array) = m.micromap.as_any().downcast_ref::<D3d12AccelerationStructure>().filter(|a| a.micromap.is_some()) else {
+                return Err(Error::Value("expected a d3d12 Micromap".into()));
+            };
+            let indices = as_buffer(m.indices, "micromap indices")?;
+            let (index_format, index_stride) = match m.index_format {
+                IndexFormat::U16 => (DXGI_FORMAT_R16_UINT, 2),
+                IndexFormat::U32 => (DXGI_FORMAT_R32_UINT, 4),
+            };
+            bindings.push(Some(MicromapBinding {
+                _keep: m.micromap.clone(),
+                array: array.gpu_address(),
+                indices: unsafe { indices.resource.GetGPUVirtualAddress() } + m.index_offset,
+                index_format,
+                index_stride,
+                base_triangle: m.base_triangle,
+            }));
+        }
+        Self::new_blas_linked(logical, desc, bindings)
+    }
+
+    fn new_blas_linked(logical: Arc<Logical>, desc: &BlasDesc<'_>, micromaps: Vec<Option<MicromapBinding>>) -> Result<Self> {
         let dev5 = device5(&logical)?;
-        let descs = geometry_descs(desc.geometry, None)?;
+        let mut descs = geometry_descs(desc.geometry, None)?;
+        let _linked = link_micromaps(&mut descs, &micromaps);
         let inputs = blas_inputs(&descs, desc.flags);
         let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         unsafe { dev5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild) };
@@ -274,16 +432,83 @@ impl D3d12AccelerationStructure {
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
         let size = prebuild.ResultDataMaxSizeInBytes;
-        Ok(Self { logical, result, info: info(size), tlas: None, scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes], descs: desc.geometry.to_vec(), flags: desc.flags })
+        Ok(Self {
+            logical,
+            result,
+            info: info(size),
+            tlas: None,
+            scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes],
+            descs: desc.geometry.to_vec(),
+            flags: desc.flags,
+            micromaps,
+            micromap: None,
+        })
+    }
+
+    /// An opacity micromap array with room for `usage`, not built yet (`record_build_micromap`).
+    pub fn new_micromap(logical: Arc<Logical>, usage: &[MicromapUsage]) -> Result<Self> {
+        let dev5 = device5(&logical)?;
+        let histogram = micromap_histogram(usage)?;
+        // Sizing reads no GPU memory but refuses null inputs: aligned placeholders.
+        let placeholder = crate::MICROMAP_BUILD_ALIGNMENT;
+        let desc = OmmArrayDesc {
+            num_histogram_entries: histogram.len() as u32,
+            histogram: histogram.as_ptr(),
+            input_buffer: placeholder,
+            per_omm_descs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: placeholder, StrideInBytes: crate::MICROMAP_TRIANGLE_SIZE },
+        };
+        let inputs = micromap_inputs(&desc);
+        let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe { dev5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild) };
+        if prebuild.ResultDataMaxSizeInBytes == 0 {
+            return Err(Error::Value("invalid micromap usage".into()));
+        }
+        let size = prebuild.ResultDataMaxSizeInBytes;
+        let result = buffer(&logical, size, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+        Ok(Self {
+            logical,
+            result,
+            info: info(size),
+            tlas: None,
+            scratch: [prebuild.ScratchDataSizeInBytes, 0],
+            descs: Vec::new(),
+            flags: AccelFlags::default(),
+            micromaps: Vec::new(),
+            micromap: Some(histogram),
+        })
+    }
+
+    /// Record the build of this micromap from the opacity data and triangle records at GPU
+    /// addresses `data` and `triangles`, with its scratch memory at `scratch`.
+    pub(crate) fn record_build_micromap(&self, list: &ID3D12GraphicsCommandList, data: u64, triangles: u64, scratch: u64) -> Result<()> {
+        let Some(histogram) = &self.micromap else { return Err(Error::Value("not a micromap".into())) };
+        if !data.is_multiple_of(crate::MICROMAP_BUILD_ALIGNMENT) || !triangles.is_multiple_of(crate::MICROMAP_BUILD_ALIGNMENT) {
+            return Err(Error::Value(format!("micromap data and triangle addresses must be multiples of {}", crate::MICROMAP_BUILD_ALIGNMENT)));
+        }
+        let desc = OmmArrayDesc {
+            num_histogram_entries: histogram.len() as u32,
+            histogram: histogram.as_ptr(),
+            input_buffer: data,
+            per_omm_descs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: triangles, StrideInBytes: crate::MICROMAP_TRIANGLE_SIZE },
+        };
+        let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: self.gpu_address(),
+            Inputs: micromap_inputs(&desc),
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch,
+        };
+        unsafe { list4(list)?.BuildRaytracingAccelerationStructure(&build, None) };
+        Ok(())
     }
 
     /// Record the build (or in-place update) of this BLAS from `geometry`, with its scratch
     /// memory at GPU address `scratch`.
     pub(crate) fn record_build_blas(&self, list: &ID3D12GraphicsCommandList, geometry: &[BlasGeometryImpl<'_>], scratch: u64, mode: BuildMode) -> Result<()> {
-        if self.tlas.is_some() {
+        if self.tlas.is_some() || self.micromap.is_some() {
             return Err(Error::Value("not a BLAS".into()));
         }
-        let descs = geometry_descs(&self.descs, Some(geometry))?;
+        let mut descs = geometry_descs(&self.descs, Some(geometry))?;
+        let _linked = link_micromaps(&mut descs, &self.micromaps);
         let update = mode == BuildMode::Update;
         let mut inputs = blas_inputs(&descs, self.flags);
         if update {
@@ -328,6 +553,8 @@ impl D3d12AccelerationStructure {
             scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes],
             descs: Vec::new(),
             flags: desc.flags,
+            micromaps: Vec::new(),
+            micromap: None,
         })
     }
 
@@ -399,7 +626,7 @@ impl D3d12AccelerationStructure {
 
 /// The native descriptor of `inst`.
 fn instance_desc(inst: &TlasInstanceImpl<'_>) -> Result<D3D12_RAYTRACING_INSTANCE_DESC> {
-    let Some(blas) = inst.blas.as_any().downcast_ref::<D3d12AccelerationStructure>().filter(|b| b.tlas.is_none()) else {
+    let Some(blas) = inst.blas.as_any().downcast_ref::<D3d12AccelerationStructure>().filter(|b| b.tlas.is_none() && b.micromap.is_none()) else {
         return Err(Error::Value("TLAS instances must reference d3d12 BLASes".into()));
     };
     let mut transform = [0f32; 12];
