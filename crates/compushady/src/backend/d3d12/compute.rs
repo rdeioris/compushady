@@ -371,6 +371,42 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The (unmangled) names of the functions of a DXIL library, from its runtime data (the RDAT
+/// part: a string buffer, part 1, and a function table, part 4, whose records begin with the
+/// mangled and unmangled names' offsets in the buffer). `None` when the container has no such
+/// table or does not parse.
+fn dxil_library_functions(code: &[u8]) -> Option<Vec<String>> {
+    let u32_at = |at: usize| code.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    if code.get(..4)? != b"DXBC" {
+        return None;
+    }
+    // The container: parts at the offsets after the header, each a fourcc, a size and its data.
+    let rdat = (0..u32_at(28)?).find_map(|i| {
+        let part = u32_at(32 + 4 * i)?;
+        (code.get(part..part + 4)? == b"RDAT").then_some(part + 8)
+    })?;
+    // RDAT: version, part count, part offsets; each part a type, a size and its data.
+    let mut parts = [None; 5];
+    for i in 0..u32_at(rdat + 4)? {
+        let part = rdat + u32_at(rdat + 8 + 4 * i)?;
+        let (kind, size) = (u32_at(part)?, u32_at(part + 4)?);
+        if let Some(slot) = parts.get_mut(kind) {
+            *slot = Some((part + 8, size));
+        }
+    }
+    let ((strings, strings_size), (table, _)) = (parts[1]?, parts[4]?);
+    let string = |offset: usize| {
+        let bytes = code.get(strings + offset..strings + strings_size)?;
+        let end = bytes.iter().position(|&b| b == 0)?;
+        String::from_utf8(bytes[..end].to_vec()).ok()
+    };
+    let (count, stride) = (u32_at(table)?, u32_at(table + 4)?);
+    if stride < 8 {
+        return None;
+    }
+    (0..count).map(|i| string(u32_at(table + 8 + i * stride + 4)?)).collect()
+}
+
 struct Graphics {
     rtv_heap: Option<ID3D12DescriptorHeap>,
     dsv_heap: Option<ID3D12DescriptorHeap>,
@@ -910,6 +946,18 @@ impl D3d12Compute {
 
     /// A ray tracing pipeline (DXR state object) from a DXIL library.
     pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
+        // Names the library does not export are refused here: the debug layer reports asking the
+        // state object for them, and that report reaches every Device of the adapter (D3D12 has
+        // one device per adapter in a process).
+        if let Some(exports) = dxil_library_functions(&library.code) {
+            let groups = desc.hit_groups.iter().flat_map(|g| [g.closest_hit, g.any_hit, g.intersection]).flatten();
+            let wanted = std::iter::once(desc.raygen).chain(desc.miss.iter().copied()).chain(desc.callable.iter().copied()).chain(groups);
+            for name in wanted {
+                if !exports.iter().any(|e| e == name) {
+                    return Err(Error::Value(format!("shader '{name}' not found in the library")));
+                }
+            }
+        }
         let device5 = super::raytracing::device5(&logical)?;
         let omm = logical.opacity_micromap;
         let table_logical = logical.clone();
@@ -1783,6 +1831,22 @@ mod tests {
     use crate::*;
 
     const INCREMENT: &str = "RWStructuredBuffer<uint> buf : register(u0);\n[numthreads(64, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { buf[id.x] += 1; }";
+
+    /// The functions of a DXIL library by their HLSL names, and nothing from other containers.
+    #[test]
+    fn library_functions_from_runtime_data() {
+        if !shaders::dxc::available() {
+            return;
+        }
+        let library = "struct P { float v; };\n[shader(\"raygeneration\")] void gen() {}\n[shader(\"miss\")] void away(inout P p) { p.v = 1; }";
+        let blob = shaders::compile_hlsl(library, "", "lib_6_3", ShaderBinaryType::Dxil).unwrap();
+        let mut functions = dxil_library_functions(&blob.code).unwrap();
+        functions.sort();
+        assert_eq!(functions, ["away", "gen"]);
+        let compute = shaders::compile_hlsl(INCREMENT, "main", "cs_6_0", ShaderBinaryType::Dxil).unwrap();
+        assert!(dxil_library_functions(&compute.code).is_none_or(|f| f.iter().all(|n| n == "main")));
+        assert!(dxil_library_functions(b"DXBC").is_none());
+    }
 
     fn d3d12(compute: &Compute) -> &D3d12Compute {
         let inner: &dyn Any = &*compute.inner;
