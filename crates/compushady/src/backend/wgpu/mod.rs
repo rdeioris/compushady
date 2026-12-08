@@ -153,7 +153,7 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         ..Default::default()
     };
     let (device, queue) = adapter.request_device(&desc).await.map_err(|e| format!("unable to create wgpu device: {e}"))?;
-    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()), last_poll: AtomicU64::new(0), lost: Mutex::new(None) });
+    let gpu = Arc::new(Gpu { device, queue, adapter: adapter.clone(), errors: Mutex::new(Vec::new()), last_poll: AtomicU64::new(0), lost: Mutex::new(None), _driver_release: crate::backend::DriverRelease });
     let weak = Arc::downgrade(&gpu);
     gpu.device.on_uncaptured_error(Arc::new(move |e| {
         if let Some(g) = weak.upgrade() {
@@ -183,6 +183,18 @@ pub(crate) struct Gpu {
     last_poll: AtomicU64,
     /// Set by the device-lost callback.
     pub lost: Mutex<Option<String>>,
+    /// Releases the driver lock `Drop` takes, after the other fields.
+    _driver_release: crate::backend::DriverRelease,
+}
+
+/// wgpu's device, queue and adapter are released with the driver lock held, as the Vulkan and
+/// D3D12 backends release theirs: on Linux they are a Vulkan device and instance, and NVIDIA's
+/// driver (595.112.07) deadlocks in vkDestroyDevice when another thread destroys a device too
+/// (the parallel tests of tests/raytracing.rs hung that way).
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        crate::backend::driver_lock_for_fields();
+    }
 }
 
 /// The origin of `Gpu::last_poll`.
@@ -386,6 +398,14 @@ pub struct WgpuDevice {
     adapter: wgpu::Adapter,
     info: DeviceInfo,
     gpu: OnceLock<std::result::Result<Arc<Gpu>, String>>,
+    /// Releases the driver lock `Drop` takes, after the other fields (as `Gpu`).
+    _driver_release: crate::backend::DriverRelease,
+}
+
+impl Drop for WgpuDevice {
+    fn drop(&mut self) {
+        crate::backend::driver_lock_for_fields();
+    }
 }
 
 impl WgpuDevice {
@@ -412,7 +432,7 @@ impl WgpuDevice {
             is_discrete,
             ..Default::default()
         };
-        Self { adapter, info, gpu: OnceLock::new() }
+        Self { adapter, info, gpu: OnceLock::new(), _driver_release: crate::backend::DriverRelease }
     }
 
     fn gpu(&self) -> Result<Arc<Gpu>> {

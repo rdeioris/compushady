@@ -1240,14 +1240,14 @@ thread_local! {
 
 /// Take the driver lock in a `Drop::drop` and keep it while the struct's fields are dropped:
 /// the struct's last field must be a [`DriverRelease`], which releases it.
-#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "d3d12", windows), feature = "wgpu")), allow(dead_code))]
 pub(crate) fn driver_lock_for_fields() {
     let guard = driver_lock();
     DRIVER_STASH.with(|s| s.borrow_mut().push(guard));
 }
 
 /// Last field of a struct whose `Drop` calls [`driver_lock_for_fields`].
-#[cfg_attr(not(all(feature = "d3d12", windows)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "d3d12", windows), feature = "wgpu")), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct DriverRelease;
 
