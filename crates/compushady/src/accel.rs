@@ -137,8 +137,9 @@ pub(crate) enum Built {
     Tlas(Vec<(Weak<AccelState>, InstanceFlags)>),
     /// A TLAS built from a [`TlasInstances`] of room for `.1` instances: D3D12 and Vulkan build
     /// that many natively (the unused ones inactive), so an update from a slice, or from
-    /// instances of another room, cannot refit it (review I-2).
-    TlasFrom(Vec<(Weak<AccelState>, InstanceFlags)>, u32),
+    /// instances of another room, cannot refit it (review I-2). Shared with the
+    /// [`TlasInstances`]' record while writes keep its BLASes and flags.
+    TlasFrom(Arc<Vec<(Weak<AccelState>, InstanceFlags)>>, u32),
 }
 
 fn same_instances(a: &[(Weak<AccelState>, InstanceFlags)], b: &[(Weak<AccelState>, InstanceFlags)]) -> bool {
@@ -150,7 +151,7 @@ impl PartialEq for Built {
         match (self, other) {
             (Built::Blas(a), Built::Blas(b)) => a == b,
             (Built::Tlas(a), Built::Tlas(b)) => same_instances(a, b),
-            (Built::TlasFrom(a, m), Built::TlasFrom(b, n)) => m == n && same_instances(a, b),
+            (Built::TlasFrom(a, m), Built::TlasFrom(b, n)) => m == n && (Arc::ptr_eq(a, b) || same_instances(a, b)),
             _ => false,
         }
     }
@@ -545,8 +546,8 @@ impl AccelList {
                         }
                         None => w.built(f.source.max),
                     };
-                    for i in &w.instances {
-                        if !last.contains_key(&i.blas.state.key()) && i.blas.state.submitted().is_none() {
+                    for b in &w.blases {
+                        if !last.contains_key(&b.state.key()) && b.state.submitted().is_none() {
                             return Err(Error::Value(format!("{}: a TLAS build from instances references a BLAS that no earlier build has built", f.tlas.name())));
                         }
                     }
@@ -566,15 +567,15 @@ impl AccelList {
                     if let Some((generation, seen)) = &f.seen
                         && *generation != w.generation
                     {
-                        for i in &w.instances {
-                            let key = crate::resource_key(&i.blas.inner);
+                        for b in &w.blases {
+                            let key = crate::resource_key(&b.inner);
                             if !seen.contains(&key) {
-                                unseen.push((key, i.blas.inner.clone()));
+                                unseen.push((key, b.inner.clone()));
                             }
                         }
                     }
                     // Read at execution: the TLAS references these BLASes from this submission on.
-                    let held = f.pinned.is_none().then(|| (&f.tlas, w.instances.iter().map(|i| i.blas.inner.clone()).collect()));
+                    let held = f.pinned.is_none().then(|| (&f.tlas, w.blases.iter().map(|b| b.inner.clone()).collect()));
                     last.insert(f.tlas.state.key(), (f.tlas.state.clone(), built, held));
                     for (key, blas) in unseen {
                         if !out.unseen.iter().any(|(k, _)| *k == key) {
@@ -659,7 +660,7 @@ impl Resolved<'_> {
         let mut blases: Vec<Blas> = Vec::new();
         for (_, _, mut w) in self.locked {
             w.last_user = Some(fence.clone());
-            blases.extend(w.instances.iter().map(|i| i.blas.clone()));
+            blases.extend(w.blases.iter().cloned());
         }
         Some(Arc::new(blases) as Keep)
     }
@@ -936,6 +937,12 @@ pub(crate) struct StoredInstance {
 #[derive(Default)]
 pub(crate) struct Written {
     pub(crate) instances: Vec<StoredInstance>,
+    /// The instances' BLASes and flags, as a build from them records them: rebuilt only when a
+    /// write changes them, so a build that moves instances compares with its last by address.
+    record: Arc<Vec<(Weak<AccelState>, InstanceFlags)>>,
+    /// The instances' BLASes, each once (thousands of instances share a few): what the submit
+    /// checks, references from the TLAS and keeps alive.
+    pub(crate) blases: Vec<Blas>,
     /// Counts the writes: a Metal one-shot list compares it at submit (review I-6).
     pub(crate) generation: u64,
     /// The last submission that reads or writes the instances: `write` waits for it to be done
@@ -946,7 +953,14 @@ pub(crate) struct Written {
 impl Written {
     /// The record of a build from these instances, in a `TlasInstances` of room for `max`.
     pub(crate) fn built(&self, max: u32) -> Built {
-        Built::TlasFrom(instance_records(self.instances.iter().map(|i| (&i.blas, i.flags))), max)
+        Built::TlasFrom(self.record.clone(), max)
+    }
+
+    /// The record and the BLAS set, after a write that changed the instances' BLASes or flags.
+    fn index(&mut self) {
+        self.record = Arc::new(instance_records(self.instances.iter().map(|i| (&i.blas, i.flags))));
+        let mut seen = std::collections::HashSet::new();
+        self.blases = self.instances.iter().filter(|i| seen.insert(i.blas.state.key())).map(|i| i.blas.clone()).collect();
     }
 }
 
@@ -1082,13 +1096,23 @@ impl TlasInstances {
         let stored = instances
             .iter()
             .map(|i| StoredInstance { blas: i.blas.clone(), flags: i.flags, id: i.id });
-        match first {
-            None => w.instances = stored.collect(),
+        let same = match first {
+            None => {
+                w.instances = stored.collect();
+                false
+            }
             Some(first) => {
                 let first = first as usize;
                 let end = (first + instances.len()).min(w.instances.len());
+                // Only transforms or ids changed: the record and the BLAS set stand.
+                let same = end - first == instances.len()
+                    && w.instances[first..end].iter().zip(instances).all(|(o, n)| Arc::ptr_eq(&o.blas.state, &n.blas.state) && o.flags == n.flags);
                 w.instances.splice(first..end, stored);
+                same
             }
+        };
+        if !same {
+            w.index();
         }
         w.generation += 1;
         Ok(())

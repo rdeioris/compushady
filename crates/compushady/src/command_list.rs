@@ -2219,12 +2219,12 @@ impl CommandList {
             // Encoded now (Metal), with the count and BLASes written so far: checked at submit
             // against the instances' generation. The BLASes are known now, so they are tracked.
             let w = instances.shared.lock();
-            for i in &w.instances {
-                self.touch(&mut uses, &i.blas.inner, Access::AccelRead, Stages::ACCEL_BUILD);
+            for b in &w.blases {
+                self.touch(&mut uses, &b.inner, Access::AccelRead, Stages::ACCEL_BUILD);
             }
             let built = w.built(instances.max);
             let generation = w.generation;
-            let blases = crate::accel::blas_set(w.instances.iter().map(|i| &i.blas.inner));
+            let blases = crate::accel::blas_set(w.blases.iter().map(|b| &b.inner));
             // Held while the backend encodes, so it encodes what `generation` wrote.
             self.run(&uses, false, op)?;
             drop(w);
@@ -2240,7 +2240,7 @@ impl CommandList {
             self.touch(&mut uses, &instances.shared.buffer, Access::ShaderRead, Stages::ACCEL_BUILD);
             let (generation, mut blases) = {
                 let w = instances.shared.lock();
-                (w.generation, w.instances.iter().map(|i| i.blas.inner.clone()).collect::<Vec<_>>())
+                (w.generation, w.blases.iter().map(|b| b.inner.clone()).collect::<Vec<_>>())
             };
             blases.extend(self.accel.blases_written().filter_map(|k| self.resources.get(&k).cloned()));
             let blases = crate::accel::blas_set(blases.iter());
