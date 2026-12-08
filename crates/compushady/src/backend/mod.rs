@@ -240,6 +240,21 @@ pub trait DeviceImpl: Send + Sync {
         let _ = desc;
         Err(crate::Error::Unsupported(format!("video encoding on the {} backend", self.backend().name())))
     }
+    /// This device as another copy of the crate adopts it (spec §3.1).
+    fn export_native(&self) -> Result<crate::NativeDevice> {
+        Err(crate::Error::Unsupported(format!("native device export on the {} backend", self.backend().name())))
+    }
+    /// A buffer of the device this one was adopted from, or that adopted this one.
+    /// Safety: `native` names a live buffer of this VkDevice/ID3D12Device/MTLDevice of `desc`.
+    unsafe fn adopt_buffer(&self, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (native, desc);
+        Err(crate::Error::Unsupported(format!("native buffer adoption on the {} backend", self.backend().name())))
+    }
+    /// As `adopt_buffer`, for a texture of `desc`, resting in COMMON/GENERAL.
+    unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (native, desc);
+        Err(crate::Error::Unsupported(format!("native texture adoption on the {} backend", self.backend().name())))
+    }
     /// A command list recording work to submit as one unit (`desc.reusable`: from
     /// `Device::create_reusable_command_list`, so `CommandListImpl::finish` may follow).
     fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>>;
@@ -896,6 +911,11 @@ pub fn read_vec<R: ResourceImpl + ?Sized>(resource: &R, offset: u64, len: usize)
 pub trait ResourceImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn info(&self) -> &ResourceInfo;
+    /// This resource's native handles (spec §3.2). The core refuses views, sparse resources and
+    /// acceleration structures before calling it.
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        Err(crate::Error::Unsupported("native resource export on this backend".into()))
+    }
     /// Write `data` at `offset` of a CPU visible (upload) resource. Bounds already checked.
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
     /// Read `out.len()` bytes at `offset` of a CPU visible (readback) resource. Bounds already checked.
@@ -1264,6 +1284,21 @@ pub(crate) fn driver_lock() -> DriverGuard {
     let guard = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
     DRIVER_HELD.with(|h| h.set(true));
     DriverGuard(Some(guard))
+}
+
+/// A device of `native`, on the backend it names (spec §3.1). The version is checked by the core.
+pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
+    match native.backend {
+        #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+        crate::NATIVE_BACKEND_VULKAN => unsafe { vulkan::adopt(native) },
+        #[cfg(all(feature = "d3d12", windows))]
+        crate::NATIVE_BACKEND_D3D12 => unsafe { d3d12::adopt(native) },
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        crate::NATIVE_BACKEND_METAL => unsafe { metal::adopt(native) },
+        #[cfg(test)]
+        crate::fake::NATIVE_BACKEND_FAKE => unsafe { crate::fake::adopt(native) },
+        b => Err(crate::Error::Unsupported(format!("native devices of backend {b} (not built into this copy)"))),
+    }
 }
 
 pub fn discover(kind: BackendKind, options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {

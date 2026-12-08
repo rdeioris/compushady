@@ -155,7 +155,9 @@ impl Device {
             drop(state);
             self.observe(body.wait_ready())?;
         };
-        let (fence, read) = self.submit_parts(
+        // Until after the lock: what the submissions release drops unlocked.
+        let released = crate::backend::AfterLock::begin();
+        let (fence, read, mut state) = self.submit_parts_locked(
             state,
             &r.parts,
             None,
@@ -170,6 +172,16 @@ impl Device {
             },
             |fence, submission| self.lost.record(queue, kind, r.id, submission, label, r.events.clone(), fence),
         )?;
+        // Resources shared with another copy end the submission in COMMON (spec
+        // 2026-12-08-native-adopt D11): the body stays as recorded, and a settle tail follows it
+        // on its queue under the same lock. The caller's fence is the tail's, which covers both.
+        let tail = self.submit_rest_tail(&mut state, &r.parts);
+        drop(state);
+        drop(released);
+        let fence = match tail? {
+            Some(tail) => tail,
+            None => fence,
+        };
         let mut keep = vec![list.inner.clone() as Keep];
         keep.extend(read);
         Ok(Fence::new(fence, queue, keep, &self.waits, &self.lost))

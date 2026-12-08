@@ -208,6 +208,15 @@ pub(crate) fn storage_options(heap_type: HeapType) -> MTLResourceOptions {
     }
 }
 
+/// A device of another copy of the crate (spec 2026-12-08-native-adopt §3.1).
+///
+/// # Safety
+/// `native` comes from `Device::export_native` of a live Metal device.
+pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
+    let _ = native;
+    Err(crate::Error::Unsupported("native device adoption on the Metal backend".into()))
+}
+
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
     #[cfg(target_os = "macos")]

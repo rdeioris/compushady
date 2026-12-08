@@ -1,0 +1,195 @@
+//! Sharing one GPU device and its resources between two copies of compushady in one process
+//! (spec 2026-12-08-native-adopt). The structs are the C ABI: `compushady-capi` and the Python
+//! module mirror them field for field.
+
+// The queue lock is taken by the backends' queue calls (Tasks 2 to 4); until then only the
+// fake backend uses it.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::ffi::c_void;
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::{Error, Result};
+
+/// The layout version of [`NativeDevice`] and [`NativeResource`].
+pub const NATIVE_VERSION: u32 = 1;
+pub const NATIVE_BACKEND_VULKAN: u32 = 1;
+pub const NATIVE_BACKEND_D3D12: u32 = 2;
+pub const NATIVE_BACKEND_METAL: u32 = 3;
+/// The resting state (D3D12 COMMON, Vulkan GENERAL, Metal: no state): the only one defined.
+pub const NATIVE_STATE_COMMON: u32 = 0;
+
+/// The queue lock of a device, shared by every copy that uses the device: whoever calls a queue
+/// (submit, sparse bind, present, wait idle) holds it for the call. `lock`/`unlock` are never
+/// null in an exported struct; `Option` only lets adoption refuse a zeroed one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeLock {
+    pub ctx: *const c_void,
+    pub lock: Option<unsafe extern "C" fn(*const c_void)>,
+    pub unlock: Option<unsafe extern "C" fn(*const c_void)>,
+}
+
+// The context is only passed back to the two functions, from any thread.
+unsafe impl Send for NativeLock {}
+unsafe impl Sync for NativeLock {}
+
+/// A device as another copy adopts it ([`crate::Device::export_native`]). `handles` per backend:
+/// - Vulkan: VkInstance, VkPhysicalDevice, VkDevice, vkGetInstanceProcAddr, then main, compute,
+///   copy and video queue as `family | index << 32` (`u64::MAX`: none of its own).
+/// - D3D12: ID3D12Device, then the DIRECT, COMPUTE and COPY ID3D12CommandQueue.
+/// - Metal: MTLDevice, then the main, compute and copy MTLCommandQueue.
+///
+/// The exporting device must outlive every device adopted from it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeDevice {
+    pub version: u32,
+    pub backend: u32,
+    pub handles: [u64; 8],
+    /// Vulkan: the features the device was created with (backend private bits); 0 elsewhere.
+    pub features: u64,
+    pub queue_lock: NativeLock,
+}
+
+/// A buffer or texture as another copy adopts it ([`crate::Resource::export_native`]).
+/// `handles`: Vulkan VkBuffer or VkImage, then its VkDeviceMemory; D3D12 ID3D12Resource;
+/// Metal MTLBuffer or MTLTexture, then the chroma texture of an NV12 texture.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeResource {
+    pub version: u32,
+    pub handles: [u64; 2],
+    /// Vulkan: the offset the resource is bound at in its memory; 0 elsewhere.
+    pub offset: u64,
+    /// Always [`NATIVE_STATE_COMMON`].
+    pub state: u32,
+}
+
+/// A device's own queue lock: a mutex that outlives no guard (locked and unlocked by C calls).
+pub(crate) struct RawLock {
+    held: Mutex<bool>,
+    free: Condvar,
+}
+
+unsafe extern "C" fn raw_lock(ctx: *const c_void) {
+    let l = unsafe { &*(ctx as *const RawLock) };
+    let mut held = l.held.lock().unwrap_or_else(|e| e.into_inner());
+    while *held {
+        held = l.free.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+    *held = true;
+}
+
+unsafe extern "C" fn raw_unlock(ctx: *const c_void) {
+    let l = unsafe { &*(ctx as *const RawLock) };
+    *l.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    l.free.notify_one();
+}
+
+/// The lock around every queue call of a device (spec §4.1): the device's own, or the one of the
+/// device it was adopted from. Not reentrant: held only around the queue call itself, innermost.
+pub(crate) enum QueueLock {
+    Own(Arc<RawLock>),
+    Foreign(NativeLock),
+}
+
+pub(crate) struct QueueGuard<'a>(&'a QueueLock);
+
+impl QueueLock {
+    pub fn new() -> Self {
+        QueueLock::Own(Arc::new(RawLock { held: Mutex::new(false), free: Condvar::new() }))
+    }
+
+    pub fn foreign(native: NativeLock) -> Result<Self> {
+        if native.lock.is_none() || native.unlock.is_none() {
+            return Err(Error::Value("the native device has no queue lock".into()));
+        }
+        Ok(QueueLock::Foreign(native))
+    }
+
+    pub fn hold(&self) -> QueueGuard<'_> {
+        let n = self.native();
+        unsafe { (n.lock.unwrap())(n.ctx) };
+        QueueGuard(self)
+    }
+
+    /// The lock as exported: ours points into this `QueueLock`, which must outlive the adopters.
+    pub fn native(&self) -> NativeLock {
+        match self {
+            QueueLock::Own(l) => NativeLock { ctx: Arc::as_ptr(l) as *const c_void, lock: Some(raw_lock), unlock: Some(raw_unlock) },
+            QueueLock::Foreign(n) => *n,
+        }
+    }
+}
+
+impl Drop for QueueGuard<'_> {
+    fn drop(&mut self) {
+        let n = self.0.native();
+        unsafe { (n.unlock.unwrap())(n.ctx) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn layouts_are_the_abi() {
+        assert_eq!(std::mem::size_of::<NativeLock>(), 3 * std::mem::size_of::<usize>());
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<NativeDevice>(), 104);
+            assert_eq!(std::mem::offset_of!(NativeDevice, handles), 8);
+            assert_eq!(std::mem::offset_of!(NativeDevice, features), 72);
+            assert_eq!(std::mem::offset_of!(NativeDevice, queue_lock), 80);
+            assert_eq!(std::mem::size_of::<NativeResource>(), 40);
+            assert_eq!(std::mem::offset_of!(NativeResource, handles), 8);
+            assert_eq!(std::mem::offset_of!(NativeResource, offset), 24);
+            assert_eq!(std::mem::offset_of!(NativeResource, state), 32);
+        }
+    }
+
+    #[test]
+    fn own_lock_excludes_and_exports_itself() {
+        let lock = QueueLock::new();
+        let native = lock.native();
+        let g = lock.hold();
+        // Another thread taking the exported lock waits for `g`.
+        let taken = Arc::new(AtomicU32::new(0));
+        let t = {
+            let taken = taken.clone();
+            let ctx = native.ctx as usize;
+            let (l, u) = (native.lock.unwrap(), native.unlock.unwrap());
+            std::thread::spawn(move || unsafe {
+                l(ctx as *const c_void);
+                taken.store(1, Ordering::SeqCst);
+                u(ctx as *const c_void);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(taken.load(Ordering::SeqCst), 0);
+        drop(g);
+        t.join().unwrap();
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn foreign_lock_calls_through() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn l(_: *const c_void) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn u(_: *const c_void) {
+            CALLS.fetch_add(10, Ordering::SeqCst);
+        }
+        let lock = QueueLock::foreign(NativeLock { ctx: std::ptr::null(), lock: Some(l), unlock: Some(u) }).unwrap();
+        drop(lock.hold());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 11);
+        // An adopter re-exports the exporter's lock unchanged.
+        assert_eq!(lock.native().lock.map(|f| f as usize), Some(l as *const () as usize));
+        let none = NativeLock { ctx: std::ptr::null(), lock: None, unlock: Some(u) };
+        assert!(matches!(QueueLock::foreign(none), Err(crate::Error::Value(_))));
+    }
+}

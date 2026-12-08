@@ -11,7 +11,10 @@ use crate::backend::{
 };
 use crate::stamps::{MAIN, QUEUES};
 use crate::tracker::{Access, Stages, State, Sub};
-use crate::{BackendKind, BindingClass, BufferDesc, Capabilities, Device, DeviceInfo, Error, Format, FormatCaps, HeapType, QueueKind, Result, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+use crate::{BackendKind, BindingClass, BufferDesc, Capabilities, Device, DeviceInfo, Error, Format, FormatCaps, HeapType, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeDevice, NativeResource, QueueKind, QueueLock, Result, SamplerDesc, ShaderBinaryType, ShaderBlob, TextureDesc};
+
+/// The fake backend's number in `NativeDevice::backend`.
+pub(crate) const NATIVE_BACKEND_FAKE: u32 = 0xfa4e;
 
 /// What the fake backend saw.
 #[derive(Default)]
@@ -393,6 +396,9 @@ impl ResourceImpl for FakeResource {
     fn is_acceleration_structure(&self) -> bool {
         self.2
     }
+    fn export_native(&self) -> Result<NativeResource> {
+        Ok(NativeResource { version: NATIVE_VERSION, handles: [self as *const _ as u64, 0], offset: 0, state: NATIVE_STATE_COMMON })
+    }
     fn view(&self, this: &Arc<dyn ResourceImpl>, v: &crate::view::ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(FakeView { parent: this.clone(), view: v.clone() }))
     }
@@ -500,11 +506,21 @@ impl RayTracerImpl for FakeRayTracer {
 pub(crate) struct FakeDevice {
     info: DeviceInfo,
     log: Arc<Mutex<Log>>,
+    lock: QueueLock,
 }
 
 impl FakeDevice {
     pub(crate) fn new(log: Arc<Mutex<Log>>) -> Self {
-        Self { info: DeviceInfo::default(), log }
+        Self { info: DeviceInfo::default(), log, lock: QueueLock::new() }
+    }
+
+    fn buffer_info(desc: &BufferDesc) -> ResourceInfo {
+        ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: desc.size, row_pitch: 0, heap_type: desc.heap_type }
+    }
+
+    fn texture_info(desc: &TextureDesc) -> ResourceInfo {
+        let size = desc.width as u64 * desc.height as u64 * desc.depth as u64 * 4;
+        ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch: desc.width * 4, heap_type: HeapType::Default }
     }
 
     fn accel(&self, size: u64) -> Arc<dyn ResourceImpl> {
@@ -566,13 +582,20 @@ impl DeviceImpl for FakeDevice {
         unimplemented!()
     }
     fn create_buffer(&self, desc: &BufferDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
-        let info = ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: desc.size, row_pitch: 0, heap_type: desc.heap_type };
-        Ok(Arc::new(FakeResource(info, self.log.clone(), false)))
+        Ok(Arc::new(FakeResource(Self::buffer_info(desc), self.log.clone(), false)))
     }
     fn create_texture(&self, desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
-        let size = desc.width as u64 * desc.height as u64 * desc.depth as u64 * 4;
-        let info = ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch: desc.width * 4, heap_type: HeapType::Default };
-        Ok(Arc::new(FakeResource(info, self.log.clone(), false)))
+        Ok(Arc::new(FakeResource(Self::texture_info(desc), self.log.clone(), false)))
+    }
+    /// Handle 0 is the log: an adopted fake device logs into the exporter's.
+    fn export_native(&self) -> Result<NativeDevice> {
+        Ok(NativeDevice { version: NATIVE_VERSION, backend: NATIVE_BACKEND_FAKE, handles: [Arc::as_ptr(&self.log) as u64, 0, 0, 0, 0, 0, 0, 0], features: 0, queue_lock: self.lock.native() })
+    }
+    unsafe fn adopt_buffer(&self, _native: &NativeResource, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(FakeResource(Self::buffer_info(desc), self.log.clone(), false)))
+    }
+    unsafe fn adopt_texture(&self, _native: &NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(FakeResource(Self::texture_info(desc), self.log.clone(), false)))
     }
     fn format_caps(&self, format: Format) -> FormatCaps {
         // Depth-stencil textures too (kind checks refuse their copies on extra queues).
@@ -674,6 +697,19 @@ impl TimestampsImpl for FakeTimestamps {
     }
 }
 
+/// A fake device over the log and the queue lock of the fake device `native` exported.
+///
+/// # Safety
+/// The exporting device is alive.
+pub(crate) unsafe fn adopt(native: &NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
+    let ptr = native.handles[0] as *const Mutex<Log>;
+    let log = unsafe {
+        Arc::increment_strong_count(ptr);
+        Arc::from_raw(ptr)
+    };
+    Ok(Arc::new(FakeDevice { info: DeviceInfo::default(), log, lock: QueueLock::foreign(native.queue_lock)? }))
+}
+
 pub(crate) fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
     let log = Arc::new(Mutex::new(Log { fail_record, ..Default::default() }));
     (Device::wrap(Arc::new(FakeDevice::new(log.clone())), false), log)
@@ -684,4 +720,206 @@ pub(crate) fn fake(fail_record: Option<usize>) -> (Device, Arc<Mutex<Log>>) {
 pub(crate) fn fake_queues(queues: usize) -> (Device, Arc<Mutex<Log>>) {
     let log = Arc::new(Mutex::new(Log { queues, pending: true, ..Default::default() }));
     (Device::wrap(Arc::new(FakeDevice::new(log.clone())), false), log)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Export and adoption, and the resting rule (spec 2026-12-08-native-adopt), on the fake.
+    use super::*;
+    use crate::tracker::{State, Sub};
+    use crate::{BufferViewDesc, CopyRegion, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeResource, tracked_key};
+
+    fn desc(size: u64) -> BufferDesc {
+        BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false }
+    }
+
+    #[test]
+    fn adopt_checks_version_and_backend() {
+        let (d, _) = fake(None);
+        let mut n = d.export_native().unwrap();
+        n.version = 7;
+        let e = unsafe { Device::adopt_native(&n) }.err().unwrap();
+        // Both versions named.
+        assert!(matches!(&e, Error::Unsupported(m) if m.contains('7') && m.contains(&NATIVE_VERSION.to_string())), "{e:?}");
+        n.version = NATIVE_VERSION;
+        n.backend = 99;
+        assert!(matches!(unsafe { Device::adopt_native(&n) }, Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn adopted_devices_share_the_log_and_the_lock() {
+        let (d, log) = fake(None);
+        let n = d.export_native().unwrap();
+        let a = unsafe { Device::adopt_native(&n) }.unwrap();
+        let before = log.lock().unwrap().submitted.len();
+        Device::finish(a.submit(a.create_command_list().unwrap()).unwrap()).unwrap();
+        assert_eq!(log.lock().unwrap().submitted.len(), before + 1);
+        // The adopter re-exports the exporter's lock.
+        let m = a.export_native().unwrap();
+        assert_eq!(m.queue_lock.ctx, n.queue_lock.ctx);
+        let zeroed = crate::NativeDevice { queue_lock: crate::NativeLock { ctx: std::ptr::null(), lock: None, unlock: None }, ..n };
+        assert!(matches!(unsafe { Device::adopt_native(&zeroed) }, Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn adopt_resource_checks() {
+        let (d, _) = fake(None);
+        let mut n = NativeResource { version: NATIVE_VERSION, handles: [1, 0], offset: 0, state: 5 };
+        assert!(matches!(unsafe { d.adopt_buffer(&n, desc(256)) }, Err(Error::Value(_))));
+        n.state = NATIVE_STATE_COMMON;
+        assert!(matches!(unsafe { d.adopt_buffer(&n, desc(0)) }, Err(Error::Buffer(_))));
+        assert!(matches!(unsafe { d.adopt_buffer(&n, BufferDesc { sparse: true, ..desc(256) }) }, Err(Error::Unsupported(_))));
+        n.version = 2;
+        assert!(matches!(unsafe { d.adopt_buffer(&n, desc(256)) }, Err(Error::Unsupported(_))));
+        n.version = NATIVE_VERSION;
+        let b = unsafe { d.adopt_buffer(&n, desc(256)) }.unwrap();
+        assert_eq!(b.info().size, 256);
+        // Adopted resources rest from the start.
+        assert!(d.state.lock().unwrap().is_resting(tracked_key(&b.inner)));
+        let t = unsafe { d.adopt_texture(&n, TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)) }.unwrap();
+        assert_eq!(t.info().width(), 8);
+        assert!(matches!(unsafe { d.adopt_texture(&n, TextureDesc::d2(0, 8, Format::R8G8B8A8_UNORM)) }, Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn resting_resources_end_each_submission_in_common() {
+        let (d, log) = fake(None);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let other = d.create_buffer(desc(256)).unwrap();
+        let n = b.export_native().unwrap();
+        assert_eq!(n.state, NATIVE_STATE_COMMON);
+        assert!(d.state.lock().unwrap().is_resting(tracked_key(&b.inner)));
+        let settles = log.lock().unwrap().settles;
+        let full_barriers = log.lock().unwrap().full_barriers;
+        let mut list = d.create_command_list().unwrap();
+        list.copy(&other, &b, &CopyRegion::default()).unwrap();
+        Device::finish(d.submit(list).unwrap()).unwrap();
+        let l = log.lock().unwrap();
+        // One settle of `b` (the resting one), none of `other`, after a full barrier.
+        assert_eq!(l.settles, settles + 1);
+        assert_eq!(l.full_barriers, full_barriers + 1);
+        assert_eq!(l.ops.iter().rev().take(2).collect::<Vec<_>>(), [&"full_barrier", &"Copy"]);
+        assert_eq!(l.submitted.last().unwrap().settles, 1);
+        drop(l);
+        let state = d.state.lock().unwrap();
+        assert_eq!(state.states_of(tracked_key(&b.inner)), vec![(Sub::Whole, State::COMMON)]);
+        assert_ne!(state.states_of(tracked_key(&other.inner)), vec![(Sub::Whole, State::COMMON)]);
+    }
+
+    #[test]
+    fn unused_resting_resources_are_left_alone() {
+        let (d, log) = fake(None);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let (x, y) = (d.create_buffer(desc(4)).unwrap(), d.create_buffer(desc(4)).unwrap());
+        b.export_native().unwrap();
+        let (settles, full_barriers) = {
+            let l = log.lock().unwrap();
+            (l.settles, l.full_barriers)
+        };
+        let mut list = d.create_command_list().unwrap();
+        list.copy(&x, &y, &CopyRegion::default()).unwrap();
+        Device::finish(d.submit(list).unwrap()).unwrap();
+        let l = log.lock().unwrap();
+        assert_eq!(l.settles, settles);
+        assert_eq!(l.full_barriers, full_barriers);
+    }
+
+    #[test]
+    fn dropping_a_resting_resource_forgets_it() {
+        let (d, _) = fake(None);
+        let b = d.create_buffer(desc(256)).unwrap();
+        b.export_native().unwrap();
+        let key = tracked_key(&b.inner);
+        drop(b);
+        assert!(!d.state.lock().unwrap().is_resting(key));
+    }
+
+    #[test]
+    fn recorded_lists_with_resting_resources_get_a_settle_tail() {
+        let (d, log) = fake(None);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let x = d.create_buffer(desc(256)).unwrap();
+        let mut list = d.create_reusable_command_list().unwrap();
+        list.copy(&x, &b, &CopyRegion::default()).unwrap();
+        let rec = list.finish().unwrap();
+        b.export_native().unwrap();
+        let (settles, submitted) = {
+            let l = log.lock().unwrap();
+            (l.settles, l.submitted.len())
+        };
+        for _ in 0..2 {
+            let fence = d.submit_recorded(&rec).unwrap();
+            // The caller's fence is the tail's: it follows the body on the same queue.
+            let l = log.lock().unwrap();
+            let (body, tail) = (&l.submitted[l.submitted.len() - 2], l.submitted.last().unwrap());
+            assert_eq!((body.queue, body.settles, tail.queue, tail.settles), (MAIN, 0, MAIN, 1));
+            assert!(tail.full && tail.waits.is_empty() && tail.fixups.is_empty());
+            assert_eq!(fence.point(), Some((MAIN, tail.value)));
+            drop(l);
+            Device::finish(fence).unwrap();
+            assert_eq!(d.state.lock().unwrap().states_of(tracked_key(&b.inner)), vec![(Sub::Whole, State::COMMON)]);
+        }
+        let l = log.lock().unwrap();
+        assert_eq!(l.settles, settles + 2);
+        assert_eq!(l.submitted.len(), submitted + 4);
+        drop(l);
+        // The body is submitted as recorded, not replayed one-shot.
+        assert_eq!((rec.debug_submit_count(), rec.debug_replays()), (2, 0));
+    }
+
+    #[test]
+    fn recorded_lists_without_resting_resources_get_no_tail() {
+        let (d, log) = fake(None);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let (x, y) = (d.create_buffer(desc(256)).unwrap(), d.create_buffer(desc(256)).unwrap());
+        b.export_native().unwrap();
+        let mut list = d.create_reusable_command_list().unwrap();
+        list.copy(&x, &y, &CopyRegion::default()).unwrap();
+        let rec = list.finish().unwrap();
+        let submitted = log.lock().unwrap().submitted.len();
+        Device::finish(d.submit_recorded(&rec).unwrap()).unwrap();
+        assert_eq!(log.lock().unwrap().submitted.len(), submitted + 1);
+    }
+
+    #[test]
+    fn other_queues_wait_for_the_settle() {
+        // The settle is a write (a layout transition on Vulkan): a read of the resting resource
+        // on another queue waits for it, where a read after a read would not.
+        let (d, log) = fake_queues(2);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let (x, y) = (d.create_buffer(desc(256)).unwrap(), d.create_buffer(desc(256)).unwrap());
+        let mut rec = d.create_reusable_command_list().unwrap();
+        rec.copy(&b, &x, &CopyRegion::default()).unwrap();
+        let rec = rec.finish().unwrap();
+        b.export_native().unwrap();
+        let compute_read = |d: &Device| {
+            let mut list = d.create_command_list_for(QueueKind::Compute).unwrap();
+            list.copy(&b, &y, &CopyRegion::default()).unwrap();
+            d.submit(list).unwrap()
+        };
+        // One-shot: the settle is in the list.
+        let mut list = d.create_command_list().unwrap();
+        list.copy(&b, &x, &CopyRegion::default()).unwrap();
+        let _one_shot = d.submit(list).unwrap();
+        let main = log.lock().unwrap().submitted.last().unwrap().value;
+        let _read = compute_read(&d);
+        assert_eq!(log.lock().unwrap().submitted.last().unwrap().waits, [(MAIN, main)]);
+        // Recorded: the settle is in the tail.
+        let _tail = d.submit_recorded(&rec).unwrap();
+        let tail = log.lock().unwrap().submitted.last().unwrap().value;
+        let _read = compute_read(&d);
+        assert_eq!(log.lock().unwrap().submitted.last().unwrap().waits, [(MAIN, tail)]);
+    }
+
+    #[test]
+    fn export_refuses_views_and_sparse() {
+        let (d, _) = fake(None);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let v = b.buffer_view(&BufferViewDesc { offset: 0, size: 64, ..Default::default() }).unwrap();
+        assert!(matches!(v.export_native(), Err(Error::Unsupported(_))));
+        let s = d.create_buffer(BufferDesc { sparse: true, ..desc(65536) }).unwrap();
+        assert!(matches!(s.export_native(), Err(Error::Unsupported(_))));
+        let n = b.export_native().unwrap();
+        assert_eq!((n.version, n.offset, n.state), (NATIVE_VERSION, 0, NATIVE_STATE_COMMON));
+    }
 }

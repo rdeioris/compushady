@@ -31,6 +31,7 @@ mod heap;
 mod layout;
 mod lost;
 mod micromap;
+mod native;
 mod oplog;
 mod queue;
 mod groups;
@@ -64,6 +65,9 @@ pub use fence::{Fence, GpuFuture};
 pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
+pub use native::{NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeDevice, NativeLock, NativeResource};
+#[allow(unused_imports)]
+pub(crate) use native::QueueLock;
 pub use micromap::{
     BlasMicromap, MICROMAP_BUILD_ALIGNMENT, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_OPAQUE, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, MICROMAP_TRIANGLE_SIZE, Micromap, MicromapFormat, MicromapUsage, micro_triangle,
 };
@@ -123,6 +127,17 @@ pub(crate) fn tracked_parent(r: &Arc<dyn ResourceImpl>) -> Option<&Arc<dyn Resou
 pub(crate) fn not_a_buffer_view(r: &Resource, what: &str) -> Result<()> {
     if r.inner.buffer_view_of().is_some() {
         return Err(Error::Value(format!("{what}: a buffer view cannot be used here: give its buffer (and an offset)")));
+    }
+    Ok(())
+}
+
+/// The version and state checks of a resource to adopt.
+fn check_native_resource(native: &NativeResource) -> Result<()> {
+    if native.version != NATIVE_VERSION {
+        return Err(Error::Unsupported(format!("native resource version {} (this copy has version {NATIVE_VERSION})", native.version)));
+    }
+    if native.state != NATIVE_STATE_COMMON {
+        return Err(Error::Value(format!("native resource state {} (only {NATIVE_STATE_COMMON}, COMMON, is defined)", native.state)));
     }
     Ok(())
 }
@@ -384,15 +399,7 @@ impl Device {
     /// Create a buffer placed in `heap` at `offset` (or self-allocated with `None`).
     pub fn create_buffer_placed(&self, desc: BufferDesc, heap: Option<(&Heap, u64)>) -> Result<Buffer> {
         self.alive()?;
-        if desc.size == 0 {
-            return Err(Error::Buffer("zero size buffer".into()));
-        }
-        if let Some(format) = desc.format {
-            // typed buffers keep the formats of earlier releases (not RGB9E5, RG11B10 or any new one)
-            if format.pixel_size().is_none() || format.has_stencil() || !crate::backend::legacy_caps(format).sampled {
-                return Err(Error::Buffer("invalid pixel format".into()));
-            }
-        }
+        self.check_buffer_desc(&desc)?;
         if let Some((h, _)) = heap {
             if h.heap_type() != desc.heap_type {
                 return Err(Error::Buffer("Unsupported heap type".into()));
@@ -405,8 +412,44 @@ impl Device {
         self.create_texture_placed(desc, None)
     }
 
+    /// The size and format checks of a new buffer (also of an adopted one).
+    fn check_buffer_desc(&self, desc: &BufferDesc) -> Result<()> {
+        if desc.size == 0 {
+            return Err(Error::Buffer("zero size buffer".into()));
+        }
+        if let Some(format) = desc.format {
+            // typed buffers keep the formats of earlier releases (not RGB9E5, RG11B10 or any new one)
+            if format.pixel_size().is_none() || format.has_stencil() || !crate::backend::legacy_caps(format).sampled {
+                return Err(Error::Buffer("invalid pixel format".into()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_texture_placed(&self, desc: TextureDesc, heap: Option<(&Heap, u64)>) -> Result<Texture> {
         self.alive()?;
+        self.check_texture_desc(&desc)?;
+        if let Some((h, _)) = heap {
+            if h.heap_type() != HeapType::Default {
+                let msg = "Unsupported heap type".to_string();
+                return Err(match desc.dimension {
+                    TextureDimension::D1 => Error::Texture1D(msg),
+                    TextureDimension::D2 => Error::Texture2D(msg),
+                    TextureDimension::D3 => Error::Texture3D(msg),
+                });
+            }
+        }
+        let texture = self.new_resource(self.observe(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h));
+        if self.inner.needs_texture_init() {
+            let mut list = self.create_command_list()?;
+            list.init_texture(&texture)?;
+            Device::finish(self.submit(list)?)?;
+        }
+        Ok(texture)
+    }
+
+    /// The size, mip and format checks of a new texture (also of an adopted one).
+    fn check_texture_desc(&self, desc: &TextureDesc) -> Result<()> {
         if desc.width == 0 {
             return Err(Error::Value("invalid width".into()));
         }
@@ -428,27 +471,69 @@ impl Device {
         if desc.format.name().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
-        layout::check_texture(&desc)?;
+        layout::check_texture(desc)?;
         if self.format_caps(desc.format) == FormatCaps::default() {
             return Err(Error::Unsupported(format!("format {} is not supported by this device", desc.format.name().unwrap_or("?"))));
         }
-        if let Some((h, _)) = heap {
-            if h.heap_type() != HeapType::Default {
-                let msg = "Unsupported heap type".to_string();
-                return Err(match desc.dimension {
-                    TextureDimension::D1 => Error::Texture1D(msg),
-                    TextureDimension::D2 => Error::Texture2D(msg),
-                    TextureDimension::D3 => Error::Texture3D(msg),
-                });
-            }
+        Ok(())
+    }
+
+    /// This device for another copy of compushady in the process ([`Device::adopt_native`]).
+    /// This device must outlive every device adopted from it. `Unsupported` on wgpu.
+    pub fn export_native(&self) -> Result<NativeDevice> {
+        self.alive()?;
+        self.inner.export_native()
+    }
+
+    /// The device `native` exported by another copy (spec 2026-12-08-native-adopt §3.1). The
+    /// two copies share its queues under `native.queue_lock`.
+    ///
+    /// # Safety
+    /// `native` comes from [`Device::export_native`] (any copy) and its device is alive.
+    pub unsafe fn adopt_native(native: &NativeDevice) -> Result<Device> {
+        if native.version != NATIVE_VERSION {
+            return Err(Error::Unsupported(format!("native device version {} (this copy has version {NATIVE_VERSION})", native.version)));
         }
-        let texture = self.new_resource(self.observe(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h));
-        if self.inner.needs_texture_init() {
-            let mut list = self.create_command_list()?;
-            list.init_texture(&texture)?;
-            Device::finish(self.submit(list)?)?;
+        Ok(Device::wrap(unsafe { crate::backend::adopt(native)? }, false))
+    }
+
+    /// A buffer exported by the other copy sharing this device (spec §3.2), resting in COMMON.
+    ///
+    /// # Safety
+    /// `native` comes from [`Resource::export_native`] of a buffer of this device, of `desc`,
+    /// alive as long as the result.
+    pub unsafe fn adopt_buffer(&self, native: &NativeResource, desc: BufferDesc) -> Result<Buffer> {
+        self.alive()?;
+        check_native_resource(native)?;
+        self.check_buffer_desc(&desc)?;
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse buffer".into()));
         }
-        Ok(texture)
+        let inner = self.observe(unsafe { self.inner.adopt_buffer(native, &desc) })?;
+        Ok(self.adopted(inner))
+    }
+
+    /// As [`Device::adopt_buffer`], for a texture of `desc`.
+    ///
+    /// # Safety
+    /// As [`Device::adopt_buffer`].
+    pub unsafe fn adopt_texture(&self, native: &NativeResource, desc: TextureDesc) -> Result<Texture> {
+        self.alive()?;
+        check_native_resource(native)?;
+        self.check_texture_desc(&desc)?;
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse texture".into()));
+        }
+        // No init: the exporter initialised it.
+        let inner = self.observe(unsafe { self.inner.adopt_texture(native, &desc) })?;
+        Ok(self.adopted(inner))
+    }
+
+    /// The core handle of an adopted resource: tracked, and resting from the start.
+    fn adopted(&self, inner: Arc<dyn ResourceImpl>) -> Resource {
+        let r = self.new_resource(inner, None);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).rest(tracked_key(&r.inner));
+        r
     }
 
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
@@ -741,6 +826,43 @@ impl Resource {
     pub fn info(&self) -> &ResourceInfo {
         self.inner.info()
     }
+
+    /// This resource for the other copy sharing its device ([`Device::adopt_buffer`],
+    /// [`Device::adopt_texture`]). From now on every submission that uses it leaves it in COMMON.
+    /// Not for views, sparse resources or acceleration structures.
+    pub fn export_native(&self) -> Result<NativeResource> {
+        self.device.alive()?;
+        let info = self.info();
+        let sparse = info.buffer.is_some_and(|b| b.sparse) || info.texture.is_some_and(|t| t.sparse);
+        if self.inner.is_view() || self.inner.is_acceleration_structure() || sparse {
+            return Err(Error::Unsupported("exporting a view, sparse resource or acceleration structure".into()));
+        }
+        let native = self.inner.export_native()?;
+        // As the present path: settle it from wherever the lists left it, under the lock the
+        // submit holds, then rest. The settle is a write on the main queue (a layout transition
+        // on Vulkan): later uses on other queues wait for it.
+        let key = tracked_key(&self.inner);
+        let mut list = self.device.create_command_list()?;
+        list.full_barrier()?;
+        let fence = self.device.submit_with(
+            list,
+            |state, list| {
+                for (sub, from) in state.states_of(key) {
+                    let holder = state.holder_of(key, sub);
+                    list.settle(self, sub, from, holder)?;
+                }
+                Ok(())
+            },
+            |state, value| {
+                let subs: Vec<tracker::Sub> = state.states_of(key).into_iter().map(|(sub, _)| sub).collect();
+                state.commit_rest(key, &subs, stamps::MAIN, value);
+                state.rest(key);
+            },
+        )?;
+        Device::finish(fence)?;
+        Ok(native)
+    }
+
     pub fn size(&self) -> u64 {
         self.info().size
     }

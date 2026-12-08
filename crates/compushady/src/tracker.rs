@@ -514,6 +514,25 @@ impl ListTracker {
         self.last.contains_key(&key)
     }
 
+    /// Every key the list used.
+    pub fn used_keys(&self) -> Vec<ResourceKey> {
+        self.last.keys().copied().collect()
+    }
+
+    /// `used_keys` without collecting them (the per-submission check).
+    pub fn keys(&self) -> impl Iterator<Item = ResourceKey> + '_ {
+        self.last.keys().copied()
+    }
+
+    /// The list's final state of each subresource of `key` it used.
+    pub fn last_states(&self, key: ResourceKey) -> Vec<(Sub, State)> {
+        match self.last.get(&key) {
+            None => Vec::new(),
+            Some(LEntry::Whole(s)) => vec![(Sub::Whole, *s)],
+            Some(LEntry::Subs(v)) => v.iter().enumerate().filter_map(|(m, s)| s.map(|s| (Sub::Sub(m as u32), s))).collect(),
+        }
+    }
+
     /// Operations recorded so far.
     pub fn ops(&self) -> u64 {
         self.ops
@@ -740,6 +759,8 @@ pub(crate) struct DeviceState {
     pub tlas_blases: KeyMap<ResourceKey, TlasBlases>,
     /// Per queue, the fence of the last submission (`Device::wait_idle`).
     pub last_fence: [Option<Arc<dyn FenceImpl>>; QUEUES],
+    /// Resources shared with another copy of the crate (spec 2026-12-08-native-adopt §4.2).
+    resting: KeySet<ResourceKey>,
 }
 
 impl DeviceState {
@@ -752,6 +773,7 @@ impl DeviceState {
             stored: [[0; QUEUES]; QUEUES],
             tlas_blases: KeyMap::default(),
             last_fence: Default::default(),
+            resting: KeySet::default(),
         }
     }
 
@@ -1311,7 +1333,46 @@ impl DeviceState {
         self.records.contains_key(&key)
     }
 
+    /// `key` is shared with another copy (exported or adopted): every submission that uses it
+    /// leaves it in COMMON (spec 2026-12-08-native-adopt §4.2).
+    pub fn rest(&mut self, key: ResourceKey) {
+        self.resting.insert(key);
+        self.set_common(key);
+    }
+
+    pub fn is_resting(&self, key: ResourceKey) -> bool {
+        self.resting.contains(&key)
+    }
+
+    pub fn any_resting(&self, keys: impl IntoIterator<Item = ResourceKey>) -> bool {
+        !self.resting.is_empty() && keys.into_iter().any(|k| self.resting.contains(&k))
+    }
+
+    /// A settle on `queue`, submitted at `value` (a recorded list's tail, or the export of a
+    /// resource), moved `subs` of `key` to COMMON: a write there (a layout transition on
+    /// Vulkan), which later uses on other queues wait for (spec 2026-12-08-native-adopt §4.2).
+    pub fn commit_rest(&mut self, key: ResourceKey, subs: &[Sub], queue: QueueIndex, value: u64) {
+        self.latest[queue] = self.latest[queue].max(value);
+        self.set_common(key);
+        if subs.is_empty() {
+            return;
+        }
+        let records = self.records.entry(key).or_insert(REntry::Whole(Record::default()));
+        for sub in subs {
+            let n = match (&*records, sub) {
+                (REntry::Subs(v), _) => v.len(),
+                (REntry::Whole(_), Sub::Sub(m)) => *m as usize + 1,
+                (REntry::Whole(_), Sub::Whole) => 1,
+            };
+            for r in records.get_mut(*sub, n) {
+                *r = Record::written(queue, value, queue);
+            }
+        }
+        records.collapse();
+    }
+
     pub fn forget(&mut self, key: ResourceKey) {
+        self.resting.remove(&key);
         self.states.remove(&key);
         self.records.remove(&key);
         self.tlas_blases.remove(&key);

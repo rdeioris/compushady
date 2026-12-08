@@ -233,6 +233,15 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
     }
 }
 
+/// A device of another copy of the crate (spec 2026-12-08-native-adopt §3.1).
+///
+/// # Safety
+/// `native` comes from `Device::export_native` of a live Vulkan device.
+pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
+    let _ = native;
+    Err(crate::Error::Unsupported("native device adoption on the Vulkan backend".into()))
+}
+
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let instance = instance(options)?;
     let physical = unsafe { instance.instance.enumerate_physical_devices() }

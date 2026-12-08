@@ -297,6 +297,16 @@ impl Device {
         // Held across the backend submit: submissions and state updates happen in one order.
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prepare(&state, &mut list)?;
+        // Resources shared with another copy end the submission in COMMON (spec
+        // 2026-12-08-native-adopt §4.2).
+        let rested = list.rest(&state)?;
+        let rest_queue = list.queue;
+        let finish = move |state: &mut DeviceState, value: u64| {
+            finish(state, value);
+            for (key, subs) in rested {
+                state.commit_rest(key, &subs, rest_queue, value);
+            }
+        };
         let CommandList { id, kind, queue, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
         let parts = SubmitParts { queue, kind, tracker, resources, heaps, accel, timestamps };
         let (shared, recorded) = replay.unzip();
@@ -339,7 +349,7 @@ impl Device {
     #[allow(clippy::type_complexity)]
     pub(crate) fn submit_parts(
         &self,
-        mut state: MutexGuard<'_, DeviceState>,
+        state: MutexGuard<'_, DeviceState>,
         parts: &SubmitParts,
         list: Option<Box<dyn CommandListImpl>>,
         body: Option<&dyn RecordedImpl>,
@@ -348,6 +358,26 @@ impl Device {
         record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
     ) -> Result<(Arc<dyn FenceImpl>, Option<Keep>)> {
         let released = crate::backend::AfterLock::begin();
+        let (fence, read, state) = self.submit_parts_locked(state, parts, list, body, finish, backend, record)?;
+        drop(state);
+        drop(released);
+        Ok((fence, read))
+    }
+
+    /// `submit_parts` that gives the lock back on success, for more work under it (a recorded
+    /// list's settle tail, spec 2026-12-08-native-adopt D11). The caller holds an
+    /// [`AfterLock`](crate::backend::AfterLock) until after it releases the lock.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(crate) fn submit_parts_locked<'s>(
+        &self,
+        mut state: MutexGuard<'s, DeviceState>,
+        parts: &SubmitParts,
+        list: Option<Box<dyn CommandListImpl>>,
+        body: Option<&dyn RecordedImpl>,
+        finish: impl FnOnce(&mut DeviceState, u64),
+        backend: impl FnOnce(Option<Box<dyn CommandListImpl>>, &[BarrierImpl<'_>], bool, &[Wait]) -> Result<Arc<dyn FenceImpl>>,
+        record: impl FnOnce(&Arc<dyn FenceImpl>, u64),
+    ) -> Result<(Arc<dyn FenceImpl>, Option<Keep>, MutexGuard<'s, DeviceState>)> {
         let queue = parts.queue;
         // Locks the TLAS instances the list reads until the backend has the fence.
         let accel = parts.accel.check_submit()?;
@@ -395,7 +425,6 @@ impl Device {
             Ok(fence) => fence,
             Err(e) => {
                 drop(state);
-                drop(released);
                 return self.lost.observe(Err(e));
             }
         };
@@ -421,9 +450,35 @@ impl Device {
         for h in &parts.heaps {
             h.track(queue, &fence);
         }
-        drop(state);
-        drop(released);
-        Ok((fence, read))
+        Ok((fence, read, state))
+    }
+
+    /// The settle tail of a recorded list (spec 2026-12-08-native-adopt D11), under the device
+    /// state lock right after its body was submitted: a list on the body's queue that returns
+    /// every resting resource the body used to COMMON, from the body's final state, after a full
+    /// barrier. Queue order puts it after the body. `None` when the body used none.
+    pub(crate) fn submit_rest_tail(&self, state: &mut DeviceState, parts: &SubmitParts) -> Result<Option<Arc<dyn FenceImpl>>> {
+        if !state.any_resting(parts.tracker.keys()) {
+            return Ok(None);
+        }
+        let keys: Vec<ResourceKey> = parts.tracker.used_keys().into_iter().filter(|k| state.is_resting(*k)).collect();
+        let mut list = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable: false, kind: parts.kind }))?;
+        let mut settled = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(r) = parts.resources.get(&key) else { continue };
+            let states = parts.tracker.last_states(key);
+            for (sub, from) in &states {
+                self.observe(list.settle(r.as_ref(), *sub, *from, parts.queue))?;
+            }
+            settled.push((key, states.into_iter().map(|(sub, _)| sub).collect::<Vec<Sub>>()));
+        }
+        let fence = self.observe(list.submit(&[], true, &[]))?;
+        let value = fence.point().map_or_else(|| state.next_value(parts.queue), |(_, v)| v);
+        for (key, subs) in &settled {
+            state.commit_rest(*key, subs, parts.queue, value);
+        }
+        state.last_fence[parts.queue] = Some(fence.clone());
+        Ok(Some(fence))
     }
 
     /// Submit a transition list on the main queue (spec 2026-12-02-async-queues §4.3): it
@@ -2500,6 +2555,30 @@ impl CommandList {
             return self.device.observe(Err(e));
         }
         Ok(())
+    }
+
+    /// Append, at submit, the return of every resting resource the list used to COMMON (spec
+    /// 2026-12-08-native-adopt §4.2): a full barrier, then a settle from the list's final
+    /// state. Returns the keys, with the subresources settled (for `DeviceState::commit_rest`).
+    pub(crate) fn rest(&mut self, state: &DeviceState) -> Result<Vec<(ResourceKey, Vec<Sub>)>> {
+        if !state.any_resting(self.tracker.keys()) {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<ResourceKey> = self.tracker.used_keys().into_iter().filter(|k| state.is_resting(*k)).collect();
+        self.full_barrier()?;
+        let mut rested = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(target) = self.resources.get(&key).cloned() else { continue };
+            let states = self.tracker.last_states(key);
+            for (sub, from) in &states {
+                if let Err(e) = self.inner.settle(target.as_ref(), *sub, *from, self.queue) {
+                    self.poisoned = true;
+                    return self.device.observe(Err(e));
+                }
+            }
+            rested.push((key, states.into_iter().map(|(sub, _)| sub).collect()));
+        }
+        Ok(rested)
     }
 
     /// Initial layout and zero fill of a new texture. Takes the core handle, which exists only
