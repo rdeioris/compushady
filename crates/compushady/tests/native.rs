@@ -115,6 +115,96 @@ fn texture_round_trip() {
     }
 }
 
+const BOTH: &str = "RWByteAddressBuffer b : register(u0); RWTexture2D<float4> t : register(u1); [numthreads(8, 8, 1)] void main(uint3 i : SV_DispatchThreadID) { if (i.y == 0) b.Store(i.x * 4, b.Load(i.x * 4) + 1); t[i.xy] = float4(1, 0, 0, 1); }";
+
+/// Review I-1: a recorded list on the compute queue over an adopted buffer (a settle tail, under
+/// the queue hold) and a fresh texture, while another thread drops buffers (each drop takes the
+/// main queue's mutex, then the queue lock). Started together by a barrier; it must not hang.
+#[test]
+fn recorded_compute_lists_while_another_thread_drops_buffers() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    const ROUNDS: u32 = 16;
+    for exporter in adoptable() {
+        let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let b = exporter.create_buffer(desc).unwrap();
+        run(&exporter, FILL, &b, (1, 1));
+        let a = unsafe { adopter.adopt_buffer(&b.export_native().unwrap(), desc) }.unwrap();
+        let t = adopter.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
+        let shader = shaders::hlsl(BOTH, "main", "cs_6_0");
+        let c = adopter.create_compute(&shader, ComputeDesc { uav: &[&a, &t], ..Default::default() }).unwrap();
+        let mut list = adopter.create_reusable_command_list_for(QueueKind::Compute).unwrap();
+        list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+        let recorded = list.finish().unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                for _ in 0..ROUNDS {
+                    drop(adopter.create_buffer(BufferDesc { size: 1024, ..Default::default() }).unwrap());
+                }
+            });
+            start.wait();
+            for _ in 0..ROUNDS {
+                adopter.submit_recorded(&recorded).unwrap().wait().unwrap();
+            }
+        });
+        // FILL wrote 1, 4, 7, 10; each round added 1.
+        assert_eq!(&u32s(words_of(&exporter, &b))[..4], &[1 + ROUNDS, 4 + ROUNDS, 7 + ROUNDS, 10 + ROUNDS]);
+        drop((recorded, c, t, a));
+        clean(&adopter);
+        clean(&exporter);
+    }
+}
+
+/// Review m6: the exporter goes on after its adopter is gone, and the shared queue lock was
+/// left free (a second submission, which takes it, completes).
+#[test]
+fn the_exporter_outlives_its_adopter() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    for exporter in adoptable() {
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let b = exporter.create_buffer(desc).unwrap();
+        run(&exporter, FILL, &b, (1, 1));
+        {
+            let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
+            let a = unsafe { adopter.adopt_buffer(&b.export_native().unwrap(), desc) }.unwrap();
+            run_recorded(&adopter, DOUBLE, &a);
+            clean(&adopter);
+        }
+        run(&exporter, DOUBLE, &b, (1, 1));
+        run(&exporter, DOUBLE, &b, (1, 1));
+        assert_eq!(&u32s(words_of(&exporter, &b))[..4], &[16, 64, 112, 160]);
+        clean(&exporter);
+    }
+}
+
+/// Review m2: sparse descriptions are refused.
+#[test]
+fn sparse_adoption_is_refused() {
+    for exporter in adoptable() {
+        let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let b = exporter.create_buffer(desc).unwrap();
+        let nb = b.export_native().unwrap();
+        let t = exporter.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
+        let nt = t.export_native().unwrap();
+        let sparse_ok = adopter.capabilities().sparse;
+        let rb = unsafe { adopter.adopt_buffer(&nb, BufferDesc { sparse: true, ..desc }) };
+        let rt = unsafe { adopter.adopt_texture(&nt, TextureDesc { sparse: true, ..TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM) }) };
+        for r in [rb.map(|_| ()), rt.map(|_| ())] {
+            // Without sparse support the description itself is refused first.
+            assert!(if sparse_ok { matches!(r, Err(Error::Unsupported(_))) } else { r.is_err() }, "{r:?}");
+        }
+    }
+}
+
 #[test]
 fn adopted_devices_share_the_queue_lock() {
     for exporter in adoptable() {

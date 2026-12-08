@@ -528,6 +528,9 @@ impl VulkanResource {
     /// # Safety
     /// `native` names a live buffer of `desc` on this `VkDevice`, outliving the result.
     pub unsafe fn adopt_buffer(logical: Arc<Logical>, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Self> {
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse Vulkan buffer".into()));
+        }
         if desc.heap_type != HeapType::Default {
             return Err(Error::Unsupported("adopting an Upload or Readback buffer on Vulkan (its memory is mapped by the exporter)".into()));
         }
@@ -577,11 +580,14 @@ impl VulkanResource {
     /// `native` names a live image of `desc` on this `VkDevice`, outliving the result.
     pub unsafe fn adopt_texture(logical: Arc<Logical>, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Self> {
         use vk::Handle;
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse Vulkan texture".into()));
+        }
         let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let image = vk::Image::from_raw(native.handles[0]);
         let memory = vk::DeviceMemory::from_raw(native.handles[1]);
-        if image == vk::Image::null() {
-            return Err(Error::Value("the native texture has a null VkImage".into()));
+        if image == vk::Image::null() || memory == vk::DeviceMemory::null() {
+            return Err(Error::Value("the native texture has a null VkImage or VkDeviceMemory".into()));
         }
         let (usage, flags) = texture_usage(&logical, desc)?;
         let req = unsafe { logical.device.get_image_memory_requirements(image) };
@@ -945,7 +951,7 @@ impl ResourceImpl for VulkanResource {
     fn export_native(&self) -> Result<crate::NativeResource> {
         let sparse = self.info.buffer.is_some_and(|b| b.sparse) || self.info.texture.is_some_and(|t| t.sparse);
         if self._heap.is_some() || sparse || self.is_view() {
-            return Err(Error::Unsupported("exporting a heap-placed or sparse Vulkan resource".into()));
+            return Err(Error::Unsupported("exporting a view, or a heap-placed or sparse Vulkan resource".into()));
         }
         use vk::Handle;
         let handle = match &self.kind {

@@ -489,9 +489,10 @@ impl Device {
 
     /// Submit the settle tail `tail` right after its recorded list's body, under the same
     /// device state lock: queue order puts it after the body, and a full barrier first orders
-    /// its settles after the body's work.
+    /// its settles after the body's work. A failure is not observed here: the caller still
+    /// holds the queue (`DeviceImpl::hold_queue`), and observes it once released.
     pub(crate) fn submit_rest_tail(&self, state: &mut DeviceState, parts: &SubmitParts, tail: RestTail) -> Result<Arc<dyn FenceImpl>> {
-        let fence = self.observe(tail.list.submit(&[], true, &[]))?;
+        let fence = tail.list.submit(&[], true, &[])?;
         let value = fence.point().map_or_else(|| state.next_value(parts.queue), |(_, v)| v);
         for (key, subs, count) in &tail.settled {
             state.commit_rest(*key, subs, *count, parts.queue, value);

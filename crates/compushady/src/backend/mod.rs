@@ -240,12 +240,14 @@ pub trait DeviceImpl: Send + Sync {
         let _ = desc;
         Err(crate::Error::Unsupported(format!("video encoding on the {} backend", self.backend().name())))
     }
-    /// Run `f`, the submits of a recorded list's body and its settle tail, with physical queue
-    /// `q` held throughout (spec 2026-12-08-native-adopt, ruling R3): the other copy cannot
-    /// submit between them. Default: no queue lock to hold (wgpu, the fake).
-    fn hold_queue(&self, q: QueueIndex, f: &mut dyn FnMut()) {
+    /// Hold physical queue `q` until the result drops: the submits of a recorded list's body
+    /// and its settle tail run inside it (spec 2026-12-08-native-adopt, ruling R3), so the
+    /// other copy cannot submit between them. Only those two submits, on `q`, may run inside:
+    /// no other queue's submission (the transition list goes before), and no device-lost
+    /// report (`Lost::observe` runs after). `None`: nothing to hold (wgpu).
+    fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn QueueHold + '_>> {
         let _ = q;
-        f()
+        None
     }
     /// This device as another copy of the crate adopts it (spec §3.1).
     fn export_native(&self) -> Result<crate::NativeDevice> {
@@ -1292,6 +1294,10 @@ pub(crate) fn driver_lock() -> DriverGuard {
     DRIVER_HELD.with(|h| h.set(true));
     DriverGuard(Some(guard))
 }
+
+/// What `DeviceImpl::hold_queue` returns: the queue stays held until it drops.
+pub trait QueueHold {}
+impl<T> QueueHold for T {}
 
 /// A device of `native`, on the backend it names (spec §3.1). The version is checked by the core.
 pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {

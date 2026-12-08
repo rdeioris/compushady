@@ -355,9 +355,13 @@ impl Queue {
     /// The queue's mutex (external synchronization), unless this thread already holds it for
     /// `VulkanDevice::hold_queue`.
     fn lock_cmd(&self) -> Option<std::sync::MutexGuard<'_, vk::CommandBuffer>> {
-        if HELD_QUEUE.get() == self as *const Queue as usize {
+        let held = HELD_QUEUE.get();
+        if held == self as *const Queue as usize {
             return None;
         }
+        // Under a hold only its own queue is submitted to (`hold_queue`): another queue's mutex
+        // taken under the queue lock would invert their order (review I-1).
+        debug_assert!(held == 0, "a queue's mutex taken while another queue is held across a recorded body and its tail");
         Some(self.cmd.lock().unwrap())
     }
 
@@ -2744,22 +2748,34 @@ impl DeviceImpl for VulkanDevice {
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { VulkanResource::adopt_texture(self.logical()?, native, desc)? }))
     }
-    /// The queue's mutex, then the queue lock (the order of every queue call, D3), held across
-    /// `f`: the submits in `f` on this queue and thread take neither again (`Queue::lock_cmd`,
-    /// the lock's reentrancy).
-    fn hold_queue(&self, q: QueueIndex, f: &mut dyn FnMut()) {
-        let Some(Ok(l)) = self.logical.get() else { return f() };
-        let Some(queue) = l.queues.get(q) else { return f() };
-        let _cmd = queue.cmd.lock().unwrap();
-        let _lock = l.queue_lock.hold();
+    /// The queue's mutex, then the queue lock (the order of every queue call, D3), until the
+    /// result drops: the body and tail submits inside it, on this queue and thread, take
+    /// neither again (`Queue::lock_cmd`, the lock's reentrancy).
+    ///
+    /// The one exception to "nothing under the queue lock waits for anything but the queue
+    /// call" (D3): on a device without timeline semaphores, `submit_list` and `submit_body`
+    /// wait for their fence, here under the queue lock, so the other copy waits for the body's
+    /// GPU work. The settle's correctness needs the body and its tail back to back on the
+    /// queue (ruling R3, kept for those devices too).
+    fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn super::QueueHold + '_>> {
+        let Some(Ok(l)) = self.logical.get() else { return None };
+        let queue = l.queues.get(q)?;
+        /// Fields drop in order: the thread-local mark, the queue lock, then the mutex.
+        struct Held<'a> {
+            _restore: Restore,
+            _lock: crate::native::QueueGuard<'a>,
+            _cmd: std::sync::MutexGuard<'a, vk::CommandBuffer>,
+        }
         struct Restore(usize);
         impl Drop for Restore {
             fn drop(&mut self) {
                 HELD_QUEUE.set(self.0);
             }
         }
-        let _restore = Restore(HELD_QUEUE.replace(queue as *const Queue as usize));
-        f();
+        let cmd = queue.cmd.lock().unwrap();
+        let lock = l.queue_lock.hold();
+        let restore = Restore(HELD_QUEUE.replace(queue as *const Queue as usize));
+        Some(Box::new(Held { _restore: restore, _lock: lock, _cmd: cmd }))
     }
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::new_texture(self.logical()?, desc, heap)?))

@@ -66,6 +66,7 @@ pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
 pub use native::{NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeDevice, NativeLock, NativeResource};
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(unused_imports))]
 pub(crate) use native::QueueLock;
 pub use micromap::{
     BlasMicromap, MICROMAP_BUILD_ALIGNMENT, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_OPAQUE, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, MICROMAP_TRIANGLE_SIZE, Micromap, MicromapFormat, MicromapUsage, micro_triangle,

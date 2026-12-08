@@ -2,6 +2,8 @@
 //! (spec 2026-12-08-native-adopt). The structs are the C ABI: `compushady-capi` and the Python
 //! module mirror them field for field.
 
+// Without `vulkan`, no backend takes the queue lock yet (Tasks 3 and 4 remove the
+// `cfg_attr(.., allow(dead_code))`s below once D3D12 and Metal do).
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
@@ -64,11 +66,13 @@ pub struct NativeResource {
 }
 
 /// A device's own queue lock: a mutex that outlives no guard (locked and unlocked by C calls).
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(dead_code))]
 pub(crate) struct RawLock {
     held: Mutex<bool>,
     free: Condvar,
 }
 
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(dead_code))]
 unsafe extern "C" fn raw_lock(ctx: *const c_void) {
     let l = unsafe { &*(ctx as *const RawLock) };
     let mut held = l.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -78,6 +82,7 @@ unsafe extern "C" fn raw_lock(ctx: *const c_void) {
     *held = true;
 }
 
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(dead_code))]
 unsafe extern "C" fn raw_unlock(ctx: *const c_void) {
     let l = unsafe { &*(ctx as *const RawLock) };
     *l.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
@@ -94,14 +99,17 @@ thread_local! {
 /// The lock around every queue call of a device (spec §4.1): the device's own, or the one of the
 /// device it was adopted from. Held around the queue call itself, innermost; reentrant on the
 /// thread that holds it (this copy's holds only: the other copy never runs on our stack).
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(dead_code))]
 pub(crate) enum QueueLock {
     Own(Arc<RawLock>),
     Foreign(NativeLock),
 }
 
 /// `None`: a nested hold, which leaves the lock to the outer one.
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(dead_code))]
 pub(crate) struct QueueGuard<'a>(Option<&'a QueueLock>);
 
+#[cfg_attr(not(any(feature = "vulkan", test)), allow(dead_code))]
 impl QueueLock {
     pub fn new() -> Self {
         QueueLock::Own(Arc::new(RawLock { held: Mutex::new(false), free: Condvar::new() }))

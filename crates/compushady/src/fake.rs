@@ -104,6 +104,10 @@ pub(crate) struct Log {
     pub(crate) settled_subs: Vec<Sub>,
     /// The submit of a list with settles fails (a recorded list's settle tail).
     pub(crate) fail_tail: bool,
+    /// The queue `hold_queue` holds now (ruling R3).
+    pub(crate) held: Option<QueueIndex>,
+    /// `held` at each `lost_info` call (a device-lost report).
+    pub(crate) lost_info_held: Vec<Option<QueueIndex>>,
     /// The device reports no ray tracing (BLAS, TLAS and native TLAS instances otherwise).
     pub(crate) no_raytracing: bool,
     /// Each `WriteTlasTransforms`: (offset, first, count).
@@ -163,6 +167,8 @@ pub(crate) struct Submitted {
     pub(crate) full: bool,
     /// `settle` calls recorded into the list (a transition list has some).
     pub(crate) settles: usize,
+    /// The queue held (`hold_queue`) at the submit.
+    pub(crate) held: Option<QueueIndex>,
 }
 
 impl Log {
@@ -315,7 +321,8 @@ impl CommandListImpl for FakeList {
         }
         let fence = log.fence(&self.0, self.1);
         let value = log.values[self.1];
-        log.submitted.push(Submitted { queue: self.1, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: self.2 });
+        let held = log.held;
+        log.submitted.push(Submitted { queue: self.1, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: self.2, held });
         Ok(fence)
     }
     fn write_timestamp(&mut self, _q: &dyn TimestampsImpl, _index: u32) -> Result<()> {
@@ -370,7 +377,8 @@ impl RecordedImpl for FakeRecorded {
         log.recorded_submits.push((accesses, full));
         let fence = log.fence(&self.0, self.1);
         let value = log.values[self.1];
-        log.submitted.push(Submitted { queue: self.1, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: 0 });
+        let held = log.held;
+        log.submitted.push(Submitted { queue: self.1, value, waits: waits.to_vec(), fixups: fixups.iter().map(|b| (b.before.access, b.after.access, b.holder, b.before.dirty)).collect(), full, settles: 0, held });
         Ok(fence)
     }
 }
@@ -418,7 +426,8 @@ impl ResourceImpl for FakeResource {
         let mut log = self.1.lock().unwrap();
         let fence = log.fence(&self.1, MAIN);
         let value = log.values[MAIN];
-        log.submitted.push(Submitted { queue: MAIN, value, waits: Vec::new(), fixups: Vec::new(), full: false, settles: 0 });
+        let held = log.held;
+        log.submitted.push(Submitted { queue: MAIN, value, waits: Vec::new(), fixups: Vec::new(), full: false, settles: 0, held });
         Ok(fence)
     }
 }
@@ -539,6 +548,24 @@ impl FakeDevice {
 }
 
 impl DeviceImpl for FakeDevice {
+    fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn crate::backend::QueueHold + '_>> {
+        struct Held(Arc<Mutex<Log>>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().held = None;
+            }
+        }
+        let mut log = self.log.lock().unwrap();
+        assert_eq!(log.held, None, "a queue held twice");
+        log.held = Some(q);
+        Some(Box::new(Held(self.log.clone())))
+    }
+    fn lost_info(&self) -> crate::backend::LostInfo {
+        let mut log = self.log.lock().unwrap();
+        let held = log.held;
+        log.lost_info_held.push(held);
+        crate::backend::LostInfo::default()
+    }
     fn backend(&self) -> BackendKind {
         BackendKind::Vulkan
     }
@@ -962,6 +989,66 @@ mod tests {
         list.copy(&b, &y, &CopyRegion::default()).unwrap();
         let _read = d.submit(list).unwrap();
         assert_eq!(log.lock().unwrap().submitted.last().unwrap().waits, [(1, tail)]);
+    }
+
+    /// Review I-1: the hold of ruling R3 covers the body and the tail only. A transition list
+    /// (on main) goes before it: under the queue lock it would take main's mutex.
+    #[test]
+    fn the_transition_list_goes_before_the_queue_hold() {
+        let (d, log) = fake_queues(2);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let x = d.create_buffer(desc(256)).unwrap();
+        let y = d.create_buffer(desc(256)).unwrap();
+        // `x` written on main: its first use on the compute queue asks for a transition.
+        let mut main = d.create_command_list().unwrap();
+        main.copy(&y, &x, &CopyRegion::default()).unwrap();
+        d.submit(main).unwrap();
+        let mut list = d.create_reusable_command_list_for(QueueKind::Compute).unwrap();
+        list.copy(&x, &b, &CopyRegion::default()).unwrap();
+        let rec = list.finish().unwrap();
+        b.export_native().unwrap();
+        log.lock().unwrap().cross = Some(CrossQueue::Transition);
+        let before = log.lock().unwrap().submitted.len();
+        d.submit_recorded(&rec).unwrap();
+        // Copied out first: a failed assertion must not poison the log the drops below lock.
+        let (s, held): (Vec<(QueueIndex, usize, Option<QueueIndex>)>, _) = {
+            let l = log.lock().unwrap();
+            (l.submitted[before..].iter().map(|s| (s.queue, s.settles, s.held)).collect(), l.held)
+        };
+        assert_eq!(d.transition_list_count(), 1);
+        // The transition list on main, unheld; then the body and its tail on queue 1, held.
+        assert_eq!(s.len(), 3, "{s:?}");
+        assert_eq!(s[0].0, MAIN);
+        assert!(s[0].1 > 0);
+        assert_eq!(s[0].2, None, "{s:?}");
+        assert_eq!(s[1], (1, 0, Some(1)));
+        assert_eq!(s[2], (1, 1, Some(1)));
+        assert_eq!(held, None);
+    }
+
+    /// The reviewer's question on I-1: a loss in the tail is observed, and its report (which on
+    /// Vulkan with NV checkpoints locks every queue) made, once the queue is released.
+    #[test]
+    fn a_lost_tail_is_reported_after_the_queue_hold() {
+        let log = Arc::new(Mutex::new(Log { queues: 1, pending: true, ..Default::default() }));
+        let d = Device::wrap(Arc::new(FakeDevice::new(log.clone())), true);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let x = d.create_buffer(desc(256)).unwrap();
+        let mut list = d.create_reusable_command_list().unwrap();
+        list.copy(&x, &b, &CopyRegion::default()).unwrap();
+        let rec = list.finish().unwrap();
+        b.export_native().unwrap();
+        log.lock().unwrap().lose_on_submit = true;
+        assert!(matches!(d.submit_recorded(&rec), Err(Error::DeviceLost { .. })));
+        let (body, reports, held) = {
+            let l = log.lock().unwrap();
+            (l.submitted.last().unwrap().held, l.lost_info_held.clone(), l.held)
+        };
+        // The body was submitted held; the report came after.
+        assert_eq!(body, Some(MAIN));
+        assert!(!reports.is_empty());
+        assert!(reports.iter().all(|h| h.is_none()), "{reports:?}");
+        assert_eq!(held, None);
     }
 
     #[test]
