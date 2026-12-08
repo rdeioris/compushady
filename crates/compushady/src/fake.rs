@@ -99,8 +99,11 @@ pub(crate) struct Log {
     pub(crate) timestamps: bool,
     pub(crate) copy_timestamps: bool,
     pub(crate) no_compute_timestamps: bool,
-    /// `settle` calls of lists.
+    /// `settle` calls of lists, and the subresource of each.
     pub(crate) settles: usize,
+    pub(crate) settled_subs: Vec<Sub>,
+    /// The submit of a list with settles fails (a recorded list's settle tail).
+    pub(crate) fail_tail: bool,
     /// The device reports no ray tracing (BLAS, TLAS and native TLAS instances otherwise).
     pub(crate) no_raytracing: bool,
     /// Each `WriteTlasTransforms`: (offset, first, count).
@@ -303,6 +306,9 @@ impl CommandListImpl for FakeList {
             return Err(Error::DeviceLost { reason: "fake removal".into(), report: None });
         }
         let mut log = self.0.lock().unwrap();
+        if self.2 > 0 && log.fail_tail {
+            return Err(Error::Backend("fake tail failure".into()));
+        }
         if self.2 == 0 {
             log.submits.push(full);
             log.fixups.push(fixups.iter().map(|b| (b.resource.info().size, b.before.access, b.after.access)).collect());
@@ -318,9 +324,11 @@ impl CommandListImpl for FakeList {
     fn resolve_timestamps(&mut self, _q: &dyn TimestampsImpl, _runs: &[crate::backend::TimestampRun], _dst: &dyn ResourceImpl) -> Result<()> {
         Ok(())
     }
-    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State, _holder: crate::backend::QueueIndex) -> Result<()> {
+    fn settle(&mut self, _resource: &dyn ResourceImpl, sub: Sub, _from: State, _holder: crate::backend::QueueIndex) -> Result<()> {
         self.2 += 1;
-        self.0.lock().unwrap().settles += 1;
+        let mut log = self.0.lock().unwrap();
+        log.settles += 1;
+        log.settled_subs.push(sub);
         Ok(())
     }
     fn set_label(&mut self, label: &str) {
@@ -909,6 +917,78 @@ mod tests {
         let tail = log.lock().unwrap().submitted.last().unwrap().value;
         let _read = compute_read(&d);
         assert_eq!(log.lock().unwrap().submitted.last().unwrap().waits, [(MAIN, tail)]);
+    }
+
+    #[test]
+    fn resting_textures_settle_the_subresources_a_list_used() {
+        let (d, log) = fake(None);
+        let t = d.create_texture(TextureDesc { slices: 4, ..TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM) }).unwrap();
+        let src = d.create_buffer(desc(256)).unwrap();
+        t.export_native().unwrap();
+        let settled = log.lock().unwrap().settled_subs.len();
+        let mut list = d.create_command_list().unwrap();
+        list.copy(&src, &t, &CopyRegion { dst_slice: 2, width: 8, height: 8, depth: 1, ..Default::default() }).unwrap();
+        Device::finish(d.submit(list).unwrap()).unwrap();
+        // Only slice 2: the list did not touch the others, which rest in COMMON already.
+        assert_eq!(log.lock().unwrap().settled_subs[settled..], [Sub::Sub(2)]);
+        let key = tracked_key(&t.inner);
+        let state = d.state.lock().unwrap();
+        assert_eq!(state.states_of(key), vec![(Sub::Whole, State::COMMON)]);
+        // The settle's write record is per subresource, over all four.
+        assert_eq!(state.record_count(key), 4);
+    }
+
+    #[test]
+    fn recorded_tails_run_on_the_queue_of_the_list() {
+        let (d, log) = fake_queues(2);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let x = d.create_buffer(desc(256)).unwrap();
+        let mut list = d.create_reusable_command_list_for(QueueKind::Compute).unwrap();
+        list.copy(&x, &b, &CopyRegion::default()).unwrap();
+        let rec = list.finish().unwrap();
+        b.export_native().unwrap();
+        let fence = d.submit_recorded(&rec).unwrap();
+        // The tail's list is of the list's kind: the fake puts a compute list on queue 1.
+        let tail = {
+            let l = log.lock().unwrap();
+            let (body, tail) = (&l.submitted[l.submitted.len() - 2], l.submitted.last().unwrap());
+            assert_eq!((body.queue, body.settles, tail.queue, tail.settles), (1, 0, 1, 1));
+            tail.value
+        };
+        assert_eq!(fence.point(), Some((1, tail)));
+        // The settle is committed on the list's queue: a read of `b` on main waits for it.
+        let y = d.create_buffer(desc(256)).unwrap();
+        let mut list = d.create_command_list().unwrap();
+        list.copy(&b, &y, &CopyRegion::default()).unwrap();
+        let _read = d.submit(list).unwrap();
+        assert_eq!(log.lock().unwrap().submitted.last().unwrap().waits, [(1, tail)]);
+    }
+
+    #[test]
+    fn a_failed_tail_waits_for_the_body_and_returns_the_error() {
+        let (d, log) = fake_queues(1);
+        let b = d.create_buffer(desc(256)).unwrap();
+        let x = d.create_buffer(desc(256)).unwrap();
+        let mut list = d.create_reusable_command_list().unwrap();
+        list.copy(&x, &b, &CopyRegion::default()).unwrap();
+        let rec = list.finish().unwrap();
+        b.export_native().unwrap();
+        log.lock().unwrap().fail_tail = true;
+        let e = d.submit_recorded(&rec).err().unwrap();
+        assert_eq!(e, Error::Backend("fake tail failure".into()));
+        let l = log.lock().unwrap();
+        // The body was submitted, and waited for before what it uses was let go.
+        let body = l.submitted.last().unwrap();
+        assert_eq!(body.settles, 0);
+        assert!(l.completed[MAIN] >= body.value);
+        drop(l);
+        assert!(!d.is_lost());
+        // The recorded list stays usable, and the next submission settles again.
+        log.lock().unwrap().fail_tail = false;
+        let settles = log.lock().unwrap().settles;
+        Device::finish(d.submit_recorded(&rec).unwrap()).unwrap();
+        assert_eq!(log.lock().unwrap().settles, settles + 1);
+        assert_eq!(d.state.lock().unwrap().states_of(tracked_key(&b.inner)), vec![(Sub::Whole, State::COMMON)]);
     }
 
     #[test]

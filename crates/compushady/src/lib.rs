@@ -855,7 +855,9 @@ impl Resource {
             },
             |state, value| {
                 let subs: Vec<tracker::Sub> = state.states_of(key).into_iter().map(|(sub, _)| sub).collect();
-                state.commit_rest(key, &subs, stamps::MAIN, value);
+                // `states_of` lists every subresource once the state is split.
+                let count = subs.len() as u32;
+                state.commit_rest(key, &subs, count, stamps::MAIN, value);
                 state.rest(key);
             },
         )?;

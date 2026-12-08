@@ -155,6 +155,11 @@ impl Device {
             drop(state);
             self.observe(body.wait_ready())?;
         };
+        // Resources shared with another copy end the submission in COMMON (spec
+        // 2026-12-08-native-adopt D11): the body stays as recorded, and a settle tail follows it
+        // on its queue under the same lock. The tail is recorded first, so that once the body
+        // is submitted only the tail's submit can fail.
+        let tail = self.prepare_rest_tail(&state, &r.parts)?;
         // Until after the lock: what the submissions release drops unlocked.
         let released = crate::backend::AfterLock::begin();
         let (fence, read, mut state) = self.submit_parts_locked(
@@ -172,19 +177,24 @@ impl Device {
             },
             |fence, submission| self.lost.record(queue, kind, r.id, submission, label, r.events.clone(), fence),
         )?;
-        // Resources shared with another copy end the submission in COMMON (spec
-        // 2026-12-08-native-adopt D11): the body stays as recorded, and a settle tail follows it
-        // on its queue under the same lock. The caller's fence is the tail's, which covers both.
-        let tail = self.submit_rest_tail(&mut state, &r.parts);
+        let tail = tail.map(|t| self.submit_rest_tail(&mut state, &r.parts, t));
         drop(state);
         drop(released);
-        let fence = match tail? {
-            Some(tail) => tail,
-            None => fence,
-        };
         let mut keep = vec![list.inner.clone() as Keep];
         keep.extend(read);
-        Ok(Fence::new(fence, queue, keep, &self.waits, &self.lost))
+        match tail {
+            None => Ok(Fence::new(fence, queue, keep, &self.waits, &self.lost)),
+            // The caller's fence is the tail's: it covers the body too (queue order).
+            Some(Ok(tail)) => Ok(Fence::new(tail, queue, keep, &self.waits, &self.lost)),
+            Some(Err(e)) => {
+                // The body runs without its tail: what it uses (the BLASes its builds read among
+                // them) stays alive until it completes. A loss is sticky by now, and the wait
+                // returns at once. The resting resources stay where the body left them in this
+                // copy's state, and its next submission that uses them settles them again.
+                let _ = Device::finish(Fence::new(fence, queue, keep, &self.waits, &self.lost));
+                Err(e)
+            }
+        }
     }
 
     /// Submit `list` by recording its operation log again into a one-shot list (spec §5.1),

@@ -524,6 +524,14 @@ impl ListTracker {
         self.last.keys().copied()
     }
 
+    /// How many subresources the list's uses of `key` say it has (1 when it used it whole only).
+    pub fn sub_count(&self, key: ResourceKey) -> u32 {
+        match self.last.get(&key) {
+            Some(LEntry::Subs(v)) => v.len() as u32,
+            _ => 1,
+        }
+    }
+
     /// The list's final state of each subresource of `key` it used.
     pub fn last_states(&self, key: ResourceKey) -> Vec<(Sub, State)> {
         match self.last.get(&key) {
@@ -1333,6 +1341,16 @@ impl DeviceState {
         self.records.contains_key(&key)
     }
 
+    /// How many records `key` has: 0 without, 1 whole, else one per subresource (tests).
+    #[cfg(test)]
+    pub fn record_count(&self, key: ResourceKey) -> usize {
+        match self.records.get(&key) {
+            None => 0,
+            Some(REntry::Whole(_)) => 1,
+            Some(REntry::Subs(v)) => v.len(),
+        }
+    }
+
     /// `key` is shared with another copy (exported or adopted): every submission that uses it
     /// leaves it in COMMON (spec 2026-12-08-native-adopt §4.2).
     pub fn rest(&mut self, key: ResourceKey) {
@@ -1349,9 +1367,10 @@ impl DeviceState {
     }
 
     /// A settle on `queue`, submitted at `value` (a recorded list's tail, or the export of a
-    /// resource), moved `subs` of `key` to COMMON: a write there (a layout transition on
-    /// Vulkan), which later uses on other queues wait for (spec 2026-12-08-native-adopt §4.2).
-    pub fn commit_rest(&mut self, key: ResourceKey, subs: &[Sub], queue: QueueIndex, value: u64) {
+    /// resource), moved `subs` of `key` (a resource of `count` subresources) to COMMON: a write
+    /// there (a layout transition on Vulkan), which later uses on other queues wait for (spec
+    /// 2026-12-08-native-adopt §4.2).
+    pub fn commit_rest(&mut self, key: ResourceKey, subs: &[Sub], count: u32, queue: QueueIndex, value: u64) {
         self.latest[queue] = self.latest[queue].max(value);
         self.set_common(key);
         if subs.is_empty() {
@@ -1359,10 +1378,10 @@ impl DeviceState {
         }
         let records = self.records.entry(key).or_insert(REntry::Whole(Record::default()));
         for sub in subs {
-            let n = match (&*records, sub) {
-                (REntry::Subs(v), _) => v.len(),
-                (REntry::Whole(_), Sub::Sub(m)) => *m as usize + 1,
-                (REntry::Whole(_), Sub::Whole) => 1,
+            // As `commit_transition`: records split per subresource cover the whole resource.
+            let n = match &*records {
+                REntry::Subs(v) => v.len(),
+                REntry::Whole(_) => count.max(1) as usize,
             };
             for r in records.get_mut(*sub, n) {
                 *r = Record::written(queue, value, queue);
@@ -1389,6 +1408,18 @@ mod tests {
 
     fn u(key: ResourceKey, access: Access, stages: Stages) -> Use {
         Use { key, sub: Sub::Whole, subs: 1, state: st(access, stages) }
+    }
+
+    #[test]
+    fn a_settled_subresource_splits_the_records_over_the_whole_resource() {
+        // Whole records, then a settle of subresource 1 of 6: six records, not two.
+        let mut d = DeviceState::new();
+        d.record_read(7, MAIN, 1);
+        assert_eq!(d.record_count(7), 1);
+        d.rest(7);
+        d.commit_rest(7, &[Sub::Sub(1)], 6, MAIN, 2);
+        assert_eq!(d.record_count(7), 6);
+        assert_eq!(d.states_of(7), vec![(Sub::Whole, State::COMMON)]);
     }
 
     #[test]

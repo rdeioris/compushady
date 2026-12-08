@@ -137,7 +137,24 @@ mod tests {
 
     #[test]
     fn layouts_are_the_abi() {
-        assert_eq!(std::mem::size_of::<NativeLock>(), 3 * std::mem::size_of::<usize>());
+        use std::mem::{align_of, offset_of, size_of};
+        // What the C and Python mirrors lay out on every target: C rules for these fields.
+        let p = size_of::<usize>();
+        let a64 = align_of::<u64>();
+        assert_eq!(size_of::<NativeLock>(), 3 * p);
+        assert_eq!(align_of::<NativeLock>(), p);
+        assert_eq!((offset_of!(NativeLock, ctx), offset_of!(NativeLock, lock), offset_of!(NativeLock, unlock)), (0, p, 2 * p));
+        assert_eq!((offset_of!(NativeDevice, version), offset_of!(NativeDevice, backend)), (0, 4));
+        assert_eq!((offset_of!(NativeDevice, handles), offset_of!(NativeDevice, features), offset_of!(NativeDevice, queue_lock)), (8, 72, 80));
+        assert_eq!(align_of::<NativeDevice>(), a64.max(p));
+        // 104 on 64-bit targets; on 32-bit ones 92 where u64 aligns to 4 (x86), 96 where to 8 (ARM).
+        assert_eq!(size_of::<NativeDevice>(), (80 + 3 * p).next_multiple_of(align_of::<NativeDevice>()));
+        let handles = a64.max(4);
+        assert_eq!(offset_of!(NativeResource, version), 0);
+        assert_eq!((offset_of!(NativeResource, handles), offset_of!(NativeResource, offset), offset_of!(NativeResource, state)), (handles, handles + 16, handles + 24));
+        assert_eq!(align_of::<NativeResource>(), a64);
+        // 40 on 64-bit targets; 32 on x86, 40 on ARM.
+        assert_eq!(size_of::<NativeResource>(), (handles + 28).next_multiple_of(a64));
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(std::mem::size_of::<NativeDevice>(), 104);

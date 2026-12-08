@@ -194,6 +194,17 @@ struct SnapCache {
     tlases: Vec<(ResourceKey, Option<crate::tracker::TlasBlases>)>,
 }
 
+/// A resting resource a submission settled: its key, the subresources settled and its number
+/// of subresources (what `DeviceState::commit_rest` takes).
+pub(crate) type Rested = (ResourceKey, Vec<Sub>, u32);
+
+/// A recorded list's settle tail, recorded and waiting for its submit (spec
+/// 2026-12-08-native-adopt D11).
+pub(crate) struct RestTail {
+    list: Box<dyn CommandListImpl>,
+    settled: Vec<Rested>,
+}
+
 /// What recording or submitting a poisoned list returns.
 const POISONED: &str = "command list is unusable after an earlier backend error";
 
@@ -303,8 +314,8 @@ impl Device {
         let rest_queue = list.queue;
         let finish = move |state: &mut DeviceState, value: u64| {
             finish(state, value);
-            for (key, subs) in rested {
-                state.commit_rest(key, &subs, rest_queue, value);
+            for (key, subs, count) in rested {
+                state.commit_rest(key, &subs, count, rest_queue, value);
             }
         };
         let CommandList { id, kind, queue, inner, tracker, resources, heaps, keep: mut kept, accel, timestamps, groups, label, .. } = list;
@@ -453,11 +464,12 @@ impl Device {
         Ok((fence, read, state))
     }
 
-    /// The settle tail of a recorded list (spec 2026-12-08-native-adopt D11), under the device
-    /// state lock right after its body was submitted: a list on the body's queue that returns
-    /// every resting resource the body used to COMMON, from the body's final state, after a full
-    /// barrier. Queue order puts it after the body. `None` when the body used none.
-    pub(crate) fn submit_rest_tail(&self, state: &mut DeviceState, parts: &SubmitParts) -> Result<Option<Arc<dyn FenceImpl>>> {
+    /// The settle tail of a recorded list (spec 2026-12-08-native-adopt D11), recorded under
+    /// the device state lock before its body is submitted (the body's final states are fixed at
+    /// recording): a list on the body's queue that returns every resting resource the body used
+    /// to COMMON, from the body's final state. `None` when the body used none. Only its submit
+    /// ([`submit_rest_tail`](Self::submit_rest_tail)) is left for after the body.
+    pub(crate) fn prepare_rest_tail(&self, state: &DeviceState, parts: &SubmitParts) -> Result<Option<RestTail>> {
         if !state.any_resting(parts.tracker.keys()) {
             return Ok(None);
         }
@@ -465,20 +477,27 @@ impl Device {
         let mut list = self.observe(self.inner.create_command_list(&CommandListImplDesc { reusable: false, kind: parts.kind }))?;
         let mut settled = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some(r) = parts.resources.get(&key) else { continue };
+            let r = parts.resources.get(&key).ok_or_else(|| Error::Backend("settle tail: a resource the list does not hold".into()))?;
             let states = parts.tracker.last_states(key);
             for (sub, from) in &states {
                 self.observe(list.settle(r.as_ref(), *sub, *from, parts.queue))?;
             }
-            settled.push((key, states.into_iter().map(|(sub, _)| sub).collect::<Vec<Sub>>()));
+            settled.push((key, states.into_iter().map(|(sub, _)| sub).collect(), parts.tracker.sub_count(key)));
         }
-        let fence = self.observe(list.submit(&[], true, &[]))?;
+        Ok(Some(RestTail { list, settled }))
+    }
+
+    /// Submit the settle tail `tail` right after its recorded list's body, under the same
+    /// device state lock: queue order puts it after the body, and a full barrier first orders
+    /// its settles after the body's work.
+    pub(crate) fn submit_rest_tail(&self, state: &mut DeviceState, parts: &SubmitParts, tail: RestTail) -> Result<Arc<dyn FenceImpl>> {
+        let fence = self.observe(tail.list.submit(&[], true, &[]))?;
         let value = fence.point().map_or_else(|| state.next_value(parts.queue), |(_, v)| v);
-        for (key, subs) in &settled {
-            state.commit_rest(*key, subs, parts.queue, value);
+        for (key, subs, count) in &tail.settled {
+            state.commit_rest(*key, subs, *count, parts.queue, value);
         }
         state.last_fence[parts.queue] = Some(fence.clone());
-        Ok(Some(fence))
+        Ok(fence)
     }
 
     /// Submit a transition list on the main queue (spec 2026-12-02-async-queues §4.3): it
@@ -2559,8 +2578,8 @@ impl CommandList {
 
     /// Append, at submit, the return of every resting resource the list used to COMMON (spec
     /// 2026-12-08-native-adopt §4.2): a full barrier, then a settle from the list's final
-    /// state. Returns the keys, with the subresources settled (for `DeviceState::commit_rest`).
-    pub(crate) fn rest(&mut self, state: &DeviceState) -> Result<Vec<(ResourceKey, Vec<Sub>)>> {
+    /// state. Returns what `DeviceState::commit_rest` takes of each.
+    pub(crate) fn rest(&mut self, state: &DeviceState) -> Result<Vec<Rested>> {
         if !state.any_resting(self.tracker.keys()) {
             return Ok(Vec::new());
         }
@@ -2568,7 +2587,10 @@ impl CommandList {
         self.full_barrier()?;
         let mut rested = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some(target) = self.resources.get(&key).cloned() else { continue };
+            let Some(target) = self.resources.get(&key).cloned() else {
+                self.poisoned = true;
+                return Err(Error::Backend("resting resources: a resource the list does not hold".into()));
+            };
             let states = self.tracker.last_states(key);
             for (sub, from) in &states {
                 if let Err(e) = self.inner.settle(target.as_ref(), *sub, *from, self.queue) {
@@ -2576,7 +2598,7 @@ impl CommandList {
                     return self.device.observe(Err(e));
                 }
             }
-            rested.push((key, states.into_iter().map(|(sub, _)| sub).collect()));
+            rested.push((key, states.into_iter().map(|(sub, _)| sub).collect(), self.tracker.sub_count(key)));
         }
         Ok(rested)
     }
