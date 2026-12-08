@@ -290,6 +290,107 @@ pub fn patch_non_readable(words: &[u32], binding: u32) -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// NVIDIA's compiler (driver 595.112.07, RTX PRO 4000 Blackwell) crashes in pipeline creation on
+/// a module that reads both the object-space ray origin and the object-space ray direction of a
+/// ray query (candidate or committed, from DXC or glslang); either one alone compiles. Each
+/// `OpRayQueryGetIntersectionObjectRayDirectionKHR` becomes the world-to-object matrix of the same
+/// intersection times the world ray direction: `c0 * d.x + c1 * d.y + c2 * d.z`, the object ray
+/// direction by definition. `None` when the module does not read both.
+pub fn patch_object_ray_direction(words: &[u32]) -> Option<Vec<u32>> {
+    // OpRayQueryGetIntersectionObjectRayDirectionKHR / ...ObjectRayOriginKHR
+    const DIRECTION: u32 = 6027;
+    const ORIGIN: u32 = 6028;
+    // OpRayQueryGetWorldRayDirectionKHR / OpRayQueryGetIntersectionWorldToObjectKHR
+    const WORLD_DIRECTION: u32 = 6029;
+    const WORLD_TO_OBJECT: u32 = 6032;
+    const TYPE_VECTOR: u32 = 23;
+    const TYPE_MATRIX: u32 = 24;
+    const COMPOSITE_EXTRACT: u32 = 81;
+    const F_ADD: u32 = 129;
+    const VECTOR_TIMES_SCALAR: u32 = 142;
+    if words.len() < 5 {
+        return None;
+    }
+    let mut instructions = Vec::new();
+    let mut offset = 5;
+    while offset < words.len() {
+        let len = (words[offset] >> 16) as usize;
+        if len == 0 || offset + len > words.len() {
+            return None;
+        }
+        instructions.push((offset, words[offset] & 0xffff, len));
+        offset += len;
+    }
+    if !instructions.iter().any(|&(_, op, _)| op == ORIGIN) || !instructions.iter().any(|&(_, op, _)| op == DIRECTION) {
+        return None;
+    }
+    // Instructions of opcode `op` long enough to hold a result type, result and one operand.
+    let of = |op: u32| instructions.iter().copied().filter(move |&(_, o, len)| o == op && len >= 4);
+    // The float3 result types of the direction reads, with their scalar and float4x3 types.
+    let mut bound = words[3];
+    let mut vectors: Vec<(u32, u32, u32, bool)> = Vec::new();
+    for (at, _, len) in of(DIRECTION) {
+        if len != 5 {
+            return None;
+        }
+        let vector = words[at + 1];
+        if vectors.iter().any(|v| v.0 == vector) {
+            continue;
+        }
+        let (scalar, count) = of(TYPE_VECTOR).find(|&(at, _, _)| words[at + 1] == vector).map(|(at, _, _)| (words[at + 2], words[at + 3]))?;
+        if count != 3 {
+            return None;
+        }
+        match of(TYPE_MATRIX).find(|&(at, _, _)| words[at + 2] == vector && words[at + 3] == 4) {
+            Some((at, _, _)) => vectors.push((vector, scalar, words[at + 1], false)),
+            None => {
+                vectors.push((vector, scalar, bound, true));
+                bound += 1;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(words.len() + 32 * instructions.len());
+    out.extend_from_slice(&words[..5]);
+    let emit = |out: &mut Vec<u32>, op: u32, operands: &[u32]| {
+        out.push(((operands.len() as u32 + 1) << 16) | op);
+        out.extend_from_slice(operands);
+    };
+    for &(at, op, len) in &instructions {
+        if op == DIRECTION {
+            let (vector, query, intersection, result) = (words[at + 1], words[at + 3], words[at + 4], words[at + 2]);
+            let &(_, scalar, matrix, _) = vectors.iter().find(|v| v.0 == vector)?;
+            let mut id = || {
+                bound += 1;
+                bound - 1
+            };
+            let (m, d) = (id(), id());
+            emit(&mut out, WORLD_TO_OBJECT, &[matrix, m, query, intersection]);
+            emit(&mut out, WORLD_DIRECTION, &[vector, d, query]);
+            let mut terms = Vec::new();
+            for k in 0..3 {
+                let (column, component, term) = (id(), id(), id());
+                emit(&mut out, COMPOSITE_EXTRACT, &[vector, column, m, k]);
+                emit(&mut out, COMPOSITE_EXTRACT, &[scalar, component, d, k]);
+                emit(&mut out, VECTOR_TIMES_SCALAR, &[vector, term, column, component]);
+                terms.push(term);
+            }
+            let sum = id();
+            emit(&mut out, F_ADD, &[vector, sum, terms[0], terms[1]]);
+            emit(&mut out, F_ADD, &[vector, result, sum, terms[2]]);
+            continue;
+        }
+        out.extend_from_slice(&words[at..at + len]);
+        // A float4x3 type the module lacks follows its column type.
+        if op == TYPE_VECTOR {
+            if let Some(&(vector, _, matrix, true)) = vectors.iter().find(|v| v.0 == words[at + 1]) {
+                emit(&mut out, TYPE_MATRIX, &[matrix, vector, 4]);
+            }
+        }
+    }
+    out[3] = bound;
+    Some(out)
+}
+
 fn as_vk(r: &Arc<dyn ResourceImpl>) -> Result<&VulkanResource> {
     r.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))
 }
@@ -965,6 +1066,14 @@ impl VulkanCompute {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if logical.nvidia {
+            for (words, _, _) in sources.iter_mut() {
+                if let Some(patched) = patch_object_ray_direction(words) {
+                    *words = patched;
                 }
             }
         }
@@ -1664,6 +1773,58 @@ mod tests {
         assert_eq!((set(&patched, 10), set(&patched, 11), set(&patched, 12)), (Some(1), Some(0), Some(2)));
         assert_eq!(set(&words, 10), Some(0));
         assert!(patch_descriptor_set(&words, 5, 1).is_none());
+    }
+
+    /// Object ray direction reads become world-to-object times world direction, only in modules
+    /// that also read the object ray origin; the module keeps its other instructions.
+    #[test]
+    fn object_ray_direction_patch() {
+        if !crate::shaders::dxc::available() {
+            return;
+        }
+        let source = |body: &str| {
+            format!(
+                "RaytracingAccelerationStructure scene : register(t0);
+                RWStructuredBuffer<float4> result : register(u0);
+                [numthreads(1, 1, 1)]
+                void main() {{
+                    RayDesc ray = {{ float3(0, 10, 0), 0, float3(0, -1, 0), 100 }};
+                    RayQuery<RAY_FLAG_NONE> q;
+                    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+                    float3 acc = 0;
+                    while (q.Proceed()) acc += {body};
+                    if (q.CommittedStatus() != COMMITTED_NOTHING) acc += q.CommittedObjectRayDirection();
+                    result[0] = float4(acc, 0);
+                }}"
+            )
+        };
+        let words = |body: &str| {
+            let blob = crate::shaders::compile_hlsl(&source(body), "main", "cs_6_5", ShaderBinaryType::Spirv).unwrap();
+            blob.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<u32>>()
+        };
+        let ops = |w: &[u32]| {
+            let mut ops = Vec::new();
+            let mut at = 5;
+            while at < w.len() {
+                ops.push(w[at] & 0xffff);
+                at += (w[at] >> 16) as usize;
+            }
+            assert_eq!(at, w.len());
+            ops
+        };
+        let count = |w: &[u32], op: u32| ops(w).iter().filter(|&&o| o == op).count();
+        assert!(patch_object_ray_direction(&words("q.CandidateObjectRayDirection()")).is_none());
+        let original = words("q.CandidateObjectRayOrigin() + q.CandidateObjectRayDirection()");
+        let patched = patch_object_ray_direction(&original).unwrap();
+        // Two direction reads (candidate, committed) become two matrix and world direction reads.
+        assert_eq!((count(&original, 6027), count(&original, 6032), count(&original, 6029)), (2, 0, 0));
+        assert_eq!((count(&patched, 6027), count(&patched, 6032), count(&patched, 6029), count(&patched, 6028)), (0, 2, 2, 1));
+        // One float4x3 type added, and the bound covers the new ids.
+        assert_eq!(count(&patched, 24), count(&original, 24) + 1);
+        assert_eq!(patched[3], original[3] + 1 + 2 * 12);
+        if let Ok(path) = std::env::var("COMPUSHADY_DUMP_PATCHED") {
+            std::fs::write(path, patched.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
     }
 
     #[test]

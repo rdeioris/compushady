@@ -231,6 +231,69 @@ fn geometry_offsets() {
     }
 }
 
+/// A tilted ray against a non-opaque triangle in a rotated, scaled instance. Writes the
+/// candidate's object ray origin and direction, then the committed ones, then (t, primitive).
+const OBJECT_RAY: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float4> result : register(u0);
+
+[numthreads(1, 1, 1)]
+void main()
+{
+    RayDesc ray;
+    ray.Origin = float3(1.25, 10, 3.25);
+    ray.Direction = float3(0.1, -1, 0.2);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    result[0] = -1;
+    result[1] = -1;
+    while (q.Proceed())
+    {
+        result[0] = float4(q.CandidateObjectRayOrigin(), 0);
+        result[1] = float4(q.CandidateObjectRayDirection(), 0);
+        q.CommitNonOpaqueTriangleHit();
+    }
+    result[2] = float4(q.CommittedObjectRayOrigin(), 0);
+    result[3] = float4(q.CommittedObjectRayDirection(), 0);
+    result[4] = float4(q.CommittedRayT(), q.CommittedPrimitiveIndex(), 0, 0);
+}
+"#;
+
+/// Object-space ray origin and direction in ray queries, both read by one shader (NVIDIA's
+/// compiler crashes on that without the Vulkan backend's rewrite of the direction), under an
+/// instance transform that rotates, scales and moves: x' = 2z + 1, y' = 4y, z' = 3 - 2x. The
+/// world ray (1.25, 10, 3.25) + t (0.1, -1, 0.2) is (-0.125, 2.5, 0.125) + t (-0.1, -0.25, 0.05)
+/// in object space, and meets the triangle at y = 0.5 at t = 8.
+#[test]
+fn object_ray_in_ray_queries() {
+    for device in rt_devices() {
+        let v = gpu_buffer(&device, &bytes(&[-10.0f32, 0.5, -10.0, 30.0, 0.5, -10.0, -10.0, 0.5, 30.0]), 0);
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags { opaque: false, no_duplicate_any_hit: false } };
+        let geometry = BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+        let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+        let tlas = device.create_tlas_with(&TlasDesc { max_instances: 1, flags: AccelFlags::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_blas(&blas, &[geometry], BuildMode::Build).unwrap();
+        let transform = [[0.0, 0.0, 2.0, 1.0], [0.0, 4.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 3.0]];
+        list.build_tlas(&tlas, &[TlasInstance::new(&blas, transform, 5)], BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let out = device.create_buffer(BufferDesc { size: 80, stride: 16, ..Default::default() }).unwrap();
+        let c = device.create_compute(&shaders::hlsl(OBJECT_RAY, "main", "cs_6_5"), ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
+        c.dispatch(1, 1, 1, &[]).unwrap();
+        let r = floats_of(&device, &out);
+        let (origin, direction) = ([-0.125, 2.5, 0.125, 0.0], [-0.1, -0.25, 0.05, 0.0]);
+        let what = |s: &str| format!("{:?}: {s}", device.backend());
+        assert_close(&r[0..4], &origin, &what("candidate object ray origin"));
+        assert_close(&r[4..8], &direction, &what("candidate object ray direction"));
+        assert_close(&r[8..12], &origin, &what("committed object ray origin"));
+        assert_close(&r[12..16], &direction, &what("committed object ray direction"));
+        assert_close(&r[16..18], &[8.0, 0.0], &what("t and primitive"));
+        clean(&device);
+    }
+}
+
 /// The non-default description flags reach the device: fast build, updatable, and non-opaque
 /// geometry without duplicate any-hit calls. A ray query still commits the triangle.
 #[test]

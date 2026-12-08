@@ -578,6 +578,8 @@ pub(crate) struct Logical {
     pub(crate) video: Option<video::VideoQueue>,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
+    /// An NVIDIA device: shaders get `compute::patch_object_ray_direction`.
+    pub nvidia: bool,
     /// Without dynamic rendering: render passes (they live as long as the device) and
     /// framebuffers (until one of their views is destroyed, see `forget_view`).
     pub(crate) render_passes: Mutex<HashMap<render_pass::RenderPassKey, vk::RenderPass>>,
@@ -1534,6 +1536,7 @@ impl VulkanDevice {
                 push_constant16,
                 input_output16,
                 name: self.info.name.clone(),
+                nvidia: self.info.vendor_id == 0x10de,
                 render_passes: Mutex::new(HashMap::new()),
                 framebuffers: Mutex::new(HashMap::new()),
                 debug_utils,
