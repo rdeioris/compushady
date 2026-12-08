@@ -13,6 +13,7 @@ mod render_pass;
 mod kms;
 mod resource;
 mod swapchain;
+mod video;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
@@ -238,7 +239,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         .map_err(|e| Error::Backend(format!("unable to enumerate vulkan devices: {e}")))?;
     Ok(physical
         .into_iter()
-        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd, options.breadcrumbs)) as Arc<dyn DeviceImpl>)
+        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd, options.breadcrumbs, options.video)) as Arc<dyn DeviceImpl>)
         .collect())
 }
 
@@ -569,6 +570,9 @@ pub(crate) struct Logical {
     /// on group-shared memory too (shaderSharedInt64Atomics). Never on portability devices.
     pub int64_atomics: bool,
     pub int64_atomics_shared: bool,
+    /// The video encode queue (H.264), with `BackendOptions::video`, where the device has one
+    /// in a family of its own.
+    pub(crate) video: Option<video::VideoQueue>,
     /// The device's name (VkPhysicalDeviceProperties::deviceName), for error messages.
     pub name: String,
     /// Without dynamic rendering: render passes (they live as long as the device) and
@@ -878,13 +882,15 @@ pub struct VulkanDevice {
     /// `BackendOptions::breadcrumbs`: the logical device records buffer markers or checkpoints
     /// and enables VK_EXT_device_fault where the driver has them.
     breadcrumbs: bool,
+    /// `BackendOptions::video`: the logical device opens the video encode queue.
+    video: bool,
     /// The queues the logical device gets (spec 2026-12-02-async-queues §6.2), known without
     /// opening it.
     plan: QueuePlan,
 }
 
 impl VulkanDevice {
-    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool) -> Self {
+    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool, video: bool) -> Self {
         let i = &instance.instance;
         let props = unsafe { i.get_physical_device_properties(physical) };
         let mem = unsafe { i.get_physical_device_memory_properties(physical) };
@@ -917,7 +923,7 @@ impl VulkanDevice {
             // `create_logical` refuses the device.
             None => QueuePlan::main_only(0),
         };
-        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, plan }
+        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, video, plan }
     }
 
     /// The physical queue of `kind`.
@@ -1135,6 +1141,25 @@ impl VulkanDevice {
             }
             let families = i.get_physical_device_queue_family_properties(self.physical);
             let family = main_family(&families).ok_or("no compute queue")?;
+            // Video encoding: the extensions and an H.264 encode family the plan does not use.
+            let video_family = if self.video
+                && vulkan12
+                && video::EXTENSIONS.iter().all(|n| has(n))
+                // The instance asks for Vulkan 1.2: synchronization2 is an extension there.
+                && has(ash::khr::synchronization2::NAME)
+            {
+                video::encode_family(i, self.physical).filter(|f| !self.plan.families().contains(f))
+            } else {
+                None
+            };
+            if video_family.is_some() {
+                for name in video::EXTENSIONS {
+                    extensions.push(name.as_ptr());
+                }
+                if !extensions.contains(&ash::khr::synchronization2::NAME.as_ptr()) {
+                    extensions.push(ash::khr::synchronization2::NAME.as_ptr());
+                }
+            }
             let plan = &self.plan;
             debug_assert_eq!(plan.queues[0], (family, 0));
             let queue_sparse = families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
@@ -1158,8 +1183,11 @@ impl VulkanDevice {
             let in_use = plan.families();
             let counts: Vec<u32> = in_use.iter().map(|f| plan.queues.iter().filter(|q| q.0 == *f).count() as u32).collect();
             let priorities = vec![1.0f32; counts.iter().copied().max().unwrap_or(1) as usize];
-            let queues: Vec<vk::DeviceQueueCreateInfo> =
+            let mut queues: Vec<vk::DeviceQueueCreateInfo> =
                 in_use.iter().zip(&counts).map(|(f, n)| vk::DeviceQueueCreateInfo::default().queue_family_index(*f).queue_priorities(&priorities[..*n as usize])).collect();
+            if let Some(f) = video_family {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..1]));
+            }
             let mut mutable_features = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
             // Non-uniform indexing (NonUniformResourceIndex): bindless shaders declare it, and
             // without the features enabled drivers may read the wrong descriptor (RADV does).
@@ -1427,7 +1455,16 @@ impl VulkanDevice {
                 Some(false) => Some(Markers::Nv { loader: ash::nv::device_diagnostic_checkpoints::Device::new(i, &device) }),
                 None => None,
             };
+            let video = video_family.map(|f| video::VideoQueue {
+                queue: device.get_device_queue(f, 0),
+                family: f,
+                lock: Mutex::new(()),
+                instance_fns: ash::khr::video_queue::Instance::new(&self.instance.entry, i),
+                fns: ash::khr::video_queue::Device::new(i, &device),
+                encode_fns: ash::khr::video_encode_queue::Device::new(i, &device),
+            });
             Ok(Logical {
+                video,
                 device,
                 instance: self.instance.clone(),
                 physical: self.physical,
@@ -2386,6 +2423,7 @@ impl DeviceImpl for VulkanDevice {
             logical: OnceLock::new(),
             no_dynamic_rendering: true,
             breadcrumbs: self.breadcrumbs,
+            video: self.video,
             plan: self.plan.clone(),
         }))
     }
@@ -2615,6 +2653,9 @@ impl DeviceImpl for VulkanDevice {
             return Err(Error::Unsupported("ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query) on this device".into()));
         }
         Ok(Arc::new(raytracing::VulkanTlasInstances::new(logical, max)?))
+    }
+    fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn super::VideoEncoderImpl>> {
+        Ok(Arc::new(video::VulkanVideoEncoder::new(self.logical()?, desc)?))
     }
     unsafe fn create_swapchain(
         &self,

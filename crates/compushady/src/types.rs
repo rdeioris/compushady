@@ -560,6 +560,34 @@ impl Default for SwapchainDesc {
     }
 }
 
+/// A video codec ([`VideoEncoderDesc::codec`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    /// H.264 (AVC), High profile, 8-bit 4:2:0, I and P frames.
+    H264,
+}
+
+/// Options of a video encoder ([`crate::Device::create_video_encoder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoEncoderDesc {
+    pub codec: VideoCodec,
+    /// Picture size; the encoded pictures are NV12 textures of this size.
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second (rate control).
+    pub fps: u32,
+    /// Average bitrate, bits per second (variable bitrate where the device has it).
+    pub bitrate: u64,
+    /// Frames from one IDR (key) frame to the next; the frames between are P frames.
+    pub gop: u32,
+}
+
+impl Default for VideoEncoderDesc {
+    fn default() -> Self {
+        Self { codec: VideoCodec::H264, width: 0, height: 0, fps: 30, bitrate: 8_000_000, gop: 60 }
+    }
+}
+
 #[cfg(test)]
 mod sampler_tests {
     use super::*;

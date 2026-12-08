@@ -143,6 +143,11 @@ pub struct BackendOptions {
     /// adapter: while another device on the same adapter is alive in the process, a new one is
     /// that device, without DRED.
     pub breadcrumbs: bool,
+    /// Open the hardware video encoder's queue with the device, for
+    /// [`crate::Device::create_video_encoder`] (Vulkan). Off by default; `COMPUSHADY_VIDEO=1`
+    /// also enables it. Off because the NVIDIA driver (595) can deadlock when several devices
+    /// with a video encode queue work at once in one process.
+    pub video: bool,
 }
 
 pub trait DeviceImpl: Send + Sync {
@@ -220,6 +225,11 @@ pub trait DeviceImpl: Send + Sync {
         _desc: &SwapchainDesc,
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
+    }
+    /// A hardware video encoder (the core checks the size).
+    fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn VideoEncoderImpl>> {
+        let _ = desc;
+        Err(crate::Error::Unsupported(format!("video encoding on the {} backend", self.backend().name())))
     }
     /// A command list recording work to submit as one unit (`desc.reusable`: from
     /// `Device::create_reusable_command_list`, so `CommandListImpl::finish` may follow).
@@ -754,6 +764,13 @@ pub trait SwapchainImpl: Send + Sync {
     fn size(&self) -> (u32, u32);
     /// Copy (or convert) `texture` at `(x, y)` of the next image and present it.
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()>;
+}
+
+pub trait VideoEncoderImpl: Send + Sync {
+    /// Encode `picture` (an NV12 texture of the encoder's size, already settled by the core:
+    /// nothing in flight writes it), as an IDR frame when `idr`; returns the frame's bitstream
+    /// (H.264: Annex B, with the SPS and PPS before IDR frames).
+    fn encode(&self, picture: &dyn ResourceImpl, idr: bool) -> Result<Vec<u8>>;
 }
 
 /// What a resource is, as seen by the core (bounds checks, Python properties).

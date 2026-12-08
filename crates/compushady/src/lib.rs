@@ -162,6 +162,7 @@ impl Device {
 
     pub fn discover_with(kind: BackendKind, mut options: BackendOptions) -> Result<Vec<Device>> {
         options.breadcrumbs |= breadcrumbs_from_env();
+        options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
         Ok(backend::discover(kind, options)?.into_iter().map(|d| Device::wrap(d, options.breadcrumbs)).collect())
     }
 
@@ -269,6 +270,7 @@ impl Device {
 
     pub async fn request_async_with(kind: BackendKind, mut options: BackendOptions) -> Result<Device> {
         options.breadcrumbs |= breadcrumbs_from_env();
+        options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
         #[cfg(feature = "wgpu")]
         if kind == BackendKind::Wgpu {
             return Ok(Device::wrap(backend::wgpu::request(options).await?, options.breadcrumbs));
@@ -592,6 +594,78 @@ impl Swapchain {
             },
         )?;
         self.device.lost.observe(self.inner.present(texture.inner.as_ref(), x, y))
+    }
+}
+
+impl Device {
+    /// Create a hardware video encoder (Vulkan Video on the Vulkan backend). Pictures are NV12
+    /// textures of `desc.width` × `desc.height` (even sizes).
+    pub fn create_video_encoder(&self, desc: VideoEncoderDesc) -> Result<VideoEncoder> {
+        self.alive()?;
+        if desc.width == 0 || desc.height == 0 || desc.width % 2 != 0 || desc.height % 2 != 0 {
+            return Err(Error::Value("video encoder size must be even and non zero".into()));
+        }
+        if desc.fps == 0 || desc.bitrate == 0 || desc.gop == 0 {
+            return Err(Error::Value("video encoder fps, bitrate and gop must be non zero".into()));
+        }
+        let inner = self.observe(self.inner.create_video_encoder(&desc))?;
+        Ok(VideoEncoder { inner, device: self.clone(), desc, frames: std::sync::Mutex::new((0, false)) })
+    }
+}
+
+/// Encodes NV12 textures into a video bitstream.
+pub struct VideoEncoder {
+    inner: Arc<dyn backend::VideoEncoderImpl>,
+    device: Device,
+    desc: VideoEncoderDesc,
+    /// Frames encoded since the last IDR frame, and whether the next one must be an IDR frame.
+    frames: std::sync::Mutex<(u32, bool)>,
+}
+
+impl VideoEncoder {
+    pub fn desc(&self) -> &VideoEncoderDesc {
+        &self.desc
+    }
+
+    /// Make the next frame an IDR (key) frame, for a viewer joining.
+    pub fn request_idr(&self) {
+        self.frames.lock().unwrap().1 = true;
+    }
+
+    /// Encode `picture`, an NV12 texture of the encoder's size, after the work submitted so far
+    /// that writes it; returns the frame's bitstream (H.264: an Annex B access unit, SPS and PPS
+    /// before each IDR frame). One frame at a time: calls from several threads take turns.
+    pub fn encode(&self, picture: &Resource) -> Result<Vec<u8>> {
+        let ok = picture.info().texture.is_some_and(|t| {
+            t.dimension == TextureDimension::D2 && t.format == Format::NV12 && t.width == self.desc.width && t.height == self.desc.height
+        });
+        if !ok {
+            return Err(Error::Value(format!("Expected an NV12 Texture2D of {}x{}", self.desc.width, self.desc.height)));
+        }
+        let mut frames = self.frames.lock().unwrap();
+        // As Swapchain::present: the encoder reads the texture with submissions of its own.
+        let key = tracked_key(&picture.inner);
+        let mut list = self.device.create_command_list()?;
+        list.full_barrier()?;
+        self.device.submit_with(
+            list,
+            |state, list| {
+                for (sub, from) in state.states_of(key) {
+                    let holder = state.holder_of(key, sub);
+                    list.settle(picture, sub, from, holder)?;
+                }
+                Ok(())
+            },
+            |state, value| {
+                state.set_common(key);
+                state.record_read(key, stamps::MAIN, value);
+            },
+        )?;
+        let idr = frames.1 || frames.0 % self.desc.gop == 0;
+        let out = self.device.lost.observe(self.inner.encode(picture.inner.as_ref(), idr))?;
+        frames.0 = if idr { 1 } else { frames.0 + 1 };
+        frames.1 = false;
+        Ok(out)
     }
 }
 
