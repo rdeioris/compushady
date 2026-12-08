@@ -753,7 +753,10 @@ impl VulkanCompute {
             let stage_infos: Vec<_> =
                 stages.iter().map(|(s, n)| vk::PipelineShaderStageCreateInfo::default().stage(*s).module(module).name(&names[*n])).collect();
             group_count = groups.len() as u32;
+            // Traversal honours the opacity micromaps of the BLASes it meets.
+            let flags = if logical.micromap.is_some() { vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT } else { vk::PipelineCreateFlags::empty() };
             let info = vk::RayTracingPipelineCreateInfoKHR::default()
+                .flags(flags)
                 .stages(&stage_infos)
                 .groups(&groups)
                 .max_pipeline_ray_recursion_depth(desc.max_recursion)

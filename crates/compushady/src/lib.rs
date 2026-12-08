@@ -30,6 +30,7 @@ mod fence;
 mod heap;
 mod layout;
 mod lost;
+mod micromap;
 mod oplog;
 mod queue;
 mod groups;
@@ -63,6 +64,9 @@ pub use fence::{Fence, GpuFuture};
 pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
+pub use micromap::{
+    BlasMicromap, MICROMAP_BUILD_ALIGNMENT, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_OPAQUE, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, MICROMAP_TRIANGLE_SIZE, Micromap, MicromapFormat, MicromapUsage,
+};
 pub use format::{Format, Plane, PlaneInfo};
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};

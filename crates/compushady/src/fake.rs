@@ -271,6 +271,7 @@ impl CommandListImpl for FakeList {
             Op::DispatchRaysIndirect { .. } => "DispatchRaysIndirect",
             Op::BuildTlasFrom { .. } => "BuildTlasFrom",
             Op::BuildBlas { .. } => "BuildBlas",
+            Op::BuildMicromap { .. } => "BuildMicromap",
             Op::WriteTlasTransforms { offset, first, count, .. } => {
                 log.transform_writes.push((offset, first, count));
                 "WriteTlasTransforms"

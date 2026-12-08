@@ -962,6 +962,7 @@ impl MetalCommandList {
                 self.tlas_builds.push(pending);
                 Ok(())
             }
+            Op::BuildMicromap { .. } => return Err(Error::Unsupported("opacity micromaps on this backend".into())),
             Op::WriteTlasTransforms { instances, src, offset, first, count } => {
                 let n = native_instances(instances)?;
                 let src_buffer = resource(src)?.buffer.clone().ok_or_else(|| Error::Value("the source of write_tlas_transforms must be a Buffer".into()))?;

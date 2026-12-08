@@ -225,6 +225,7 @@ pub(crate) enum LoggedOp {
     Clear { raster: LoggedRaster, color: [f32; 4] },
     Copy { src: Resource, dst: Resource, region: CopyRegion },
     BuildBlas { blas: Blas, geometry: Vec<LoggedGeometry>, mode: BuildMode },
+    BuildMicromap { micromap: crate::Micromap, data: Buffer, data_offset: u64, triangles: Buffer, triangles_offset: u64 },
     BuildTlas { tlas: Tlas, instances: Vec<LoggedInstance>, mode: BuildMode },
     /// The instances object, not what it holds: a replay builds from what it holds then.
     BuildTlasFrom { tlas: Tlas, instances: TlasInstances, mode: BuildMode },
@@ -346,6 +347,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
                 let geometry: Vec<BlasGeometry<'_>> = geometry.iter().map(LoggedGeometry::as_geometry).collect();
                 list.build_blas(blas, &geometry, *mode)?
             }
+            LoggedOp::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => list.build_micromap(micromap, data, *data_offset, triangles, *triangles_offset)?,
             LoggedOp::BuildTlas { tlas, instances, mode } => {
                 let instances: Vec<TlasInstance<'_>> =
                     instances.iter().map(|i| TlasInstance { blas: &i.blas, transform: i.transform, id: i.id, mask: i.mask, hit_group: i.hit_group, flags: i.flags }).collect();

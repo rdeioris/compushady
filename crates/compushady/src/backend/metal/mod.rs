@@ -749,7 +749,7 @@ impl DeviceImpl for MetalDevice {
     fn capabilities(&self) -> Capabilities {
         Capabilities { heaps: true, sparse: false, bindless: true, push_constants: true, typed_buffers: true, texture1d: true, swapchain: true, raytracing: self.gpu.device.supportsRaytracing(),
             // Emulated with inline ray queries (the HLSL library is rewritten).
-            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some(), reusable_lists: true, int64_atomics: false, int64_atomics_shared: false, async_compute: true, copy_queue: true,
+            raytracing_pipeline: self.gpu.device.supportsRaytracing() && cfg!(all(feature = "dxc", feature = "spirv-cross")), opacity_micromap: false, rasterizer: true, mesh_shader: self.mesh_shader_limits().is_some(), dual_source_blending: true, shader_16bit: true, timestamps: self.gpu.timestamp_set.is_some(), reusable_lists: true, int64_atomics: false, int64_atomics_shared: false, async_compute: true, copy_queue: true,
             // Copy lists sample at their blit encoders' boundaries, as the others.
             copy_timestamps: self.gpu.timestamp_set.is_some(),
             // Bound with setBuffer:offset: at the view offset plus the operation's offset.

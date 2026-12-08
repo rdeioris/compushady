@@ -795,10 +795,17 @@ pub struct Blas {
     pub(crate) inner: Arc<dyn ResourceImpl>,
     pub(crate) device: Device,
     pub(crate) state: Arc<AccelState>,
+    /// The opacity micromap of each geometry (empty: none), read by every build.
+    pub(crate) micromaps: Arc<[Option<crate::micromap::MicromapLink>]>,
     _tracked: Arc<TrackGuard>,
 }
 
 impl Blas {
+    pub(crate) fn new(device: &Device, inner: Arc<dyn ResourceImpl>, desc: &BlasDesc<'_>, micromaps: Arc<[Option<crate::micromap::MicromapLink>]>) -> Self {
+        let tracked = device.track(&inner);
+        Blas { inner, device: device.clone(), state: Arc::new(AccelState::new(AccelKind::Blas(desc.geometry.to_vec()), desc.flags)), micromaps, _tracked: tracked }
+    }
+
     /// Name the object for capture tools and validation messages (spec §4).
     pub fn set_label(&self, label: &str) {
         self.inner.set_label(label)
@@ -1129,8 +1136,7 @@ impl Device {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
         let inner = self.observe(self.inner.create_blas(desc))?;
-        let tracked = self.track(&inner);
-        Ok(Blas { inner, device: self.clone(), state: Arc::new(AccelState::new(AccelKind::Blas(desc.geometry.to_vec()), desc.flags)), _tracked: tracked })
+        Ok(Blas::new(self, inner, desc, Arc::new([])))
     }
 
     /// An unbuilt TLAS for up to `desc.max_instances` instances.

@@ -228,6 +228,11 @@ impl VulkanResource {
                         vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
                     } else {
                         vk::BufferUsageFlags::empty()
+                    }
+                    | if logical.micromap.is_some() && !desc.sparse {
+                        vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT
+                    } else {
+                        vk::BufferUsageFlags::empty()
                     },
             );
         if desc.sparse {

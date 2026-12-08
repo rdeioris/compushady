@@ -13,7 +13,8 @@ use super::resource::VulkanResource;
 use super::{Logical, vkerr};
 use crate::backend::{BlasGeometryImpl, ResourceImpl, ResourceInfo, TlasInstanceImpl, TlasInstancesImpl};
 use crate::types::{BufferDesc, HeapType};
-use crate::{AccelFlags, BlasDesc, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
+use crate::backend::BlasMicromapImpl;
+use crate::{AccelFlags, BlasDesc, MicromapFormat, MicromapUsage, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
 /// A raw buffer with device-local or host-visible memory and a device address.
 pub(crate) struct RawBuffer {
@@ -121,6 +122,8 @@ pub(crate) struct PreparedBuild {
     pub scratch: u64,
     pub geometries: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
     pub ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+    /// The micromap links the triangle geometries point to (`link_micromaps`).
+    pub _micromaps: Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>>,
 }
 
 /// Record `builds` in one call (no barrier between them: distinct structures and scratch).
@@ -277,6 +280,150 @@ pub struct VulkanAccelerationStructure {
     /// The BLAS's geometry descriptions (empty for a TLAS): builds take formats and flags from them.
     descs: Vec<GeometryDesc>,
     flags: AccelFlags,
+    /// The opacity micromap of each geometry (empty: none).
+    micromaps: Vec<Option<MicromapBinding>>,
+}
+
+/// A BLAS geometry's micromap: what its builds link (`link_micromaps`).
+struct MicromapBinding {
+    micromap: vk::MicromapEXT,
+    /// The micromap object, alive as long as the BLAS that references it.
+    _keep: Arc<dyn ResourceImpl>,
+    usage: Vec<vk::MicromapUsageEXT>,
+    /// Device address of the first index.
+    indices: u64,
+    index_type: vk::IndexType,
+    index_stride: u64,
+    base_triangle: u32,
+}
+
+/// Link the micromaps of `bindings` to their triangle geometries (null micromaps and indices
+/// for sizing). The returned structures are what the geometries point to: keep them until the
+/// build is recorded. The usage counts point into `bindings`.
+fn link_micromaps(geometries: &mut [vk::AccelerationStructureGeometryKHR<'static>], bindings: &[Option<MicromapBinding>], sizing: bool) -> Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>> {
+    let mut out = Vec::new();
+    for (g, b) in geometries.iter_mut().zip(bindings) {
+        let Some(b) = b else { continue };
+        let mut link = Box::new(vk::AccelerationStructureTrianglesOpacityMicromapEXT::default());
+        link.index_type = b.index_type;
+        link.index_buffer = vk::DeviceOrHostAddressConstKHR { device_address: if sizing { 0 } else { b.indices } };
+        link.index_stride = b.index_stride;
+        link.base_triangle = b.base_triangle;
+        link.usage_counts_count = b.usage.len() as u32;
+        link.p_usage_counts = b.usage.as_ptr();
+        link.micromap = if sizing { vk::MicromapEXT::null() } else { b.micromap };
+        g.geometry.triangles.p_next = &*link as *const vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static> as *const std::ffi::c_void;
+        out.push(link);
+    }
+    out
+}
+
+/// The native usage counts of `usage`, checked against the device's subdivision levels.
+fn micromap_usage(logical: &Logical, usage: &[MicromapUsage]) -> Result<Vec<vk::MicromapUsageEXT>> {
+    let (_, max2, max4) = logical.micromap.as_ref().ok_or_else(|| Error::Unsupported("opacity micromaps on this vulkan device".into()))?;
+    usage
+        .iter()
+        .map(|u| {
+            let max = match u.format {
+                MicromapFormat::TwoState => *max2,
+                MicromapFormat::FourState => *max4,
+            };
+            if u.subdivision_level > max {
+                return Err(Error::Value(format!("micromap subdivision level {}: the device goes up to {max} for {:?}", u.subdivision_level, u.format)));
+            }
+            Ok(vk::MicromapUsageEXT { count: u.count, subdivision_level: u.subdivision_level, format: u.format.raw() as u32 })
+        })
+        .collect()
+}
+
+/// An opacity micromap (VK_EXT_opacity_micromap) and the build scratch of its usage.
+pub struct VulkanMicromap {
+    logical: Arc<Logical>,
+    handle: vk::MicromapEXT,
+    _storage: RawBuffer,
+    info: ResourceInfo,
+    usage: Vec<vk::MicromapUsageEXT>,
+    scratch: u64,
+}
+
+unsafe impl Send for VulkanMicromap {}
+unsafe impl Sync for VulkanMicromap {}
+
+impl VulkanMicromap {
+    fn build_info<'a>(usage: &'a [vk::MicromapUsageEXT]) -> vk::MicromapBuildInfoEXT<'a> {
+        vk::MicromapBuildInfoEXT::default()
+            .ty(vk::MicromapTypeEXT::OPACITY_MICROMAP)
+            .flags(vk::BuildMicromapFlagsEXT::PREFER_FAST_TRACE)
+            .mode(vk::BuildMicromapModeEXT::BUILD)
+            .usage_counts(usage)
+    }
+
+    pub fn new(logical: Arc<Logical>, usage: &[MicromapUsage]) -> Result<Self> {
+        let usage = micromap_usage(&logical, usage)?;
+        let mm = &logical.micromap.as_ref().unwrap().0;
+        let build = Self::build_info(&usage);
+        let mut sizes = vk::MicromapBuildSizesInfoEXT::default();
+        unsafe { (mm.fp().get_micromap_build_sizes_ext)(logical.device.handle(), vk::AccelerationStructureBuildTypeKHR::DEVICE, &build, &mut sizes) };
+        if sizes.micromap_size == 0 {
+            return Err(Error::Value("invalid micromap usage".into()));
+        }
+        let storage = RawBuffer::new(&logical, sizes.micromap_size, vk::BufferUsageFlags::MICROMAP_STORAGE_EXT, false)?;
+        let create = vk::MicromapCreateInfoEXT::default().buffer(storage.buffer).size(sizes.micromap_size).ty(vk::MicromapTypeEXT::OPACITY_MICROMAP);
+        let mut handle = vk::MicromapEXT::null();
+        unsafe { (mm.fp().create_micromap_ext)(logical.device.handle(), &create, std::ptr::null(), &mut handle) }.result().map_err(vkerr)?;
+        Ok(Self { logical, handle, _storage: storage, info: info(sizes.micromap_size), usage, scratch: sizes.build_scratch_size })
+    }
+
+    /// Record the build from the data and triangle records at device addresses `data` and
+    /// `triangles` (multiples of 256, checked), with scratch memory at `scratch`.
+    pub fn record_build(&self, cmd: vk::CommandBuffer, data: u64, triangles: u64, scratch: u64) -> Result<()> {
+        if data % crate::MICROMAP_BUILD_ALIGNMENT != 0 || triangles % crate::MICROMAP_BUILD_ALIGNMENT != 0 {
+            return Err(Error::Value(format!("micromap data and triangle addresses must be multiples of {}", crate::MICROMAP_BUILD_ALIGNMENT)));
+        }
+        let mm = &self.logical.micromap.as_ref().ok_or_else(|| Error::Unsupported("opacity micromaps on this vulkan device".into()))?.0;
+        let info = Self::build_info(&self.usage)
+            .dst_micromap(self.handle)
+            .data(vk::DeviceOrHostAddressConstKHR { device_address: data })
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch })
+            .triangle_array(vk::DeviceOrHostAddressConstKHR { device_address: triangles })
+            .triangle_array_stride(crate::MICROMAP_TRIANGLE_SIZE);
+        unsafe { (mm.fp().cmd_build_micromaps_ext)(cmd, 1, &info) };
+        Ok(())
+    }
+}
+
+impl ResourceImpl for VulkanMicromap {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn info(&self) -> &ResourceInfo {
+        &self.info
+    }
+    fn write(&self, _offset: u64, _data: &[u8]) -> Result<()> {
+        Err(Error::Value("micromaps are not CPU visible".into()))
+    }
+    fn read(&self, _offset: u64, _out: &mut [u8]) -> Result<()> {
+        Err(Error::Value("micromaps are not CPU visible".into()))
+    }
+    fn is_acceleration_structure(&self) -> bool {
+        true
+    }
+    fn scratch_size(&self, _mode: BuildMode) -> u64 {
+        self.scratch
+    }
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.handle, label);
+        self.logical.name(self._storage.buffer, label);
+    }
+}
+
+impl Drop for VulkanMicromap {
+    fn drop(&mut self) {
+        self.logical.wait_idle_all();
+        if let Some((mm, _, _)) = &self.logical.micromap {
+            unsafe { (mm.fp().destroy_micromap_ext)(self.logical.device.handle(), self.handle, std::ptr::null()) };
+        }
+    }
 }
 
 struct TlasState {
@@ -318,8 +465,39 @@ impl VulkanAccelerationStructure {
 
     /// A BLAS sized for `desc`, not built yet: a command list builds it (`prepare_build_blas`).
     pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
+        Self::new_blas_linked(logical, desc, Vec::new())
+    }
+
+    /// A BLAS whose builds link a micromap to some of its triangle geometries.
+    pub fn new_blas_with_micromaps(logical: Arc<Logical>, desc: &BlasDesc<'_>, micromaps: &[Option<BlasMicromapImpl<'_>>]) -> Result<Self> {
+        let mut bindings = Vec::with_capacity(micromaps.len());
+        for m in micromaps {
+            let Some(m) = m else {
+                bindings.push(None);
+                continue;
+            };
+            let micromap = m.micromap.as_any().downcast_ref::<VulkanMicromap>().ok_or_else(|| Error::Value("expected a vulkan Micromap".into()))?;
+            let (index_type, index_stride) = match m.index_format {
+                IndexFormat::U16 => (vk::IndexType::UINT16, 2),
+                IndexFormat::U32 => (vk::IndexType::UINT32, 4),
+            };
+            bindings.push(Some(MicromapBinding {
+                micromap: micromap.handle,
+                _keep: m.micromap.clone(),
+                usage: micromap_usage(&logical, m.usage)?,
+                indices: as_buffer(m.indices, "micromap indices")?.device_address()? + m.index_offset,
+                index_type,
+                index_stride,
+                base_triangle: m.base_triangle,
+            }));
+        }
+        Self::new_blas_linked(logical, desc, bindings)
+    }
+
+    fn new_blas_linked(logical: Arc<Logical>, desc: &BlasDesc<'_>, micromaps: Vec<Option<MicromapBinding>>) -> Result<Self> {
         let accel = logical.accel.clone().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let (geometries, _, counts) = blas_inputs(desc.geometry, None)?;
+        let (mut geometries, _, counts) = blas_inputs(desc.geometry, None)?;
+        let _links = link_micromaps(&mut geometries, &micromaps, true);
         let build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
             .flags(build_flags(desc.flags))
@@ -341,6 +519,7 @@ impl VulkanAccelerationStructure {
             scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
             descs: desc.geometry.to_vec(),
             flags: desc.flags,
+            micromaps,
         })
     }
 
@@ -352,7 +531,8 @@ impl VulkanAccelerationStructure {
             return Err(Error::Value("not a BLAS".into()));
         }
         self.logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
-        let (geometries, ranges, _) = blas_inputs(&self.descs, Some(geometry))?;
+        let (mut geometries, ranges, _) = blas_inputs(&self.descs, Some(geometry))?;
+        let micromaps = link_micromaps(&mut geometries, &self.micromaps, false);
         let update = mode == BuildMode::Update;
         Ok(PreparedBuild {
             ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
@@ -364,6 +544,7 @@ impl VulkanAccelerationStructure {
             scratch,
             geometries,
             ranges,
+            _micromaps: micromaps,
         })
     }
 
@@ -390,6 +571,7 @@ impl VulkanAccelerationStructure {
             scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
             descs: Vec::new(),
             flags: desc.flags,
+            micromaps: Vec::new(),
         })
     }
 
@@ -426,6 +608,7 @@ impl VulkanAccelerationStructure {
             scratch,
             geometries: vec![instances_geometry(upload.address)],
             ranges: vec![vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instances.len() as u32)],
+            _micromaps: Vec::new(),
         };
         Ok((build, upload, PendingBlases { state: shared.clone(), blases }))
     }
@@ -450,6 +633,7 @@ impl VulkanAccelerationStructure {
             scratch,
             geometries: vec![instances_geometry(instances.buffer.address)],
             ranges: vec![vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instances.max)],
+            _micromaps: Vec::new(),
         })
     }
 }

@@ -570,6 +570,19 @@ impl CommandListImpl for VulkanCommandList {
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
                 self.pending.push(a.prepare_build_blas(geometry, scratch, mode)?);
             }
+            Op::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => {
+                let m = micromap.as_any().downcast_ref::<super::raytracing::VulkanMicromap>().ok_or_else(|| Error::Value("expected a vulkan Micromap".into()))?;
+                let data = resource(data)?.device_address()? + data_offset;
+                let triangles = resource(triangles)?.device_address()? + triangles_offset;
+                let scratch = self.scratch_region(m.scratch_size(crate::BuildMode::Build))?;
+                // Load-time work: fenced from everything around it rather than tracked by stage
+                // (the micromap build stage is a synchronization2 stage).
+                let cmd = self.cmd()?;
+                unsafe { super::full_barrier(d, cmd) };
+                m.record_build(cmd, data, triangles, scratch)?;
+                unsafe { super::full_barrier(d, cmd) };
+                self.barriers_emitted += 2;
+            }
             Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
             Op::BeginRender { pass } => {
                 render_pass::begin(&logical, cmd, &pass_targets(pass)?)?;

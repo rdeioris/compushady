@@ -2128,11 +2128,59 @@ impl CommandList {
                 self.resource_use(&mut uses, r, Access::ShaderRead, Stages::ACCEL_BUILD)?;
             }
         }
+        for link in blas.micromaps.iter().flatten() {
+            self.touch(&mut uses, &link.micromap.inner, Access::AccelRead, Stages::ACCEL_BUILD);
+            self.resource_use(&mut uses, &link.indices, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+        }
         let list = crate::accel::blas_geometry_impl(geometry);
         self.accel.wrote_blas(resource_key(&blas.inner), self.tracker.ops());
         self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list, mode })?;
         self.accel.record(&blas.state, built);
         Ok(())
+    }
+
+    /// Build `micromap` from the opacity bits at `data` + `data_offset` and its triangle records
+    /// at `triangles` + `triangles_offset`: one [`MICROMAP_TRIANGLE_SIZE`](crate::MICROMAP_TRIANGLE_SIZE)-byte
+    /// record (`u32` data byte offset, `u16` subdivision level, `u16` format) per triangle of its
+    /// usage. Both offsets are multiples of [`MICROMAP_BUILD_ALIGNMENT`](crate::MICROMAP_BUILD_ALIGNMENT).
+    /// Meant for load time: the build is fenced from everything before and after it.
+    pub fn build_micromap(&mut self, micromap: &crate::Micromap, data: &Buffer, data_offset: u64, triangles: &Buffer, triangles_offset: u64) -> Result<()> {
+        let result = self.build_micromap_now(micromap, data, data_offset, triangles, triangles_offset);
+        self.logged(result, || LoggedOp::BuildMicromap { micromap: micromap.clone(), data: data.clone(), data_offset, triangles: triangles.clone(), triangles_offset })
+    }
+
+    fn build_micromap_now(&mut self, micromap: &crate::Micromap, data: &Buffer, data_offset: u64, triangles: &Buffer, triangles_offset: u64) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("build_micromap")?;
+        self.kind_allows("build_micromap", true, false)?;
+        self.check_device(&micromap.device)?;
+        self.check_device(&data.device)?;
+        self.check_device(&triangles.device)?;
+        if !self.device.capabilities().opacity_micromap {
+            return Err(Error::Unsupported("opacity micromaps on this device".into()));
+        }
+        for (b, what) in [(data, "micromap data"), (triangles, "micromap triangles")] {
+            crate::not_a_buffer_view(b, "build_micromap")?;
+            if !b.info().is_buffer() || b.inner.is_acceleration_structure() {
+                return Err(Error::Value(format!("{what} must be a Buffer")));
+            }
+        }
+        let align = crate::MICROMAP_BUILD_ALIGNMENT;
+        if data_offset % align != 0 || triangles_offset % align != 0 {
+            return Err(Error::Value(format!("micromap data and triangle offsets must be multiples of {align} ({data_offset} and {triangles_offset} given)")));
+        }
+        let records = micromap.triangles() * crate::MICROMAP_TRIANGLE_SIZE;
+        if triangles_offset.checked_add(records).is_none_or(|end| end > triangles.size()) {
+            return Err(Error::Value(format!("{records} bytes of micromap triangles from {triangles_offset}: the buffer has {}", triangles.size())));
+        }
+        if data_offset >= data.size() {
+            return Err(Error::Value(format!("micromap data offset {data_offset}: the buffer has {}", data.size())));
+        }
+        let mut uses = Vec::new();
+        self.touch(&mut uses, &micromap.inner, Access::AccelWrite, Stages::ACCEL_BUILD);
+        self.resource_use(&mut uses, data, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+        self.resource_use(&mut uses, triangles, Access::ShaderRead, Stages::ACCEL_BUILD)?;
+        self.run(&uses, false, Op::BuildMicromap { micromap: micromap.inner.as_ref(), data: data.inner.as_ref(), data_offset, triangles: triangles.inner.as_ref(), triangles_offset })
     }
 
     /// Build (or update) `tlas` from `instances`. Every referenced BLAS must be built earlier in

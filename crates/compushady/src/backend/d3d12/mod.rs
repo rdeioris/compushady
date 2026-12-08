@@ -1010,6 +1010,7 @@ impl DeviceImpl for D3d12Device {
             swapchain: true,
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.raytracing),
+            opacity_micromap: false,
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh_shader),
             // Every D3D12 device blends with a second pixel shader output (on target 0).

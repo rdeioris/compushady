@@ -545,6 +545,9 @@ pub(crate) struct Logical {
     /// (size, alignment, table base alignment).
     pub rt_pipeline: Option<ash::khr::ray_tracing_pipeline::Device>,
     pub rt_handle: (u32, u32, u32),
+    /// Opacity micromaps (VK_EXT_opacity_micromap), with the deepest subdivision levels of the
+    /// two-state and four-state formats (off with `COMPUSHADY_VULKAN_NO_MICROMAP=1`).
+    pub micromap: Option<(ash::ext::opacity_micromap::Device, u32, u32)>,
     /// Indirect draws with a GPU draw count (VK_KHR_draw_indirect_count).
     pub draw_indirect_count: Option<ash::khr::draw_indirect_count::Device>,
     pub scratch_alignment: u64,
@@ -1085,6 +1088,30 @@ impl VulkanDevice {
             } else {
                 (0, 0, 0)
             };
+            // Opacity micromaps: they need synchronization2, an extension at Vulkan 1.2.
+            let micromap = raytracing
+                && std::env::var_os("COMPUSHADY_VULKAN_NO_MICROMAP").is_none()
+                && has(ash::ext::opacity_micromap::NAME)
+                && has(ash::khr::synchronization2::NAME)
+                && {
+                    let mut m = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
+                    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut m);
+                    i.get_physical_device_features2(self.physical, &mut f2);
+                    m.micromap != 0
+                };
+            let micromap_levels = if micromap {
+                extensions.push(ash::ext::opacity_micromap::NAME.as_ptr());
+                if !extensions.contains(&ash::khr::synchronization2::NAME.as_ptr()) {
+                    extensions.push(ash::khr::synchronization2::NAME.as_ptr());
+                }
+                let mut props = vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                (props.max_opacity2_state_subdivision_level, props.max_opacity4_state_subdivision_level)
+            } else {
+                (0, 0)
+            };
+            let mut micromap_features = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
             let scratch_alignment = if raytracing {
                 let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
@@ -1338,6 +1365,9 @@ impl VulkanDevice {
             if rt_pipeline {
                 features2 = features2.push_next(&mut rt_pipeline_features);
             }
+            if micromap {
+                features2 = features2.push_next(&mut micromap_features);
+            }
             if mesh_limits.is_some() {
                 features2 = features2.push_next(&mut mesh_features);
             }
@@ -1443,6 +1473,7 @@ impl VulkanDevice {
             let accel = raytracing.then(|| ash::khr::acceleration_structure::Device::new(i, &device));
             let mutable_types = if bindless { mutable_types(&device, accel_update_after_bind) } else { BASE_MUTABLE_TYPES.to_vec() };
             let rt_pipeline = rt_pipeline.then(|| ash::khr::ray_tracing_pipeline::Device::new(i, &device));
+            let micromap = micromap.then(|| (ash::ext::opacity_micromap::Device::new(i, &device), micromap_levels.0, micromap_levels.1));
             let draw_indirect_count = draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             let dynamic_rendering = dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
@@ -1490,6 +1521,7 @@ impl VulkanDevice {
                 accel,
                 rt_pipeline,
                 rt_handle,
+                micromap,
                 draw_indirect_count,
                 scratch_alignment,
                 mesh,
@@ -2342,6 +2374,7 @@ impl DeviceImpl for VulkanDevice {
             swapchain: l.as_ref().is_some_and(|l| l.swapchain),
             raytracing: l.as_ref().is_some_and(|l| l.raytracing),
             raytracing_pipeline: l.as_ref().is_some_and(|l| l.rt_pipeline.is_some()),
+            opacity_micromap: l.as_ref().is_some_and(|l| l.micromap.is_some()),
             rasterizer: true,
             mesh_shader: l.as_ref().is_some_and(|l| l.mesh.is_some()),
             // Every supported feature is enabled at device creation, dualSrcBlend included.
@@ -2632,6 +2665,14 @@ impl DeviceImpl for VulkanDevice {
             return Err(Error::Unsupported("ray tracing pipelines (VK_KHR_ray_tracing_pipeline) on this device".into()));
         }
         Ok(Arc::new(compute::VulkanCompute::new_raytracing(logical, library, desc)?))
+    }
+    fn create_micromap(&self, usage: &[crate::MicromapUsage]) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        Ok(Arc::new(raytracing::VulkanMicromap::new(logical, usage)?))
+    }
+    fn create_blas_with_micromaps(&self, desc: &crate::BlasDesc<'_>, micromaps: &[Option<crate::backend::BlasMicromapImpl<'_>>]) -> Result<Arc<dyn ResourceImpl>> {
+        let logical = self.logical()?;
+        Ok(Arc::new(raytracing::VulkanAccelerationStructure::new_blas_with_micromaps(logical, desc, micromaps)?))
     }
     fn create_blas(&self, desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         let logical = self.logical()?;

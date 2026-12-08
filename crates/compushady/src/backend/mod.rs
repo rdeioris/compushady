@@ -208,6 +208,15 @@ pub trait DeviceImpl: Send + Sync {
     fn create_blas(&self, _desc: &crate::BlasDesc<'_>) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
+    /// An unbuilt opacity micromap with room for `usage` (`Op::BuildMicromap` builds it).
+    fn create_micromap(&self, _usage: &[crate::MicromapUsage]) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("opacity micromaps on the {} backend", self.backend().name())))
+    }
+    /// `create_blas` with one optional micromap per geometry (triangles only, checked), linked
+    /// by every build of the BLAS. The core keeps the micromaps and index buffers alive.
+    fn create_blas_with_micromaps(&self, _desc: &crate::BlasDesc<'_>, _micromaps: &[Option<BlasMicromapImpl<'_>>]) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("opacity micromaps on the {} backend", self.backend().name())))
+    }
     fn create_tlas(&self, _desc: &crate::TlasDesc) -> Result<Arc<dyn ResourceImpl>> {
         Err(crate::Error::Unsupported(format!("ray tracing on the {} backend", self.backend().name())))
     }
@@ -424,6 +433,11 @@ pub enum Op<'a> {
     /// keeps `instances` alive.
     WriteTlasTransforms { instances: &'a dyn TlasInstancesImpl, src: &'a dyn ResourceImpl, offset: u64, first: u32, count: u32 },
     BuildBlas { blas: &'a dyn ResourceImpl, geometry: &'a [BlasGeometryImpl<'a>], mode: crate::BuildMode },
+    /// Build `micromap` from its usage's triangle records (8 bytes each) at `triangles` +
+    /// `triangles_offset` and the opacity data they point into at `data` + `data_offset` (both
+    /// offsets multiples of 256, checked). The backend orders it after all earlier work and all
+    /// later work after it.
+    BuildMicromap { micromap: &'a dyn ResourceImpl, data: &'a dyn ResourceImpl, data_offset: u64, triangles: &'a dyn ResourceImpl, triangles_offset: u64 },
     InitTexture { texture: &'a dyn ResourceImpl },
     /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
     /// blend constant to [0; 4]. Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*
@@ -727,6 +741,18 @@ pub enum BlasGeometryImpl<'a> {
     Triangles { vertices: &'a dyn ResourceImpl, vertex_offset: u64, vertex_stride: u32, vertex_count: u32, indices: Option<&'a dyn ResourceImpl>, index_offset: u64, index_count: u32 },
     /// `count` axis aligned boxes (6 x f32: min xyz, max xyz) for procedural primitives.
     Aabbs { aabbs: &'a dyn ResourceImpl, offset: u64, stride: u32, count: u32 },
+}
+
+/// The micromap of one BLAS geometry (`DeviceImpl::create_blas_with_micromaps`).
+pub struct BlasMicromapImpl<'a> {
+    pub micromap: &'a Arc<dyn ResourceImpl>,
+    /// The micromap's usage: the BLAS is sized for (and its builds declare) that many
+    /// triangles per subdivision level and format.
+    pub usage: &'a [crate::MicromapUsage],
+    pub indices: &'a dyn ResourceImpl,
+    pub index_offset: u64,
+    pub index_format: crate::IndexFormat,
+    pub base_triangle: u32,
 }
 
 /// One instance of a TLAS build.
