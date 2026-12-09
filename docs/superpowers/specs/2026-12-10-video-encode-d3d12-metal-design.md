@@ -1,6 +1,6 @@
 # H.264 video encoding on D3D12 and Metal: design proposal
 
-Status: proposal, nothing implemented. Date: 2026-12-10.
+Status: D3D12 implemented (`backend/d3d12/video.rs`, `src/h264.rs`; §9); Metal proposed. Date: 2026-12-10.
 
 ## Goal
 
@@ -445,13 +445,13 @@ Per backend:
 
 ## 7. Open questions
 
-1. D3D12: does the driver accept an IDR outside the declared GOP pattern (from `request_idr`),
+1. *(Settled, §9.)* D3D12: does the driver accept an IDR outside the declared GOP pattern (from `request_idr`),
    or must the GOP be declared infinite (`GOPLength` 0) with every IDR placed by us? Decide in
    the first hardware step. Declaring `GOPLength = 0` and driving all IDRs ourselves is the
    likely answer, and it matches the core owning the cadence.
-2. D3D12: does `EncodeFrame` accept a non-16-aligned input texture (e.g. 130×66) on NVIDIA, AMD
+2. *(Settled for NVIDIA, §9.)* D3D12: does `EncodeFrame` accept a non-16-aligned input texture (e.g. 130×66) on NVIDIA, AMD
    and Intel, or do we need Vulkan's aligned copy?
-3. D3D12: can the compressed bitstream and resolved metadata live in a readback (or custom
+3. *(Settled for NVIDIA, §9.)* D3D12: can the compressed bitstream and resolved metadata live in a readback (or custom
    CPU-visible) heap, or is a copy needed?
 4. Metal: are VideoToolbox's forced key frames IDR (NAL type 5) every time?
 5. Metal: rate control: `AverageBitRate` + `DataRateLimits` (VBR, matching Vulkan),
@@ -473,3 +473,38 @@ Per backend:
 2. D3D12 encoder, settling open questions 1–3 on the RTX 3070 first.
 3. Metal encoder after the crate decision (question 9).
 4. Optional `Capabilities::video_encode`, docs, and the Python example on all three backends.
+
+## 9. D3D12: what the implementation found
+
+Implemented as proposed in §2, tested on the RTX 3070 (driver 610.88, Windows 11 build 26300):
+
+- **GOP**: the encoder is told `GOPLength = 0` (one IDR, then P frames forever) and every IDR is
+  ours: GOP boundaries and `request_idr` both work, including an IDR off the GOP cadence
+  (open question 1).
+- **Sizes**: the NV12 texture is encoded as is, with no copy, at sizes that are not multiples of
+  16 (1918x1078, 322x240, 202x66). The SPS crops, and ffmpeg decodes them at the requested size
+  (open question 2). Below the device's 160x64, `create_video_encoder` returns `Unsupported`
+  naming the limits. The full support query does not check them.
+- **Readback**: the bitstream and the resolved metadata live in custom-heap buffers
+  (`WRITE_BACK`, `L0`) the encoder writes directly. The opaque metadata is in a default
+  heap. No copy submission (open question 3; other vendors untested).
+- **Output**: the driver writes each slice as a NAL unit with a 4-byte start code. With our
+  SPS/PPS (High, CABAC, adaptive 8x8, POC type 2, `log2_max_frame_num` 16, timing and
+  `max_num_reorder_frames` 0 in the VUI), ffmpeg decodes with no errors. The decoded frames
+  match the Vulkan encoder's of the same pictures at 53 dB PSNR on average (48.7 minimum), so
+  there's no reference drift.
+- **Rate control**: VBR (average `bitrate`, peak 2x, 1 s VBV buffer half full at the start):
+  8.09 Mbit/s for 8 Mbit/s over 600 frames, 2.17 for 2 Mbit/s.
+- **Cost**: 2.4 ms median per 1080p frame, the call included (Vulkan: 2.0 ms).
+- **Synchronization**: the encode queue waits on the main queue's fence (on the GPU) for the
+  work that wrote the picture. The core's settle leaves it in COMMON, and the encode list
+  takes it to `VIDEO_ENCODE_READ` and back. The debug layer reports nothing.
+- **Driver quirk**: on this driver, a D3D12 device stops handing out `ID3D12VideoDevice3`
+  (E_NOINTERFACE) once wgpu creates its D3D12 device on the same adapter *after* it. The system
+  runtime shares the device; in the opposite order both work. Caching the interface at device
+  creation does not help: the encode feature queries then report no H.264. `tests/video.rs`
+  therefore opens one backend's device at a time. Real programs rarely mix the two on one
+  adapter, but the error message names Windows 11, which can mislead.
+- **Not needed**: `BackendOptions.video` (the queue is the encoder's own) and the
+  `Capabilities` flag (questions 7 and 8 remain open).
+
