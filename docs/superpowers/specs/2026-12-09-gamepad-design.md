@@ -141,7 +141,7 @@ impl HidDevice {
 - Failures (missing permission, unplugged device) are `Error::Io` naming the device path. An
   empty buffer or report is `Error::Value`.
 - On Linux `/dev/hidraw*` usually needs a udev rule; the error says which node was refused.
-- On Windows the system keeps keyboards and mice to itself: they are listed, but opening them fails.
+- On Windows the system keeps keyboards and mice to itself: they open, but reading them fails.
 
 ## Files
 
@@ -209,6 +209,6 @@ library has no gamepad support or no pad is plugged in. Rumble is skipped where 
   whatever is plugged in, nothing included.
 - Python tests: the same, plus the module importing without either part.
 - Builds: Windows, Linux (with and without `gamepad`), macOS, Android; and on the Vulkan box,
-  which has no libudev, the capi as STRATA builds it.
+  which has no libudev, the capi with its default features.
 - By hand, on Windows: sticks, buttons, triggers, rumble, unplug and replug. Linux and macOS
   input needs a pad on those machines.
