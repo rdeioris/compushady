@@ -1,10 +1,12 @@
 //! Hardware H.264 encoding: a compute shader draws an animated pattern straight into the Y and
 //! UV planes of an NV12 texture, and a `VideoEncoder` turns each frame into an Annex B stream.
 //!
-//!     cargo run -p compushady --example video_encode -- [--frames N] [--size WxH] [--out FILE.h264] [--bitrate BITS]
+//!     cargo run -p compushady --example video_encode -- [--backend NAME] [--frames N] [--size WxH] [--out FILE.h264] [--bitrate BITS] [--idr-at N]
 //!
-//! Play or check the result with `ffplay FILE.h264` / `ffprobe FILE.h264`. Vulkan only (Vulkan
-//! Video); needs DXC (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH).
+//! Play or check the result with `ffplay FILE.h264` / `ffprobe FILE.h264`. Vulkan (Vulkan
+//! Video, the default backend here) or D3D12 (D3D12 Video Encode, Windows 11); needs DXC
+//! (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH). `--idr-at N` requests an IDR frame
+//! at frame N (`VideoEncoder::request_idr`).
 
 use std::io::Write;
 use std::time::Instant;
@@ -55,6 +57,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 fn main() -> Result<()> {
     let (mut frames, mut w, mut h, mut out, mut bitrate) = (120u32, 1920u32, 1080u32, String::from("video_encode.h264"), 8_000_000u64);
+    let (mut backend, mut idr_at) = (BackendKind::Vulkan, None);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -66,10 +69,12 @@ fn main() -> Result<()> {
             }
             "--out" => out = it.next().expect("--out FILE"),
             "--bitrate" => bitrate = it.next().and_then(|v| v.parse().ok()).expect("--bitrate BITS"),
+            "--backend" => backend = it.next().and_then(|v| BackendKind::from_name(&v)).expect("--backend vulkan|d3d12|metal|wgpu"),
+            "--idr-at" => idr_at = Some(it.next().and_then(|v| v.parse::<u32>().ok()).expect("--idr-at N")),
             other => panic!("unknown argument {other}"),
         }
     }
-    let device = Device::pick_best(Device::discover_with(BackendKind::Vulkan, BackendOptions { video: true, ..Default::default() })?)?;
+    let device = Device::pick_best(Device::discover_with(backend, BackendOptions { video: true, ..Default::default() })?)?;
     println!("{} ({:?})", device.info().name, device.backend());
     let picture = device.create_texture(TextureDesc::d2(w, h, Format::NV12))?;
     let luma = picture.view(&ViewDesc::new().with_plane(Plane::Y))?;
@@ -81,6 +86,9 @@ fn main() -> Result<()> {
     for f in 0..frames {
         let params: Vec<u8> = [(f as f32 / 30.0).to_bits(), w, h, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         draw.dispatch((w / 2).div_ceil(8), (h / 2).div_ceil(8), 1, &params)?;
+        if idr_at == Some(f) {
+            encoder.request_idr();
+        }
         let t = Instant::now();
         let data = encoder.encode(&picture).map_err(|e| Error::Value(format!("frame {f}: {e}")))?;
         encode_ms.push(t.elapsed().as_secs_f64() * 1e3);

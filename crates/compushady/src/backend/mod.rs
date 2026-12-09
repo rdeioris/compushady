@@ -144,7 +144,8 @@ pub struct BackendOptions {
     /// that device, without DRED.
     pub breadcrumbs: bool,
     /// Open the hardware video encoder's queue with the device, for
-    /// [`crate::Device::create_video_encoder`] (Vulkan). Off by default; `COMPUSHADY_VIDEO=1`
+    /// [`crate::Device::create_video_encoder`] (Vulkan only: D3D12 makes its encode queue with
+    /// each encoder). Off by default; `COMPUSHADY_VIDEO=1`
     /// also enables it. Off because the NVIDIA driver (595) can deadlock when several devices
     /// with a video encode queue work at once in one process.
     pub video: bool,

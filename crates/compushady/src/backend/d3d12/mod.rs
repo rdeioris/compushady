@@ -8,6 +8,7 @@ mod heap;
 mod raytracing;
 mod resource;
 mod swapchain;
+mod video;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -723,7 +724,7 @@ impl Logical {
     }
 
     /// Signal queue `q`'s fence after the work already queued on it; returns the value.
-    fn signal(&self, q: QueueIndex) -> Result<u64> {
+    pub(crate) fn signal(&self, q: QueueIndex) -> Result<u64> {
         let queue = self.queue(q);
         let mut s = queue.state.lock().unwrap();
         s.fence_value += 1;
@@ -1275,6 +1276,10 @@ impl DeviceImpl for D3d12Device {
             Ok(l) => command_list::cross_queue(list, resource, before, l.list_type(from), after, l.list_type(to)),
             Err(_) => CrossQueue::Same,
         }
+    }
+
+    fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn super::VideoEncoderImpl>> {
+        Ok(Arc::new(video::D3d12VideoEncoder::new(self.logical()?, desc)?))
     }
 
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {

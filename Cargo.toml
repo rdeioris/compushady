@@ -29,6 +29,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    # D3D12 Video Encode (ID3D12VideoDevice3 and friends live there).
+    "Win32_Media_MediaFoundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
 libloading = "0.9"
