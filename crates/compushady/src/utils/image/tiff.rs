@@ -12,6 +12,27 @@ const BYTE: u16 = 1;
 /// Uncompressed bytes per strip (whole rows, at least one).
 const STRIP_BYTES: usize = 64 * 1024;
 
+/// Most bytes reserved up front when decoding; a bigger image grows as its strips arrive.
+const MAX_RESERVE: usize = 64 << 20;
+
+/// Keeps the first `left` bytes written to it and discards the rest.
+struct Capped<'a> {
+    out: &'a mut Vec<u8>,
+    left: usize,
+}
+
+impl Write for Capped<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.left);
+        self.out.extend_from_slice(&buf[..n]);
+        self.left -= n;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Entry {
     tag: u16,
     kind: u16,
@@ -203,6 +224,9 @@ pub(crate) fn decode(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
         p => return Err(unsupported(&format!("photometric interpretation {p}"))),
     }
     let channels = one(277).unwrap_or(1);
+    if width == 0 || height == 0 || channels == 0 {
+        return Err(Error::Value(format!("TIFF: image size {width}x{height} with {channels} channels: all must be non zero")));
+    }
     let bits = uniform(&tags, 258, 1, "BitsPerSample")?;
     let sample = match (uniform(&tags, 339, 1, "SampleFormat")?, bits) {
         (1, 8) => Sample::U8,
@@ -222,16 +246,29 @@ pub(crate) fn decode(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
         return Err(Error::Value("TIFF: strip offsets and counts differ in number".into()));
     }
     let desc = ImageDesc::new(width, height, channels, sample);
-    let row = desc.packed_pitch() as usize;
-    let total = row.checked_mul(height as usize).ok_or_else(|| Error::Value("TIFF: image too large".into()))?;
-    let mut pixels = Vec::with_capacity(total);
+    let too_large = || Error::Value("TIFF: image too large".into());
+    let row = width as u64 * channels as u64 * sample.size() as u64;
+    if row > u32::MAX as u64 {
+        return Err(too_large());
+    }
+    let total = usize::try_from(row.checked_mul(height as u64).filter(|t| *t <= isize::MAX as u64).ok_or_else(too_large)?).map_err(|_| too_large())?;
+    let row = row as usize;
+    let mut pixels = Vec::with_capacity(total.min(MAX_RESERVE));
     for (o, c) in offsets.iter().zip(counts) {
+        let left = total - pixels.len();
+        if left == 0 {
+            break;
+        }
         let strip = r.bytes(*o as usize, *c as usize)?;
         match compression {
-            1 => pixels.extend_from_slice(strip),
-            5 => pixels.extend(weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).decode(strip).map_err(|e| Error::Value(format!("TIFF LZW: {e}")))?),
+            1 => pixels.extend_from_slice(&strip[..strip.len().min(left)]),
+            5 => {
+                let mut sink = Capped { out: &mut pixels, left };
+                let status = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).into_stream(&mut sink).decode(strip);
+                status.status.map_err(|e| Error::Value(format!("TIFF LZW: {e}")))?;
+            }
             8 | 32946 => {
-                flate2::read::ZlibDecoder::new(strip).read_to_end(&mut pixels).map_err(|e| Error::Value(format!("TIFF Deflate: {e}")))?;
+                flate2::read::ZlibDecoder::new(strip).take(left as u64).read_to_end(&mut pixels).map_err(|e| Error::Value(format!("TIFF Deflate: {e}")))?;
             }
             c => return Err(unsupported(&format!("compression {c}"))),
         }
@@ -239,7 +276,6 @@ pub(crate) fn decode(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
     if pixels.len() < total {
         return Err(truncated());
     }
-    pixels.truncate(total);
     let size = sample.size() as usize;
     if be && size > 1 {
         for s in pixels.chunks_exact_mut(size) {
@@ -341,33 +377,56 @@ mod tests {
         assert_eq!(tag(&write(7), 339), Some(vec![1; 7]));
     }
 
-    /// A one-strip, uncompressed TIFF built by hand (`be`: big-endian "MM").
-    fn handmade(be: bool, width: u32, bits: u16, predictor: u16, pixels: &[u8]) -> Vec<u8> {
+    /// A one-strip, uncompressed TIFF of height 1 built by hand (`be`: big-endian "MM"), with
+    /// `channels` samples of `bits` bits per pixel. Values too big for an IFD entry follow the pixels.
+    fn handmade(be: bool, width: u32, channels: u16, bits: u16, predictor: u16, pixels: &[u8]) -> Vec<u8> {
         let (u16b, u32b): (fn(u16) -> [u8; 2], fn(u32) -> [u8; 4]) = if be { (u16::to_be_bytes, u32::to_be_bytes) } else { (u16::to_le_bytes, u32::to_le_bytes) };
-        let entries: [(u16, u16, u32); 9] = [
-            (256, LONG, width), (257, LONG, 1), (258, SHORT, bits as u32), (259, SHORT, 1), (262, SHORT, 1),
-            (273, LONG, 8), (277, SHORT, 1), (279, LONG, pixels.len() as u32), (317, SHORT, predictor as u32),
+        let entries: Vec<(u16, u16, Vec<u32>)> = vec![
+            (256, LONG, vec![width]), (257, LONG, vec![1]), (258, SHORT, vec![bits as u32; channels as usize]), (259, SHORT, vec![1]), (262, SHORT, vec![1]),
+            (273, LONG, vec![8]), (277, SHORT, vec![channels as u32]), (279, LONG, vec![pixels.len() as u32]), (317, SHORT, vec![predictor as u32]),
         ];
-        let ifd = 8 + pixels.len() as u32 + (pixels.len() as u32 & 1);
         let mut f = Vec::new();
         f.extend_from_slice(if be { b"MM\0*" } else { b"II*\0" });
-        f.extend_from_slice(&u32b(ifd));
+        f.extend_from_slice(&[0; 4]); // the IFD offset, set below
         f.extend_from_slice(pixels);
         if pixels.len() & 1 == 1 { f.push(0); }
+        let ifd = f.len() as u32;
+        let mut data = ifd + 2 + 12 * entries.len() as u32 + 4;
+        let mut tail = Vec::new();
         f.extend_from_slice(&u16b(entries.len() as u16));
-        for (t, kind, v) in entries {
-            f.extend_from_slice(&u16b(t));
-            f.extend_from_slice(&u16b(kind));
-            f.extend_from_slice(&u32b(1));
-            if kind == SHORT { f.extend_from_slice(&u16b(v as u16)); f.extend_from_slice(&[0, 0]); } else { f.extend_from_slice(&u32b(v)); }
+        for (t, kind, values) in &entries {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| if *kind == SHORT { u16b(*v as u16).to_vec() } else { u32b(*v).to_vec() }).collect();
+            f.extend_from_slice(&u16b(*t));
+            f.extend_from_slice(&u16b(*kind));
+            f.extend_from_slice(&u32b(values.len() as u32));
+            if bytes.len() <= 4 {
+                let mut inline = [0u8; 4];
+                inline[..bytes.len()].copy_from_slice(&bytes);
+                f.extend_from_slice(&inline);
+            } else {
+                f.extend_from_slice(&u32b(data));
+                tail.extend_from_slice(&bytes);
+                if bytes.len() & 1 == 1 { tail.push(0); }
+                data += bytes.len() as u32 + (bytes.len() as u32 & 1);
+            }
         }
         f.extend_from_slice(&u32b(0));
+        f.extend_from_slice(&tail);
+        f[4..8].copy_from_slice(&u32b(ifd));
         f
+    }
+
+    /// Overwrite the inline value of LONG or SHORT `tag` in the first IFD of a little-endian file.
+    fn patch(file: &mut [u8], tag: u16, value: u32) {
+        let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(file[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let e = (0..count).map(|i| ifd + 2 + 12 * i).find(|&e| u16::from_le_bytes(file[e..e + 2].try_into().unwrap()) == tag).expect("tag");
+        file[e + 8..e + 12].copy_from_slice(&value.to_le_bytes());
     }
 
     #[test]
     fn big_endian_samples_become_little_endian() {
-        let file = handmade(true, 2, 16, 1, &[0x01, 0x02, 0x03, 0x04]);
+        let file = handmade(true, 2, 1, 16, 1, &[0x01, 0x02, 0x03, 0x04]);
         let (desc, pixels) = decode(&file).unwrap();
         assert_eq!(desc, ImageDesc::new(2, 1, 1, Sample::U16));
         assert_eq!(pixels, vec![0x02, 0x01, 0x04, 0x03]);
@@ -375,16 +434,79 @@ mod tests {
 
     #[test]
     fn horizontal_predictor() {
-        let file = handmade(false, 4, 8, 2, &[10, 1, 1, 250]);
+        let file = handmade(false, 4, 1, 8, 2, &[10, 1, 1, 250]);
         let (_, pixels) = decode(&file).unwrap();
         assert_eq!(pixels, vec![10, 11, 12, 6]);
+    }
+
+    #[test]
+    fn horizontal_predictor_keeps_channels_apart() {
+        // 3 pixels of 2 u16 channels; each sample is stored as its difference from the same
+        // channel of the previous pixel, with wrapping subtraction.
+        let orig: [[u16; 2]; 3] = [[1000, 60000], [1500, 100], [65535, 7]];
+        let mut stored = orig;
+        for p in 1..3 {
+            for c in 0..2 {
+                stored[p][c] = orig[p][c].wrapping_sub(orig[p - 1][c]);
+            }
+        }
+        let bytes = |px: &[[u16; 2]; 3]| px.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect::<Vec<u8>>();
+        let file = handmade(false, 3, 2, 16, 2, &bytes(&stored));
+        let (desc, pixels) = decode(&file).unwrap();
+        assert_eq!(desc, ImageDesc::new(3, 1, 2, Sample::U16));
+        assert_eq!(pixels, bytes(&orig));
     }
 
     #[test]
     fn refusals() {
         assert!(matches!(decode(b"II+\0\x08\0\0\0"), Err(Error::Unsupported(_))), "BigTIFF");
         assert!(matches!(decode(b"PK\x03\x04"), Err(Error::Value(_))));
-        let float_predictor = handmade(false, 1, 8, 3, &[0]);
+        let float_predictor = handmade(false, 1, 1, 8, 3, &[0]);
         assert!(matches!(decode(&float_predictor), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn truncated_files_are_errors() {
+        for compression in [TiffCompression::None, TiffCompression::Deflate, TiffCompression::Lzw] {
+            let desc = ImageDesc::new(5, 3, 3, Sample::U16);
+            let mut file = Vec::new();
+            encode(&mut file, &pattern(desc.packed_pitch() as usize * 3, 7), &desc, compression).unwrap();
+            assert!(matches!(decode(&file[..file.len() / 2]), Err(Error::Value(_))), "{compression:?}");
+        }
+    }
+
+    #[test]
+    fn strip_offset_past_the_end_is_an_error() {
+        let mut file = handmade(false, 2, 1, 8, 1, &[1, 2]);
+        patch(&mut file, 273, 0xFFFF_FFF0);
+        assert!(matches!(decode(&file), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn zero_dimensions_are_errors() {
+        assert!(matches!(decode(&handmade(false, 0, 1, 8, 2, &[])), Err(Error::Value(_))), "width 0 with predictor 2");
+        let mut file = handmade(false, 2, 1, 8, 1, &[1, 2]);
+        patch(&mut file, 257, 0);
+        assert!(matches!(decode(&file), Err(Error::Value(_))), "height 0");
+        let mut file = handmade(false, 2, 1, 8, 1, &[1, 2]);
+        patch(&mut file, 277, 0);
+        assert!(matches!(decode(&file), Err(Error::Value(_))), "0 channels");
+    }
+
+    #[test]
+    fn huge_sizes_are_errors() {
+        // a row of 2^32 bytes is past the u32 pitch
+        let mut file = handmade(false, 1, 1, 16, 1, &[1, 2]);
+        patch(&mut file, 256, 0x8000_0000);
+        assert!(matches!(decode(&file), Err(Error::Value(_))), "row too big");
+        // 4 GB rows and 4 G rows: the total is past isize::MAX
+        let mut file = handmade(false, 1, 1, 8, 1, &[1]);
+        patch(&mut file, 256, 0xFFFF_FFFF);
+        patch(&mut file, 257, 0xFFFF_FFFF);
+        assert!(matches!(decode(&file), Err(Error::Value(_))), "total too big");
+        // 4 G pixels that are not in the file
+        let mut file = handmade(false, 1, 1, 8, 1, &[1]);
+        patch(&mut file, 257, 0xFFFF_FFFF);
+        assert!(matches!(decode(&file), Err(Error::Value(_))), "pixels missing");
     }
 }
