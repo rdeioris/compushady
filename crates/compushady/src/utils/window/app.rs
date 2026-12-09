@@ -36,6 +36,7 @@ impl Default for WindowDesc {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorGrab {
+    /// The cursor moves freely.
     None,
     /// The cursor cannot leave the window.
     Confined,
@@ -80,6 +81,7 @@ impl Window {
         Ok(())
     }
 
+    /// The id of this window.
     pub fn id(&self) -> WindowId {
         self.id
     }
@@ -87,9 +89,11 @@ impl Window {
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
+    /// Physical pixels per logical pixel.
     pub fn scale_factor(&self) -> f64 {
         self.scale
     }
+    /// False once closed.
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -97,6 +101,7 @@ impl Window {
     pub fn close(&mut self) {
         self.open = false;
     }
+    /// Set the title bar text.
     pub fn set_title(&self, title: &str) {
         self.window.set_title(title);
     }
@@ -104,6 +109,7 @@ impl Window {
     pub fn set_fullscreen(&self, on: bool) {
         self.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
     }
+    /// Show or hide the cursor over the window.
     pub fn set_cursor_visible(&self, on: bool) {
         self.window.set_cursor_visible(on);
     }
@@ -117,6 +123,7 @@ impl Window {
         };
         self.window.set_cursor_grab(first).or_else(|_| self.window.set_cursor_grab(second)).map_err(|e| Error::Unsupported(format!("cursor grab: {e}")))
     }
+    /// The input of the current frame.
     pub fn input(&self) -> &Input {
         &self.input
     }
@@ -549,6 +556,11 @@ impl ApplicationHandler for Runner {
     }
     fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         self.app.state.device_event(el, id, event);
+    }
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        // `run_app` consumes the loop, which then drops before the runner: release the windows
+        // and their swapchains while it is still alive.
+        self.app.state.windows.clear();
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // After `el.exit()` winit still runs the current iteration to its end: no further frame.
