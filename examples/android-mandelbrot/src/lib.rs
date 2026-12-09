@@ -1,7 +1,7 @@
 //! Minimal Android app: an animated Mandelbrot computed every frame by an HLSL compute shader
 //! (compiled to SPIR-V at build time, see build.rs) and presented with a compushady swapchain.
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", not(feature = "utils")))]
 mod app {
     use std::ptr::NonNull;
     use std::time::{Duration, Instant};

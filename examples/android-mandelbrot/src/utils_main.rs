@@ -14,14 +14,27 @@ pub fn main(android: winit::platform::android::activity::AndroidApp) {
     let start = std::time::Instant::now();
     let mut window: Option<WindowId> = None;
     let mut target: Option<(Texture, Compute)> = None;
+    let mut has_swapchain = false;
+    let mut frames = 0u32;
+    let mut last_report = std::time::Instant::now();
     let result = app.run(move |app| {
         let id = match window {
             Some(id) => id,
             None => *window.insert(app.create_window(&device, &WindowDesc { format: Format::R8G8B8A8_UNORM, ..Default::default() })?),
         };
+        if last_report.elapsed() >= std::time::Duration::from_secs(5) {
+            log::info!("{:.1} fps", frames as f32 / last_report.elapsed().as_secs_f32());
+            frames = 0;
+            last_report = std::time::Instant::now();
+        }
         let Some(w) = app.window(id) else { return Ok(()) };
         let (width, height) = w.size();
-        if width == 0 || height == 0 || w.swapchain().is_none() {
+        let present = w.swapchain().is_some();
+        if present != has_swapchain {
+            has_swapchain = present;
+            log::info!("{} ({width}x{height})", if present { "swapchain built" } else { "swapchain dropped" });
+        }
+        if width == 0 || height == 0 || !present {
             return Ok(());
         }
         if target.as_ref().is_none_or(|(t, _)| (t.info().width(), t.info().height()) != (width, height)) {
@@ -32,6 +45,7 @@ pub fn main(android: winit::platform::android::activity::AndroidApp) {
         let (t, c) = target.as_ref().unwrap();
         let params: Vec<u8> = [start.elapsed().as_secs_f32(), width as f32 / height as f32, -0.743_643_9, 0.131_825_9].iter().flat_map(|f| f.to_le_bytes()).collect();
         c.dispatch(width.div_ceil(8), height.div_ceil(8), 1, &params)?;
+        frames += 1;
         w.present(t, 0, 0)
     });
     if let Err(e) = result {

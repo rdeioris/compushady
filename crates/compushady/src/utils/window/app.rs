@@ -399,15 +399,15 @@ impl App {
         Self::build(&mut builder)
     }
 
-    /// Every platform. Calls `frame` once per frame (also while suspended), after the frame's
-    /// events are collected, until `exit` is called or the windows that were created are all
+    /// Every platform. Calls `frame` once per frame, after the frame's events are collected
+    /// (polling continuously; while suspended, Android, the loop blocks between events and
+    /// `frame` is called once per wake-up), until `exit` is called or the windows that were created are all
     /// closed; then returns (where winit never returns, neither does this).
     pub fn run(mut self, frame: impl FnMut(&mut App) -> Result<()> + 'static) -> Result<()> {
         let event_loop = self.event_loop.take().ok_or_else(|| Error::Value("the App is already running".into()))?;
-        // Events gathered by earlier create_window calls stay visible to the first frame and are
-        // cleared after it like any other: the carry/delivered bookkeeping is for poll/wait only.
-        self.state.carry = false;
-        self.state.delivered = 0;
+        // Drops what an earlier poll/wait already handed out; events gathered by create_window
+        // calls since stay visible to the first frame.
+        self.state.begin_frame();
         let mut runner = Runner { app: self, frame: Box::new(frame), result: Ok(()) };
         event_loop.run_app(&mut runner).map_err(|e| Error::Backend(format!("event loop: {e}")))?;
         runner.result
@@ -524,15 +524,25 @@ struct Runner {
     result: Result<()>,
 }
 
+impl Runner {
+    /// Poll while running; block between events while suspended (nothing to render to).
+    fn set_flow(&self, el: &ActiveEventLoop) {
+        el.set_control_flow(if self.app.state.suspended { ControlFlow::Wait } else { ControlFlow::Poll });
+    }
+}
+
 impl ApplicationHandler for Runner {
     fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
         self.app.state.new_events(el, cause);
+        self.set_flow(el);
     }
     fn resumed(&mut self, el: &ActiveEventLoop) {
         self.app.state.resumed(el);
+        self.set_flow(el);
     }
     fn suspended(&mut self, el: &ActiveEventLoop) {
         self.app.state.suspended(el);
+        self.set_flow(el);
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
         self.app.state.window_event(el, id, event);
