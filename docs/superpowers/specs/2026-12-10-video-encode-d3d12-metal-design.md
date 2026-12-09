@@ -1,6 +1,6 @@
 # H.264 video encoding on D3D12 and Metal: design proposal
 
-Status: D3D12 implemented (`backend/d3d12/video.rs`, `src/h264.rs`; §9); Metal proposed. Date: 2026-12-10.
+Status: implemented. D3D12: `backend/d3d12/video.rs` and `src/h264.rs` (§9). Metal: `backend/metal/video.rs` (§10). Date: 2026-12-10.
 
 ## Goal
 
@@ -453,16 +453,16 @@ Per backend:
    and Intel, or do we need Vulkan's aligned copy?
 3. *(Settled for NVIDIA, §9.)* D3D12: can the compressed bitstream and resolved metadata live in a readback (or custom
    CPU-visible) heap, or is a copy needed?
-4. Metal: are VideoToolbox's forced key frames IDR (NAL type 5) every time?
-5. Metal: rate control: `AverageBitRate` + `DataRateLimits` (VBR, matching Vulkan),
+4. *(Settled, §10.)* Metal: are VideoToolbox's forced key frames IDR (NAL type 5) every time?
+5. *(Settled, §10.)* Metal: rate control: `AverageBitRate` + `DataRateLimits` (VBR, matching Vulkan),
    `ConstantBitRate`, or low-latency mode? Pick with measurements of latency and size
    stability on the Mac.
-6. Metal: require the hardware encoder (proposed), or allow the software fallback when the
+6. *(Settled: required, §10.)* Metal: require the hardware encoder (proposed), or allow the software fallback when the
    hardware encoder is busy or missing?
 7. D3D12: any equivalent of NVIDIA's Vulkan multi-device video deadlock with several D3D12
    encode queues in one process?
 8. Add `Capabilities::video_encode` (min/max size) so callers can pick a backend without trying?
-9. Crates for Metal: approve `objc2-video-toolbox` + `objc2-core-media` (+ `objc2-core-video`,
+9. *(Settled: the objc2 crates, §10.)* Crates for Metal: approve `objc2-video-toolbox` + `objc2-core-media` (+ `objc2-core-video`,
    `objc2-core-foundation`, `objc2-io-surface` as direct dependencies), or hand-written FFI?
    And approve the `Win32_Media_MediaFoundation` feature on `windows`.
 
@@ -507,4 +507,35 @@ Implemented as proposed in §2, tested on the RTX 3070 (driver 610.88, Windows 1
   adapter, but the error message names Windows 11, which can mislead.
 - **Not needed**: `BackendOptions.video` (the queue is the encoder's own) and the
   `Capabilities` flag (questions 7 and 8 remain open).
+
+## 10. Metal: what the implementation found
+
+Implemented as §3 proposes (option A), tested on the Mac (M2 Pro, macOS 26.7.3):
+
+- **Crates** (approved): `objc2-core-foundation`, `objc2-core-media`, `objc2-core-video` and
+  `objc2-video-toolbox` 0.3, Apple-only, under the `metal` feature. Default features are off
+  where defaults would pull CoreAudio. The lockfile still lists `objc2-core-audio(-types)` as
+  optional entries, but they are not built. The plane textures come from a
+  `CVMetalTextureCache`, not from `newTextureWithDescriptor:iosurface:plane:`, so
+  `objc2-io-surface` and `objc2-metal`'s `objc2-io-surface` feature are not needed.
+- **Input**: each `encode` blits the Y and UV textures into an encoder-owned IOSurface-backed
+  `420YpCbCr8BiPlanarVideoRange` pixel buffer. This is a command buffer on the main queue,
+  ordered by its fence like the swapchain's present, waited for: about 0.5–0.8 ms at 1080p.
+- **Output**: `CompleteFrames(pts)` after each `EncodeFrame` emits the frame before `encode`
+  returns. AVCC (4-byte lengths) is rewritten as Annex B, with SPS and PPS from the format
+  description on key frames. VideoToolbox's forced key frames are IDR (NAL type 5); each is
+  preceded by a user-data SEI (NAL type 6), which decoders ignore (question 4).
+- **Hardware only** (question 6): the session requires the hardware encoder. Sessions open from
+  16x16 to 4096x2304; 8192x4320 returns `Unsupported` (status -12903).
+- **Speed**: `RealTime` is set to **false**. With it true, VideoToolbox paces the encoder:
+  11.5 ms per 1080p frame, against 6.2 ms without (6.8 ms median in the example, the blit
+  included). `PrioritizeEncodingSpeedOverQuality` changes nothing.
+- **Rate control** (question 5): `AverageBitRate` plus `DataRateLimits` (2x peak over 1 s),
+  as Vulkan's VBR. On the example's pattern VideoToolbox undershoots: 4.6 Mbit/s for 8 and
+  6.7 for 20 (2.01 for 2). The quality is already high: decoded Metal frames match D3D12's of the same
+  pictures at 50.8 dB average PSNR (47.6 minimum). `ConstantBitRate` would hit the target (7.6
+  and 19.0) by spending bits easy content doesn't need, so it is not used.
+- **Checks**: `tests/video.rs` passes on Metal (cadence, `request_idr`, sizes). The Mac has no
+  ffmpeg, so streams from the example were decoded on Windows: no errors at 1920x1080, 1918x1078,
+  202x66, 160x64 and 16x16, with IDRs every `gop` frames and on request.
 
