@@ -5,6 +5,8 @@
 
 #[cfg(all(feature = "utils-gamepad", not(target_arch = "wasm32")))]
 pub mod gamepad;
+#[cfg(all(feature = "utils-hid", any(windows, target_os = "macos", target_os = "linux")))]
+pub mod hid;
 #[cfg(feature = "utils-image")]
 pub mod image;
 #[cfg(feature = "utils-video")]

@@ -47,7 +47,7 @@ mod render_pass;
 mod scratch;
 mod stamps;
 pub mod shaders;
-#[cfg(all(any(feature = "utils-window", feature = "utils-image", feature = "utils-video", feature = "utils-gamepad"), not(target_arch = "wasm32")))]
+#[cfg(all(any(feature = "utils-window", feature = "utils-image", feature = "utils-video", feature = "utils-gamepad", feature = "utils-hid"), not(target_arch = "wasm32")))]
 pub mod utils;
 mod timestamps;
 mod tracker;

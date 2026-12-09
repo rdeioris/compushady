@@ -41,6 +41,8 @@ utils-image = ["dep:png", "dep:jpeg-encoder", "dep:zune-jpeg", "dep:flate2", "de
 utils-video = []
 # Not part of `utils`: gilrs needs libudev on Linux.
 utils-gamepad = ["dep:gilrs"]
+# Windows, macOS and Linux (no libudev needed).
+utils-hid = ["dep:hidapi"]
 
 [dependencies]
 thiserror.workspace = true
@@ -65,6 +67,9 @@ weezl = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 gilrs = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+hidapi = { workspace = true, optional = true, features = ["macos-shared-device"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, optional = true, features = ["android-native-activity"] }
 
@@ -73,6 +78,7 @@ winit = { workspace = true, optional = true, features = ["android-native-activit
 wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+hidapi = { workspace = true, optional = true, features = ["linux-native-basic-udev"] }
 drm = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
@@ -89,6 +95,7 @@ objc2-video-toolbox = { workspace = true, optional = true, features = ["std", "o
 block2 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
+hidapi = { workspace = true, optional = true, features = ["windows-native"] }
 windows = { workspace = true, optional = true }
 
 [build-dependencies]
