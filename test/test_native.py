@@ -112,6 +112,7 @@ class TwoCopiesTests(unittest.TestCase):
         if code == 8:
             self.skipTest("the test library has no such backend")
         self.assertEqual(code, 0)
+        device = b = readback = upload = None
         try:
             device = Device.adopt(native.raw)
             resource = ctypes.create_string_buffer(40)
@@ -126,8 +127,9 @@ class TwoCopiesTests(unittest.TestCase):
             upload.upload(struct.pack("<64I", *[i * 7 + 1 for i in range(64)]))
             upload.copy_to(b)
             self.assertEqual(lib.adopt_test_check(64), 0)
-            del b, readback, upload, device
         finally:
+            # The adopter goes first, even when an assertion failed: the exporter must outlive it.
+            device = b = readback = upload = None
             lib.adopt_test_close()
 
 
