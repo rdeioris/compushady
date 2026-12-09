@@ -45,7 +45,7 @@ import ctypes
 import os
 
 from compushady._native import _lib, _check, _create, _readable, _Handle, _vp, _u32, _u64, _usize
-from compushady._utils_native import _ImageDesc, _ImageEncoding, _WindowDesc, _InputState, _Event, _Touch
+from compushady._utils_native import HAS_UTILS_IMAGE, HAS_UTILS_WINDOW, _ImageDesc, _ImageEncoding, _WindowDesc, _InputState, _Event, _Touch
 
 _SAMPLES = {"u8": 0, "u16": 1, "u32": 2, "f16": 3, "f32": 4}
 _SAMPLE_NAMES = dict((v, k) for k, v in _SAMPLES.items())
@@ -64,6 +64,19 @@ try:
     )
 except ImportError:
     EVENT_DTYPE = None
+
+
+def _need(flag, what):
+    if not flag:
+        raise NotImplementedError("this compushady build has no {0} support".format(what))
+
+
+def _need_image():
+    _need(HAS_UTILS_IMAGE, "image/MP4")
+
+
+def _need_window():
+    _need(HAS_UTILS_WINDOW, "window")
 
 
 def _path(path):
@@ -90,6 +103,7 @@ def _encoding(encoding, quality, compression):
 def save_image(path, data, width, height, channels, sample="u8", row_pitch=0, encoding=None, quality=90, compression="deflate"):
     """Save pixels (any bytes-like object) as PNG, JPEG or TIFF; ``encoding`` None picks it
     from the extension. TIFF takes any number of channels of u8/u16/u32/f16/f32."""
+    _need_image()
     ptr, length, keep = _readable(data)
     desc = _image_desc(width, height, channels, sample, row_pitch)
     _check(_lib.compushady_utils_save_image(_path(path), ptr, length, ctypes.byref(desc), _encoding(encoding, quality, compression)))
@@ -97,28 +111,32 @@ def save_image(path, data, width, height, channels, sample="u8", row_pitch=0, en
 
 def save_texture(path, texture, encoding=None, quality=90, compression="deflate"):
     """Save mip 0, slice 0 of a Texture2D (BGRA textures are written as RGBA)."""
+    _need_image()
     _check(_lib.compushady_utils_save_texture(_path(path), texture.handle, _encoding(encoding, quality, compression)))
 
 
 def save_buffer_image(path, buffer, width, height, channels, sample="u8", offset=0, row_pitch=0, encoding=None, quality=90, compression="deflate"):
     """Save an image stored in a Buffer at ``offset``."""
+    _need_image()
     desc = _image_desc(width, height, channels, sample, row_pitch)
     _check(_lib.compushady_utils_save_buffer_image(_path(path), buffer.handle, offset, ctypes.byref(desc), _encoding(encoding, quality, compression)))
 
 
 def save_binary(path, resource):
     """Save the raw bytes of a Buffer, or of mip 0 / slice 0 of a texture (tightly packed)."""
+    _need_image()
     _check(_lib.compushady_utils_save_binary(_path(path), resource.handle))
 
 
 def load_image_data(path):
     """(ImageDesc, bytes) of a PNG, JPEG or TIFF; the pixels are tightly packed."""
+    _need_image()
     desc = _ImageDesc()
     data = _vp()
     size = _usize()
     _check(_lib.compushady_utils_load_image(_path(path), ctypes.byref(desc), ctypes.byref(data), ctypes.byref(size)))
     try:
-        pixels = ctypes.string_at(data, size.value) if size.value else b""
+        pixels = (ctypes.c_char * size.value).from_address(data.value).raw if size.value else b""
     finally:
         _lib.compushady_bytes_free(data, size.value)
     return ImageDesc(desc.width, desc.height, desc.channels, _SAMPLE_NAMES[desc.sample], 0), pixels
@@ -126,6 +144,7 @@ def load_image_data(path):
 
 def load_texture(path, format=None, device=None):
     """A new Texture2D holding the image (3 channels get an opaque alpha)."""
+    _need_image()
     from compushady import Texture2D, get_current_device
     from compushady._native import Resource as _Resource
 
@@ -139,7 +158,7 @@ def load_texture(path, format=None, device=None):
 
 
 class _Mp4Handle(_Handle):
-    _free = _lib.compushady_utils_mp4_destroy
+    _free = _lib.compushady_utils_mp4_destroy if HAS_UTILS_IMAGE else None
 
 
 class Mp4Writer(object):
@@ -147,6 +166,7 @@ class Mp4Writer(object):
     or use ``with``: the file plays only once finished."""
 
     def __init__(self, path, width, height, fps=30):
+        _need_image()
         self._handle = _Mp4Handle(_create(_lib.compushady_utils_mp4_create, _path(path), width, height, fps))
         self._frames = 0
         self._finished = False
@@ -171,8 +191,10 @@ class Mp4Writer(object):
         n = _u64()
         _check(_lib.compushady_utils_mp4_frames(self._handle, ctypes.byref(n)))
         self._frames = n.value
-        _check(_lib.compushady_utils_mp4_finish(self._handle))
-        self._finished = True
+        try:
+            _check(_lib.compushady_utils_mp4_finish(self._handle))
+        finally:
+            self._finished = True  # the native writer is consumed either way
 
     def __enter__(self):
         return self
@@ -199,7 +221,8 @@ def _load_keys():
         index += 1
 
 
-_load_keys()
+if HAS_UTILS_IMAGE:
+    _load_keys()
 
 
 class MouseButton(object):
@@ -362,7 +385,7 @@ class Window(object):
 
 
 class _AppHandle(_Handle):
-    _free = _lib.compushady_utils_app_destroy
+    _free = _lib.compushady_utils_app_destroy if HAS_UTILS_WINDOW else None
 
 
 class App(object):
@@ -375,6 +398,7 @@ class App(object):
     its destruction must happen on the thread that created the App (on macOS, the main thread)."""
 
     def __init__(self):
+        _need_window()
         self._handle = _AppHandle(_create(_lib.compushady_utils_app_create))
         self._frame = 0
         self._windows = []

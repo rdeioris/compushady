@@ -94,6 +94,20 @@ class UtilsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Mp4Writer(self.path("b.mp4"), 64, 64).write_frame(annexb(P))
 
+    def test_missing_native_groups(self):
+        saved = utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW
+        try:
+            utils.HAS_UTILS_WINDOW = False
+            with self.assertRaises(NotImplementedError):
+                App()
+            utils.HAS_UTILS_IMAGE = False
+            with self.assertRaises(NotImplementedError):
+                Mp4Writer(self.path("c.mp4"), 64, 64)
+            with self.assertRaises(NotImplementedError):
+                load_image_data(self.path("missing.png"))
+        finally:
+            utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW = saved
+
     def test_keys_and_events(self):
         self.assertEqual(Key.A, 4)
         self.assertEqual(Key.ESCAPE, 0x29)
