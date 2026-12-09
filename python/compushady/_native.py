@@ -8,7 +8,9 @@ each call. The classes here mirror the objects of the legacy C extension modules
 import collections
 import ctypes
 import enum
+import functools
 import os
+import types
 import platform
 import sys
 
@@ -2186,6 +2188,29 @@ class Fence(_Handle):
 
 async def _completed():
     return None
+
+
+def _keeps_device(method):
+    """``method`` giving every handle it creates a reference to the native Device it comes from
+    (``_device``). A handle frees itself in ``__del__``, before its attributes go: so the device,
+    and whatever keeps the device's native objects alive (``Device.adopt``'s ``owner``), outlive
+    it, whatever order the Python objects holding them are dropped in."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        result = method(self, *args, **kwargs)
+        if isinstance(result, _Handle) and not isinstance(result, Device) and getattr(result, "_device", None) is None:
+            result._device = self if isinstance(self, Device) else getattr(self, "_device", None)
+        return result
+
+    return wrapper
+
+
+for _cls in [c for c in list(globals().values()) if isinstance(c, type) and issubclass(c, _Handle)]:
+    for _name, _method in list(vars(_cls).items()):
+        if isinstance(_method, types.FunctionType) and not _name.startswith("__"):
+            setattr(_cls, _name, _keeps_device(_method))
+del _cls, _name, _method
 
 
 class Shader(bytes):

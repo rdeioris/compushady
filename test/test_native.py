@@ -90,6 +90,54 @@ class NativeAdoptTests(unittest.TestCase):
             Buffer.adopt(compushady.get_current_device(), bytes(bad), 16)
 
 
+class AdoptedLifetimeTests(unittest.TestCase):
+
+    def setUp(self):
+        reason = unsupported_reason()
+        if reason:
+            self.skipTest(reason)
+
+    def test_objects_outlive_the_adopted_device(self):
+        """Objects made on an adopted device that hold its last reference free themselves before
+        the device's owner goes (that owner keeps the exporting device, and so the VkDevice,
+        alive)."""
+        import gc
+        import weakref
+        from compushady import Compute
+        from compushady._native import Backend
+        from compushady.shaders import hlsl
+
+        backend = Backend(compushady.get_current_device().backend)
+        backend.enable_debug()
+        exporter = backend.get_discovered_devices()[0]
+        del backend
+        handles = []
+        closed = []
+
+        class Owner(object):
+            def __init__(self, device):
+                self.device = device
+
+            def __del__(self):
+                closed.append([h() is not None for h in handles])
+
+        device = Device.adopt(exporter.export_native(), owner=Owner(exporter))
+        del exporter
+        b = Buffer(64, HEAP_DEFAULT, device=device)
+        shader = hlsl.compile("RWByteAddressBuffer b : register(u0); [numthreads(1, 1, 1)] void main() { b.Store(0, 7); }")
+        c = Compute(shader, uav=[b], device=device)
+        handles.extend([weakref.ref(b.handle), weakref.ref(c.handle)])
+        del device
+        gc.collect()
+        self.assertEqual(closed, [])
+        del c
+        gc.collect()
+        self.assertEqual(closed, [])
+        del b
+        gc.collect()
+        self.assertEqual(closed, [[False, False]])
+
+
 def _adopt_test_library():
     import ctypes
     import os
