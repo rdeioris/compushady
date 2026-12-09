@@ -262,7 +262,7 @@ impl D3d12Resource {
         } else {
             Placement::Committed(desc.heap_type)
         };
-        let resource = unsafe { create(&logical, &rdesc, state, placement) }.map_err(|e| Error::Buffer(format!("Unable to create ID3D12Resource: {e}")))?;
+        let resource = unsafe { create(&logical, &rdesc, state, placement) }.map_err(|e| logical.or_lost(Error::Buffer(format!("Unable to create ID3D12Resource: {e}"))))?;
         let tiles = if desc.sparse { tiling(&logical, &resource) } else { TileInfo::default() };
         Ok(Self {
             footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
@@ -363,7 +363,7 @@ impl D3d12Resource {
         } else {
             Placement::Committed(HeapType::Default)
         };
-        let resource = unsafe { create(&logical, &rdesc, D3D12_RESOURCE_STATE_COMMON, placement) }.map_err(|e| err(format!("Unable to create ID3D12Resource: {e}")))?;
+        let resource = unsafe { create(&logical, &rdesc, D3D12_RESOURCE_STATE_COMMON, placement) }.map_err(|e| logical.or_lost(err(format!("Unable to create ID3D12Resource: {e}"))))?;
         let tiles = if desc.sparse { tiling(&logical, &resource) } else { TileInfo::default() };
         // The size rule (Global Constraints): new formats take the layout of mip 0, plane 0,
         // one slice, not the footprint total, which differs for one-row mips.

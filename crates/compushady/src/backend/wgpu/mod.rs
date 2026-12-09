@@ -41,17 +41,28 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 const WEB: bool = cfg!(target_arch = "wasm32");
 
 static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+/// The flags `INSTANCE` was made with (its FXC twin takes the same).
+static FLAGS: OnceLock<wgpu::InstanceFlags> = OnceLock::new();
+
+/// Validation only with `BackendOptions::debug` (or the `WGPU_*` variables), as on the other
+/// backends; not wgpu's default, which turns it on in every debug build. On DX12 validation
+/// enables the D3D12 debug layer, and enabling it removes every D3D12 device the process
+/// already has: in one process with the D3D12 backend, a wgpu instance made after a D3D12
+/// device left that device suspended (DXGI_ERROR_DEVICE_REMOVED on its next call).
+fn instance_flags(debug: bool) -> wgpu::InstanceFlags {
+    let mut flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    if debug {
+        flags |= wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::DEBUG;
+    }
+    flags.with_env()
+}
 
 fn instance(options: BackendOptions) -> &'static wgpu::Instance {
     INSTANCE.get_or_init(|| {
-        let mut flags = wgpu::InstanceFlags::from_build_config();
-        if options.debug {
-            flags |= wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::DEBUG;
-        }
         let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         desc.backends = backends;
-        desc.flags |= flags;
+        desc.flags = *FLAGS.get_or_init(|| instance_flags(options.debug));
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("WGPU_DX12_COMPILER").is_none() {
             // wgpu's `Auto` fails device creation when no DXC is on the search path: use the
@@ -76,6 +87,7 @@ fn fxc_twin(adapter: &wgpu::Adapter) -> Option<wgpu::Adapter> {
     let instance = FXC.get_or_init(|| {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         desc.backends = wgpu::Backends::DX12;
+        desc.flags = *FLAGS.get_or_init(|| instance_flags(false));
         desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         wgpu::Instance::new(desc)
     });
