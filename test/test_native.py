@@ -9,12 +9,21 @@ from compushady.formats import R8G8B8A8_UNORM
 compushady.config.set_debug(True)
 
 
+_REASON = []
+
+
 def unsupported_reason():
     """Why this backend cannot adopt (wgpu has no native devices; D3D12 and Metal adoption is not
-    there yet), or None."""
+    there yet), or None. Probed once: adopting a device is not free."""
+    if not _REASON:
+        _REASON.append(_probe())
+    return _REASON[0]
+
+
+def _probe():
     device = compushady.get_current_device()
-    if device.backend == "wgpu":
-        return "wgpu has no native devices"
+    if device.backend != "vulkan":
+        return "{0} cannot adopt devices yet".format(device.backend)
     try:
         Device.adopt(device.export_native())
     except NotImplementedError as e:

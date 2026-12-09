@@ -391,6 +391,8 @@ class _NativeResource(ctypes.Structure):
 def _struct_from(cls, native):
     """`native` as a `cls`: its bytes, or an int address of one."""
     if isinstance(native, int):
+        if native == 0:
+            raise ValueError("null native address")
         return cls.from_address(native)
     native = bytes(native)
     if len(native) != ctypes.sizeof(cls):
