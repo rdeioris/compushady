@@ -285,10 +285,6 @@ pub unsafe extern "C" fn compushady_utils_save_texture_as(path: *const c_char, t
 
 pub struct CompushadyMp4Writer(Option<Mp4Writer<std::io::BufWriter<std::fs::File>>>);
 
-unsafe fn obj_mut<'a, T>(p: *mut T) -> Result<&'a mut T, i32> {
-    unsafe { p.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL object".into()))
-}
-
 fn writer(w: &mut CompushadyMp4Writer) -> Result<&mut Mp4Writer<std::io::BufWriter<std::fs::File>>, i32> {
     w.0.as_mut().ok_or_else(|| value_error("the MP4 writer is finished".into()))
 }
@@ -389,10 +385,6 @@ mod window_api {
 
     fn window_mut(app: &mut CompushadyApp, id: u64) -> Result<&mut Window, i32> {
         app.app()?.window_mut(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
-    }
-
-    unsafe fn put<T>(dst: *mut T, v: T) -> Result<(), i32> {
-        unsafe { dst.as_mut() }.map(|d| *d = v).ok_or_else(|| value_error("NULL output pointer".into()))
     }
 
     fn key_names() -> &'static [(u32, CString)] {

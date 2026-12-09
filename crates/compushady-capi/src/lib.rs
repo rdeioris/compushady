@@ -34,6 +34,10 @@ use compushady::shaders::IncludeResolver;
 use compushady::{BackendKind, BackendOptions};
 
 mod utils;
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "gamepad")))]
+mod utils_gamepad;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod utils_hid;
 
 pub const COMPUSHADY_OK: i32 = 0;
 pub const COMPUSHADY_ERROR_BUFFER: i32 = 1;
@@ -218,6 +222,15 @@ unsafe fn out<T>(dst: *mut *mut T, value: T) -> Result<(), i32> {
 
 unsafe fn obj<'a, T>(p: *const T) -> Result<&'a T, i32> {
     unsafe { p.as_ref() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL object".into()))
+}
+
+unsafe fn obj_mut<'a, T>(p: *mut T) -> Result<&'a mut T, i32> {
+    unsafe { p.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL object".into()))
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+unsafe fn put<T>(dst: *mut T, v: T) -> Result<(), i32> {
+    unsafe { dst.as_mut() }.map(|d| *d = v).ok_or_else(|| value_error("NULL output pointer".into()))
 }
 
 unsafe fn free<T>(p: *mut T) {

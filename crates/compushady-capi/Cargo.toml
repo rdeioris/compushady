@@ -14,6 +14,10 @@ publish = false
 name = "compushady_native"
 crate-type = ["cdylib"]
 
+[features]
+# Gamepads on Linux: they need libudev (headers to build, libudev.so.1 to run). Windows and macOS always have them.
+gamepad = ["compushady/utils-gamepad"]
+
 [dependencies]
 compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "kms", "naga", "dxc", "spirv-cross"] }
 
@@ -23,3 +27,9 @@ compushady = { workspace = true, features = ["utils"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 compushady = { workspace = true, features = ["utils-image", "utils-video"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+compushady = { workspace = true, features = ["utils-gamepad", "utils-hid"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+compushady = { workspace = true, features = ["utils-hid"] }
