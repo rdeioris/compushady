@@ -1378,6 +1378,117 @@ heap writes), before the backend sees them. The message names the limit and the 
 * The buffer itself can be bigger ([`Limits::max_buffer_size`]): it can still be created, copied,
   and used for vertices, indices or indirect arguments.
 
+## Utilities (compushady::utils)
+
+Optional helpers for the things almost every program needs around the GPU: a window with input,
+image files, and MP4 files. They are off by default and not built on `wasm32`; turn them on with
+the `utils` feature, or one by one with `utils-window`, `utils-image` and `utils-video`.
+
+### Windows and input
+
+`App` owns the event loop and any number of windows, each presenting to its own swapchain.
+`poll` (or `wait`) handles the pending events and returns `false` once `exit()` was called, or
+every window was closed. Each window keeps an `Input`: key, mouse button and touch state, with
+"one crossing per frame" semantics: `key_pressed` and `key_released` are true for exactly the
+frame in which the key went down or up, `key_down` while it is held. `events()` lists the raw
+events of the last `poll`; it is valid until the next `poll`, `wait` or `create_window`.
+
+```rust,no_run
+# #[cfg(feature = "utils-window")]
+# fn run() -> compushady::Result<()> {
+use compushady::utils::window::{App, Key, WindowDesc};
+use compushady::*;
+
+let device = Device::best(BackendKind::platform_default())?;
+let mut app = App::new()?;
+let left = app.create_window(&device, &WindowDesc { title: "left".into(), width: 480, height: 320, ..Default::default() })?;
+let right = app.create_window(&device, &WindowDesc { title: "right".into(), width: 480, height: 320, ..Default::default() })?;
+let texture = device.create_texture(TextureDesc::d2(480, 320, Format::B8G8R8A8_UNORM))?;
+while app.poll()? {
+    for id in [left, right] {
+        if let Some(w) = app.window(id).filter(|w| w.is_open()) {
+            w.present(&texture, 0, 0)?;
+        }
+    }
+    if app.window(left).is_some_and(|w| w.input().key_pressed(Key::ESCAPE)) {
+        app.exit();
+    }
+}
+# Ok(())
+# }
+# fn main() {}
+```
+
+`App::run` takes a closure called once per frame instead of a loop: it is what an Android app
+needs (see `App::new_android`), because the platform owns the loop. While the app is suspended
+`run` blocks between events, and `Window::swapchain()` is `None`. The full two-window version,
+with mouselook and cursor locking, is `examples/utils_windows.rs`
+(`cargo run -p compushady --features utils-window --example utils_windows`; `--run` uses `App::run`).
+
+### Image files
+
+PNG, JPEG and TIFF are read and written (the codecs are pure Rust). The format comes from the
+file extension, or from an `Encoding` you pass. A combination a format cannot hold is an
+`Error::Value` and no file is left behind.
+
+```rust,no_run
+# #[cfg(feature = "utils-image")]
+# fn run() -> compushady::Result<()> {
+use compushady::utils::image::{load_texture, save_buffer_image, save_texture, ImageDesc, Sample};
+use compushady::*;
+
+let device = Device::best(BackendKind::platform_default())?;
+let texture = load_texture(&device, "in.png", None)?;
+save_texture("shot.tiff", &texture, None)?;
+
+// A buffer of 5 float channels per pixel: only TIFF takes that many.
+let desc = ImageDesc::new(64, 64, 5, Sample::F32);
+let buffer = device.create_buffer(BufferDesc { size: 64 * 64 * 5 * 4, ..Default::default() })?;
+save_buffer_image("channels.tiff", &buffer, 0, &desc, None)?;
+# Ok(())
+# }
+# fn main() {}
+```
+
+`save_texture` writes mip 0, slice 0 of a 2D texture (BGRA textures are saved as RGBA);
+`load_texture` picks the texture format from the file (3 channels load as 4). `save_binary`
+writes the raw bytes of any resource.
+
+| Format | Channels | Samples | Notes |
+|---|---|---|---|
+| PNG | 1 to 4 | U8, U16 | |
+| JPEG | 1 or 3 | U8 | quality 1 to 100 (90 by default) |
+| TIFF | any number | U8, U16, U32, F16, F32 | write: none, Deflate (default) or LZW; read: baseline strips (not tiles, planar or BigTIFF) |
+
+### MP4
+
+`Mp4Writer` muxes the H.264 access units of a `VideoEncoder` (a device with video encode
+support) into a playable MP4: frame n is shown at n / fps.
+
+```rust,no_run
+# #[cfg(feature = "utils-video")]
+# fn run() -> compushady::Result<()> {
+use compushady::utils::video::Mp4Writer;
+use compushady::*;
+
+let device = Device::best(BackendKind::platform_default())?;
+let desc = VideoEncoderDesc { width: 256, height: 128, fps: 30, ..Default::default() };
+let encoder = device.create_video_encoder(desc)?;
+let picture = device.create_texture(TextureDesc::d2(256, 128, Format::NV12))?;
+let mut mp4 = Mp4Writer::create("out.mp4", &desc)?;
+for _ in 0..30 {
+    // ... render into `picture` ...
+    mp4.write_frame(&encoder.encode(&picture)?)?;
+}
+mp4.finish()?;
+# Ok(())
+# }
+# fn main() {}
+```
+
+The same features are in the C API (`compushady_utils_*`, built with the `utils` feature of
+`compushady-capi`) and in Python as `compushady.utils`.
+
 ## Cargo features
 
 | Feature | Default | What it does |
@@ -1388,6 +1499,10 @@ heap writes), before the backend sees them. The message names the limit and the 
 | `naga` | ✅ | WGSL and GLSL |
 | `spirv-cross` | ✅ | SPIR-V to MSL for Metal (built from source, needs a C++ compiler) |
 | `dxc-download` | ✅ | downloads DXC at build time (skipped offline, on docs.rs, or with `COMPUSHADY_DXC_DOWNLOAD=0`) |
+| `utils-window` | | `compushady::utils::window`: windows and input (winit) |
+| `utils-image` | | `compushady::utils::image`: PNG, JPEG and TIFF files (png, jpeg-encoder, zune-jpeg, flate2, weezl) |
+| `utils-video` | | `compushady::utils::video`: MP4 muxing (no dependencies) |
+| `utils` | | all three |
 
 To keep only what you need, turn off the defaults:
 
