@@ -1,4 +1,5 @@
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -33,6 +34,7 @@ def annexb(*units):
 class UtilsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
 
     def path(self, name):
         return os.path.join(self.dir, name)

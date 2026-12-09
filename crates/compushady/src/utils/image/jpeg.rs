@@ -27,12 +27,31 @@ pub(super) fn encode(out: &mut dyn Write, packed: &[u8], desc: &ImageDesc, quali
 
 pub(super) fn decode(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
     let err = |e: zune_jpeg::errors::DecodeErrors| Error::Value(format!("JPEG: {e:?}"));
-    let mut probe = JpegDecoder::new(data);
+    // The encoder takes up to 65535 x 65535; zune-jpeg stops at 16384 unless told otherwise.
+    let limits = DecoderOptions::default().set_max_width(u16::MAX as usize).set_max_height(u16::MAX as usize);
+    let mut probe = JpegDecoder::new_with_options(data, limits);
     probe.decode_headers().map_err(err)?;
     let gray = probe.get_input_colorspace() == Some(ColorSpace::Luma);
     let out = if gray { ColorSpace::Luma } else { ColorSpace::RGB };
-    let mut decoder = JpegDecoder::new_with_options(data, DecoderOptions::default().jpeg_set_out_colorspace(out));
+    let mut decoder = JpegDecoder::new_with_options(data, limits.jpeg_set_out_colorspace(out));
     let pixels = decoder.decode().map_err(err)?;
     let (w, h) = decoder.dimensions().ok_or_else(|| Error::Value("JPEG: no dimensions".into()))?;
     Ok((ImageDesc::new(w as u32, h as u32, if gray { 1 } else { 3 }, Sample::U8), pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_wider_than_zune_default_limit() {
+        let (w, h) = (20000u32, 1u32);
+        let desc = ImageDesc::new(w, h, 3, Sample::U8);
+        let pixels: Vec<u8> = (0..w * 3).map(|i| (i % 251) as u8).collect();
+        let mut file = Vec::new();
+        encode(&mut file, &pixels, &desc, 90).unwrap();
+        let (d, out) = decode(&file).unwrap();
+        assert_eq!((d.width, d.height, d.channels), (w, h, 3));
+        assert_eq!(out.len(), pixels.len());
+    }
 }

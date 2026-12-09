@@ -12,7 +12,6 @@ use std::path::Path;
 
 pub use gpu::{image_layout, load_texture, save_binary, save_buffer_image, save_texture, texture_format};
 
-
 /// The type of one channel of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -33,9 +32,11 @@ impl Sample {
             Sample::U32 | Sample::F32 => 4,
         }
     }
+    /// True for the floating point samples (F16, F32).
     pub const fn is_float(self) -> bool {
         matches!(self, Sample::F16 | Sample::F32)
     }
+    /// The sample type of a C ABI code (`Sample as u32`), `None` if unknown.
     pub fn from_u32(v: u32) -> Option<Sample> {
         [Sample::U8, Sample::U16, Sample::U32, Sample::F16, Sample::F32].get(v as usize).copied()
     }
@@ -53,9 +54,11 @@ pub struct ImageDesc {
 }
 
 impl ImageDesc {
+    /// A tightly packed image.
     pub fn new(width: u32, height: u32, channels: u32, sample: Sample) -> Self {
         Self { width, height, channels, sample, row_pitch: None }
     }
+    /// Bytes of one pixel.
     pub fn pixel_size(&self) -> u32 {
         self.channels * self.sample.size()
     }
@@ -63,6 +66,7 @@ impl ImageDesc {
     pub fn packed_pitch(&self) -> u32 {
         self.width * self.pixel_size()
     }
+    /// Bytes from one row to the next (`row_pitch`, or the packed size).
     pub fn pitch(&self) -> u32 {
         self.row_pitch.unwrap_or_else(|| self.packed_pitch())
     }
@@ -174,6 +178,7 @@ pub fn decode_image(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
     }
 }
 
+/// Read a PNG, JPEG or TIFF file (by its content): the description and tightly packed pixels.
 pub fn load_image(path: impl AsRef<Path>) -> Result<(ImageDesc, Vec<u8>)> {
     let path = path.as_ref();
     decode_image(&std::fs::read(path).map_err(|e| super::io(path, e))?)

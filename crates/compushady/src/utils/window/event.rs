@@ -5,6 +5,7 @@ use super::keys::{Key, MouseButton};
 #[repr(transparent)]
 pub struct WindowId(pub u64);
 
+/// What happened; the constants below say how an `Event`'s fields are used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct EventKind(pub u32);
@@ -39,6 +40,7 @@ impl EventKind {
     pub const MOUSE_LEFT: EventKind = EventKind(14);
 }
 
+/// The stage of a touch (the `extra` of a TOUCH event, `Touch::phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct TouchPhase(pub u32);
@@ -64,6 +66,7 @@ pub struct Event {
 }
 
 const _: () = assert!(std::mem::size_of::<Event>() == 32);
+const _: () = assert!(std::mem::size_of::<Touch>() == 16);
 
 impl Event {
     pub(crate) fn new(kind: EventKind, window: WindowId) -> Self {
@@ -88,21 +91,27 @@ impl Event {
     pub fn pressed(&self) -> bool {
         self.flags & 1 != 0
     }
+    /// KEY: this press is an auto-repeat.
     pub fn repeat(&self) -> bool {
         self.flags & 2 != 0
     }
+    /// The key of a KEY event.
     pub fn key(&self) -> Option<Key> {
         (self.kind == EventKind::KEY).then_some(Key(self.code))
     }
+    /// The button of a MOUSE_BUTTON event.
     pub fn button(&self) -> Option<MouseButton> {
         (self.kind == EventKind::MOUSE_BUTTON).then_some(MouseButton(self.code))
     }
+    /// The character of a TEXT event.
     pub fn text(&self) -> Option<char> {
         if self.kind == EventKind::TEXT { char::from_u32(self.code) } else { None }
     }
+    /// The phase of a TOUCH event.
     pub fn touch_phase(&self) -> Option<TouchPhase> {
         (self.kind == EventKind::TOUCH).then_some(TouchPhase(self.extra))
     }
+    /// The `x`, `y` fields.
     pub fn position(&self) -> (f32, f32) {
         (self.x, self.y)
     }

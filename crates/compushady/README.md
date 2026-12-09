@@ -1389,8 +1389,9 @@ the `utils` feature, or one by one with `utils-window`, `utils-image` and `utils
 `App` owns the event loop and any number of windows, each presenting to its own swapchain.
 `poll` (or `wait`) handles the pending events and returns `false` once `exit()` was called, or
 every window was closed. Each window keeps an `Input`: key, mouse button and touch state, with
-"one crossing per frame" semantics: `key_pressed` and `key_released` are true for exactly the
-frame in which the key went down or up, `key_down` while it is held. `events()` lists the raw
+"one crossing per frame" semantics: `key_pressed` and `key_released` are true for the
+frame in which the key went down or up (after a `create_window` call an edge can last one extra
+frame), `key_down` while it is held. `events()` lists the raw
 events of the last `poll`; it is valid until the next `poll`, `wait` or `create_window`.
 
 ```rust,no_run
@@ -1487,8 +1488,9 @@ mp4.finish()?;
 # fn main() {}
 ```
 
-The same features are in the C API (`compushady_utils_*`, built with the `utils` feature of
-`compushady-capi`) and in Python as `compushady.utils`.
+The same features are in the C API (`compushady_utils_*`; `compushady-capi` has no features: utils
+is always on, except the window part on Android) and in Python as `compushady.utils`. File errors
+are `COMPUSHADY_ERROR_IO` (14) in C and `OSError` in Python, with the path and the OS message.
 
 ## Cargo features
 

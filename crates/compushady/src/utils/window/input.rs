@@ -41,6 +41,8 @@ pub struct InputState {
     pub _pad: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<InputState>() == 144);
+
 fn bit(set: &[u64; 4], k: u32) -> bool {
     k < 256 && set[(k / 64) as usize] >> (k % 64) & 1 != 0
 }
@@ -57,6 +59,7 @@ fn button(set: u32, b: MouseButton) -> bool {
 }
 
 impl Input {
+    /// The key is held.
     pub fn key_down(&self, key: Key) -> bool {
         bit(&self.down, key.0)
     }
@@ -64,15 +67,19 @@ impl Input {
     pub fn key_pressed(&self, key: Key) -> bool {
         bit(&self.pressed, key.0)
     }
+    /// Went up this frame.
     pub fn key_released(&self, key: Key) -> bool {
         bit(&self.released, key.0)
     }
+    /// The mouse button is held.
     pub fn button_down(&self, b: MouseButton) -> bool {
         button(self.buttons_down, b)
     }
+    /// Went down this frame.
     pub fn button_pressed(&self, b: MouseButton) -> bool {
         button(self.buttons_pressed, b)
     }
+    /// Went up this frame.
     pub fn button_released(&self, b: MouseButton) -> bool {
         button(self.buttons_released, b)
     }
@@ -84,19 +91,24 @@ impl Input {
     pub fn mouse_delta(&self) -> (f32, f32) {
         self.delta
     }
+    /// Scroll this frame, in pixels (1 line = 20 px).
     pub fn wheel(&self) -> (f32, f32) {
         self.wheel
     }
+    /// Text typed this frame.
     pub fn text(&self) -> &str {
         &self.text
     }
+    /// The touches that are down.
     pub fn touches(&self) -> &[Touch] {
         &self.touches
     }
+    /// The window has the keyboard focus.
     pub fn focused(&self) -> bool {
         self.focused
     }
 
+    /// The state as plain data (`InputState`).
     pub fn state(&self) -> InputState {
         InputState {
             down: self.down,
