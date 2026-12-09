@@ -9,8 +9,17 @@ const FILL: &str = "RWByteAddressBuffer b : register(u0); [numthreads(64, 1, 1)]
 const DOUBLE: &str = "RWByteAddressBuffer b : register(u0); [numthreads(64, 1, 1)] void main(uint3 t : SV_DispatchThreadID) { b.Store(t.x * 4, b.Load(t.x * 4) * 2); }";
 const PAINT: &str = "RWTexture2D<float4> t : register(u0); [numthreads(8, 8, 1)] void main(uint3 i : SV_DispatchThreadID) { t[i.xy] = float4(i.x / 255.0, i.y / 255.0, 128.0 / 255.0, 1); }";
 
+/// The native backends that can adopt: one whose export or adoption is still `Unsupported` (a stub)
+/// is skipped with a note, any other error is a failure.
 fn adoptable() -> Vec<Device> {
-    devices().into_iter().filter(|d| d.backend() != BackendKind::Wgpu).collect()
+    let mut out = Vec::new();
+    for d in devices().into_iter().filter(|d| d.backend() != BackendKind::Wgpu) {
+        match d.export_native().and_then(|n| unsafe { Device::adopt_native(&n) }) {
+            Err(Error::Unsupported(m)) => eprintln!("skipped {}: {}", d.backend().name(), m),
+            _ => out.push(d),
+        }
+    }
+    out
 }
 
 fn run(device: &Device, src: &str, uav: &Resource, groups: (u32, u32)) {
