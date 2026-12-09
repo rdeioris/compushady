@@ -1,0 +1,126 @@
+import os
+import struct
+import tempfile
+import unittest
+
+import compushady
+from compushady import Buffer, Texture2D, HEAP_UPLOAD, HEAP_READBACK
+from compushady.formats import R8G8B8A8_UNORM, R32_FLOAT
+from compushady import utils
+from compushady.utils import (
+    App,
+    EventKind,
+    Key,
+    Mp4Writer,
+    load_image_data,
+    load_texture,
+    save_binary,
+    save_buffer_image,
+    save_image,
+    save_texture,
+)
+
+SPS = b"\x67\x64\x00\x1f\xac"
+PPS = b"\x68\xeb\xe3\xcb"
+IDR = b"\x65\x88\x84\x00\x33"
+P = b"\x41\x9a\x02"
+
+
+def annexb(*units):
+    return b"".join(b"\x00\x00\x00\x01" + u for u in units)
+
+
+class UtilsTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def test_png_round_trip(self):
+        data = bytes(range(4 * 3 * 4))
+        save_image(self.path("a.png"), data, 4, 3, 4)
+        desc, back = load_image_data(self.path("a.png"))
+        self.assertEqual((desc.width, desc.height, desc.channels, desc.sample), (4, 3, 4, "u8"))
+        self.assertEqual(back, data)
+
+    def test_tiff_five_float_channels(self):
+        data = struct.pack("<60f", *[i * 0.5 for i in range(60)])
+        save_image(self.path("a.tiff"), data, 4, 3, 5, sample="f32", compression="lzw")
+        desc, back = load_image_data(self.path("a.tiff"))
+        self.assertEqual((desc.channels, desc.sample), (5, "f32"))
+        self.assertEqual(back, data)
+
+    def test_errors(self):
+        with self.assertRaises(OSError):
+            load_image_data(self.path("missing.png"))
+        with self.assertRaises(ValueError):
+            save_image(self.path("f.png"), b"\0" * 16, 2, 2, 1, sample="f32")
+        with self.assertRaises(ValueError):
+            save_image(self.path("f.png"), b"\0" * 4, 2, 2, 1, sample="f64")
+
+    def test_texture_round_trip(self):
+        w, h = 33, 5
+        data = bytes(i * 37 % 251 for i in range(w * h * 4))
+        texture = Texture2D(w, h, R8G8B8A8_UNORM)
+        staging = Buffer(texture.size, HEAP_UPLOAD)
+        staging.upload2d(data, texture.row_pitch, w, h, 4)
+        staging.copy_to(texture)
+        save_texture(self.path("t.png"), texture)
+        self.assertEqual(load_image_data(self.path("t.png"))[1], data)
+        back = load_texture(self.path("t.png"))
+        self.assertEqual((back.width, back.height), (w, h))
+        save_binary(self.path("t.bin"), back)
+        with open(self.path("t.bin"), "rb") as f:
+            self.assertEqual(f.read(), data)
+
+    def test_buffer_image_and_refusal(self):
+        buffer = Buffer(256, HEAP_UPLOAD)
+        buffer.upload(bytes(range(256)))
+        save_buffer_image(self.path("b.tiff"), buffer, 4, 4, 1, sample="u32", offset=64)
+        self.assertEqual(load_image_data(self.path("b.tiff"))[1], bytes(range(64, 128)))
+        with self.assertRaises(ValueError):
+            save_texture(self.path("r.png"), Texture2D(4, 4, R32_FLOAT))
+
+    def test_mp4(self):
+        with Mp4Writer(self.path("a.mp4"), 64, 64, fps=25) as mp4:
+            mp4.write_frame(annexb(SPS, PPS, IDR))
+            mp4.write_frame(annexb(P))
+            self.assertEqual(mp4.frames, 2)
+        self.assertEqual(mp4.frames, 2)  # still known after finish
+        mp4.finish()  # idempotent
+        with open(self.path("a.mp4"), "rb") as f:
+            self.assertEqual(f.read(8)[4:], b"ftyp")
+        with self.assertRaises(ValueError):
+            Mp4Writer(self.path("b.mp4"), 64, 64).write_frame(annexb(P))
+
+    def test_keys_and_events(self):
+        self.assertEqual(Key.A, 4)
+        self.assertEqual(Key.ESCAPE, 0x29)
+        self.assertEqual(Key.SUPER_RIGHT, 0xE7)
+        self.assertEqual(EventKind.MOUSE_LEFT, 14)
+        if utils.EVENT_DTYPE is not None:
+            self.assertEqual(utils.EVENT_DTYPE.itemsize, 32)
+
+    @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
+    def test_two_windows(self):
+        app = App()
+        a = app.create_window(title="a", width=128, height=96)
+        b = app.create_window(title="b", width=128, height=96)
+        texture = Texture2D(128, 96, compushady.formats.B8G8R8A8_UNORM)
+        for _ in range(10):
+            self.assertTrue(app.poll())
+            a.present(texture)
+            b.present(texture)
+            self.assertEqual(len(app.events_buffer), 32 * len(app.events))
+            self.assertFalse(a.input.key_down(Key.A))
+        self.assertEqual(a.size, (128, 96))
+        a.close()
+        self.assertTrue(app.poll())
+        self.assertFalse(a.is_open)
+        b.close()
+        self.assertFalse(app.poll())
+
+
+if __name__ == "__main__":
+    unittest.main()

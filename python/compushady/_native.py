@@ -813,6 +813,8 @@ def _raise(code):
         raise ValueError(message)
     if code == 8:
         raise NotImplementedError(message)
+    if code == 14:
+        raise OSError(message)
     raise Exception(message)
 
 

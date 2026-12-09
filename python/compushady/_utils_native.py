@@ -1,0 +1,100 @@
+"""ctypes declarations of compushady::utils (the compushady_utils_* C functions)."""
+
+import ctypes
+
+from compushady._native import _lib, _sig, _vp, _u32, _u64, _usize, _cstr, _out
+
+
+class _ImageDesc(ctypes.Structure):
+    _fields_ = [("width", _u32), ("height", _u32), ("channels", _u32), ("sample", _u32), ("row_pitch", _u32)]
+
+
+class _ImageEncoding(ctypes.Structure):
+    _fields_ = [("kind", _u32), ("quality", _u32), ("compression", _u32)]
+
+
+class _WindowDesc(ctypes.Structure):
+    _fields_ = [
+        ("title", _cstr),
+        ("width", _u32),
+        ("height", _u32),
+        ("resizable", _u32),
+        ("visible", _u32),
+        ("format", _u32),
+        ("num_buffers", _u32),
+        ("close_on_request", _u32),
+    ]
+
+
+class _InputState(ctypes.Structure):
+    _fields_ = [
+        ("down", _u64 * 4),
+        ("pressed", _u64 * 4),
+        ("released", _u64 * 4),
+        ("buttons_down", _u32),
+        ("buttons_pressed", _u32),
+        ("buttons_released", _u32),
+        ("has_mouse", _u32),
+        ("mouse_x", ctypes.c_float),
+        ("mouse_y", ctypes.c_float),
+        ("delta_x", ctypes.c_float),
+        ("delta_y", ctypes.c_float),
+        ("wheel_x", ctypes.c_float),
+        ("wheel_y", ctypes.c_float),
+        ("focused", _u32),
+        ("_pad", _u32),
+    ]
+
+
+class _Event(ctypes.Structure):
+    _fields_ = [
+        ("kind", _u32),
+        ("flags", _u32),
+        ("window", _u64),
+        ("code", _u32),
+        ("extra", _u32),
+        ("x", ctypes.c_float),
+        ("y", ctypes.c_float),
+    ]
+
+
+class _Touch(ctypes.Structure):
+    _fields_ = [("id", _u32), ("phase", _u32), ("x", ctypes.c_float), ("y", ctypes.c_float)]
+
+
+assert ctypes.sizeof(_Event) == 32 and ctypes.sizeof(_InputState) == 144
+
+_IMG = ctypes.POINTER(_ImageDesc)
+_ENC = ctypes.POINTER(_ImageEncoding)
+
+_sig("compushady_utils_save_image", [_cstr, _vp, _usize, _IMG, _ENC])
+_sig("compushady_utils_save_texture", [_cstr, _vp, _ENC])
+_sig("compushady_utils_save_buffer_image", [_cstr, _vp, _u64, _IMG, _ENC])
+_sig("compushady_utils_save_binary", [_cstr, _vp])
+_sig("compushady_utils_load_image", [_cstr, _IMG, ctypes.POINTER(_vp), ctypes.POINTER(_usize)])
+_sig("compushady_utils_load_texture", [_vp, _cstr, _u32, _out])
+_sig("compushady_utils_mp4_create", [_cstr, _u32, _u32, _u32, _out])
+_sig("compushady_utils_mp4_write_frame", [_vp, _vp, _usize])
+_sig("compushady_utils_mp4_frames", [_vp, ctypes.POINTER(_u64)])
+_sig("compushady_utils_mp4_finish", [_vp])
+_sig("compushady_utils_mp4_destroy", [_vp], None)
+_sig("compushady_utils_key_name", [_u32, ctypes.POINTER(_u32)], ctypes.c_char_p)
+_sig("compushady_utils_app_create", [_out])
+_sig("compushady_utils_app_destroy", [_vp], None)
+_sig("compushady_utils_app_create_window", [_vp, _vp, ctypes.POINTER(_WindowDesc), ctypes.POINTER(_u64)])
+_sig("compushady_utils_app_poll", [_vp, ctypes.POINTER(_u32)])
+_sig("compushady_utils_app_wait", [_vp, ctypes.c_int64, ctypes.POINTER(_u32)])
+_sig("compushady_utils_app_events", [_vp, ctypes.POINTER(ctypes.POINTER(_Event)), ctypes.POINTER(_usize)])
+_sig("compushady_utils_app_exit", [_vp])
+_sig("compushady_utils_window_is_open", [_vp, _u64, ctypes.POINTER(_u32)])
+_sig("compushady_utils_window_size", [_vp, _u64, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
+_sig("compushady_utils_window_scale_factor", [_vp, _u64, ctypes.POINTER(ctypes.c_double)])
+_sig("compushady_utils_window_close", [_vp, _u64])
+_sig("compushady_utils_window_set_title", [_vp, _u64, _cstr])
+_sig("compushady_utils_window_set_fullscreen", [_vp, _u64, _u32])
+_sig("compushady_utils_window_set_cursor_visible", [_vp, _u64, _u32])
+_sig("compushady_utils_window_set_cursor_grab", [_vp, _u64, _u32])
+_sig("compushady_utils_window_input", [_vp, _u64, ctypes.POINTER(_InputState)])
+_sig("compushady_utils_window_text", [_vp, _u64, ctypes.POINTER(ctypes.c_char_p)])
+_sig("compushady_utils_window_touches", [_vp, _u64, ctypes.POINTER(ctypes.POINTER(_Touch)), ctypes.POINTER(_usize)])
+_sig("compushady_utils_window_present", [_vp, _u64, _vp, _u32, _u32])
