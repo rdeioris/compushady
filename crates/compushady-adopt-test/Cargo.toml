@@ -1,0 +1,17 @@
+[package]
+name = "compushady-adopt-test"
+description = "A second copy of compushady in one process, for the native adoption tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "compushady_adopt_test"
+crate-type = ["cdylib"]
+
+[dependencies]
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal"] }

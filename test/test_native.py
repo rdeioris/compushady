@@ -82,5 +82,54 @@ class NativeAdoptTests(unittest.TestCase):
             Buffer.adopt(compushady.get_current_device(), bytes(bad), 16)
 
 
+def _adopt_test_library():
+    import ctypes
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    target = os.environ.get("CARGO_TARGET_DIR", os.path.join(here, "..", "target"))
+    names = ("compushady_adopt_test.dll", "libcompushady_adopt_test.so", "libcompushady_adopt_test.dylib")
+    for build in ("release", "debug"):
+        for name in names:
+            path = os.path.join(target, build, name)
+            if os.path.exists(path):
+                return ctypes.CDLL(path)
+    return None
+
+
+class TwoCopiesTests(unittest.TestCase):
+
+    def test_other_copy_buffer(self):
+        import ctypes
+        lib = _adopt_test_library()
+        if lib is None:
+            self.skipTest("build it with: cargo build -p compushady-adopt-test")
+        reason = unsupported_reason()
+        if reason:
+            self.skipTest(reason)
+        backends = {"vulkan": 1, "d3d12": 2, "metal": 3}
+        native = ctypes.create_string_buffer(104)
+        code = lib.adopt_test_open(backends[compushady.get_current_device().backend], native)
+        if code == 8:
+            self.skipTest("the test library has no such backend")
+        self.assertEqual(code, 0)
+        try:
+            device = Device.adopt(native.raw)
+            resource = ctypes.create_string_buffer(40)
+            self.assertEqual(lib.adopt_test_buffer(64, resource), 0)
+            b = Buffer.adopt(device, resource.raw, 256, owner=lib)
+            readback = Buffer(256, HEAP_READBACK, device=device)
+            b.copy_to(readback)
+            words = struct.unpack("<64I", readback.readback(256))
+            self.assertEqual(list(words), [i * 7 for i in range(64)])
+            # This copy writes, the other copy reads it back on its own device.
+            upload = Buffer(256, HEAP_UPLOAD, device=device)
+            upload.upload(struct.pack("<64I", *[i * 7 + 1 for i in range(64)]))
+            upload.copy_to(b)
+            self.assertEqual(lib.adopt_test_check(64), 0)
+            del b, readback, upload, device
+        finally:
+            lib.adopt_test_close()
+
+
 if __name__ == "__main__":
     unittest.main()

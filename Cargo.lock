@@ -377,6 +377,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "compushady-adopt-test"
+version = "1.0.0-alpha.3"
+dependencies = [
+ "compushady",
+]
+
+[[package]]
 name = "compushady-android-mandelbrot"
 version = "1.0.0-alpha.3"
 dependencies = [
