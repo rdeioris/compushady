@@ -1,8 +1,10 @@
-//! Windows, input, image files and MP4 muxing on top of compushady.
+//! Windows, input, image files, MP4 muxing, gamepads and raw HID on top of compushady.
 //!
 //! Each part has its own cargo feature: `utils-window`, `utils-image`, `utils-video`
-//! (`utils` = all three). None of them builds on wasm32.
+//! (`utils` = these three), `utils-gamepad` and `utils-hid`. None of them builds on wasm32.
 
+#[cfg(all(feature = "utils-gamepad", not(target_arch = "wasm32")))]
+pub mod gamepad;
 #[cfg(feature = "utils-image")]
 pub mod image;
 #[cfg(feature = "utils-video")]

@@ -56,6 +56,7 @@ zune-jpeg = "0.4"
 flate2 = "1"
 weezl = "0.1"
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+gilrs = "0.11"
 
 
 # The browser package (js/build.mjs): small and fast to download.
