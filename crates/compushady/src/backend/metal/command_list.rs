@@ -727,6 +727,7 @@ impl CommandListImpl for MetalCommandList {
         }
         let value = {
             let queue = &self.gpu.queues[self.queue];
+            let _q = self.gpu.queue_lock.hold();
             let _guard = queue.lock.lock().unwrap();
             let value = queue.submitted.fetch_add(1, Ordering::Relaxed) + 1;
             number.store(value, Ordering::Release);

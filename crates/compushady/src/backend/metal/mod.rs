@@ -31,7 +31,7 @@ use objc2_metal::*;
 
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, DeviceImpl, HeapImpl, QueueIndex, ResourceImpl, SamplerImpl, SwapchainImpl};
 use crate::types::*;
-use crate::{CompareOp, Error, Format, Result};
+use crate::{CompareOp, Error, Format, QueueLock, Result};
 
 pub(crate) type MtlDevice = ProtocolObject<dyn MTLDevice>;
 
@@ -214,8 +214,16 @@ pub(crate) fn storage_options(heap_type: HeapType) -> MTLResourceOptions {
 /// # Safety
 /// `native` comes from `Device::export_native` of a live Metal device.
 pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
-    let _ = native;
-    Err(crate::Error::Unsupported("native device adoption on the Metal backend".into()))
+    let lock = QueueLock::foreign(native.queue_lock)?;
+    if native.handles[..4].contains(&0) {
+        return Err(Error::Value("the native Metal device has null handles".into()));
+    }
+    // Retained: the adopter holds references of its own (D13), released with its last object.
+    let device = unsafe { Retained::retain(native.handles[0] as usize as *mut MtlDevice) }.ok_or_else(|| Error::Value("null MTLDevice".into()))?;
+    let queue = |i: usize| unsafe { Retained::retain(native.handles[i] as usize as *mut ProtocolObject<dyn MTLCommandQueue>) }.ok_or_else(|| Error::Value("null MTLCommandQueue".into()));
+    let queues = [queue(1)?, queue(2)?, queue(3)?];
+    // No breadcrumbs of its own (D8).
+    Ok(Arc::new(MetalDevice::with_queues(device, false, Some(queues), lock)))
 }
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
@@ -261,8 +269,14 @@ impl Queue {
     fn new(device: &MtlDevice) -> Self {
         // Room for many live lists: a list takes one command buffer when it is created, and a
         // list with timestamps a second one at its first timestamp or resolve (Metal's default
-        // is 64, and `commandBuffer` blocks past it).
+        // is 64, and `commandBuffer` blocks past it). An adopted device's lists take theirs from
+        // the exporter's queues, out of the same room.
         let queue = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
+        Self::with_queue(device, queue)
+    }
+
+    /// `queue` (this copy's or the exporter's) with this copy's event, fence and lock.
+    fn with_queue(device: &MtlDevice, queue: Retained<ProtocolObject<dyn MTLCommandQueue>>) -> Self {
         let event = device.newSharedEvent().expect("Metal shared event");
         let fence = device.newFence().expect("Metal fence");
         Self { queue, lock: Mutex::new(()), submitted: AtomicU64::new(0), event, fence, recent: Mutex::default() }
@@ -316,6 +330,10 @@ pub(crate) struct Gpu {
     pub scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// The counter sample buffers lists take their timestamp samples from.
     pub sample_pool: Mutex<timestamps::SamplePool>,
+    /// Held around every commit to a queue, shared with the copies that adopted this device or
+    /// that it was adopted from (spec 2026-12-08-native-adopt §4.1). Taken before a `Queue`'s
+    /// `lock`.
+    pub queue_lock: QueueLock,
     /// `BackendOptions::breadcrumbs`: lists' command buffers report their encoders' execution
     /// status, and a failure keeps what it tells (spec §6.2).
     pub breadcrumbs: bool,
@@ -455,6 +473,7 @@ impl Gpu {
         }
         f(&cb)?;
         {
+            let _q = self.queue_lock.hold();
             let _guard = main.lock.lock().unwrap();
             cb.commit();
         }
@@ -675,6 +694,12 @@ unsafe impl Sync for MetalDevice {}
 
 impl MetalDevice {
     fn new(device: Retained<MtlDevice>, breadcrumbs: bool) -> Self {
+        Self::with_queues(device, breadcrumbs, None, QueueLock::new())
+    }
+
+    /// A device over `device` and its main, compute and copy `queues` (`None`: new ones),
+    /// committing under `lock`.
+    fn with_queues(device: Retained<MtlDevice>, breadcrumbs: bool, queues: Option<[Retained<ProtocolObject<dyn MTLCommandQueue>>; QUEUES]>, lock: QueueLock) -> Self {
         let unified = device.hasUnifiedMemory();
         let working_set = device.recommendedMaxWorkingSetSize();
         #[cfg(target_os = "macos")]
@@ -692,7 +717,10 @@ impl MetalDevice {
             // Apple silicon is integrated but compushady always preferred it: report what Metal says.
             is_discrete: !unified && !low_power || removable,
         };
-        let queues = [Queue::new(&device), Queue::new(&device), Queue::new(&device)];
+        let queues = match queues {
+            Some(q) => q.map(|q| Queue::with_queue(&device, q)),
+            None => [Queue::new(&device), Queue::new(&device), Queue::new(&device)],
+        };
         // Its command buffers only wait and signal, and finish as the other queues progress.
         let sync = device.newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS).expect("Metal command queue");
         let timestamp_set = timestamps::timestamp_set(&device);
@@ -713,6 +741,7 @@ impl MetalDevice {
             correlation,
             scratch,
             sample_pool: Mutex::new(timestamps::SamplePool::default()),
+            queue_lock: lock,
             breadcrumbs,
             failure: Mutex::new(None),
         };
@@ -827,6 +856,28 @@ impl DeviceImpl for MetalDevice {
     }
     fn create_buffer(&self, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::MetalResource::new_buffer(self.gpu.clone(), desc, heap)?))
+    }
+    fn export_native(&self) -> Result<crate::NativeDevice> {
+        let g = &self.gpu;
+        let mut handles = [0u64; 8];
+        handles[0] = Retained::as_ptr(&g.device) as usize as u64;
+        for (i, q) in g.queues.iter().enumerate() {
+            handles[1 + i] = Retained::as_ptr(&q.queue) as usize as u64;
+        }
+        Ok(crate::NativeDevice { version: crate::NATIVE_VERSION, backend: crate::NATIVE_BACKEND_METAL, handles, features: 0, queue_lock: g.queue_lock.native() })
+    }
+    unsafe fn adopt_buffer(&self, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { resource::MetalResource::adopt_buffer(self.gpu.clone(), native, desc)? }))
+    }
+    unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { resource::MetalResource::adopt_texture(self.gpu.clone(), native, desc)? }))
+    }
+    /// The queue lock, until the result drops: a recorded body and its settle tail are committed
+    /// back to back (ruling R3). Each commit inside takes the queue's own `lock` after it, the
+    /// order of every commit.
+    fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn super::QueueHold + '_>> {
+        self.gpu.queues.get(q)?;
+        Some(Box::new(self.gpu.queue_lock.hold()))
     }
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::MetalResource::new_texture(self.gpu.clone(), desc, heap)?))
@@ -1047,5 +1098,31 @@ mod tests {
         }
         assert_eq!(ring.len(), MAX_RECENT);
         assert_eq!(ring.front().unwrap().0, 4);
+    }
+}
+
+#[cfg(test)]
+mod queue_lock_tests {
+    /// Every commit holds the queue lock (spec 2026-12-08-native-adopt §4.1): the function that
+    /// commits takes it.
+    #[test]
+    fn every_commit_holds_the_lock() {
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("command_list.rs", include_str!("command_list.rs")),
+            ("swapchain.rs", include_str!("swapchain.rs")),
+            ("resource.rs", include_str!("resource.rs")),
+            ("video.rs", include_str!("video.rs")),
+            ("timestamps.rs", include_str!("timestamps.rs")),
+        ] {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if l.trim_start().starts_with("//") || l.contains('"') || !l.contains(".commit()") {
+                    continue;
+                }
+                let start = lines[..i].iter().rposition(|p| p.contains("fn ")).unwrap_or(0);
+                assert!(lines[start..i].iter().any(|p| p.contains("queue_lock.hold()")), "{name}:{} commits without the queue lock", i + 1);
+            }
+        }
     }
 }

@@ -107,7 +107,112 @@ fn blit_option(plane: Plane) -> MTLBlitOption {
 /// width (268435457) greater than the maximum allowed size of 268435456", M2 Pro, macOS 26).
 pub(crate) const MAX_TEXTURE_BUFFER_WIDTH: usize = 1 << 28;
 
+/// The core's row pitch and size of a texture of `desc`.
+fn texture_size(desc: &TextureDesc) -> (u32, u64) {
+    match desc.format.pixel_size() {
+        Some(pixel) if crate::layout::is_legacy(desc.format) => {
+            let row_pitch = desc.width * pixel;
+            let size = match desc.dimension {
+                TextureDimension::D1 => row_pitch as u64,
+                TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
+                TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
+            };
+            (row_pitch, size)
+        }
+        // Mip 0 of plane 0, one slice (Global Constraints, the size rule).
+        _ => crate::layout::mip0_layout(desc, 1),
+    }
+}
+
+/// The Metal object a native handle names, retained by this copy (D13).
+unsafe fn retain<T: objc2::Message>(handle: u64, what: &str) -> Result<Retained<T>> {
+    unsafe { Retained::retain(handle as usize as *mut T) }.ok_or_else(|| Error::Value(format!("the native resource has a null {what}")))
+}
+
 impl MetalResource {
+    /// A buffer of another copy sharing this device (spec 2026-12-08-native-adopt §3.2).
+    ///
+    /// # Safety
+    /// `native.handles[0]` is a live `MTLBuffer` of this device.
+    pub unsafe fn adopt_buffer(gpu: Arc<Gpu>, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Self> {
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse Metal buffer".into()));
+        }
+        let buffer: Retained<ProtocolObject<dyn MTLBuffer>> = unsafe { retain(native.handles[0], "MTLBuffer")? };
+        if (buffer.length() as u64) < desc.size {
+            return Err(Error::Value(format!("the native buffer has {} bytes, fewer than {}", buffer.length(), desc.size)));
+        }
+        let private = buffer.storageMode() == MTLStorageMode::Private;
+        if private != (desc.heap_type == HeapType::Default) {
+            return Err(Error::Value(format!("the native buffer's storage mode does not match {:?}", desc.heap_type)));
+        }
+        if buffer.hazardTrackingMode() == MTLHazardTrackingMode::Untracked {
+            return Err(Error::Unsupported("adopting an untracked (heap-placed) Metal buffer".into()));
+        }
+        let options = storage_options(desc.heap_type);
+        let texture = match desc.format {
+            Some(f) if f.pixel_size().is_some_and(|p| desc.size / p as u64 > MAX_TEXTURE_BUFFER_WIDTH as u64) => None,
+            Some(f) => Some(texture_buffer(&gpu, &buffer, f, 0, desc.size as usize, options)?),
+            None => None,
+        };
+        let heap_size = MTLAllocation::allocatedSize(&*buffer) as u64;
+        Ok(Self {
+            gpu,
+            buffer: Some(buffer),
+            texture,
+            uv: None,
+            info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size, row_pitch: 0, heap_type: desc.heap_type },
+            untracked: false,
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+        })
+    }
+
+    /// A texture of another copy sharing this device; NV12 comes with its chroma texture.
+    ///
+    /// # Safety
+    /// `native.handles` are a live `MTLTexture` of this device (and its chroma `MTLTexture`).
+    pub unsafe fn adopt_texture(gpu: Arc<Gpu>, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Self> {
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse Metal texture".into()));
+        }
+        let nv12 = desc.format == Format::NV12;
+        let format = if nv12 { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
+        let format = format.ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let texture: Retained<ProtocolObject<dyn MTLTexture>> = unsafe { retain(native.handles[0], "MTLTexture")? };
+        let uv: Option<Retained<ProtocolObject<dyn MTLTexture>>> = if nv12 { Some(unsafe { retain(native.handles[1], "chroma MTLTexture")? }) } else { None };
+        let (layers, depth) = match desc.dimension {
+            TextureDimension::D3 => (1, desc.depth),
+            _ => (desc.slices, 1),
+        };
+        if texture.width() != desc.width as usize
+            || texture.height() != desc.height as usize
+            || texture.depth() != depth as usize
+            || texture.arrayLength() != layers as usize
+            || texture.mipmapLevelCount() != desc.mips.max(1) as usize
+            || texture.pixelFormat() != format
+        {
+            return Err(Error::Value("the native texture is not of the given size, slices, mips and format".into()));
+        }
+        if texture.hazardTrackingMode() == MTLHazardTrackingMode::Untracked {
+            return Err(Error::Unsupported("adopting an untracked (heap-placed) Metal texture".into()));
+        }
+        let heap_size = MTLAllocation::allocatedSize(&*texture) as u64 + uv.as_ref().map_or(0, |t| MTLAllocation::allocatedSize(&**t) as u64);
+        let (row_pitch, size) = texture_size(desc);
+        Ok(Self {
+            gpu,
+            buffer: None,
+            texture: Some(texture),
+            uv,
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size, row_pitch, heap_type: HeapType::Default },
+            untracked: false,
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+        })
+    }
+
     pub fn new_buffer(gpu: Arc<Gpu>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
         if desc.sparse {
             return Err(Error::Value("sparse resources are not supported".into()));
@@ -253,19 +358,7 @@ impl MetalResource {
             Some(uv) => Some(uv.ok_or_else(|| err("unable to create metal Texture".into()))?),
             None => None,
         };
-        let (row_pitch, size) = match desc.format.pixel_size() {
-            Some(pixel) if crate::layout::is_legacy(desc.format) => {
-                let row_pitch = desc.width * pixel;
-                let size = match desc.dimension {
-                    TextureDimension::D1 => row_pitch as u64,
-                    TextureDimension::D2 => row_pitch as u64 * desc.height as u64,
-                    TextureDimension::D3 => row_pitch as u64 * desc.height as u64 * desc.depth as u64,
-                };
-                (row_pitch, size)
-            }
-            // Mip 0 of plane 0, one slice (Global Constraints, the size rule).
-            _ => crate::layout::mip0_layout(desc, 1),
-        };
+        let (row_pitch, size) = texture_size(desc);
         Ok(Self {
             gpu,
             buffer: None,
@@ -410,6 +503,20 @@ impl ResourceImpl for MetalResource {
 
     fn is_view(&self) -> bool {
         self.view_of.is_some() || self.buffer_view.is_some()
+    }
+
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        // Heap-placed resources are ordered by this copy's fences, which the other one lacks (D14).
+        if self.untracked || self.is_view() {
+            return Err(Error::Unsupported("exporting a view or a heap-placed Metal resource".into()));
+        }
+        let first = match (&self.buffer, &self.texture) {
+            (Some(b), _) => Retained::as_ptr(b) as usize as u64,
+            (None, Some(t)) => Retained::as_ptr(t) as usize as u64,
+            _ => return Err(Error::Unsupported("exporting this Metal resource".into())),
+        };
+        let uv = self.uv.as_ref().map_or(0, |t| Retained::as_ptr(t) as usize as u64);
+        Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [first, uv], offset: 0, state: crate::NATIVE_STATE_COMMON })
     }
 
     fn view_of(&self) -> Option<(&Arc<dyn ResourceImpl>, &crate::view::ResolvedView)> {
