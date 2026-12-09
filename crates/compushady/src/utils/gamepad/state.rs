@@ -1,6 +1,7 @@
 //! Pads as plain state: buttons, axes and the events of a frame. Knows nothing of gilrs.
 
-/// A pad; it keeps its id when it is unplugged and comes back.
+/// A pad; it keeps its id when it is unplugged and comes back (Windows and Linux; on macOS a
+/// replugged pad gets a new id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct GamepadId(pub u32);

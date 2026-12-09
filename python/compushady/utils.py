@@ -684,8 +684,8 @@ class GamepadEventKind(object):
 class Gamepad(object):
     """A pad of a ``Gamepads``. "Pressed" and "released" mean during the last ``update``."""
 
-    def __init__(self, gamepads, id):
-        self._gamepads = gamepads
+    def __init__(self, handle, id):
+        self._handle = handle  # the native object, whose _frame counts the updates
         self.id = id
         self.name = ""
         self.vendor_id = self.product_id = None
@@ -700,11 +700,11 @@ class Gamepad(object):
         self.rumble_supported = bool(info.rumble)
 
     def _read(self):
-        if self._frame != self._gamepads._frame:
+        if self._frame != self._handle._frame:
             state = _GamepadState()
-            _check(_lib.compushady_utils_gamepad_state(self._gamepads._handle, self.id, ctypes.byref(state)))
+            _check(_lib.compushady_utils_gamepad_state(self._handle, self.id, ctypes.byref(state)))
             self._state = state
-            self._frame = self._gamepads._frame
+            self._frame = self._handle._frame
         return self._state
 
     @staticmethod
@@ -747,10 +747,11 @@ class Gamepad(object):
         ``seconds``, in steps of 0.05. Replaces the rumble in course; two zeros stop it.
         NotImplementedError if the pad or the platform (macOS) has no rumble."""
         milliseconds = min(max(0, int(seconds * 1000)), 0xFFFFFFFF)
-        _check(_lib.compushady_utils_gamepad_rumble(self._gamepads._handle, self.id, strong, weak, milliseconds))
+        _check(_lib.compushady_utils_gamepad_rumble(self._handle, self.id, strong, weak, milliseconds))
 
 
 class _GamepadsHandle(_Handle):
+    _frame = 0  # counts updates; a Gamepad sees it through the handle, so there is no cycle
     _free = _lib.compushady_utils_gamepads_destroy if HAS_UTILS_GAMEPAD else None
 
 
@@ -764,7 +765,6 @@ class Gamepads(object):
     def __init__(self):
         _need(HAS_UTILS_GAMEPAD, "gamepad")
         self._handle = _GamepadsHandle(_create(_lib.compushady_utils_gamepads_create))
-        self._frame = 0
         self._pads = {}
         self._connected = []
         self._events = None
@@ -779,14 +779,14 @@ class Gamepads(object):
             _check(_lib.compushady_utils_gamepad_info(self._handle, index, ctypes.byref(info)))
             pad = self._pads.get(info.id)
             if pad is None:
-                pad = self._pads[info.id] = Gamepad(self, info.id)
+                pad = self._pads[info.id] = Gamepad(self._handle, info.id)
             pad._set_info(info)
             self._connected.append(pad)
 
     def update(self):
         """Read what happened since the last update."""
         _check(_lib.compushady_utils_gamepads_update(self._handle))
-        self._frame += 1
+        self._handle._frame += 1
         self._events = None
         self._scan()
 
@@ -794,8 +794,16 @@ class Gamepads(object):
         return iter(self._connected)
 
     def get(self, id):
-        """A pad by id, even if it has been disconnected; None for an id never seen."""
-        return self._pads.get(id)
+        """A pad by id, even if it has been disconnected (or connected and gone again within
+        one update); None for an id never seen."""
+        pad = self._pads.get(id)
+        if pad is None and isinstance(id, int) and 0 <= id <= 0xFFFFFFFF:
+            try:
+                _check(_lib.compushady_utils_gamepad_state(self._handle, id, ctypes.byref(_GamepadState())))
+            except ValueError:  # the native library does not know the id
+                return None
+            pad = self._pads[id] = Gamepad(self._handle, id)
+        return pad
 
     @property
     def events(self):

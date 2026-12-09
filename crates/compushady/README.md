@@ -1579,7 +1579,7 @@ loop {
 ```
 
 `events()` lists what happened in the last update, connections included; a pad that comes back
-keeps its id. Rumble works on Windows and Linux. On Windows input arrives only while a window of
+keeps its id on Windows and Linux, not on macOS. Rumble works on Windows and Linux. On Windows input arrives only while a window of
 the process has focus. On Linux gilrs needs libudev (its headers to build), so the published
 Python wheels for Linux have no gamepads: build the library with
 `cargo build --release -p compushady-capi --features gamepad` to have them.

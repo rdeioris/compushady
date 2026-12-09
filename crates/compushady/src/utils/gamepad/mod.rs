@@ -3,8 +3,9 @@
 //! Call `Gamepads::update` once per frame, then read each pad's state or the frame's events.
 //!
 //! On Windows input arrives only while a window of the process has focus (pads are listed
-//! anyway): a console-only program may see no input. Pads show up a moment after
-//! `Gamepads::new`, as `GamepadEventKind::CONNECTED` events.
+//! anyway): a console-only program may see no input. Pads already plugged in are there at
+//! once on Linux; on Windows and macOS they show up a moment after `Gamepads::new`, as
+//! `GamepadEventKind::CONNECTED` events.
 
 mod state;
 
@@ -22,7 +23,8 @@ use std::time::Duration;
 /// thread: a second context would fight with the leftover thread over the motors.
 static PARKED: Mutex<Option<Gilrs>> = Mutex::new(None);
 
-/// The gamepads of this machine. Make one per program and use it from one thread.
+/// The gamepads of this machine. Keep one for the program's life, use it from one thread and
+/// call `update` every frame: changes queue up until then.
 pub struct Gamepads {
     /// None only while being dropped.
     gilrs: Option<Gilrs>,
@@ -160,7 +162,9 @@ impl Gamepads {
     }
 
     /// Run the pad's motors (0 to 1: `strong` is the low rumble, `weak` the buzz) for
-    /// `duration`, in steps of 50 ms. Replaces the rumble in course; two zeros stop it.
+    /// `duration`, in steps of 50 ms. Replaces the rumble in course; two zeros stop it. Call it
+    /// when the strength changes or the rumble is about to run out, not every frame: each call
+    /// makes a new effect in gilrs.
     pub fn rumble(&mut self, id: GamepadId, strong: f32, weak: f32, duration: Duration) -> Result<()> {
         let pad = self.pads.get(id).filter(|p| p.connected()).ok_or_else(|| Error::Value(format!("no connected gamepad {}", id.0)))?;
         if !pad.rumble_supported() {

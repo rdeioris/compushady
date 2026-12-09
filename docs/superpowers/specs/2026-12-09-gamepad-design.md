@@ -85,7 +85,7 @@ impl Gamepad {
 - `pressed` and `released` hold from one `update` to the next. A button that went down and up
   between two updates is both, and not down.
 - On disconnect every held button is released and every axis returns to 0. A pad that comes back
-  keeps its id.
+  keeps its id on Windows and Linux; gilrs's macOS backend gives it a new one.
 - `axis` is unfiltered: gilrs's own jitter and deadzone filters are off. Its
   d-pad-axis-to-button filter stays on. `stick` applies a round deadzone, rescaled so that
   movement starts from 0 at its edge, and never exceeds length 1.

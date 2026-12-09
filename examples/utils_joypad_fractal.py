@@ -114,6 +114,9 @@ class Pad(object):
             self.pads = Gamepads()
         except NotImplementedError:  # a compushady built without gamepads
             self.pads = None
+        except Exception as e:  # the backend failed: keyboard only
+            print("gamepads unavailable ({0}): keyboard only".format(e))
+            self.pads = None
         self.pad = None
         self.lx = self.ly = self.rx = self.ry = self.lt = self.rt = 0.0
         self.strength = 0.0
@@ -251,12 +254,15 @@ def main():
     app = App()
     explorer = Explorer(app, shader)
     if explorer.pad.pads is None:
-        print("this compushady has no gamepad support: keyboard only")
+        print("no gamepads: keyboard only")
     print(__doc__.split("\n\n")[-1])
     try:
         app.run(explorer.frame)
     finally:
-        explorer.pad.rumble(0)
+        try:
+            explorer.pad.rumble(0)
+        except Exception as e:  # do not hide the error that got us here
+            print("could not stop the rumble: {0}".format(e))
         time.sleep(0.1)  # the motors are driven by a thread, every 50 ms
 
 

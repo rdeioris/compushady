@@ -234,6 +234,29 @@ class UtilsTests(unittest.TestCase):
                 pad.stick("middle")
         self.assertIsNone(pads.get(1000))
 
+    @unittest.skipUnless(utils.HAS_UTILS_GAMEPAD, "built without gamepads")
+    def test_gamepads_freed_without_gc(self):  # no reference cycle: dropping it frees the native object
+        import gc
+        import weakref
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            pads = utils.Gamepads()
+            pad = None
+            for _ in range(25):
+                pads.update()
+                time.sleep(0.02)
+            for pad in pads:
+                pad.connected
+            alive = weakref.ref(pads._handle)
+            del pad
+            del pads
+            self.assertIsNone(alive())
+        finally:
+            if was_enabled:
+                gc.enable()
+
     def test_gamepad_state(self):
         class Fake(object):
             _frame = 1
