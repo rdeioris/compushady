@@ -22,6 +22,8 @@ pub struct Mp4Writer<W: Write + Seek> {
     sync: Vec<u32>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
+    /// Bytes avcC needs after the PPS list for the High profiles (empty for the others).
+    avcc_ext: Vec<u8>,
 }
 
 fn io_err(label: &str, e: std::io::Error) -> Error {
@@ -55,7 +57,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         head.extend(b"mdat");
         head.extend(0u64.to_be_bytes());
         out.write_all(&head).map_err(|e| io_err(&label, e))?;
-        Ok(Self { out: Some(out), label, width: desc.width, height: desc.height, fps: desc.fps, mdat: base + 32, pos: base + 48, sizes: Vec::new(), offsets: Vec::new(), sync: Vec::new(), sps: None, pps: None })
+        Ok(Self { out: Some(out), label, width: desc.width, height: desc.height, fps: desc.fps, mdat: base + 32, pos: base + 48, sizes: Vec::new(), offsets: Vec::new(), sync: Vec::new(), sps: None, pps: None, avcc_ext: Vec::new() })
     }
 
     /// Frames written so far.
@@ -102,10 +104,15 @@ impl<W: Write + Seek> Mp4Writer<W> {
             return Err(Error::Value("access unit without a slice".into()));
         }
         let size = u32::try_from(sample.len()).map_err(|_| Error::Value("frame larger than 4 GB".into()))?;
+        let avcc_ext = match (&self.sps, sps) {
+            (None, Some(s)) => Some(avcc_ext(s)?),
+            _ => None,
+        };
         out.write_all(&sample).map_err(|e| io_err(&self.label, e))?;
         if self.sps.is_none() {
             self.sps = sps.map(<[u8]>::to_vec);
             self.pps = pps.map(<[u8]>::to_vec);
+            self.avcc_ext = avcc_ext.unwrap_or_default();
         }
         self.offsets.push(self.pos);
         self.sizes.push(size);
@@ -146,7 +153,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         let hdlr = full(b"hdlr", 0, 0, cat(&[&[0; 4], b"vide", &[0; 12], b"VideoHandler\0"]));
         let vmhd = full(b"vmhd", 0, 1, vec![0; 8]);
         let dinf = bx(b"dinf", full(b"dref", 0, 0, cat(&[&u32s(&[1]), &full(b"url ", 0, 1, Vec::new())])));
-        let avcc = bx(b"avcC", cat(&[&[1, sps[1], sps[2], sps[3], 0xff, 0xe1], &(sps.len() as u16).to_be_bytes(), sps, &[1], &(pps.len() as u16).to_be_bytes(), pps]));
+        let avcc = bx(b"avcC", cat(&[&[1, sps[1], sps[2], sps[3], 0xff, 0xe1], &(sps.len() as u16).to_be_bytes(), sps, &[1], &(pps.len() as u16).to_be_bytes(), pps, &self.avcc_ext]));
         let avc1 = bx(b"avc1", cat(&[&[0; 6], &[0, 1], &[0; 16], &(self.width as u16).to_be_bytes(), &(self.height as u16).to_be_bytes(), &u32s(&[0x0048_0000, 0x0048_0000, 0]), &[0, 1], &[0; 32], &[0, 0x18, 0xff, 0xff], &avcc]));
         let stsd = full(b"stsd", 0, 0, cat(&[&u32s(&[1]), &avc1]));
         let stts = full(b"stts", 0, 0, u32s(&[1, n, 1]));
@@ -172,6 +179,79 @@ impl<W: Write + Seek> Drop for Mp4Writer<W> {
         if self.out.is_some() {
             let _ = self.finish_inner();
         }
+    }
+}
+
+/// The fields ISO/IEC 14496-15 appends to avcC when `profile_idc` is a High profile:
+/// `chroma_format_idc`, `bit_depth_luma_minus8` and `bit_depth_chroma_minus8` (each under
+/// reserved 1 bits) and no SPS extensions. Read from the SPS; empty for the other profiles.
+fn avcc_ext(sps: &[u8]) -> Result<Vec<u8>> {
+    if !matches!(sps[1], 100 | 110 | 122 | 244) {
+        return Ok(Vec::new());
+    }
+    let bad = || Error::Value("malformed SPS".into());
+    // After the NAL header, profile, constraint flags and level.
+    let rbsp = rbsp(&sps[4..]);
+    let mut bits = Bits { data: &rbsp, pos: 0 };
+    let id = bits.ue().ok_or_else(bad)?;
+    let chroma = bits.ue().ok_or_else(bad)?;
+    if id > 31 || chroma > 3 {
+        return Err(bad());
+    }
+    if chroma == 3 {
+        bits.bit().ok_or_else(bad)?; // separate_colour_plane_flag
+    }
+    let luma_depth = bits.ue().ok_or_else(bad)?;
+    let chroma_depth = bits.ue().ok_or_else(bad)?;
+    if luma_depth > 6 || chroma_depth > 6 {
+        return Err(bad());
+    }
+    Ok(vec![0xfc | chroma as u8, 0xf8 | luma_depth as u8, 0xf8 | chroma_depth as u8, 0])
+}
+
+/// `data` without the emulation-prevention bytes (the 3 in 00 00 03).
+fn rbsp(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0;
+    for &b in data {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+/// A big-endian bit reader; `None` past the end.
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.pos / 8)?;
+        let bit = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(bit as u32)
+    }
+
+    /// Exp-Golomb ue(v), up to 32 bits.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        let mut value = 0u64;
+        for _ in 0..zeros {
+            value = value << 1 | self.bit()? as u64;
+        }
+        u32::try_from((1u64 << zeros) - 1 + value).ok()
     }
 }
 
@@ -288,6 +368,67 @@ mod tests {
         assert!(matches!(Mp4Writer::new(Cursor::new(Vec::new()), &bad), Err(Error::Value(_))));
         let empty = Mp4Writer::new(Cursor::new(Vec::new()), &desc()).unwrap();
         assert!(matches!(empty.finish(), Err(Error::Value(_))));
+    }
+
+    /// avcC of a one-frame file with this SPS, after its 8-byte header.
+    fn avcc_of(sps: &[u8]) -> Vec<u8> {
+        let mut mp4 = Mp4Writer::new(Cursor::new(Vec::new()), &desc()).unwrap();
+        mp4.write_frame(&au(&[sps, PPS, IDR])).unwrap();
+        let file = mp4.finish().unwrap().into_inner();
+        let (s, e) = find(&file, &[b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1", b"avcC"]);
+        file[s..e].to_vec()
+    }
+
+    fn short_avcc(sps: &[u8]) -> Vec<u8> {
+        cat(&[&[1, sps[1], sps[2], sps[3], 0xff, 0xe1, 0, sps.len() as u8], sps, &[1, 0, 4], PPS])
+    }
+
+    #[test]
+    fn high_profiles_carry_chroma_and_bit_depths() {
+        // High: sps_id 0, 4:2:0, 8-bit.
+        assert_eq!(avcc_of(SPS), cat(&[&short_avcc(SPS), &[0xfd, 0xf8, 0xf8, 0]]));
+        // High 4:2:2: sps_id 0 (1), chroma 2 (011), luma +2 (011), chroma +2 (011).
+        let hi422 = [0x67, 0x7a, 0x00, 0x1f, 0b1011_0110, 0b1100_1000];
+        assert_eq!(avcc_of(&hi422), cat(&[&short_avcc(&hi422), &[0xfe, 0xfa, 0xfa, 0]]));
+        // High 4:4:4: sps_id 1 (010), chroma 3 (00100), separate planes (1), luma +4 (00101),
+        // chroma +1 (010).
+        let hi444 = [0x67, 0xf4, 0x00, 0x28, 0b0100_0100, 0b1001_0101, 0b0100_0000];
+        assert_eq!(avcc_of(&hi444), cat(&[&short_avcc(&hi444), &[0xff, 0xfc, 0xf9, 0]]));
+        // High 10 is a High profile too.
+        assert_eq!(avcc_ext(&[0x67, 0x6e, 0x00, 0x1f, 0b1011_0110, 0b1100_1000]).unwrap(), vec![0xfe, 0xfa, 0xfa, 0]);
+    }
+
+    #[test]
+    fn other_profiles_keep_the_short_avcc() {
+        for profile in [66, 77, 88] {
+            let sps = [0x67, profile, 0x00, 0x1e, 0xff];
+            assert_eq!(avcc_of(&sps), short_avcc(&sps), "profile {profile}");
+        }
+    }
+
+    #[test]
+    fn emulation_prevention_bytes_are_dropped() {
+        assert_eq!(rbsp(&[0, 0, 3, 1, 0, 0, 3, 0, 0, 3]), vec![0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(rbsp(&[0, 3, 0, 0, 0, 3]), vec![0, 3, 0, 0, 0]);
+        let mut bits = Bits { data: &[0b0001_0000, 0b1100_0000], pos: 0 };
+        assert_eq!((bits.ue(), bits.ue(), bits.ue()), (Some(7), Some(2), None));
+    }
+
+    #[test]
+    fn malformed_high_sps_is_refused() {
+        let bad: [&[u8]; 6] = [
+            &[0x67, 0x64, 0x00, 0x1f],             // no fields
+            &[0x67, 0x64, 0x00, 0x1f, 0b1010_0000], // runs out in bit_depth_luma_minus8
+            &[0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 0, 0x80], // ue longer than 32 bits
+            &[0x67, 0x64, 0x00, 0x1f, 0b0000_0100, 0b0010_0000], // sps_id 32
+            &[0x67, 0x64, 0x00, 0x1f, 0b1001_0110, 0b0000_0000], // chroma_format_idc 4
+            &[0x67, 0x64, 0x00, 0x1f, 0b1010_0001, 0b0001_0000], // bit_depth_luma_minus8 7
+        ];
+        for sps in bad {
+            let mut mp4 = Mp4Writer::new(Cursor::new(Vec::new()), &desc()).unwrap();
+            assert!(matches!(mp4.write_frame(&au(&[sps, PPS, IDR])), Err(Error::Value(_))), "{sps:x?}");
+            assert_eq!(mp4.frames(), 0);
+        }
     }
 
     /// Fails every write that would grow the data past `ok` bytes.
