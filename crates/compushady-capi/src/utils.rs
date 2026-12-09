@@ -3,8 +3,6 @@
 use super::*;
 use cs::utils::image::{self as img, Encoding, ImageDesc, Sample, TiffCompression};
 use cs::utils::video::Mp4Writer;
-use std::ffi::CString;
-use std::sync::OnceLock;
 
 #[repr(C)]
 pub struct CompushadyImageDesc {
@@ -173,29 +171,12 @@ pub unsafe extern "C" fn compushady_utils_mp4_destroy(writer_: *mut CompushadyMp
     unsafe { free(writer_) }
 }
 
-fn key_names() -> &'static [(u32, CString)] {
-    static NAMES: OnceLock<Vec<(u32, CString)>> = OnceLock::new();
-    NAMES.get_or_init(|| cs::utils::window::Key::ALL.iter().map(|k| (k.0, CString::new(k.name().unwrap()).unwrap())).collect())
-}
-
-/// The `index`-th named key: its name (static) and `*value`; NULL past the last one.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn compushady_utils_key_name(index: u32, value: *mut u32) -> *const c_char {
-    match key_names().get(index as usize) {
-        Some((v, name)) => {
-            if let Some(out) = unsafe { value.as_mut() } {
-                *out = *v;
-            }
-            name.as_ptr()
-        }
-        None => ptr::null(),
-    }
-}
-
 #[cfg(not(target_os = "android"))]
 mod window_api {
     use super::*;
     use cs::utils::window::{App, CursorGrab, Event, InputState, Touch, Window, WindowDesc, WindowId};
+    use std::ffi::CString;
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     pub struct CompushadyApp {
@@ -228,6 +209,25 @@ mod window_api {
         unsafe { dst.as_mut() }.map(|d| *d = v).ok_or_else(|| value_error("NULL output pointer".into()))
     }
 
+    fn key_names() -> &'static [(u32, CString)] {
+        static NAMES: OnceLock<Vec<(u32, CString)>> = OnceLock::new();
+        NAMES.get_or_init(|| cs::utils::window::Key::ALL.iter().map(|k| (k.0, CString::new(k.name().unwrap()).unwrap())).collect())
+    }
+
+    /// The `index`-th named key: its name (static) and `*value`; NULL past the last one.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_key_name(index: u32, value: *mut u32) -> *const c_char {
+        match key_names().get(index as usize) {
+            Some((v, name)) => {
+                if let Some(out) = unsafe { value.as_mut() } {
+                    *out = *v;
+                }
+                name.as_ptr()
+            }
+            None => ptr::null(),
+        }
+    }
+
     /// The event loop: one per process. Every `compushady_utils_app_*` and `compushady_utils_window_*`
     /// call, `compushady_utils_app_destroy` included, must be made on the thread that created the app.
     #[unsafe(no_mangle)]
@@ -250,6 +250,9 @@ mod window_api {
     pub unsafe extern "C" fn compushady_utils_app_create_window(app: *mut CompushadyApp, device: *const CompushadyDevice, desc: *const CompushadyWindowDesc, id: *mut u64) -> i32 {
         guard(|| {
             let (a, d) = unsafe { (obj_mut(app)?, obj(device)?) };
+            if id.is_null() {
+                return Err(value_error("NULL output pointer".into()));
+            }
             let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL window desc".into()))?;
             let title = if c.title.is_null() { "compushady".to_string() } else { unsafe { str_arg(c.title)? }.to_string() };
             let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0 };
@@ -471,8 +474,10 @@ mod tests {
         std::fs::remove_file(path.to_str().unwrap()).unwrap();
     }
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn key_names() {
+        use super::window_api::compushady_utils_key_name;
         let mut value = 0u32;
         let first = unsafe { compushady_utils_key_name(0, &mut value) };
         assert_eq!((unsafe { CStr::from_ptr(first) }.to_str().unwrap(), value), ("A", 4));

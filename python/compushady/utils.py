@@ -221,7 +221,7 @@ def _load_keys():
         index += 1
 
 
-if HAS_UTILS_IMAGE:
+if HAS_UTILS_WINDOW:
     _load_keys()
 
 
@@ -428,8 +428,8 @@ class App(object):
         return self._step(_lib.compushady_utils_app_poll)
 
     def wait(self, timeout=None):
-        """As poll, but sleeps until an event arrives or ``timeout`` seconds pass."""
-        return self._step(_lib.compushady_utils_app_wait, -1 if timeout is None else int(timeout * 1000))
+        """As poll, but sleeps until an event arrives or ``timeout`` seconds pass (None: no limit; negative: 0)."""
+        return self._step(_lib.compushady_utils_app_wait, -1 if timeout is None else max(0, int(timeout * 1000)))
 
     def exit(self):
         _check(_lib.compushady_utils_app_exit(self._handle))

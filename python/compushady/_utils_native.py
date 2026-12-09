@@ -82,9 +82,9 @@ if HAS_UTILS_IMAGE:
     _sig("compushady_utils_mp4_frames", [_vp, ctypes.POINTER(_u64)])
     _sig("compushady_utils_mp4_finish", [_vp])
     _sig("compushady_utils_mp4_destroy", [_vp], None)
-    _sig("compushady_utils_key_name", [_u32, ctypes.POINTER(_u32)], ctypes.c_char_p)
 
 if HAS_UTILS_WINDOW:
+    _sig("compushady_utils_key_name", [_u32, ctypes.POINTER(_u32)], ctypes.c_char_p)
     _sig("compushady_utils_app_create", [_out])
     _sig("compushady_utils_app_destroy", [_vp], None)
     _sig("compushady_utils_app_create_window", [_vp, _vp, ctypes.POINTER(_WindowDesc), ctypes.POINTER(_u64)])

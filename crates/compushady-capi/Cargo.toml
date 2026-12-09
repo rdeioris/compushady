@@ -15,4 +15,11 @@ name = "compushady_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "kms", "naga", "dxc", "spirv-cross", "utils"] }
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "kms", "naga", "dxc", "spirv-cross"] }
+
+# Windows need winit; its Android glue wants an android_main the C library cannot provide, so Android gets image and video only.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+compushady = { workspace = true, features = ["utils"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+compushady = { workspace = true, features = ["utils-image", "utils-video"] }
