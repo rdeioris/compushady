@@ -66,27 +66,19 @@ pub struct Event {
 const _: () = assert!(std::mem::size_of::<Event>() == 32);
 
 impl Event {
-    // used by Task 7 (App)
-    #[allow(dead_code)]
-pub(crate) fn new(kind: EventKind, window: WindowId) -> Self {
+    pub(crate) fn new(kind: EventKind, window: WindowId) -> Self {
         Self { kind, window, ..Default::default() }
     }
-    // used by Task 7 (App)
-    #[allow(dead_code)]
-pub(crate) fn flags(mut self, flags: u32) -> Self {
+    pub(crate) fn flags(mut self, flags: u32) -> Self {
         self.flags = flags;
         self
     }
-    // used by Task 7 (App)
-    #[allow(dead_code)]
-pub(crate) fn code(mut self, code: u32, extra: u32) -> Self {
+    pub(crate) fn code(mut self, code: u32, extra: u32) -> Self {
         self.code = code;
         self.extra = extra;
         self
     }
-    // used by Task 7 (App)
-    #[allow(dead_code)]
-pub(crate) fn at(mut self, x: f32, y: f32) -> Self {
+    pub(crate) fn at(mut self, x: f32, y: f32) -> Self {
         self.x = x;
         self.y = y;
         self

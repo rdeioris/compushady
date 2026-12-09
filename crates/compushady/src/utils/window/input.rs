@@ -45,8 +45,6 @@ fn bit(set: &[u64; 4], k: u32) -> bool {
     k < 256 && set[(k / 64) as usize] >> (k % 64) & 1 != 0
 }
 
-// used by Task 7 (App)
-#[allow(dead_code)]
 fn set(set: &mut [u64; 4], k: u32, on: bool) {
     if k < 256 {
         let m = 1u64 << (k % 64);
@@ -120,9 +118,7 @@ impl Input {
     }
 
     /// Start a new frame: forget this frame's edges, motion and text, and touches that ended.
-    // used by Task 7 (App)
-    #[allow(dead_code)]
-pub(crate) fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self) {
         self.pressed = [0; 4];
         self.released = [0; 4];
         self.buttons_pressed = 0;
@@ -133,9 +129,7 @@ pub(crate) fn begin_frame(&mut self) {
         self.touches.retain(|t| t.phase != TouchPhase::ENDED && t.phase != TouchPhase::CANCELLED);
     }
 
-    // used by Task 7 (App)
-    #[allow(dead_code)]
-pub(crate) fn apply(&mut self, e: &Event) {
+    pub(crate) fn apply(&mut self, e: &Event) {
         match e.kind {
             EventKind::KEY if e.code != Key::UNKNOWN.0 => {
                 if e.pressed() {

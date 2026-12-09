@@ -1,1 +1,470 @@
-//! The event loop: Task 7.
+//! The event loop (winit), windows and their swapchains.
+
+use super::event::{Event, EventKind, TouchPhase, WindowId};
+use super::input::Input;
+use super::keys::{self, Key};
+use crate::{Device, Error, Format, Result, Swapchain, SwapchainDesc, Texture};
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder};
+use winit::keyboard::PhysicalKey;
+use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+
+/// Options of a window and its swapchain.
+#[derive(Debug, Clone)]
+pub struct WindowDesc {
+    pub title: String,
+    /// Physical pixels.
+    pub width: u32,
+    pub height: u32,
+    pub resizable: bool,
+    pub visible: bool,
+    pub format: Format,
+    pub num_buffers: u32,
+    /// Close the window when the user asks (title bar, Alt+F4). When false, CLOSE_REQUESTED
+    /// is still reported and the caller decides.
+    pub close_on_request: bool,
+}
+
+impl Default for WindowDesc {
+    fn default() -> Self {
+        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, num_buffers: 3, close_on_request: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorGrab {
+    None,
+    /// The cursor cannot leave the window.
+    Confined,
+    /// The cursor does not move (use `Input::mouse_delta`).
+    Locked,
+}
+
+/// A window, its swapchain and its input.
+pub struct Window {
+    // Declared before `window`: the swapchain is dropped before the native window.
+    swapchain: Option<Swapchain>,
+    window: winit::window::Window,
+    id: WindowId,
+    device: Device,
+    desc: WindowDesc,
+    size: (u32, u32),
+    scale: f64,
+    open: bool,
+    input: Input,
+}
+
+fn handle_err(e: HandleError) -> Error {
+    Error::Backend(format!("window handle: {e}"))
+}
+
+impl Window {
+    fn new(id: WindowId, window: winit::window::Window, device: Device, desc: WindowDesc) -> Result<Window> {
+        let s = window.inner_size();
+        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default() };
+        w.rebuild_swapchain()?;
+        Ok(w)
+    }
+
+    fn rebuild_swapchain(&mut self) -> Result<()> {
+        self.swapchain = None;
+        let display = self.window.display_handle().map_err(handle_err)?.as_raw();
+        let handle = self.window.window_handle().map_err(handle_err)?.as_raw();
+        let desc = SwapchainDesc { format: self.desc.format, num_buffers: self.desc.num_buffers, width: self.size.0, height: self.size.1 };
+        // SAFETY: the swapchain is dropped before the native window: it is declared first, and
+        // `suspended` drops it while the native window still exists.
+        self.swapchain = Some(unsafe { self.device.create_swapchain(display, handle, desc)? });
+        Ok(())
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.id
+    }
+    /// Physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    pub fn scale_factor(&self) -> f64 {
+        self.scale
+    }
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    /// The window and its swapchain go away at the next poll/wait/frame.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+    pub fn set_title(&self, title: &str) {
+        self.window.set_title(title);
+    }
+    /// Borderless fullscreen on the window's monitor.
+    pub fn set_fullscreen(&self, on: bool) {
+        self.window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
+    }
+    pub fn set_cursor_visible(&self, on: bool) {
+        self.window.set_cursor_visible(on);
+    }
+    /// Locked falls back to Confined where the platform cannot lock, and vice versa.
+    pub fn set_cursor_grab(&self, grab: CursorGrab) -> Result<()> {
+        use winit::window::CursorGrabMode as M;
+        let (first, second) = match grab {
+            CursorGrab::None => (M::None, M::None),
+            CursorGrab::Confined => (M::Confined, M::Locked),
+            CursorGrab::Locked => (M::Locked, M::Confined),
+        };
+        self.window.set_cursor_grab(first).or_else(|_| self.window.set_cursor_grab(second)).map_err(|e| Error::Unsupported(format!("cursor grab: {e}")))
+    }
+    pub fn input(&self) -> &Input {
+        &self.input
+    }
+    /// `None` while an Android app is suspended.
+    pub fn swapchain(&self) -> Option<&Swapchain> {
+        self.swapchain.as_ref()
+    }
+    /// Present `texture` at `(x, y)`; does nothing while minimised, suspended or closed.
+    pub fn present(&self, texture: &Texture, x: u32, y: u32) -> Result<()> {
+        match &self.swapchain {
+            Some(s) if self.open && self.size.0 > 0 && self.size.1 > 0 => s.present(texture, x, y),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl HasWindowHandle for Window {
+    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+        self.window.window_handle()
+    }
+}
+
+impl HasDisplayHandle for Window {
+    fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+        self.window.display_handle()
+    }
+}
+
+/// Everything the event loop callbacks touch.
+pub(super) struct State {
+    pub(super) windows: Vec<Window>,
+    pub(super) events: Vec<Event>,
+    pending: Vec<(WindowId, Device, WindowDesc)>,
+    pub(super) failed: Vec<(WindowId, Error)>,
+    next_id: u64,
+    pub(super) exit: bool,
+    created_any: bool,
+    focused: Option<WindowId>,
+    suspended: bool,
+    /// Set while `run`'s frame closure runs (Task 8): windows are created at once.
+    pub(super) active: Option<*const ActiveEventLoop>,
+    wait: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        // Suspended until the first `resumed`: winit wants windows created from there on.
+        Self { windows: Vec::new(), events: Vec::new(), pending: Vec::new(), failed: Vec::new(), next_id: 0, exit: false, created_any: false, focused: None, suspended: true, active: None, wait: false }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.events.clear();
+        self.windows.retain(|w| w.open);
+        for w in &mut self.windows {
+            w.input.begin_frame();
+        }
+    }
+
+    /// False once exit() was called, or once windows were created and none is open.
+    pub(super) fn running(&self) -> bool {
+        !self.exit && (!self.created_any || self.windows.iter().any(|w| w.open))
+    }
+
+    fn emit(&mut self, e: Event) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == e.window) {
+            w.input.apply(&e);
+        }
+        self.events.push(e);
+    }
+
+    pub(super) fn create_pending(&mut self, el: &ActiveEventLoop) {
+        if self.suspended {
+            return;
+        }
+        for (id, device, desc) in std::mem::take(&mut self.pending) {
+            let attrs = winit::window::Window::default_attributes()
+                .with_title(desc.title.clone())
+                .with_inner_size(PhysicalSize::new(desc.width, desc.height))
+                .with_resizable(desc.resizable)
+                .with_visible(desc.visible);
+            let window = el.create_window(attrs).map_err(|e| Error::Backend(format!("window: {e}"))).and_then(|w| Window::new(id, w, device, desc));
+            match window {
+                Ok(w) => {
+                    self.windows.push(w);
+                    self.created_any = true;
+                }
+                Err(e) => self.failed.push((id, e)),
+            }
+        }
+    }
+
+    pub(super) fn take_failure(&mut self, id: WindowId) -> Result<()> {
+        match self.failed.iter().position(|f| f.0 == id) {
+            Some(i) => Err(self.failed.remove(i).1),
+            None => Ok(()),
+        }
+    }
+}
+
+fn scancode(key: &PhysicalKey) -> u32 {
+    #[cfg(not(target_os = "android"))]
+    {
+        use winit::platform::scancode::PhysicalKeyExtScancode;
+        key.to_scancode().unwrap_or(0)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = key;
+        0
+    }
+}
+
+impl ApplicationHandler for State {
+    fn new_events(&mut self, el: &ActiveEventLoop, _cause: StartCause) {
+        el.set_control_flow(if self.wait { ControlFlow::Wait } else { ControlFlow::Poll });
+    }
+
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        let was_suspended = self.suspended;
+        self.suspended = false;
+        for w in self.windows.iter_mut().filter(|w| w.open && w.swapchain.is_none()) {
+            if let Err(e) = w.rebuild_swapchain() {
+                self.failed.push((w.id, e));
+            }
+        }
+        self.create_pending(el);
+        if was_suspended {
+            self.emit(Event::new(EventKind::RESUMED, WindowId(0)));
+        }
+    }
+
+    fn suspended(&mut self, _el: &ActiveEventLoop) {
+        self.suspended = true;
+        for w in &mut self.windows {
+            w.swapchain = None;
+        }
+        self.emit(Event::new(EventKind::SUSPENDED, WindowId(0)));
+    }
+
+    fn window_event(&mut self, _el: &ActiveEventLoop, wid: winit::window::WindowId, event: WindowEvent) {
+        let Some(i) = self.windows.iter().position(|w| w.window.id() == wid) else { return };
+        let id = self.windows[i].id;
+        let ev = |kind| Event::new(kind, id);
+        match event {
+            WindowEvent::Resized(s) => {
+                self.windows[i].size = (s.width, s.height);
+                self.emit(ev(EventKind::RESIZED).at(s.width as f32, s.height as f32));
+            }
+            WindowEvent::CloseRequested => {
+                self.emit(ev(EventKind::CLOSE_REQUESTED));
+                if self.windows[i].desc.close_on_request {
+                    self.windows[i].open = false;
+                }
+            }
+            WindowEvent::Focused(gained) => {
+                if gained {
+                    self.focused = Some(id);
+                } else if self.focused == Some(id) {
+                    self.focused = None;
+                }
+                self.emit(ev(EventKind::FOCUSED).flags(gained as u32));
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let key = match event.physical_key {
+                    PhysicalKey::Code(c) => keys::from_winit(c),
+                    PhysicalKey::Unidentified(_) => Key::UNKNOWN,
+                };
+                let pressed = event.state == ElementState::Pressed;
+                self.emit(ev(EventKind::KEY).flags(pressed as u32 | (event.repeat as u32) << 1).code(key.0, scancode(&event.physical_key)));
+                if pressed {
+                    if let Some(text) = &event.text {
+                        for ch in text.chars().filter(|c| !c.is_control()) {
+                            self.emit(ev(EventKind::TEXT).code(ch as u32, 0));
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => self.emit(ev(EventKind::MOUSE_MOVE).at(position.x as f32, position.y as f32)),
+            WindowEvent::CursorLeft { .. } => self.emit(ev(EventKind::MOUSE_LEFT)),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = self.windows[i].input.mouse_position().unwrap_or((0.0, 0.0));
+                self.emit(ev(EventKind::MOUSE_BUTTON).flags((state == ElementState::Pressed) as u32).code(keys::button_from_winit(button).0, 0).at(x, y));
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 20.0, y * 20.0),
+                    MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
+                };
+                self.emit(ev(EventKind::WHEEL).at(x, y));
+            }
+            WindowEvent::Touch(t) => {
+                use winit::event::TouchPhase as P;
+                let phase = match t.phase {
+                    P::Started => TouchPhase::STARTED,
+                    P::Moved => TouchPhase::MOVED,
+                    P::Ended => TouchPhase::ENDED,
+                    P::Cancelled => TouchPhase::CANCELLED,
+                };
+                self.emit(ev(EventKind::TOUCH).code(t.id as u32, phase.0).at(t.location.x as f32, t.location.y as f32));
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.windows[i].scale = scale_factor;
+                self.emit(ev(EventKind::SCALE_FACTOR).at(scale_factor as f32, 0.0));
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
+        if let (DeviceEvent::MouseMotion { delta }, Some(id)) = (event, self.focused) {
+            self.emit(Event::new(EventKind::MOUSE_DELTA, id).at(delta.0 as f32, delta.1 as f32));
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.create_pending(el);
+    }
+}
+
+/// The event loop and every window. One per process (a winit rule); `!Send`.
+pub struct App {
+    event_loop: Option<EventLoop<()>>,
+    pub(super) state: State,
+}
+
+impl App {
+    /// Desktop (Windows, macOS, Linux X11/Wayland). On macOS only on the main thread.
+    #[cfg(not(target_os = "android"))]
+    pub fn new() -> Result<App> {
+        #[cfg(target_os = "macos")]
+        if objc2::MainThreadMarker::new().is_none() {
+            return Err(Error::Unsupported("on macOS the App must be created on the main thread".into()));
+        }
+        let mut builder = EventLoop::builder();
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        }
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_any_thread(true);
+        }
+        Self::build(&mut builder)
+    }
+
+    pub(super) fn build(builder: &mut EventLoopBuilder<()>) -> Result<App> {
+        let event_loop = builder.build().map_err(|e| match e {
+            winit::error::EventLoopError::RecreationAttempt => Error::Unsupported("only one App per process (winit allows one event loop)".into()),
+            e => Error::Backend(format!("event loop: {e}")),
+        })?;
+        Ok(App { event_loop: Some(event_loop), state: State::new() })
+    }
+
+    /// Create a window and its swapchain on `device`. With poll/wait it returns once the
+    /// window exists; inside `run`'s frame it is created at once (on Android, at the next
+    /// resume when suspended).
+    pub fn create_window(&mut self, device: &Device, desc: &WindowDesc) -> Result<WindowId> {
+        if desc.width == 0 || desc.height == 0 || desc.num_buffers == 0 {
+            return Err(Error::Value("window width, height and num_buffers must be non zero".into()));
+        }
+        self.state.next_id += 1;
+        let id = WindowId(self.state.next_id);
+        self.state.pending.push((id, device.clone(), desc.clone()));
+        if let Some(el) = self.state.active {
+            // SAFETY: `active` is set only while `about_to_wait` borrows the ActiveEventLoop.
+            self.state.create_pending(unsafe { &*el });
+            self.state.take_failure(id)?;
+            return Ok(id);
+        }
+        self.pump_until_created(id)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn pump_until_created(&mut self, id: WindowId) -> Result<WindowId> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.pump(Some(Duration::from_millis(1)))?;
+            self.state.take_failure(id)?;
+            if self.state.windows.iter().any(|w| w.id == id) {
+                return Ok(id);
+            }
+            if Instant::now() > deadline {
+                self.state.pending.retain(|p| p.0 != id);
+                return Err(Error::Backend("the window system did not create the window within 10 s".into()));
+            }
+        }
+    }
+
+    /// On Android the window is created when `run` resumes.
+    #[cfg(target_os = "android")]
+    fn pump_until_created(&mut self, id: WindowId) -> Result<WindowId> {
+        Ok(id)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn pump(&mut self, timeout: Option<Duration>) -> Result<()> {
+        use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+        let event_loop = self.event_loop.as_mut().ok_or_else(|| Error::Value("the App is running (run)".into()))?;
+        if let PumpStatus::Exit(_) = event_loop.pump_app_events(timeout, &mut self.state) {
+            self.state.exit = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn step(&mut self, timeout: Option<Duration>, wait: bool) -> Result<bool> {
+        self.state.begin_frame();
+        self.state.wait = wait;
+        let pumped = self.pump(timeout);
+        self.state.wait = false;
+        pumped?;
+        if let Some((_, e)) = self.state.failed.pop() {
+            return Err(e);
+        }
+        Ok(self.state.running())
+    }
+
+    /// Desktop. Start a frame: forget the previous frame's events and edges, then handle
+    /// everything pending without blocking. False once the App is done (see `exit`).
+    #[cfg(not(target_os = "android"))]
+    pub fn poll(&mut self) -> Result<bool> {
+        self.step(Some(Duration::ZERO), false)
+    }
+
+    /// As `poll`, but sleeps until an event arrives or `timeout` passes.
+    #[cfg(not(target_os = "android"))]
+    pub fn wait(&mut self, timeout: Option<Duration>) -> Result<bool> {
+        self.step(timeout, true)
+    }
+
+    /// Every event of the current frame, every window, in arrival order.
+    pub fn events(&self) -> &[Event] {
+        &self.state.events
+    }
+    /// End the loop: the next poll/wait returns false, `run` returns.
+    pub fn exit(&mut self) {
+        self.state.exit = true;
+    }
+    pub fn window(&self, id: WindowId) -> Option<&Window> {
+        self.state.windows.iter().find(|w| w.id == id)
+    }
+    pub fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {
+        self.state.windows.iter_mut().find(|w| w.id == id)
+    }
+    /// Open windows, in creation order.
+    pub fn windows(&self) -> impl Iterator<Item = &Window> {
+        self.state.windows.iter().filter(|w| w.open)
+    }
+}

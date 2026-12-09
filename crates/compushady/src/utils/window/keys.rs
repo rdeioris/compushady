@@ -24,8 +24,6 @@ macro_rules! keys {
             }
         }
 
-        // used by Task 7 (App)
-        #[allow(dead_code)]
         pub(crate) fn from_winit(code: winit::keyboard::KeyCode) -> Key {
             use winit::keyboard::KeyCode as K;
             match code {
@@ -86,8 +84,6 @@ impl MouseButton {
     }
 }
 
-// used by Task 7 (App)
-#[allow(dead_code)]
 pub(crate) fn button_from_winit(b: winit::event::MouseButton) -> MouseButton {
     use winit::event::MouseButton as B;
     match b {

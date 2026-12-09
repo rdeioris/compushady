@@ -95,3 +95,7 @@ required-features = ["utils-image"]
 [[test]]
 name = "utils_video"
 required-features = ["utils-video"]
+
+[[example]]
+name = "utils_windows"
+required-features = ["utils-window"]
