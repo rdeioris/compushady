@@ -1,11 +1,12 @@
 //! Image and binary files from buffers and textures: PNG, JPEG, TIFF (any channel count).
 
-// Until the image writers and the GPU layer call it (Tasks 4 to 6).
-#[allow(dead_code)]
+mod jpeg;
+mod png;
 mod tiff;
 
 use crate::{Error, Result};
 use std::borrow::Cow;
+use std::io::Write;
 use std::path::Path;
 
 /// The type of one channel of one pixel.
@@ -62,8 +63,6 @@ impl ImageDesc {
         self.row_pitch.unwrap_or_else(|| self.packed_pitch())
     }
     /// Bytes `data` must hold: every row but the last at `pitch`, the last one packed.
-    // Until the image writers and the GPU layer call it (Tasks 4 to 6).
-    #[allow(dead_code)]
     pub(crate) fn validate(&self, data_len: usize) -> Result<()> {
         if self.width == 0 || self.height == 0 || self.channels == 0 {
             return Err(Error::Value(format!("image size {}x{} with {} channels: all must be non zero", self.width, self.height, self.channels)));
@@ -83,8 +82,6 @@ impl ImageDesc {
         Ok(())
     }
     /// `data` without row padding (call `validate` first).
-    // Until the image writers and the GPU layer call it (Tasks 4 to 6).
-    #[allow(dead_code)]
     pub(crate) fn packed<'a>(&self, data: &'a [u8]) -> Cow<'a, [u8]> {
         let (packed, pitch) = (self.packed_pitch() as usize, self.pitch() as usize);
         if pitch == packed {
@@ -125,6 +122,164 @@ impl Encoding {
             Some("jpg") | Some("jpeg") => Ok(Encoding::Jpeg { quality: 90 }),
             Some("tif") | Some("tiff") => Ok(Encoding::Tiff { compression: TiffCompression::Deflate }),
             _ => Err(Error::Value(format!("{}: unknown image extension (use .png, .jpg, .jpeg, .tif or .tiff, or pass an Encoding)", path.display()))),
+        }
+    }
+}
+
+/// Encode `data` (described by `desc`) into `out`.
+pub fn encode_image(mut out: impl Write, data: &[u8], desc: &ImageDesc, enc: Encoding) -> Result<()> {
+    encode_with(&mut out, data, desc, enc, false)
+}
+
+fn encode_with(out: &mut dyn Write, data: &[u8], desc: &ImageDesc, enc: Encoding, srgb: bool) -> Result<()> {
+    desc.validate(data.len())?;
+    let packed = desc.packed(data);
+    match enc {
+        Encoding::Png => png::encode(out, &packed, desc, srgb),
+        Encoding::Jpeg { quality } => jpeg::encode(out, &packed, desc, quality),
+        Encoding::Tiff { compression } => tiff::encode(out, &packed, desc, compression),
+    }
+}
+
+/// Save `data` to `path`; `enc` `None` picks the encoding from the extension.
+pub fn save_image(path: impl AsRef<Path>, data: &[u8], desc: &ImageDesc, enc: Option<Encoding>) -> Result<()> {
+    save_with(path.as_ref(), data, desc, enc, false)
+}
+
+/// Encodes in memory first, so a refused combination leaves no file behind. `srgb` marks PNGs.
+pub(crate) fn save_with(path: &Path, data: &[u8], desc: &ImageDesc, enc: Option<Encoding>, srgb: bool) -> Result<()> {
+    let enc = match enc {
+        Some(e) => e,
+        None => Encoding::from_path(path)?,
+    };
+    let mut bytes = Vec::new();
+    encode_with(&mut bytes, data, desc, enc, srgb)?;
+    std::fs::write(path, bytes).map_err(|e| super::io(path, e))
+}
+
+/// Decode a PNG, JPEG or TIFF (recognised by its first bytes) into tightly packed rows.
+pub fn decode_image(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        png::decode(data)
+    } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        jpeg::decode(data)
+    } else if data.starts_with(b"II") || data.starts_with(b"MM") {
+        tiff::decode(data)
+    } else {
+        Err(Error::Value("unknown image format (not PNG, JPEG or TIFF)".into()))
+    }
+}
+
+pub fn load_image(path: impl AsRef<Path>) -> Result<(ImageDesc, Vec<u8>)> {
+    let path = path.as_ref();
+    decode_image(&std::fs::read(path).map_err(|e| super::io(path, e))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gradient(desc: &ImageDesc) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in 0..desc.height {
+            for x in 0..desc.width {
+                for c in 0..desc.channels {
+                    // stays below 256 for the sizes used here: no wrap-around edge for JPEG
+                    let v = (x * 3 + y * 4 + c * 40) as u16;
+                    match desc.sample {
+                        Sample::U8 => out.push(v as u8),
+                        Sample::U16 => out.extend_from_slice(&(v * 251).to_le_bytes()),
+                        _ => out.extend_from_slice(&(v as f32).to_le_bytes()),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("cs-utils-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn png_round_trips() {
+        for sample in [Sample::U8, Sample::U16] {
+            for channels in 1..=4 {
+                let desc = ImageDesc::new(9, 4, channels, sample);
+                let data = gradient(&desc);
+                let mut file = Vec::new();
+                encode_image(&mut file, &data, &desc, Encoding::Png).unwrap();
+                assert_eq!(decode_image(&file).unwrap(), (desc, data), "{channels} x {sample:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_round_trips_closely() {
+        for channels in [1, 3] {
+            let desc = ImageDesc::new(32, 16, channels, Sample::U8);
+            let data = gradient(&desc);
+            let mut file = Vec::new();
+            encode_image(&mut file, &data, &desc, Encoding::Jpeg { quality: 95 }).unwrap();
+            let (back, pixels) = decode_image(&file).unwrap();
+            assert_eq!(back, desc);
+            let err: u32 = pixels.iter().zip(&data).map(|(a, b)| a.abs_diff(*b) as u32).sum::<u32>() / data.len() as u32;
+            assert!(err < 8, "mean error {err} with {channels} channels");
+        }
+    }
+
+    #[test]
+    fn row_pitch_is_stripped() {
+        let mut desc = ImageDesc::new(3, 2, 1, Sample::U8);
+        desc.row_pitch = Some(8);
+        let data = [1, 2, 3, 0, 0, 0, 0, 0, 4, 5, 6];
+        let mut file = Vec::new();
+        encode_image(&mut file, &data, &desc, Encoding::Png).unwrap();
+        assert_eq!(decode_image(&file).unwrap().1, vec![1, 2, 3, 4, 5, 6]);
+        assert!(matches!(encode_image(&mut Vec::new(), &data[..10], &desc, Encoding::Png), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn refused_combinations() {
+        let refuse = |channels, sample, enc| {
+            let desc = ImageDesc::new(2, 2, channels, sample);
+            let data = vec![0; desc.packed_pitch() as usize * 2];
+            assert!(matches!(encode_image(&mut Vec::new(), &data, &desc, enc), Err(Error::Value(_))), "{channels} x {sample:?} {enc:?}");
+        };
+        refuse(4, Sample::F32, Encoding::Png);
+        refuse(5, Sample::U8, Encoding::Png);
+        refuse(4, Sample::U8, Encoding::Jpeg { quality: 90 });
+        refuse(3, Sample::U16, Encoding::Jpeg { quality: 90 });
+        refuse(3, Sample::U8, Encoding::Jpeg { quality: 0 });
+    }
+
+    #[test]
+    fn save_picks_the_encoding_and_writes_nothing_on_refusal() {
+        let desc = ImageDesc::new(4, 4, 5, Sample::F32);
+        let data = gradient(&desc);
+        let tiff = tmp("five.TIFF");
+        save_image(&tiff, &data, &desc, None).unwrap();
+        assert_eq!(load_image(&tiff).unwrap(), (desc, data.clone()));
+        std::fs::remove_file(&tiff).unwrap();
+
+        let png = tmp("five.png");
+        assert!(matches!(save_image(&png, &data, &desc, None), Err(Error::Value(_))));
+        assert!(!png.exists());
+        assert!(matches!(save_image(tmp("x.bmp"), &data, &desc, None), Err(Error::Value(_))));
+        assert!(matches!(load_image(tmp("missing.png")), Err(Error::Io(_))));
+        assert!(matches!(decode_image(b"GIF89a"), Err(Error::Value(_))));
+    }
+
+    #[test]
+    fn truncated_png_and_jpeg_are_errors() {
+        let desc = ImageDesc::new(32, 16, 3, Sample::U8);
+        let data = gradient(&desc);
+        for enc in [Encoding::Png, Encoding::Jpeg { quality: 90 }] {
+            let mut file = Vec::new();
+            encode_image(&mut file, &data, &desc, enc).unwrap();
+            for cut in [file.len() / 4, file.len() / 2, file.len() * 3 / 4] {
+                assert!(matches!(decode_image(&file[..cut]), Err(Error::Value(_))), "{enc:?} cut at {cut}");
+            }
         }
     }
 }

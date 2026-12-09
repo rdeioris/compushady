@@ -14,8 +14,6 @@ use crate::Error;
 use std::path::Path;
 
 /// A file error naming the path.
-// Until the image and video readers call it (Tasks 2 and 5).
-#[allow(dead_code)]
 pub(crate) fn io(path: &Path, e: std::io::Error) -> Error {
     Error::Io(format!("{}: {e}", path.display()))
 }
