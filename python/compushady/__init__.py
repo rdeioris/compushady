@@ -317,6 +317,12 @@ class Resource(_Labelled):
             dst_plane,
         )
 
+    def export_native(self):
+        """This resource as the 40 bytes of a NativeResource, for ``Buffer.adopt`` or
+        ``Texture2D.adopt`` in another copy of compushady sharing its device. From now on it
+        rests in COMMON between submissions."""
+        return self.handle.export_native()
+
     def copy_to_submit(self, destination, **kwargs):
         """Queue ``copy_to`` without waiting; returns a ``Fence``."""
         return self.handle.copy_to_submit(destination.handle, **kwargs)
@@ -454,6 +460,16 @@ class Buffer(Resource):
             sparse,
         )
 
+    @classmethod
+    def adopt(cls, device, native, size, heap_type=HEAP_DEFAULT, stride=0, format=0, owner=None):
+        """A Buffer exported by another copy of compushady sharing `device` (see Device.adopt).
+        `owner` is kept referenced: pass the exporting object so it outlives this one."""
+        self = cls.__new__(cls)
+        self.device = device
+        self.heap = None
+        self.handle = device.adopt_buffer(native, size, heap_type, stride, format, owner)
+        return self
+
     def upload(self, data, offset=0):
         self.handle.upload(data, offset)
 
@@ -557,6 +573,16 @@ class Texture2D(Resource):
             mips,
             mutable_format,
         )
+
+    @classmethod
+    def adopt(cls, device, native, width, height, format, owner=None):
+        """A Texture2D exported by another copy of compushady sharing `device` (see Device.adopt).
+        `owner` is kept referenced: pass the exporting object so it outlives this one."""
+        self = cls.__new__(cls)
+        self.device = device
+        self.heap = None
+        self.handle = device.adopt_texture(native, _TextureDesc(2, width, height, 1, 1, 1, format, 0, 0), owner)
+        return self
 
     @property
     def width(self):
@@ -938,6 +964,7 @@ class Compute(_NamedBind):
         self.handle.bind_uav(index, uav.handle)
 
 
+from compushady._native import Device, _TextureDesc  # noqa: E402,F401  (Device.adopt, Texture2D.adopt)
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)
 from compushady._native import (  # noqa: E402,F401

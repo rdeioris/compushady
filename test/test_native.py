@@ -1,0 +1,77 @@
+import struct
+import unittest
+
+import compushady
+import compushady.config
+from compushady import Buffer, Device, Texture2D, HEAP_DEFAULT, HEAP_UPLOAD, HEAP_READBACK
+from compushady.formats import R8G8B8A8_UNORM
+
+compushady.config.set_debug(True)
+
+
+def unsupported_reason():
+    """Why this backend cannot adopt (wgpu has no native devices; D3D12 and Metal adoption is not
+    there yet), or None."""
+    device = compushady.get_current_device()
+    if device.backend == "wgpu":
+        return "wgpu has no native devices"
+    try:
+        Device.adopt(device.export_native())
+    except NotImplementedError as e:
+        return "{0} cannot adopt devices yet: {1}".format(device.backend, e)
+    return None
+
+
+class NativeAdoptTests(unittest.TestCase):
+
+    def setUp(self):
+        reason = unsupported_reason()
+        if reason:
+            self.skipTest(reason)
+
+    def test_device_round_trip(self):
+        native = compushady.get_current_device().export_native()
+        self.assertEqual(len(native), 104)
+        version, backend = struct.unpack_from("<II", native, 0)
+        self.assertEqual(version, 1)
+        self.assertIn(backend, (1, 2, 3))
+        adopted = Device.adopt(native)
+        self.assertEqual(adopted.backend, compushady.get_current_device().backend)
+        self.assertEqual(adopted.export_native()[8:80], native[8:80])
+
+    def test_buffer_round_trip(self):
+        exporter = compushady.get_current_device()
+        adopter = Device.adopt(exporter.export_native(), owner=exporter)
+        upload = Buffer(16, HEAP_UPLOAD)
+        upload.upload(struct.pack("<4I", 1, 2, 3, 4))
+        b = Buffer(16, HEAP_DEFAULT)
+        upload.copy_to(b)
+        a = Buffer.adopt(adopter, b.export_native(), 16, owner=b)
+        readback = Buffer(16, HEAP_READBACK, device=adopter)
+        a.copy_to(readback)
+        self.assertEqual(struct.unpack("<4I", readback.readback(16)), (1, 2, 3, 4))
+
+    def test_texture_round_trip(self):
+        exporter = compushady.get_current_device()
+        adopter = Device.adopt(exporter.export_native(), owner=exporter)
+        t = Texture2D(4, 4, R8G8B8A8_UNORM)
+        a = Texture2D.adopt(adopter, t.export_native(), 4, 4, R8G8B8A8_UNORM, owner=t)
+        self.assertEqual((a.width, a.height), (4, 4))
+
+    def test_errors(self):
+        native = bytearray(compushady.get_current_device().export_native())
+        struct.pack_into("<I", native, 0, 99)
+        with self.assertRaises(NotImplementedError) as e:
+            Device.adopt(bytes(native))
+        self.assertIn("99", str(e.exception))
+        with self.assertRaises(ValueError):
+            Device.adopt(b"\0" * 10)
+        b = Buffer(16, HEAP_DEFAULT)
+        bad = bytearray(b.export_native())
+        struct.pack_into("<I", bad, 32, 3)
+        with self.assertRaises(ValueError):
+            Buffer.adopt(compushady.get_current_device(), bytes(bad), 16)
+
+
+if __name__ == "__main__":
+    unittest.main()

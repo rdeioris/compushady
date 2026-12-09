@@ -370,6 +370,34 @@ class _DeviceLostReport(ctypes.Structure):
     ]
 
 
+class _NativeLock(ctypes.Structure):
+    _fields_ = [("ctx", ctypes.c_void_p), ("lock", ctypes.c_void_p), ("unlock", ctypes.c_void_p)]
+
+
+class _NativeDevice(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("backend", ctypes.c_uint32),
+        ("handles", ctypes.c_uint64 * 8),
+        ("features", ctypes.c_uint64),
+        ("queue_lock", _NativeLock),
+    ]
+
+
+class _NativeResource(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("handles", ctypes.c_uint64 * 2), ("offset", ctypes.c_uint64), ("state", ctypes.c_uint32)]
+
+
+def _struct_from(cls, native):
+    """`native` as a `cls`: its bytes, or an int address of one."""
+    if isinstance(native, int):
+        return cls.from_address(native)
+    native = bytes(native)
+    if len(native) != ctypes.sizeof(cls):
+        raise ValueError("a native {0} is {1} bytes, not {2}".format(cls.__name__.strip("_"), ctypes.sizeof(cls), len(native)))
+    return cls.from_buffer_copy(native)
+
+
 def _sig(name, argtypes, restype=ctypes.c_int32):
     f = getattr(_lib, name)
     f.argtypes = argtypes
@@ -461,6 +489,11 @@ _sig("compushady_device_create_texture", [_vp, _u32, _u32, _u32, _u32, _u32, _u3
 _sig("compushady_resource_mip_layout", [_vp, _u32, ctypes.POINTER(_u32), ctypes.POINTER(_u64)])
 _sig("compushady_resource_mip_view", [_vp, _u32, _out])
 _sig("compushady_device_create_texture2", [_vp, ctypes.POINTER(_TextureDesc), _vp, _u64, _out])
+_sig("compushady_device_export_native", [_vp, ctypes.POINTER(_NativeDevice)])
+_sig("compushady_device_adopt_native", [ctypes.POINTER(_NativeDevice), _out])
+_sig("compushady_resource_export_native", [_vp, ctypes.POINTER(_NativeResource)])
+_sig("compushady_device_adopt_buffer", [_vp, ctypes.POINTER(_NativeResource), _u32, _u64, _u32, _u32, _out])
+_sig("compushady_device_adopt_texture", [_vp, ctypes.POINTER(_NativeResource), ctypes.POINTER(_TextureDesc), _out])
 _sig("compushady_device_create_sampler2", [_vp, ctypes.POINTER(_SamplerDesc), _out])
 _sig("compushady_texture_view", [_vp, ctypes.POINTER(_ViewDesc), _out])
 _sig("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(_FormatCaps)])
@@ -925,6 +958,37 @@ class Device(_Handle):
 
     def __repr__(self):
         return "<compushady.Device '{0}' ({1})>".format(self.name, self.backend)
+
+    def export_native(self):
+        """This device as the 104 bytes of a NativeDevice, for ``Device.adopt`` in another copy of
+        compushady in the process. It must outlive every device adopted from it."""
+        native = _NativeDevice()
+        _check(_lib.compushady_device_export_native(self, ctypes.byref(native)))
+        return ctypes.string_at(ctypes.addressof(native), ctypes.sizeof(native))
+
+    @classmethod
+    def adopt(cls, native, owner=None):
+        """The device a NativeDevice (bytes or int address) describes. `owner` stays referenced."""
+        handle = _create(_lib.compushady_device_adopt_native, ctypes.byref(_struct_from(_NativeDevice, native)))
+        device = cls(handle)
+        device._owner = owner
+        return device
+
+    def adopt_buffer(self, native, size, heap_type, stride, format, owner=None):
+        handle = _create(
+            _lib.compushady_device_adopt_buffer, self, ctypes.byref(_struct_from(_NativeResource, native)), heap_type, size, stride, format
+        )
+        resource = Resource(handle)
+        resource._owner = owner
+        return resource
+
+    def adopt_texture(self, native, desc, owner=None):
+        handle = _create(
+            _lib.compushady_device_adopt_texture, self, ctypes.byref(_struct_from(_NativeResource, native)), ctypes.byref(desc)
+        )
+        resource = Resource(handle)
+        resource._owner = owner
+        return resource
 
     def get_debug_messages(self):
         messages = _take_string(_lib.compushady_device_debug_messages(self))
@@ -1409,6 +1473,13 @@ class Resource(_Labelled):
         """What ``set_label`` stored, or None."""
         pointer = _lib.compushady_resource_label(self)
         return _take_string(pointer) if pointer else None
+
+    def export_native(self):
+        """This resource as the 40 bytes of a NativeResource, for the adopt methods of another copy
+        of compushady sharing its device."""
+        native = _NativeResource()
+        _check(_lib.compushady_resource_export_native(self, ctypes.byref(native)))
+        return ctypes.string_at(ctypes.addressof(native), ctypes.sizeof(native))
 
     def upload(self, data, offset=0):
         ptr, length, keep = _readable(data)

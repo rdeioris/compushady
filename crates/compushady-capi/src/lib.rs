@@ -651,6 +651,104 @@ pub struct CompushadyTextureDesc {
     pub mutable_format: u32,
 }
 
+unsafe fn texture_desc(desc: *const CompushadyTextureDesc) -> Result<cs::TextureDesc, i32> {
+    let t = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL texture description".into()))?;
+    let mut desc = match t.dimension {
+        1 => cs::TextureDesc::d1(t.width, cs::Format(t.format)),
+        2 => cs::TextureDesc::d2(t.width, t.height, cs::Format(t.format)),
+        3 => cs::TextureDesc::d3(t.width, t.height, t.depth, cs::Format(t.format)),
+        v => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid texture dimension {v}"))),
+    };
+    desc.slices = t.slices;
+    desc.sparse = t.sparse != 0;
+    desc.mips = t.mips;
+    desc.mutable_format = t.mutable_format != 0;
+    Ok(desc)
+}
+
+/// Writes `device` as a `NativeDevice` (104 bytes on 64-bit: version, backend, handles[8],
+/// features, queue_lock{ctx, lock, unlock}) for another copy of compushady in the process. The
+/// device must outlive every device adopted from it. UNSUPPORTED on wgpu.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_export_native(device: *const CompushadyDevice, native: *mut cs::NativeDevice) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let n = d.0.export_native().check()?;
+        let dst = unsafe { native.as_mut() }.ok_or_else(|| value_error("NULL native device".into()))?;
+        *dst = n;
+        Ok(())
+    })
+}
+
+/// Adopts the device `native` exported by another copy (`compushady_device_export_native`).
+/// UNSUPPORTED (naming both versions) when `native->version` is not this copy's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_native(native: *const cs::NativeDevice, device: *mut *mut CompushadyDevice) -> i32 {
+    guard(|| {
+        let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native device".into()))?;
+        let d = unsafe { cs::Device::adopt_native(n) }.check()?;
+        unsafe { out(device, CompushadyDevice(d)) }
+    })
+}
+
+/// Writes `resource` as a `NativeResource` (40 bytes: version, handles[2], offset, state) for the
+/// other copy sharing its device. From now on it rests in COMMON between submissions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_export_native(resource: *const CompushadyResource, native: *mut cs::NativeResource) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let n = r.0.export_native().check()?;
+        let dst = unsafe { native.as_mut() }.ok_or_else(|| value_error("NULL native resource".into()))?;
+        *dst = n;
+        Ok(())
+    })
+}
+
+/// A buffer exported by the other copy sharing `device`, of the given heap type, size, stride
+/// and format (as `compushady_device_create_buffer`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_buffer(
+    device: *const CompushadyDevice,
+    native: *const cs::NativeResource,
+    heap_type_id: u32,
+    size: u64,
+    stride: u32,
+    format: u32,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
+        let desc = cs::BufferDesc {
+            size,
+            heap_type: heap_type(heap_type_id, cs::Error::Buffer)?,
+            stride,
+            format: (format > 0).then_some(cs::Format(format)),
+            sparse: false,
+        };
+        let r = unsafe { d.0.adopt_buffer(n, desc) }.check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// A texture exported by the other copy sharing `device`, of `desc` (as
+/// `compushady_device_create_texture2`; `sparse` must be 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_texture(
+    device: *const CompushadyDevice,
+    native: *const cs::NativeResource,
+    desc: *const CompushadyTextureDesc,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
+        let desc = unsafe { texture_desc(desc)? };
+        let r = unsafe { d.0.adopt_texture(n, desc) }.check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
 /// Create a texture from a description; `heap` may be NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_texture2(
@@ -662,17 +760,7 @@ pub unsafe extern "C" fn compushady_device_create_texture2(
 ) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let t = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL texture description".into()))?;
-        let mut desc = match t.dimension {
-            1 => cs::TextureDesc::d1(t.width, cs::Format(t.format)),
-            2 => cs::TextureDesc::d2(t.width, t.height, cs::Format(t.format)),
-            3 => cs::TextureDesc::d3(t.width, t.height, t.depth, cs::Format(t.format)),
-            v => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid texture dimension {v}"))),
-        };
-        desc.slices = t.slices;
-        desc.sparse = t.sparse != 0;
-        desc.mips = t.mips;
-        desc.mutable_format = t.mutable_format != 0;
+        let desc = unsafe { texture_desc(desc)? };
         let heap = unsafe { heap_arg(heap, heap_offset) };
         let r = d.0.create_texture_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
         unsafe { out(resource, CompushadyResource(r)) }
