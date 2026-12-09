@@ -356,7 +356,7 @@ impl MetalResource {
     }
 
     /// The texture holding `plane`: the UV texture of NV12, the texture otherwise.
-    fn plane_texture(&self, plane: Plane) -> Option<&Retained<ProtocolObject<dyn MTLTexture>>> {
+    pub(crate) fn plane_texture(&self, plane: Plane) -> Option<&Retained<ProtocolObject<dyn MTLTexture>>> {
         if plane == Plane::Uv { self.uv.as_ref() } else { self.texture.as_ref() }
     }
 

@@ -701,9 +701,10 @@ impl Swapchain {
 
 impl Device {
     /// Create a hardware video encoder: Vulkan Video on the Vulkan backend (open the device with
-    /// `BackendOptions::video`), D3D12 Video Encode on the D3D12 backend (Windows 11). Pictures
-    /// are NV12 textures of `desc.width` × `desc.height` (even sizes); the smallest and largest
-    /// sizes are the device's (160x64 on NVIDIA).
+    /// `BackendOptions::video`), D3D12 Video Encode on the D3D12 backend (Windows 11), the
+    /// VideoToolbox hardware encoder on the Metal backend. Pictures are NV12 textures of
+    /// `desc.width` × `desc.height` (even sizes); the smallest and largest sizes are the
+    /// device's (160x64 on NVIDIA).
     pub fn create_video_encoder(&self, desc: VideoEncoderDesc) -> Result<VideoEncoder> {
         self.alive()?;
         if desc.width == 0 || desc.height == 0 || desc.width % 2 != 0 || desc.height % 2 != 0 {

@@ -17,6 +17,7 @@ mod raytracing;
 mod resource;
 mod swapchain;
 mod timestamps;
+mod video;
 
 pub use swapchain::create_metal_layer;
 
@@ -781,6 +782,10 @@ impl DeviceImpl for MetalDevice {
         // The patch kernel reads the arguments as a shader (spec 2026-12-02 §4.3, §5).
         (crate::tracker::Access::ShaderRead, crate::tracker::Stages::COMPUTE)
     }
+    fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn super::VideoEncoderImpl>> {
+        Ok(Arc::new(video::MetalVideoEncoder::new(self.gpu.clone(), desc)?))
+    }
+
     fn create_timestamps(&self, count: u32) -> Result<Arc<dyn super::TimestampsImpl>> {
         let store = self.gpu.device.newBufferWithLength_options(8 * count as usize, MTLResourceOptions::StorageModePrivate).ok_or_else(|| Error::Backend("unable to create the Metal timestamp store".into()))?;
         Ok(Arc::new(timestamps::MetalTimestamps { store }))

@@ -4,7 +4,8 @@
 //!     cargo run -p compushady --example video_encode -- [--backend NAME] [--frames N] [--size WxH] [--out FILE.h264] [--bitrate BITS] [--idr-at N]
 //!
 //! Play or check the result with `ffplay FILE.h264` / `ffprobe FILE.h264`. Vulkan (Vulkan
-//! Video, the default backend here) or D3D12 (D3D12 Video Encode, Windows 11); needs DXC
+//! Video, the default backend here), D3D12 (D3D12 Video Encode, Windows 11) or Metal
+//! (VideoToolbox); needs DXC
 //! (`python scripts/fetch_dxc.py`, or COMPUSHADY_DXC_PATH). `--idr-at N` requests an IDR frame
 //! at frame N (`VideoEncoder::request_idr`).
 

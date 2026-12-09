@@ -20,7 +20,7 @@ wgpu = ["dep:wgpu", "dep:pollster", "dep:naga"]
 # Only effective on Windows.
 d3d12 = ["dep:windows"]
 # Only effective on Apple platforms.
-metal = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core"]
+metal = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-core-foundation", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-video-toolbox"]
 # Present straight to a display through DRM/KMS (no X11/Wayland), with GBM loaded at run time.
 # Only effective on Linux.
 kms = ["vulkan", "dep:drm", "dep:libc", "dep:libloading"]
@@ -77,6 +77,11 @@ objc2 = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
 objc2-quartz-core = { workspace = true, optional = true }
+# H.264 encoding through VideoToolbox.
+objc2-core-foundation = { workspace = true, optional = true }
+objc2-core-media = { workspace = true, optional = true, features = ["std", "objc2", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMAttachment"] }
+objc2-core-video = { workspace = true, optional = true, features = ["std", "objc2", "objc2-metal", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "CVMetalTexture", "CVMetalTextureCache"] }
+objc2-video-toolbox = { workspace = true, optional = true, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTBase", "VTCompressionSession", "VTCompressionProperties", "VTSession", "VTErrors"] }
 block2 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
