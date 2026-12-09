@@ -33,6 +33,8 @@ use compushady as cs;
 use compushady::shaders::IncludeResolver;
 use compushady::{BackendKind, BackendOptions};
 
+mod utils;
+
 pub const COMPUSHADY_OK: i32 = 0;
 pub const COMPUSHADY_ERROR_BUFFER: i32 = 1;
 pub const COMPUSHADY_ERROR_TEXTURE1D: i32 = 2;

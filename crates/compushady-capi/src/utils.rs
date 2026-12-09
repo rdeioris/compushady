@@ -1,0 +1,482 @@
+//! compushady::utils over the C ABI: image files, MP4 muxing, windows and input.
+
+use super::*;
+use cs::utils::image::{self as img, Encoding, ImageDesc, Sample, TiffCompression};
+use cs::utils::video::Mp4Writer;
+use std::ffi::CString;
+use std::sync::OnceLock;
+
+#[repr(C)]
+pub struct CompushadyImageDesc {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    /// 0 U8, 1 U16, 2 U32, 3 F16, 4 F32.
+    pub sample: u32,
+    /// 0 = tightly packed.
+    pub row_pitch: u32,
+}
+
+#[repr(C)]
+pub struct CompushadyImageEncoding {
+    /// 0 from the file extension, 1 PNG, 2 JPEG, 3 TIFF.
+    pub kind: u32,
+    /// JPEG, 1..=100.
+    pub quality: u32,
+    /// TIFF: 0 Deflate, 1 none, 2 LZW.
+    pub compression: u32,
+}
+
+unsafe fn image_desc(d: *const CompushadyImageDesc) -> Result<ImageDesc, i32> {
+    let d = unsafe { d.as_ref() }.ok_or_else(|| value_error("NULL image desc".into()))?;
+    let sample = Sample::from_u32(d.sample).ok_or_else(|| value_error(format!("unknown sample type {}", d.sample)))?;
+    Ok(ImageDesc { width: d.width, height: d.height, channels: d.channels, sample, row_pitch: (d.row_pitch != 0).then_some(d.row_pitch) })
+}
+
+unsafe fn encoding(e: *const CompushadyImageEncoding) -> Result<Option<Encoding>, i32> {
+    let Some(e) = (unsafe { e.as_ref() }) else { return Ok(None) };
+    Ok(match e.kind {
+        0 => None,
+        1 => Some(Encoding::Png),
+        2 => Some(Encoding::Jpeg { quality: u8::try_from(e.quality).map_err(|_| value_error(format!("JPEG quality {} out of range", e.quality)))? }),
+        3 => Some(Encoding::Tiff {
+            compression: match e.compression {
+                0 => TiffCompression::Deflate,
+                1 => TiffCompression::None,
+                2 => TiffCompression::Lzw,
+                c => return Err(value_error(format!("unknown TIFF compression {c}"))),
+            },
+        }),
+        k => return Err(value_error(format!("unknown image encoding {k}"))),
+    })
+}
+
+/// Save `size` bytes at `data` described by `desc`; `encoding` NULL = from the extension.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_save_image(path: *const c_char, data: *const u8, size: usize, desc: *const CompushadyImageDesc, encoding_: *const CompushadyImageEncoding) -> i32 {
+    guard(|| {
+        let (path, desc, enc) = unsafe { (str_arg(path)?, image_desc(desc)?, encoding(encoding_)?) };
+        if data.is_null() && size != 0 {
+            return Err(value_error("NULL image data".into()));
+        }
+        img::save_image(path, unsafe { bytes_arg(data, size) }, &desc, enc).check()
+    })
+}
+
+/// Mip 0 / slice 0 of a 2D texture as an image.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_save_texture(path: *const c_char, texture: *const CompushadyResource, encoding_: *const CompushadyImageEncoding) -> i32 {
+    guard(|| {
+        let (path, t, enc) = unsafe { (str_arg(path)?, obj(texture)?, encoding(encoding_)?) };
+        img::save_texture(path, &t.0, enc).check()
+    })
+}
+
+/// An image stored in a buffer at `offset`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_save_buffer_image(path: *const c_char, buffer: *const CompushadyResource, offset: u64, desc: *const CompushadyImageDesc, encoding_: *const CompushadyImageEncoding) -> i32 {
+    guard(|| {
+        let (path, b, desc, enc) = unsafe { (str_arg(path)?, obj(buffer)?, image_desc(desc)?, encoding(encoding_)?) };
+        img::save_buffer_image(path, &b.0, offset, &desc, enc).check()
+    })
+}
+
+/// Raw bytes of a buffer, or of mip 0 / slice 0 of a texture (every plane, in order).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_save_binary(path: *const c_char, resource: *const CompushadyResource) -> i32 {
+    guard(|| {
+        let (path, r) = unsafe { (str_arg(path)?, obj(resource)?) };
+        img::save_binary(path, &r.0).check()
+    })
+}
+
+/// Decode a PNG, JPEG or TIFF: `*desc_out` (row_pitch 0) and tightly packed pixels in
+/// `*data`/`*size` (free with `compushady_bytes_free`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_load_image(path: *const c_char, desc_out: *mut CompushadyImageDesc, data: *mut *mut u8, size: *mut usize) -> i32 {
+    guard(|| {
+        let path = unsafe { str_arg(path)? };
+        let out_desc = unsafe { desc_out.as_mut() }.ok_or_else(|| value_error("NULL image desc output".into()))?;
+        if data.is_null() || size.is_null() {
+            return Err(value_error("NULL output pointer".into()));
+        }
+        let (desc, pixels) = img::load_image(path).check()?;
+        *out_desc = CompushadyImageDesc { width: desc.width, height: desc.height, channels: desc.channels, sample: desc.sample as u32, row_pitch: 0 };
+        unsafe { owned_bytes(pixels, data, size) }
+    })
+}
+
+/// Load an image into a new 2D texture; `format` 0 picks it from the image.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_load_texture(device: *const CompushadyDevice, path: *const c_char, format: u32, texture: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let (d, path) = unsafe { (obj(device)?, str_arg(path)?) };
+        let t = img::load_texture(&d.0, path, (format != 0).then_some(cs::Format(format))).check()?;
+        unsafe { out(texture, CompushadyResource(t)) }
+    })
+}
+
+pub struct CompushadyMp4Writer(Option<Mp4Writer<std::io::BufWriter<std::fs::File>>>);
+
+unsafe fn obj_mut<'a, T>(p: *mut T) -> Result<&'a mut T, i32> {
+    unsafe { p.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL object".into()))
+}
+
+fn writer(w: &mut CompushadyMp4Writer) -> Result<&mut Mp4Writer<std::io::BufWriter<std::fs::File>>, i32> {
+    w.0.as_mut().ok_or_else(|| value_error("the MP4 writer is finished".into()))
+}
+
+/// An MP4 file of H.264 access units (`compushady_video_encoder_encode` output).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_mp4_create(path: *const c_char, width: u32, height: u32, fps: u32, writer_: *mut *mut CompushadyMp4Writer) -> i32 {
+    guard(|| {
+        let path = unsafe { str_arg(path)? };
+        let desc = cs::VideoEncoderDesc { width, height, fps, ..Default::default() };
+        let w = Mp4Writer::create(path, &desc).check()?;
+        unsafe { out(writer_, CompushadyMp4Writer(Some(w))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_mp4_write_frame(writer_: *mut CompushadyMp4Writer, data: *const u8, size: usize) -> i32 {
+    guard(|| {
+        if data.is_null() && size != 0 {
+            return Err(value_error("NULL frame data".into()));
+        }
+        writer(unsafe { obj_mut(writer_)? })?.write_frame(unsafe { bytes_arg(data, size) }).check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_mp4_frames(writer_: *mut CompushadyMp4Writer, frames: *mut u64) -> i32 {
+    guard(|| {
+        let n = unsafe { obj_mut(writer_)? }.0.as_ref().map_or(0, |w| w.frames());
+        unsafe { frames.as_mut() }.map(|f| *f = n).ok_or_else(|| value_error("NULL frames output".into()))
+    })
+}
+
+/// Write the index; the file plays only after this. Later writes fail.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_mp4_finish(writer_: *mut CompushadyMp4Writer) -> i32 {
+    guard(|| {
+        let w = unsafe { obj_mut(writer_)? }.0.take().ok_or_else(|| value_error("the MP4 writer is finished".into()))?;
+        w.finish().check().map(drop)
+    })
+}
+
+/// Frees the writer, finishing it first (errors lost) if `compushady_utils_mp4_finish` was not called.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_mp4_destroy(writer_: *mut CompushadyMp4Writer) {
+    unsafe { free(writer_) }
+}
+
+fn key_names() -> &'static [(u32, CString)] {
+    static NAMES: OnceLock<Vec<(u32, CString)>> = OnceLock::new();
+    NAMES.get_or_init(|| cs::utils::window::Key::ALL.iter().map(|k| (k.0, CString::new(k.name().unwrap()).unwrap())).collect())
+}
+
+/// The `index`-th named key: its name (static) and `*value`; NULL past the last one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_key_name(index: u32, value: *mut u32) -> *const c_char {
+    match key_names().get(index as usize) {
+        Some((v, name)) => {
+            if let Some(out) = unsafe { value.as_mut() } {
+                *out = *v;
+            }
+            name.as_ptr()
+        }
+        None => ptr::null(),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod window_api {
+    use super::*;
+    use cs::utils::window::{App, CursorGrab, Event, InputState, Touch, Window, WindowDesc, WindowId};
+    use std::time::Duration;
+
+    pub struct CompushadyApp {
+        app: App,
+        text: CString,
+    }
+
+    #[repr(C)]
+    pub struct CompushadyWindowDesc {
+        /// NULL = "compushady".
+        pub title: *const c_char,
+        pub width: u32,
+        pub height: u32,
+        pub resizable: u32,
+        pub visible: u32,
+        pub format: u32,
+        pub num_buffers: u32,
+        pub close_on_request: u32,
+    }
+
+    fn window(app: &CompushadyApp, id: u64) -> Result<&Window, i32> {
+        app.app.window(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
+    }
+
+    fn window_mut(app: &mut CompushadyApp, id: u64) -> Result<&mut Window, i32> {
+        app.app.window_mut(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
+    }
+
+    unsafe fn put<T>(dst: *mut T, v: T) -> Result<(), i32> {
+        unsafe { dst.as_mut() }.map(|d| *d = v).ok_or_else(|| value_error("NULL output pointer".into()))
+    }
+
+    /// The event loop: one per process.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_create(app: *mut *mut CompushadyApp) -> i32 {
+        guard(|| {
+            let a = App::new().check()?;
+            unsafe { out(app, CompushadyApp { app: a, text: CString::default() }) }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_destroy(app: *mut CompushadyApp) {
+        unsafe { free(app) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_create_window(app: *mut CompushadyApp, device: *const CompushadyDevice, desc: *const CompushadyWindowDesc, id: *mut u64) -> i32 {
+        guard(|| {
+            let (a, d) = unsafe { (obj_mut(app)?, obj(device)?) };
+            let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL window desc".into()))?;
+            let title = if c.title.is_null() { "compushady".to_string() } else { unsafe { str_arg(c.title)? }.to_string() };
+            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0 };
+            let w = a.app.create_window(&d.0, &desc).check()?;
+            unsafe { put(id, w.0) }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_poll(app: *mut CompushadyApp, running: *mut u32) -> i32 {
+        guard(|| {
+            let r = unsafe { obj_mut(app)? }.app.poll().check()?;
+            unsafe { put(running, r as u32) }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_wait(app: *mut CompushadyApp, timeout_ms: i64, running: *mut u32) -> i32 {
+        guard(|| {
+            let timeout = (timeout_ms >= 0).then(|| Duration::from_millis(timeout_ms as u64));
+            let r = unsafe { obj_mut(app)? }.app.wait(timeout).check()?;
+            unsafe { put(running, r as u32) }
+        })
+    }
+
+    /// This frame's events (32-byte records), valid until the next poll/wait.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_events(app: *mut CompushadyApp, events: *mut *const Event, count: *mut usize) -> i32 {
+        guard(|| {
+            let e = unsafe { obj_mut(app)? }.app.events();
+            unsafe {
+                put(events, e.as_ptr())?;
+                put(count, e.len())
+            }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_exit(app: *mut CompushadyApp) -> i32 {
+        guard(|| {
+            unsafe { obj_mut(app)? }.app.exit();
+            Ok(())
+        })
+    }
+
+    /// `*open` = 0 for closed and unknown windows.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_is_open(app: *mut CompushadyApp, id: u64, open: *mut u32) -> i32 {
+        guard(|| {
+            let o = unsafe { obj_mut(app)? }.app.window(WindowId(id)).is_some_and(|w| w.is_open());
+            unsafe { put(open, o as u32) }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_size(app: *mut CompushadyApp, id: u64, width: *mut u32, height: *mut u32) -> i32 {
+        guard(|| {
+            let (w, h) = window(unsafe { obj_mut(app)? }, id)?.size();
+            unsafe {
+                put(width, w)?;
+                put(height, h)
+            }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_scale_factor(app: *mut CompushadyApp, id: u64, scale: *mut f64) -> i32 {
+        guard(|| {
+            let s = window(unsafe { obj_mut(app)? }, id)?.scale_factor();
+            unsafe { put(scale, s) }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_close(app: *mut CompushadyApp, id: u64) -> i32 {
+        guard(|| {
+            window_mut(unsafe { obj_mut(app)? }, id)?.close();
+            Ok(())
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_title(app: *mut CompushadyApp, id: u64, title: *const c_char) -> i32 {
+        guard(|| {
+            let t = unsafe { str_arg(title)? };
+            window(unsafe { obj_mut(app)? }, id)?.set_title(t);
+            Ok(())
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_fullscreen(app: *mut CompushadyApp, id: u64, on: u32) -> i32 {
+        guard(|| {
+            window(unsafe { obj_mut(app)? }, id)?.set_fullscreen(on != 0);
+            Ok(())
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_cursor_visible(app: *mut CompushadyApp, id: u64, on: u32) -> i32 {
+        guard(|| {
+            window(unsafe { obj_mut(app)? }, id)?.set_cursor_visible(on != 0);
+            Ok(())
+        })
+    }
+
+    /// `mode` 0 none, 1 confined, 2 locked.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_cursor_grab(app: *mut CompushadyApp, id: u64, mode: u32) -> i32 {
+        guard(|| {
+            let grab = match mode {
+                0 => CursorGrab::None,
+                1 => CursorGrab::Confined,
+                2 => CursorGrab::Locked,
+                m => return Err(value_error(format!("unknown cursor grab mode {m}"))),
+            };
+            window(unsafe { obj_mut(app)? }, id)?.set_cursor_grab(grab).check()
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_input(app: *mut CompushadyApp, id: u64, state: *mut InputState) -> i32 {
+        guard(|| {
+            let s = window(unsafe { obj_mut(app)? }, id)?.input().state();
+            unsafe { put(state, s) }
+        })
+    }
+
+    /// Text typed this frame (UTF-8), valid until the next call on this app.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_text(app: *mut CompushadyApp, id: u64, text: *mut *const c_char) -> i32 {
+        guard(|| {
+            let a = unsafe { obj_mut(app)? };
+            let t = c_string(window(a, id)?.input().text());
+            a.text = t;
+            unsafe { put(text, a.text.as_ptr()) }
+        })
+    }
+
+    /// Active touches, valid until the next poll/wait.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_touches(app: *mut CompushadyApp, id: u64, touches: *mut *const Touch, count: *mut usize) -> i32 {
+        guard(|| {
+            let t = window(unsafe { obj_mut(app)? }, id)?.input().touches();
+            unsafe {
+                put(touches, t.as_ptr())?;
+                put(count, t.len())
+            }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_present(app: *mut CompushadyApp, id: u64, texture: *const CompushadyResource, x: u32, y: u32) -> i32 {
+        guard(|| {
+            let t = unsafe { obj(texture)? };
+            window(unsafe { obj_mut(app)? }, id)?.present(&t.0, x, y).check()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+
+    fn tmp(name: &str) -> CString {
+        CString::new(std::env::temp_dir().join(format!("cs-capi-utils-{}-{name}", std::process::id())).to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn images_round_trip() {
+        let path = tmp("five.tiff");
+        let data: Vec<u8> = (0..4 * 3 * 5 * 4).map(|i| i as u8).collect();
+        let desc = CompushadyImageDesc { width: 4, height: 3, channels: 5, sample: 4, row_pitch: 0 };
+        assert_eq!(unsafe { compushady_utils_save_image(path.as_ptr(), data.as_ptr(), data.len(), &desc, ptr::null()) }, COMPUSHADY_OK);
+        let mut back = CompushadyImageDesc { width: 0, height: 0, channels: 0, sample: 0, row_pitch: 9 };
+        let (mut p, mut n) = (ptr::null_mut(), 0usize);
+        assert_eq!(unsafe { compushady_utils_load_image(path.as_ptr(), &mut back, &mut p, &mut n) }, COMPUSHADY_OK);
+        assert_eq!((back.width, back.height, back.channels, back.sample, back.row_pitch), (4, 3, 5, 4, 0));
+        assert_eq!(unsafe { std::slice::from_raw_parts(p, n) }, &data[..]);
+        unsafe { compushady_bytes_free(p, n) };
+        std::fs::remove_file(path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn missing_files_are_io_errors() {
+        let (mut p, mut n) = (ptr::null_mut(), 0usize);
+        let mut d = CompushadyImageDesc { width: 0, height: 0, channels: 0, sample: 0, row_pitch: 0 };
+        assert_eq!(unsafe { compushady_utils_load_image(tmp("missing.png").as_ptr(), &mut d, &mut p, &mut n) }, COMPUSHADY_ERROR_IO);
+        let bad = CompushadyImageEncoding { kind: 9, quality: 0, compression: 0 };
+        let desc = CompushadyImageDesc { width: 1, height: 1, channels: 1, sample: 0, row_pitch: 0 };
+        assert_eq!(unsafe { compushady_utils_save_image(tmp("x.png").as_ptr(), [0u8].as_ptr(), 1, &desc, &bad) }, COMPUSHADY_ERROR_VALUE);
+    }
+
+    #[test]
+    fn mp4() {
+        let path = tmp("a.mp4");
+        let mut w = ptr::null_mut();
+        assert_eq!(unsafe { compushady_utils_mp4_create(path.as_ptr(), 64, 64, 30, &mut w) }, COMPUSHADY_OK);
+        let au = [0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0xac, 0, 0, 0, 1, 0x68, 0xeb, 0, 0, 0, 1, 0x65, 0x88, 0x84];
+        assert_eq!(unsafe { compushady_utils_mp4_write_frame(w, au.as_ptr(), au.len()) }, COMPUSHADY_OK);
+        let mut frames = 0u64;
+        assert_eq!(unsafe { compushady_utils_mp4_frames(w, &mut frames) }, COMPUSHADY_OK);
+        assert_eq!(frames, 1);
+        assert_eq!(unsafe { compushady_utils_mp4_finish(w) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_utils_mp4_write_frame(w, au.as_ptr(), au.len()) }, COMPUSHADY_ERROR_VALUE);
+        unsafe { compushady_utils_mp4_destroy(w) };
+        let file = std::fs::read(path.to_str().unwrap()).unwrap();
+        assert_eq!(&file[4..8], b"ftyp");
+        std::fs::remove_file(path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn key_names() {
+        let mut value = 0u32;
+        let first = unsafe { compushady_utils_key_name(0, &mut value) };
+        assert_eq!((unsafe { CStr::from_ptr(first) }.to_str().unwrap(), value), ("A", 4));
+        assert!(unsafe { compushady_utils_key_name(10_000, &mut value) }.is_null());
+    }
+
+    #[test]
+    fn bad_arguments_are_errors() {
+        let desc = CompushadyImageDesc { width: 1, height: 1, channels: 1, sample: 0, row_pitch: 0 };
+        let p = tmp("bad.png");
+        assert_eq!(unsafe { compushady_utils_save_image(ptr::null(), [0u8].as_ptr(), 1, &desc, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_image(p.as_ptr(), [0u8].as_ptr(), 1, ptr::null(), ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_image(p.as_ptr(), ptr::null(), 1, &desc, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_texture(p.as_ptr(), ptr::null(), ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_load_image(p.as_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_mp4_create(p.as_ptr(), 64, 64, 30, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_mp4_write_frame(ptr::null_mut(), ptr::null(), 0) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_mp4_frames(ptr::null_mut(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_mp4_finish(ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        unsafe { compushady_utils_mp4_destroy(ptr::null_mut()) };
+        assert!(!p.to_str().unwrap().is_empty());
+    }
+}
