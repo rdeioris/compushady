@@ -1,7 +1,9 @@
+import ctypes
 import os
 import shutil
 import struct
 import tempfile
+import time
 import unittest
 
 import compushady
@@ -209,9 +211,66 @@ class UtilsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Mp4Writer(self.path("b.mp4"), 64, 64).write_frame(annexb(P))
 
+    @unittest.skipUnless(utils.HAS_UTILS_GAMEPAD, "built without gamepads")
+    def test_gamepads(self):  # with whatever is plugged in, nothing included
+        pads = utils.Gamepads()
+        seen = set()
+        for _ in range(20):
+            pads.update()
+            for e in pads.events:
+                if e.kind == utils.GamepadEventKind.CONNECTED:
+                    seen.add(e.pad)
+            time.sleep(0.01)
+        for pad in pads:
+            self.assertIn(pad.id, seen)
+            self.assertIs(pads.get(pad.id), pad)
+            self.assertTrue(pad.connected)
+            self.assertIsInstance(pad.name, str)
+            self.assertIn(pad.button_down(utils.GamepadButton.SOUTH), (True, False))
+            self.assertLessEqual(abs(pad.axis(utils.GamepadAxis.LEFT_X)), 1.0)
+            x, y = pad.stick("left")
+            self.assertLessEqual(x * x + y * y, 1.001)
+            with self.assertRaises(ValueError):
+                pad.stick("middle")
+        self.assertIsNone(pads.get(1000))
+
+    def test_gamepad_state(self):
+        class Fake(object):
+            _frame = 1
+
+        pad = utils.Gamepad(Fake(), 0)
+        pad._frame = 1  # the state below is this frame's
+        pad._state = utils._GamepadState(1, 0b101, 0b1, 0b10, (ctypes.c_float * 6)(0.1, 0.1, 1.0, 1.0, 0.5, 0.0))
+        self.assertTrue(pad.connected)
+        self.assertTrue(pad.button_down(utils.GamepadButton.SOUTH) and pad.button_down(utils.GamepadButton.WEST))
+        self.assertTrue(pad.pressed(0) and not pad.pressed(1) and pad.released(1) and not pad.released(99))
+        self.assertEqual(pad.axis(utils.GamepadAxis.LEFT_TRIGGER), 0.5)
+        self.assertEqual(pad.axis(99), 0.0)
+        self.assertEqual(pad.stick("left"), (0.0, 0.0))  # inside the deadzone
+        self.assertNotEqual(pad.stick("left", deadzone=0), (0.0, 0.0))
+        x, y = pad.stick("right")
+        self.assertAlmostEqual(x * x + y * y, 1.0, places=5)
+
+    @unittest.skipUnless(utils.HAS_UTILS_HID, "built without HID")
+    def test_hid(self):
+        for info in utils.hid_devices():
+            self.assertTrue(info.path)
+            self.assertIsInstance(info.name, str)
+        with self.assertRaises(OSError):
+            utils.HidDevice("no/such/device")
+        with self.assertRaises(ValueError):
+            utils.HidDevice("a\0b")
+
     def test_missing_native_groups(self):
-        saved = utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW
+        saved = utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW, utils.HAS_UTILS_GAMEPAD, utils.HAS_UTILS_HID
         try:
+            utils.HAS_UTILS_GAMEPAD = utils.HAS_UTILS_HID = False
+            with self.assertRaises(NotImplementedError):
+                utils.Gamepads()
+            with self.assertRaises(NotImplementedError):
+                utils.hid_devices()
+            with self.assertRaises(NotImplementedError):
+                utils.HidDevice("x")
             utils.HAS_UTILS_WINDOW = False
             with self.assertRaises(NotImplementedError):
                 App()
@@ -221,7 +280,7 @@ class UtilsTests(unittest.TestCase):
             with self.assertRaises(NotImplementedError):
                 load_image_data(self.path("missing.png"))
         finally:
-            utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW = saved
+            utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW, utils.HAS_UTILS_GAMEPAD, utils.HAS_UTILS_HID = saved
 
     def test_keys_and_events(self):
         self.assertEqual(Key.A, 4)

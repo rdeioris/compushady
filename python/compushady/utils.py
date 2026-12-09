@@ -42,10 +42,12 @@ def create_swapchain_kms(format=R8G8B8A8_UNORM, num_buffers=3, card_fd=-1, width
 
 import collections
 import ctypes
+import math
 import os
 
 from compushady._native import _lib, _check, _create, _readable, _Handle, _vp, _u32, _u64, _usize
 from compushady._utils_native import HAS_UTILS_IMAGE, HAS_UTILS_WINDOW, _ImageDesc, _ImageEncoding, _TextureFileDesc, _WindowDesc, _InputState, _Event, _Touch
+from compushady._utils_native import HAS_UTILS_GAMEPAD, HAS_UTILS_HID, _GamepadInfo, _GamepadState, _GamepadEvent, _HidInfo
 
 _SAMPLES = {"u8": 0, "u16": 1, "u32": 2, "f16": 3, "f32": 4}
 _SAMPLE_NAMES = dict((v, k) for k, v in _SAMPLES.items())
@@ -631,3 +633,259 @@ class App(object):
             return memoryview(b"")
         # A plain "B" view of the native array (a ctypes array would carry a "<c" format).
         return _memory_view(ctypes.addressof(ptr.contents), 32 * count, 0x100)  # PyBUF_READ
+
+
+# ---------------------------------------------------------------------------------------------
+# Gamepads
+
+GamepadEvent = collections.namedtuple("GamepadEvent", "kind pad code flags value")
+
+
+class GamepadButton(object):
+    """Named by position: SOUTH is A on an Xbox pad, the cross on a PlayStation one."""
+
+    SOUTH = 0
+    EAST = 1
+    WEST = 2
+    NORTH = 3
+    LEFT_BUMPER = 4
+    RIGHT_BUMPER = 5
+    LEFT_TRIGGER = 6
+    RIGHT_TRIGGER = 7
+    SELECT = 8
+    START = 9
+    MODE = 10
+    LEFT_STICK = 11
+    RIGHT_STICK = 12
+    DPAD_UP = 13
+    DPAD_DOWN = 14
+    DPAD_LEFT = 15
+    DPAD_RIGHT = 16
+
+
+class GamepadAxis(object):
+    """Sticks go from -1 to 1, up and right positive; triggers from 0 to 1."""
+
+    LEFT_X = 0
+    LEFT_Y = 1
+    RIGHT_X = 2
+    RIGHT_Y = 3
+    LEFT_TRIGGER = 4
+    RIGHT_TRIGGER = 5
+
+
+class GamepadEventKind(object):
+    CONNECTED = 1
+    DISCONNECTED = 2
+    BUTTON = 3  # code = GamepadButton, flags 1 = pressed
+    AXIS = 4  # code = GamepadAxis, value
+
+
+class Gamepad(object):
+    """A pad of a ``Gamepads``. "Pressed" and "released" mean during the last ``update``."""
+
+    def __init__(self, gamepads, id):
+        self._gamepads = gamepads
+        self.id = id
+        self.name = ""
+        self.vendor_id = self.product_id = None
+        self.rumble_supported = False
+        self._state = None
+        self._frame = -1
+
+    def _set_info(self, info):
+        self.name = (info.name or b"").decode("utf8", "replace")
+        self.vendor_id = info.vendor_id if info.vendor_id >= 0 else None
+        self.product_id = info.product_id if info.product_id >= 0 else None
+        self.rumble_supported = bool(info.rumble)
+
+    def _read(self):
+        if self._frame != self._gamepads._frame:
+            state = _GamepadState()
+            _check(_lib.compushady_utils_gamepad_state(self._gamepads._handle, self.id, ctypes.byref(state)))
+            self._state = state
+            self._frame = self._gamepads._frame
+        return self._state
+
+    @staticmethod
+    def _bit(bits, button):
+        return 0 <= button < 32 and (bits >> button) & 1 == 1
+
+    @property
+    def connected(self):
+        return bool(self._read().connected)
+
+    def button_down(self, button):
+        return self._bit(self._read().down, button)
+
+    def pressed(self, button):
+        return self._bit(self._read().pressed, button)
+
+    def released(self, button):
+        return self._bit(self._read().released, button)
+
+    def axis(self, axis):
+        """The raw position of a GamepadAxis, no deadzone."""
+        return self._read().axes[axis] if 0 <= axis < 6 else 0.0
+
+    def stick(self, side, deadzone=0.15):
+        """(x, y) of the ``"left"`` or ``"right"`` stick: 0 inside the round ``deadzone``,
+        growing from 0 at its edge, at most 1 long."""
+        if side not in ("left", "right"):
+            raise ValueError("stick must be left or right, not {0!r}".format(side))
+        first = GamepadAxis.LEFT_X if side == "left" else GamepadAxis.RIGHT_X
+        x, y = self.axis(first), self.axis(first + 1)
+        deadzone = min(max(deadzone, 0.0), 0.99)
+        length = math.hypot(x, y)
+        if length <= deadzone or length == 0.0:
+            return 0.0, 0.0
+        k = min(1.0, (length - deadzone) / (1.0 - deadzone)) / length
+        return x * k, y * k
+
+    def rumble(self, strong, weak, seconds):
+        """Run the motors (0 to 1: ``strong`` is the low rumble, ``weak`` the buzz) for
+        ``seconds``, in steps of 0.05. Replaces the rumble in course; two zeros stop it.
+        NotImplementedError if the pad or the platform (macOS) has no rumble."""
+        milliseconds = min(max(0, int(seconds * 1000)), 0xFFFFFFFF)
+        _check(_lib.compushady_utils_gamepad_rumble(self._gamepads._handle, self.id, strong, weak, milliseconds))
+
+
+class _GamepadsHandle(_Handle):
+    _free = _lib.compushady_utils_gamepads_destroy if HAS_UTILS_GAMEPAD else None
+
+
+class Gamepads(object):
+    """The gamepads of this machine: make one per program, use it from one thread.
+
+    Call ``update()`` once per frame, then iterate over the connected pads, or read ``events``.
+    On Windows input arrives only while a window of the program has focus, and pads show up a
+    moment after creation."""
+
+    def __init__(self):
+        _need(HAS_UTILS_GAMEPAD, "gamepad")
+        self._handle = _GamepadsHandle(_create(_lib.compushady_utils_gamepads_create))
+        self._frame = 0
+        self._pads = {}
+        self._connected = []
+        self._events = None
+        self._scan()
+
+    def _scan(self):
+        count = _u32()
+        _check(_lib.compushady_utils_gamepads_count(self._handle, ctypes.byref(count)))
+        self._connected = []
+        for index in range(count.value):
+            info = _GamepadInfo()
+            _check(_lib.compushady_utils_gamepad_info(self._handle, index, ctypes.byref(info)))
+            pad = self._pads.get(info.id)
+            if pad is None:
+                pad = self._pads[info.id] = Gamepad(self, info.id)
+            pad._set_info(info)
+            self._connected.append(pad)
+
+    def update(self):
+        """Read what happened since the last update."""
+        _check(_lib.compushady_utils_gamepads_update(self._handle))
+        self._frame += 1
+        self._events = None
+        self._scan()
+
+    def __iter__(self):
+        return iter(self._connected)
+
+    def get(self, id):
+        """A pad by id, even if it has been disconnected; None for an id never seen."""
+        return self._pads.get(id)
+
+    @property
+    def events(self):
+        """What happened in the last update, as GamepadEvent namedtuples."""
+        if self._events is None:
+            ptr = ctypes.POINTER(_GamepadEvent)()
+            count = _usize()
+            _check(_lib.compushady_utils_gamepads_events(self._handle, ctypes.byref(ptr), ctypes.byref(count)))
+            self._events = [GamepadEvent(e.kind, e.pad, e.code, e.flags, e.value) for e in (ptr[i] for i in range(count.value))]
+        return self._events
+
+
+# ---------------------------------------------------------------------------------------------
+# Raw HID
+
+HidInfo = collections.namedtuple("HidInfo", "path vendor_id product_id usage_page usage name serial")
+
+
+class _HidListHandle(_Handle):
+    _free = _lib.compushady_utils_hid_list_destroy if HAS_UTILS_HID else None
+
+
+class _HidHandle(_Handle):
+    _free = _lib.compushady_utils_hid_close if HAS_UTILS_HID else None
+
+
+def hid_devices():
+    """The HID devices plugged in now, as HidInfo namedtuples (one for each function of a device)."""
+    _need(HAS_UTILS_HID, "HID")
+    handle = _HidListHandle(_create(_lib.compushady_utils_hid_enumerate))
+    count = _u32()
+    _check(_lib.compushady_utils_hid_list_count(handle, ctypes.byref(count)))
+    devices = []
+    for index in range(count.value):
+        i = _HidInfo()
+        _check(_lib.compushady_utils_hid_list_get(handle, index, ctypes.byref(i)))
+        path, name, serial = [(s or b"").decode("utf8", "replace") for s in (i.path, i.name, i.serial)]
+        devices.append(HidInfo(path, i.vendor_id, i.product_id, i.usage_page, i.usage, name, serial))
+    return devices
+
+
+class HidDevice(object):
+    """An open HID device, from a HidInfo or a path. The first byte of a report given to
+    ``write`` or ``send_feature`` is the report id, 0 when the device has none. Errors are
+    OSError; on Linux opening usually needs a udev rule."""
+
+    def __init__(self, info_or_path):
+        _need(HAS_UTILS_HID, "HID")
+        path = info_or_path.path if isinstance(info_or_path, HidInfo) else info_or_path
+        if "\0" in path:
+            raise ValueError("a NUL in a HID device path")
+        self._handle = _HidHandle(_create(_lib.compushady_utils_hid_open, path.encode("utf8")))
+
+    def _open(self):
+        if self._handle is None:
+            raise ValueError("the HID device is closed")
+        return self._handle
+
+    def read(self, size=64):
+        """The next input report as bytes, b"" if none is waiting. Never blocks."""
+        buffer = (ctypes.c_char * max(size, 0))()
+        count = _usize()
+        _check(_lib.compushady_utils_hid_read(self._open(), buffer, len(buffer), ctypes.byref(count)))
+        return buffer.raw[: count.value]
+
+    def write(self, report):
+        """Send an output report; returns its size."""
+        ptr, length, keep = _readable(report)
+        count = _usize()
+        _check(_lib.compushady_utils_hid_write(self._open(), ptr, length, ctypes.byref(count)))
+        return count.value
+
+    def get_feature(self, report_id, size):
+        """A feature report of up to ``size`` bytes, its id included."""
+        buffer = (ctypes.c_char * max(size, 0))()
+        if size > 0:
+            buffer[0] = bytes(bytearray([report_id]))
+        count = _usize()
+        _check(_lib.compushady_utils_hid_get_feature(self._open(), buffer, len(buffer), ctypes.byref(count)))
+        return buffer.raw[: count.value]
+
+    def send_feature(self, report):
+        ptr, length, keep = _readable(report)
+        _check(_lib.compushady_utils_hid_send_feature(self._open(), ptr, length))
+
+    def close(self):
+        self._handle = None  # its __del__ closes the device
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
