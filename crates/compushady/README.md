@@ -1427,8 +1427,9 @@ with mouselook and cursor locking, is `examples/utils_windows.rs`
 
 ### Image files
 
-PNG, JPEG and TIFF are read and written (the codecs are pure Rust). The format comes from the
-file extension, or from an `Encoding` you pass. A combination a format cannot hold is an
+PNG, JPEG and TIFF are read and written (the codecs are pure Rust). When saving, the format
+comes from the extension (png, jpg/jpeg, tif/tiff) unless an `Encoding` is given; when loading,
+from the file's contents. A combination a format cannot hold is an
 `Error::Value` and no file is left behind.
 
 ```rust,no_run
@@ -1452,7 +1453,7 @@ save_buffer_image("channels.tiff", &buffer, 0, &desc, None)?;
 
 `save_texture` writes mip 0, slice 0 of a 2D texture (BGRA textures are saved as RGBA);
 `load_texture` picks the texture format from the file (3 channels load as 4). `save_binary`
-writes the raw bytes of any resource.
+writes the raw bytes of a buffer, or of mip 0 / slice 0 of a texture.
 
 | Format | Channels | Samples | Notes |
 |---|---|---|---|
@@ -1499,7 +1500,7 @@ The same features are in the C API (`compushady_utils_*`, built with the `utils`
 | `naga` | ✅ | WGSL and GLSL |
 | `spirv-cross` | ✅ | SPIR-V to MSL for Metal (built from source, needs a C++ compiler) |
 | `dxc-download` | ✅ | downloads DXC at build time (skipped offline, on docs.rs, or with `COMPUSHADY_DXC_DOWNLOAD=0`) |
-| `utils-window` | | `compushady::utils::window`: windows and input (winit) |
+| `utils-window` | | `compushady::utils::window`: windows and input (winit; objc2 on macOS) |
 | `utils-image` | | `compushady::utils::image`: PNG, JPEG and TIFF files (png, jpeg-encoder, zune-jpeg, flate2, weezl) |
 | `utils-video` | | `compushady::utils::video`: MP4 muxing (no dependencies) |
 | `utils` | | all three |
