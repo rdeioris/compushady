@@ -10,15 +10,18 @@ pub mod video;
 #[cfg(feature = "utils-window")]
 pub mod window;
 
+#[cfg(any(feature = "utils-image", feature = "utils-video"))]
 use crate::Error;
+#[cfg(any(feature = "utils-image", feature = "utils-video"))]
 use std::path::Path;
 
 /// A file error naming the path.
+#[cfg(any(feature = "utils-image", feature = "utils-video"))]
 pub(crate) fn io(path: &Path, e: std::io::Error) -> Error {
     Error::Io(format!("{}: {e}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "utils-image", feature = "utils-video")))]
 mod tests {
     use super::*;
 
