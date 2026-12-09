@@ -10,11 +10,16 @@ publish = false
 name = "mandelbrot"
 crate-type = ["cdylib"]
 
+[features]
+# The same app on compushady::utils (App::run) instead of android-activity's own loop.
+utils = ["compushady/utils-window"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 compushady = { workspace = true, features = ["vulkan"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 log.workspace = true
+winit = { version = "0.30", features = ["android-native-activity"] }
 
 [build-dependencies]
 # HLSL -> SPIR-V happens on the host at build time (DXC has no Android build yet).

@@ -91,8 +91,14 @@ mod app {
     }
 }
 
+#[cfg(all(target_os = "android", feature = "utils"))]
+mod utils_main;
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
+    #[cfg(feature = "utils")]
+    utils_main::main(app);
+    #[cfg(not(feature = "utils"))]
     app::main(app);
 }

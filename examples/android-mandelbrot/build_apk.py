@@ -4,7 +4,9 @@ Needs: Rust with the aarch64-linux-android target, the Android SDK (build-tools 
 and the NDK. Paths come from ANDROID_HOME/ANDROID_SDK_ROOT and ANDROID_NDK_HOME (newest
 installed versions are picked otherwise). The APK is signed with the SDK debug keystore.
 
-    python build_apk.py [--install] [--run]
+    python build_apk.py [--utils] [--install] [--run]
+
+--utils builds the variant on compushady::utils (App::run).
 """
 import glob
 import os
@@ -61,10 +63,11 @@ def main():
     env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"] = clang
     env["CC_aarch64_linux_android"] = clang
     env["AR_aarch64_linux_android"] = tool(bin_dir, "llvm-ar")
-    subprocess.check_call(
-        ["cargo", "build", "--release", "--target", TARGET, "-p", "compushady-android-mandelbrot"], cwd=ROOT, env=env
-    )
-    library = os.path.join(ROOT, "target", TARGET, "release", "libmandelbrot.so")
+    cargo = ["cargo", "build", "--release", "--target", TARGET, "-p", "compushady-android-mandelbrot"]
+    if "--utils" in sys.argv:
+        cargo += ["--features", "utils"]
+    subprocess.check_call(cargo, cwd=ROOT, env=env)
+    library = os.path.join(os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target")), TARGET, "release", "libmandelbrot.so")
 
     out = os.path.join(ROOT, "target", "android-mandelbrot")
     if os.path.isdir(out):

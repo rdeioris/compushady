@@ -156,7 +156,9 @@ pub(super) struct State {
     created_any: bool,
     focused: Option<WindowId>,
     suspended: bool,
-    /// Set while `run`'s frame closure runs (Task 8): windows are created at once.
+    /// Set by `run`'s Runner for exactly the duration of one call of the frame closure: it is
+    /// the `&ActiveEventLoop` winit passed to `about_to_wait`, which stays borrowed (alive) for
+    /// that whole call. `create_window` dereferences it only while it is `Some`.
     pub(super) active: Option<*const ActiveEventLoop>,
     wait: bool,
     /// Events were gathered by `create_window` since the last frame began: keep them.
@@ -388,6 +390,29 @@ impl App {
         Ok(App { state: State::new(), event_loop: Some(event_loop) })
     }
 
+    /// Android: the `AndroidApp` the android-activity entry point receives.
+    #[cfg(target_os = "android")]
+    pub fn new_android(app: winit::platform::android::activity::AndroidApp) -> Result<App> {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let mut builder = EventLoop::builder();
+        builder.with_android_app(app);
+        Self::build(&mut builder)
+    }
+
+    /// Every platform. Calls `frame` once per frame (also while suspended), after the frame's
+    /// events are collected, until `exit` is called or the windows that were created are all
+    /// closed; then returns (where winit never returns, neither does this).
+    pub fn run(mut self, frame: impl FnMut(&mut App) -> Result<()> + 'static) -> Result<()> {
+        let event_loop = self.event_loop.take().ok_or_else(|| Error::Value("the App is already running".into()))?;
+        // Events gathered by earlier create_window calls stay visible to the first frame and are
+        // cleared after it like any other: the carry/delivered bookkeeping is for poll/wait only.
+        self.state.carry = false;
+        self.state.delivered = 0;
+        let mut runner = Runner { app: self, frame: Box::new(frame), result: Ok(()) };
+        event_loop.run_app(&mut runner).map_err(|e| Error::Backend(format!("event loop: {e}")))?;
+        runner.result
+    }
+
     /// Create a window and its swapchain on `device`. With poll/wait it returns once the
     /// window exists; inside `run`'s frame it is created at once (on Android, at the next
     /// resume when suspended).
@@ -399,7 +424,9 @@ impl App {
         let id = WindowId(self.state.next_id);
         self.state.pending.push((id, device.clone(), desc.clone()));
         if let Some(el) = self.state.active {
-            // SAFETY: `active` is set only while `about_to_wait` borrows the ActiveEventLoop.
+            // SAFETY: `active` is set by the Runner only around the frame closure, inside
+            // `about_to_wait`, whose `&ActiveEventLoop` outlives that call; it is reset to None
+            // right after, and this runs on the event loop thread (App is !Send), within the closure.
             self.state.create_pending(unsafe { &*el });
             self.state.take_failure(id)?;
             return Ok(id);
@@ -488,6 +515,57 @@ impl App {
     /// Open windows, in creation order.
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         self.state.windows.iter().filter(|w| w.open)
+    }
+}
+
+struct Runner {
+    app: App,
+    frame: Box<dyn FnMut(&mut App) -> Result<()>>,
+    result: Result<()>,
+}
+
+impl ApplicationHandler for Runner {
+    fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
+        self.app.state.new_events(el, cause);
+    }
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        self.app.state.resumed(el);
+    }
+    fn suspended(&mut self, el: &ActiveEventLoop) {
+        self.app.state.suspended(el);
+    }
+    fn window_event(&mut self, el: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+        self.app.state.window_event(el, id, event);
+    }
+    fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.app.state.device_event(el, id, event);
+    }
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // After `el.exit()` winit still runs the current iteration to its end: no further frame.
+        if el.exiting() {
+            return;
+        }
+        self.app.state.about_to_wait(el);
+        // `el` is borrowed for this whole call, so the pointer is valid until reset below.
+        self.app.state.active = Some(el as *const ActiveEventLoop);
+        let r = (self.frame)(&mut self.app);
+        self.app.state.active = None;
+        let r = r.and_then(|_| match self.app.state.failed.pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        });
+        if let Err(e) = r {
+            self.result = Err(e);
+            el.exit();
+            return;
+        }
+        if !self.app.state.running() {
+            el.exit();
+            return;
+        }
+        // Everything the frame saw is forgotten; windows created inside it raised no events
+        // (winit delivers them later), so nothing unseen is dropped.
+        self.app.state.begin_frame();
     }
 }
 

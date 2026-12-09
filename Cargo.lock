@@ -402,6 +402,7 @@ dependencies = [
  "android_logger",
  "compushady",
  "log",
+ "winit",
 ]
 
 [[package]]
