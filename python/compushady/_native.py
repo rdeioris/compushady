@@ -388,6 +388,17 @@ class _NativeResource(ctypes.Structure):
     _fields_ = [("version", ctypes.c_uint32), ("handles", ctypes.c_uint64 * 2), ("offset", ctypes.c_uint64), ("state", ctypes.c_uint32)]
 
 
+class _VideoEncoderDesc(ctypes.Structure):
+    _fields_ = [
+        ("codec", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("fps", ctypes.c_uint32),
+        ("bitrate", ctypes.c_uint64),
+        ("gop", ctypes.c_uint32),
+    ]
+
+
 def _struct_from(cls, native):
     """`native` as a `cls`: its bytes, or an int address of one."""
     if isinstance(native, int):
@@ -562,6 +573,10 @@ _sig("compushady_resource_copy_to_submit", [_vp, _vp, ctypes.POINTER(_CopyRegion
 _sig("compushady_fence_is_done", [_vp], _u32)
 _sig("compushady_fence_wait", [_vp])
 _sig("compushady_fence_free", [_vp], None)
+_sig("compushady_device_create_video_encoder", [_vp, ctypes.POINTER(_VideoEncoderDesc), _out])
+_sig("compushady_video_encoder_encode", [_vp, _vp, _u32, ctypes.POINTER(_vp), ctypes.POINTER(_usize)])
+_sig("compushady_video_encoder_destroy", [_vp], None)
+_sig("compushady_bytes_free", [_vp, _usize], None)
 _sig(
     "compushady_device_create_rasterizer",
     [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_vp), _u32, _vp]
@@ -991,6 +1006,12 @@ class Device(_Handle):
         resource = Resource(handle)
         resource._owner = owner
         return resource
+
+    def create_video_encoder(self, width, height, fps, bitrate, gop):
+        """An H.264 encoder (NotImplementedError where the device has none: on Vulkan the
+        video queue needs ``COMPUSHADY_VIDEO=1`` in the environment)."""
+        desc = _VideoEncoderDesc(0, width, height, fps, bitrate, gop)
+        return VideoEncoder(_create(_lib.compushady_device_create_video_encoder, self, ctypes.byref(desc)))
 
     def get_debug_messages(self):
         messages = _take_string(_lib.compushady_device_debug_messages(self))
@@ -2125,6 +2146,19 @@ class CommandList(_Handle):
         _check(
             _lib.compushady_command_list_draw_indexed_indirect(self, rasterizer, args, offset, draw_count, stride, count, count_offset, ptr, length)
         )
+
+
+class VideoEncoder(_Handle):
+    _free = _lib.compushady_video_encoder_destroy
+
+    def encode(self, resource, force_idr):
+        data = _vp()
+        size = _usize()
+        _check(_lib.compushady_video_encoder_encode(self, resource, 1 if force_idr else 0, ctypes.byref(data), ctypes.byref(size)))
+        try:
+            return ctypes.string_at(data, size.value) if size.value else b""
+        finally:
+            _lib.compushady_bytes_free(data, size.value)
 
 
 class Fence(_Handle):

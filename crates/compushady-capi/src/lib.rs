@@ -1638,6 +1638,79 @@ pub unsafe extern "C" fn compushady_fence_free(fence: *mut CompushadyFence) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Video encoding
+
+pub struct CompushadyVideoEncoder(cs::VideoEncoder);
+
+#[repr(C)]
+pub struct CompushadyVideoEncoderDesc {
+    /// 0 = H.264.
+    pub codec: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u64,
+    pub gop: u32,
+}
+
+/// Hands `bytes` to the caller as `*data`/`*size`; free them with `compushady_bytes_free`.
+unsafe fn owned_bytes(bytes: Vec<u8>, data: *mut *mut u8, size: *mut usize) -> Result<(), i32> {
+    if data.is_null() || size.is_null() {
+        return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL output pointer".into()));
+    }
+    let boxed = bytes.into_boxed_slice();
+    let len = boxed.len();
+    unsafe {
+        *data = Box::into_raw(boxed) as *mut u8;
+        *size = len;
+    }
+    Ok(())
+}
+
+/// Release bytes returned by this library (`data` and `size` as it returned them).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_bytes_free(data: *mut u8, size: usize) {
+    if !data.is_null() {
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(data, size)) });
+    }
+}
+
+/// An H.264 encoder of NV12 pictures of `desc->width` x `desc->height` (even). UNSUPPORTED where
+/// the device has no encoder (Vulkan needs video enabled: COMPUSHADY_VIDEO=1).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_video_encoder(device: *const CompushadyDevice, desc: *const CompushadyVideoEncoderDesc, encoder: *mut *mut CompushadyVideoEncoder) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let c = unsafe { desc.as_ref() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL video encoder desc".into()))?;
+        if c.codec != 0 {
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown video codec {}", c.codec)));
+        }
+        let desc = cs::VideoEncoderDesc { codec: cs::VideoCodec::H264, width: c.width, height: c.height, fps: c.fps, bitrate: c.bitrate, gop: c.gop };
+        let e = d.0.create_video_encoder(desc).check()?;
+        unsafe { out(encoder, CompushadyVideoEncoder(e)) }
+    })
+}
+
+/// Encodes `picture` (an NV12 texture of the encoder's size): one access unit, Annex B, into
+/// `*data`/`*size` (free with `compushady_bytes_free`). An IDR frame when `force_idr` is nonzero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_video_encoder_encode(encoder: *const CompushadyVideoEncoder, picture: *const CompushadyResource, force_idr: u32, data: *mut *mut u8, size: *mut usize) -> i32 {
+    guard(|| {
+        let (e, p) = unsafe { (obj(encoder)?, obj(picture)?) };
+        if force_idr != 0 {
+            e.0.request_idr();
+        }
+        let bytes = e.0.encode(&p.0).check()?;
+        unsafe { owned_bytes(bytes, data, size) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_video_encoder_destroy(encoder: *mut CompushadyVideoEncoder) {
+    unsafe { free(encoder) }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Ray tracing: acceleration structures and ray tracing pipelines
 
 pub struct CompushadyBlas(cs::Blas);

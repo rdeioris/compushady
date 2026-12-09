@@ -648,6 +648,28 @@ class Texture3D(Resource):
         return self.handle.row_pitch
 
 
+class VideoEncoder(object):
+    """H.264 encoder of NV12 Texture2D pictures (Annex B access units). Vulkan only, and the
+    device needs its video queue: set ``COMPUSHADY_VIDEO=1`` before the first device is made.
+    Raises NotImplementedError where there is no encoder."""
+
+    def __init__(self, width, height, bitrate=8000000, fps=30, gop=60, device=None):
+        self.device = device if device else get_current_device()
+        self.width = width
+        self.height = height
+        self.handle = self.device.create_video_encoder(width, height, fps, bitrate, gop)
+
+    def picture(self):
+        """An NV12 Texture2D of this encoder's size, on its device."""
+        from compushady.formats import NV12
+
+        return Texture2D(self.width, self.height, NV12, device=self.device)
+
+    def encode(self, picture, force_idr=False):
+        """The access unit (Annex B bytes) of ``picture``, an IDR frame when ``force_idr``."""
+        return self.handle.encode(picture.handle, bool(force_idr))
+
+
 class Swapchain:
     def __init__(
         self, window_handle, format, num_buffers=3, device=None, width=0, height=0
