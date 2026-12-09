@@ -8,6 +8,8 @@ use std::path::Path;
 /// `finish`. Frame n is shown at n / fps.
 pub struct Mp4Writer<W: Write + Seek> {
     out: Option<W>,
+    /// Names the file in write errors: the path, or "MP4" for a writer of your own.
+    label: String,
     width: u32,
     height: u32,
     fps: u32,
@@ -22,35 +24,41 @@ pub struct Mp4Writer<W: Write + Seek> {
     pps: Option<Vec<u8>>,
 }
 
-fn io_err(e: std::io::Error) -> Error {
-    Error::Io(format!("MP4: {e}"))
+fn io_err(label: &str, e: std::io::Error) -> Error {
+    Error::Io(format!("{label}: {e}"))
 }
 
 impl Mp4Writer<BufWriter<File>> {
+    /// Create `path` and write the MP4 header; write errors name the path.
     pub fn create(path: impl AsRef<Path>, desc: &VideoEncoderDesc) -> Result<Self> {
         let path = path.as_ref();
         let file = File::create(path).map_err(|e| crate::utils::io(path, e))?;
-        Mp4Writer::new(BufWriter::new(file), desc)
+        Mp4Writer::with_label(BufWriter::new(file), desc, path.display().to_string())
     }
 }
 
 impl<W: Write + Seek> Mp4Writer<W> {
     /// Uses `desc.width`, `desc.height` and `desc.fps`.
-    pub fn new(mut out: W, desc: &VideoEncoderDesc) -> Result<Self> {
+    pub fn new(out: W, desc: &VideoEncoderDesc) -> Result<Self> {
+        Self::with_label(out, desc, "MP4".to_string())
+    }
+
+    fn with_label(mut out: W, desc: &VideoEncoderDesc, label: String) -> Result<Self> {
         if desc.width == 0 || desc.height == 0 || desc.fps == 0 || desc.width > u16::MAX as u32 || desc.height > u16::MAX as u32 {
             return Err(Error::Value(format!("MP4 needs a size of 1 to 65535 and a non zero fps, not {}x{} at {}", desc.width, desc.height, desc.fps)));
         }
-        let base = out.stream_position().map_err(io_err)?;
+        let base = out.stream_position().map_err(|e| io_err(&label, e))?;
         let mut head = Vec::with_capacity(48);
         head.extend(bx(b"ftyp", [&b"isom"[..], &0x200u32.to_be_bytes(), b"isom", b"iso2", b"avc1", b"mp41"].concat()));
         // mdat with a 64-bit size, patched by finish.
         head.extend(1u32.to_be_bytes());
         head.extend(b"mdat");
         head.extend(0u64.to_be_bytes());
-        out.write_all(&head).map_err(io_err)?;
-        Ok(Self { out: Some(out), width: desc.width, height: desc.height, fps: desc.fps, mdat: base + 32, pos: base + 48, sizes: Vec::new(), offsets: Vec::new(), sync: Vec::new(), sps: None, pps: None })
+        out.write_all(&head).map_err(|e| io_err(&label, e))?;
+        Ok(Self { out: Some(out), label, width: desc.width, height: desc.height, fps: desc.fps, mdat: base + 32, pos: base + 48, sizes: Vec::new(), offsets: Vec::new(), sync: Vec::new(), sps: None, pps: None })
     }
 
+    /// Frames written so far.
     pub fn frames(&self) -> u64 {
         self.sizes.len() as u64
     }
@@ -94,7 +102,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
             return Err(Error::Value("access unit without a slice".into()));
         }
         let size = u32::try_from(sample.len()).map_err(|_| Error::Value("frame larger than 4 GB".into()))?;
-        out.write_all(&sample).map_err(io_err)?;
+        out.write_all(&sample).map_err(|e| io_err(&self.label, e))?;
         if self.sps.is_none() {
             self.sps = sps.map(<[u8]>::to_vec);
             self.pps = pps.map(<[u8]>::to_vec);
@@ -120,12 +128,13 @@ impl<W: Write + Seek> Mp4Writer<W> {
         };
         let moov = self.moov(&sps, &pps);
         let (mdat, pos) = (self.mdat, self.pos);
+        let label = &self.label;
         let out = self.out.as_mut().ok_or_else(|| Error::Value("the MP4 writer is finished".into()))?;
-        out.seek(SeekFrom::Start(mdat + 8)).map_err(io_err)?;
-        out.write_all(&(pos - mdat).to_be_bytes()).map_err(io_err)?;
-        out.seek(SeekFrom::Start(pos)).map_err(io_err)?;
-        out.write_all(&moov).map_err(io_err)?;
-        out.flush().map_err(io_err)
+        out.seek(SeekFrom::Start(mdat + 8)).map_err(|e| io_err(label, e))?;
+        out.write_all(&(pos - mdat).to_be_bytes()).map_err(|e| io_err(label, e))?;
+        out.seek(SeekFrom::Start(pos)).map_err(|e| io_err(label, e))?;
+        out.write_all(&moov).map_err(|e| io_err(label, e))?;
+        out.flush().map_err(|e| io_err(label, e))
     }
 
     fn moov(&self, sps: &[u8], pps: &[u8]) -> Vec<u8> {
@@ -279,5 +288,46 @@ mod tests {
         assert!(matches!(Mp4Writer::new(Cursor::new(Vec::new()), &bad), Err(Error::Value(_))));
         let empty = Mp4Writer::new(Cursor::new(Vec::new()), &desc()).unwrap();
         assert!(matches!(empty.finish(), Err(Error::Value(_))));
+    }
+
+    /// Fails every write that would grow the data past `ok` bytes.
+    #[derive(Debug)]
+    struct Failing {
+        inner: Cursor<Vec<u8>>,
+        ok: usize,
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.inner.get_ref().len() + buf.len() > self.ok {
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Failing {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn write_errors_name_the_file() {
+        let mut mp4 = Mp4Writer::new(Failing { inner: Cursor::new(Vec::new()), ok: 48 }, &desc()).unwrap();
+        match mp4.write_frame(&au(&[SPS, PPS, IDR])) {
+            Err(Error::Io(m)) => assert!(m.starts_with("MP4: ") && m.contains("disk full"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let mut mp4 = Mp4Writer::with_label(Failing { inner: Cursor::new(Vec::new()), ok: 1000 }, &desc(), "clip.mp4".into()).unwrap();
+        mp4.write_frame(&au(&[SPS, PPS, IDR])).unwrap();
+        mp4.out.as_mut().unwrap().ok = 0;
+        match mp4.finish() {
+            Err(Error::Io(m)) => assert!(m.starts_with("clip.mp4: "), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 }
