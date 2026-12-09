@@ -1386,7 +1386,8 @@ heap writes), before the backend sees them. The message names the limit and the 
 
 Optional helpers for the things almost every program needs around the GPU: a window with input,
 image files, and MP4 files. They are off by default and not built on `wasm32`; turn them on with
-the `utils` feature, or one by one with `utils-window`, `utils-image` and `utils-video`.
+the `utils` feature, or one by one with `utils-window`, `utils-image` and `utils-video`. Gamepads
+and raw HID have their own features, `utils-gamepad` and `utils-hid`.
 
 ### Windows and input
 
@@ -1544,9 +1545,76 @@ mp4.finish()?;
 # fn main() {}
 ```
 
-The same features are in the C API (`compushady_utils_*`; `compushady-capi` has no features: utils
-is always on, except the window part on Android) and in Python as `compushady.utils`. File errors
-are `COMPUSHADY_ERROR_IO` (14) in C and `OSError` in Python, with the path and the OS message.
+### Gamepads
+
+Any pad the system knows, with buttons named by position (`SOUTH` is A on an Xbox pad, the cross
+on a PlayStation one). Call `update` once per frame:
+
+```rust,no_run
+# #[cfg(feature = "utils-gamepad")]
+# fn run() -> compushady::Result<()> {
+use compushady::utils::gamepad::{GamepadAxis, GamepadButton, Gamepads, Stick};
+use std::time::Duration;
+
+let mut pads = Gamepads::new()?;
+loop {
+    pads.update();
+    let mut jumped = None;
+    for pad in pads.iter() {
+        let (x, y) = pad.stick(Stick::LEFT); // deadzone applied
+        let gas = pad.axis(GamepadAxis::RIGHT_TRIGGER); // 0 to 1
+        if pad.pressed(GamepadButton::SOUTH) {
+            jumped = Some(pad.id());
+        }
+        # let _ = (x, y, gas);
+    }
+    if let Some(id) = jumped {
+        let _ = pads.rumble(id, 0.5, 0.2, Duration::from_millis(200)); // Unsupported on some pads
+        # break;
+    }
+}
+# Ok(())
+# }
+# fn main() {}
+```
+
+`events()` lists what happened in the last update, connections included; a pad that comes back
+keeps its id. Rumble works on Windows and Linux. On Windows input arrives only while a window of
+the process has focus. On Linux gilrs needs libudev (its headers to build), so the published
+Python wheels for Linux have no gamepads: build the library with
+`cargo build --release -p compushady-capi --features gamepad` to have them.
+`examples/utils_joypad_fractal.py` is a full example in Python.
+
+### Raw HID
+
+Any HID device, as bytes: `devices()` lists them, `HidDevice::open` opens one, `read` (which
+never blocks), `write`, `get_feature` and `send_feature` move its reports.
+
+```rust,no_run
+# #[cfg(all(feature = "utils-hid", any(windows, target_os = "macos", target_os = "linux")))]
+# fn run() -> compushady::Result<()> {
+use compushady::utils::hid::{HidDevice, devices};
+
+for info in devices()? {
+    println!("{:04x}:{:04x} {}", info.vendor_id, info.product_id, info.name);
+}
+if let Some(info) = devices()?.iter().find(|d| d.vendor_id == 0x054c) {
+    let device = HidDevice::open(info)?;
+    let mut report = [0u8; 64];
+    let size = device.read(&mut report)?; // 0: nothing waiting
+    println!("{:02x?}", &report[..size]);
+}
+# Ok(())
+# }
+# fn main() {}
+```
+
+On Linux opening a device usually needs a udev rule. On Windows keyboards and mice open, but
+reading them fails.
+
+The same features are in the C API (`compushady_utils_*`; utils is always on there, except the
+window part on Android) and in Python as `compushady.utils`. File and device errors are
+`COMPUSHADY_ERROR_IO` (14) in C and `OSError` in Python, with the path and the OS message.
 
 ## Cargo features
 
@@ -1561,7 +1629,9 @@ are `COMPUSHADY_ERROR_IO` (14) in C and `OSError` in Python, with the path and t
 | `utils-window` | | `compushady::utils::window`: windows and input (winit; objc2 on macOS) |
 | `utils-image` | | `compushady::utils::image`: PNG, JPEG, TIFF, OpenEXR and Radiance HDR images, DDS and KTX2 textures (png, jpeg-encoder, zune-jpeg, flate2, weezl, ruzstd) |
 | `utils-video` | | `compushady::utils::video`: MP4 muxing (no dependencies) |
-| `utils` | | all three |
+| `utils` | | the three above |
+| `utils-gamepad` | | `compushady::utils::gamepad`: gamepads (gilrs; libudev on Linux) |
+| `utils-hid` | | `compushady::utils::hid`: raw HID on Windows, macOS and Linux (hidapi) |
 
 To keep only what you need, turn off the defaults:
 
