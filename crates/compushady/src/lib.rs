@@ -834,6 +834,11 @@ pub type Buffer = Resource;
 pub type Texture = Resource;
 
 impl Resource {
+    /// The device the resource lives on.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
     pub fn info(&self) -> &ResourceInfo {
         self.inner.info()
     }

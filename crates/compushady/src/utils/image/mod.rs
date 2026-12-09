@@ -1,5 +1,6 @@
 //! Image and binary files from buffers and textures: PNG, JPEG, TIFF (any channel count).
 
+mod gpu;
 mod jpeg;
 mod png;
 mod tiff;
@@ -8,6 +9,9 @@ use crate::{Error, Result};
 use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
+
+pub use gpu::{image_layout, load_texture, save_binary, save_buffer_image, save_texture, texture_format};
+
 
 /// The type of one channel of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

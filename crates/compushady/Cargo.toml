@@ -87,3 +87,7 @@ sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 winit = "0.30"
+
+[[test]]
+name = "utils_image"
+required-features = ["utils-image"]
