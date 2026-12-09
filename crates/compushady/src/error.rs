@@ -35,6 +35,9 @@ pub enum Error {
     /// A backend/driver failure.
     #[error("{0}")]
     Backend(String),
+    /// A file could not be read or written (compushady::utils): the path and the OS message.
+    #[error("{0}")]
+    Io(String),
     /// The GPU device was lost (removed, hung, reset). Sticky: every later fallible call on the
     /// device or its objects returns the same error. `report` is set when breadcrumbs were
     /// enabled ([`BackendOptions::breadcrumbs`](crate::BackendOptions::breadcrumbs)).

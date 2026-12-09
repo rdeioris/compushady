@@ -15,4 +15,4 @@ name = "compushady_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "kms", "naga", "dxc", "spirv-cross"] }
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "kms", "naga", "dxc", "spirv-cross", "utils"] }

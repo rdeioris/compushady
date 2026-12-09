@@ -42,6 +42,13 @@ libc = "0.2"
 pollster = "1"
 thiserror = "2"
 log = "0.4"
+# compushady::utils (optional, off by default)
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+png = "0.17"
+jpeg-encoder = "0.6"
+zune-jpeg = "0.4"
+flate2 = "1"
+weezl = "0.1"
 
 
 # The browser package (js/build.mjs): small and fast to download.

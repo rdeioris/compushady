@@ -47,6 +47,7 @@ pub const COMPUSHADY_ERROR_UNKNOWN_BACKEND: i32 = 10;
 pub const COMPUSHADY_ERROR_COMPILER: i32 = 11;
 pub const COMPUSHADY_ERROR_SHADER: i32 = 12;
 pub const COMPUSHADY_ERROR_DEVICE_LOST: i32 = 13;
+pub const COMPUSHADY_ERROR_IO: i32 = 14;
 
 pub const COMPUSHADY_SEVERITY_ERROR: u32 = 0;
 pub const COMPUSHADY_SEVERITY_WARNING: u32 = 1;
@@ -134,6 +135,7 @@ fn fail(e: cs::Error) -> i32 {
         cs::Error::Compiler(_) => COMPUSHADY_ERROR_COMPILER,
         cs::Error::Shader { .. } => COMPUSHADY_ERROR_SHADER,
         cs::Error::DeviceLost { .. } => COMPUSHADY_ERROR_DEVICE_LOST,
+        cs::Error::Io(_) => COMPUSHADY_ERROR_IO,
     };
     let code = set_error(code, e.to_string());
     if let cs::Error::Shader { diagnostics, .. } = &e {

@@ -34,6 +34,11 @@ naga = ["dep:naga"]
 # SPIR-V -> MSL (Metal) and GLSL through SPIRV-Cross (built from source by the crate):
 # keeps typed buffers and the legacy Metal binding layout.
 spirv-cross = ["dep:spirv-cross2"]
+# compushady::utils: windows and input (winit), image files, MP4 muxing. Not on wasm32.
+utils = ["utils-window", "utils-image", "utils-video"]
+utils-window = ["dep:winit", "dep:objc2"]
+utils-image = ["dep:png", "dep:jpeg-encoder", "dep:zune-jpeg", "dep:flate2", "dep:weezl"]
+utils-video = []
 
 [dependencies]
 thiserror.workspace = true
@@ -49,6 +54,15 @@ spirv-cross2 = { version = "0.7", optional = true, default-features = false, fea
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ash = { workspace = true, optional = true }
 ash-window = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+jpeg-encoder = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+weezl = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, optional = true, features = ["android-native-activity"] }
 
 # Browsers are single threaded: let wgpu's WebGPU objects satisfy the Send + Sync backend traits.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
