@@ -67,6 +67,14 @@ class NativeAdoptTests(unittest.TestCase):
         a = Texture2D.adopt(adopter, t.export_native(), 4, 4, R8G8B8A8_UNORM, owner=t)
         self.assertEqual((a.width, a.height), (4, 4))
 
+    def test_texture_mips_slices(self):
+        exporter = compushady.get_current_device()
+        adopter = Device.adopt(exporter.export_native(), owner=exporter)
+        t = Texture2D(8, 8, R8G8B8A8_UNORM, slices=3, mips=0)
+        a = Texture2D.adopt(adopter, t.export_native(), 8, 8, R8G8B8A8_UNORM, owner=t, slices=3, mips=0)
+        self.assertEqual((a.slices, a.mips), (t.slices, t.mips))
+        self.assertEqual((a.slices, a.mips), (3, 4))
+
     def test_errors(self):
         native = bytearray(compushady.get_current_device().export_native())
         struct.pack_into("<I", native, 0, 99)

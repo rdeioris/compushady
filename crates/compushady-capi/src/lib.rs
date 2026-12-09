@@ -1681,7 +1681,7 @@ pub unsafe extern "C" fn compushady_bytes_free(data: *mut u8, size: usize) {
 pub unsafe extern "C" fn compushady_device_create_video_encoder(device: *const CompushadyDevice, desc: *const CompushadyVideoEncoderDesc, encoder: *mut *mut CompushadyVideoEncoder) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let c = unsafe { desc.as_ref() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL video encoder desc".into()))?;
+        let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL video encoder desc".into()))?;
         if c.codec != 0 {
             return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown video codec {}", c.codec)));
         }

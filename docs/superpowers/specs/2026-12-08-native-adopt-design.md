@@ -109,7 +109,7 @@ Both copies submit to the same queues and use the same memory. There are three r
 - **Python:**
   - `compushady.Device.adopt(native: bytes | int)` takes either the packed struct or a pointer
     to it.
-  - `Buffer.adopt(device, native, size, heap=HEAP_DEFAULT, stride=0, format=0)` and
+  - `Buffer.adopt(device, native, size, heap_type=HEAP_DEFAULT, stride=0, format=0)` and
     `Texture2D.adopt(device, native, width, height, format)` return ordinary objects that can
     be bound anywhere.
   - A host library fills a `NativeDevice` and `NativeResource` with its own crate's

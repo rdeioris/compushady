@@ -575,13 +575,18 @@ class Texture2D(Resource):
         )
 
     @classmethod
-    def adopt(cls, device, native, width, height, format, owner=None):
+    def adopt(cls, device, native, width, height, format, owner=None, slices=1, mips=1, mutable_format=False):
         """A Texture2D exported by another copy of compushady sharing `device` (see Device.adopt).
-        `owner` is kept referenced: pass the exporting object so it outlives this one."""
+        `owner` is kept referenced: pass the exporting object so it outlives this one.
+        `slices`, `mips` (0 for the whole chain) and `mutable_format` describe the exported texture."""
+        from compushady import _native
+
+        if mips == 0:
+            mips = max(width, height).bit_length()
         self = cls.__new__(cls)
         self.device = device
         self.heap = None
-        self.handle = device.adopt_texture(native, _TextureDesc(2, width, height, 1, 1, 1, format, 0, 0), owner)
+        self.handle = device.adopt_texture(native, _native._TextureDesc(2, width, height, 1, slices, mips, format, 0, 1 if mutable_format else 0), owner)
         return self
 
     @property
@@ -651,6 +656,8 @@ class Texture3D(Resource):
 class VideoEncoder(object):
     """H.264 encoder of NV12 Texture2D pictures (Annex B access units). Vulkan only, and the
     device needs its video queue: set ``COMPUSHADY_VIDEO=1`` before the first device is made.
+    An adopted Vulkan device gets its video queue from the exporting device (if that one was
+    created with it), regardless of the adopter's ``COMPUSHADY_VIDEO``.
     Raises NotImplementedError where there is no encoder."""
 
     def __init__(self, width, height, bitrate=8000000, fps=30, gop=60, device=None):
@@ -986,7 +993,7 @@ class Compute(_NamedBind):
         self.handle.bind_uav(index, uav.handle)
 
 
-from compushady._native import Device, _TextureDesc  # noqa: E402,F401  (Device.adopt, Texture2D.adopt)
+from compushady._native import Device  # noqa: E402,F401  (Device.adopt)
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)
 from compushady._native import (  # noqa: E402,F401
