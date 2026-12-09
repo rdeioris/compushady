@@ -13,8 +13,8 @@ _REASON = []
 
 
 def unsupported_reason():
-    """Why this backend cannot adopt (wgpu has no native devices; D3D12 and Metal adoption is not
-    there yet), or None. Probed once: adopting a device is not free."""
+    """Why this backend cannot adopt (wgpu has no native devices), or None. Probed once: adopting
+    a device is not free."""
     if not _REASON:
         _REASON.append(_probe())
     return _REASON[0]
@@ -22,12 +22,10 @@ def unsupported_reason():
 
 def _probe():
     device = compushady.get_current_device()
-    if device.backend != "vulkan":
-        return "{0} cannot adopt devices yet".format(device.backend)
     try:
         Device.adopt(device.export_native())
     except NotImplementedError as e:
-        return "{0} cannot adopt devices yet: {1}".format(device.backend, e)
+        return "{0} cannot adopt devices: {1}".format(device.backend, e)
     return None
 
 

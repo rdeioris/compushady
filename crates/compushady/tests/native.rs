@@ -251,3 +251,39 @@ fn wgpu_refuses() {
         assert!(matches!(d.export_native(), Err(Error::Unsupported(_))));
     }
 }
+
+/// The adopter encodes H.264 from an NV12 picture the exporter filled, where the exporter's
+/// device has an encoder (with the video queue requested: Vulkan opens it only then).
+#[test]
+fn video_encode_on_an_adopted_device() {
+    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    let backends = BackendKind::available().into_iter().filter(|b| *b != BackendKind::Wgpu && only.is_none_or(|o| o == *b));
+    for exporter in backends.filter_map(|b| Device::pick_best(Device::discover_with(b, BackendOptions { video: true, ..Default::default() }).ok()?).ok()) {
+        let (w, h) = (320, 240);
+        let desc = VideoEncoderDesc { width: w, height: h, gop: 4, ..Default::default() };
+        match exporter.create_video_encoder(desc) {
+            Ok(_) => {}
+            Err(Error::Unsupported(why)) => {
+                println!("skipped: {:?}: {why}", exporter.backend());
+                continue;
+            }
+            Err(e) => panic!("{:?}: {e}", exporter.backend()),
+        }
+        let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
+        let nv12 = exporter.create_texture(TextureDesc::d2(w, h, Format::NV12)).unwrap();
+        for (plane, value) in [(Plane::Y, 90u8), (Plane::Uv, 128u8)] {
+            let l = nv12.plane_layout(0, plane).unwrap();
+            let staging = exporter.create_buffer(BufferDesc { size: l.size, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+            staging.upload(&vec![value; l.size as usize], 0).unwrap();
+            staging.copy_to(&nv12, &CopyRegion { dst_plane: plane, ..Default::default() }).unwrap();
+        }
+        let picture = unsafe { adopter.adopt_texture(&nv12.export_native().unwrap(), TextureDesc::d2(w, h, Format::NV12)) }.unwrap();
+        let enc = adopter.create_video_encoder(desc).unwrap();
+        for frame in 0..3 {
+            let data = enc.encode(&picture).unwrap();
+            assert!(data.len() > 4 && (data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])), "{:?}: frame {frame} is not Annex B", exporter.backend());
+        }
+        drop((enc, picture));
+        clean(&adopter);
+    }
+}
