@@ -410,12 +410,16 @@ impl App {
     /// (polling continuously; while suspended, Android, the loop blocks between events and
     /// `frame` is called once per wake-up), until `exit` is called or the windows that were created are all
     /// closed; then returns (where winit never returns, neither does this).
+    ///
+    /// Frames keep coming while the system holds the loop in a window's modal move or resize
+    /// (Windows, dragging the title bar or a border; macOS, live resize), unlike `poll` and
+    /// `wait`, which only return when it ends.
     pub fn run(mut self, frame: impl FnMut(&mut App) -> Result<()> + 'static) -> Result<()> {
         let event_loop = self.event_loop.take().ok_or_else(|| Error::Value("the App is already running".into()))?;
         // Drops what an earlier poll/wait already handed out; events gathered by create_window
         // calls since stay visible to the first frame.
         self.state.begin_frame();
-        let mut runner = Runner { app: self, frame: Box::new(frame), result: Ok(()) };
+        let mut runner = Runner { app: self, frame: Box::new(frame), result: Ok(()), last_frame: Instant::now() };
         event_loop.run_app(&mut runner).map_err(|e| Error::Backend(format!("event loop: {e}")))?;
         runner.result
     }
@@ -529,12 +533,51 @@ struct Runner {
     app: App,
     frame: Box<dyn FnMut(&mut App) -> Result<()>>,
     result: Result<()>,
+    /// When the last frame ended.
+    last_frame: Instant,
 }
+
+/// A redraw this long after the last frame ended means the loop stopped reaching
+/// `about_to_wait`: a modal move or resize is running, and the frame is drawn from the redraw.
+const STALLED: Duration = Duration::from_millis(2);
 
 impl Runner {
     /// Poll while running; block between events while suspended (nothing to render to).
     fn set_flow(&self, el: &ActiveEventLoop) {
         el.set_control_flow(if self.app.state.suspended { ControlFlow::Wait } else { ControlFlow::Poll });
+    }
+
+    /// One frame: the callback, then errors, exit and the next frame's start.
+    fn frame(&mut self, el: &ActiveEventLoop) {
+        // `el` is borrowed for this whole call, so the pointer is valid until reset below.
+        self.app.state.active = Some(el as *const ActiveEventLoop);
+        let r = (self.frame)(&mut self.app);
+        self.app.state.active = None;
+        self.last_frame = Instant::now();
+        let r = r.and_then(|_| match self.app.state.failed.pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        });
+        if let Err(e) = r {
+            self.result = Err(e);
+            el.exit();
+            return;
+        }
+        if !self.app.state.running() {
+            el.exit();
+            return;
+        }
+        // Everything the frame saw is forgotten; windows created inside it raised no events
+        // (winit delivers them later), so nothing unseen is dropped.
+        self.app.state.begin_frame();
+    }
+
+    /// Keep a redraw pending on every window: a modal loop only delivers redraws, so one must be
+    /// waiting when it starts, and each one asks for the next.
+    fn request_redraws(&self) {
+        for w in self.app.state.windows.iter().filter(|w| w.open) {
+            w.window.request_redraw();
+        }
     }
 }
 
@@ -552,7 +595,22 @@ impl ApplicationHandler for Runner {
         self.set_flow(el);
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
         self.app.state.window_event(el, id, event);
+        if !redraw || el.exiting() || self.app.state.suspended {
+            return;
+        }
+        // In the normal loop a redraw comes right after a frame (about_to_wait) and is only
+        // re-armed; a late one means the system is running a modal loop: draw from here.
+        if self.last_frame.elapsed() >= STALLED {
+            self.app.state.about_to_wait(el);
+            self.frame(el);
+        }
+        if !el.exiting() {
+            if let Some(w) = self.app.state.windows.iter().find(|w| w.open && w.window.id() == id) {
+                w.window.request_redraw();
+            }
+        }
     }
     fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         self.app.state.device_event(el, id, event);
@@ -568,26 +626,10 @@ impl ApplicationHandler for Runner {
             return;
         }
         self.app.state.about_to_wait(el);
-        // `el` is borrowed for this whole call, so the pointer is valid until reset below.
-        self.app.state.active = Some(el as *const ActiveEventLoop);
-        let r = (self.frame)(&mut self.app);
-        self.app.state.active = None;
-        let r = r.and_then(|_| match self.app.state.failed.pop() {
-            Some((_, e)) => Err(e),
-            None => Ok(()),
-        });
-        if let Err(e) = r {
-            self.result = Err(e);
-            el.exit();
-            return;
+        self.frame(el);
+        if !el.exiting() && !self.app.state.suspended {
+            self.request_redraws();
         }
-        if !self.app.state.running() {
-            el.exit();
-            return;
-        }
-        // Everything the frame saw is forgotten; windows created inside it raised no events
-        // (winit delivers them later), so nothing unseen is dropped.
-        self.app.state.begin_frame();
     }
 }
 

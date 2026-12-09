@@ -137,6 +137,43 @@ class UtilsTests(unittest.TestCase):
         b.close()
         self.assertFalse(app.poll())
 
+    _RUN_SCRIPT = """
+import compushady
+from compushady import Texture2D
+from compushady.formats import B8G8R8A8_UNORM
+from compushady.utils import App
+
+app = App()
+window = app.create_window(title="run", width=128, height=96)
+texture = Texture2D(128, 96, B8G8R8A8_UNORM)
+frames = []
+
+def frame(app):
+    frames.append(len(app.events))
+    window.present(texture)
+    if len(frames) == 5:
+        raise ValueError("stop at 5")
+
+try:
+    app.run(frame)
+except ValueError as e:
+    print("raised", e, len(frames))
+try:
+    app.run(frame)
+except Exception as e:
+    print("again", type(e).__name__, e)
+"""
+
+    @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
+    def test_run(self):
+        # One App per process: run in a fresh interpreter.
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._RUN_SCRIPT], universal_newlines=True)
+        self.assertIn("raised stop at 5 5", out)
+        self.assertIn("again ValueError the app has already run", out)
+
 
 if __name__ == "__main__":
     unittest.main()

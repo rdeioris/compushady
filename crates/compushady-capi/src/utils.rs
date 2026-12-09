@@ -180,9 +180,26 @@ mod window_api {
     use std::time::Duration;
 
     pub struct CompushadyApp {
-        app: App,
+        /// None once `compushady_utils_app_run` has taken it.
+        app: Option<App>,
+        /// The App `run` owns, while its frame callback runs.
+        active: *mut App,
         text: CString,
     }
+
+    impl CompushadyApp {
+        fn app(&mut self) -> Result<&mut App, i32> {
+            if !self.active.is_null() {
+                // SAFETY: set only for the duration of a frame callback, by `run`, which owns it.
+                return Ok(unsafe { &mut *self.active });
+            }
+            self.app.as_mut().ok_or_else(|| value_error("the app has run: only compushady_utils_app_destroy is left".into()))
+        }
+    }
+
+    /// The frame callback of `compushady_utils_app_run`: 0 to continue, anything else stops the
+    /// loop and `run` returns it.
+    pub type CompushadyFrameCallback = unsafe extern "C" fn(app: *mut CompushadyApp, user_data: *mut c_void) -> i32;
 
     #[repr(C)]
     pub struct CompushadyWindowDesc {
@@ -197,12 +214,12 @@ mod window_api {
         pub close_on_request: u32,
     }
 
-    fn window(app: &CompushadyApp, id: u64) -> Result<&Window, i32> {
-        app.app.window(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
+    fn window(app: &mut CompushadyApp, id: u64) -> Result<&Window, i32> {
+        app.app()?.window(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
     }
 
     fn window_mut(app: &mut CompushadyApp, id: u64) -> Result<&mut Window, i32> {
-        app.app.window_mut(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
+        app.app()?.window_mut(WindowId(id)).ok_or_else(|| value_error(format!("no window {id}")))
     }
 
     unsafe fn put<T>(dst: *mut T, v: T) -> Result<(), i32> {
@@ -237,7 +254,7 @@ mod window_api {
                 return Err(value_error("unexpected NULL output pointer".into()));
             }
             let a = App::new().check()?;
-            unsafe { out(app, CompushadyApp { app: a, text: CString::default() }) }
+            unsafe { out(app, CompushadyApp { app: Some(a), active: ptr::null_mut(), text: CString::default() }) }
         })
     }
 
@@ -256,7 +273,7 @@ mod window_api {
             let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL window desc".into()))?;
             let title = if c.title.is_null() { "compushady".to_string() } else { unsafe { str_arg(c.title)? }.to_string() };
             let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0 };
-            let w = a.app.create_window(&d.0, &desc).check()?;
+            let w = a.app()?.create_window(&d.0, &desc).check()?;
             unsafe { put(id, w.0) }
         })
     }
@@ -264,7 +281,7 @@ mod window_api {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_app_poll(app: *mut CompushadyApp, running: *mut u32) -> i32 {
         guard(|| {
-            let r = unsafe { obj_mut(app)? }.app.poll().check()?;
+            let r = unsafe { obj_mut(app)? }.app()?.poll().check()?;
             unsafe { put(running, r as u32) }
         })
     }
@@ -273,8 +290,46 @@ mod window_api {
     pub unsafe extern "C" fn compushady_utils_app_wait(app: *mut CompushadyApp, timeout_ms: i64, running: *mut u32) -> i32 {
         guard(|| {
             let timeout = (timeout_ms >= 0).then(|| Duration::from_millis(timeout_ms as u64));
-            let r = unsafe { obj_mut(app)? }.app.wait(timeout).check()?;
+            let r = unsafe { obj_mut(app)? }.app()?.wait(timeout).check()?;
             unsafe { put(running, r as u32) }
+        })
+    }
+
+    /// Drive the app with its own loop: `frame(app, user_data)` runs once per frame (where a
+    /// poll loop would run one iteration), and keeps running while a window is dragged or
+    /// resized, which blocks `poll` and `wait`. Inside it use this same `app` pointer with every
+    /// other call (`poll`, `wait` and `run` excluded). Returns when `exit` is called or every
+    /// window created is closed (0), when a frame fails (its error), or when `frame` returns
+    /// non-zero (that value). The app is used up: afterwards only `compushady_utils_app_destroy`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_run(app: *mut CompushadyApp, frame: Option<CompushadyFrameCallback>, user_data: *mut c_void) -> i32 {
+        guard(|| {
+            let frame = frame.ok_or_else(|| value_error("NULL frame callback".into()))?;
+            let a = unsafe { obj_mut(app)? };
+            if !a.active.is_null() {
+                return Err(value_error("the app is already running".into()));
+            }
+            let owned = a.app.take().ok_or_else(|| value_error("the app has already run".into()))?;
+            // From here the handle is only reached through the raw pointer: the callback gets it
+            // too and makes its own calls on it.
+            let handle = app;
+            let code = std::rc::Rc::new(std::cell::Cell::new(0));
+            let stop = code.clone();
+            let result = owned.run(move |live| {
+                unsafe { (*handle).active = live as *mut App };
+                let c = unsafe { frame(handle, user_data) };
+                unsafe { (*handle).active = ptr::null_mut() };
+                if c == 0 {
+                    Ok(())
+                } else {
+                    stop.set(c);
+                    Err(cs::Error::Value(format!("the frame callback returned {c}")))
+                }
+            });
+            match code.get() {
+                0 => result.check(),
+                c => Err(set_error(c, format!("the frame callback returned {c}"))),
+            }
         })
     }
 
@@ -282,7 +337,7 @@ mod window_api {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_app_events(app: *mut CompushadyApp, events: *mut *const Event, count: *mut usize) -> i32 {
         guard(|| {
-            let e = unsafe { obj_mut(app)? }.app.events();
+            let e = unsafe { obj_mut(app)? }.app()?.events();
             if events.is_null() || count.is_null() {
                 return Err(value_error("NULL output pointer".into()));
             }
@@ -296,7 +351,7 @@ mod window_api {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_app_exit(app: *mut CompushadyApp) -> i32 {
         guard(|| {
-            unsafe { obj_mut(app)? }.app.exit();
+            unsafe { obj_mut(app)? }.app()?.exit();
             Ok(())
         })
     }
@@ -305,7 +360,7 @@ mod window_api {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_window_is_open(app: *mut CompushadyApp, id: u64, open: *mut u32) -> i32 {
         guard(|| {
-            let o = unsafe { obj_mut(app)? }.app.window(WindowId(id)).is_some_and(|w| w.is_open());
+            let o = unsafe { obj_mut(app)? }.app()?.window(WindowId(id)).is_some_and(|w| w.is_open());
             unsafe { put(open, o as u32) }
         })
     }

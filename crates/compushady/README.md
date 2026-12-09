@@ -1422,9 +1422,15 @@ while app.poll()? {
 
 `App::run` takes a closure called once per frame instead of a loop: it is what an Android app
 needs (see `App::new_android`), because the platform owns the loop. While the app is suspended
-`run` blocks between events, and `Window::swapchain()` is `None`. The full two-window version,
+`run` blocks between events, and `Window::swapchain()` is `None`. `run` also keeps the frames
+coming while a window is dragged or resized: on Windows (and in a macOS live resize) the system
+holds the loop until the mouse is released, which blocks `poll` and `wait`, while `run` draws
+from the redraws the system still delivers. The full two-window version,
 with mouselook and cursor locking, is `examples/utils_windows.rs`
 (`cargo run -p compushady --features utils-window --example utils_windows`; `--run` uses `App::run`).
+`examples/utils_fractals.rs` animates four windows (`--run` to drag them without a pause); its
+Python twin `examples/utils_fractals.py` uses `App.run`, which Python and the C API
+(`compushady_utils_app_run`) have too.
 
 ### Image files
 

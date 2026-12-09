@@ -92,6 +92,10 @@ if HAS_UTILS_WINDOW:
     _sig("compushady_utils_app_wait", [_vp, ctypes.c_int64, ctypes.POINTER(_u32)])
     _sig("compushady_utils_app_events", [_vp, ctypes.POINTER(ctypes.POINTER(_Event)), ctypes.POINTER(_usize)])
     _sig("compushady_utils_app_exit", [_vp])
+    # The frame callback of compushady_utils_app_run: (app, user_data) -> 0 to continue.
+    FRAME_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int32, _vp, _vp)
+    if hasattr(_lib, "compushady_utils_app_run"):  # libraries built before run lack it
+        _sig("compushady_utils_app_run", [_vp, FRAME_CALLBACK, _vp])
     _sig("compushady_utils_window_is_open", [_vp, _u64, ctypes.POINTER(_u32)])
     _sig("compushady_utils_window_size", [_vp, _u64, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
     _sig("compushady_utils_window_scale_factor", [_vp, _u64, ctypes.POINTER(ctypes.c_double)])

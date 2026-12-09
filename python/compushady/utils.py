@@ -434,6 +434,41 @@ class App(object):
     def exit(self):
         _check(_lib.compushady_utils_app_exit(self._handle))
 
+    def run(self, frame):
+        """Let the app drive: ``frame(app)`` is called once per frame, where a ``poll`` loop
+        would run one iteration, and keeps being called while a window is dragged or resized
+        (which blocks ``poll`` and ``wait`` on Windows and macOS). Inside it use the app and its
+        windows as in a poll loop (``events``, ``input``, ``present``, ``exit``...), but not
+        ``poll``, ``wait`` or ``run``. Returns when ``exit`` is called or every window created is
+        closed; an exception raised by ``frame`` stops the loop and is raised here. The app is
+        used up afterwards."""
+        _need_window()
+        from compushady._utils_native import FRAME_CALLBACK
+
+        if not hasattr(_lib, "compushady_utils_app_run"):
+            raise NotImplementedError("this compushady native library has no App.run: rebuild it")
+        raised = []
+
+        def callback(_app, _user_data):
+            if raised:  # never reached: a non-zero return stops the loop
+                return 1
+            self._frame += 1
+            self._events = None
+            try:
+                frame(self)
+            except BaseException as e:  # KeyboardInterrupt and SystemExit included
+                raised.append(e)
+                return 1
+            return 0
+
+        native = FRAME_CALLBACK(callback)  # kept alive for the whole call
+        result = _lib.compushady_utils_app_run(self._handle, native, None)
+        self._frame += 1
+        self._events = None
+        if raised:
+            raise raised[0]
+        _check(result)
+
     @property
     def windows(self):
         return [w for w in self._windows if w.is_open]
