@@ -1,1 +1,6 @@
-//! See the spec: docs/superpowers/specs/2026-12-09-utils-design.md for now (Tasks 2, 5 and 6 fill them).
+//! MP4 files from the H.264 access units `VideoEncoder::encode` returns.
+
+mod annexb;
+mod mp4;
+
+pub use mp4::Mp4Writer;

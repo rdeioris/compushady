@@ -91,3 +91,7 @@ winit = "0.30"
 [[test]]
 name = "utils_image"
 required-features = ["utils-image"]
+
+[[test]]
+name = "utils_video"
+required-features = ["utils-video"]
