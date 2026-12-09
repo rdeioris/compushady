@@ -3,8 +3,13 @@ mod debug_common;
 use compushady::utils::video::Mp4Writer;
 use compushady::*;
 
+/// Encodes 12 frames per device and muxes them. A device without an encoder is skipped, so this
+/// passes on machines with none; set `COMPUSHADY_REQUIRE_ENCODER=1` (with `COMPUSHADY_VIDEO=1`) to
+/// fail unless at least one device encoded.
 #[test]
 fn encodes_and_muxes_twelve_frames() {
+    let mut encoded = 0;
+    let mut probed = true;
     for device in debug_common::devices() {
         let desc = VideoEncoderDesc { width: 256, height: 128, fps: 30, gop: 4, ..Default::default() };
         let encoder = match device.create_video_encoder(desc) {
@@ -28,7 +33,17 @@ fn encodes_and_muxes_twelve_frames() {
             .output()
         {
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "h264,256,128,12", "{}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            probed = false;
         }
         std::fs::remove_file(&path).unwrap();
+        encoded += 1;
+    }
+    eprintln!("utils_video: encoded on {encoded} device(s)");
+    if encoded > 0 && !probed {
+        eprintln!("utils_video: ffprobe not found, the ffprobe check was skipped");
+    }
+    if std::env::var("COMPUSHADY_REQUIRE_ENCODER").is_ok_and(|v| v == "1") {
+        assert!(encoded >= 1, "COMPUSHADY_REQUIRE_ENCODER=1 but no device could encode (needs COMPUSHADY_VIDEO=1 and a Vulkan H.264 encode queue)");
     }
 }
