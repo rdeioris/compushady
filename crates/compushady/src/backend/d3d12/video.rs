@@ -499,8 +499,12 @@ impl VideoEncoderImpl for D3d12VideoEncoder {
         let main = self.logical.main();
         let value = self.logical.signal(MAIN)?;
         let l = &self.list;
+        {
+            // This copy's own queue, but one rule for every queue call (D4).
+            let _q = self.logical.queue_lock.hold();
+            unsafe { self.queue.Wait(&main.fence, value) }.map_err(hr("unable to wait for the main queue"))?;
+        }
         let recorded = unsafe {
-            self.queue.Wait(&main.fence, value).map_err(hr("unable to wait for the main queue"))?;
             self.allocator.Reset().map_err(hr("unable to reset the video Command Allocator"))?;
             l.Reset(&self.allocator).map_err(hr("unable to reset the video Command List"))?;
             l.ResourceBarrier(&before);
@@ -515,6 +519,7 @@ impl VideoEncoderImpl for D3d12VideoEncoder {
         recorded.map_err(|e| self.logical.or_lost(e))?;
         *last_value += 1;
         unsafe {
+            let _q = self.logical.queue_lock.hold();
             self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
             self.queue.Signal(&self.fence, *last_value).map_err(|e| self.logical.or_lost(hr("unable to signal Fence")(e)))?;
         }

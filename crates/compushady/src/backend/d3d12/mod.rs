@@ -24,7 +24,7 @@ use windows::core::{IUnknown, Interface};
 use super::{BackendKind, BackendOptions, ComputeDescImpl, ComputeImpl, CrossQueue, DeviceImpl, HeapImpl, QueueIndex, RasterizerDescImpl, RasterizerImpl, ResourceImpl, SamplerImpl, Wait};
 use crate::stamps::{MAIN, Stamp};
 use crate::types::*;
-use crate::{Error, Format, Plane, Result};
+use crate::{Error, Format, Plane, QueueLock, Result};
 
 /// A failed call: the loss when its HRESULT says the device is removed, a backend error
 /// otherwise (so creations and submits detect a removal, spec §6.1).
@@ -129,8 +129,55 @@ static DEBUG: OnceLock<bool> = OnceLock::new();
 /// # Safety
 /// `native` comes from `Device::export_native` of a live D3D12 device.
 pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
-    let _ = native;
-    Err(crate::Error::Unsupported("native device adoption on the D3D12 backend".into()))
+    let lock = QueueLock::foreign(native.queue_lock)?;
+    // Cloning a borrowed interface AddRefs it: the adopter holds references of its own (D13),
+    // released when its last object goes.
+    let borrow = |h: u64| -> Result<IUnknown> {
+        let raw = h as usize as *mut std::ffi::c_void;
+        unsafe { IUnknown::from_raw_borrowed(&raw) }.cloned().ok_or_else(|| Error::Value("the native D3D12 device has null handles".into()))
+    };
+    let device: ID3D12Device = borrow(native.handles[0])?.cast().map_err(hr("the native device is not an ID3D12Device"))?;
+    let queue = |i: usize| -> Result<ID3D12CommandQueue> { borrow(native.handles[i])?.cast().map_err(hr("the native queue is not an ID3D12CommandQueue")) };
+    let queues = [queue(1)?, queue(2)?, queue(3)?];
+    for (q, want) in queues.iter().zip([D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY]) {
+        if unsafe { q.GetDesc() }.Type != want {
+            return Err(Error::Value("the native D3D12 queues are not DIRECT, COMPUTE and COPY".into()));
+        }
+    }
+    let luid = unsafe { device.GetAdapterLuid() };
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(hr("unable to create DXGI factory"))?;
+    let adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }.map_err(hr("unable to find the native device's adapter"))?;
+    let info = adapter_info(&adapter).ok_or_else(|| Error::Backend("unable to describe the native device's adapter".into()))?;
+    // No debug layer messages or DRED of its own (D8): they belong to the exporter.
+    let d = D3d12Device { adapter, info, debug: false, breadcrumbs: false, adopted: true, logical: OnceLock::new() };
+    let logical = {
+        let _driver = crate::backend::driver_lock();
+        let mut own = Vec::with_capacity(3);
+        for q in queues {
+            own.push(Queue::with_queue(&device, q).map_err(Error::Backend)?);
+        }
+        let own: [Queue; 3] = own.try_into().ok().unwrap();
+        unsafe { d.assemble(device, own, lock) }.map_err(Error::Backend)?
+    };
+    let _ = d.logical.set(Ok(Arc::new(logical)));
+    Ok(Arc::new(d))
+}
+
+/// What `discover` reports of `adapter`.
+fn adapter_info(adapter: &IDXGIAdapter1) -> Option<DeviceInfo> {
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let name_len = desc.Description.iter().position(|c| *c == 0).unwrap_or(desc.Description.len());
+    let is_hardware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0;
+    Some(DeviceInfo {
+        name: String::from_utf16_lossy(&desc.Description[..name_len]),
+        dedicated_video_memory: desc.DedicatedVideoMemory as u64,
+        dedicated_system_memory: desc.DedicatedSystemMemory as u64,
+        shared_system_memory: desc.SharedSystemMemory as u64,
+        vendor_id: desc.VendorId,
+        device_id: desc.DeviceId,
+        is_hardware,
+        is_discrete: is_hardware && desc.DedicatedVideoMemory > 0,
+    })
 }
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
@@ -172,24 +219,12 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let mut i = 0;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
         i += 1;
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        let Some(info) = adapter_info(&adapter) else { continue };
         // Skip adapters that cannot do D3D12 at all.
         if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>()) }.is_err() {
             continue;
         }
-        let name_len = desc.Description.iter().position(|c| *c == 0).unwrap_or(desc.Description.len());
-        let is_hardware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0;
-        let info = DeviceInfo {
-            name: String::from_utf16_lossy(&desc.Description[..name_len]),
-            dedicated_video_memory: desc.DedicatedVideoMemory as u64,
-            dedicated_system_memory: desc.DedicatedSystemMemory as u64,
-            shared_system_memory: desc.SharedSystemMemory as u64,
-            vendor_id: desc.VendorId,
-            device_id: desc.DeviceId,
-            is_hardware,
-            is_discrete: is_hardware && desc.DedicatedVideoMemory > 0,
-        };
-        devices.push(Arc::new(D3d12Device { adapter, info, debug, breadcrumbs: options.breadcrumbs, logical: OnceLock::new() }));
+        devices.push(Arc::new(D3d12Device { adapter, info, debug, breadcrumbs: options.breadcrumbs, adopted: false, logical: OnceLock::new() }));
     }
     Ok(devices)
 }
@@ -295,6 +330,10 @@ pub(crate) struct Logical {
     /// A command list was labelled: recycled lists get their name cleared (programs that never
     /// label pay nothing).
     pub(crate) names_used: AtomicBool,
+    /// Held around every call of a queue (`ExecuteCommandLists`, `Signal`, `Wait`,
+    /// `UpdateTileMappings`), shared with the copies that adopted this device or that it was
+    /// adopted from (spec 2026-12-08-native-adopt §4.1). Taken before a queue's `state`.
+    pub(crate) queue_lock: QueueLock,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
 }
@@ -370,9 +409,15 @@ pub(crate) struct Queue {
 
 impl Queue {
     fn new(device: &ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE) -> std::result::Result<Self, String> {
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() }) }
+            .map_err(|e| format!("Unable to create Command Queue: {e}"))?;
+        Self::with_queue(device, queue)
+    }
+
+    /// `queue` (this copy's or the exporter's) with a fence, allocator and list of this copy.
+    fn with_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> std::result::Result<Self, String> {
+        let list_type = unsafe { queue.GetDesc() }.Type;
         unsafe {
-            let queue: ID3D12CommandQueue =
-                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() }).map_err(|e| format!("Unable to create Command Queue: {e}"))?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("Unable to create Fence: {e}"))?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(list_type).map_err(|e| format!("Unable to create Command Allocator: {e}"))?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, list_type, &allocator, None).map_err(|e| format!("Unable to create Command List: {e}"))?;
@@ -590,6 +635,7 @@ impl Logical {
     /// GPU `waits` for other queues' values.
     pub fn submit_segments(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ListPair)>, label: Option<&str>, waits: &[Wait], executed: &mut u64) -> Result<u64> {
         let q = self.queue(q);
+        let _q = self.queue_lock.hold();
         let mut s = q.state.lock().unwrap();
         let mut closed = Ok(());
         for (_, (_, list)) in &segments {
@@ -617,6 +663,7 @@ impl Logical {
     /// the pool (of queue `q`, which executes them).
     pub fn execute_kept(&self, q: QueueIndex, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, waits: &[Wait], executed: &mut u64) -> Result<u64> {
         let q = self.queue(q);
+        let _q = self.queue_lock.hold();
         let mut s = q.state.lock().unwrap();
         self.execute(q, &mut s, segments, label, waits, executed)
     }
@@ -624,8 +671,10 @@ impl Logical {
     /// Record and close the prefixes of closed `segments`, then make `q` wait on the GPU for
     /// `waits` (`ID3D12CommandQueue::Wait`, spec 2026-12-02-async-queues §6.1), execute each
     /// prefix and segment and signal once (see `submit_segments`). The prefix pairs go back to
-    /// the pool: `pending` once executed, `free` if nothing was.
+    /// the pool: `pending` once executed, `free` if nothing was. The caller holds the queue
+    /// lock, taken before `s`.
     fn execute(&self, q: &Queue, s: &mut Submission, segments: Vec<(Vec<D3D12_RESOURCE_BARRIER>, ID3D12GraphicsCommandList)>, label: Option<&str>, waits: &[Wait], executed: &mut u64) -> Result<u64> {
+        debug_assert!(self.queue_lock.held(), "queue_lock.held()");
         // Record and close every prefix before executing anything: an error executes nothing.
         let mut used = Vec::with_capacity(segments.len());
         let mut batches: Vec<Vec<Option<ID3D12CommandList>>> = Vec::with_capacity(segments.len());
@@ -696,6 +745,7 @@ impl Logical {
     /// signaled when done.
     pub fn submit_async(&self, f: impl FnOnce(&ID3D12GraphicsCommandList) -> Result<()>) -> Result<u64> {
         let q = self.main();
+        let _q = self.queue_lock.hold();
         let mut s = q.state.lock().unwrap();
         let (allocator, list) = self.acquire(q, &mut s)?;
         let recorded = f(&list);
@@ -716,6 +766,7 @@ impl Logical {
     /// the fence after it; returns the fence value that completes with it.
     pub fn queue_op(&self, f: impl FnOnce(&ID3D12CommandQueue)) -> Result<u64> {
         let q = self.main();
+        let _q = self.queue_lock.hold();
         let mut s = q.state.lock().unwrap();
         f(&q.queue);
         s.fence_value += 1;
@@ -726,6 +777,7 @@ impl Logical {
     /// Signal queue `q`'s fence after the work already queued on it; returns the value.
     pub(crate) fn signal(&self, q: QueueIndex) -> Result<u64> {
         let queue = self.queue(q);
+        let _q = self.queue_lock.hold();
         let mut s = queue.state.lock().unwrap();
         s.fence_value += 1;
         unsafe { queue.queue.Signal(&queue.fence, s.fence_value) }.map_err(|e| self.or_lost(hr("unable to signal Fence")(e)))?;
@@ -920,6 +972,8 @@ pub struct D3d12Device {
     debug: bool,
     /// `BackendOptions::breadcrumbs`: DRED is on.
     breadcrumbs: bool,
+    /// Another copy's device (`adopt`).
+    adopted: bool,
     logical: OnceLock<std::result::Result<Arc<Logical>, String>>,
 }
 
@@ -942,6 +996,14 @@ impl D3d12Device {
             let main = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let compute = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
             let copy = Queue::new(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
+            self.assemble(device, [main, compute, copy], QueueLock::new())
+        }
+    }
+
+    /// The logical device over `device` and its DIRECT, COMPUTE and COPY `queues`, this copy's
+    /// own or another copy's (`adopt`, with that copy's `lock`).
+    unsafe fn assemble(&self, device: ID3D12Device, queues: [Queue; 3], lock: QueueLock) -> std::result::Result<Logical, String> {
+        unsafe {
             let event = CreateEventW(None, false, false, None).map_err(|e| e.to_string())?;
 
             let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
@@ -1024,7 +1086,9 @@ impl D3d12Device {
             } else {
                 (D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT, false)
             };
-            let info_queue = if self.debug { device.cast::<ID3D12InfoQueue>().ok() } else { None };
+            // An adopted debug device (the cast fails on others) uses the exporter's queue only to
+            // keep its own probes quiet (`with_ray_query_omm_flag`): the exporter reports.
+            let info_queue = if self.debug || self.adopted { device.cast::<ID3D12InfoQueue>().ok() } else { None };
             Ok(Logical {
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 sampler_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
@@ -1045,7 +1109,8 @@ impl D3d12Device {
                 int64_atomics_shared,
                 info_queue,
                 device,
-                queues: vec![main, compute, copy],
+                queues: queues.into(),
+                queue_lock: lock,
                 write_buffer_immediate,
                 copy_timestamps,
                 event,
@@ -1137,6 +1202,29 @@ impl DeviceImpl for D3d12Device {
     }
     fn create_texture(&self, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::D3d12Resource::new_texture(self.logical()?, desc, heap)?))
+    }
+    fn export_native(&self) -> Result<crate::NativeDevice> {
+        let l = self.logical()?;
+        let mut handles = [0u64; 8];
+        handles[0] = l.device.as_raw() as usize as u64;
+        for (i, q) in l.queues.iter().enumerate() {
+            handles[1 + i] = q.queue.as_raw() as usize as u64;
+        }
+        Ok(crate::NativeDevice { version: crate::NATIVE_VERSION, backend: crate::NATIVE_BACKEND_D3D12, handles, features: 0, queue_lock: l.queue_lock.native() })
+    }
+    unsafe fn adopt_buffer(&self, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::D3d12Resource::adopt_buffer(self.logical()?, native, desc)?))
+    }
+    unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::D3d12Resource::adopt_texture(self.logical()?, native, desc)?))
+    }
+    /// The queue lock, until the result drops: a recorded body and its settle tail go to the
+    /// queue back to back (ruling R3). Each submit inside takes the queue's own mutex after it,
+    /// the order of every submit (`submit_segments`).
+    fn hold_queue(&self, q: QueueIndex) -> Option<Box<dyn super::QueueHold + '_>> {
+        let Some(Ok(l)) = self.logical.get() else { return None };
+        l.queues.get(q)?;
+        Some(Box::new(l.queue_lock.hold()))
     }
     fn format_caps(&self, format: Format) -> FormatCaps {
         self.logical().map_or_else(|_| FormatCaps::default(), |logical| resource::format_caps(&logical, format))
@@ -1324,7 +1412,7 @@ impl DeviceImpl for D3d12Device {
 
     fn debug_messages(&self) -> Vec<String> {
         let Ok(l) = self.logical() else { return Vec::new() };
-        let Some(q) = l.info_queue.as_ref() else { return Vec::new() };
+        let Some(q) = l.info_queue.as_ref().filter(|_| self.debug) else { return Vec::new() };
         let mut out = Vec::new();
         unsafe {
             for i in 0..q.GetNumStoredMessages() {
@@ -1496,6 +1584,32 @@ pub(crate) fn dred_groups(ops: &[D3D12_AUTO_BREADCRUMB_OP], last: usize, context
         }
     }
     (stack, completed)
+}
+
+#[cfg(test)]
+mod queue_lock_tests {
+    /// Every queue call holds the queue lock (spec 2026-12-08-native-adopt §4.1): the function
+    /// that makes it takes it, asserts its caller did, or makes it in `queue_op`, which takes it.
+    #[test]
+    fn every_queue_call_holds_the_lock() {
+        let calls = [".ExecuteCommandLists(", ".Signal(", ".Wait(", ".UpdateTileMappings("];
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("resource.rs", include_str!("resource.rs")),
+            ("command_list.rs", include_str!("command_list.rs")),
+            ("video.rs", include_str!("video.rs")),
+            ("swapchain.rs", include_str!("swapchain.rs")),
+        ] {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if l.trim_start().starts_with("//") || l.contains('"') || !l.contains("queue.") || !calls.iter().any(|c| l.contains(c)) {
+                    continue;
+                }
+                let start = lines[..i].iter().rposition(|p| p.contains("fn ")).unwrap_or(0);
+                assert!(lines[start..i].iter().any(|p| p.contains("queue_lock.hold()") || p.contains("queue_lock.held()") || p.contains(".queue_op(|")), "{name}:{} calls a queue without the queue lock", i + 1);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

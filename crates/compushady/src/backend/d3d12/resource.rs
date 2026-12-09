@@ -11,6 +11,7 @@ use crate::copy::ResolvedCopy;
 use crate::view::{ResolvedBufferView, ResolvedView, ViewDesc};
 use crate::types::*;
 use crate::{Error, Format, Plane, Result};
+use windows::core::Interface;
 
 fn heap_properties(heap_type: HeapType) -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
@@ -212,7 +213,115 @@ fn tiling(logical: &Logical, resource: &ID3D12Resource) -> TileInfo {
     }
 }
 
+/// Mip 0's copy footprint of a texture of `desc` created as `rdesc`, and the core's row pitch
+/// and size of it.
+fn texture_layout(logical: &Logical, desc: &TextureDesc, rdesc: &D3D12_RESOURCE_DESC) -> (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64) {
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    unsafe { logical.device.GetCopyableFootprints(rdesc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total)) };
+    // The size rule (Global Constraints): new formats take the layout of mip 0, plane 0,
+    // one slice, not the footprint total, which differs for one-row mips.
+    if crate::layout::is_legacy(desc.format) {
+        (footprint, footprint.Footprint.RowPitch, total)
+    } else {
+        let (row_pitch, size) = crate::layout::mip0_layout(desc, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        // Planar footprints (NV12, depth-stencil) come with 512-byte rows; copies use the core's 256.
+        debug_assert!(footprint.Footprint.RowPitch == row_pitch || d3d12_planar(desc.format), "{:?}: mip 0 row pitch {} (the core's {row_pitch})", desc.format, footprint.Footprint.RowPitch);
+        (footprint, row_pitch, size)
+    }
+}
+
+/// An `ID3D12Resource` named by a native handle, with a reference of this copy's own (D13).
+fn adopted_resource(native: &crate::NativeResource) -> Result<ID3D12Resource> {
+    let raw = native.handles[0] as usize as *mut std::ffi::c_void;
+    let unknown = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }.cloned().ok_or_else(|| Error::Value("the native resource has a null ID3D12Resource".into()))?;
+    unknown.cast().map_err(|e| Error::Value(format!("the native resource is not an ID3D12Resource: {e}")))
+}
+
 impl D3d12Resource {
+    /// A buffer of another copy sharing this device (spec 2026-12-08-native-adopt §3.2).
+    pub fn adopt_buffer(logical: Arc<Logical>, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Self> {
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse D3D12 buffer".into()));
+        }
+        let format = match desc.format {
+            Some(f) => dxgi_format(f).ok_or_else(|| Error::Value("invalid pixel format".into()))?,
+            None => DXGI_FORMAT_UNKNOWN,
+        };
+        let resource = adopted_resource(native)?;
+        let rdesc = unsafe { resource.GetDesc() };
+        if rdesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rdesc.Width < desc.size {
+            return Err(Error::Value(format!("the native resource is not a buffer of at least {} bytes", desc.size)));
+        }
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        unsafe { resource.GetHeapProperties(Some(&mut props), None) }.map_err(|e| Error::Value(format!("the native buffer is not a committed resource: {e}")))?;
+        let heap_type = match props.Type {
+            D3D12_HEAP_TYPE_UPLOAD => HeapType::Upload,
+            D3D12_HEAP_TYPE_READBACK => HeapType::Readback,
+            _ => HeapType::Default,
+        };
+        if heap_type != desc.heap_type {
+            return Err(Error::Value(format!("the native buffer is in a {heap_type:?} heap, not {:?}", desc.heap_type)));
+        }
+        let alloc = unsafe { logical.device.GetResourceAllocationInfo(0, &[rdesc]) };
+        Ok(Self {
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+            info: ResourceInfo { texture: None, buffer: Some(*desc), size: desc.size, heap_size: alloc.SizeInBytes, row_pitch: 0, heap_type },
+            tiles: TileInfo::default(),
+            explicit_states: false,
+            uav: rdesc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            format,
+            resource,
+            logical,
+            heaps: Mutex::new(Vec::new()),
+            view: None,
+            buffer_view: None,
+        })
+    }
+
+    /// A texture of another copy sharing this device, resting in COMMON.
+    pub fn adopt_texture(logical: Arc<Logical>, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Self> {
+        if desc.sparse {
+            return Err(Error::Unsupported("adopting a sparse D3D12 texture".into()));
+        }
+        let typed = dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let resource = adopted_resource(native)?;
+        let rdesc = unsafe { resource.GetDesc() };
+        let (dimension, depth_or_array) = match desc.dimension {
+            TextureDimension::D1 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, desc.slices),
+            TextureDimension::D2 => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, desc.slices),
+            TextureDimension::D3 => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, desc.depth),
+        };
+        if rdesc.Dimension != dimension
+            || rdesc.Width != desc.width as u64
+            || rdesc.Height != desc.height
+            || rdesc.DepthOrArraySize as u32 != depth_or_array
+            || rdesc.MipLevels as u32 != desc.mips.max(1)
+        {
+            return Err(Error::Value("the native resource is not a texture of the given dimension, size, slices and mips".into()));
+        }
+        if rdesc.Format != typeless(desc.format, desc.mutable_format).unwrap_or(typed) {
+            return Err(Error::Value(format!("the native texture's DXGI format {} is not that of {:?} (mutable_format {})", rdesc.Format.0, desc.format, desc.mutable_format)));
+        }
+        let format = if desc.format.is_depth() { plane_srv_format(desc.format, Plane::Depth).unwrap_or(typed) } else { typed };
+        let (footprint, row_pitch, size) = texture_layout(&logical, desc, &rdesc);
+        let alloc = unsafe { logical.device.GetResourceAllocationInfo(0, &[rdesc]) };
+        Ok(Self {
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: alloc.SizeInBytes, row_pitch, heap_type: HeapType::Default },
+            footprint,
+            tiles: TileInfo::default(),
+            // As `new_texture` decided it: only textures without simultaneous access keep states.
+            explicit_states: !rdesc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS),
+            uav: rdesc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            format,
+            resource,
+            logical,
+            heaps: Mutex::new(Vec::new()),
+            view: None,
+            buffer_view: None,
+        })
+    }
+
     pub fn new_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
         let format = match desc.format {
             Some(f) => dxgi_format(f).ok_or_else(|| Error::Value("invalid pixel format".into()))?,
@@ -334,9 +443,7 @@ impl D3d12Resource {
             Layout: if desc.sparse { D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
             Flags: flags,
         };
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut total = 0u64;
-        unsafe { logical.device.GetCopyableFootprints(&rdesc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total)) };
+        let (footprint, row_pitch, size) = texture_layout(&logical, desc, &rdesc);
         let alloc = unsafe { logical.device.GetResourceAllocationInfo(0, &[rdesc]) };
         if alloc.SizeInBytes == u64::MAX {
             return Err(err("invalid texture description (format/size not supported)".into()));
@@ -365,16 +472,6 @@ impl D3d12Resource {
         };
         let resource = unsafe { create(&logical, &rdesc, D3D12_RESOURCE_STATE_COMMON, placement) }.map_err(|e| logical.or_lost(err(format!("Unable to create ID3D12Resource: {e}"))))?;
         let tiles = if desc.sparse { tiling(&logical, &resource) } else { TileInfo::default() };
-        // The size rule (Global Constraints): new formats take the layout of mip 0, plane 0,
-        // one slice, not the footprint total, which differs for one-row mips.
-        let (row_pitch, size) = if crate::layout::is_legacy(desc.format) {
-            (footprint.Footprint.RowPitch, total)
-        } else {
-            let (row_pitch, size) = crate::layout::mip0_layout(desc, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-            // Planar footprints (NV12, depth-stencil) come with 512-byte rows; copies use the core's 256.
-            debug_assert!(footprint.Footprint.RowPitch == row_pitch || d3d12_planar(desc.format), "{:?}: mip 0 row pitch {} (the core's {row_pitch})", desc.format, footprint.Footprint.RowPitch);
-            (row_pitch, size)
-        };
         Ok(Self {
             info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: alloc.SizeInBytes, row_pitch, heap_type: HeapType::Default },
             footprint,
@@ -626,6 +723,14 @@ impl ResourceImpl for D3d12Resource {
         self.view.is_some() || self.buffer_view.is_some()
     }
 
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        let sparse = self.info.buffer.is_some_and(|b| b.sparse) || self.info.texture.is_some_and(|t| t.sparse);
+        if sparse || self.is_view() || !self.heaps.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return Err(Error::Unsupported("exporting a view, or a heap-placed or sparse D3D12 resource".into()));
+        }
+        Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [self.resource.as_raw() as usize as u64, 0], offset: 0, state: crate::NATIVE_STATE_COMMON })
+    }
+
     fn can_be_target(&self) -> bool {
         let flags = unsafe { self.resource.GetDesc() }.Flags;
         self.info.texture.is_some() && (flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)) != 0
@@ -872,6 +977,7 @@ impl D3d12Resource {
         let flags = if heap_ref.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
         let counts = 1u32;
         unsafe {
+            let _q = self.logical.queue_lock.hold();
             self.logical.main().queue.UpdateTileMappings(
                 &self.resource,
                 1,
