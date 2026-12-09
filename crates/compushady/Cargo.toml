@@ -104,3 +104,7 @@ required-features = ["utils-video"]
 [[example]]
 name = "utils_windows"
 required-features = ["utils-window"]
+
+[[example]]
+name = "utils_fractals"
+required-features = ["utils-window"]
