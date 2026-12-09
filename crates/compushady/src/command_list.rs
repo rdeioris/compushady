@@ -3874,6 +3874,49 @@ mod tests {
         assert!(w.built(4) != mixed.shared.lock().built(4));
     }
 
+    /// Two `TlasInstances` of equal instances, one per frame in flight, share one record once a
+    /// TLAS was updated from both: the submits compare it by address, not instance by instance.
+    #[test]
+    fn updates_from_equal_instances_share_their_record() {
+        let (device, _log, a) = rt_fake();
+        let (b1, b2) = (fake_blas(&device), fake_blas(&device));
+        *b1.state.submitted.lock().unwrap() = Some(crate::accel::Built::Blas(Vec::new()));
+        *b2.state.submitted.lock().unwrap() = Some(crate::accel::Built::Blas(Vec::new()));
+        let at = |blas, id| TlasInstance::new(blas, TlasInstance::IDENTITY, id);
+        let b = device.create_tlas_instances(4).unwrap();
+        for i in [&a, &b] {
+            i.write(&[at(&b1, 0), at(&b2, 1)]).unwrap();
+        }
+        let tlas = device.create_tlas_with(&crate::TlasDesc { max_instances: 4, flags: crate::AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        let submit = |i: &crate::TlasInstances, mode| {
+            let mut list = device.create_command_list().unwrap();
+            list.build_tlas_from(&tlas, i, mode).unwrap();
+            device.submit(list)
+        };
+        let record = |i: &crate::TlasInstances| i.shared.lock().record_address();
+        submit(&a, BuildMode::Build).unwrap();
+        assert_ne!(record(&a), record(&b));
+        submit(&b, BuildMode::Update).unwrap();
+        let shared = record(&a);
+        for _ in 0..3 {
+            for i in [&a, &b] {
+                submit(i, BuildMode::Update).unwrap();
+                assert_eq!((record(&a), record(&b)), (shared, shared));
+                // Moving an instance keeps it.
+                i.write_range(1, &[at(&b2, 1)]).unwrap();
+            }
+        }
+        // Another BLAS is a record of its own: the update is refused, the other is unchanged.
+        b.write_range(1, &[at(&b1, 1)]).unwrap();
+        assert!(value(submit(&b, BuildMode::Update).map(drop)));
+        assert_ne!(record(&b), shared);
+        assert_eq!(record(&a), shared);
+        submit(&a, BuildMode::Update).unwrap();
+        // A refused update shares nothing; rebuilt from it, the TLAS refuses the other.
+        submit(&b, BuildMode::Build).unwrap();
+        assert!(value(submit(&a, BuildMode::Update).map(drop)));
+    }
+
     // Declared heap accesses (spec 2026-11-28-bindless-gaps §3, plan 2026-12-04 Task 2): a
     // declared heap or bindless operation is tracked like a slot operation instead of fenced.
 

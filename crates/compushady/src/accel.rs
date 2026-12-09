@@ -298,7 +298,7 @@ pub(crate) struct Resolved<'a> {
 
 impl<'a> Resolved<'a> {
     /// Lock `source` for the rest of the submit, once; its lock.
-    fn lock(&mut self, source: &'a TlasInstances) -> &MutexGuard<'a, Written> {
+    fn lock(&mut self, source: &'a TlasInstances) -> &mut MutexGuard<'a, Written> {
         let key = Arc::as_ptr(&source.shared) as usize;
         let i = match self.locked.iter().position(|(k, _, _)| *k == key) {
             Some(i) => i,
@@ -307,7 +307,7 @@ impl<'a> Resolved<'a> {
                 self.locked.len() - 1
             }
         };
-        &self.locked[i].2
+        &mut self.locked[i].2
     }
 }
 
@@ -534,7 +534,7 @@ impl AccelList {
                 Step::From(f) => {
                     let last = last.as_mut().expect("the list builds from instances");
                     let w = out.lock(&f.source);
-                    let built = match &f.pinned {
+                    let mut built = match &f.pinned {
                         Some((generation, built)) => {
                             if *generation != w.generation {
                                 return Err(Error::Value(format!(
@@ -559,7 +559,15 @@ impl AccelList {
                         match prev {
                             None => return Err(Error::Value(format!("{}: update of a TLAS that no earlier build (in this list or a submitted one) has built", f.tlas.name()))),
                             Some(p) if p != built => return Err(Error::Value(format!("{}: {}", f.tlas.name(), built.mismatch(&p)))),
-                            Some(_) => {}
+                            // The same instances: both keep the last build's record, so that
+                            // alternating between the `TlasInstances` of the frames in flight
+                            // compares by address from here on, not instance by instance.
+                            Some(p) => {
+                                if let Built::TlasFrom(record, _) = &p {
+                                    w.record = record.clone();
+                                }
+                                built = p;
+                            }
                         }
                     }
                     // BLASes the build reads that the list did not track: read at submit.
@@ -946,6 +954,8 @@ pub(crate) struct Written {
     pub(crate) instances: Vec<StoredInstance>,
     /// The instances' BLASes and flags, as a build from them records them: rebuilt only when a
     /// write changes them, so a build that moves instances compares with its last by address.
+    /// An update shares the record of the build it refits, equal to its own
+    /// (`AccelList::check_submit`).
     record: Arc<Vec<(Weak<AccelState>, InstanceFlags)>>,
     /// The instances' BLASes, each once (thousands of instances share a few): what the submit
     /// checks, references from the TLAS and keeps alive.
@@ -961,6 +971,12 @@ impl Written {
     /// The record of a build from these instances, in a `TlasInstances` of room for `max`.
     pub(crate) fn built(&self, max: u32) -> Built {
         Built::TlasFrom(self.record.clone(), max)
+    }
+
+    /// The address of the record (unit tests).
+    #[cfg(test)]
+    pub(crate) fn record_address(&self) -> usize {
+        Arc::as_ptr(&self.record) as usize
     }
 
     /// The record and the BLAS set, after a write that changed the instances' BLASes or flags.
