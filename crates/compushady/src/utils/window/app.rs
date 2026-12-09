@@ -159,20 +159,35 @@ pub(super) struct State {
     /// Set while `run`'s frame closure runs (Task 8): windows are created at once.
     pub(super) active: Option<*const ActiveEventLoop>,
     wait: bool,
+    /// Events were gathered by `create_window` since the last frame began: keep them.
+    carry: bool,
+    /// How many events the last `step` handed out; later ones came from `create_window`.
+    delivered: usize,
 }
 
 impl State {
     fn new() -> Self {
         // Suspended until the first `resumed`: winit wants windows created from there on.
-        Self { windows: Vec::new(), events: Vec::new(), pending: Vec::new(), failed: Vec::new(), next_id: 0, exit: false, created_any: false, focused: None, suspended: true, active: None, wait: false }
+        Self { windows: Vec::new(), events: Vec::new(), pending: Vec::new(), failed: Vec::new(), next_id: 0, exit: false, created_any: false, focused: None, suspended: true, active: None, wait: false, carry: false, delivered: 0 }
     }
 
     pub(super) fn begin_frame(&mut self) {
-        self.events.clear();
         self.windows.retain(|w| w.open);
-        for w in &mut self.windows {
-            w.input.begin_frame();
+        if self.focused.is_some_and(|f| !self.windows.iter().any(|w| w.id == f)) {
+            self.focused = None;
         }
+        if self.carry {
+            // Events (and input edges) that arrived while a window was being created were
+            // never handed out: keep them for this frame.
+            self.events.drain(..self.delivered.min(self.events.len()));
+            self.carry = false;
+        } else {
+            self.events.clear();
+            for w in &mut self.windows {
+                w.input.begin_frame();
+            }
+        }
+        self.delivered = 0;
     }
 
     /// False once exit() was called, or once windows were created and none is open.
@@ -338,8 +353,9 @@ impl ApplicationHandler for State {
 
 /// The event loop and every window. One per process (a winit rule); `!Send`.
 pub struct App {
-    event_loop: Option<EventLoop<()>>,
+    // Declared first: windows and swapchains drop before the event loop and display.
     pub(super) state: State,
+    event_loop: Option<EventLoop<()>>,
 }
 
 impl App {
@@ -369,7 +385,7 @@ impl App {
             winit::error::EventLoopError::RecreationAttempt => Error::Unsupported("only one App per process (winit allows one event loop)".into()),
             e => Error::Backend(format!("event loop: {e}")),
         })?;
-        Ok(App { event_loop: Some(event_loop), state: State::new() })
+        Ok(App { state: State::new(), event_loop: Some(event_loop) })
     }
 
     /// Create a window and its swapchain on `device`. With poll/wait it returns once the
@@ -395,10 +411,15 @@ impl App {
     fn pump_until_created(&mut self, id: WindowId) -> Result<WindowId> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            self.state.carry = true;
             self.pump(Some(Duration::from_millis(1)))?;
             self.state.take_failure(id)?;
             if self.state.windows.iter().any(|w| w.id == id) {
                 return Ok(id);
+            }
+            if self.state.exit {
+                self.state.pending.retain(|p| p.0 != id);
+                return Err(Error::Value("the App exited before the window was created".into()));
             }
             if Instant::now() > deadline {
                 self.state.pending.retain(|p| p.0 != id);
@@ -430,6 +451,7 @@ impl App {
         let pumped = self.pump(timeout);
         self.state.wait = false;
         pumped?;
+        self.state.delivered = self.state.events.len();
         if let Some((_, e)) = self.state.failed.pop() {
             return Err(e);
         }
@@ -466,5 +488,37 @@ impl App {
     /// Open windows, in creation order.
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         self.state.windows.iter().filter(|w| w.open)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(code: u32) -> Event {
+        Event::new(EventKind::KEY, WindowId(0)).code(code, 0)
+    }
+
+    #[test]
+    fn carried_events_survive_the_next_frame() {
+        let mut s = State::new();
+        s.events.extend([ev(1), ev(2)]);
+        s.delivered = 2;
+        s.events.push(ev(3)); // arrived while a window was being created
+        s.carry = true;
+        s.begin_frame();
+        assert_eq!(s.events.iter().map(|e| e.code).collect::<Vec<_>>(), [3]);
+        assert!(!s.carry);
+        s.begin_frame();
+        assert!(s.events.is_empty());
+    }
+
+    #[test]
+    fn carry_before_the_first_frame_keeps_everything() {
+        let mut s = State::new();
+        s.events.extend([ev(1), ev(2)]);
+        s.carry = true;
+        s.begin_frame();
+        assert_eq!(s.events.len(), 2);
     }
 }
