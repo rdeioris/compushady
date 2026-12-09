@@ -131,6 +131,9 @@ fn writer(w: &mut CompushadyMp4Writer) -> Result<&mut Mp4Writer<std::io::BufWrit
 pub unsafe extern "C" fn compushady_utils_mp4_create(path: *const c_char, width: u32, height: u32, fps: u32, writer_: *mut *mut CompushadyMp4Writer) -> i32 {
     guard(|| {
         let path = unsafe { str_arg(path)? };
+        if writer_.is_null() {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
         let desc = cs::VideoEncoderDesc { width, height, fps, ..Default::default() };
         let w = Mp4Writer::create(path, &desc).check()?;
         unsafe { out(writer_, CompushadyMp4Writer(Some(w))) }
@@ -225,10 +228,14 @@ mod window_api {
         unsafe { dst.as_mut() }.map(|d| *d = v).ok_or_else(|| value_error("NULL output pointer".into()))
     }
 
-    /// The event loop: one per process.
+    /// The event loop: one per process. Every `compushady_utils_app_*` and `compushady_utils_window_*`
+    /// call, `compushady_utils_app_destroy` included, must be made on the thread that created the app.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_app_create(app: *mut *mut CompushadyApp) -> i32 {
         guard(|| {
+            if app.is_null() {
+                return Err(value_error("unexpected NULL output pointer".into()));
+            }
             let a = App::new().check()?;
             unsafe { out(app, CompushadyApp { app: a, text: CString::default() }) }
         })
@@ -268,11 +275,14 @@ mod window_api {
         })
     }
 
-    /// This frame's events (32-byte records), valid until the next poll/wait.
+    /// This frame's events (32-byte records), valid until the next poll, wait or create_window call on this app.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_app_events(app: *mut CompushadyApp, events: *mut *const Event, count: *mut usize) -> i32 {
         guard(|| {
             let e = unsafe { obj_mut(app)? }.app.events();
+            if events.is_null() || count.is_null() {
+                return Err(value_error("NULL output pointer".into()));
+            }
             unsafe {
                 put(events, e.as_ptr())?;
                 put(count, e.len())
@@ -301,6 +311,9 @@ mod window_api {
     pub unsafe extern "C" fn compushady_utils_window_size(app: *mut CompushadyApp, id: u64, width: *mut u32, height: *mut u32) -> i32 {
         guard(|| {
             let (w, h) = window(unsafe { obj_mut(app)? }, id)?.size();
+            if width.is_null() || height.is_null() {
+                return Err(value_error("NULL output pointer".into()));
+            }
             unsafe {
                 put(width, w)?;
                 put(height, h)
@@ -382,11 +395,14 @@ mod window_api {
         })
     }
 
-    /// Active touches, valid until the next poll/wait.
+    /// Active touches, valid until the next poll, wait or create_window call on this app.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_window_touches(app: *mut CompushadyApp, id: u64, touches: *mut *const Touch, count: *mut usize) -> i32 {
         guard(|| {
             let t = window(unsafe { obj_mut(app)? }, id)?.input().touches();
+            if touches.is_null() || count.is_null() {
+                return Err(value_error("NULL output pointer".into()));
+            }
             unsafe {
                 put(touches, t.as_ptr())?;
                 put(count, t.len())
@@ -477,6 +493,19 @@ mod tests {
         assert_eq!(unsafe { compushady_utils_mp4_frames(ptr::null_mut(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_mp4_finish(ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_utils_mp4_destroy(ptr::null_mut()) };
-        assert!(!p.to_str().unwrap().is_empty());
+        let mut d = CompushadyImageDesc { width: 0, height: 0, channels: 0, sample: 0, row_pitch: 0 };
+        assert_eq!(unsafe { compushady_utils_load_image(p.as_ptr(), &mut d, ptr::null_mut(), ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_buffer_image(ptr::null(), ptr::null(), 0, &desc, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_buffer_image(p.as_ptr(), ptr::null(), 0, &desc, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_binary(ptr::null(), ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_binary(p.as_ptr(), ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        let mut t = ptr::null_mut();
+        assert_eq!(unsafe { compushady_utils_load_texture(ptr::null(), p.as_ptr(), 0, &mut t) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_load_texture(ptr::null(), ptr::null(), 0, &mut t) }, COMPUSHADY_ERROR_VALUE);
+        assert!(t.is_null());
+        let mut w = ptr::null_mut();
+        assert_eq!(unsafe { compushady_utils_mp4_create(ptr::null(), 64, 64, 30, &mut w) }, COMPUSHADY_ERROR_VALUE);
+        assert!(w.is_null());
+        assert!(!std::path::Path::new(p.to_str().unwrap()).exists(), "a NULL output must not create the file");
     }
 }
