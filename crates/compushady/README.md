@@ -777,6 +777,13 @@ device.submit(list)?.wait()?;
   masks and hit groups may change). For a BLAS it must also keep the geometry's topology and
   the index contents: only vertex positions and AABB bounds change. Breaking that gives
   undefined results on D3D12 and Vulkan, not an error.
+* A BLAS created with `AccelFlags::frozen` is built once (a second build, or `allow_update`, is
+  `Error::Value`). Once its build is done on the GPU, the lists recorded after that read it through
+  TLASes without tracking it: no per-BLAS barrier, wait or bookkeeping at submit, which matters for
+  scenes of thousands of BLASes. Each TLAS keeps the BLASes it references alive (and the ones it
+  referenced before a rebuild until that rebuild is done), so dropping a frozen `Blas` is safe.
+* Moving instances (`TlasInstances::write_range` with the same BLASes and flags) keeps the TLAS's
+  BLAS set: a submit that refits the TLAS does no work per BLAS.
 * Geometry is opaque unless `GeometryFlags::opaque` is false; instance flags override it. The
   `create_blas` shorthand makes boxes non-opaque instead.
 * On Metal, the BLASes a TLAS references are made resident from the TLAS's BLAS set as known when

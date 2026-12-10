@@ -20,6 +20,13 @@ pub struct AccelFlags {
     pub prefer: BuildPreference,
     /// Allow `BuildMode::Update` (refits) of the structure.
     pub allow_update: bool,
+    /// A BLAS built once and never again (no `allow_update`; a second build is `Error::Value`),
+    /// for scenes whose geometry is fixed after loading. Once its build has completed on the
+    /// GPU, the lists recorded later do not track it per use: a TLAS that references it reads it
+    /// without a barrier or a wait of its own, and keeps it alive (each TLAS keeps the BLASes of
+    /// its last build, and those it referenced before until the submission that rebuilt it is
+    /// done). Thousands of such BLASes then cost a submit nothing. Ignored on a TLAS.
+    pub frozen: bool,
 }
 
 /// Vertex positions of BLAS triangles. `F16x4` and `Snorm16x4`: the fourth component is ignored.
@@ -269,6 +276,8 @@ pub(crate) struct AccelList {
     tlas_reads: Vec<(ResourceKey, Option<TlasBlases>, Stages, u64)>,
     /// BLAS builds and refits of the list: the BLAS and the operation.
     blas_writes: Vec<(ResourceKey, u64)>,
+    /// The frozen BLASes (`AccelFlags::frozen`) the list builds.
+    frozen_writes: Vec<ResourceKey>,
 }
 
 /// Resources by tracker key.
@@ -287,7 +296,7 @@ pub(crate) struct Resolved<'a> {
     /// Each structure's last build in the list, when the list builds from instances (the
     /// builds from instances resolved), and for a TLAS whose last build is from instances read
     /// at execution, the BLASes it references then.
-    last: Option<KeyMap<usize, (Arc<AccelState>, Built, Option<(&'a Tlas, Vec<Arc<dyn ResourceImpl>>)>)>>,
+    last: Option<KeyMap<usize, (Arc<AccelState>, Built, Option<(&'a Tlas, TlasBlases)>)>>,
     /// The instances read or written, locked: by the address of their shared part, whether the
     /// backend encodes builds from them when recorded, and the lock.
     locked: Vec<(usize, bool, MutexGuard<'a, Written>)>,
@@ -330,6 +339,11 @@ impl AccelList {
         }
     }
 
+    /// `state` was built before (earlier in this list, or a submitted build).
+    pub(crate) fn built_before(&self, state: &Arc<AccelState>) -> bool {
+        self.last_build(state).is_some()
+    }
+
     pub(crate) fn record(&mut self, state: &Arc<AccelState>, built: Built) {
         self.built.insert(state.key(), self.steps.len());
         self.steps.push(Step::Build(state.clone(), built));
@@ -361,6 +375,16 @@ impl AccelList {
     /// The list builds or refits the BLAS `blas` as operation `op`.
     pub(crate) fn wrote_blas(&mut self, blas: ResourceKey, op: u64) {
         self.blas_writes.push((blas, op));
+    }
+
+    /// The list builds the frozen BLAS `blas` (`AccelFlags::frozen`).
+    pub(crate) fn wrote_frozen(&mut self, blas: ResourceKey) {
+        self.frozen_writes.push(blas);
+    }
+
+    /// The frozen BLASes this list builds.
+    pub(crate) fn frozen_written(&self) -> &[ResourceKey] {
+        &self.frozen_writes
     }
 
     /// The BLASes this list built or refit so far.
@@ -427,6 +451,10 @@ impl AccelList {
             }
             let Some(now) = now else { continue };
             for (key, blas) in now.iter() {
+                // (A frozen BLAS built and done is not tracked per use.)
+                if state.is_settled(*key) {
+                    continue;
+                }
                 if self.blas_writes.iter().any(|(k, at)| k == key && at > op) {
                     return Err(Error::Value("a TLAS this list traces through was rebuilt by another submission since the list was recorded, and the list then builds or refits one of its BLASes: record the list again".into()));
                 }
@@ -441,19 +469,20 @@ impl AccelList {
     }
 
     /// At commit: the device records the BLASes of each TLAS this list built (`held`: those
-    /// read from instances at submit, by TLAS key).
-    pub(crate) fn commit_blases(&self, state: &mut DeviceState, held: &KeyMap<ResourceKey, TlasBlases>) {
+    /// read from instances at submit, by TLAS key). Returns the sets it replaced: the
+    /// submission keeps them until it is done (frozen BLASes, read untracked through the TLAS by
+    /// earlier submissions, live that long).
+    pub(crate) fn commit_blases(&self, state: &mut DeviceState, held: &KeyMap<ResourceKey, TlasBlases>) -> Vec<TlasBlases> {
+        let mut replaced = Vec::new();
         for (tlas, (blases, native)) in &self.tlas_local {
             let blases = if *native { held.get(tlas) } else { blases.as_ref() };
-            match blases {
-                Some(b) => {
-                    state.tlas_blases.insert(*tlas, b.clone());
-                }
-                None => {
-                    state.tlas_blases.remove(tlas);
-                }
-            }
+            let old = match blases {
+                Some(b) => state.tlas_blases.insert(*tlas, b.clone()).filter(|o| !Arc::ptr_eq(o, b)),
+                None => state.tlas_blases.remove(tlas),
+            };
+            replaced.extend(old);
         }
+        replaced
     }
 
     /// The list builds or updates at least one structure.
@@ -546,10 +575,17 @@ impl AccelList {
                         }
                         None => w.built(f.source.max),
                     };
-                    for b in &w.blases {
-                        if !last.contains_key(&b.state.key()) && b.state.submitted().is_none() {
-                            return Err(Error::Value(format!("{}: a TLAS build from instances references a BLAS that no earlier build has built", f.tlas.name())));
+                    if !w.all_built {
+                        let mut all = true;
+                        for b in w.blases.iter() {
+                            if b.state.submitted().is_none() {
+                                if !last.contains_key(&b.state.key()) {
+                                    return Err(Error::Value(format!("{}: a TLAS build from instances references a BLAS that no earlier build has built", f.tlas.name())));
+                                }
+                                all = false;
+                            }
                         }
+                        w.all_built = all;
                     }
                     if f.mode == BuildMode::Update {
                         let prev = match last.get(&f.tlas.state.key()) {
@@ -575,7 +611,7 @@ impl AccelList {
                     if let Some((generation, seen)) = &f.seen
                         && *generation != w.generation
                     {
-                        for b in &w.blases {
+                        for b in w.blases.iter() {
                             let key = crate::resource_key(&b.inner);
                             if !seen.contains(&key) {
                                 unseen.push((key, b.inner.clone()));
@@ -583,7 +619,7 @@ impl AccelList {
                         }
                     }
                     // Read at execution: the TLAS references these BLASes from this submission on.
-                    let held = f.pinned.is_none().then(|| (&f.tlas, w.blases.iter().map(|b| b.inner.clone()).collect()));
+                    let held = f.pinned.is_none().then(|| (&f.tlas, w.set.clone()));
                     last.insert(f.tlas.state.key(), (f.tlas.state.clone(), built, held));
                     for (key, blas) in unseen {
                         if !out.unseen.iter().any(|(k, _)| *k == key) {
@@ -643,7 +679,7 @@ impl Resolved<'_> {
         if let Some(last) = &self.last {
             for (_, _, held) in last.values() {
                 if let Some((tlas, blases)) = held {
-                    out.insert(crate::resource_key(&tlas.resource.inner), blas_set(blases.iter()));
+                    out.insert(crate::resource_key(&tlas.resource.inner), blases.clone());
                 }
             }
         }
@@ -665,10 +701,10 @@ impl Resolved<'_> {
                 }
             }
         }
-        let mut blases: Vec<Blas> = Vec::new();
+        let mut blases: Vec<Arc<Vec<Blas>>> = Vec::with_capacity(self.locked.len());
         for (_, _, mut w) in self.locked {
             w.last_user = Some(fence.clone());
-            blases.extend(w.blases.iter().cloned());
+            blases.push(w.blases.clone());
         }
         Some(Arc::new(blases) as Keep)
     }
@@ -949,7 +985,6 @@ pub(crate) struct StoredInstance {
 }
 
 /// What the last [`TlasInstances::write`] stored.
-#[derive(Default)]
 pub(crate) struct Written {
     pub(crate) instances: Vec<StoredInstance>,
     /// The instances' BLASes and flags, as a build from them records them: rebuilt only when a
@@ -958,13 +993,36 @@ pub(crate) struct Written {
     /// (`AccelList::check_submit`).
     record: Arc<Vec<(Weak<AccelState>, InstanceFlags)>>,
     /// The instances' BLASes, each once (thousands of instances share a few): what the submit
-    /// checks, references from the TLAS and keeps alive.
-    pub(crate) blases: Vec<Blas>,
+    /// checks, references from the TLAS and keeps alive. Shared, as `set`: a submission keeps
+    /// them with a reference count, not a clone of each (a scene of tens of thousands of BLASes
+    /// would pay that at every submit).
+    pub(crate) blases: Arc<Vec<Blas>>,
+    /// The same BLASes as the tracker keys them: the BLASes a build from these instances
+    /// references. One allocation per change of the set, so that the device's record of a
+    /// TLAS's BLASes stays the same `Arc` (compared by address) while they do not change.
+    pub(crate) set: TlasBlases,
+    /// Every BLAS of `blases` had a submitted build at a submit since the set last changed: a
+    /// BLAS once built stays built, so later submits skip the check.
+    all_built: bool,
     /// Counts the writes: a Metal one-shot list compares it at submit (review I-6).
     pub(crate) generation: u64,
     /// The last submission that reads or writes the instances: `write` waits for it to be done
     /// (I-3; spec 2026-12-03-gpu-tlas-transforms §4.2).
     last_user: Option<Arc<dyn FenceImpl>>,
+}
+
+impl Default for Written {
+    fn default() -> Self {
+        Written {
+            instances: Vec::new(),
+            record: Arc::default(),
+            blases: Arc::default(),
+            set: Arc::new([]),
+            all_built: true,
+            generation: 0,
+            last_user: None,
+        }
+    }
 }
 
 impl Written {
@@ -983,7 +1041,9 @@ impl Written {
     fn index(&mut self) {
         self.record = Arc::new(instance_records(self.instances.iter().map(|i| (&i.blas, i.flags))));
         let mut seen = std::collections::HashSet::new();
-        self.blases = self.instances.iter().filter(|i| seen.insert(i.blas.state.key())).map(|i| i.blas.clone()).collect();
+        self.blases = Arc::new(self.instances.iter().filter(|i| seen.insert(i.blas.state.key())).map(|i| i.blas.clone()).collect());
+        self.set = blas_set(self.blases.iter().map(|b| &b.inner));
+        self.all_built = false;
     }
 }
 
@@ -1148,6 +1208,9 @@ impl Device {
     pub fn create_blas_with(&self, desc: &BlasDesc<'_>) -> Result<Blas> {
         self.alive()?;
         check_blas_desc(desc.geometry)?;
+        if desc.flags.frozen && desc.flags.allow_update {
+            return Err(Error::Value("a frozen BLAS allows no updates".into()));
+        }
         if !self.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }

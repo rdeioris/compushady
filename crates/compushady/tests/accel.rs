@@ -302,7 +302,7 @@ fn description_flags() {
         let v = gpu_buffer(&device, &bytes(&[0.0f32, 0.5, 0.0, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0]), 0);
         let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags { opaque: false, no_duplicate_any_hit: true } };
         let geometry = BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
-        let accel = AccelFlags { prefer: BuildPreference::FastBuild, allow_update: true };
+        let accel = AccelFlags { prefer: BuildPreference::FastBuild, allow_update: true, frozen: false };
         let (_b, tlas) = scene_with(&device, desc, geometry, InstanceFlags::default(), accel);
         let r = trace(&device, &tlas, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
         assert_close(&[r[0], r[1], r[2], r[4], r[5]], &[9.5, 0.0, 5.0, 0.25, 0.25], &format!("{:?}: fast build, updatable, no duplicate any-hit", device.backend()));

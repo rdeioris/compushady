@@ -350,8 +350,9 @@ pub struct D3d12AccelerationStructure {
 
 struct TlasState {
     max: u32,
-    /// BLASes of the last build submitted, kept alive while the TLAS references them.
-    blases: Vec<Arc<dyn ResourceImpl>>,
+    /// BLASes of the last build submitted, kept alive while the TLAS references them (a list
+    /// of them, or the tracker's set: `hold_blases`).
+    blases: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The BLASes of a recorded TLAS build, handed to the TLAS when its list is submitted.
@@ -366,7 +367,7 @@ impl PendingBlases {
     /// (`Device::submit` holds the device state lock, so this runs in submission order). The
     /// BLASes it referenced before drop after the lock (their `Drop` waits for the GPU).
     pub(crate) fn apply(self) {
-        let old = std::mem::replace(&mut self.state.lock().unwrap().blases, self.blases);
+        let old = std::mem::replace(&mut self.state.lock().unwrap().blases, Arc::new(self.blases));
         crate::backend::release_after_lock(old);
     }
 }
@@ -549,7 +550,7 @@ impl D3d12AccelerationStructure {
             logical,
             result,
             info: info(size),
-            tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Vec::new() }))),
+            tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Arc::new(()) }))),
             scratch: [prebuild.ScratchDataSizeInBytes, prebuild.UpdateScratchDataSizeInBytes],
             descs: Vec::new(),
             flags: desc.flags,
@@ -728,9 +729,9 @@ impl ResourceImpl for D3d12AccelerationStructure {
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
     }
-    fn hold_blases(&self, blases: Vec<Arc<dyn ResourceImpl>>) {
+    fn hold_blases(&self, blases: crate::tracker::TlasBlases) {
         if let Some(t) = &self.tlas {
-            let old = std::mem::replace(&mut t.lock().unwrap().blases, blases);
+            let old = std::mem::replace(&mut t.lock().unwrap().blases, Arc::new(blases));
             crate::backend::release_after_lock(old);
         }
     }

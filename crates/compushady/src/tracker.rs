@@ -769,6 +769,11 @@ pub(crate) struct DeviceState {
     pub last_fence: [Option<Arc<dyn FenceImpl>>; QUEUES],
     /// Resources shared with another copy of the crate (spec 2026-12-08-native-adopt §4.2).
     resting: KeySet<ResourceKey>,
+    /// Frozen BLASes (`AccelFlags::frozen`) whose build was submitted, with its fence, until
+    /// it is done (`promote_frozen`)...
+    frozen_pending: Vec<(ResourceKey, Arc<dyn FenceImpl>)>,
+    /// ...then here: built for good, so not tracked per use (`is_settled`).
+    settled: KeySet<ResourceKey>,
 }
 
 impl DeviceState {
@@ -782,7 +787,36 @@ impl DeviceState {
             tlas_blases: KeyMap::default(),
             last_fence: Default::default(),
             resting: KeySet::default(),
+            frozen_pending: Vec::new(),
+            settled: KeySet::default(),
         }
+    }
+
+    /// The frozen BLASes `keys` were built by the submission of `fence`.
+    pub(crate) fn froze(&mut self, keys: &[ResourceKey], fence: &Arc<dyn FenceImpl>) {
+        self.frozen_pending.extend(keys.iter().map(|k| (*k, fence.clone())));
+    }
+
+    /// The frozen BLASes whose build is done become settled.
+    pub(crate) fn promote_frozen(&mut self) {
+        if self.frozen_pending.is_empty() {
+            return;
+        }
+        let settled = &mut self.settled;
+        self.frozen_pending.retain(|(k, f)| {
+            if f.is_done() {
+                settled.insert(*k);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// `key` is a frozen BLAS whose build is done (as of the last `promote_frozen`): uses of it
+    /// need no barrier, no wait and no record.
+    pub(crate) fn is_settled(&self, key: ResourceKey) -> bool {
+        self.settled.contains(&key)
     }
 
     /// The fix-ups of a list on the one queue (tests).
@@ -1395,6 +1429,8 @@ impl DeviceState {
         self.states.remove(&key);
         self.records.remove(&key);
         self.tlas_blases.remove(&key);
+        self.settled.remove(&key);
+        self.frozen_pending.retain(|(k, _)| *k != key);
     }
 }
 

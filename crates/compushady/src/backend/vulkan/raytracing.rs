@@ -429,8 +429,9 @@ impl Drop for VulkanMicromap {
 
 struct TlasState {
     max: u32,
-    /// BLASes of the last submitted build, kept alive while the TLAS references them.
-    blases: Vec<Arc<dyn ResourceImpl>>,
+    /// BLASes of the last submitted build, kept alive while the TLAS references them (a list
+    /// of them, or the tracker's set: `hold_blases`).
+    blases: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The BLASes of a recorded TLAS build: they become the TLAS's set when the list is submitted
@@ -446,7 +447,7 @@ impl PendingBlases {
     /// The list holding the build was submitted. The BLASes the TLAS referenced before drop
     /// after the core's device state lock (their `Drop` waits for the GPU).
     pub(crate) fn apply(self) {
-        let old = std::mem::replace(&mut self.state.lock().unwrap().blases, self.blases);
+        let old = std::mem::replace(&mut self.state.lock().unwrap().blases, Arc::new(self.blases));
         crate::backend::release_after_lock(old);
     }
 }
@@ -568,7 +569,7 @@ impl VulkanAccelerationStructure {
             address,
             _storage: storage,
             info: info(sizes.acceleration_structure_size),
-            tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Vec::new() }))),
+            tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Arc::new(()) }))),
             scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
             descs: Vec::new(),
             flags: desc.flags,
@@ -760,9 +761,9 @@ impl ResourceImpl for VulkanAccelerationStructure {
     fn scratch_size(&self, mode: BuildMode) -> u64 {
         self.scratch[(mode == BuildMode::Update) as usize]
     }
-    fn hold_blases(&self, blases: Vec<Arc<dyn ResourceImpl>>) {
+    fn hold_blases(&self, blases: crate::tracker::TlasBlases) {
         if let Some(t) = &self.tlas {
-            let old = std::mem::replace(&mut t.lock().unwrap().blases, blases);
+            let old = std::mem::replace(&mut t.lock().unwrap().blases, Arc::new(blases));
             crate::backend::release_after_lock(old);
         }
     }

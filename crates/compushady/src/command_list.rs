@@ -400,6 +400,9 @@ impl Device {
         // otherwise (its barriers for them were recorded without that read).
         let mut unseen_full = false;
         for (key, blas) in &accel.unseen {
+            if state.is_settled(*key) {
+                continue;
+            }
             if parts.tracker.uses(*key) {
                 unseen_full = true;
             } else if let Some(e) = extra.iter_mut().find(|e| e.0 == *key) {
@@ -444,8 +447,10 @@ impl Device {
         state.clear_stored(queue);
         state.last_fence[queue] = Some(fence.clone());
         parts.accel.commit(&accel);
-        parts.accel.commit_blases(&mut state, &accel.held_blases());
+        let replaced = parts.accel.commit_blases(&mut state, &accel.held_blases());
+        state.froze(parts.accel.frozen_written(), &fence);
         let read = accel.submitted(&fence);
+        let read = if replaced.is_empty() { read } else { Some(Arc::new((read, replaced)) as Keep) };
         for t in &parts.timestamps {
             let mut w = t.written.slots.lock().unwrap_or_else(|e| e.into_inner());
             for (slot, local) in w.iter_mut().zip(&t.local) {
@@ -913,7 +918,13 @@ impl CommandList {
     /// `AccelRead` uses in `stages` of the BLASes a TLAS use reads, once per operation.
     fn blas_uses(&mut self, uses: &mut Vec<Use>, blases: Option<&crate::tracker::TlasBlases>, stages: Stages) {
         let Some(blases) = blases else { return };
+        let mut state = self.device.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.promote_frozen();
         for (key, blas) in blases.iter() {
+            // A frozen BLAS whose build is done: nothing to order, and the TLAS keeps it alive.
+            if state.is_settled(*key) {
+                continue;
+            }
             // BLASes of one build are unique: pushed directly (a TLAS of thousands of
             // instances would make `add_use`'s search quadratic). A BLAS bound or read twice in
             // one operation merges as two reads.
@@ -2181,6 +2192,9 @@ impl CommandList {
                 crate::not_a_buffer_view(b, "build_blas")?;
             }
         }
+        if blas.state.flags.frozen && self.accel.built_before(&blas.state) {
+            return Err(Error::Value("a frozen BLAS is built once: create another".into()));
+        }
         if mode == BuildMode::Update {
             self.accel.check_update(&blas.state, &built, None)?;
         }
@@ -2209,6 +2223,9 @@ impl CommandList {
         }
         let list = crate::accel::blas_geometry_impl(geometry);
         self.accel.wrote_blas(resource_key(&blas.inner), self.tracker.ops());
+        if blas.state.flags.frozen {
+            self.accel.wrote_frozen(resource_key(&blas.inner));
+        }
         self.run(&uses, false, Op::BuildBlas { blas: blas.inner.as_ref(), geometry: &list, mode })?;
         self.accel.record(&blas.state, built);
         Ok(())
@@ -2342,12 +2359,12 @@ impl CommandList {
             // Encoded now (Metal), with the count and BLASes written so far: checked at submit
             // against the instances' generation. The BLASes are known now, so they are tracked.
             let w = instances.shared.lock();
-            for b in &w.blases {
+            for b in w.blases.iter() {
                 self.touch(&mut uses, &b.inner, Access::AccelRead, Stages::ACCEL_BUILD);
             }
             let built = w.built(instances.max);
             let generation = w.generation;
-            let blases = crate::accel::blas_set(w.blases.iter().map(|b| &b.inner));
+            let blases = w.set.clone();
             // Held while the backend encodes, so it encodes what `generation` wrote.
             self.run(&uses, false, op)?;
             drop(w);
@@ -3639,6 +3656,60 @@ mod tests {
         blas
     }
 
+    /// A frozen BLAS (`AccelFlags::frozen`) built, submitted and done.
+    fn frozen_blas(device: &Device) -> Blas {
+        let geometry = [crate::GeometryDesc::Aabbs { max_count: 1, flags: crate::GeometryFlags::default() }];
+        let blas = device.create_blas_with(&crate::BlasDesc { geometry: &geometry, flags: crate::AccelFlags { frozen: true, ..Default::default() } }).unwrap();
+        let aabbs = buffer(device);
+        let mut list = device.create_command_list().unwrap();
+        list.build_blas(&blas, &[crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }], BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        blas
+    }
+
+    /// A frozen BLAS is built once and allows no updates.
+    #[test]
+    fn frozen_blases_are_built_once() {
+        let (device, _log, _) = rt_fake();
+        let geometry = [crate::GeometryDesc::Aabbs { max_count: 1, flags: crate::GeometryFlags::default() }];
+        let both = crate::AccelFlags { frozen: true, allow_update: true, ..Default::default() };
+        assert!(value(device.create_blas_with(&crate::BlasDesc { geometry: &geometry, flags: both }).map(drop)));
+        let blas = frozen_blas(&device);
+        let aabbs = buffer(&device);
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.build_blas(&blas, &[crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }], BuildMode::Build)));
+        // Twice in one list too.
+        let fresh = device.create_blas_with(&crate::BlasDesc { geometry: &geometry, flags: crate::AccelFlags { frozen: true, ..Default::default() } }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        let g = [crate::BlasGeometry::Aabbs { aabbs: &aabbs, offset: 0, stride: 24, count: 1 }];
+        list.build_blas(&fresh, &g, BuildMode::Build).unwrap();
+        assert!(value(list.build_blas(&fresh, &g, BuildMode::Build)));
+    }
+
+    /// Lists recorded once a frozen BLAS's build is done do not track it: a TLAS build from
+    /// instances that reference it, and a dispatch through the TLAS, use the TLAS (and an
+    /// ordinary BLAS) only. The TLAS keeps it alive.
+    #[test]
+    fn settled_frozen_blases_are_not_tracked() {
+        let (device, _log, instances) = rt_fake();
+        let frozen = frozen_blas(&device);
+        let plain = built_blas(&device);
+        instances.write(&[TlasInstance::new(&frozen, TlasInstance::IDENTITY, 0), TlasInstance::new(&plain, TlasInstance::IDENTITY, 1)]).unwrap();
+        let tlas = device.create_tlas(4).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+        assert!(!list.tracker.uses(resource_key(&frozen.inner)), "a settled frozen BLAS is not a use");
+        assert!(list.tracker.uses(resource_key(&plain.inner)));
+        device.submit(list).unwrap().wait().unwrap();
+        let key = resource_key(&tlas.resource.inner);
+        assert_eq!(device.state.lock().unwrap().tlas_blases.get(&key).map(|s| s.len()), Some(2), "the TLAS still holds both");
+        // Dropped by the application: the TLAS keeps it.
+        let weak = Arc::downgrade(&frozen.inner);
+        drop(frozen);
+        instances.write(&[TlasInstance::new(&plain, TlasInstance::IDENTITY, 1)]).unwrap();
+        assert!(weak.upgrade().is_some());
+    }
+
     /// Errata "Tracked, not fenced": a build from instances is no longer fenced. It reads the
     /// instances' buffer and a transform write writes it, so the two are ordered by barriers on
     /// it, both ways, and nothing else in the list gets a full barrier. The first submission of a
@@ -3915,6 +3986,47 @@ mod tests {
         // A refused update shares nothing; rebuilt from it, the TLAS refuses the other.
         submit(&b, BuildMode::Build).unwrap();
         assert!(value(submit(&a, BuildMode::Update).map(drop)));
+    }
+
+    /// Moving instances (`write_range` of new transforms, same BLASes and flags) keeps the BLAS
+    /// set the device records for the TLAS the same `Arc`: the submits that follow find nothing
+    /// new to track. A new BLAS makes a new set.
+    #[test]
+    fn moving_instances_keeps_the_tlas_blas_set() {
+        let (device, _log, a) = rt_fake();
+        let (b1, b2) = (fake_blas(&device), fake_blas(&device));
+        *b1.state.submitted.lock().unwrap() = Some(crate::accel::Built::Blas(Vec::new()));
+        *b2.state.submitted.lock().unwrap() = Some(crate::accel::Built::Blas(Vec::new()));
+        let at = |blas, id, x: f32| {
+            let mut m = TlasInstance::IDENTITY;
+            m[0][3] = x;
+            TlasInstance::new(blas, m, id)
+        };
+        a.write(&[at(&b1, 0, 0.0), at(&b2, 1, 0.0), at(&b1, 2, 0.0)]).unwrap();
+        let tlas = device.create_tlas_with(&crate::TlasDesc { max_instances: 4, flags: crate::AccelFlags { allow_update: true, ..Default::default() } }).unwrap();
+        let submit = |mode| {
+            let mut list = device.create_command_list().unwrap();
+            list.build_tlas_from(&tlas, &a, mode).unwrap();
+            device.submit(list).unwrap()
+        };
+        let key = resource_key(&tlas.resource.inner);
+        let held = || device.state.lock().unwrap().tlas_blases.get(&key).cloned().expect("the TLAS's BLASes");
+        submit(BuildMode::Build).wait().unwrap();
+        let set = held();
+        assert_eq!(set.len(), 2, "each BLAS once");
+        for k in 1..4 {
+            a.write_range(1, &[at(&b2, 1, k as f32)]).unwrap();
+            submit(BuildMode::Update).wait().unwrap();
+            assert!(Arc::ptr_eq(&held(), &set), "a move keeps the set");
+        }
+        // Instance 2 on another BLAS: a new set (a rebuild, an update must keep the BLASes).
+        let b3 = fake_blas(&device);
+        *b3.state.submitted.lock().unwrap() = Some(crate::accel::Built::Blas(Vec::new()));
+        a.write_range(2, &[at(&b3, 2, 0.0)]).unwrap();
+        submit(BuildMode::Build).wait().unwrap();
+        let now = held();
+        assert!(!Arc::ptr_eq(&now, &set));
+        assert_eq!(now.len(), 3);
     }
 
     // Declared heap accesses (spec 2026-11-28-bindless-gaps §3, plan 2026-12-04 Task 2): a

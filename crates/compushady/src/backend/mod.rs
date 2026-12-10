@@ -1048,7 +1048,7 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     /// A TLAS references `blases` from now on (a submitted `Op::BuildTlasFrom`, in submission
     /// order): it keeps them alive until it is built again. Ignored by other resources.
-    fn hold_blases(&self, _blases: Vec<Arc<dyn ResourceImpl>>) {}
+    fn hold_blases(&self, _blases: crate::tracker::TlasBlases) {}
     /// A texture created as a colour or depth attachment (render pass target). The core asks
     /// the texture itself, never a mip view.
     fn can_be_target(&self) -> bool {
