@@ -85,6 +85,13 @@ pub fn stats() -> CacheStats {
     imp::stats()
 }
 
+/// Write `payload` as a driver pipeline cache is stored at `path` (tests: a file whose
+/// container is whole and whose contents the driver must refuse).
+#[doc(hidden)]
+pub fn write_pipeline_file(path: &std::path::Path, payload: &[u8]) -> bool {
+    write_file(path, payload)
+}
+
 /// What the keys hold besides each compile's inputs: compushady's version, the fingerprint of
 /// its shader sources and the versions of the compilers built into it (DXC is loaded at run
 /// time, so its build is added by the compiles that use it).
@@ -94,7 +101,7 @@ pub fn identity() -> &'static str {
 }
 
 #[allow(unused_imports)]
-pub(crate) use imp::{Key, digest, fetch, key, pipelines_dir, store};
+pub(crate) use imp::{Key, digest, fetch, key, name, pipeline_file, read_file, store, write_file};
 
 /// A cache entry's payload as it is written: length-prefixed fields.
 #[derive(Default)]
@@ -240,10 +247,19 @@ mod imp {
         dir().map(|d| d.join("shaders"))
     }
 
-    /// Where the driver pipeline caches are kept (`BackendOptions::pipeline_cache`), `None`
-    /// while the cache is off.
-    pub fn pipelines_dir() -> Option<PathBuf> {
-        dir().map(|d| d.join("pipelines"))
+    /// The file of `backend`'s driver pipeline cache (`BackendOptions::pipeline_cache`) for the
+    /// adapter and driver `fill` describes, `None` while the cache is off. The compilers are
+    /// not part of its name: the driver checks what it is given.
+    pub fn pipeline_file(backend: &str, fill: impl FnOnce(&mut Key)) -> Option<PathBuf> {
+        let dir = dir()?.join("pipelines");
+        Some(dir.join(format!("{backend}-{}.{ENTRY_EXT}", &name(fill)[..16])))
+    }
+
+    /// The SHA-256 of what `fill` adds, in hex.
+    pub fn name(fill: impl FnOnce(&mut Key)) -> String {
+        let mut key = Key(Sha256::new());
+        fill(&mut key);
+        key.name()
     }
 
     /// The files of `dir` with `ext`: path, size, last use.
@@ -332,7 +348,7 @@ mod imp {
     }
 
     /// The payload of an entry file, if it is whole. Reading it marks it as used now.
-    fn read(path: &Path) -> Option<Vec<u8>> {
+    pub fn read_file(path: &Path) -> Option<Vec<u8>> {
         // Write access is only for the time stamp: a read-only directory still serves hits.
         let mut file = std::fs::File::options().read(true).write(true).open(path).or_else(|_| std::fs::File::open(path)).ok()?;
         let mut data = Vec::new();
@@ -351,7 +367,7 @@ mod imp {
     /// includes changed).
     pub fn fetch<T>(key: &Option<PathBuf>, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         let key = key.as_ref()?;
-        let found = read(key).and_then(|payload| decode(&payload));
+        let found = read_file(key).and_then(|payload| decode(&payload));
         if found.is_some() { &HITS } else { &MISSES }.fetch_add(1, Ordering::Relaxed);
         found
     }
@@ -364,17 +380,7 @@ mod imp {
         let Some(dir) = path.parent() else { return };
         let max = max_size();
         let len = (MAGIC.len() + SUM + payload.len()) as u64;
-        if len > max || std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let tmp = path.with_extension(format!("{}-{}.{TMP_EXT}", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
-        let written = std::fs::File::create(&tmp).and_then(|mut file| {
-            file.write_all(MAGIC)?;
-            file.write_all(&sum(payload))?;
-            file.write_all(payload)
-        });
-        if written.is_err() || std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if len > max || !write_file(path, payload) {
             return;
         }
         let over = state(|s| match &mut s.size {
@@ -393,6 +399,26 @@ mod imp {
                 }
             });
         }
+    }
+
+    /// `payload` as the file at `path`, with the magic and checksum [`read_file`] checks:
+    /// written under a temporary name in the same directory, then renamed over `path`.
+    pub fn write_file(path: &Path, payload: &[u8]) -> bool {
+        let Some(dir) = path.parent() else { return false };
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let tmp = path.with_extension(format!("{}-{}.{TMP_EXT}", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let written = std::fs::File::create(&tmp).and_then(|mut file| {
+            file.write_all(MAGIC)?;
+            file.write_all(&sum(payload))?;
+            file.write_all(payload)
+        });
+        if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
 
     /// Count the entries of `dir` and, when they hold more than `max` bytes, delete the least
@@ -424,7 +450,9 @@ mod imp {
     }
 }
 
+// What the native backends alone call is unused here.
 #[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
 mod imp {
     use std::path::PathBuf;
 
@@ -440,8 +468,17 @@ mod imp {
         DEFAULT_MAX_SIZE
     }
     pub fn set_max_size(_bytes: u64) {}
-    pub fn pipelines_dir() -> Option<PathBuf> {
+    pub fn pipeline_file(_backend: &str, _fill: impl FnOnce(&mut Key)) -> Option<PathBuf> {
         None
+    }
+    pub fn name(_fill: impl FnOnce(&mut Key)) -> String {
+        String::new()
+    }
+    pub fn read_file(_path: &std::path::Path) -> Option<Vec<u8>> {
+        None
+    }
+    pub fn write_file(_path: &std::path::Path, _payload: &[u8]) -> bool {
+        false
     }
     pub fn clear() -> Result<()> {
         Ok(())

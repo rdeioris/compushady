@@ -829,6 +829,7 @@ _sig("compushady_command_list_build_tlas_from", [_vp, _vp, _vp, _u32])
 _sig("compushady_command_list_write_tlas_transforms", [_vp, _vp, _vp, _u64, _u32, _u32])
 _sig("compushady_last_device_lost_report", [ctypes.POINTER(_DeviceLostReport)])
 _sig("compushady_set_breadcrumbs", [_u32], None)
+_sig("compushady_set_pipeline_cache", [_u32], None)
 _sig("compushady_device_is_lost", [_vp], _u32)
 _sig("compushady_device_debug_lose", [_vp, _cstr])
 _sig("compushady_device_create_timestamps", [_vp, _u32, _out])
@@ -1212,6 +1213,7 @@ class Backend(object):
         self.name = name
         self._debug = False
         self._breadcrumbs = False
+        self._pipeline_cache = False
         self._devices = None
 
     def enable_debug(self):
@@ -1221,14 +1223,20 @@ class Backend(object):
         """Record breadcrumbs (for ``DeviceLost.report``) on the devices this backend discovers."""
         self._breadcrumbs = True
 
+    def enable_pipeline_cache(self):
+        """Keep the driver's pipeline cache on disk for the devices this backend discovers."""
+        self._pipeline_cache = True
+
     def get_discovered_devices(self):
         if self._devices is None:
             # the setting is process wide: apply it just for this discovery
             _lib.compushady_set_breadcrumbs(1 if self._breadcrumbs else 0)
+            _lib.compushady_set_pipeline_cache(1 if self._pipeline_cache else 0)
             try:
                 handle = _create(_lib.compushady_device_list_create, self.name.encode("utf8"), 1 if self._debug else 0)
             finally:
                 _lib.compushady_set_breadcrumbs(0)
+                _lib.compushady_set_pipeline_cache(0)
             try:
                 count = _lib.compushady_device_list_len(handle)
                 self._devices = [

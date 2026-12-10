@@ -790,7 +790,7 @@ impl PipelineStream {
 impl D3d12Compute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
         let flags_logical = logical.clone();
-        Self::build(logical, &[shader], &[D3D12_SHADER_VISIBILITY_ALL], desc, None, |d, root_signature| {
+        Self::build(logical, &[shader], &[D3D12_SHADER_VISIBILITY_ALL], desc, None, |d, root_signature, root_bytes| {
             // Ray queries honour the opacity micromaps of the BLASes they meet (as on Vulkan).
             let pipeline = flags_logical.with_ray_query_omm_flag(super::OmmFlagFor::PipelineState, |omm| {
                 let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -800,7 +800,13 @@ impl D3d12Compute {
                     CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
                     Flags: if omm { super::raytracing::PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS } else { D3D12_PIPELINE_STATE_FLAG_NONE },
                 };
-                let pipeline = unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) };
+                let pipeline = flags_logical.pipeline_state(
+                    |k| {
+                        k.str("compute").bytes(root_bytes).bytes(&shader.code).u32(pso_desc.Flags.0 as u32);
+                    },
+                    |library, name| unsafe { library.LoadComputePipeline::<_, ID3D12PipelineState>(name, &pso_desc) },
+                    || unsafe { d.CreateComputePipelineState::<ID3D12PipelineState>(&pso_desc) },
+                );
                 let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
                 pipeline
             });
@@ -928,7 +934,11 @@ impl D3d12Compute {
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
         let target_count = rtv_formats.len() as u32;
-        Self::build(logical.clone(), &shaders, &visibility, &desc.bindings, Some(graphics), move |d, root_signature| {
+        // What the pipeline library names a graphics pipeline by, besides its shaders and root
+        // signature: everything the state structs above were made from.
+        let state_name = format!("{state:?} {:?} {} {}", rtv_formats.iter().map(|f| f.0).collect::<Vec<_>>(), dsv_format.0, topology_type.0);
+        let library_logical = logical.clone();
+        Self::build(logical.clone(), &shaders, &visibility, &desc.bindings, Some(graphics), move |d, root_signature, root_bytes| {
             let bytecode = |b: &ShaderBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.code.as_ptr() as *const _, BytecodeLength: b.code.len() };
             let vs = match stages {
                 GraphicsStages::Vertex(vs) => vs,
@@ -954,7 +964,13 @@ impl D3d12Compute {
                     let words = stream.words();
                     let stream_desc =
                         D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: words.as_ptr() as *mut _ };
-                    let pipeline = unsafe { device2.CreatePipelineState::<ID3D12PipelineState>(&stream_desc) };
+                    let pipeline = library_logical.pipeline_state(
+                        |k| {
+                            k.str("mesh").bytes(root_bytes).bytes(amplification.map_or(&[][..], |a| &a.code)).bytes(&ms.code).bytes(&ps.code).str(&state_name);
+                        },
+                        |library, name| unsafe { library.LoadPipeline::<_, ID3D12PipelineState>(name, &stream_desc) },
+                        || unsafe { device2.CreatePipelineState::<ID3D12PipelineState>(&stream_desc) },
+                    );
                     return pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Mesh Pipeline State: {e}")));
                 }
             };
@@ -973,7 +989,13 @@ impl D3d12Compute {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
-            let pipeline = unsafe { d.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pso_desc) };
+            let pipeline = library_logical.pipeline_state(
+                |k| {
+                    k.str("graphics").bytes(root_bytes).bytes(&vs.code).bytes(&ps.code).str(&state_name);
+                },
+                |library, name| unsafe { library.LoadGraphicsPipeline::<_, ID3D12PipelineState>(name, &pso_desc) },
+                || unsafe { d.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pso_desc) },
+            );
             let _: ManuallyDrop<Option<ID3D12RootSignature>> = pso_desc.pRootSignature;
             pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Graphics Pipeline State: {e}")))
         })
@@ -1011,7 +1033,7 @@ impl D3d12Compute {
         let device5 = super::raytracing::device5(&logical)?;
         let omm = logical.opacity_micromap;
         let table_logical = logical.clone();
-        Self::build(logical, &[library], &[D3D12_SHADER_VISIBILITY_ALL], &desc.bindings, None, move |_, root_signature| {
+        Self::build(logical, &[library], &[D3D12_SHADER_VISIBILITY_ALL], &desc.bindings, None, move |_, root_signature, _| {
             let names: Vec<String> = (0..desc.hit_groups.len()).map(|i| format!("compushady_hit_group_{i}")).collect();
             let wide_names: Vec<Vec<u16>> = names.iter().map(|n| wide(n)).collect();
             let imports: Vec<[Option<Vec<u16>>; 3]> =
@@ -1119,7 +1141,7 @@ impl D3d12Compute {
         visibility: &[D3D12_SHADER_VISIBILITY],
         desc: &ComputeDescImpl<'_>,
         graphics: Option<Graphics>,
-        pipeline: impl FnOnce(&ID3D12Device, &ID3D12RootSignature) -> Result<Pipeline>,
+        pipeline: impl FnOnce(&ID3D12Device, &ID3D12RootSignature, &[u8]) -> Result<Pipeline>,
     ) -> Result<Self> {
         for shader in shaders {
             if shader.binary_type != ShaderBinaryType::Dxil && shader.binary_type != ShaderBinaryType::Dxbc {
@@ -1312,7 +1334,8 @@ impl D3d12Compute {
             None
         };
 
-        let pipeline = pipeline(d, &root_signature)?;
+        // With the serialized root signature: what names the pipeline in the pipeline library.
+        let pipeline = pipeline(d, &root_signature, bytes)?;
 
         let version = match global_heaps {
             Some([resources, samplers]) => {

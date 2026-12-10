@@ -1,3 +1,4 @@
+import gc
 import os
 import shutil
 import struct
@@ -6,11 +7,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from compushady import HEAP_READBACK, Buffer, Compute, ShaderError
 from compushady.formats import R32_UINT
 from compushady.shaders import cache, hlsl, wgsl
 import compushady.config
+from compushady._native import Backend
 
 compushady.config.set_debug(True)
 
@@ -249,6 +252,41 @@ class ShaderCacheTests(unittest.TestCase):
         cache.set_enabled(True)
         self.assertEqual(cache.stats().entries, 1)
         self.assertEqual(self.compile(1)[1:], (1, 0))
+
+    def test_pipeline_cache(self):
+        name = compushady.config.wanted_backend
+        if name not in ("d3d12", "vulkan"):
+            self.skipTest("no driver pipeline cache on " + name)
+        folder = os.path.join(self.dir, "pipelines")
+
+        def run(enable):
+            backend = Backend(name)
+            if enable:
+                backend.enable_pipeline_cache()
+            with mock.patch.dict(os.environ):
+                os.environ.pop("COMPUSHADY_PIPELINE_CACHE", None)
+                device = compushady._best_of(backend.get_discovered_devices())
+            output = Buffer(4, format=R32_UINT, device=device)
+            readback = Buffer(4, HEAP_READBACK, device=device)
+            Compute(hlsl.compile(SHADER, defines={"VALUE": 3}), uav=[output], device=device).dispatch(1, 1, 1)
+            output.copy_to(readback)
+            self.assertEqual(struct.unpack("I", readback.readback()), (3,))
+            # The file is written when the device goes.
+            del output, readback, device, backend
+            gc.collect()
+            if not os.path.isdir(folder):
+                return []
+            return [(f, os.path.getsize(os.path.join(folder, f))) for f in sorted(os.listdir(folder))]
+
+        self.assertEqual(run(False), [])
+        files = run(True)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0][0].startswith(name + "-"), files)
+        self.assertGreater(files[0][1], 64)
+        # The next device finds its pipeline there, and adds nothing.
+        self.assertEqual(run(True), files)
+        cache.clear()
+        self.assertEqual(os.listdir(folder), [])
 
     def test_wgsl(self):
         first, hits, misses = self.counted(lambda: wgsl.compile(WGSL))

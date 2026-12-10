@@ -190,6 +190,8 @@ def get_backend():
             )
         if config.breadcrumbs:
             _backend.enable_breadcrumbs()
+        if config.pipeline_cache:
+            _backend.enable_pipeline_cache()
         if config.debug:
             _backend.enable_debug()
             atexit.register(debug_callback)

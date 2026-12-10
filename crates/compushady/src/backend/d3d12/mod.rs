@@ -159,7 +159,7 @@ pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn Devic
     let adapter: IDXGIAdapter1 = unsafe { factory.EnumAdapterByLuid(luid) }.map_err(hr("unable to find the native device's adapter"))?;
     let info = adapter_info(&adapter).ok_or_else(|| Error::Backend("unable to describe the native device's adapter".into()))?;
     // No debug layer messages or DRED of its own (D8): they belong to the exporter.
-    let d = D3d12Device { adapter, info, debug: false, breadcrumbs: false, adopted: true, logical: OnceLock::new() };
+    let d = D3d12Device { adapter, info, debug: false, breadcrumbs: false, pipeline_cache: false, adopted: true, logical: OnceLock::new() };
     let logical = {
         let _driver = crate::backend::driver_lock();
         let mut own = Vec::with_capacity(3);
@@ -234,7 +234,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, std::ptr::null_mut::<Option<ID3D12Device>>()) }.is_err() {
             continue;
         }
-        devices.push(Arc::new(D3d12Device { adapter, info, debug, breadcrumbs: options.breadcrumbs, adopted: false, logical: OnceLock::new() }));
+        devices.push(Arc::new(D3d12Device { adapter, info, debug, breadcrumbs: options.breadcrumbs, pipeline_cache: options.pipeline_cache, adopted: false, logical: OnceLock::new() }));
     }
     Ok(devices)
 }
@@ -344,8 +344,74 @@ pub(crate) struct Logical {
     /// `UpdateTileMappings`), shared with the copies that adopted this device or that it was
     /// adopted from (spec 2026-12-08-native-adopt §4.1). Taken before a queue's `state`.
     pub(crate) queue_lock: QueueLock,
+    /// `BackendOptions::pipeline_cache`.
+    pipeline_library: Option<PipelineLibrary>,
     /// Last: the device is released under the driver lock (see `Drop`).
     _driver_release: super::DriverRelease,
+}
+
+/// `BackendOptions::pipeline_cache`: the device's `ID3D12PipelineLibrary`, serialized to `path`
+/// when the device is dropped.
+struct PipelineLibrary {
+    /// Loads and stores take turns (D3D12 asks for it when two threads load one name).
+    library: Mutex<ID3D12PipelineLibrary1>,
+    path: std::path::PathBuf,
+    /// A pipeline was stored since the file was read.
+    changed: AtomicBool,
+    /// The file's bytes: the library reads its pipelines from this memory for as long as it
+    /// lives (it is declared, and so dropped, before them).
+    _data: Vec<u8>,
+}
+
+impl PipelineLibrary {
+    /// The library for `adapter` and its driver, from the file kept for them when D3D12 takes
+    /// it. `None` while the shader cache is off, or where the system has no pipeline libraries.
+    unsafe fn open(adapter: &IDXGIAdapter1, device: &ID3D12Device, info_queue: Option<&ID3D12InfoQueue>) -> Option<Self> {
+        use crate::shaders::cache;
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        // The version of the user mode driver.
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+        let description: Vec<u8> = desc.Description.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let path = cache::pipeline_file("d3d12", |k| {
+            k.bytes(&description).u32(desc.VendorId).u32(desc.DeviceId).u32(desc.SubSysId).u32(desc.Revision).bytes(&driver.to_le_bytes());
+        })?;
+        let device1: ID3D12Device1 = device.cast().ok()?;
+        // A name the library does not have yet, and a file it refuses, are the normal course
+        // here, not something a debug device should report.
+        if let Some(queue) = info_queue {
+            let mut ids = [
+                D3D12_MESSAGE_ID_LOADPIPELINE_NAMENOTFOUND,
+                D3D12_MESSAGE_ID_LOADPIPELINE_INVALIDDESC,
+                D3D12_MESSAGE_ID_STOREPIPELINE_DUPLICATENAME,
+                D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_INVALIDLIBRARYBLOB,
+                D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_DRIVERVERSIONMISMATCH,
+                D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_ADAPTERVERSIONMISMATCH,
+            ];
+            let filter = D3D12_INFO_QUEUE_FILTER { DenyList: D3D12_INFO_QUEUE_FILTER_DESC { NumIDs: ids.len() as u32, pIDList: ids.as_mut_ptr(), ..Default::default() }, ..Default::default() };
+            let _ = unsafe { queue.AddStorageFilterEntries(&filter) };
+        }
+        let data = cache::read_file(&path).unwrap_or_default();
+        // A file of another adapter or driver build, or a damaged one: start empty.
+        let loaded = (!data.is_empty()).then(|| unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&data) });
+        let (library, data) = match loaded {
+            Some(Ok(library)) => (library, data),
+            _ => (unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&[]) }.ok()?, Vec::new()),
+        };
+        Some(Self { library: Mutex::new(library), path, changed: AtomicBool::new(false), _data: data })
+    }
+
+    /// Write the library to its file, when a pipeline was added to it.
+    fn save(&self) {
+        if !self.changed.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let library = self.library.lock().unwrap_or_else(|e| e.into_inner());
+        let size = unsafe { library.GetSerializedSize() };
+        let mut data = vec![0u8; size];
+        if unsafe { library.Serialize(&mut data) }.is_ok() {
+            crate::shaders::cache::write_file(&self.path, &data);
+        }
+    }
 }
 
 /// Pipeline states and state objects (`Logical::with_ray_query_omm_flag`).
@@ -361,6 +427,30 @@ impl Logical {
     /// micromap by a ray query without it undefined; runtimes older than the flag refuse it
     /// (E_INVALIDARG; the 10.0.26100 inbox runtime does) and honour micromaps without it. The
     /// first try is quiet (a debug device stores no message for it) and its answer is kept.
+    /// The pipeline state `create` makes, or the one the pipeline library
+    /// (`BackendOptions::pipeline_cache`) holds under the name `key` describes, which `load`
+    /// asks it for with the same description. A new one is stored in the library. `key` must
+    /// take in everything the description holds; should two descriptions share a name all
+    /// the same, D3D12 refuses the load and the store, and the pipeline is just not cached.
+    pub(crate) fn pipeline_state(
+        &self,
+        key: impl FnOnce(&mut crate::shaders::cache::Key),
+        load: impl FnOnce(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+        create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let Some(cache) = &self.pipeline_library else { return create() };
+        let name: Vec<u16> = crate::shaders::cache::name(key).encode_utf16().chain([0]).collect();
+        let name = windows::core::PCWSTR(name.as_ptr());
+        if let Ok(state) = load(&cache.library.lock().unwrap_or_else(|e| e.into_inner()), name) {
+            return Ok(state);
+        }
+        let state = create()?;
+        if unsafe { cache.library.lock().unwrap_or_else(|e| e.into_inner()).StorePipeline(name, &state) }.is_ok() {
+            cache.changed.store(true, Ordering::Relaxed);
+        }
+        Ok(state)
+    }
+
     pub(crate) fn with_ray_query_omm_flag<T>(&self, which: OmmFlagFor, mut create: impl FnMut(bool) -> windows::core::Result<T>) -> windows::core::Result<T> {
         use std::sync::atomic::Ordering::Relaxed;
         let known = &self.ray_query_omm_flags[which as usize];
@@ -983,6 +1073,9 @@ impl super::FenceImpl for D3d12Fence {
 impl Drop for Logical {
     fn drop(&mut self) {
         let _ = self.flush_all();
+        if let Some(library) = &self.pipeline_library {
+            library.save();
+        }
         // The COM objects (any of which may hold the last device reference) are released
         // after this, with the driver lock held until `_driver_release`.
         super::driver_lock_for_fields();
@@ -998,6 +1091,8 @@ pub struct D3d12Device {
     debug: bool,
     /// `BackendOptions::breadcrumbs`: DRED is on.
     breadcrumbs: bool,
+    /// `BackendOptions::pipeline_cache`: the logical device keeps a pipeline library on disk.
+    pipeline_cache: bool,
     /// Another copy's device (`adopt`).
     adopted: bool,
     logical: OnceLock<std::result::Result<Arc<Logical>, String>>,
@@ -1132,7 +1227,10 @@ impl D3d12Device {
             // An adopted debug device (the cast fails on others) uses the exporter's queue only to
             // keep its own probes quiet (`with_ray_query_omm_flag`): the exporter reports.
             let info_queue = if self.debug || self.adopted { device.cast::<ID3D12InfoQueue>().ok() } else { None };
+            // Not on another copy's device: that copy keeps the file.
+            let pipeline_library = if self.pipeline_cache && !self.adopted { PipelineLibrary::open(&self.adapter, &device, info_queue.as_ref()) } else { None };
             Ok(Logical {
+                pipeline_library,
                 cbv_srv_uav_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 sampler_increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
                 tiled_resources: options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_1.0,

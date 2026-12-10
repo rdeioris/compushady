@@ -188,6 +188,7 @@ impl Device {
     pub fn discover_with(kind: BackendKind, mut options: BackendOptions) -> Result<Vec<Device>> {
         options.breadcrumbs |= breadcrumbs_from_env();
         options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
+        options.pipeline_cache |= std::env::var("COMPUSHADY_PIPELINE_CACHE").is_ok_and(|v| v == "1");
         Ok(backend::discover(kind, options)?.into_iter().map(|d| Device::wrap(d, options.breadcrumbs)).collect())
     }
 
@@ -296,6 +297,7 @@ impl Device {
     pub async fn request_async_with(kind: BackendKind, mut options: BackendOptions) -> Result<Device> {
         options.breadcrumbs |= breadcrumbs_from_env();
         options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
+        options.pipeline_cache |= std::env::var("COMPUSHADY_PIPELINE_CACHE").is_ok_and(|v| v == "1");
         #[cfg(feature = "wgpu")]
         if kind == BackendKind::Wgpu {
             return Ok(Device::wrap(backend::wgpu::request(options).await?, options.breadcrumbs));

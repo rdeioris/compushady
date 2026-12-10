@@ -666,8 +666,9 @@ fn bindless_layout<'a>(
 
 impl VulkanCompute {
     pub fn new(logical: Arc<Logical>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
+        let pipeline_cache = logical.pipeline_cache;
         Self::build(logical, &[(shader, vk::ShaderStageFlags::COMPUTE)], desc, None, |d, layout, stages| {
-            unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stages[0]).layout(layout)], None) }
+            unsafe { d.create_compute_pipelines(pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stages[0]).layout(layout)], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Compute Pipeline: {e}")))
         })
@@ -681,6 +682,7 @@ impl VulkanCompute {
     /// With dynamic rendering the pipeline names its formats only. Without it, it is created
     /// against the device's cached render pass of its formats (`Logical::compatible_render_pass`).
     pub fn new_graphics(logical: Arc<Logical>, geometry: GraphicsStages<'_>, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Self> {
+        let pipeline_cache = logical.pipeline_cache;
         let state = desc.state;
         let vk_format = |f: crate::Format| super::format::vk_format(f).ok_or_else(|| Error::Value(format!("{f:?} cannot be a render or depth target")));
         let color_formats: Vec<vk::Format> = state.rtv_formats.iter().map(|f| vk_format(*f)).collect::<Result<_>>()?;
@@ -786,7 +788,7 @@ impl VulkanCompute {
                 .dynamic_state(&dynamic_state)
                 .layout(layout);
             info = if dynamic { info.push_next(&mut rendering) } else { info.render_pass(render_pass).subpass(0) };
-            unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
+            unsafe { d.create_graphics_pipelines(pipeline_cache, &[info], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Graphics Pipeline: {e}")))
         })
@@ -794,6 +796,7 @@ impl VulkanCompute {
 
     /// A ray tracing pipeline from a SPIR-V library (every entry point in one module).
     pub fn new_raytracing(logical: Arc<Logical>, library: &ShaderBlob, desc: &RayTracerDescImpl<'_>) -> Result<Self> {
+        let pipeline_cache = logical.pipeline_cache;
         let rt = logical.rt_pipeline.clone().unwrap();
         let words: Vec<u32> = library.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let exported = spirv_entry_points(&words);
@@ -862,7 +865,7 @@ impl VulkanCompute {
                 .groups(&groups)
                 .max_pipeline_ray_recursion_depth(desc.max_recursion)
                 .layout(layout);
-            unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), vk::PipelineCache::null(), &[info], None) }
+            unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), pipeline_cache, &[info], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Ray Tracing Pipeline: {e}")))
         })?;

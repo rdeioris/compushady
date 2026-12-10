@@ -1440,6 +1440,16 @@ reflected from the cached blob again (tens of microseconds for SPIR-V), a WGSL o
 process (to know which DXC the entries must come from, and for the DXIL reflection D3D12
 pipelines need).
 
+**What it saves.** Measured on Windows 11 with an RTX 3070 (release build, medians): a hit
+takes 0.15 to 0.2 ms whatever the shader, against 6 to 8 ms for a small HLSL compute shader,
+110 ms (DXIL) or 160 ms (SPIR-V) for `examples/raytracer.hlsl`, and 480 ms for a 36 KB WGSL
+shader on D3D12 (naga to HLSL, then DXC). `raytracer --headless` for one 64x64 frame, start to
+exit, takes 1283 ms on D3D12 and 964 ms on Vulkan without the cache, the same on its first run
+with it, and 978 ms and 767 ms afterwards; most of what is left is opening the device (about
+750 ms on D3D12, 520 ms on Vulkan). A program with many small shaders gains little: the Python
+test suite (332 tests, about 150 distinct compiles) runs in 25 s on D3D12 and 20 s on Vulkan
+with the cache off, cold or warm, within a second of each other.
+
 **Driver pipeline caches.** Turning shader bytecode into GPU code is the driver's work, done
 when a pipeline is created. With `BackendOptions { pipeline_cache: true, ..Default::default() }`
 (or `COMPUSHADY_PIPELINE_CACHE=1`) compushady also keeps the driver's result: a
@@ -1449,7 +1459,10 @@ when the device opens and written when it is dropped, in `pipelines/` of the cac
 (so this, too, is off while the shader cache is off), one per adapter, device and driver
 version. A file the driver does not take (another driver build, a damaged file) is ignored and
 replaced. It is off by default: the drivers keep caches of their own, so what it saves depends
-on the driver. Metal and wgpu devices ignore the option.
+on the driver. On the machine above it saved nothing measurable: with NVIDIA's own disk cache
+warm, the raytracer pipeline is created in about 10 ms on either backend, with or without the
+file. It is there for drivers and systems where that cache is absent, off or wiped. Metal and
+wgpu devices ignore the option.
 
 ### 64-bit atomics
 

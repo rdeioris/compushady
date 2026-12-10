@@ -283,7 +283,7 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
         .map_err(|e| Error::Backend(format!("unable to enumerate vulkan devices: {e}")))?;
     Ok(physical
         .into_iter()
-        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd, options.breadcrumbs, options.video)) as Arc<dyn DeviceImpl>)
+        .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd, options.breadcrumbs, options.video, options.pipeline_cache)) as Arc<dyn DeviceImpl>)
         .collect())
 }
 
@@ -703,6 +703,10 @@ pub(crate) struct Logical {
     /// This copy created the device and destroys it; false on a device adopted from another
     /// copy of the crate (spec 2026-12-08-native-adopt), which owns it.
     pub owned: bool,
+    /// `BackendOptions::pipeline_cache`: what every pipeline is created with (null without the
+    /// option), and the file it is saved to with the SHA-256 of what it started from.
+    pub pipeline_cache: vk::PipelineCache,
+    pipeline_cache_file: Option<(std::path::PathBuf, [u8; 32])>,
     /// Held around every queue call (spec §4.1, D2, D3): this device's own, or the exporter's.
     pub queue_lock: QueueLock,
     /// What the device was created with (exported as `NativeDevice::features`).
@@ -1078,6 +1082,8 @@ pub struct VulkanDevice {
     breadcrumbs: bool,
     /// `BackendOptions::video`: the logical device opens the video encode queue.
     video: bool,
+    /// `BackendOptions::pipeline_cache`: the logical device keeps its `VkPipelineCache` on disk.
+    pipeline_cache: bool,
     /// The queues the logical device gets (spec 2026-12-02-async-queues §6.2), known without
     /// opening it.
     plan: QueuePlan,
@@ -1086,7 +1092,7 @@ pub struct VulkanDevice {
 }
 
 impl VulkanDevice {
-    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool, video: bool) -> Self {
+    fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, breadcrumbs: bool, video: bool, pipeline_cache: bool) -> Self {
         let i = &instance.instance;
         let families = unsafe { i.get_physical_device_queue_family_properties(physical) };
         let plan = match main_family(&families) {
@@ -1097,7 +1103,7 @@ impl VulkanDevice {
             // `create_logical` refuses the device.
             None => QueuePlan::main_only(0),
         };
-        Self::with_plan(instance, physical, breadcrumbs, video, plan)
+        Self { pipeline_cache, ..Self::with_plan(instance, physical, breadcrumbs, video, plan) }
     }
 
     /// `new` with the queues given (an adopted device's are the exporter's).
@@ -1125,7 +1131,7 @@ impl VulkanDevice {
             is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
             is_discrete,
         };
-        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, video, plan, adopted: false }
+        Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, video, pipeline_cache: false, plan, adopted: false }
     }
 
     /// The physical queue of `kind`.
@@ -1783,8 +1789,12 @@ impl VulkanDevice {
                 fns: ash::khr::video_queue::Device::new(i, &device),
                 encode_fns: ash::khr::video_encode_queue::Device::new(i, &device),
             });
+            // Not on another copy's device: that copy keeps the file.
+            let (pipeline_cache, pipeline_cache_file) = if self.pipeline_cache && owned { open_pipeline_cache(i, self.physical, &device) } else { (vk::PipelineCache::null(), None) };
             Ok(Logical {
                 video,
+                pipeline_cache,
+                pipeline_cache_file,
                 device,
                 instance: self.instance.clone(),
                 physical: self.physical,
@@ -2686,10 +2696,45 @@ impl Drop for Logical {
                 self.device.destroy_buffer(*buffer, None);
                 self.device.free_memory(*memory, None);
             }
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                // Written only when a pipeline added something to what was loaded.
+                if let (Some((path, loaded)), Ok(data)) = (&self.pipeline_cache_file, self.device.get_pipeline_cache_data(self.pipeline_cache)) {
+                    if crate::shaders::cache::digest(&data) != *loaded {
+                        crate::shaders::cache::write_file(path, &data);
+                    }
+                }
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            }
             if self.owned {
                 self.device.destroy_device(None);
             }
         }
+    }
+}
+
+/// `BackendOptions::pipeline_cache`: the device's `VkPipelineCache`, started from the file kept
+/// for this adapter and driver when it has one the driver would take, with the file to save it
+/// to and the SHA-256 of what it started from. Null when the shader cache is off.
+unsafe fn open_pipeline_cache(instance: &ash::Instance, physical: vk::PhysicalDevice, device: &ash::Device) -> (vk::PipelineCache, Option<(std::path::PathBuf, [u8; 32])>) {
+    use crate::shaders::cache;
+    let props = unsafe { instance.get_physical_device_properties(physical) };
+    let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = cache::pipeline_file("vulkan", |k| {
+        k.str(&name).u32(props.vendor_id).u32(props.device_id).u32(props.driver_version).bytes(&props.pipeline_cache_uuid);
+    });
+    let Some(path) = path else { return (vk::PipelineCache::null(), None) };
+    // The header every implementation writes (VkPipelineCacheHeaderVersionOne): data of another
+    // device or driver build is left out rather than handed to the driver.
+    let fits = |data: &[u8]| {
+        let word = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        word(0).is_some_and(|size| size >= 32) && word(4) == Some(1) && word(8) == Some(props.vendor_id) && word(12) == Some(props.device_id) && data.get(16..32) == Some(&props.pipeline_cache_uuid[..])
+    };
+    let initial = cache::read_file(&path).filter(|data| fits(data)).unwrap_or_default();
+    let create = |data: &[u8]| unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(data), None) };
+    // Data the driver refuses all the same: an empty cache.
+    match create(&initial).or_else(|_| create(&[])) {
+        Ok(handle) => (handle, Some((path, cache::digest(&initial)))),
+        Err(_) => (vk::PipelineCache::null(), None),
     }
 }
 
@@ -2867,6 +2912,8 @@ impl DeviceImpl for VulkanDevice {
             no_dynamic_rendering: true,
             breadcrumbs: self.breadcrumbs,
             video: self.video,
+            // The first logical device keeps the file.
+            pipeline_cache: false,
             plan: self.plan.clone(),
             adopted: false,
         }))

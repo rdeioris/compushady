@@ -342,6 +342,16 @@ pub extern "C" fn compushady_set_breadcrumbs(enable: u32) {
     BREADCRUMBS.store(enable != 0, Ordering::Relaxed);
 }
 
+static PIPELINE_CACHE: AtomicBool = AtomicBool::new(false);
+
+/// Keep the driver's pipeline cache on disk for devices discovered afterwards
+/// (`BackendOptions::pipeline_cache`; process wide; off by default,
+/// `COMPUSHADY_PIPELINE_CACHE=1` also turns it on).
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_set_pipeline_cache(enable: u32) {
+    PIPELINE_CACHE.store(enable != 0, Ordering::Relaxed);
+}
+
 #[repr(C)]
 pub struct CompushadyDiagnostic {
     /// NULL: no location.
@@ -505,7 +515,7 @@ pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, d
         let kind = BackendKind::from_name(name)
             .filter(|k| BackendKind::available().contains(k))
             .ok_or_else(|| set_error(COMPUSHADY_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
-        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0, breadcrumbs: BREADCRUMBS.load(Ordering::Relaxed), ..Default::default() }).check()?;
+        let devices = cs::Device::discover_with(kind, BackendOptions { debug: debug != 0, breadcrumbs: BREADCRUMBS.load(Ordering::Relaxed), pipeline_cache: PIPELINE_CACHE.load(Ordering::Relaxed), ..Default::default() }).check()?;
         unsafe { out(list, CompushadyDeviceList(devices)) }
     })
 }

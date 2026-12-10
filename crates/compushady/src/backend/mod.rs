@@ -154,6 +154,15 @@ pub struct BackendOptions {
     /// also enables it. Off because the NVIDIA driver (595) can deadlock when several devices
     /// with a video encode queue work at once in one process.
     pub video: bool,
+    /// Keep what the driver compiles for each pipeline on disk between runs: a
+    /// `VkPipelineCache` on Vulkan, an `ID3D12PipelineLibrary` on D3D12 (compute and graphics
+    /// pipelines; ray tracing pipelines are state objects, which it cannot hold). Metal and
+    /// wgpu devices ignore it. The file is read when the device opens and written when it is
+    /// dropped, in `pipelines/` of the shader cache's directory ([`crate::shaders::cache`]):
+    /// nothing is kept while that cache is off. One file per adapter, device and driver
+    /// version; a file the driver does not take is ignored and replaced. Off by default;
+    /// `COMPUSHADY_PIPELINE_CACHE=1` also enables it.
+    pub pipeline_cache: bool,
 }
 
 pub trait DeviceImpl: Send + Sync {
