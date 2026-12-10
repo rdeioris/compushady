@@ -4803,11 +4803,20 @@ set_label_fn!(compushady_heap_set_label, CompushadyHeap);
 set_label_fn!(compushady_descriptor_heap_set_label, CompushadyDescriptorHeap);
 set_label_fn!(compushady_blas_set_label, CompushadyBlas);
 set_label_fn!(compushady_recorded_list_set_label, CompushadyRecordedList);
+set_label_fn!(compushady_queue_set_label, CompushadyQueue);
+set_label_fn!(compushady_timestamps_set_label, CompushadyTimestamps);
 
 /// What `compushady_resource_set_label` stored; NULL for none (free with `compushady_string_free`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_resource_label(resource: *const CompushadyResource) -> *mut c_char {
     unsafe { resource.as_ref() }.and_then(|r| r.0.label()).map_or(ptr::null_mut(), owned_string)
+}
+
+/// What `compushady_queue_set_label` stored; NULL for none (free with `compushady_string_free`).
+/// A queue that aliases the main one shares its label.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_label(queue: *const CompushadyQueue) -> *mut c_char {
+    unsafe { queue.as_ref() }.and_then(|q| q.0.label()).map_or(ptr::null_mut(), owned_string)
 }
 
 #[cfg(test)]
@@ -5052,6 +5061,18 @@ mod tests {
         let label = unsafe { compushady_resource_label(rb) };
         assert_eq!(unsafe { CStr::from_ptr(label) }, c"ticks");
         unsafe { compushady_string_free(label) };
+        assert_eq!(unsafe { compushady_timestamps_set_label(ts, c"frame timings".as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_timestamps_set_label(ts, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        let mut queue = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_get_queue(device, 0, &mut queue) }, COMPUSHADY_OK);
+        assert!(unsafe { compushady_queue_label(queue) }.is_null());
+        assert_eq!(unsafe { compushady_queue_set_label(queue, c"main queue".as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(unsafe { compushady_queue_set_label(queue, ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        let label = unsafe { compushady_queue_label(queue) };
+        assert_eq!(unsafe { CStr::from_ptr(label) }, c"main queue");
+        unsafe { compushady_string_free(label) };
+        assert!(unsafe { compushady_queue_label(ptr::null()) }.is_null());
+        unsafe { compushady_queue_free(queue) };
         let mut list = ptr::null_mut();
         assert_eq!(unsafe { compushady_device_create_command_list(device, &mut list) }, COMPUSHADY_OK);
         assert_eq!(unsafe { compushady_command_list_write_timestamp(list, ts, 0) }, COMPUSHADY_OK);

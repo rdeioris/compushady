@@ -2,7 +2,7 @@
 //! main queue, and a compute and a copy queue that run concurrently with it where the backend
 //! can, or alias it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::backend::{DeviceImpl, QueueImpl, QueueIndex};
@@ -18,6 +18,8 @@ pub(crate) struct Queues {
     decays: [bool; QUEUES],
     /// Transition lists submitted (`Device::transition_list_count`).
     pub(crate) transition_lists: AtomicU64,
+    /// Per physical queue: what `Queue::set_label` stored.
+    labels: Mutex<[Option<String>; QUEUES]>,
 }
 
 impl Queues {
@@ -32,7 +34,7 @@ impl Queues {
                 kinds[kind as usize] = (index, Some(q));
             }
         }
-        Self { kinds, decays, transition_lists: AtomicU64::new(0) }
+        Self { kinds, decays, transition_lists: AtomicU64::new(0), labels: Mutex::default() }
     }
 
     /// The physical queue of `kind`.
@@ -120,6 +122,29 @@ impl Device {
 impl Queue {
     pub fn kind(&self) -> QueueKind {
         self.kind
+    }
+
+    /// Name the queue for capture tools and validation messages (PIX and RenderDoc show work
+    /// under its queue's name). A queue that aliases the main one is the main queue: they share
+    /// one label, and the last one set stays.
+    pub fn set_label(&self, label: &str) {
+        let queue = self.device.queue_index(self.kind);
+        // The native call runs under the lock, as `Resource::set_label`.
+        let mut labels = self.device.queues.labels.lock().unwrap_or_else(|e| e.into_inner());
+        labels[queue] = Some(label.to_string());
+        self.device.inner.set_queue_label(queue, label);
+    }
+
+    /// What [`set_label`](Self::set_label) stored, on every backend.
+    pub fn label(&self) -> Option<String> {
+        self.device.queues.labels.lock().unwrap_or_else(|e| e.into_inner())[self.device.queue_index(self.kind)].clone()
+    }
+
+    /// The backend's own record of the name: D3D12 private data, Metal `label` (tests; `None`
+    /// where the API has no query).
+    #[doc(hidden)]
+    pub fn debug_native_label(&self) -> Option<String> {
+        self.device.inner.debug_queue_label(self.device.queue_index(self.kind))
     }
 
     /// Submit `list`, created for this queue's kind (`Error::Value` otherwise, and the list is

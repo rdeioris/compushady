@@ -9,7 +9,7 @@ import compushady
 import compushady.config
 from compushady import Buffer, Compute, CommandList, HEAP_READBACK
 from compushady.shaders import hlsl
-from compushady._native import Backend
+from compushady._native import Backend, QueueKind
 
 compushady.config.set_debug(True)
 
@@ -108,6 +108,39 @@ class LabelAndGroupTests(unittest.TestCase):
         self.assertIn("str", str(cm.exception))
         self.assertEqual(b.label, "shadow cascades")
         cl.submit()
+
+    def test_queue_and_timestamps_labels(self):
+        device = compushady.get_current_device()
+        main = device.queue(QueueKind.MAIN)
+        self.assertIn(main.label, (None, "main queue"))  # None unless an earlier run of this test named it
+        main.set_label("main queue")
+        self.assertEqual(main.label, "main queue")
+        # Another handle of the queue sees it; a queue of its own has its own label.
+        self.assertEqual(device.queue(QueueKind.MAIN).label, "main queue")
+        compute = device.queue(QueueKind.COMPUTE)
+        if device.has_async_compute:
+            compute.set_label("async compute")
+            self.assertEqual(compute.label, "async compute")
+        else:
+            self.assertEqual(compute.label, "main queue")
+        self.assertEqual(main.label, "main queue")
+        with self.assertRaises(ValueError):
+            main.set_label("ma\0in")
+        with self.assertRaises(TypeError):
+            main.set_label(None)
+        cl = CommandList()
+        cl.push_group("on a named queue")
+        cl.pop_group()
+        main.submit(cl).wait()
+        if device.has_timestamps:
+            q = device.create_timestamps(2)
+            q.set_label("frame timings")
+            rb = Buffer(16, HEAP_READBACK)
+            cl = CommandList()
+            cl.write_timestamp(q, 0)
+            cl.write_timestamp(q, 1)
+            cl.resolve_timestamps(q, (0, 2), rb)
+            cl.submit().wait()
 
     def test_groups(self):
         data = Buffer(64 * 4, stride=4)

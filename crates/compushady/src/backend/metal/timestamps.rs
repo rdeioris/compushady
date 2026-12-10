@@ -39,6 +39,12 @@ impl crate::backend::TimestampsImpl for MetalTimestamps {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn set_label(&self, label: &str) {
+        self.store.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
+    }
+    fn debug_native_label(&self) -> Option<String> {
+        self.store.label().map(|l| l.to_string())
+    }
 }
 
 /// The timestamp counter set of the device, if it samples at stage boundaries.

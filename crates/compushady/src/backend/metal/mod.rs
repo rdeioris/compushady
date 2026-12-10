@@ -762,6 +762,14 @@ impl DeviceImpl for MetalDevice {
     fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
         (kind != crate::QueueKind::Main).then(|| Arc::new(MetalQueue(kind as usize)) as Arc<dyn super::QueueImpl>)
     }
+    fn set_queue_label(&self, queue: QueueIndex, label: &str) {
+        if let Some(q) = self.gpu.queues.get(queue) {
+            q.queue.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
+        }
+    }
+    fn debug_queue_label(&self, queue: QueueIndex) -> Option<String> {
+        self.gpu.queues.get(queue)?.queue.label().map(|l| l.to_string())
+    }
     /// The kept failure report (`keep_failure`: `MetalFence::wait` or a completed handler kept it
     /// before the loss reached the core); nothing after the test hook.
     fn lost_info(&self) -> super::LostInfo {

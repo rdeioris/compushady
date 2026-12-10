@@ -66,6 +66,16 @@ pub(crate) fn removed_reason(e: &windows::core::Error) -> String {
     name.to_string()
 }
 
+/// The reason of a loss a failed call reported as `call`: a call on a removed device fails with
+/// DXGI_ERROR_DEVICE_REMOVED whatever removed it, and `GetDeviceRemovedReason` (`device`) knows
+/// which it was (a hang, a reset, a driver error).
+fn specific_reason(call: String, device: Option<String>) -> String {
+    match device {
+        Some(device) if call == "DXGI_ERROR_DEVICE_REMOVED" => device,
+        _ => call,
+    }
+}
+
 /// compushady formats use DXGI numbering, except R16_UNORM (historically 55). ETC2/EAC and
 /// ASTC have no DXGI format.
 pub(crate) fn dxgi_format(f: Format) -> Option<DXGI_FORMAT> {
@@ -888,6 +898,8 @@ impl Logical {
 pub(crate) struct D3d12Timestamps {
     pub(crate) heap: ID3D12QueryHeap,
     copy: Mutex<Option<ID3D12QueryHeap>>,
+    /// What `set_label` stored, for a copy heap made later (locked after `copy`).
+    label: Mutex<Option<String>>,
     count: u32,
 }
 
@@ -902,6 +914,9 @@ impl D3d12Timestamps {
         unsafe { device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, Count: self.count, NodeMask: 0 }, &mut heap) }
             .map_err(hr("Unable to create a copy queue timestamp query heap"))?;
         let heap = heap.ok_or_else(|| Error::Backend("Unable to create a copy queue timestamp query heap".into()))?;
+        if let Some(label) = self.label.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+            set_name(&heap, label);
+        }
         *copy = Some(heap.clone());
         Ok(heap)
     }
@@ -918,6 +933,17 @@ unsafe impl Sync for D3d12Timestamps {}
 impl super::TimestampsImpl for D3d12Timestamps {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+    fn set_label(&self, label: &str) {
+        let copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        *self.label.lock().unwrap_or_else(|e| e.into_inner()) = Some(label.to_string());
+        set_name(&self.heap, label);
+        if let Some(copy) = copy.as_ref() {
+            set_name(copy, label);
+        }
+    }
+    fn debug_native_label(&self) -> Option<String> {
+        get_name(&self.heap)
     }
 }
 
@@ -1364,6 +1390,16 @@ impl DeviceImpl for D3d12Device {
         }
     }
 
+    fn set_queue_label(&self, queue: QueueIndex, label: &str) {
+        if let Some(q) = self.logical().ok().as_ref().and_then(|l| l.queues.get(queue)) {
+            set_name(&q.queue, label);
+        }
+    }
+
+    fn debug_queue_label(&self, queue: QueueIndex) -> Option<String> {
+        get_name(&self.logical().ok()?.queues.get(queue)?.queue)
+    }
+
     #[allow(private_interfaces)]
     fn cross_queue(
         &self,
@@ -1389,7 +1425,7 @@ impl DeviceImpl for D3d12Device {
         let l = self.logical()?;
         let mut heap: Option<ID3D12QueryHeap> = None;
         unsafe { l.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 }, &mut heap) }.map_err(hr("Unable to create a timestamp query heap"))?;
-        Ok(Arc::new(D3d12Timestamps { heap: heap.ok_or_else(|| Error::Backend("Unable to create a timestamp query heap".into()))?, copy: Mutex::default(), count }))
+        Ok(Arc::new(D3d12Timestamps { heap: heap.ok_or_else(|| Error::Backend("Unable to create a timestamp query heap".into()))?, copy: Mutex::default(), label: Mutex::default(), count }))
     }
 
     fn timestamp_period_ns(&self) -> f64 {
@@ -1408,6 +1444,10 @@ impl DeviceImpl for D3d12Device {
 
     fn lost_reason(&self) -> Option<String> {
         self.logical.get().and_then(|l| l.as_ref().ok()).and_then(|l| l.removed())
+    }
+
+    fn specific_lost_reason(&self, reason: String) -> String {
+        specific_reason(reason, self.lost_reason())
     }
 
     fn completed(&self, queue: QueueIndex) -> u64 {
@@ -1630,6 +1670,18 @@ mod queue_lock_tests {
 #[cfg(test)]
 mod dred_tests {
     use super::*;
+
+    #[test]
+    fn a_removed_call_takes_the_devices_reason() {
+        let removed = || "DXGI_ERROR_DEVICE_REMOVED".to_string();
+        assert_eq!(specific_reason(removed(), Some("DXGI_ERROR_DEVICE_HUNG".into())), "DXGI_ERROR_DEVICE_HUNG");
+        assert_eq!(specific_reason(removed(), Some(removed())), removed());
+        // The device does not say (not removed, or not open): the call's reason stays.
+        assert_eq!(specific_reason(removed(), None), removed());
+        // A call that already names the cause, and the test hook's text, are kept.
+        assert_eq!(specific_reason("DXGI_ERROR_DEVICE_RESET".into(), Some("DXGI_ERROR_DEVICE_HUNG".into())), "DXGI_ERROR_DEVICE_RESET");
+        assert_eq!(specific_reason("test hook".into(), None), "test hook");
+    }
 
     #[test]
     fn the_partly_done_node_is_picked() {

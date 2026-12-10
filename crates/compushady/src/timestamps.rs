@@ -71,6 +71,17 @@ impl TimestampQueries {
     pub fn count(&self) -> u32 {
         self.count
     }
+
+    /// Name the object for capture tools and validation messages (spec §4).
+    pub fn set_label(&self, label: &str) {
+        self.inner.set_label(label)
+    }
+
+    /// The backend's own record of the name (tests; `None` where the API has no query).
+    #[doc(hidden)]
+    pub fn debug_native_label(&self) -> Option<String> {
+        self.inner.debug_native_label()
+    }
 }
 
 impl Device {

@@ -822,9 +822,10 @@ _sig("compushady_command_list_pop_group", [_vp])
 _sig("compushady_command_list_marker", [_vp, _cstr])
 _sig("compushady_command_list_write_timestamp", [_vp, _vp, _u32])
 _sig("compushady_command_list_resolve_timestamps", [_vp, _vp, _u32, _u32, _vp, _u64])
-for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas", "recorded_list"):
+for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas", "recorded_list", "queue", "timestamps"):
     _sig("compushady_{0}_set_label".format(_kind), [_vp, _cstr])
 _sig("compushady_resource_label", [_vp], _vp)
+_sig("compushady_queue_label", [_vp], _vp)
 if hasattr(_lib, "compushady_metal_create_layer"):
     _sig("compushady_metal_create_layer", [_vp], _vp)
 
@@ -1116,10 +1117,11 @@ def _label_arg(label):
     return label.encode("utf8")
 
 
-class Timestamps(_Handle):
+class Timestamps(_Labelled):
     """Timestamp query slots (``Device.create_timestamps``)."""
 
     _free = _lib.compushady_timestamps_free
+    _label_kind = "timestamps"
 
 
 def _create(fn, *args):
@@ -2174,17 +2176,25 @@ def _native_handle(obj):
     return getattr(obj, "handle", obj)
 
 
-class Queue(_Handle):
+class Queue(_Labelled):
     """One of the device's queues (``Device.queue``). ``Device.submit`` already submits a list
     to the queue of its kind; a ``Queue`` is the explicit form, and orders work compushady
     cannot see with ``wait``. Where a queue cannot run concurrently with the main one it
     aliases it (``Device.has_async_compute``, ``has_copy_queue``)."""
 
     _free = _lib.compushady_queue_free
+    _label_kind = "queue"
 
     @property
     def kind(self):
         return QueueKind(_lib.compushady_queue_kind(self))
+
+    @property
+    def label(self):
+        """What ``set_label`` stored, or None. A queue that aliases the main one shares its
+        label."""
+        pointer = _lib.compushady_queue_label(self)
+        return _take_string(pointer) if pointer else None
 
     def submit(self, command_list):
         """Submit a ``CommandList`` created for this queue's kind (ValueError otherwise; the

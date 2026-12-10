@@ -1458,10 +1458,11 @@ print("shadows:", (t[1] - t[0]) * device.timestamp_period_ns / 1e6, "ms")
 * wgpu caps `create_timestamps` at 4096 slots.
 
 **Labels.** `set_label(name)` names buffers, textures, pipelines (`Compute`, `Rasterizer`,
-`RayTracer`), samplers, heaps, descriptor heaps and command lists for capture tools (PIX,
-RenderDoc, Xcode), validation messages and device-lost reports; `BLAS.set_label` names a
-bottom level acceleration structure. `Resource.label` returns what was set (or None) on every
-backend. wgpu, and Metal pipelines, samplers and descriptor heaps, only store the label. A label
+`RayTracer`), samplers, heaps, descriptor heaps, command lists, queues (`Device.queue(kind)`)
+and timestamp queries for capture tools (PIX, RenderDoc, Xcode), validation messages and
+device-lost reports; `BLAS.set_label` names a bottom level acceleration structure.
+`Resource.label` and `Queue.label` return what was set (or None) on every backend. A queue that
+aliases the main queue shares its label. wgpu, and Metal pipelines, samplers and descriptor heaps, only store the label. A label
 is a str without NUL characters.
 
 **Debug groups.** `push_group(name)`, `pop_group()` and `marker(name)` show up in capture tools.
@@ -1471,7 +1472,8 @@ groups left open, and `pop_group()` with none open raises `ValueError`. A group 
 render pass must close inside it.
 
 **Device loss.** A lost device (a GPU hang, a reset, a removed adapter) raises
-`compushady.DeviceLost`, with `.reason` (the backend's reason) and `.report`. Once lost, every
+`compushady.DeviceLost`, with `.reason` (the backend's reason; on D3D12 the device's removed reason, such as
+`DXGI_ERROR_DEVICE_HUNG`) and `.report`. Once lost, every
 later call on the device or its objects raises it again, and `Device.is_lost` is True; discover a
 new device to carry on. `DeviceLost` replaces the plain `Exception` raised on device loss before;
 it subclasses `Exception`, so broad handlers still catch it.

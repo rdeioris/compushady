@@ -1196,8 +1196,10 @@ println!("shadows: {} ms", (t[1] - t[0]) as f64 * device.timestamp_period_ns() /
 * wgpu caps a `TimestampQueries` at 4096 slots.
 
 **Labels.** `set_label` names resources, `Compute`, `Rasterizer`, `RayTracer`, `Blas`, `Sampler`,
-`Heap`, `DescriptorHeap` and `CommandList` for capture tools (PIX, RenderDoc, Xcode), validation
-messages and device-lost reports. `Resource::label()` returns what was set, on every backend.
+`Heap`, `DescriptorHeap`, `CommandList`, `Queue` and `TimestampQueries` for capture tools (PIX,
+RenderDoc, Xcode), validation messages and device-lost reports. `Resource::label()` and
+`Queue::label()` return what was set, on every backend. A queue that aliases the main queue
+shares its label.
 wgpu takes labels only at creation, and Metal pipeline states, samplers and descriptor heaps
 have no settable label, so there the label is only stored.
 
@@ -1214,6 +1216,9 @@ group boundary outside a render pass ends the current encoder.
 creations. It is sticky: once found, every later fallible call on the device or its objects
 returns the same error, and `Device::is_lost()` is true. Dropping objects stays safe; recovery
 means a new `Device`. `Fence::wait` on a lost device returns at once, before the GPU is idle.
+On D3D12 `reason` is the device's removed reason (`GetDeviceRemovedReason`:
+`DXGI_ERROR_DEVICE_HUNG`, `DXGI_ERROR_DEVICE_RESET`, ...), also when the call that found the
+loss failed with the generic `DXGI_ERROR_DEVICE_REMOVED`.
 
 **Breadcrumbs.** With `BackendOptions { breadcrumbs: true, ..Default::default() }`, or
 `COMPUSHADY_BREADCRUMBS=1` in the environment, `report` is a `DeviceLostReport`: the label of the
@@ -1244,13 +1249,13 @@ The other front ends have the same features:
 * **Python:** `Device.create_timestamps(count)`, `Device.timestamp_period_ns`,
   `Device.has_timestamps`, `CommandList.write_timestamp`, `resolve_timestamps`, `push_group`,
   `pop_group`, `marker`, `set_label` on resources, pipelines, `BLAS`, samplers, heaps,
-  descriptor heaps and command lists, `Resource.label`, `compushady.DeviceLost` (`.reason`,
+  descriptor heaps, command lists, queues and timestamp queries, `Resource.label`, `Queue.label`, `compushady.DeviceLost` (`.reason`,
   `.report` as a dict) and `compushady.config.set_breadcrumbs(True)`.
 * **C:** `compushady_device_create_timestamps`, `compushady_device_has_timestamps`,
   `compushady_device_timestamp_period_ns`, `compushady_command_list_write_timestamp`,
   `compushady_command_list_resolve_timestamps`, `compushady_command_list_push_group`, `_pop_group`
-  and `_marker`, `compushady_{resource,compute,rasterizer,raytracer,blas,sampler,heap,descriptor_heap,command_list}_set_label`,
-  `compushady_resource_label`, `compushady_device_is_lost`, the error code
+  and `_marker`, `compushady_{resource,compute,rasterizer,raytracer,blas,sampler,heap,descriptor_heap,command_list,queue,timestamps}_set_label`,
+  `compushady_resource_label`, `compushady_queue_label`, `compushady_device_is_lost`, the error code
   `COMPUSHADY_ERROR_DEVICE_LOST` (13), `compushady_last_device_lost_report` and
   `compushady_set_breadcrumbs`.
 * **JavaScript:** `device.createTimestamps(count)`, `timestampPeriodNs`, `hasTimestamps`,

@@ -2500,6 +2500,9 @@ impl super::TimestampsImpl for VulkanTimestamps {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.pool, label);
+    }
 }
 
 /// Completion of an asynchronous Vulkan submission (a timeline semaphore value).
@@ -2938,6 +2941,13 @@ impl DeviceImpl for VulkanDevice {
     fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
         let index = self.queue_index(kind);
         (index != MAIN).then(|| Arc::new(VulkanQueue { index }) as Arc<dyn super::QueueImpl>)
+    }
+    fn set_queue_label(&self, queue: QueueIndex, label: &str) {
+        if let Ok(l) = self.logical() {
+            if let Some(q) = l.queues.get(queue) {
+                l.name(q.queue, label);
+            }
+        }
     }
     /// Never known complete (0): the core then keeps every cross-queue wait, also for work the
     /// timeline already passed. Reading a timeline value on the host makes nothing visible to

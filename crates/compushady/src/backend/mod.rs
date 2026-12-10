@@ -367,6 +367,12 @@ pub trait DeviceImpl: Send + Sync {
     fn lost_reason(&self) -> Option<String> {
         None
     }
+    /// The reason to keep for a loss a failed call reported as `reason`: the device's own where
+    /// the call's says less (D3D12). Called at the first detection of a loss, while it is being
+    /// set: it must not call into the core.
+    fn specific_lost_reason(&self, reason: String) -> String {
+        reason
+    }
     /// Read the backend's breadcrumbs and fault information (called at the first detection of a
     /// loss, with breadcrumbs on, and by `Device::debug_breadcrumb_report`). It runs while the
     /// loss is being set: it must not call into the core.
@@ -387,6 +393,13 @@ pub trait DeviceImpl: Send + Sync {
     /// The extra queue of `kind` (never asked for `QueueKind::Main`). `None`, the default: the
     /// kind aliases the main queue (physical index 0), whose lists and fences it uses.
     fn queue(&self, _kind: crate::QueueKind) -> Option<Arc<dyn QueueImpl>> {
+        None
+    }
+    /// Name physical queue `queue` in the backend (no-op where the API has no setter).
+    fn set_queue_label(&self, _queue: QueueIndex, _label: &str) {}
+    /// The name the backend stored for physical queue `queue`, where the API can read it back
+    /// (tests; `None` elsewhere).
+    fn debug_queue_label(&self, _queue: QueueIndex) -> Option<String> {
         None
     }
     /// A first use of `sub` of `resource` on physical queue `to` by `list` (the receiving list,
@@ -768,6 +781,12 @@ pub trait RecordedImpl: Send + Sync {
 /// A backend's timestamp slots.
 pub trait TimestampsImpl: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
+    /// The name the backend stored, where the API can read it back (tests; `None` elsewhere).
+    fn debug_native_label(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Slots of one resolve that are all written or all not, and where they go in the destination

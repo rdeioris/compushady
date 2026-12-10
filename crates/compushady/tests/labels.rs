@@ -132,6 +132,67 @@ fn recycled_lists_lose_their_label() {
     }
 }
 
+/// Queues and timestamp queries take labels: stored per queue on every backend, and read back
+/// from the native object where the API can (D3D12 private data, Metal `label`).
+#[test]
+fn queues_and_timestamps_take_a_label() {
+    for device in devices() {
+        let native = matches!(device.backend(), BackendKind::D3D12 | BackendKind::Metal);
+        let main = device.queue(QueueKind::Main);
+        assert_eq!(main.label(), None);
+        main.set_label("main queue");
+        assert_eq!(main.label().as_deref(), Some("main queue"), "{:?}", device.backend());
+        assert_eq!(device.queue(QueueKind::Main).label().as_deref(), Some("main queue"), "another handle of the queue");
+        if native {
+            assert_eq!(main.debug_native_label().as_deref(), Some("main queue"), "{:?}", device.backend());
+        }
+        let caps = device.capabilities();
+        for (kind, own, name) in [(QueueKind::Compute, caps.async_compute, "async compute"), (QueueKind::Copy, caps.copy_queue, "streaming copies")] {
+            let q = device.queue(kind);
+            if !own {
+                // It is the main queue: one label for both.
+                assert_eq!(q.label().as_deref(), Some("main queue"), "{:?} {kind:?}", device.backend());
+                continue;
+            }
+            q.set_label(name);
+            assert_eq!(q.label().as_deref(), Some(name));
+            if native {
+                assert_eq!(q.debug_native_label().as_deref(), Some(name), "{:?} {kind:?}", device.backend());
+            }
+        }
+        // On Vulkan the copy queue can be the compute queue: main keeps its own label either way.
+        assert_eq!(main.label().as_deref(), Some("main queue"));
+        if native {
+            assert_eq!(main.debug_native_label().as_deref(), Some("main queue"));
+        }
+        // Labelled queues still run lists.
+        let mut list = device.create_command_list().unwrap();
+        list.push_group("on a named queue");
+        list.pop_group().unwrap();
+        main.submit(list).unwrap().wait().unwrap();
+        if caps.timestamps {
+            let queries = device.create_timestamps(2).unwrap();
+            queries.set_label("frame timings");
+            if native {
+                assert_eq!(queries.debug_native_label().as_deref(), Some("frame timings"), "{:?}", device.backend());
+            }
+            let ticks = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            list.write_timestamp(&queries, 0).unwrap();
+            list.write_timestamp(&queries, 1).unwrap();
+            list.resolve_timestamps(&queries, 0..2, &ticks, 0).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            if caps.copy_timestamps {
+                // The copy queue's own native object (D3D12) is made at its first write: it takes the label then.
+                let mut list = device.create_command_list_for(QueueKind::Copy).unwrap();
+                list.write_timestamp(&queries, 0).unwrap();
+                device.submit(list).unwrap().wait().unwrap();
+            }
+        }
+        clean(&device);
+    }
+}
+
 const RT_LIBRARY: &str = r#"
 RWStructuredBuffer<uint> result : register(u0);
 struct Payload { float value; };

@@ -271,7 +271,13 @@ impl Lost {
 
     /// Mark the device lost (the first reason wins) and return the sticky error.
     pub(crate) fn mark(&self, reason: String) -> Error {
-        Self::to_error(self.state.get_or_init(|| (reason, self.report())))
+        Self::to_error(self.state.get_or_init(|| {
+            let reason = match self.device.as_ref().and_then(Weak::upgrade) {
+                Some(d) => d.specific_lost_reason(reason),
+                None => reason,
+            };
+            (reason, self.report())
+        }))
     }
 
     /// The report of a loss detected now. Runs inside `state`'s initialisation: nothing it
