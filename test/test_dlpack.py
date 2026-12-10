@@ -52,10 +52,10 @@ def filled(data, heap_type=HEAP_UPLOAD):
 
 
 class OnGpu(object):
-    """A producer that says its tensor is CUDA memory."""
+    """A producer that says its tensor is Vulkan memory."""
 
     def __dlpack_device__(self):
-        return (2, 0)
+        return (7, 0)
 
     def __dlpack__(self, **kwargs):
         raise AssertionError("a tensor on another device must not be asked for its capsule")
@@ -190,8 +190,8 @@ class ImportTests(unittest.TestCase):
     def test_refuses_other_devices(self):
         with self.assertRaises(BufferError) as raised:
             compushady.from_dlpack(OnGpu())
-        self.assertIn("cuda", str(raised.exception))
-        self.assertIn("GPU memory export", str(raised.exception))
+        self.assertIn("vulkan", str(raised.exception))
+        self.assertIn("CPU and CUDA tensors only", str(raised.exception))
         self.assertRaises(TypeError, compushady.from_dlpack, b"bytes")
 
     @unittest.skipUnless(can_map(), "the backend cannot map buffers")
