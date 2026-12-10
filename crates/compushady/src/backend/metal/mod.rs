@@ -795,7 +795,7 @@ impl DeviceImpl for MetalDevice {
             dynamic_constant_buffers: true,
             // No descriptor heaps; bindless argument buffers skip acceleration structures (plan
             // 2026-12-04-bindless-gaps Q4).
-            heap_acceleration_structures: false }
+            heap_acceleration_structures: false, shared_memory: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

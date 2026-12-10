@@ -1161,6 +1161,8 @@ impl DeviceImpl for D3d12Device {
             dynamic_constant_buffers: l.is_some(),
             // TLAS SRVs in a shader-visible heap are standard; heaps need bindless.
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.raytracing && l.bindless),
+            // Committed resources in SHARED heaps and CreateSharedHandle: every D3D12 device.
+            shared_memory: l.is_some(),
         }
     }
     fn int64_ops(&self) -> bool {
@@ -1217,6 +1219,12 @@ impl DeviceImpl for D3d12Device {
     }
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::D3d12Resource::adopt_texture(self.logical()?, native, desc)?))
+    }
+    unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::D3d12Resource::import_buffer(self.logical()?, shared, desc)?))
+    }
+    unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::D3d12Resource::import_texture(self.logical()?, shared, desc)?))
     }
     /// The queue lock, until the result drops: a recorded body and its settle tail go to the
     /// queue back to back (ruling R3). Each submit inside takes the queue's own mutex after it,

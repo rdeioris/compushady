@@ -274,6 +274,18 @@ pub trait DeviceImpl: Send + Sync {
         let _ = (native, desc);
         Err(crate::Error::Unsupported(format!("native texture adoption on the {} backend", self.backend().name())))
     }
+    /// A buffer over memory exported with `ResourceImpl::export_shared` (any device or API).
+    /// Safety: `shared` is an open handle of memory holding a buffer of `desc`.
+    unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (shared, desc);
+        Err(crate::Error::Unsupported(format!("shared memory import on the {} backend", self.backend().name())))
+    }
+    /// As `import_buffer`, for a texture of `desc`. Where `needs_texture_init`, the core records
+    /// `Op::InitTexture` on it next, which must keep the contents.
+    unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (shared, desc);
+        Err(crate::Error::Unsupported(format!("shared memory import on the {} backend", self.backend().name())))
+    }
     /// A command list recording work to submit as one unit (`desc.reusable`: from
     /// `Device::create_reusable_command_list`, so `CommandListImpl::finish` may follow).
     fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>>;
@@ -953,6 +965,12 @@ pub trait ResourceImpl: Any + Send + Sync {
         Err(crate::Error::Unsupported("native resource export on this backend".into()))
     }
     /// Write `data` at `offset` of a CPU visible (upload) resource. Bounds already checked.
+    /// The memory of a resource created `shared` (the core checked it was): the handle, its
+    /// type, the allocation's size, offset, `dedicated` and `memory_type`. The core fills in
+    /// the rest.
+    fn export_shared(&self) -> Result<crate::SharedMemory> {
+        Err(crate::Error::Unsupported("shared memory export on this backend".into()))
+    }
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
     /// The CPU address of this host-visible buffer's memory, valid until the resource is
     /// dropped (`Resource::map`). The core refuses views, textures and Default-heap buffers.

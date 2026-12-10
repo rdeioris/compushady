@@ -586,6 +586,7 @@ impl DeviceImpl for FakeDevice {
             copy_queue: log.queues >= 3,
             dynamic_constant_buffers: !log.no_dynamic_cbv,
             heap_acceleration_structures: !log.no_raytracing,
+            shared_memory: false,
             ..Default::default()
         }
     }
@@ -765,7 +766,7 @@ mod tests {
     use crate::{BufferViewDesc, CopyRegion, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeResource, tracked_key};
 
     fn desc(size: u64) -> BufferDesc {
-        BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false }
+        BufferDesc { size, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false }
     }
 
     #[test]

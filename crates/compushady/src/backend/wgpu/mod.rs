@@ -2120,6 +2120,7 @@ impl DeviceImpl for WgpuDevice {
             dynamic_constant_buffers: true,
             // No descriptor heaps or bindless pipelines on wgpu.
             heap_acceleration_structures: false,
+            shared_memory: false,
             ..Default::default()
         }
     }

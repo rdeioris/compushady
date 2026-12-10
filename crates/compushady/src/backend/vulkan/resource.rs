@@ -85,6 +85,75 @@ fn allocate(logical: &Logical, bits: u32, heap_type: HeapType, size: u64) -> std
     Err(last)
 }
 
+/// The device extension shared memory handles come from, and the type compushady exports.
+#[cfg(windows)]
+pub(crate) const SHARED_EXTENSION: &std::ffi::CStr = ash::khr::external_memory_win32::NAME;
+#[cfg(not(windows))]
+pub(crate) const SHARED_EXTENSION: &std::ffi::CStr = ash::khr::external_memory_fd::NAME;
+#[cfg(windows)]
+const EXPORT_TYPE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
+#[cfg(not(windows))]
+const EXPORT_TYPE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+
+/// The buffer or image a dedicated allocation is for.
+#[derive(Clone, Copy)]
+enum Dedicated {
+    Buffer(vk::Buffer),
+    Image(vk::Image),
+}
+
+/// The Vulkan handle type of memory to import here.
+fn import_type(shared: &crate::SharedMemory) -> Result<vk::ExternalMemoryHandleTypeFlags> {
+    let known: &[u32] = if cfg!(windows) { &[crate::SHARED_HANDLE_OPAQUE_WIN32, crate::SHARED_HANDLE_D3D12_RESOURCE] } else { &[crate::SHARED_HANDLE_OPAQUE_FD] };
+    if !known.contains(&shared.handle_type) {
+        return Err(Error::Unsupported(format!("importing shared memory of handle type {:#x} on Vulkan on this platform", shared.handle_type)));
+    }
+    Ok(vk::ExternalMemoryHandleTypeFlags::from_raw(shared.handle_type))
+}
+
+/// Allocate the dedicated, exportable memory of a `shared` resource, or import `import` for it.
+/// Returns the memory, its type index and its size.
+fn allocate_external(
+    logical: &Logical,
+    req: vk::MemoryRequirements,
+    handle_type: vk::ExternalMemoryHandleTypeFlags,
+    dedicated: Dedicated,
+    import: Option<&crate::SharedMemory>,
+) -> std::result::Result<(vk::DeviceMemory, u32, u64), String> {
+    let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let mut dedicated_info = match dedicated {
+        Dedicated::Buffer(b) => vk::MemoryDedicatedAllocateInfo::default().buffer(b),
+        Dedicated::Image(i) => vk::MemoryDedicatedAllocateInfo::default().image(i),
+    };
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+    #[cfg(windows)]
+    let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(handle_type).handle(import.map_or(0, |s| s.handle) as usize as vk::HANDLE);
+    #[cfg(not(windows))]
+    let mut import_info = vk::ImportMemoryFdInfoKHR::default().handle_type(handle_type).fd(import.map_or(-1, |s| s.handle as i32));
+    let fallback = logical.memory_types(req.memory_type_bits, HeapType::Default).first().copied().ok_or("no compatible vulkan memory type")?;
+    let (size, index) = match import {
+        // The exporter's size and type for Vulkan memory; D3D12 resources ignore the size and
+        // take any type the resource allows.
+        Some(s) => (if handle_type == vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE { req.size } else { s.size }, if s.memory_type == u32::MAX { fallback } else { s.memory_type }),
+        None => (req.size, fallback),
+    };
+    if import.is_some_and(|s| handle_type != vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE && s.offset + req.size > s.size) {
+        return Err(format!("the shared memory ({} bytes) is smaller than the resource needs ({} at offset {})", size, req.size, import.map_or(0, |s| s.offset)));
+    }
+    let mut info = address_flags(logical, vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index), &mut flags_info);
+    match import {
+        Some(s) => {
+            info = info.push_next(&mut import_info);
+            if s.dedicated != 0 {
+                info = info.push_next(&mut dedicated_info);
+            }
+        }
+        None => info = info.push_next(&mut export).push_next(&mut dedicated_info),
+    }
+    let memory = unsafe { logical.device.allocate_memory(&info, None) }.map_err(|e| e.to_string())?;
+    Ok((memory, index, size))
+}
+
 impl VulkanHeap {
     pub fn new(logical: Arc<Logical>, heap_type: HeapType, size: u64) -> Result<Self> {
         // Some drivers need more memory than a buffer's size (v3dv: +256 bytes): allocate what a
@@ -164,6 +233,16 @@ pub struct VulkanResource {
     /// The buffer or image of another copy of the crate (spec 2026-12-08-native-adopt, D13):
     /// this copy destroys only the views it made, never the buffer, image or memory.
     pub adopted: bool,
+    /// The memory type index of a `shared` resource's allocation (`u32::MAX` otherwise).
+    memory_type: u32,
+    /// Windows: the driver's handle of a `shared` resource's memory, fetched once and closed
+    /// with the resource. Every export duplicates it: drivers differ on whether each
+    /// `vkGetMemoryWin32HandleKHR` returns a handle of its own (NVIDIA returns the same one).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    shared_handle: std::sync::OnceLock<u64>,
+    /// Made over memory another device or API exported (`Device::import_buffer`): an image
+    /// acquires its contents instead of starting UNDEFINED, and nothing is exported again.
+    imported: bool,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -315,7 +394,18 @@ impl VulkanResource {
     }
 
     pub fn new_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
+        Self::build_buffer(logical, desc, heap, None)
+    }
+
+    /// A new buffer; with `import`, over that memory instead of memory of its own (the core
+    /// checked the description and that the device shares memory).
+    pub(crate) fn build_buffer(logical: Arc<Logical>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, import: Option<&crate::SharedMemory>) -> Result<Self> {
         let d = &logical.device;
+        let external = match import {
+            Some(s) => Some(import_type(s)?),
+            None => desc.shared.then_some(EXPORT_TYPE),
+        };
+        let mut external_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(external.unwrap_or_default());
         let sparse_supported = logical.features.sparse_binding != 0 && logical.queue_sparse;
         if desc.sparse && !sparse_supported {
             return Err(Error::Value("sparse resources are not supported".into()));
@@ -350,6 +440,17 @@ impl VulkanResource {
         if desc.sparse {
             info = info.flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::SPARSE_ALIASED);
         }
+        if let Some(handle_type) = external {
+            // Whether the driver shares buffers of this usage through this handle type.
+            let query = vk::PhysicalDeviceExternalBufferInfo::default().usage(info.usage).handle_type(handle_type);
+            let mut props = vk::ExternalBufferProperties::default();
+            unsafe { logical.instance.instance.get_physical_device_external_buffer_properties(logical.physical, &query, &mut props) };
+            let needed = if import.is_some() { vk::ExternalMemoryFeatureFlags::IMPORTABLE } else { vk::ExternalMemoryFeatureFlags::EXPORTABLE };
+            if !props.external_memory_properties.external_memory_features.contains(needed) {
+                return Err(Error::Unsupported(format!("{needed:?} buffers of handle type {handle_type:?} on this Vulkan device")));
+            }
+            info = info.push_next(&mut external_info);
+        }
         let buffer = unsafe { d.create_buffer(&info, None) }.map_err(|e| Error::Buffer(format!("unable to create vulkan Buffer: {e}")))?;
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
         let mut res = Self {
@@ -375,6 +476,9 @@ impl VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: import.is_some(),
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -386,7 +490,10 @@ impl VulkanResource {
                 tiles_z: 1,
             };
         } else {
-            res.attach_memory(req, desc.heap_type, heap, Error::Buffer)?;
+            match external {
+                Some(handle_type) => res.attach_external(req, handle_type, Dedicated::Buffer(buffer), import, Error::Buffer)?,
+                None => res.attach_memory(req, desc.heap_type, heap, Error::Buffer)?,
+            }
             unsafe { d.bind_buffer_memory(buffer, res.memory, res.offset) }
                 .map_err(|e| Error::Buffer(format!("unable to bind vulkan Buffer memory: {e}")))?;
         }
@@ -438,8 +545,38 @@ impl VulkanResource {
         Ok(())
     }
 
+    /// Dedicated memory for a `shared` resource, or the memory of `import`.
+    fn attach_external(
+        &mut self,
+        req: vk::MemoryRequirements,
+        handle_type: vk::ExternalMemoryHandleTypeFlags,
+        dedicated: Dedicated,
+        import: Option<&crate::SharedMemory>,
+        err: fn(String) -> Error,
+    ) -> Result<()> {
+        let what = if import.is_some() { "import the shared memory" } else { "allocate shared vulkan memory" };
+        let (memory, index, size) = allocate_external(&self.logical, req, handle_type, dedicated, import).map_err(|e| err(format!("unable to {what}: {e}")))?;
+        self.owned_memory = memory;
+        self.memory = memory;
+        self.mapping = Some(Mapping::new(memory));
+        self.offset = import.map_or(0, |s| s.offset);
+        self.memory_type = index;
+        self.info.heap_size = size;
+        Ok(())
+    }
+
     pub fn new_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
+        Self::build_texture(logical, desc, heap, None)
+    }
+
+    /// As `build_buffer`, for a texture.
+    pub(crate) fn build_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, import: Option<&crate::SharedMemory>) -> Result<Self> {
         let d = &logical.device;
+        let external = match import {
+            Some(s) => Some(import_type(s)?),
+            None => desc.shared.then_some(EXPORT_TYPE),
+        };
+        let mut external_info = vk::ExternalMemoryImageCreateInfo::default().handle_types(external.unwrap_or_default());
         let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let sparse_supported = logical.features.sparse_binding != 0 && logical.queue_sparse;
         if desc.sparse && !sparse_supported {
@@ -458,8 +595,19 @@ impl VulkanResource {
         if !supported {
             return Err(Error::Unsupported(format!("{} textures ({image_type:?}, {usage:?}) on this device", desc.format.name().unwrap_or("?"))));
         }
+        if let Some(handle_type) = external {
+            let mut external_query = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle_type);
+            let query = vk::PhysicalDeviceImageFormatInfo2::default().format(format).ty(image_type).tiling(vk::ImageTiling::OPTIMAL).usage(usage).flags(flags).push_next(&mut external_query);
+            let mut external_props = vk::ExternalImageFormatProperties::default();
+            let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
+            let known = unsafe { logical.instance.instance.get_physical_device_image_format_properties2(logical.physical, &query, &mut props) }.is_ok();
+            let needed = if import.is_some() { vk::ExternalMemoryFeatureFlags::IMPORTABLE } else { vk::ExternalMemoryFeatureFlags::EXPORTABLE };
+            if !known || !external_props.external_memory_properties.external_memory_features.contains(needed) {
+                return Err(Error::Unsupported(format!("{needed:?} {} textures of handle type {handle_type:?} on this Vulkan device", desc.format.name().unwrap_or("?"))));
+            }
+        }
         // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
-        let info = super::sharing(vk::ImageCreateInfo::default(), logical.concurrent())
+        let mut info = super::sharing(vk::ImageCreateInfo::default(), logical.concurrent())
             .image_type(image_type)
             .format(format)
             .extent(extent)
@@ -470,6 +618,9 @@ impl VulkanResource {
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .flags(flags);
+        if external.is_some() {
+            info = info.push_next(&mut external_info);
+        }
         let err = |m: String| texture_error(desc.dimension, m);
         let image = unsafe { d.create_image(&info, None) }.map_err(|e| err(format!("unable to create vulkan Image: {e}")))?;
         let req = unsafe { d.get_image_memory_requirements(image) };
@@ -490,6 +641,9 @@ impl VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: import.is_some(),
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -510,7 +664,10 @@ impl VulkanResource {
                 TextureDimension::D2 => Error::Texture2D,
                 TextureDimension::D3 => Error::Texture3D,
             };
-            res.attach_memory(req, HeapType::Default, heap, e)?;
+            match external {
+                Some(handle_type) => res.attach_external(req, handle_type, Dedicated::Image(image), import, e)?,
+                None => res.attach_memory(req, HeapType::Default, heap, e)?,
+            }
             unsafe { d.bind_image_memory(image, res.memory, res.offset) }.map_err(|e| err(format!("unable to bind vulkan Image memory: {e}")))?;
         }
         let (view, level0, extended_usage) = texture_views(&logical, image, desc, usage, flags)?;
@@ -558,6 +715,9 @@ impl VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: true,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: false,
         };
         // As `new_buffer`: a typed buffer gets its texel view (none past maxTexelBufferElements).
         let format = match desc.format {
@@ -610,6 +770,9 @@ impl VulkanResource {
             extended_usage,
             address: std::sync::OnceLock::new(),
             adopted: true,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: false,
         })
     }
 
@@ -619,12 +782,21 @@ impl VulkanResource {
         let (Kind::Image { image, format, .. }, Some(t)) = (&self.kind, self.info.texture) else {
             return Err(Error::Value("only textures are initialized".into()));
         };
-        let barrier = vk::ImageMemoryBarrier::default()
+        // An imported image keeps what its exporter wrote: acquired from the external owner in
+        // GENERAL, where shared images rest (UNDEFINED would let the driver discard it). To one
+        // family where the image is EXCLUSIVE: the main queue's, which runs the init list.
+        let (old, src, dst) = if self.imported {
+            let dst = if self.logical.concurrent().len() > 1 { vk::QUEUE_FAMILY_IGNORED } else { self.logical.queues[0].family };
+            (vk::ImageLayout::GENERAL, vk::QUEUE_FAMILY_EXTERNAL, dst)
+        } else {
             // No ownership transfer: images used on several queue families are CONCURRENT.
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            (vk::ImageLayout::UNDEFINED, vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        };
+        let barrier = vk::ImageMemoryBarrier::default()
+            .src_queue_family_index(src)
+            .dst_queue_family_index(dst)
             .image(*image)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            .old_layout(old)
             .new_layout(vk::ImageLayout::GENERAL)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
             .subresource_range(range(*format, 0, t.slices).level_count(t.mips.max(1)));
@@ -898,6 +1070,10 @@ impl Drop for VulkanResource {
             if self.owned_memory != vk::DeviceMemory::null() {
                 d.free_memory(self.owned_memory, None);
             }
+            #[cfg(windows)]
+            if let Some(h) = self.shared_handle.get() {
+                let _ = crate::shared::close_handle(EXPORT_TYPE.as_raw(), *h);
+            }
         }
     }
 }
@@ -967,6 +1143,40 @@ impl ResourceImpl for VulkanResource {
         Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [handle, self.memory.as_raw()], offset: self.offset, state: crate::NATIVE_STATE_COMMON })
     }
 
+    fn export_shared(&self) -> Result<crate::SharedMemory> {
+        if self.imported || self.memory_type == u32::MAX {
+            return Err(Error::Unsupported("exporting imported memory again (export it from the device that created it)".into()));
+        }
+        let l = &self.logical;
+        #[cfg(windows)]
+        let handle = {
+            let own = match self.shared_handle.get() {
+                Some(h) => *h,
+                None => {
+                    let info = vk::MemoryGetWin32HandleInfoKHR::default().memory(self.memory).handle_type(EXPORT_TYPE);
+                    let h = unsafe { ash::khr::external_memory_win32::Device::new(&l.instance.instance, &l.device).get_memory_win32_handle(&info) }.map_err(vkerr)? as usize as u64;
+                    // Two first exports at once: both fetched one, the same or not; keep one.
+                    *self.shared_handle.get_or_init(|| h)
+                }
+            };
+            crate::shared::duplicate_handle(own)?
+        };
+        #[cfg(not(windows))]
+        let handle = {
+            let info = vk::MemoryGetFdInfoKHR::default().memory(self.memory).handle_type(EXPORT_TYPE);
+            unsafe { ash::khr::external_memory_fd::Device::new(&l.instance.instance, &l.device).get_memory_fd(&info) }.map_err(vkerr)? as u64
+        };
+        Ok(crate::SharedMemory {
+            handle_type: EXPORT_TYPE.as_raw(),
+            handle,
+            size: self.info.heap_size,
+            offset: self.offset,
+            dedicated: 1,
+            memory_type: self.memory_type,
+            ..Default::default()
+        })
+    }
+
     fn is_view(&self) -> bool {
         self.view_of.is_some() || self.buffer_view.is_some()
     }
@@ -1033,6 +1243,9 @@ impl ResourceImpl for VulkanResource {
             extended_usage: self.extended_usage,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: false,
         }))
     }
 
@@ -1066,6 +1279,9 @@ impl ResourceImpl for VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: false,
         }))
     }
 

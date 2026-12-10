@@ -44,7 +44,7 @@ pub unsafe extern "C" fn adopt_test_buffer(count: u32, native: *mut NativeResour
     let mut guard = COPY.lock().unwrap();
     let Some(copy) = guard.as_mut() else { return 1 };
     let size = count as u64 * 4;
-    let desc = |heap_type| BufferDesc { size, heap_type, stride: 0, format: None, sparse: false };
+    let desc = |heap_type| BufferDesc { size, heap_type, stride: 0, format: None, sparse: false, shared: false };
     let mut run = || -> Result<NativeResource> {
         let upload = copy.device.create_buffer(desc(HeapType::Upload))?;
         let words: Vec<u8> = (0..count).flat_map(|i| (i * 7).to_le_bytes()).collect();
@@ -74,7 +74,7 @@ pub extern "C" fn adopt_test_check(count: u32) -> i32 {
     let Some(copy) = guard.as_ref() else { return -1 };
     let Some(b) = copy.buffer.as_ref() else { return -1 };
     let run = || -> Result<Vec<u8>> {
-        let readback = copy.device.create_buffer(BufferDesc { size: count as u64 * 4, heap_type: HeapType::Readback, stride: 0, format: None, sparse: false })?;
+        let readback = copy.device.create_buffer(BufferDesc { size: count as u64 * 4, heap_type: HeapType::Readback, stride: 0, format: None, sparse: false, shared: false })?;
         let mut list = copy.device.create_command_list()?;
         list.copy(b, &readback, &CopyRegion::default())?;
         copy.device.submit(list)?.wait()?;

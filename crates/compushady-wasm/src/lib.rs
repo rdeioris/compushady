@@ -234,7 +234,7 @@ impl Device {
     #[wasm_bindgen(js_name = createBuffer)]
     pub fn create_buffer(&self, size: f64, heap_type: u32, stride: u32, format: u32) -> Result<Resource, JsValue> {
         let heap_type = cs::HeapType::from_u32(heap_type).ok_or_else(|| js_error("invalid heap type"))?;
-        let desc = cs::BufferDesc { size: size as u64, heap_type, stride, format: (format != 0).then_some(cs::Format(format)), sparse: false };
+        let desc = cs::BufferDesc { size: size as u64, heap_type, stride, format: (format != 0).then_some(cs::Format(format)), sparse: false, shared: false };
         Ok(Resource { inner: self.inner.create_buffer(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 

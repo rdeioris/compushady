@@ -45,6 +45,7 @@ mod registers;
 mod recorded;
 mod render_pass;
 mod scratch;
+mod shared;
 mod stamps;
 pub mod shaders;
 #[cfg(all(any(feature = "utils-window", feature = "utils-image", feature = "utils-video", feature = "utils-gamepad", feature = "utils-hid"), not(target_arch = "wasm32")))]
@@ -80,6 +81,7 @@ pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchM
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
 pub use queue::Queue;
+pub use shared::{SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_VERSION, SharedMemory};
 pub use recorded::RecordedList;
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
@@ -409,6 +411,9 @@ impl Device {
                 return Err(Error::Buffer("Unsupported heap type".into()));
             }
         }
+        if desc.shared {
+            self.check_shared(desc.sparse, heap.is_some())?;
+        }
         Ok(self.new_resource(self.observe(self.inner.create_buffer(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h)))
     }
 
@@ -416,10 +421,27 @@ impl Device {
         self.create_texture_placed(desc, None)
     }
 
+    /// What a `shared` description needs beyond its own fields.
+    fn check_shared(&self, sparse: bool, placed: bool) -> Result<()> {
+        if !self.capabilities().shared_memory {
+            return Err(Error::Unsupported(format!("shared resources on this device ({} backend)", self.backend().name())));
+        }
+        if sparse {
+            return Err(Error::Unsupported("shared sparse resources".into()));
+        }
+        if placed {
+            return Err(Error::Unsupported("shared resources placed in a heap (they own their allocation)".into()));
+        }
+        Ok(())
+    }
+
     /// The size and format checks of a new buffer (also of an adopted one).
     fn check_buffer_desc(&self, desc: &BufferDesc) -> Result<()> {
         if desc.size == 0 {
             return Err(Error::Buffer("zero size buffer".into()));
+        }
+        if desc.shared && desc.heap_type != HeapType::Default {
+            return Err(Error::Unsupported("shared Upload or Readback buffers (only HeapType::Default memory is shared)".into()));
         }
         if let Some(format) = desc.format {
             // typed buffers keep the formats of earlier releases (not RGB9E5, RG11B10 or any new one)
@@ -442,6 +464,9 @@ impl Device {
                     TextureDimension::D3 => Error::Texture3D(msg),
                 });
             }
+        }
+        if desc.shared {
+            self.check_shared(desc.sparse, heap.is_some())?;
         }
         let texture = self.new_resource(self.observe(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h));
         if self.inner.needs_texture_init() {
@@ -476,6 +501,9 @@ impl Device {
             return Err(Error::Value("invalid pixel format".into()));
         }
         layout::check_texture(desc)?;
+        if desc.shared && (desc.format.is_depth() || desc.format.is_planar()) {
+            return Err(Error::Unsupported("shared depth or planar textures".into()));
+        }
         if self.format_caps(desc.format) == FormatCaps::default() {
             return Err(Error::Unsupported(format!("format {} is not supported by this device", desc.format.name().unwrap_or("?"))));
         }
@@ -531,6 +559,58 @@ impl Device {
         // No init: the exporter initialised it.
         let inner = self.observe(unsafe { self.inner.adopt_texture(native, &desc) })?;
         Ok(self.adopted(inner))
+    }
+
+    /// A buffer of `desc` over the memory another device or API exported
+    /// ([`Resource::export_shared`]): a new buffer of this device, sharing the bytes. `desc` is
+    /// the exporter's (size, stride, format; `shared` is implied). Vulkan imports Vulkan and
+    /// D3D12 handles, D3D12 imports D3D12 handles. The handle stays the caller's, except a file
+    /// descriptor, which the import takes over when it succeeds.
+    ///
+    /// Each side tracks its own work only: before one side reads what the other wrote, the
+    /// writer's submissions must be done ([`Device::wait_idle`], or the blocking calls).
+    ///
+    /// # Safety
+    /// `shared` is an open handle of memory of at least `shared.size` bytes holding a buffer of
+    /// `desc`, exported on the same physical device.
+    pub unsafe fn import_buffer(&self, shared: &SharedMemory, desc: BufferDesc) -> Result<Buffer> {
+        self.alive()?;
+        shared::check_shared(shared)?;
+        let desc = BufferDesc { shared: true, ..desc };
+        self.check_buffer_desc(&desc)?;
+        self.check_shared(desc.sparse, false)?;
+        if shared.dimension != 0 {
+            return Err(Error::Value("the shared memory holds a texture, not a buffer".into()));
+        }
+        let inner = self.observe(unsafe { self.inner.import_buffer(shared, &desc) })?;
+        Ok(self.new_resource(inner, None))
+    }
+
+    /// As [`Device::import_buffer`], for a texture of `desc` (the exporter's dimension, size,
+    /// slices, mips, format and `mutable_format`). It rests in COMMON (Vulkan: GENERAL) between
+    /// submissions, as the exporter's does.
+    ///
+    /// # Safety
+    /// As [`Device::import_buffer`]; the exporter's texture is at rest (it is, once exported).
+    pub unsafe fn import_texture(&self, shared: &SharedMemory, desc: TextureDesc) -> Result<Texture> {
+        self.alive()?;
+        shared::check_shared(shared)?;
+        let desc = desc.with_shared(true);
+        self.check_texture_desc(&desc)?;
+        self.check_shared(desc.sparse, false)?;
+        if shared.dimension == 0 {
+            return Err(Error::Value("the shared memory holds a buffer, not a texture".into()));
+        }
+        let inner = self.observe(unsafe { self.inner.import_texture(shared, &desc) })?;
+        let texture = self.new_resource(inner, None);
+        if self.inner.needs_texture_init() {
+            // The backend acquires the exporter's contents instead of discarding them.
+            let mut list = self.create_command_list()?;
+            list.init_texture(&texture)?;
+            Device::finish(self.submit(list)?)?;
+        }
+        texture.settle_to_rest()?;
+        Ok(texture)
     }
 
     /// The core handle of an adopted resource: tracked, and resting from the start.
@@ -948,6 +1028,54 @@ impl Resource {
             return Err(Error::Unsupported("exporting a view, sparse resource or acceleration structure".into()));
         }
         let native = self.inner.export_native()?;
+        self.settle_to_rest()?;
+        Ok(native)
+    }
+
+    /// The memory of a resource created `shared` ([`BufferDesc::shared`],
+    /// [`TextureDesc::shared`]) as an OS handle with what an importer needs: CUDA
+    /// (`cudaImportExternalMemory`), another Vulkan or D3D12 device, or another compushady
+    /// device ([`Device::import_buffer`], [`Device::import_texture`]). Every call returns a new
+    /// handle, the caller's to close ([`SharedMemory::close`]).
+    ///
+    /// A texture rests in COMMON (Vulkan: GENERAL) between submissions from now on. Nothing
+    /// tells the importer when this device's work is done: before it reads, wait for the
+    /// submissions that write the resource (the blocking calls do; else [`Fence::wait`] or
+    /// [`Device::wait_idle`]), and have the importer finish its own writes before using the
+    /// resource here.
+    pub fn export_shared(&self) -> Result<SharedMemory> {
+        self.device.alive()?;
+        let info = self.info();
+        let shared = info.buffer.is_some_and(|b| b.shared) || info.texture.is_some_and(|t| t.shared);
+        if self.inner.is_view() {
+            return Err(Error::Unsupported("exporting the memory of a view (export the resource itself)".into()));
+        }
+        if !shared {
+            return Err(Error::Value("the resource was not created shared".into()));
+        }
+        let mut memory = self.device.observe(self.inner.export_shared())?;
+        memory.version = SHARED_VERSION;
+        memory.resource_size = info.size;
+        if let Some(t) = info.texture {
+            memory.dimension = match t.dimension {
+                TextureDimension::D1 => 1,
+                TextureDimension::D2 => 2,
+                TextureDimension::D3 => 3,
+            };
+            memory.format = t.format.0;
+            (memory.width, memory.height, memory.depth) = (t.width, t.height, t.depth);
+            (memory.slices, memory.mips, memory.mutable_format) = (t.slices, t.mips.max(1), t.mutable_format as u32);
+            if let Err(e) = self.settle_to_rest() {
+                let _ = unsafe { memory.close() };
+                return Err(e);
+            }
+        }
+        Ok(memory)
+    }
+
+    /// Settle the resource from wherever the lists left it and rest it there: every later
+    /// submission that uses it leaves it in COMMON (Vulkan: GENERAL).
+    fn settle_to_rest(&self) -> Result<()> {
         // As the present path: settle it from wherever the lists left it, under the lock the
         // submit holds, then rest. The settle is a write on the main queue (a layout transition
         // on Vulkan): later uses on other queues wait for it.
@@ -972,7 +1100,7 @@ impl Resource {
             },
         )?;
         Device::finish(fence)?;
-        Ok(native)
+        Ok(())
     }
 
     pub fn size(&self) -> u64 {

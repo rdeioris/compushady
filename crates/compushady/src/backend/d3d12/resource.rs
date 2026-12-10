@@ -184,6 +184,8 @@ fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&D3d12Heap> {
 
 enum Placement<'a> {
     Committed(HeapType),
+    /// Committed in a heap of its own that `CreateSharedHandle` can share (Default memory).
+    Shared,
     Placed(&'a D3d12Heap, u64),
     Reserved,
 }
@@ -193,6 +195,7 @@ unsafe fn create(logical: &Logical, desc: &D3D12_RESOURCE_DESC, state: D3D12_RES
     unsafe {
         match placement {
             Placement::Committed(t) => logical.device.CreateCommittedResource(&heap_properties(t), D3D12_HEAP_FLAG_NONE, desc, state, None, &mut resource)?,
+            Placement::Shared => logical.device.CreateCommittedResource(&heap_properties(HeapType::Default), D3D12_HEAP_FLAG_SHARED, desc, state, None, &mut resource)?,
             Placement::Placed(h, offset) => logical.device.CreatePlacedResource(&h.heap, offset, desc, state, None, &mut resource)?,
             Placement::Reserved => logical.device.CreateReservedResource(desc, state, None, &mut resource)?,
         }
@@ -240,17 +243,44 @@ fn adopted_resource(native: &crate::NativeResource) -> Result<ID3D12Resource> {
     unknown.cast().map_err(|e| Error::Value(format!("the native resource is not an ID3D12Resource: {e}")))
 }
 
+/// The committed resource behind a handle from `ID3D12Device::CreateSharedHandle`.
+fn open_shared(logical: &Logical, shared: &crate::SharedMemory) -> Result<ID3D12Resource> {
+    if shared.handle_type != crate::SHARED_HANDLE_D3D12_RESOURCE {
+        return Err(Error::Unsupported(format!("importing shared memory of handle type {:#x} on D3D12 (only D3D12 resources)", shared.handle_type)));
+    }
+    let handle = windows::Win32::Foundation::HANDLE(shared.handle as usize as *mut std::ffi::c_void);
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe { logical.device.OpenSharedHandle(handle, &mut resource) }.map_err(|e| logical.or_lost(Error::Value(format!("unable to open the shared handle as an ID3D12Resource: {e}"))))?;
+    resource.ok_or_else(|| Error::Value("the shared handle opened as no ID3D12Resource".into()))
+}
+
 impl D3d12Resource {
     /// A buffer of another copy sharing this device (spec 2026-12-08-native-adopt §3.2).
     pub fn adopt_buffer(logical: Arc<Logical>, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Self> {
         if desc.sparse {
             return Err(Error::Unsupported("adopting a sparse D3D12 buffer".into()));
         }
+        Self::wrap_buffer(logical, adopted_resource(native)?, desc)
+    }
+
+    /// A buffer over the committed resource a shared handle names (`Device::import_buffer`).
+    pub fn import_buffer(logical: Arc<Logical>, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Self> {
+        let resource = open_shared(&logical, shared)?;
+        Self::wrap_buffer(logical, resource, desc)
+    }
+
+    /// As `import_buffer`, for a texture, resting in COMMON.
+    pub fn import_texture(logical: Arc<Logical>, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Self> {
+        let resource = open_shared(&logical, shared)?;
+        Self::wrap_texture(logical, resource, desc)
+    }
+
+    /// The buffer of `desc` that `resource` (another copy's, or an opened shared handle) is.
+    fn wrap_buffer(logical: Arc<Logical>, resource: ID3D12Resource, desc: &BufferDesc) -> Result<Self> {
         let format = match desc.format {
             Some(f) => dxgi_format(f).ok_or_else(|| Error::Value("invalid pixel format".into()))?,
             None => DXGI_FORMAT_UNKNOWN,
         };
-        let resource = adopted_resource(native)?;
         let rdesc = unsafe { resource.GetDesc() };
         if rdesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || rdesc.Width < desc.size {
             return Err(Error::Value(format!("the native resource is not a buffer of at least {} bytes", desc.size)));
@@ -287,8 +317,12 @@ impl D3d12Resource {
         if desc.sparse {
             return Err(Error::Unsupported("adopting a sparse D3D12 texture".into()));
         }
+        Self::wrap_texture(logical, adopted_resource(native)?, desc)
+    }
+
+    /// The texture of `desc` that `resource` is.
+    fn wrap_texture(logical: Arc<Logical>, resource: ID3D12Resource, desc: &TextureDesc) -> Result<Self> {
         let typed = dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
-        let resource = adopted_resource(native)?;
         let rdesc = unsafe { resource.GetDesc() };
         let (dimension, depth_or_array) = match desc.dimension {
             TextureDimension::D1 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, desc.slices),
@@ -372,6 +406,8 @@ impl D3d12Resource {
             }
             heaps.push(h.clone());
             Placement::Placed(dh, offset)
+        } else if desc.shared {
+            Placement::Shared
         } else {
             Placement::Committed(desc.heap_type)
         };
@@ -472,6 +508,8 @@ impl D3d12Resource {
             }
             heaps.push(h.clone());
             Placement::Placed(dh, offset)
+        } else if desc.shared {
+            Placement::Shared
         } else {
             Placement::Committed(HeapType::Default)
         };
@@ -740,6 +778,21 @@ impl ResourceImpl for D3d12Resource {
 
     fn is_view(&self) -> bool {
         self.view.is_some() || self.buffer_view.is_some()
+    }
+
+    fn export_shared(&self) -> Result<crate::SharedMemory> {
+        // GENERIC_ALL: the importer reads and writes.
+        let handle = unsafe { self.logical.device.CreateSharedHandle(&self.resource, None, 0x1000_0000, windows::core::PCWSTR::null()) }
+            .map_err(|e| self.logical.or_lost(Error::Backend(format!("unable to create a shared handle of the ID3D12Resource: {e}"))))?;
+        Ok(crate::SharedMemory {
+            handle_type: crate::SHARED_HANDLE_D3D12_RESOURCE,
+            handle: handle.0 as usize as u64,
+            size: self.info.heap_size,
+            offset: 0,
+            dedicated: 1,
+            memory_type: u32::MAX,
+            ..Default::default()
+        })
     }
 
     fn export_native(&self) -> Result<crate::NativeResource> {

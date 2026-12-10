@@ -146,6 +146,12 @@ pub struct Capabilities {
     /// 26 does not); never on Metal or wgpu. Where it is false, `add_srv` of an acceleration
     /// structure is `Error::Unsupported`, and so is one in a Vulkan bindless pipeline.
     pub heap_acceleration_structures: bool,
+    /// Buffers and textures created `shared` export their memory as an OS handle
+    /// ([`Resource::export_shared`](crate::Resource::export_shared)) and such handles are
+    /// imported ([`Device::import_buffer`](crate::Device::import_buffer)). D3D12; Vulkan with
+    /// `VK_KHR_external_memory_win32` (Windows) or `VK_KHR_external_memory_fd`; never on Metal
+    /// or wgpu.
+    pub shared_memory: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
@@ -306,6 +312,10 @@ pub struct BufferDesc {
     /// Typed buffer format (`None` = untyped).
     pub format: Option<Format>,
     pub sparse: bool,
+    /// The buffer's memory can be exported to another API or device
+    /// ([`Resource::export_shared`](crate::Resource::export_shared)): an allocation of its
+    /// own, `HeapType::Default` only, not sparse, with `Capabilities::shared_memory`.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,20 +333,26 @@ pub struct TextureDesc {
     /// it typeless, Vulkan with MUTABLE_FORMAT, Metal with PixelFormatView. Not with depth or
     /// planar formats.
     pub mutable_format: bool,
+    /// As [`BufferDesc::shared`]. Not with depth or planar formats.
+    pub shared: bool,
 }
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false }
     }
     pub fn with_mutable_format(mut self, mutable_format: bool) -> Self {
         self.mutable_format = mutable_format;
+        self
+    }
+    pub fn with_shared(mut self, shared: bool) -> Self {
+        self.shared = shared;
         self
     }
     pub fn with_slices(mut self, slices: u32) -> Self {

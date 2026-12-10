@@ -61,7 +61,7 @@ fn buffer_round_trip() {
     for exporter in adoptable() {
         let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
         assert_eq!(adopter.backend(), exporter.backend());
-        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false };
         let b = exporter.create_buffer(desc).unwrap();
         run(&exporter, FILL, &b, (1, 1));
         let native = b.export_native().unwrap();
@@ -87,7 +87,7 @@ fn recorded_lists_on_both_sides() {
     }
     for exporter in adoptable() {
         let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
-        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false };
         let b = exporter.create_buffer(desc).unwrap();
         run(&exporter, FILL, &b, (1, 1));
         let a = unsafe { adopter.adopt_buffer(&b.export_native().unwrap(), desc) }.unwrap();
@@ -138,7 +138,7 @@ fn recorded_compute_lists_while_another_thread_drops_buffers() {
     const ROUNDS: u32 = 16;
     for exporter in adoptable() {
         let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
-        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false };
         let b = exporter.create_buffer(desc).unwrap();
         run(&exporter, FILL, &b, (1, 1));
         let a = unsafe { adopter.adopt_buffer(&b.export_native().unwrap(), desc) }.unwrap();
@@ -178,7 +178,7 @@ fn the_exporter_outlives_its_adopter() {
         return;
     }
     for exporter in adoptable() {
-        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false };
         let b = exporter.create_buffer(desc).unwrap();
         run(&exporter, FILL, &b, (1, 1));
         {
@@ -199,7 +199,7 @@ fn the_exporter_outlives_its_adopter() {
 fn sparse_adoption_is_refused() {
     for exporter in adoptable() {
         let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
-        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false };
+        let desc = BufferDesc { size: 256, heap_type: HeapType::Default, stride: 0, format: None, sparse: false, shared: false };
         let b = exporter.create_buffer(desc).unwrap();
         let nb = b.export_native().unwrap();
         let t = exporter.create_texture(TextureDesc::d2(16, 16, Format::R8G8B8A8_UNORM)).unwrap();
@@ -235,9 +235,9 @@ fn adopt_errors() {
         n.queue_lock.lock = None;
         assert!(matches!(unsafe { Device::adopt_native(&n) }, Err(Error::Value(_))));
         let adopter = unsafe { Device::adopt_native(&exporter.export_native().unwrap()) }.unwrap();
-        let up = exporter.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, stride: 0, format: None, sparse: false }).unwrap();
+        let up = exporter.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, stride: 0, format: None, sparse: false, shared: false }).unwrap();
         let un = up.export_native().unwrap();
-        let r = unsafe { adopter.adopt_buffer(&un, BufferDesc { size: 256, heap_type: HeapType::Upload, stride: 0, format: None, sparse: false }) };
+        let r = unsafe { adopter.adopt_buffer(&un, BufferDesc { size: 256, heap_type: HeapType::Upload, stride: 0, format: None, sparse: false, shared: false }) };
         match exporter.backend() {
             BackendKind::Vulkan => assert!(matches!(r, Err(Error::Unsupported(_)))),
             _ => assert!(r.is_ok()),

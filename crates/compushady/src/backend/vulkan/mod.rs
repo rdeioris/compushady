@@ -639,6 +639,8 @@ pub(crate) struct Logical {
     /// Display buffers can be imported as DMA-BUFs (KMS presentation).
     #[allow(dead_code)]
     pub dmabuf_import: bool,
+    /// `shared` resources: VK_KHR_external_memory with the platform's handle extension.
+    pub external_memory: bool,
     /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
     /// device addresses and the acceleration structure entry points are loaded.
     pub raytracing: bool,
@@ -1061,6 +1063,7 @@ chosen!(
     debug_utils,
     surfaces,
     indexing,
+    external_memory,
 );
 
 pub struct VulkanDevice {
@@ -1196,6 +1199,16 @@ impl VulkanDevice {
             ] {
                 if has(name) {
                     extensions.push(name);
+                }
+            }
+            // Memory exported and imported as OS handles (`shared` resources), in dedicated
+            // allocations.
+            let external_memory = has(ash::khr::external_memory::NAME) && has(ash::khr::dedicated_allocation::NAME) && has(resource::SHARED_EXTENSION);
+            if external_memory {
+                for name in [ash::khr::external_memory::NAME, resource::SHARED_EXTENSION] {
+                    if !extensions.contains(&name) {
+                        extensions.push(name);
+                    }
                 }
             }
             let draw_indirect_count = has(ash::khr::draw_indirect_count::NAME);
@@ -1472,6 +1485,7 @@ impl VulkanDevice {
                 queue_sparse,
                 debug_utils: self.instance.debug_utils,
                 surfaces: self.instance.surfaces,
+                external_memory,
                 extensions,
                 markers,
                 fault,
@@ -1792,6 +1806,7 @@ impl VulkanDevice {
                 max_dynamic_uniform_buffers: device_limits.max_descriptor_set_uniform_buffers_dynamic,
                 swapchain: chosen.swapchain,
                 dmabuf_import: chosen.dmabuf_import,
+                external_memory: chosen.external_memory,
                 raytracing: chosen.raytracing,
                 accel,
                 rt_pipeline,
@@ -2714,6 +2729,7 @@ impl DeviceImpl for VulkanDevice {
             dynamic_constant_buffers: l.is_some(),
             // Where the device takes them in its mutable descriptors (`mutable_types`).
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)),
+            shared_memory: l.as_ref().is_some_and(|l| l.external_memory),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -2751,6 +2767,12 @@ impl DeviceImpl for VulkanDevice {
     }
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { VulkanResource::adopt_texture(self.logical()?, native, desc)? }))
+    }
+    unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::build_buffer(self.logical()?, desc, None, Some(shared))?))
+    }
+    unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::build_texture(self.logical()?, desc, None, Some(shared))?))
     }
     /// The queue's mutex, then the queue lock (the order of every queue call, D3), until the
     /// result drops: the body and tail submits inside it, on this queue and thread, take
