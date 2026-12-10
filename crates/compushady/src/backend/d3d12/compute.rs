@@ -147,6 +147,9 @@ pub struct D3d12Compute {
     /// What each root parameter is.
     params: Vec<Param>,
     push_size: u32,
+    /// For each push constants parameter, in order: where its shaders read the words of the
+    /// packed block (`PushMap`), when that is not where the block has them.
+    push_maps: Vec<Option<PushMap>>,
     bindless: u32,
     /// Slots per class (bindless: `bindless` each; otherwise the counts).
     counts: [u32; 3],
@@ -656,6 +659,53 @@ fn push_constants(segments: &[Segment]) -> Vec<(u32, D3D12_SHADER_VISIBILITY)> {
     let Some(&(register, _)) = reads.first() else { return reads };
     let shared = reads.iter().all(|(r, _)| *r == register) && segments.iter().all(|s| s.push.is_some() || s.resources[0].len() <= register as usize);
     if reads.len() > 1 && shared { vec![(register, D3D12_SHADER_VISIBILITY_ALL)] } else { reads }
+}
+
+/// HLSL lays a constant buffer out by its own rules (every array element, matrix column and
+/// nested struct starts a 16-byte row, and no vector crosses one), while the SPIR-V backends
+/// read the push constants packed (`-fvk-use-scalar-layout`). So that the same bytes mean
+/// the same on D3D12, the root constants are filled word by word from the packed block:
+/// `pairs` is `(word of the block, root constant)` and `words` the root constants there are.
+#[derive(Debug, Clone, PartialEq)]
+struct PushMap {
+    pairs: Vec<(u32, u32)>,
+    words: u32,
+}
+
+impl PushMap {
+    /// The root constants for the packed block `push` (zeros where it gives nothing).
+    fn place(&self, push: &[u8]) -> Vec<u32> {
+        let mut out = vec![0u32; self.words as usize];
+        for &(from, to) in &self.pairs {
+            if let Some(bytes) = push.get(from as usize * 4..from as usize * 4 + 4) {
+                out[to as usize] = u32::from_le_bytes(bytes.try_into().unwrap());
+            }
+        }
+        out
+    }
+}
+
+/// The map for the shaders `codes` reading the push constants at `b<register>`: `None` when
+/// they read every word where the packed block has it (or nothing can be said: libraries,
+/// no DXC to reflect with). Shaders that place one root constant differently are refused.
+fn push_map(codes: &[&[u8]], register: u32, push_size: u32) -> Result<Option<PushMap>> {
+    let mut placed: std::collections::BTreeMap<u32, u32> = Default::default();
+    for code in codes {
+        #[cfg(feature = "dxc")]
+        let words = crate::shaders::dxc::dxil_cbuffer(code, register).ok().flatten().and_then(|block| block.push_words());
+        #[cfg(not(feature = "dxc"))]
+        let words: Option<Vec<(u32, u32)>> = { let _ = (code, register); None };
+        for (from, to) in words.into_iter().flatten().filter(|(from, _)| *from < push_size.div_ceil(4)) {
+            if placed.insert(to, from).is_some_and(|other| other != from) {
+                return Err(Error::Unsupported("the stages of the pipeline declare push constants with different layouts".into()));
+            }
+        }
+    }
+    if placed.iter().all(|(to, from)| to == from) {
+        return Ok(None);
+    }
+    let words = placed.keys().next_back().map_or(0, |last| last + 1).max(push_size.div_ceil(4));
+    Ok(Some(PushMap { pairs: placed.into_iter().map(|(to, from)| (from, to)).collect(), words }))
 }
 
 /// Root constants of `size` bytes at `b<register>`.
@@ -1177,9 +1227,21 @@ impl D3d12Compute {
             params.push(D3D12_ROOT_PARAMETER1 { ShaderVisibility: *visibility, ..table(ranges) });
             param_kinds.push(*kind);
         }
+        let mut push_maps = Vec::new();
         for (register, visibility) in push_constants(&segments) {
-            params.push(root_constants(register, desc.push_size, visibility));
+            // The shaders that see the parameter: all of them, or the one of its stage.
+            let codes: Vec<&[u8]> = segments
+                .iter()
+                .filter(|s| s.push == Some(register) && (visibility == D3D12_SHADER_VISIBILITY_ALL || s.visibility == visibility))
+                .flat_map(|s| match s.shader {
+                    Some(i) => vec![shaders[i].code.as_slice()],
+                    None => shaders.iter().map(|b| b.code.as_slice()).collect(),
+                })
+                .collect();
+            let map = push_map(&codes, register, desc.push_size)?;
+            params.push(root_constants(register, map.as_ref().map_or(desc.push_size, |m| m.words * 4), visibility));
             param_kinds.push(Param::Push);
+            push_maps.push(map);
         }
         for &(register, visibility, slot) in &root_cbvs {
             params.push(root_cbv(register, visibility));
@@ -1291,6 +1353,7 @@ impl D3d12Compute {
             pages: Mutex::new(first_page.into_iter().filter(|_| desc.bindless == 0).collect()),
             params: param_kinds,
             push_size: desc.push_size,
+            push_maps,
             bindless: desc.bindless,
             counts,
             positions,
@@ -1547,7 +1610,14 @@ impl D3d12Compute {
                     addresses[heap].map(|base| (i as u32, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base + first as u64 * increments[heap] }))
                 })
             };
-            let push_params = || self.params.iter().enumerate().filter(|(_, p)| **p == Param::Push).map(|(i, _)| i as u32);
+            // Each parameter with its words: the block as given, or placed for HLSL.
+            let placed: Vec<Option<Vec<u32>>> = self.push_maps.iter().map(|m| m.as_ref().map(|m| m.place(push))).collect();
+            let push_params = || {
+                self.params.iter().enumerate().filter(|(_, p)| **p == Param::Push).zip(&placed).map(|((i, _), words)| match words {
+                    Some(words) => (i as u32, words.len() as u32, words.as_ptr() as *const std::ffi::c_void),
+                    None => (i as u32, (push.len() / 4) as u32, push.as_ptr() as *const std::ffi::c_void),
+                })
+            };
             // Dynamic constant buffers: the slot's address plus the operation's offset (the core
             // gives one per dynamic slot), set on every operation.
             let root_cbvs = || {
@@ -1569,8 +1639,8 @@ impl D3d12Compute {
                     }
                 }
                 if !push.is_empty() {
-                    for param in push_params() {
-                        list.SetGraphicsRoot32BitConstants(param, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                    for (param, count, words) in push_params() {
+                        list.SetGraphicsRoot32BitConstants(param, count, words, 0);
                     }
                 }
                 for (param, address) in root_cbvs() {
@@ -1596,8 +1666,8 @@ impl D3d12Compute {
                     }
                 }
                 if !push.is_empty() {
-                    for param in push_params() {
-                        list.SetComputeRoot32BitConstants(param, (push.len() / 4) as u32, push.as_ptr() as *const _, 0);
+                    for (param, count, words) in push_params() {
+                        list.SetComputeRoot32BitConstants(param, count, words, 0);
                     }
                 }
                 for (param, address) in root_cbvs() {

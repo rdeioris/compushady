@@ -9,7 +9,6 @@
 //! calls only queue work (the queue runs it in order before any later readback).
 
 mod command_list;
-mod immediates;
 mod packed_vectors;
 mod texel_buffers;
 
@@ -1474,11 +1473,11 @@ fn refuse_wide_literals(gpu: &Gpu, module: &naga::Module) -> Result<()> {
     }
 }
 
-/// `parse_module`, with the immediates as wgpu's HLSL can read them (`immediates`).
+/// `parse_module`, with the immediates as wgpu's HLSL can read them (`shaders::immediates`).
 fn module_for(gpu: &Gpu, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga::Module> {
     let mut module = parse_module(shader, desc)?;
     if gpu.adapter.get_info().backend == wgpu::Backend::Dx12 {
-        immediates::rewrite(&mut module);
+        crate::shaders::immediates::rewrite(&mut module, false);
     }
     Ok(module)
 }

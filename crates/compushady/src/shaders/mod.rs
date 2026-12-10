@@ -28,6 +28,8 @@
 pub mod dxc;
 #[cfg(feature = "naga")]
 pub mod naga_compile;
+#[cfg(any(feature = "naga", feature = "wgpu"))]
+pub(crate) mod immediates;
 mod reflect;
 mod info;
 pub use info::{MemberLayout, PushConstantMember, PushConstants, ScalarKind, ShaderReflection, ShaderResource, ShaderStage};
@@ -914,6 +916,9 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
         }
         #[cfg(feature = "dxc")]
         ShaderBinaryType::Dxil => {
+            // The push constants as scalars at the module's offsets: HLSL then has them where
+            // the SPIR-V of the same source does, and the D3D12 backend has nothing to move.
+            immediates::rewrite(&mut module, true);
             let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl(&module, entry_point)?;
             let profile = naga_compile::hlsl_profile(&module, entry_point)?;
             let code = dxc::compile(&hlsl, &entry, profile, dxc::DxcOutput::Dxil, &[])?;

@@ -723,6 +723,233 @@ pub(crate) fn dxil_reflection(code: &[u8]) -> Result<(Vec<DxilResource>, [u32; 3
     }
 }
 
+/// A type in a DXIL constant buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CbType {
+    /// `vectors` vectors of `components` scalars of `size` bytes: a scalar, a vector, or a
+    /// matrix as it is stored (its columns, or its rows when it is row-major).
+    Numeric { vectors: u32, components: u32, size: u32 },
+    /// The members with their offsets in the struct, as HLSL placed them.
+    Struct(Vec<(u32, CbType)>),
+    Array(u32, Box<CbType>),
+}
+
+impl CbType {
+    /// Bytes in an HLSL constant buffer: a vector of a matrix and an element of an array each
+    /// start a 16-byte row.
+    fn hlsl_size(&self) -> u32 {
+        match self {
+            CbType::Numeric { vectors, components, size } => (vectors - 1) * 16 + components * size,
+            CbType::Struct(members) => members.iter().map(|(offset, ty)| offset + ty.hlsl_size()).max().unwrap_or(0),
+            CbType::Array(count, element) => count.saturating_sub(1) * element.hlsl_size().next_multiple_of(16) + element.hlsl_size(),
+        }
+    }
+
+    /// Alignment in the scalar layout compushady's SPIR-V uses (`-fvk-use-scalar-layout`):
+    /// that of the widest scalar inside.
+    fn packed_align(&self) -> u32 {
+        match self {
+            CbType::Numeric { size, .. } => *size,
+            CbType::Struct(members) => members.iter().map(|(_, ty)| ty.packed_align()).max().unwrap_or(4),
+            CbType::Array(_, element) => element.packed_align(),
+        }
+    }
+
+    fn packed_size(&self) -> u32 {
+        match self {
+            CbType::Numeric { vectors, components, size } => vectors * components * size,
+            CbType::Struct(members) => members.iter().fold(0u32, |at, (_, ty)| at.next_multiple_of(ty.packed_align()) + ty.packed_size()).next_multiple_of(self.packed_align()),
+            CbType::Array(count, element) => count * element.packed_size().next_multiple_of(element.packed_align()),
+        }
+    }
+
+    /// `(packed, hlsl)` for every 4-byte word of the type at those two offsets (in words).
+    fn words(&self, packed: u32, hlsl: u32, out: &mut Vec<(u32, u32)>) {
+        match self {
+            CbType::Numeric { vectors, components, size } => {
+                for v in 0..*vectors {
+                    for w in 0..components * size / 4 {
+                        out.push(((packed + v * components * size) / 4 + w, (hlsl + v * 16) / 4 + w));
+                    }
+                }
+            }
+            CbType::Struct(members) => {
+                let mut at = packed;
+                for (offset, ty) in members {
+                    at = at.next_multiple_of(ty.packed_align());
+                    ty.words(at, hlsl + offset, out);
+                    at += ty.packed_size();
+                }
+            }
+            CbType::Array(count, element) => {
+                let (packed_stride, hlsl_stride) = (element.packed_size().next_multiple_of(element.packed_align()), element.hlsl_size().next_multiple_of(16));
+                for i in 0..*count {
+                    element.words(packed + i * packed_stride, hlsl + i * hlsl_stride, out);
+                }
+            }
+        }
+    }
+
+    /// Where HLSL reads each 4-byte word of the block that Vulkan (and every SPIR-V backend)
+    /// reads packed: `(word of the packed block, word of the HLSL constant buffer)`, in order.
+    /// `None` for what has no such pairing (vectors of 8-byte scalars, which HLSL splits).
+    pub(crate) fn push_words(&self) -> Option<Vec<(u32, u32)>> {
+        fn splits(ty: &CbType) -> bool {
+            match ty {
+                CbType::Numeric { components, size, .. } => *size != 4 && (*size != 8 || *components > 1),
+                CbType::Struct(members) => members.iter().any(|(_, ty)| splits(ty)),
+                CbType::Array(_, element) => splits(element),
+            }
+        }
+        if splits(self) {
+            return None;
+        }
+        let mut out = Vec::new();
+        self.words(0, 0, &mut out);
+        Some(out)
+    }
+}
+
+/// D3D12_SHADER_TYPE_DESC.
+#[repr(C)]
+struct TypeDesc {
+    class: u32,
+    kind: u32,
+    rows: u32,
+    columns: u32,
+    elements: u32,
+    members: u32,
+    offset: u32,
+    name: *const std::ffi::c_char,
+}
+
+/// D3D12_SHADER_VARIABLE_DESC.
+#[repr(C)]
+struct VariableDesc {
+    name: *const std::ffi::c_char,
+    start_offset: u32,
+    size: u32,
+    flags: u32,
+    default_value: *const c_void,
+    start_texture: u32,
+    texture_size: u32,
+    start_sampler: u32,
+    sampler_size: u32,
+}
+
+/// D3D12_SHADER_BUFFER_DESC.
+#[repr(C)]
+struct BufferDesc {
+    name: *const std::ffi::c_char,
+    kind: u32,
+    variables: u32,
+    size: u32,
+    flags: u32,
+}
+
+/// The method at `index` of a reflection object (these are not COM objects: no IUnknown).
+unsafe fn plain_method<F: Copy>(object: *mut c_void, index: usize) -> F {
+    unsafe {
+        let vtable = *(object as *const *const usize);
+        std::mem::transmute_copy(&*vtable.add(index))
+    }
+}
+
+/// An ID3D12ShaderReflectionType and its offset in its parent; `None` for types compushady
+/// has no layout for (objects, 16-bit scalars).
+unsafe fn cb_type(ty: *mut c_void, depth: u32) -> Option<(u32, CbType)> {
+    unsafe {
+        type GetDesc = unsafe extern "system" fn(*mut c_void, *mut TypeDesc) -> i32;
+        type GetMember = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
+        let mut desc: TypeDesc = std::mem::zeroed();
+        if ty.is_null() || depth > 16 || plain_method::<GetDesc>(ty, 0)(ty, &mut desc) < 0 {
+            return None;
+        }
+        // D3D_SHADER_VARIABLE_TYPE: bool, int, float, uint are 4 bytes in a constant buffer
+        // double is 8.
+        let size = || match desc.kind {
+            1 | 2 | 3 | 19 => Some(4),
+            39 => Some(8),
+            _ => None,
+        };
+        // D3D_SHADER_VARIABLE_CLASS
+        let base = match desc.class {
+            0 => CbType::Numeric { vectors: 1, components: 1, size: size()? },
+            1 => CbType::Numeric { vectors: 1, components: desc.columns, size: size()? },
+            2 => CbType::Numeric { vectors: desc.rows, components: desc.columns, size: size()? },
+            3 => CbType::Numeric { vectors: desc.columns, components: desc.rows, size: size()? },
+            5 => {
+                let member: GetMember = plain_method(ty, 1);
+                CbType::Struct((0..desc.members).map(|i| cb_type(member(ty, i), depth + 1)).collect::<Option<_>>()?)
+            }
+            _ => return None,
+        };
+        Some((desc.offset, if desc.elements > 0 { CbType::Array(desc.elements, Box::new(base)) } else { base }))
+    }
+}
+
+/// The constant buffer a DXIL shader (not a library) reads at `b<register>` of space 0, as a
+/// struct of its variables. `None` when it reads none there, or one compushady cannot lay out.
+pub(crate) fn dxil_cbuffer(code: &[u8], register: u32) -> Result<Option<CbType>> {
+    let dxc = load()?;
+    unsafe {
+        let mut utils = std::ptr::null_mut();
+        let hr = (dxc.create)(&CLSID_DXC_LIBRARY, &IID_IDXC_UTILS, &mut utils);
+        if hr < 0 || utils.is_null() {
+            return Err(Error::Compiler(format!("unable to create IDxcUtils ({hr:#x})")));
+        }
+        let utils = Com(utils);
+        type CreateReflection = unsafe extern "system" fn(*mut c_void, *const DxcBuffer, *const Guid, *mut *mut c_void) -> i32;
+        let create_reflection: CreateReflection = utils.method(iunknown_slots() + 10);
+        let buffer = DxcBuffer { ptr: code.as_ptr() as *const c_void, size: code.len(), encoding: 0 };
+        let mut reflection = std::ptr::null_mut();
+        let hr = create_reflection(utils.0, &buffer, &IID_ID3D12_SHADER_REFLECTION, &mut reflection);
+        if hr < 0 || reflection.is_null() {
+            return Err(Error::Compiler(format!("unable to reflect the DXIL shader ({hr:#x})")));
+        }
+        let reflection = Com(reflection);
+        type GetResourceBindingDesc = unsafe extern "system" fn(*mut c_void, u32, *mut InputBindDesc) -> i32;
+        let get: GetResourceBindingDesc = reflection.method(iunknown_slots() + 3);
+        let mut name = std::ptr::null();
+        for i in 0.. {
+            let mut desc: InputBindDesc = std::mem::zeroed();
+            if get(reflection.0, i, &mut desc) < 0 {
+                break;
+            }
+            if desc.kind == 0 && desc.space == 0 && desc.bind_point == register {
+                name = desc.name;
+                break;
+            }
+        }
+        if name.is_null() {
+            return Ok(None);
+        }
+        // ID3D12ShaderReflection::GetConstantBufferByName, then the buffer's variables
+        type ByName = unsafe extern "system" fn(*mut c_void, *const std::ffi::c_char) -> *mut c_void;
+        type GetBufferDesc = unsafe extern "system" fn(*mut c_void, *mut BufferDesc) -> i32;
+        type GetVariable = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
+        type GetVariableDesc = unsafe extern "system" fn(*mut c_void, *mut VariableDesc) -> i32;
+        type GetType = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+        let by_name: ByName = reflection.method(iunknown_slots() + 2);
+        let cb = by_name(reflection.0, name);
+        let mut desc: BufferDesc = std::mem::zeroed();
+        if cb.is_null() || plain_method::<GetBufferDesc>(cb, 0)(cb, &mut desc) < 0 {
+            return Ok(None);
+        }
+        let mut members = Vec::new();
+        for i in 0..desc.variables {
+            let variable = plain_method::<GetVariable>(cb, 1)(cb, i);
+            let mut v: VariableDesc = std::mem::zeroed();
+            if variable.is_null() || plain_method::<GetVariableDesc>(variable, 0)(variable, &mut v) < 0 {
+                return Ok(None);
+            }
+            let Some((_, ty)) = cb_type(plain_method::<GetType>(variable, 1)(variable), 0) else { return Ok(None) };
+            members.push((v.start_offset, ty));
+        }
+        Ok(Some(CbType::Struct(members)))
+    }
+}
+
 /// True when a DXC library can be loaded.
 pub fn available() -> bool {
     load().is_ok()
@@ -731,6 +958,42 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_words_follow_both_layouts() {
+        let scalar = CbType::Numeric { vectors: 1, components: 1, size: 4 };
+        let vector = |n| CbType::Numeric { vectors: 1, components: n, size: 4 };
+        // uint a; uint values[3]: HLSL starts the array, and each element, on a row
+        let block = CbType::Struct(vec![(0, scalar.clone()), (16, CbType::Array(3, Box::new(scalar.clone())))]);
+        assert_eq!(block.push_words().unwrap(), [(0, 0), (1, 4), (2, 8), (3, 12)]);
+        // uint a; float3x3 m (columns): 12-byte columns packed, 16-byte rows in HLSL
+        let block = CbType::Struct(vec![(0, scalar.clone()), (16, CbType::Numeric { vectors: 3, components: 3, size: 4 })]);
+        assert_eq!(block.push_words().unwrap(), [(0, 0), (1, 4), (2, 5), (3, 6), (4, 8), (5, 9), (6, 10), (7, 12), (8, 13), (9, 14)]);
+        // uint a; double d; uint b: the double is aligned to 8 in both
+        let block = CbType::Struct(vec![(0, scalar.clone()), (8, CbType::Numeric { vectors: 1, components: 1, size: 8 }), (16, scalar.clone())]);
+        assert_eq!(block.push_words().unwrap(), [(0, 0), (2, 2), (3, 3), (4, 4)]);
+        // struct { uint x; uint3 y; } pairs[2] after a uint2: elements 16 bytes apart in both
+        let pair = CbType::Struct(vec![(0, scalar.clone()), (4, vector(3))]);
+        let block = CbType::Struct(vec![(0, vector(2)), (16, CbType::Array(2, Box::new(pair)))]);
+        assert_eq!(block.push_words().unwrap(), [(0, 0), (1, 1), (2, 4), (3, 5), (4, 6), (5, 7), (6, 8), (7, 9), (8, 10), (9, 11)]);
+        // vectors of doubles are split by HLSL: no pairing
+        assert!(CbType::Numeric { vectors: 1, components: 3, size: 8 }.push_words().is_none());
+    }
+
+    #[test]
+    fn dxil_cbuffer_reads_the_hlsl_layout() {
+        let source = "struct Push { uint a; uint values[2]; float2x3 m; };
+ConstantBuffer<Push> push : register(b0);
+RWStructuredBuffer<uint> o : register(u0);
+[numthreads(1,1,1)] void main() { o[0] = push.a + push.values[1] + uint(push.m[1][2]); }";
+        let dxil = compile(source, "main", "cs_6_0", DxcOutput::Dxil, &[]).unwrap();
+        let scalar = CbType::Numeric { vectors: 1, components: 1, size: 4 };
+        let block = dxil_cbuffer(&dxil, 0).unwrap().unwrap();
+        // one variable, the struct: a at 0, the array at 16, the matrix (3 columns of 2) at 48
+        let push = CbType::Struct(vec![(0, scalar.clone()), (16, CbType::Array(2, Box::new(scalar))), (48, CbType::Numeric { vectors: 3, components: 2, size: 4 })]);
+        assert_eq!(block, CbType::Struct(vec![(0, push)]));
+        assert!(dxil_cbuffer(&dxil, 1).unwrap().is_none());
+    }
     use crate::shaders::{CompileOptions, Optimization, SpirvEnv};
 
     #[test]

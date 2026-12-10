@@ -1,14 +1,15 @@
-//! Push constants (immediates) that HLSL cannot lay out, for wgpu over DX12.
+//! Push constants (immediates) that HLSL cannot lay out, for naga modules written as HLSL:
+//! by wgpu over DX12, and by compushady for WGSL and GLSL shaders on D3D12.
 //!
-//! wgpu writes the immediates of a module as an HLSL constant buffer, and HLSL packs those by
-//! its own rules whatever the offsets of the module: every array element and every nested
-//! struct starts a new 16-byte row, and a vector never crosses one. A `uint values[2]` that the
+//! The immediates of a module become an HLSL constant buffer, and HLSL packs those by its own
+//! rules whatever the offsets of the module: every array element and every nested struct
+//! starts a new 16-byte row, and a vector never crosses one. A `uint values[2]` that the
 //! shader (and Vulkan, and Metal) reads at offsets 0 and 4 would be read at 0 and 16.
 //!
-//! Scalars are the one thing HLSL places anywhere, so a block with such a member becomes a
-//! struct of its scalars, each at its offset, and every entry point starts by composing the
-//! block the shader declared from them into a private variable, which the shader reads in
-//! place of the immediates. Blocks of plain scalars, vectors and matrices are left alone.
+//! Scalars are the one thing HLSL places anywhere, so the block becomes a struct of its
+//! scalars, each at its offset, and every entry point starts by composing the block the
+//! shader declared from them into a private variable, which the shader reads in place of the
+//! immediates.
 
 use naga::{AddressSpace, Expression, GlobalVariable, Handle, Module, Scalar, Span, Statement, StructMember, Type, TypeInner};
 
@@ -87,11 +88,12 @@ fn compose(expressions: &mut naga::Arena<Expression>, global: Handle<Expression>
     }
 }
 
-/// Rewrite the immediates of `module` when HLSL would not read them where the module does.
-pub fn rewrite(module: &mut Module) {
+/// Rewrite the immediates of `module`: `always`, or only when HLSL would not read them where
+/// the module does (blocks of plain scalars, vectors and matrices are then left alone).
+pub(crate) fn rewrite(module: &mut Module, always: bool) {
     let Some((handle, block)) = module.global_variables.iter().find(|(_, g)| g.space == AddressSpace::Immediate).map(|(h, g)| (h, g.ty)) else { return };
     let TypeInner::Struct { members, span } = module.types[block].inner.clone() else { return };
-    if !members.iter().any(|m| misplaced(module, m.ty, m.offset)) {
+    if !always && !members.iter().any(|m| misplaced(module, m.ty, m.offset)) {
         return;
     }
     let Some(shape) = shape(module, block) else { return };

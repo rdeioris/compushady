@@ -298,11 +298,8 @@ class ComputeTests(unittest.TestCase):
         )
 
     def test_push_array(self):
-        # D3D12 compiles the HLSL itself, where each element of an array in a constant
-        # buffer starts a new 16-byte row; the other backends read the 4-byte stride of the
-        # SPIR-V, wgpu over D3D12 included.
-        if compushady.get_backend().name == "d3d12":
-            self.skipTest("HLSL arrays in push constants have a 16-byte stride on D3D12")
+        # The block is packed on every backend: on D3D12 too, where HLSL itself would give
+        # each element of an array a 16-byte row.
         b0 = Buffer(64, format=R32G32B32A32_UINT)
         b1 = Buffer(b0.size, HEAP_READBACK)
         shader = hlsl.compile(
@@ -330,6 +327,60 @@ class ComputeTests(unittest.TestCase):
         compute.dispatch(4, 1, 1, struct.pack("<4I", 100, 200, 300, 400))
         b0.copy_to(b1)
         self.assertEqual(struct.unpack("16I", b1.readback(64))[::4], (100, 200, 300, 400))
+
+    def test_push_packed_layout(self):
+        # Everything HLSL would move: a vector across a 16-byte row, a matrix after a
+        # scalar, an array of structs.
+        if compushady.get_backend().name == "wgpu":
+            self.skipTest("naga reads no matrix with 12-byte columns")
+        b0 = Buffer(16 * 8, format=R32G32B32A32_UINT)
+        b1 = Buffer(b0.size, HEAP_READBACK)
+        shader = hlsl.compile(
+            """
+        RWBuffer<uint4> buffer : register(u0);
+
+        struct Pair
+        {
+            uint x;
+            uint3 y;
+        };
+
+        struct PushConstants
+        {
+            uint first;        // 0
+            uint2 a;           // 4
+            uint2 b;           // 12: across a row
+            float3x3 m;        // 20: columns 12 bytes apart
+            Pair pairs[2];     // 56: 16 bytes each
+            uint last;         // 88
+        };
+
+        [[vk::push_constant]]
+        ConstantBuffer<PushConstants> push_constants;
+
+        [numthreads(1, 1, 1)]
+        void main(uint3 tid : SV_DispatchThreadID)
+        {
+            uint values[8] = {
+                push_constants.first,
+                push_constants.a.y,
+                push_constants.b.x,
+                push_constants.b.y,
+                asuint(push_constants.m[1][2]),
+                push_constants.pairs[1].x,
+                push_constants.pairs[1].y.z,
+                push_constants.last,
+            };
+            uint value = values[tid.x];
+            buffer[tid.x] = uint4(value, value, value, value);
+        }
+        """
+        )
+        compute = Compute(shader, uav=[b0], push_size=92)
+        # float m[1][2] is row 1 of column 2: the 8th of the 9 words of the matrix
+        compute.dispatch(8, 1, 1, struct.pack("<23I", *range(23)))
+        b0.copy_to(b1)
+        self.assertEqual(struct.unpack("32I", b1.readback(128))[::4], (0, 2, 3, 4, 12, 18, 21, 22))
 
     @skip_unsupported
     def test_bindless(self):

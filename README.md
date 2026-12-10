@@ -843,6 +843,13 @@ compute.dispatch(32, 32, 1, shader.pack_push(tint=(1, 0.5, 0.5, 1), frame=7))
 
 * `bindings` lists the resources the entry point reads: `kind` is `"cbv"`, `"srv"`, `"uav"` or
   `"sampler"`, and `count` is the length of a resource array (0 for an unbounded one).
+* The push constants are packed the same way on every backend, whatever the shading
+  language: a scalar at the next multiple of its size, vectors, matrix columns, array
+  elements and nested structs one right after the other (`uint a; float3 b; uint c[2];` is 24
+  bytes). On D3D12, where HLSL alone would start every array element, matrix column and nested
+  struct on a 16-byte row, compushady moves the bytes to where the compiled shader reads
+  them. Two cases keep the HLSL layout there: ray tracing libraries, and DXIL bytes used
+  where no DXC is around to reflect them.
 * `pack_push(name=value, ...)` returns `push_size` bytes with each value at its member's
   offset, and zeros elsewhere. A value is a number, a sequence with one number per component
   (nested or flat, numpy arrays too), or bytes. Structs and arrays of matrices only take
