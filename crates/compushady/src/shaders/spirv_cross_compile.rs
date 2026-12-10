@@ -175,6 +175,12 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
             Vec::new(),
         ));
     }
+    if !bindless && buffer + has_push as u32 > crate::backend::MSL_MAX_BUFFERS {
+        return Err(crate::shaders::shader_error(
+            format!("a compute shader on Metal takes at most {} buffers (push constants and acceleration structures included); this shader has {}", crate::backend::MSL_MAX_BUFFERS, buffer + has_push as u32),
+            Vec::new(),
+        ));
+    }
     // The MSL name of the entry point is only known once compiled ("main" becomes "main0").
     let entry = msl
         .cleansed_entry_point_name(name.as_str(), spirv::ExecutionModel::GLCompute)

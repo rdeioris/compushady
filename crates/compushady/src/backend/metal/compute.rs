@@ -12,7 +12,7 @@ use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
 use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
-use crate::backend::{MSL_BUFFER_SIZES, MSL_HEAP_PUSH_CONSTANTS, MSL_HEAP_RT_DISPATCH, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl, msl_graphics as slots};
+use crate::backend::{MSL_BUFFER_SIZES, MSL_HEAP_PUSH_CONSTANTS, MSL_MAX_BUFFERS, MSL_HEAP_RT_DISPATCH, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl, msl_graphics as slots};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -232,8 +232,16 @@ impl MetalCompute {
             residency.keep.extend(blases);
         }
         let (mut buffer_index, mut texture_index) = (0usize, 0usize);
-        // With buffer sizes, their table takes the last bindless buffer slot.
-        let max_buffers = if self.sizes { MSL_BUFFER_SIZES as usize } else { MAX_BUFFERS };
+        // With buffer sizes, their table takes the index after the buffers. Classic pipelines
+        // number their buffers from 0 over every index (the shader compiler refuses more);
+        // bindless ones keep the last two for the push constants and the heap.
+        let max_buffers = if self.sizes {
+            MSL_BUFFER_SIZES as usize
+        } else if self.bindless == 0 {
+            MSL_MAX_BUFFERS as usize
+        } else {
+            MAX_BUFFERS
+        };
         // The size in bytes of the buffer at each index (a view's own), for `GetDimensions`.
         let mut sizes = [0u32; MSL_BUFFER_SIZES as usize];
         for (class, list) in resources.iter().enumerate() {

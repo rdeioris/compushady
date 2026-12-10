@@ -1930,6 +1930,10 @@ on local machines) and the third party libraries.
   sizes are bound at buffer index 28. Before this release `GetDimensions` of slot buffers
   returned 0 on Metal. MSL of compute shaders reading `ResourceDescriptorHeap`, translated by
   an earlier release, must be translated again (their buffer and texture indices changed).
+* A compute shader on Metal that does not read `ResourceDescriptorHeap` takes at most 31
+  buffers (structured, raw and constant buffers, acceleration structures and push constants
+  together; textures and samplers apart): pipeline creation refuses more. Before this release
+  buffers 30 and 31 were left unbound without an error.
 * Metal has no sparse resources and no GPU-side draw counts.
 * Ray tracing on Metal is emulated with inline ray queries: a closest hit shader can trace rays
   with a different payload type (for example shadow rays), but cannot recurse with its own.

@@ -1213,6 +1213,9 @@ pub const MSL_HEAP_PUSH_CONSTANTS: u32 = 29;
 /// view) bound there. Compute shaders reading it take at most this many buffers (push
 /// constants included).
 pub const MSL_BUFFER_SIZES: u32 = 28;
+/// Metal buffer indices of a stage (`[[buffer(0)]]` to `[[buffer(30)]]`): what compute shaders
+/// with sequential indices (not reading `ResourceDescriptorHeap`) take, push constants included.
+pub const MSL_MAX_BUFFERS: u32 = 31;
 /// Metal buffer index of the emulated RayTracer's dispatch constants (`b1023`,
 /// `shaders::rt_emulation`) in shaders that read the resource heap: the last CBV index
 /// (`msl_graphics`), so those ray tracers take CBVs `b0`..`b6`.
