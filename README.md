@@ -1535,6 +1535,8 @@ glfw.terminate()
 On Linux, with the vulkan backend, `compushady.utils.create_swapchain_kms()` presents straight to
 a connected display from a text console: no X11, no Wayland. Use it for kiosks, embedded boards
 and similar setups. See [examples/kms_gradient.py](https://github.com/rdeioris/compushady/blob/main/examples/kms_gradient.py).
+It takes a `color_space` too: `"hdr10"` with `R10G10B10A2_UNORM` puts the display in HDR10 mode
+(see below) until the swapchain is released.
 
 #### HDR and colour spaces
 
@@ -1568,14 +1570,17 @@ display about your content. Windows of `compushady.utils.App` take the same `col
 in `create_window()` and have the same four members.
 
 Without `color_space` everything is as it always was: SDR, except that on D3D12 an
-`R10G10B10A2_UNORM` swapchain is HDR10 and an `R16G16B16A16_FLOAT` one is scRGB.
+`R10G10B10A2_UNORM` swapchain is HDR10 and an `R16G16B16A16_FLOAT` one is scRGB (the second also
+on wgpu when it runs on D3D12, where half floats have no SDR form).
 
-| Backend | HDR |
-| --- | --- |
-| D3D12 | scRGB and HDR10, while the display is in HDR mode |
-| Vulkan | what the driver lists (`VK_EXT_swapchain_colorspace`); metadata needs `VK_EXT_hdr_metadata` |
-| Metal | scRGB and HDR10 on macOS displays with extended dynamic range (not on iOS) |
-| wgpu, KMS, browsers | SDR only |
+| Backend | HDR | `display_info()` | `set_hdr_metadata()` |
+| --- | --- | --- | --- |
+| D3D12 | scRGB and HDR10, while the display is in HDR mode | the mode and the luminances Windows reports | ✅ |
+| Vulkan | what the driver lists (`VK_EXT_swapchain_colorspace`), whatever the display's mode | Windows: as D3D12. Elsewhere `hdr` is the swapchain's colour space; on Linux the luminances come from the display's EDID when one display is connected | needs `VK_EXT_hdr_metadata` |
+| Metal | scRGB and HDR10 on macOS displays with extended dynamic range (not on iOS) | `edr_headroom` | ✅ |
+| wgpu | scRGB and HDR10 where wgpu lists them (D3D12, Vulkan and Metal underneath), whatever the display's mode | what wgpu reports: as D3D12 on Windows, `edr_headroom` on macOS, only the swapchain's colour space elsewhere | ❌ (wgpu sends none) |
+| KMS | HDR10 when the display's EDID declares the PQ curve, the connector has the `HDR_OUTPUT_METADATA` and `Colorspace` properties and the display plane takes a 10 bit format | the luminances of the EDID; `hdr` once the swapchain has switched the display | ✅ (the HDMI/DisplayPort infoframe) |
+| browsers | SDR only: the extended range of a canvas is sRGB-encoded, which is neither scRGB nor HDR10 | nothing | ❌ |
 
 In Rust this is `SwapchainDesc::color_space`, `Device::surface_formats`,
 `Swapchain::{format, color_space, display_info, set_hdr_metadata}`; in C

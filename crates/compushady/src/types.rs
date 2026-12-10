@@ -575,7 +575,8 @@ pub struct SwapchainDesc {
     /// list (`Device::surface_formats`) is `Error::Unsupported`, never replaced by another.
     /// `None`: SDR, with the format fallback described above. Two exceptions on D3D12, kept
     /// from the original compushady: `R10G10B10A2_UNORM` is HDR10 where the display takes it,
-    /// and `R16G16B16A16_FLOAT` is scRGB. `Swapchain::color_space` says what was chosen.
+    /// and `R16G16B16A16_FLOAT` is scRGB (also on wgpu over D3D12, which has no SDR half
+    /// floats). `Swapchain::color_space` says what was chosen.
     pub color_space: Option<ColorSpace>,
 }
 

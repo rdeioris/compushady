@@ -164,3 +164,28 @@ exists.
 
 Everything else in step 7 (acquire and direct rendering, present modes, `configure`, frame
 latency, `SurfaceLost`), tone mapping, HDR video encode, iOS EDR, HDR on wgpu and KMS.
+
+## 10. Added later (2026-12-10): KMS, Vulkan on Linux, wgpu
+
+Three of the gaps above were closed after the first implementation; where this section and an
+earlier one disagree, this one holds.
+
+- **KMS.** `Hdr10Pq` with `R10G10B10A2_UNORM` is listed when the display's EDID declares the PQ
+  transfer function (CTA-861 HDR static metadata block), the connector has `HDR_OUTPUT_METADATA`
+  and `Colorspace` (with `BT2020_RGB`) and the primary plane takes XBGR2101010 or XRGB2101010.
+  The first present sets both properties in one atomic commit, then the mode as before; drop
+  restores them. `display_info` carries the EDID's luminances, `hdr` once the swapchain has
+  switched the display; `set_hdr_metadata` rewrites the blob. `COMPUSHADY_KMS_HDR10=1` skips
+  the EDID condition. scRGB is never scanned out.
+- **Vulkan on Linux.** `hdr` is still the swapchain's colour space (no window system call says
+  more without new dependencies: Wayland colour management needs protocol bindings the crate
+  does not have). The luminances come from the EDID in `/sys/class/drm` when exactly one
+  display is connected; with several, nothing says which one the window is on.
+- **wgpu.** wgpu 30 has `SurfaceConfiguration::color_space` and `Surface::display_hdr_info`:
+  scRGB (`Rgba16Float`) and HDR10 (`Rgb10a2Unorm`) are listed where wgpu lists them, whatever
+  the display's mode, and `display_info` is what wgpu reports. It sets no HDR metadata
+  (`set_hdr_metadata` stays `Unsupported`). `color_space: None` with `R16G16B16A16_FLOAT` on
+  wgpu over D3D12 is `ScRgbLinear` (wgpu has no SDR half floats there), and now says so.
+  Browsers stay SDR: a canvas' extended range is sRGB-encoded, which is neither colour space.
+- **Tests.** Case 5's "on wgpu equals the default" no longer holds. `COMPUSHADY_TEST_KMS=1`
+  runs the cases on the display itself.

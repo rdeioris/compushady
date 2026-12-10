@@ -1,7 +1,8 @@
 //! Swapchain colour spaces, on real windows: `cargo test -p compushady --features utils-window
 //! --test swapchain`. Not a libtest binary (`harness = false`): the event loop wants the main
 //! thread. `COMPUSHADY_TEST_BACKEND` restricts the backends; without a display the run says so
-//! and passes.
+//! and passes. `COMPUSHADY_TEST_KMS=1` (Linux console, the display must be free) first runs the
+//! same checks straight on the display through DRM/KMS.
 
 mod debug_common;
 
@@ -76,10 +77,12 @@ fn run(app: &mut App, device: &Device) {
     // 5. the display's description never fails
     let info = swapchain.display_info();
     println!("{backend:?}: display {info:?}");
-    if backend == BackendKind::Wgpu {
-        assert_eq!(info, DisplayInfo::default());
-        assert!(matches!(swapchain.set_hdr_metadata(&HdrMetadata::default()), Err(Error::Unsupported(_))));
+    if backend == BackendKind::Vulkan && cfg!(not(windows)) {
+        // nothing tells Vulkan the display's mode there: it is the swapchain's
+        assert!(!info.hdr);
     }
+    // an SDR swapchain takes no metadata
+    assert!(matches!(swapchain.set_hdr_metadata(&HdrMetadata::default()), Err(Error::Unsupported(_))));
     // 1. what the surface lists
     let pairs = window.surface_formats().unwrap();
     println!("{backend:?}: surface formats {pairs:?}");
@@ -97,15 +100,15 @@ fn run(app: &mut App, device: &Device) {
         assert_eq!((swapchain.format(), swapchain.color_space()), (format, space), "{backend:?}");
         if space != ColorSpace::Srgb {
             // 4. HDR: metadata is taken, and nothing is converted
-            // Vulkan lists what the driver takes, HDR mode or not; the others ask the display
+            // Vulkan and wgpu list what the driver takes, HDR mode or not; the others ask the display
             let hdr = swapchain.display_info().hdr;
-            assert!(hdr || backend == BackendKind::Vulkan, "{backend:?} lists {space:?} on a display that is not HDR");
+            assert!(hdr || matches!(backend, BackendKind::Vulkan | BackendKind::Wgpu), "{backend:?} lists {space:?} on a display that is not HDR");
             if !hdr {
                 println!("{backend:?}: {space:?} is listed although the display is not in HDR mode");
             }
             match swapchain.set_hdr_metadata(&HdrMetadata { max_mastering_luminance: 1000.0, max_content_light_level: 1000.0, ..Default::default() }) {
-                Ok(()) => {}
-                // Vulkan without VK_EXT_hdr_metadata
+                Ok(()) => assert_ne!(backend, BackendKind::Wgpu),
+                // Vulkan without VK_EXT_hdr_metadata, and wgpu (it sends none)
                 Err(Error::Unsupported(why)) => println!("{backend:?}: no HDR metadata: {why}"),
                 Err(e) => panic!("{backend:?} {space:?}: {e}"),
             }
@@ -155,7 +158,64 @@ fn run(app: &mut App, device: &Device) {
     }
 }
 
+/// Straight on the display: every listed pair presents, HDR10 only where the display's EDID
+/// declares it.
+#[cfg(all(target_os = "linux", feature = "kms"))]
+fn kms() {
+    use compushady::raw_window_handle::{DrmDisplayHandle, DrmWindowHandle, RawDisplayHandle, RawWindowHandle};
+    if std::env::var("COMPUSHADY_TEST_KMS").is_ok_and(|v| v == "1") {
+        let Ok(device) = Device::best(BackendKind::Vulkan) else { return println!("kms: skipped, no vulkan device") };
+        let (display, window) = (RawDisplayHandle::Drm(DrmDisplayHandle::new(-1)), RawWindowHandle::Drm(DrmWindowHandle::new(0)));
+        let pairs = unsafe { device.surface_formats(display, window) }.unwrap();
+        println!("kms: surface formats {pairs:?}");
+        assert!(pairs.contains(&(Format::B8G8R8A8_UNORM, ColorSpace::Srgb)) && pairs.contains(&(Format::R8G8B8A8_UNORM, ColorSpace::Srgb)));
+        let hdr10 = (Format::R10G10B10A2_UNORM, ColorSpace::Hdr10Pq);
+        for &(format, space) in &pairs {
+            let desc = SwapchainDesc { format, color_space: Some(space), ..Default::default() };
+            let swapchain = unsafe { device.create_swapchain(display, window, desc) }.unwrap_or_else(|e| panic!("kms {format:?} {space:?}: {e}"));
+            assert_eq!((swapchain.format(), swapchain.color_space()), (format, space));
+            // nothing is shown yet: the display is as it was
+            assert!(!swapchain.display_info().hdr);
+            let texture = picture(&device, format, space);
+            if space.is_hdr() {
+                swapchain.set_hdr_metadata(&HdrMetadata { max_mastering_luminance: 1000.0, max_content_light_level: 1000.0, ..Default::default() }).unwrap();
+                let sdr = picture(&device, Format::B8G8R8A8_UNORM, ColorSpace::Srgb);
+                assert!(matches!(swapchain.present(&sdr, 0, 0), Err(Error::Value(_))), "kms {space:?} converted an SDR texture");
+            } else {
+                assert!(matches!(swapchain.set_hdr_metadata(&HdrMetadata::default()), Err(Error::Unsupported(_))));
+            }
+            for frame in 0..FRAMES {
+                swapchain.present(&texture, 96, 96).unwrap_or_else(|e| panic!("kms {format:?} {space:?}: {e}"));
+                if frame == FRAMES / 2 && space.is_hdr() {
+                    // while frames are shown too
+                    swapchain.set_hdr_metadata(&HdrMetadata { max_content_light_level: 600.0, ..Default::default() }).unwrap();
+                }
+            }
+            let info = swapchain.display_info();
+            println!("kms: {} {space:?} ok, display {info:?}", format.name().unwrap());
+            assert_eq!(info.hdr, space.is_hdr());
+        }
+        if !pairs.contains(&hdr10) {
+            println!("kms: HDR skipped (the display does not declare HDR10)");
+            let desc = SwapchainDesc { format: hdr10.0, color_space: Some(hdr10.1), ..Default::default() };
+            match unsafe { device.create_swapchain(display, window, desc) } {
+                Err(Error::Unsupported(why)) => assert!(why.contains("R10G10B10A2_UNORM"), "{why}"),
+                Err(e) => panic!("kms HDR10: {e}"),
+                Ok(_) => panic!("kms made an unlisted HDR10 swapchain"),
+            }
+        }
+        // scRGB is never scanned out
+        let desc = SwapchainDesc { format: Format::R16G16B16A16_FLOAT, color_space: Some(ColorSpace::ScRgbLinear), ..Default::default() };
+        assert!(matches!(unsafe { device.create_swapchain(display, window, desc) }, Err(Error::Unsupported(_))));
+        println!("kms: ok");
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "kms")))]
+fn kms() {}
+
 fn main() {
+    kms();
     let mut app = match App::new() {
         Ok(app) => app,
         Err(e) => {

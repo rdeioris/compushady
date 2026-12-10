@@ -2252,15 +2252,46 @@ impl DeviceImpl for WgpuDevice {
         Ok(Arc::new(WgpuSwapchain::new(self.gpu()?, display, window, desc)?))
     }
 
-    unsafe fn surface_formats(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
+    unsafe fn surface_formats(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
         let gpu = self.gpu()?;
         let surface = unsafe {
             instance(BackendOptions::default())
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window })
         }
         .map_err(|e| Error::Backend(format!("unable to create wgpu surface: {e}")))?;
-        // WebGPU presents SDR only.
-        Ok(surface.get_capabilities(&gpu.adapter).formats.iter().flat_map(|f| formats_of(*f)).map(|f| (f, crate::ColorSpace::Srgb)).collect())
+        Ok(pairs(&surface.get_capabilities(&gpu.adapter)))
+    }
+}
+
+/// The pairs of a surface that compushady has a name for: any format in sRGB, scRGB in half
+/// floats, HDR10 in 10 bits. wgpu lists the HDR ones whether or not the display is in an HDR
+/// mode (as Vulkan drivers do); browsers have neither (their extended range is sRGB-encoded,
+/// which is none of compushady's colour spaces).
+fn pairs(caps: &wgpu::SurfaceCapabilities) -> Vec<(Format, ColorSpace)> {
+    use wgpu::{SurfaceColorSpaces as S, TextureFormat as T};
+    let mut out = Vec::new();
+    for entry in &caps.format_capabilities {
+        let spaces = [
+            (S::SRGB, ColorSpace::Srgb, true),
+            (S::EXTENDED_SRGB_LINEAR, ColorSpace::ScRgbLinear, entry.format == T::Rgba16Float),
+            (S::BT2100_PQ, ColorSpace::Hdr10Pq, entry.format == T::Rgb10a2Unorm),
+        ];
+        for (_, space, _) in spaces.into_iter().filter(|(flag, _, fits)| *fits && entry.color_spaces.contains(*flag)) {
+            for format in formats_of(entry.format) {
+                if !out.contains(&(format, space)) {
+                    out.push((format, space));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wgpu_color_space(space: ColorSpace) -> wgpu::SurfaceColorSpace {
+    match space {
+        ColorSpace::Srgb => wgpu::SurfaceColorSpace::Srgb,
+        ColorSpace::ScRgbLinear => wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+        ColorSpace::Hdr10Pq => wgpu::SurfaceColorSpace::Bt2100Pq,
     }
 }
 
@@ -2276,6 +2307,7 @@ pub struct WgpuSwapchain {
     window: raw_window_handle::RawWindowHandle,
     surface: wgpu::Surface<'static>,
     format: Format,
+    space: ColorSpace,
     config: Mutex<wgpu::SurfaceConfiguration>,
     blit: Mutex<Option<Blit>>,
 }
@@ -2329,9 +2361,6 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 impl WgpuSwapchain {
     fn new(gpu: Arc<Gpu>, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
-        if let Some(space) = desc.color_space.filter(|s| s.is_hdr()) {
-            return Err(super::unlisted_pair(desc.format, space));
-        }
         let (width, height) = match (desc.width, desc.height, window_size(&window)) {
             (0, _, Some(size)) | (_, 0, Some(size)) => size,
             (0, _, None) | (_, 0, None) => return Err(Error::Value("the wgpu backend needs the swapchain width and height for this window".into())),
@@ -2347,18 +2376,37 @@ impl WgpuSwapchain {
             .get_default_config(&gpu.adapter, width, height)
             .ok_or_else(|| Error::Backend("the surface is not supported by this adapter".into()))?;
         let wanted = wgpu_format(desc.format);
-        config.format = match wanted {
-            Some(f) if caps.formats.contains(&f) => f,
-            // An explicit colour space takes no other format.
-            _ if desc.color_space.is_some() => return Err(super::unlisted_pair(desc.format, crate::ColorSpace::Srgb)),
+        let listed = pairs(&caps);
+        let has = |space| listed.contains(&(desc.format, space));
+        let space = match (wanted, desc.color_space) {
+            // Exactly the pair asked for.
+            (Some(f), Some(space)) if has(space) => {
+                config.format = f;
+                space
+            }
+            (_, Some(space)) => return Err(super::unlisted_pair(desc.format, space)),
+            (Some(f), None) if has(ColorSpace::Srgb) => {
+                config.format = f;
+                ColorSpace::Srgb
+            }
+            // Half floats where they have no sRGB entry (D3D12 under wgpu) are scRGB, as on
+            // the D3D12 backend.
+            (Some(f), None) if has(ColorSpace::ScRgbLinear) => {
+                config.format = f;
+                ColorSpace::ScRgbLinear
+            }
             // Prefer a plain 8 bit format (conversion happens in `present`).
-            _ => caps
-                .formats
-                .iter()
-                .copied()
-                .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-                .unwrap_or(config.format),
+            (_, None) => {
+                let plain = caps.formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm));
+                config.format = plain.unwrap_or(config.format);
+                ColorSpace::Srgb
+            }
         };
+        // Named, so that wgpu never chooses scRGB by itself; a fallback format it could only
+        // show in another colour space keeps wgpu's own choice.
+        if caps.color_spaces(config.format).contains(wgpu_color_space(space).to_color_spaces().unwrap()) {
+            config.color_space = wgpu_color_space(space);
+        }
         if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
             config.usage |= wgpu::TextureUsages::COPY_DST;
         }
@@ -2366,7 +2414,7 @@ impl WgpuSwapchain {
         config.desired_maximum_frame_latency = desc.num_buffers.saturating_sub(1).max(1);
         surface.configure(&gpu.device, &config);
         let format = if wanted == Some(config.format) { desc.format } else { formats_of(config.format).next().unwrap_or(desc.format) };
-        Ok(Self { gpu, window, surface, format, config: Mutex::new(config), blit: Mutex::new(None) })
+        Ok(Self { gpu, window, surface, format, space, config: Mutex::new(config), blit: Mutex::new(None) })
     }
 
     fn blit(&self, format: wgpu::TextureFormat) -> Blit {
@@ -2425,8 +2473,31 @@ impl SwapchainImpl for WgpuSwapchain {
         self.format
     }
 
-    fn color_space(&self) -> crate::ColorSpace {
-        crate::ColorSpace::Srgb
+    fn color_space(&self) -> ColorSpace {
+        self.space
+    }
+
+    /// What wgpu knows of the display: nits on Windows, the headroom on macOS, nothing
+    /// elsewhere (`hdr` is then the swapchain's colour space, as on Vulkan). Browsers only say
+    /// that a display could show HDR, which is not what `hdr` means: the default there.
+    fn display_info(&self) -> DisplayInfo {
+        if cfg!(target_arch = "wasm32") {
+            return DisplayInfo::default();
+        }
+        let info = self.surface.display_hdr_info(&self.gpu.adapter);
+        let nits = info.luminance.unwrap_or_default();
+        DisplayInfo {
+            hdr: info.coarse.and_then(|c| c.high_dynamic_range).unwrap_or(self.space.is_hdr()),
+            max_luminance: nits.max_nits,
+            max_full_frame_luminance: nits.max_full_frame_nits,
+            min_luminance: nits.min_nits,
+            sdr_white: nits.sdr_white_nits,
+            edr_headroom: info.headroom.and_then(|h| h.current),
+        }
+    }
+
+    fn set_hdr_metadata(&self, _metadata: &HdrMetadata) -> Result<()> {
+        Err(Error::Unsupported("HDR metadata on the wgpu backend (wgpu sends none to the display)".into()))
     }
 
     fn size(&self) -> (u32, u32) {
