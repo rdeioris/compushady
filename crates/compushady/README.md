@@ -111,7 +111,11 @@ fn main() -> Result<()> {
 ## Uploading and reading back data
 
 Memory is either GPU-only (`HeapType::Default`, the default), CPU-writable (`HeapType::Upload`)
-or CPU-readable (`HeapType::Readback`). You move data between them with `copy_to`:
+or CPU-readable (`HeapType::Readback`). You move data between them with `copy_to`.
+
+`Resource::map` gives the address of an Upload or Readback buffer's own memory (a `Mapped`, which
+keeps the buffer alive): no copy in either direction, on every backend but wgpu. `upload` and
+`readback` copy:
 
 ```rust,no_run
 use compushady::*;

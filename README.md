@@ -275,6 +275,32 @@ readback_buffer = compushady.Buffer(256, compushady.HEAP_READBACK)
   * `readback(bytearray_or_memoryview, offset=0)`: fills an existing buffer
   * `readback2d(pitch, width, height, bytes_per_pixel)`
 * Every buffer exposes the `size` property, returning its size in bytes.
+* HEAP_UPLOAD and HEAP_READBACK buffers also expose their memory directly, with no copy:
+  * `map()`: a `memoryview` of the buffer's own memory. What you write to an upload buffer's
+    view is what the GPU reads; a readback buffer's view shows what finished work wrote (it is
+    read-only on Python 3.8+). The view keeps the buffer alive. Not for range views, and not on
+    the wgpu backend (`NotImplementedError`).
+  * `numpy(dtype="uint8", shape=None, offset=0)`: the same memory as a numpy array.
+* With numpy installed (it is optional), every HEAP_UPLOAD/HEAP_READBACK buffer has
+  `upload_numpy(array, offset=0)` and `readback_numpy(dtype="uint8", shape=None, offset=0)`
+  (a new array that owns its memory), and every texture has `to_numpy(mip=0, slice=0)` and
+  `from_numpy(array, mip=0, slice=0)`, which go through a temporary staging buffer and take
+  the dtype and channel count from the format (`compushady.formats.numpy_layout(format)`):
+
+```python
+import numpy
+from compushady import Buffer, Texture2D, HEAP_UPLOAD
+from compushady.formats import R8G8B8A8_UNORM
+
+staging = Buffer(1024, HEAP_UPLOAD)
+floats = staging.numpy("float32")        # 256 floats, no copy
+floats[:] = numpy.linspace(0, 1, 256)    # written straight into the buffer
+
+texture = Texture2D(64, 32, R8G8B8A8_UNORM)
+texture.from_numpy(numpy.zeros((32, 64, 4), dtype="uint8"))
+pixels = texture.to_numpy()              # shape (32, 64, 4), uint8, row padding removed
+```
+
 
 Buffers can also be `structured` or `formatted` (typed):
 

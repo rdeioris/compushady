@@ -249,6 +249,14 @@ def _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane):
     return l.row_pitch, l.blocks_wide, l.blocks_high, l.block_size
 
 
+def _numpy():
+    try:
+        import numpy
+    except ImportError:
+        raise ImportError("this method needs numpy (pip install numpy)")
+    return numpy
+
+
 def get_best_device():
     if "COMPUSHADY_DEVICE" in os.environ:
         return get_discovered_devices()[int(os.environ["COMPUSHADY_DEVICE"])]
@@ -377,6 +385,7 @@ class Resource(_Labelled):
         view.handle = self.handle.view(
             mip_start, mip_count, slice_start, slice_count, format or 0, plane, 0 if array is None else (1 if array else 2)
         )
+        view.format = format or getattr(self, "format", None)
         view._parent = self
         return view
 
@@ -388,6 +397,58 @@ class Resource(_Labelled):
         """Size, blocks and row pitch of one mip and plane of a texture in a buffer: the layout
         ``copy_to`` uses with that ``src_mip``/``src_plane``."""
         return SubresourceLayout(**self.handle.plane_layout(mip, plane))
+
+    def _numpy_shape(self, mip):
+        """(numpy module, dtype, depth slices, shape) of one mip of this texture."""
+        from .formats import numpy_layout
+
+        numpy = _numpy()
+        format = getattr(self, "format", None)
+        if not format:
+            raise ValueError("to_numpy/from_numpy need a texture")
+        dtype, channels = numpy_layout(format)
+        width = max(1, self.handle.width >> mip)
+        height = max(1, self.handle.height >> mip)
+        if isinstance(self, Texture3D):
+            depth = max(1, self.handle.depth >> mip)
+            return numpy, numpy.dtype(dtype), depth, (depth, height, width, channels)
+        if isinstance(self, Texture1D):
+            return numpy, numpy.dtype(dtype), 1, (width, channels)
+        return numpy, numpy.dtype(dtype), 1, (height, width, channels)
+
+    def to_numpy(self, mip=0, slice=0, plane=PLANE_ALL):
+        """The texels of one mip of one slice as a new numpy array, read through a temporary
+        readback buffer: shape (height, width, channels) for a Texture2D, (width, channels) for
+        a Texture1D, (depth, height, width, channels) for a Texture3D, row padding removed.
+        dtype and channels come from the format (``formats.numpy_layout``); channels are in
+        the format's order (B first for BGRA). To read every frame keep a readback buffer and
+        use ``Buffer.numpy()`` instead."""
+        numpy, dtype, depth, shape = self._numpy_shape(mip)
+        l = self.plane_layout(mip, plane)
+        # a 3D mip is copied whole: its depth slices follow each other, row after row
+        packed, rows = l.blocks_wide * l.block_size, l.blocks_high * depth
+        staging = Buffer(max(l.size, l.row_pitch * rows), HEAP_READBACK, device=self.device)
+        self.copy_to(staging, src_mip=mip, src_slice=slice, src_plane=plane)
+        raw = staging.readback_numpy()
+        if l.row_pitch != packed:
+            # rows at row_pitch, each `packed` bytes long (the last one may lack its padding)
+            raw = numpy.ascontiguousarray(numpy.lib.stride_tricks.as_strided(raw, shape=(rows, packed), strides=(l.row_pitch, 1)))
+        return raw.reshape(-1)[: rows * packed].view(dtype).reshape(shape)
+
+    def from_numpy(self, array, mip=0, slice=0, plane=PLANE_ALL):
+        """Write an array of ``to_numpy``'s shape and dtype into one mip of one slice, through a
+        temporary upload buffer. The channel axis may be left out for 1-channel formats."""
+        numpy, dtype, depth, shape = self._numpy_shape(mip)
+        array = numpy.asarray(array)
+        if array.dtype != dtype:
+            raise ValueError("the texture holds {0}, the array is {1}".format(dtype, array.dtype))
+        if array.shape != shape and not (shape[-1] == 1 and array.shape == shape[:-1]):
+            raise ValueError("mip {0} of the texture is {1}, the array is {2}".format(mip, shape, array.shape))
+        l = self.plane_layout(mip, plane)
+        rows = l.blocks_high * depth
+        staging = Buffer(max(l.size, l.row_pitch * rows), HEAP_UPLOAD, device=self.device)
+        staging.upload2d(numpy.ascontiguousarray(array), l.row_pitch, l.blocks_wide, rows, l.block_size)
+        staging.copy_to(self, dst_mip=mip, dst_slice=slice, dst_plane=plane)
 
     def bind_tiles(self, tiles):
         """Map (or unmap) many tiles in one queue operation and wait: ``tiles`` is a list of
@@ -503,6 +564,34 @@ class Buffer(Resource):
             raise ValueError("views cannot be mapped: map the buffer itself")
         return self.handle.map(self.handle.heap_type == HEAP_READBACK)
 
+    def numpy(self, dtype="uint8", shape=None, offset=0):
+        """A numpy array over the mapped memory (``map()``): no copy, and writes to the array
+        are writes to the buffer. ``shape`` None: one dimension, as many whole elements as fit
+        after ``offset``. Read-only for readback buffers."""
+        numpy = _numpy()
+        dtype = numpy.dtype(dtype)
+        view = self.map()
+        count = (view.nbytes - offset) // dtype.itemsize if shape is None else int(numpy.prod(shape))
+        array = numpy.frombuffer(view, dtype=dtype, count=count, offset=offset)
+        if self.handle.heap_type == HEAP_READBACK:
+            array.flags.writeable = False
+        return array if shape is None else array.reshape(shape)
+
+    def upload_numpy(self, array, offset=0):
+        """``upload`` of an array of any shape (copied first only when not contiguous)."""
+        self.upload(_numpy().ascontiguousarray(array), offset)
+
+    def readback_numpy(self, dtype="uint8", shape=None, offset=0):
+        """``readback`` into a new array that owns its memory (one copy). ``shape`` None: one
+        dimension, as many whole elements as fit after ``offset``."""
+        numpy = _numpy()
+        dtype = numpy.dtype(dtype)
+        count = (self.size - offset) // dtype.itemsize if shape is None else int(numpy.prod(shape))
+        out = numpy.empty(count, dtype=dtype)
+        if count:
+            self.readback(out, offset)
+        return out if shape is None else out.reshape(shape)
+
     def view(self, offset=0, size=0, stride=0, format=0):
         """A range view of the buffer: ``size`` bytes (0: to the end) at ``offset``, with its own
         ``stride`` (structured) or ``format`` (typed; 0: the buffer's), bound like a buffer as
@@ -536,6 +625,7 @@ class Texture1D(Resource):
         self.heap = heap
         if mips == 0:
             mips = width.bit_length()
+        self.format = format
         self.handle = self.device.create_texture1d(
             width, format, heap.handle if heap else None, heap_offset, slices, sparse, mips, mutable_format
         )
@@ -572,6 +662,7 @@ class Texture2D(Resource):
         self.heap = heap
         if mips == 0:
             mips = max(width, height).bit_length()
+        self.format = format
         self.handle = self.device.create_texture2d(
             width,
             height,
@@ -596,6 +687,7 @@ class Texture2D(Resource):
         self = cls.__new__(cls)
         self.device = device
         self.heap = None
+        self.format = format
         self.handle = device.adopt_texture(native, _native._TextureDesc(2, width, height, 1, slices, mips, format, 0, 1 if mutable_format else 0), owner)
         return self
 
@@ -634,6 +726,7 @@ class Texture3D(Resource):
         self.heap = heap
         if mips == 0:
             mips = max(width, height, depth).bit_length()
+        self.format = format
         self.handle = self.device.create_texture3d(
             width,
             height,

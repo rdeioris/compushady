@@ -195,3 +195,39 @@ def get_block_extent(format):
     if format in _blocks:
         return _blocks[format][1:]
     return (1, 1)
+
+
+def _numpy_layouts():
+    import re
+
+    out = {}
+    kinds = {"FLOAT": "float", "UNORM": "uint", "UNORM_SRGB": "uint", "UINT": "uint", "SNORM": "int", "SINT": "int", "SHAREDEXP": "uint"}
+    pattern = re.compile(r"^((?:[RGBAX]\d+)+)_(FLOAT|UNORM_SRGB|UNORM|UINT|SNORM|SINT|SHAREDEXP)$")
+    for name, value in list(globals().items()):
+        if not isinstance(value, int) or name.startswith("_"):
+            continue
+        match = pattern.match(name)
+        if not match:
+            continue
+        bits = [int(b) for b in re.findall(r"\d+", match.group(1))]
+        if len(set(bits)) == 1 and bits[0] in (8, 16, 32) and not (bits[0] == 8 and match.group(2) == "FLOAT"):
+            out[value] = (kinds[match.group(2)] + str(bits[0]), len(bits))
+        elif sum(bits) == 32:
+            out[value] = ("uint32", 1)  # packed: R10G10B10A2, R11G11B10, R9G9B9E5
+    for name, layout in (("D32_FLOAT", ("float32", 1)), ("D16_UNORM", ("uint16", 1))):
+        if name in globals():
+            out[globals()[name]] = layout
+    return out
+
+
+_numpy = _numpy_layouts()
+
+
+def numpy_layout(format):
+    """(dtype name, channels) of one texel of ``format`` as numpy sees it. Packed formats
+    (R10G10B10A2, R11G11B10_FLOAT, R9G9B9E5) are one uint32. ValueError for block-compressed,
+    planar and depth-stencil formats, which have no array form."""
+    try:
+        return _numpy[format]
+    except KeyError:
+        raise ValueError("format {0} has no numpy layout (use readback2d/upload2d)".format(format))
