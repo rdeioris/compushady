@@ -1,11 +1,14 @@
 //! Image and binary files from buffers and textures: PNG, JPEG, TIFF (any channel count), and
 //! the float formats OpenEXR and Radiance HDR.
 
+mod dds;
 mod exr;
 mod gpu;
 mod hdr;
 mod jpeg;
+mod ktx2;
 mod png;
+mod texture_file;
 mod tiff;
 
 use crate::{Error, Result};
@@ -13,7 +16,8 @@ use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
 
-pub use gpu::{image_layout, load_texture, save_binary, save_buffer_image, save_texture, texture_format};
+pub use texture_file::{decode_texture_file, encode_texture_file, load_texture_file, save_texture_file, TextureEncoding, TextureFile, TextureFileDesc};
+pub use gpu::{image_layout, load_texture, load_texture_from, save_binary, save_buffer_image, save_texture, save_texture_as, texture_format};
 
 /// The type of one channel of one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,8 +231,22 @@ pub(crate) fn save_with(path: &Path, data: &[u8], desc: &ImageDesc, enc: Option<
     std::fs::write(path, bytes).map_err(|e| super::io(path, e))
 }
 
+/// The first image of a DDS or KTX2: mip 0 of layer 0 (the first depth slice of a volume), for
+/// the formats `image_layout` knows; BGRA comes out as RGBA.
+fn first_image(file: &TextureFile) -> Result<(ImageDesc, Vec<u8>)> {
+    let d = file.desc();
+    let (channels, sample, swizzle) = image_layout(d.format).ok_or_else(|| Error::Value(format!("{} texels are not an image: use load_texture_file", d.format.name().unwrap_or("these"))))?;
+    let desc = ImageDesc::new(d.width, d.height, channels, sample);
+    let mut pixels = file.subresource(0, 0)[..desc.packed_pitch() as usize * d.height as usize].to_vec();
+    if swizzle {
+        pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    }
+    Ok((desc, pixels))
+}
+
 /// Decode a PNG, JPEG, TIFF, OpenEXR or Radiance HDR (recognised by its first bytes) into
-/// tightly packed rows.
+/// tightly packed rows. Of a DDS or KTX2 it decodes the first image (mip 0 of layer 0) when its
+/// format is an image's; `decode_texture_file` gives the whole texture.
 pub fn decode_image(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         png::decode(data)
@@ -240,8 +258,10 @@ pub fn decode_image(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
         exr::decode(data)
     } else if hdr::is_hdr(data) {
         hdr::decode(data)
+    } else if TextureEncoding::from_content(data).is_some() {
+        first_image(&decode_texture_file(data)?)
     } else {
-        Err(Error::Value("unknown image format (not PNG, JPEG, TIFF, EXR or HDR)".into()))
+        Err(Error::Value("unknown image format (not PNG, JPEG, TIFF, EXR, HDR, DDS or KTX2)".into()))
     }
 }
 

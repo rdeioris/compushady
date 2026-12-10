@@ -1,6 +1,6 @@
 //! Images to and from buffers and textures, through staging buffers.
 
-use super::{Encoding, ImageDesc, Sample, load_image, save_with};
+use super::{decode_image, decode_texture_file, save_texture_file, save_with, Encoding, ImageDesc, Sample, TextureEncoding, TextureFile, TextureFileDesc};
 use crate::{Buffer, BufferDesc, CopyRegion, Device, Error, Format, HeapType, Plane, Resource, Result, Texture, TextureDesc, TextureDimension};
 use std::path::Path;
 
@@ -86,14 +86,19 @@ fn buffer_bytes(buffer: &Buffer, offset: u64, size: u64) -> Result<Vec<u8>> {
     rb.readback(size, 0)
 }
 
-/// Save mip 0, slice 0 of a 2D texture as an image (see `image_layout` for the formats).
+/// Save mip 0, slice 0 of a 2D texture as an image (see `image_layout` for the formats), or,
+/// when `enc` is `None` and the extension is `.dds` or `.ktx2`, the whole texture (any
+/// dimension and format, every mip and slice) as `save_texture_as` does.
 ///
 /// Radiance HDR holds three channels and no texture format has three 16-bit floats, so saving a
 /// four-channel float texture as `.hdr` **drops its alpha**. Every other encoding refuses what
 /// it cannot hold.
 pub fn save_texture(path: impl AsRef<Path>, texture: &Texture, enc: Option<Encoding>) -> Result<()> {
     let path = path.as_ref();
-    let t = texture.info().texture.filter(|t| t.dimension == TextureDimension::D2).ok_or_else(|| Error::Value("save_texture takes a 2D texture".into()))?;
+    if let (None, Some(container)) = (enc, TextureEncoding::from_path(path)) {
+        return save_texture_as(path, texture, container, false);
+    }
+    let t = texture.info().texture.filter(|t| t.dimension == TextureDimension::D2).ok_or_else(|| Error::Value("save_texture takes a 2D texture (any texture goes in a .dds or .ktx2)".into()))?;
     let (mut channels, sample, swizzle) = image_layout(t.format).ok_or_else(|| Error::Value(format!("{} has no image form: use save_binary", format_name(t.format))))?;
     let enc = match enc {
         Some(e) => e,
@@ -154,9 +159,80 @@ fn opaque(sample: Sample) -> &'static [u8] {
     }
 }
 
-/// Load an image into a new 2D texture (mip 0). `format` `None` picks `texture_format`.
+/// Save every mip and slice of a texture of any dimension as DDS or KTX2, in the texture's own
+/// format (block-compressed ones included). `cube` marks the slices as cube faces: the texture
+/// must then be square with 6 slices per cube.
+pub fn save_texture_as(path: impl AsRef<Path>, texture: &Texture, enc: TextureEncoding, cube: bool) -> Result<()> {
+    let t = texture.info().texture.ok_or_else(|| Error::Value("save_texture_as takes a texture".into()))?;
+    let mut file = TextureFile::new(TextureFileDesc { dimension: t.dimension, format: t.format, width: t.width, height: t.height, depth: t.depth, layers: t.slices, mips: t.mips, cube })?;
+    let desc = *file.desc();
+    // the biggest mip sizes the one readback buffer
+    let first = texture.plane_layout(0, Plane::All)?;
+    let size = first.size.max(first.row_pitch as u64 * first.blocks_high as u64 * desc.depth as u64);
+    let rb = texture.device().create_buffer(BufferDesc { size, heap_type: HeapType::Readback, ..Default::default() })?;
+    for mip in 0..desc.mips {
+        let l = texture.plane_layout(mip, Plane::All)?;
+        // a 3D mip is copied whole: its depth slices follow each other, row after row
+        let rows = l.blocks_high * desc.mip_size(mip).2;
+        for layer in 0..desc.layers {
+            texture.copy_to(&rb, &CopyRegion { src_mip: mip, src_slice: layer, ..Default::default() })?;
+            let texels = rb.readback2d(l.row_pitch, l.blocks_wide, rows, l.block_size)?;
+            let dst = file.subresource_mut(mip, layer);
+            if texels.len() != dst.len() {
+                return Err(Error::Backend(format!("mip {mip} read back as {} bytes, {} expected", texels.len(), dst.len())));
+            }
+            dst.copy_from_slice(&texels);
+        }
+    }
+    save_texture_file(path, &file, Some(enc))
+}
+
+/// `format` with or without `_SRGB`, when both exist.
+fn srgb_twin(format: Format) -> Option<Format> {
+    let name = format.name()?;
+    let other = match name.strip_suffix("_SRGB") {
+        Some(linear) => linear.to_string(),
+        None => format!("{name}_SRGB"),
+    };
+    Format::ALL.iter().copied().find(|f| f.name() == Some(other.as_str()))
+}
+
+/// Upload a decoded DDS or KTX2 into a new texture of the file's dimension, size, mips and
+/// layers (cube faces are slices: 6 per cube). `format` `Some` must be the file's format or its
+/// sRGB / UNORM twin (to read a legacy DDS as sRGB). A format the device does not have is
+/// `create_texture`'s error.
+pub fn load_texture_from(device: &Device, file: &TextureFile, format: Option<Format>) -> Result<Texture> {
+    let d = file.desc();
+    let format = match format {
+        None => d.format,
+        Some(f) if f == d.format || srgb_twin(d.format) == Some(f) => f,
+        Some(f) => return Err(Error::Value(format!("the file holds {}, not {}", format_name(d.format), format_name(f)))),
+    };
+    let texture = device.create_texture(TextureDesc { dimension: d.dimension, width: d.width, height: d.height, depth: d.depth, format, mips: d.mips, slices: d.layers, sparse: false, mutable_format: false })?;
+    let first = texture.plane_layout(0, Plane::All)?;
+    let size = first.size.max(first.row_pitch as u64 * first.blocks_high as u64 * d.depth as u64);
+    let up = device.create_buffer(BufferDesc { size, heap_type: HeapType::Upload, ..Default::default() })?;
+    for mip in 0..d.mips {
+        let l = texture.plane_layout(mip, Plane::All)?;
+        let rows = l.blocks_high * d.mip_size(mip).2;
+        for layer in 0..d.layers {
+            up.upload2d(file.subresource(mip, layer), l.row_pitch, l.blocks_wide, rows, l.block_size)?;
+            up.copy_to(&texture, &CopyRegion { dst_mip: mip, dst_slice: layer, ..Default::default() })?;
+        }
+    }
+    Ok(texture)
+}
+
+/// Load a file into a new texture. An image (PNG, JPEG, TIFF, OpenEXR, Radiance HDR) becomes a
+/// 2D texture with one mip; `format` `None` picks `texture_format`. A DDS or KTX2 becomes the
+/// whole texture it holds, as `load_texture_from` builds it.
 pub fn load_texture(device: &Device, path: impl AsRef<Path>, format: Option<Format>) -> Result<Texture> {
-    let (desc, mut data) = load_image(path)?;
+    let path = path.as_ref();
+    let bytes = std::fs::read(path).map_err(|e| crate::utils::io(path, e))?;
+    if TextureEncoding::from_content(&bytes).is_some() {
+        return load_texture_from(device, &decode_texture_file(&bytes)?, format);
+    }
+    let (desc, mut data) = decode_image(&bytes)?;
     let format = match format {
         Some(f) => f,
         None => texture_format(desc.channels, desc.sample).ok_or_else(|| Error::Value(format!("no texture format holds {} channels of {:?} (use load_image)", desc.channels, desc.sample)))?,

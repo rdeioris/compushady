@@ -111,6 +111,84 @@ class UtilsTests(unittest.TestCase):
         with open(self.path("t.bin"), "rb") as f:
             self.assertEqual(f.read(), data)
 
+    def test_texture_files(self):
+        from compushady import Texture1D, Texture3D
+        from compushady.formats import BC1_UNORM, R8_UNORM, R8G8B8A8_UNORM_SRGB
+        from compushady.utils import TextureFile, load_texture_file
+
+        def fill(file):
+            for mip in range(file.mips):
+                for layer in range(file.layers):
+                    size = len(file.subresource(mip, layer))
+                    file.set_subresource(bytes((i * 7 + mip * 31 + layer * 101 + 1) % 256 for i in range(size)), mip, layer)
+            return file
+
+        def same(a, b):
+            self.assertEqual(
+                (a.dimension, a.format, a.width, a.height, a.depth, a.layers, a.mips, a.cube),
+                (b.dimension, b.format, b.width, b.height, b.depth, b.layers, b.mips, b.cube),
+            )
+            for mip in range(a.mips):
+                for layer in range(a.layers):
+                    self.assertEqual(a.subresource(mip, layer), b.subresource(mip, layer))
+
+        array = fill(TextureFile(20, 12, R8G8B8A8_UNORM, layers=3, mips=4))
+        self.assertEqual((array.dimension, array.mip_size(3), len(array.subresource(3, 2))), (2, (2, 1, 1), 8))
+        cube = fill(TextureFile(8, 8, R8G8B8A8_UNORM, layers=6, mips=2, cube=True))
+        volume = fill(TextureFile(6, 4, R8_UNORM, depth=5, mips=3))
+        line = fill(TextureFile(7, format=R32_FLOAT, dimension=1))
+        blocks = fill(TextureFile(12, 8, BC1_UNORM, mips=4))
+        self.assertEqual((volume.dimension, len(volume.subresource()), len(blocks.subresource())), (3, 120, 48))
+        for ext in ("dds", "ktx2"):
+            for name, file, cls in (("array", array, Texture2D), ("cube", cube, Texture2D), ("volume", volume, Texture3D), ("line", line, Texture1D)):
+                path = self.path("{0}.{1}".format(name, ext))
+                file.save(path)
+                same(load_texture_file(path), file)
+                with open(path, "rb") as f:
+                    same(TextureFile.decode(f.read()), file)
+                # through a texture and back
+                texture = load_texture(path)
+                self.assertIs(type(texture), cls)
+                self.assertEqual((texture.format, texture.width, texture.mips), (file.format, file.width, file.mips))
+                if cls is not Texture3D:
+                    self.assertEqual(texture.slices, file.layers)
+                out = self.path("out_{0}.{1}".format(name, ext))
+                save_texture(out, texture, cube=file.cube)
+                same(load_texture_file(out), file)
+                save_texture(self.path("named.bin"), file.to_texture(), encoding=ext, cube=file.cube)
+                same(load_texture_file(self.path("named.bin")), file)
+            # compressed blocks never touch the GPU here: not every device has BC
+            blocks.save(self.path("named.bin"), encoding=ext)
+            same(load_texture_file(self.path("named.bin")), blocks)
+        srgb = load_texture(self.path("array.dds"), format=R8G8B8A8_UNORM_SRGB)
+        self.assertEqual(srgb.format, R8G8B8A8_UNORM_SRGB)
+        # the first image of a texture file is an image too
+        desc, pixels = load_image_data(self.path("array.ktx2"))
+        self.assertEqual((desc.width, desc.height, desc.channels), (20, 12, 4))
+        self.assertEqual(pixels, array.subresource())
+        with self.assertRaises(ValueError):
+            load_texture(self.path("array.dds"), format=R8_UNORM)
+        with self.assertRaises(ValueError):
+            array.save(self.path("x.png"))
+        with self.assertRaises(ValueError):
+            array.save(self.path("x.dds"), encoding="png")
+        with self.assertRaises(ValueError):
+            array.set_subresource(bytes(7), 3, 0)
+        with self.assertRaises(ValueError):
+            array.subresource(4, 0)
+        with self.assertRaises(ValueError):
+            TextureFile(8, 4, R8G8B8A8_UNORM, layers=6, cube=True)
+        with self.assertRaises(ValueError):
+            save_texture(self.path("x.png"), load_texture(self.path("array.dds")), cube=True)
+        with self.assertRaises(OSError):
+            load_texture_file(self.path("missing.ktx2"))
+
+    def test_loaded_textures_know_their_format(self):
+        save_image(self.path("f.exr"), struct.pack("<16f", *range(16)), 2, 2, 4, sample="f32")
+        texture = load_texture(self.path("f.exr"))
+        self.assertIs(type(texture), Texture2D)
+        self.assertEqual((texture.format, texture.width, texture.height), (compushady.formats.R32G32B32A32_FLOAT, 2, 2))
+
     def test_buffer_image_and_refusal(self):
         buffer = Buffer(256, HEAP_UPLOAD)
         buffer.upload(bytes(range(256)))

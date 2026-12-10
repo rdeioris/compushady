@@ -45,7 +45,7 @@ import ctypes
 import os
 
 from compushady._native import _lib, _check, _create, _readable, _Handle, _vp, _u32, _u64, _usize
-from compushady._utils_native import HAS_UTILS_IMAGE, HAS_UTILS_WINDOW, _ImageDesc, _ImageEncoding, _WindowDesc, _InputState, _Event, _Touch
+from compushady._utils_native import HAS_UTILS_IMAGE, HAS_UTILS_WINDOW, _ImageDesc, _ImageEncoding, _TextureFileDesc, _WindowDesc, _InputState, _Event, _Touch
 
 _SAMPLES = {"u8": 0, "u16": 1, "u32": 2, "f16": 3, "f32": 4}
 _SAMPLE_NAMES = dict((v, k) for k, v in _SAMPLES.items())
@@ -121,10 +121,19 @@ def save_image(path, data, width, height, channels, sample="u8", row_pitch=0, en
     _check(_lib.compushady_utils_save_image(_path(path), ptr, length, ctypes.byref(desc), _encoding(path, encoding, quality, compression)))
 
 
-def save_texture(path, texture, encoding=None, quality=90, compression="deflate"):
-    """Save mip 0, slice 0 of a Texture2D (BGRA textures are written as RGBA). Saving a
-    four-channel float texture as Radiance HDR (.hdr) drops its alpha: the format has none."""
+def save_texture(path, texture, encoding=None, quality=90, compression="deflate", cube=False):
+    """Save mip 0, slice 0 of a Texture2D as an image (BGRA textures are written as RGBA), or,
+    as DDS or KTX2 (``.dds``/``.ktx2``, or ``encoding`` "dds"/"ktx2"), every mip and slice of
+    a texture of any dimension in its own format, block-compressed ones included; ``cube``
+    then marks the slices as cube faces (6 per cube, square). Saving a four-channel float
+    texture as Radiance HDR (.hdr) drops its alpha: the format has none."""
     _need_image()
+    container = _texture_encoding(path, encoding)
+    if container:
+        _check(_lib.compushady_utils_save_texture_as(_path(path), texture.handle, container, 1 if cube else 0))
+        return
+    if cube:
+        raise ValueError("cube needs a DDS or KTX2 file")
     _check(_lib.compushady_utils_save_texture(_path(path), texture.handle, _encoding(path, encoding, quality, compression)))
 
 
@@ -156,19 +165,129 @@ def load_image_data(path):
     return ImageDesc(desc.width, desc.height, desc.channels, _SAMPLE_NAMES[desc.sample], 0), pixels
 
 
-def load_texture(path, format=None, device=None):
-    """A new Texture2D holding the image (3 channels get an opaque alpha)."""
-    _need_image()
-    from compushady import Texture2D, get_current_device
-    from compushady._native import Resource as _Resource
+def _texture(device, handle):
+    """The Texture1D/2D/3D that owns a native texture handle."""
+    import compushady
+    from compushady._native import Resource as _Resource, _TextureDesc
 
-    device = device if device else get_current_device()
-    handle = _create(_lib.compushady_utils_load_texture, device, _path(path), format or 0)
-    texture = Texture2D.__new__(Texture2D)
+    resource = _Resource(handle)
+    desc = _TextureDesc()
+    _check(_lib.compushady_resource_texture_desc(resource, ctypes.byref(desc)))
+    cls = {1: compushady.Texture1D, 2: compushady.Texture2D, 3: compushady.Texture3D}[desc.dimension]
+    texture = cls.__new__(cls)
     texture.device = device
     texture.heap = None
-    texture.handle = _Resource(handle)
+    texture.format = desc.format
+    texture.handle = resource
     return texture
+
+
+def load_texture(path, format=None, device=None):
+    """A new texture from a file. An image (PNG, JPEG, TIFF, OpenEXR, Radiance HDR) gives a
+    Texture2D with one mip (3 channels get an opaque alpha). A DDS or KTX2 gives the whole
+    texture it holds: a Texture1D, Texture2D or Texture3D with its mips and slices (the faces
+    of a cubemap are slices, 6 per cube); ``format`` may then only be the file's format or its
+    sRGB / UNORM twin."""
+    _need_image()
+    from compushady import get_current_device
+
+    device = device if device else get_current_device()
+    return _texture(device, _create(_lib.compushady_utils_load_texture, device, _path(path), format or 0))
+
+
+_TEXTURE_ENCODINGS = {"dds": 1, "ktx2": 2}
+
+
+def _texture_encoding(path, encoding):
+    """1 (DDS), 2 (KTX2) or 0: from ``encoding``, else from the extension."""
+    if encoding is None:
+        encoding = os.path.splitext(str(path))[1][1:]
+    return _TEXTURE_ENCODINGS.get(str(encoding).lower(), 0)
+
+
+class _TextureFileHandle(_Handle):
+    _free = _lib.compushady_utils_texture_file_free if HAS_UTILS_IMAGE else None
+
+
+class TextureFile(object):
+    """What a DDS or KTX2 file holds: every mip, array layer and cube face of a texture, in
+    the texture's own format. ``load_texture_file(path)`` reads one, ``TextureFile.decode``
+    takes the bytes of one, and the constructor makes one of zeroes to fill with
+    ``set_subresource``.
+
+    ``dimension`` is 1, 2 or 3 (from ``height`` and ``depth`` when not given); ``layers``
+    counts array layers, 6 per cube when ``cube`` (the faces +X, -X, +Y, -Y, +Z, -Z)."""
+
+    def __init__(self, width, height=1, format=0, depth=1, layers=1, mips=1, cube=False, dimension=None):
+        _need_image()
+        if dimension is None:
+            dimension = 3 if depth > 1 else 2
+        desc = _TextureFileDesc(dimension, format, width, height, depth, layers, mips, 1 if cube else 0)
+        self._adopt(_create(_lib.compushady_utils_texture_file_new, ctypes.byref(desc)))
+
+    def _adopt(self, handle):
+        self._handle = _TextureFileHandle(handle)
+        desc = _TextureFileDesc()
+        _check(_lib.compushady_utils_texture_file_desc(self._handle, ctypes.byref(desc)))
+        self.dimension = desc.dimension
+        self.format = desc.format
+        self.width = desc.width
+        self.height = desc.height
+        self.depth = desc.depth
+        self.layers = desc.layers
+        self.mips = desc.mips
+        self.cube = bool(desc.cube)
+        return self
+
+    @classmethod
+    def decode(cls, data):
+        """The TextureFile in the bytes of a DDS or KTX2."""
+        _need_image()
+        ptr, length, keep = _readable(data)
+        return cls.__new__(cls)._adopt(_create(_lib.compushady_utils_texture_file_decode, ptr, length))
+
+    def mip_size(self, mip):
+        """(width, height, depth) of a mip."""
+        return tuple(max(1, v >> mip) for v in (self.width, self.height, self.depth))
+
+    def _span(self, mip, layer):
+        data = _vp()
+        size = _usize()
+        _check(_lib.compushady_utils_texture_file_subresource(self._handle, mip, layer, ctypes.byref(data), ctypes.byref(size)))
+        return (ctypes.c_char * size.value).from_address(data.value)
+
+    def subresource(self, mip=0, layer=0):
+        """The bytes of one layer of one mip: rows (block rows for compressed formats) tightly
+        packed, every depth slice of a 3D mip one after the other."""
+        return self._span(mip, layer).raw
+
+    def set_subresource(self, data, mip=0, layer=0):
+        """Replace one layer of one mip with ``data`` (any bytes-like object of its size)."""
+        span = self._span(mip, layer)
+        ptr, length, keep = _readable(data)
+        if length != len(span):
+            raise ValueError("mip {0} of a layer is {1} bytes, not {2}".format(mip, len(span), length))
+        ctypes.memmove(span, ptr, length)
+
+    def save(self, path, encoding=None):
+        """Write the file: ``encoding`` "dds" or "ktx2", or None for the extension's."""
+        if encoding is not None and str(encoding).lower() not in _TEXTURE_ENCODINGS:
+            raise ValueError("encoding must be dds or ktx2, not {0!r}".format(encoding))
+        _check(_lib.compushady_utils_texture_file_save(self._handle, _path(path), _TEXTURE_ENCODINGS[encoding.lower()] if encoding else 0))
+
+    def to_texture(self, format=None, device=None):
+        """A new Texture1D, Texture2D or Texture3D with every mip and layer of the file (cube
+        faces are slices); ``format`` may be the file's format or its sRGB / UNORM twin."""
+        from compushady import get_current_device
+
+        device = device if device else get_current_device()
+        return _texture(device, _create(_lib.compushady_utils_load_texture_from, device, self._handle, format or 0))
+
+
+def load_texture_file(path):
+    """The TextureFile of a DDS or KTX2 file (recognised by its content)."""
+    _need_image()
+    return TextureFile.__new__(TextureFile)._adopt(_create(_lib.compushady_utils_texture_file_load, _path(path)))
 
 
 class _Mp4Handle(_Handle):

@@ -1,7 +1,7 @@
 //! compushady::utils over the C ABI: image files, MP4 muxing, windows and input.
 
 use super::*;
-use cs::utils::image::{self as img, Encoding, ExrCompression, ImageDesc, Sample, TiffCompression};
+use cs::utils::image::{self as img, Encoding, ExrCompression, ImageDesc, Sample, TextureEncoding, TextureFile, TextureFileDesc, TiffCompression};
 use cs::utils::video::Mp4Writer;
 
 #[repr(C)]
@@ -114,13 +114,172 @@ pub unsafe extern "C" fn compushady_utils_load_image(path: *const c_char, desc_o
     })
 }
 
-/// Load an image into a new 2D texture; `format` 0 picks it from the image.
+/// Load an image into a new 2D texture (`format` 0 picks it from the image), or a DDS or KTX2
+/// into the whole texture it holds (`compushady_resource_texture_desc` says what was made).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_utils_load_texture(device: *const CompushadyDevice, path: *const c_char, format: u32, texture: *mut *mut CompushadyResource) -> i32 {
     guard(|| {
         let (d, path) = unsafe { (obj(device)?, str_arg(path)?) };
         let t = img::load_texture(&d.0, path, (format != 0).then_some(cs::Format(format))).check()?;
         unsafe { out(texture, CompushadyResource(t)) }
+    })
+}
+
+/// What a DDS or KTX2 file holds. `dimension` is 1, 2 or 3; `layers` counts array layers (6 per
+/// cube when `cube` is not 0: the faces +X, -X, +Y, -Y, +Z, -Z).
+#[repr(C)]
+pub struct CompushadyTextureFileDesc {
+    pub dimension: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub layers: u32,
+    pub mips: u32,
+    pub cube: u32,
+}
+
+/// A decoded DDS or KTX2: free it with `compushady_utils_texture_file_free`.
+pub struct CompushadyTextureFile(TextureFile);
+
+/// 0 from the file extension, 1 DDS, 2 KTX2.
+fn texture_encoding(kind: u32) -> Result<Option<TextureEncoding>, i32> {
+    match kind {
+        0 => Ok(None),
+        1 => Ok(Some(TextureEncoding::Dds)),
+        2 => Ok(Some(TextureEncoding::Ktx2)),
+        k => Err(value_error(format!("unknown texture file encoding {k}"))),
+    }
+}
+
+/// Read a DDS or KTX2 file (recognised by its content).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_load(path: *const c_char, file: *mut *mut CompushadyTextureFile) -> i32 {
+    guard(|| {
+        let path = unsafe { str_arg(path)? };
+        if file.is_null() {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
+        unsafe { out(file, CompushadyTextureFile(img::load_texture_file(path).check()?)) }
+    })
+}
+
+/// Decode a DDS or KTX2 held in memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_decode(data: *const u8, size: usize, file: *mut *mut CompushadyTextureFile) -> i32 {
+    guard(|| {
+        if file.is_null() {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
+        unsafe { out(file, CompushadyTextureFile(img::decode_texture_file(bytes_arg(data, size)).check()?)) }
+    })
+}
+
+/// A texture file of zeroes, to fill through `compushady_utils_texture_file_subresource`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_new(desc: *const CompushadyTextureFileDesc, file: *mut *mut CompushadyTextureFile) -> i32 {
+    guard(|| {
+        let d = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL texture file description".into()))?;
+        let dimension = match d.dimension {
+            1 => cs::TextureDimension::D1,
+            2 => cs::TextureDimension::D2,
+            3 => cs::TextureDimension::D3,
+            v => return Err(value_error(format!("invalid texture dimension {v}"))),
+        };
+        let desc = TextureFileDesc { dimension, format: cs::Format(d.format), width: d.width, height: d.height, depth: d.depth, layers: d.layers, mips: d.mips, cube: d.cube != 0 };
+        if file.is_null() {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
+        unsafe { out(file, CompushadyTextureFile(TextureFile::new(desc).check()?)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_desc(file: *const CompushadyTextureFile, desc: *mut CompushadyTextureFileDesc) -> i32 {
+    guard(|| {
+        let f = unsafe { obj(file)? };
+        let desc = unsafe { desc.as_mut() }.ok_or_else(|| value_error("NULL texture file description".into()))?;
+        let d = f.0.desc();
+        *desc = CompushadyTextureFileDesc {
+            dimension: match d.dimension {
+                cs::TextureDimension::D1 => 1,
+                cs::TextureDimension::D2 => 2,
+                cs::TextureDimension::D3 => 3,
+            },
+            format: d.format.0,
+            width: d.width,
+            height: d.height,
+            depth: d.depth,
+            layers: d.layers,
+            mips: d.mips,
+            cube: d.cube as u32,
+        };
+        Ok(())
+    })
+}
+
+/// One layer of one mip: rows (block rows for compressed formats) tightly packed, every depth
+/// slice of a 3D mip one after the other. The pointer is into the file, valid until it is
+/// freed, and may be written through.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_subresource(file: *mut CompushadyTextureFile, mip: u32, layer: u32, data: *mut *mut u8, size: *mut usize) -> i32 {
+    guard(|| {
+        let f = unsafe { obj_mut(file)? };
+        if data.is_null() || size.is_null() {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
+        let d = *f.0.desc();
+        if mip >= d.mips || layer >= d.layers {
+            return Err(value_error(format!("mip {mip}, layer {layer}: the file has {} mips and {} layers", d.mips, d.layers)));
+        }
+        let texels = f.0.subresource_mut(mip, layer);
+        unsafe {
+            *data = texels.as_mut_ptr();
+            *size = texels.len();
+        }
+        Ok(())
+    })
+}
+
+/// Write the file; `encoding` 0 picks DDS or KTX2 from the extension, 1 is DDS, 2 KTX2.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_save(file: *const CompushadyTextureFile, path: *const c_char, encoding_: u32) -> i32 {
+    guard(|| {
+        let (f, path) = unsafe { (obj(file)?, str_arg(path)?) };
+        img::save_texture_file(path, &f.0, texture_encoding(encoding_)?).check()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_texture_file_free(file: *mut CompushadyTextureFile) {
+    unsafe { free(file) }
+}
+
+/// A new texture holding every mip and layer of `file`; `format` 0 is the file's, else it or
+/// its sRGB / UNORM twin.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_load_texture_from(device: *const CompushadyDevice, file: *const CompushadyTextureFile, format: u32, texture: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let (d, f) = unsafe { (obj(device)?, obj(file)?) };
+        if texture.is_null() {
+            return Err(value_error("unexpected NULL output pointer".into()));
+        }
+        let t = img::load_texture_from(&d.0, &f.0, (format != 0).then_some(cs::Format(format))).check()?;
+        unsafe { out(texture, CompushadyResource(t)) }
+    })
+}
+
+/// Save every mip and slice of a texture as DDS (`encoding` 1) or KTX2 (2), or by the
+/// extension (0); `cube` not 0 marks the slices as cube faces.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_utils_save_texture_as(path: *const c_char, texture: *const CompushadyResource, encoding_: u32, cube: u32) -> i32 {
+    guard(|| {
+        let (path, t) = unsafe { (str_arg(path)?, obj(texture)?) };
+        let enc = match texture_encoding(encoding_)? {
+            Some(e) => e,
+            None => TextureEncoding::from_path(std::path::Path::new(path)).ok_or_else(|| value_error(format!("{path}: unknown texture file extension (use .dds or .ktx2)")))?,
+        };
+        img::save_texture_as(path, &t.0, enc, cube != 0).check()
     })
 }
 
@@ -519,6 +678,50 @@ mod tests {
         let bad = CompushadyImageEncoding { kind: 9, quality: 0, compression: 0 };
         let desc = CompushadyImageDesc { width: 1, height: 1, channels: 1, sample: 0, row_pitch: 0 };
         assert_eq!(unsafe { compushady_utils_save_image(tmp("x.png").as_ptr(), [0u8].as_ptr(), 1, &desc, &bad) }, COMPUSHADY_ERROR_VALUE);
+    }
+
+    #[test]
+    fn texture_files() {
+        let desc = CompushadyTextureFileDesc { dimension: 2, format: cs::Format::BC1_UNORM.0, width: 8, height: 8, depth: 1, layers: 6, mips: 2, cube: 1 };
+        let mut file = ptr::null_mut();
+        assert_eq!(unsafe { compushady_utils_texture_file_new(&desc, &mut file) }, COMPUSHADY_OK);
+        let (mut p, mut n) = (ptr::null_mut(), 0usize);
+        assert_eq!(unsafe { compushady_utils_texture_file_subresource(file, 1, 5, &mut p, &mut n) }, COMPUSHADY_OK);
+        assert_eq!(n, 8);
+        unsafe { slice::from_raw_parts_mut(p, n) }.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(unsafe { compushady_utils_texture_file_subresource(file, 2, 0, &mut p, &mut n) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_texture_file_subresource(file, 0, 6, &mut p, &mut n) }, COMPUSHADY_ERROR_VALUE);
+        for (name, encoding) in [("a.dds", 0), ("a.ktx2", 0), ("b.bin", 1), ("c.bin", 2)] {
+            let path = tmp(name);
+            assert_eq!(unsafe { compushady_utils_texture_file_save(file, path.as_ptr(), encoding) }, COMPUSHADY_OK);
+            let mut back = ptr::null_mut();
+            assert_eq!(unsafe { compushady_utils_texture_file_load(path.as_ptr(), &mut back) }, COMPUSHADY_OK);
+            let mut d = CompushadyTextureFileDesc { dimension: 0, format: 0, width: 0, height: 0, depth: 0, layers: 0, mips: 0, cube: 0 };
+            assert_eq!(unsafe { compushady_utils_texture_file_desc(back, &mut d) }, COMPUSHADY_OK);
+            assert_eq!((d.dimension, d.format, d.width, d.height, d.depth, d.layers, d.mips, d.cube), (2, desc.format, 8, 8, 1, 6, 2, 1));
+            assert_eq!(unsafe { compushady_utils_texture_file_subresource(back, 1, 5, &mut p, &mut n) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { slice::from_raw_parts(p, n) }, [1, 2, 3, 4, 5, 6, 7, 8]);
+            unsafe { compushady_utils_texture_file_free(back) };
+            let bytes = std::fs::read(path.to_str().unwrap()).unwrap();
+            let mut decoded = ptr::null_mut();
+            assert_eq!(unsafe { compushady_utils_texture_file_decode(bytes.as_ptr(), bytes.len(), &mut decoded) }, COMPUSHADY_OK);
+            unsafe { compushady_utils_texture_file_free(decoded) };
+            assert_eq!(unsafe { compushady_utils_texture_file_decode(bytes.as_ptr(), 20, &mut decoded) }, COMPUSHADY_ERROR_VALUE);
+            std::fs::remove_file(path.to_str().unwrap()).unwrap();
+        }
+        assert_eq!(unsafe { compushady_utils_texture_file_save(file, tmp("x.png").as_ptr(), 0) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_texture_file_save(file, tmp("x.dds").as_ptr(), 3) }, COMPUSHADY_ERROR_VALUE);
+        unsafe { compushady_utils_texture_file_free(file) };
+        let bad = CompushadyTextureFileDesc { layers: 5, ..desc };
+        let mut none = ptr::null_mut();
+        assert_eq!(unsafe { compushady_utils_texture_file_new(&bad, &mut none) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_texture_file_new(&CompushadyTextureFileDesc { dimension: 4, ..desc }, &mut none) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_texture_file_load(tmp("missing.dds").as_ptr(), &mut none) }, COMPUSHADY_ERROR_IO);
+        assert_eq!(unsafe { compushady_utils_texture_file_load(ptr::null(), &mut none) }, COMPUSHADY_ERROR_VALUE);
+        assert!(none.is_null());
+        unsafe { compushady_utils_texture_file_free(ptr::null_mut()) };
+        assert_eq!(unsafe { compushady_utils_load_texture_from(ptr::null(), ptr::null(), 0, &mut ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_save_texture_as(tmp("x.dds").as_ptr(), ptr::null(), 0, 0) }, COMPUSHADY_ERROR_VALUE);
     }
 
     #[test]

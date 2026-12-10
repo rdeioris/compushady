@@ -519,6 +519,7 @@ _sig(
 )
 _sig("compushady_resource_free", [_vp], None)
 _sig("compushady_resource_info", [_vp, ctypes.POINTER(_ResourceInfo)])
+_sig("compushady_resource_texture_desc", [_vp, ctypes.POINTER(_TextureDesc)])
 _sig("compushady_resource_upload", [_vp, _vp, _usize, _u64])
 _sig("compushady_resource_upload2d", [_vp, _vp, _usize, _u32, _u32, _u32, _u32])
 _sig("compushady_resource_upload_chunked", [_vp, _vp, _usize, _u32, _vp, _usize])

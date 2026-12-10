@@ -1474,6 +1474,50 @@ writes the raw bytes of a buffer, or of mip 0 / slice 0 of a texture.
 | OpenEXR | 1 to 4 (read: any number) | F16, F32, U32 | scanline files, uncompressed or RLE, ZIPS, ZIP (default). 1 and 2 channels are `Y` and `Y, A`. Read: `R, G, B` (or `Y`) and `A` come first, other channels after them in the file's order; all channels of one type. Not read: tiled, multi-part and deep files, PIZ, PXR24, B44 and DWA compression |
 | Radiance HDR | 3 | F32, F16 (read: F32) | RGBE: 8-bit mantissas and a shared exponent, so values are approximate and negative ones become 0. `save_texture` drops the alpha of four-channel float textures. Read: run-length coded and flat files, any orientation; not XYZE |
 
+### Texture files
+
+DDS and KTX2 files hold a whole texture in its own format: every mip, array layer and cube
+face, block-compressed formats (BC, ETC2, EAC, ASTC) included. Nothing is transcoded: the bytes
+in the file are the bytes of the texture.
+
+```rust,no_run
+# #[cfg(feature = "utils-image")]
+# fn run() -> compushady::Result<()> {
+use compushady::utils::image::{load_texture, load_texture_file, load_texture_from, save_texture, save_texture_as, TextureEncoding};
+use compushady::*;
+
+let device = Device::best(BackendKind::platform_default())?;
+// The whole texture: a 1D, 2D or 3D texture with the file's mips and slices.
+let texture = load_texture(&device, "albedo.dds", None)?;
+// And back: the extension picks the container.
+save_texture("albedo.ktx2", &texture, None)?;
+
+// Without a device: the description and the bytes of each mip of each layer.
+let file = load_texture_file("sky.ktx2")?;
+let desc = *file.desc();
+let face = file.subresource(0, 3); // mip 0 of -Y when desc.cube
+// A cubemap is a 2D texture with 6 slices per cube; saving one says so.
+let sky = load_texture_from(&device, &file, None)?;
+save_texture_as("sky.dds", &sky, TextureEncoding::Dds, desc.cube)?;
+# let _ = face;
+# Ok(())
+# }
+# fn main() {}
+```
+
+`TextureFile::new` makes an empty one to fill with `subresource_mut` and write with
+`save_texture_file`. `load_texture` takes a format only to pick the sRGB or UNORM twin of the
+file's (old DDS files do not say which they are). A format the device lacks (BC on a phone, ASTC
+on a desktop) is `create_texture`'s error. `load_image` and `decode_image` read the first image
+(mip 0 of layer 0) of a file whose format is an image's.
+
+| Container | Written | Read |
+|---|---|---|
+| DDS | with the DX10 header; not ETC2, EAC or ASTC (no DXGI numbers for them) | DX10 headers (typeless formats as their UNORM or float member), and the legacy `DXT1`-`DXT5`, `ATI1`/`ATI2`, `BC4U`/`BC4S`/`BC5U`/`BC5S` and D3DFORMAT float codes, 8/16/32-bit masked formats (BGRA, BGRX, RGBA, luminance); not 24-bit RGB, palettes, YUV or partial cubemaps |
+| KTX2 | every storable format, no supercompression, with its data format descriptor | no supercompression, Zstandard or zlib; not BasisLZ / UASTC (Basis Universal), nor an orientation other than the default |
+
+Depth-stencil and planar (NV12) formats are not stored in either.
+
 ### MP4
 
 `Mp4Writer` muxes the H.264 access units of a `VideoEncoder` (a device with video encode
@@ -1515,7 +1559,7 @@ are `COMPUSHADY_ERROR_IO` (14) in C and `OSError` in Python, with the path and t
 | `spirv-cross` | ✅ | SPIR-V to MSL for Metal (built from source, needs a C++ compiler) |
 | `dxc-download` | ✅ | downloads DXC at build time (skipped offline, on docs.rs, or with `COMPUSHADY_DXC_DOWNLOAD=0`) |
 | `utils-window` | | `compushady::utils::window`: windows and input (winit; objc2 on macOS) |
-| `utils-image` | | `compushady::utils::image`: PNG, JPEG and TIFF files (png, jpeg-encoder, zune-jpeg, flate2, weezl) |
+| `utils-image` | | `compushady::utils::image`: PNG, JPEG, TIFF, OpenEXR and Radiance HDR images, DDS and KTX2 textures (png, jpeg-encoder, zune-jpeg, flate2, weezl, ruzstd) |
 | `utils-video` | | `compushady::utils::video`: MP4 muxing (no dependencies) |
 | `utils` | | all three |
 

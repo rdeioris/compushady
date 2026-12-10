@@ -64,6 +64,10 @@ class _Touch(ctypes.Structure):
 
 assert ctypes.sizeof(_Event) == 32 and ctypes.sizeof(_InputState) == 144
 
+class _TextureFileDesc(ctypes.Structure):
+    _fields_ = [(name, _u32) for name in ("dimension", "format", "width", "height", "depth", "layers", "mips", "cube")]
+
+
 _IMG = ctypes.POINTER(_ImageDesc)
 _ENC = ctypes.POINTER(_ImageEncoding)
 
@@ -77,6 +81,15 @@ if HAS_UTILS_IMAGE:
     _sig("compushady_utils_save_binary", [_cstr, _vp])
     _sig("compushady_utils_load_image", [_cstr, _IMG, ctypes.POINTER(_vp), ctypes.POINTER(_usize)])
     _sig("compushady_utils_load_texture", [_vp, _cstr, _u32, _out])
+    _sig("compushady_utils_load_texture_from", [_vp, _vp, _u32, _out])
+    _sig("compushady_utils_save_texture_as", [_cstr, _vp, _u32, _u32])
+    _sig("compushady_utils_texture_file_load", [_cstr, _out])
+    _sig("compushady_utils_texture_file_decode", [_vp, _usize, _out])
+    _sig("compushady_utils_texture_file_new", [ctypes.POINTER(_TextureFileDesc), _out])
+    _sig("compushady_utils_texture_file_desc", [_vp, ctypes.POINTER(_TextureFileDesc)])
+    _sig("compushady_utils_texture_file_subresource", [_vp, _u32, _u32, ctypes.POINTER(_vp), ctypes.POINTER(_usize)])
+    _sig("compushady_utils_texture_file_save", [_vp, _cstr, _u32])
+    _sig("compushady_utils_texture_file_free", [_vp], None)
     _sig("compushady_utils_mp4_create", [_cstr, _u32, _u32, _u32, _out])
     _sig("compushady_utils_mp4_write_frame", [_vp, _vp, _usize])
     _sig("compushady_utils_mp4_frames", [_vp, ctypes.POINTER(_u64)])

@@ -817,6 +817,33 @@ pub struct CompushadyResourceInfo {
     pub mips: u32,
 }
 
+/// The description of a texture (as `compushady_device_create_texture2` takes it): its
+/// dimension, format, size, slices and mips. A buffer is a value error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_texture_desc(resource: *const CompushadyResource, desc: *mut CompushadyTextureDesc) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let desc = unsafe { desc.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL texture description".into()))?;
+        let t = r.0.info().texture.ok_or_else(|| value_error("the resource is a buffer".into()))?;
+        *desc = CompushadyTextureDesc {
+            dimension: match t.dimension {
+                cs::TextureDimension::D1 => 1,
+                cs::TextureDimension::D2 => 2,
+                cs::TextureDimension::D3 => 3,
+            },
+            width: t.width,
+            height: t.height,
+            depth: t.depth,
+            slices: t.slices,
+            mips: t.mips,
+            format: t.format.0,
+            sparse: t.sparse as u32,
+            mutable_format: t.mutable_format as u32,
+        };
+        Ok(())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_resource_info(resource: *const CompushadyResource, info: *mut CompushadyResourceInfo) -> i32 {
     guard(|| {

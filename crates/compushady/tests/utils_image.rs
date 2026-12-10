@@ -288,3 +288,134 @@ fn float_textures_save_as_exr_and_hdr() {
         }
     }
 }
+
+fn filled(desc: TextureFileDesc) -> TextureFile {
+    let mut file = TextureFile::new(desc).unwrap();
+    for mip in 0..desc.mips {
+        for layer in 0..desc.layers {
+            for (i, b) in file.subresource_mut(mip, layer).iter_mut().enumerate() {
+                *b = (i * 7 + mip as usize * 31 + layer as usize * 101 + 1) as u8;
+            }
+        }
+    }
+    file
+}
+
+/// Files written by Pillow from an 8x4 image whose (x, y) is
+/// (x*30+y, x+y*60, x*y*9, 255-x*20), each modulo 256.
+#[test]
+fn dds_files_from_another_writer() {
+    let fixture = |name: &str| std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images").join(name)).unwrap();
+    let pixel = |x: u32, y: u32| [(x * 30 + y) as u8, (x + y * 60) as u8, (x * y * 9) as u8, (255 - x * 20) as u8];
+    // legacy masks: B, G, R, A in memory
+    let file = decode_texture_file(&fixture("pil_rgba.dds")).unwrap();
+    assert_eq!(*file.desc(), TextureFileDesc::d2(8, 4, Format::B8G8R8A8_UNORM));
+    for (i, p) in file.subresource(0, 0).chunks_exact(4).enumerate() {
+        let [r, g, b, a] = pixel(i as u32 % 8, i as u32 / 8);
+        assert_eq!(p, [b, g, r, a], "pixel {i}");
+    }
+    // and as an image it is RGBA again
+    let (desc, pixels) = decode_image(&fixture("pil_rgba.dds")).unwrap();
+    assert_eq!((desc.width, desc.height, desc.channels), (8, 4, 4));
+    assert_eq!(pixels[4..8], pixel(1, 0));
+    let file = decode_texture_file(&fixture("pil_l.dds")).unwrap();
+    assert_eq!(*file.desc(), TextureFileDesc::d2(8, 4, Format::R8_UNORM));
+    assert_eq!(file.subresource(0, 0)[..4], [0, 10, 19, 29]);
+    // block-compressed: the blocks are the file's, two 4x4 blocks
+    for (name, format, block) in [("pil_dxt1.dds", Format::BC1_UNORM, 8), ("pil_dxt5.dds", Format::BC3_UNORM, 16), ("pil_bc3_dx10.dds", Format::BC3_UNORM, 16)] {
+        let bytes = fixture(name);
+        let file = decode_texture_file(&bytes).unwrap();
+        assert_eq!(*file.desc(), TextureFileDesc::d2(8, 4, format), "{name}");
+        assert_eq!(file.subresource(0, 0), &bytes[bytes.len() - 2 * block..], "{name}");
+        for cut in [bytes.len() / 4, bytes.len() / 2, bytes.len() - 1] {
+            assert!(matches!(decode_texture_file(&bytes[..cut]), Err(Error::Value(_))), "{name} cut at {cut}");
+        }
+    }
+    assert!(matches!(decode_texture_file(&fixture("pil_rgb24.dds")), Err(Error::Value(m)) if m.contains("24-bit")));
+}
+
+#[test]
+fn first_image_of_a_texture_file() {
+    let mut file = TextureFile::new(TextureFileDesc { mips: 2, layers: 2, ..TextureFileDesc::d2(2, 2, Format::B8G8R8A8_UNORM) }).unwrap();
+    file.subresource_mut(0, 0).copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    for enc in [TextureEncoding::Dds, TextureEncoding::Ktx2] {
+        let mut bytes = Vec::new();
+        encode_texture_file(&mut bytes, &file, enc).unwrap();
+        let (desc, pixels) = decode_image(&bytes).unwrap();
+        assert_eq!((desc.width, desc.height, desc.channels, desc.sample), (2, 2, 4, Sample::U8));
+        assert_eq!(pixels, [3, 2, 1, 4, 7, 6, 5, 8, 11, 10, 9, 12, 15, 14, 13, 16]);
+        assert_eq!(decode_texture_file(&bytes).unwrap(), file);
+    }
+    let bc = TextureFile::new(TextureFileDesc::d2(4, 4, Format::BC1_UNORM)).unwrap();
+    let mut bytes = Vec::new();
+    encode_texture_file(&mut bytes, &bc, TextureEncoding::Dds).unwrap();
+    assert!(matches!(decode_image(&bytes), Err(Error::Value(m)) if m.contains("load_texture_file")));
+    // no file is left behind by a refused save
+    let path = tmp("etc.dds");
+    let etc = TextureFile::new(TextureFileDesc::d2(4, 4, Format::ETC2_R8G8B8_UNORM)).unwrap();
+    assert!(matches!(save_texture_file(&path, &etc, None), Err(Error::Value(_))));
+    assert!(!path.exists());
+    assert!(matches!(save_texture_file(tmp("x.bin"), &bc, None), Err(Error::Value(m)) if m.contains(".ktx2")));
+    assert!(matches!(load_texture_file(tmp("missing.dds")), Err(Error::Io(_))));
+}
+
+#[test]
+fn whole_textures_save_as_dds_and_ktx2() {
+    let d2 = TextureFileDesc::d2;
+    let shapes = [
+        TextureFileDesc { mips: 4, layers: 3, ..d2(20, 12, Format::R8G8B8A8_UNORM) },
+        TextureFileDesc { mips: 2, layers: 6, cube: true, ..d2(8, 8, Format::R16G16B16A16_FLOAT) },
+        TextureFileDesc { dimension: TextureDimension::D3, depth: 5, mips: 3, ..d2(6, 4, Format::R8_UNORM) },
+        // one mip: WebGPU has no mipmapped 1D textures
+        TextureFileDesc { dimension: TextureDimension::D1, ..d2(7, 1, Format::R32_FLOAT) },
+        TextureFileDesc { mips: 4, layers: 2, ..d2(12, 8, Format::BC1_UNORM) },
+        TextureFileDesc { mips: 2, ..d2(8, 8, Format::BC7_UNORM_SRGB) },
+    ];
+    for device in devices() {
+        for (i, desc) in shapes.into_iter().enumerate() {
+            let file = filled(desc);
+            let texture = match load_texture_from(&device, &file, None) {
+                Ok(t) => t,
+                // a device without the BC formats
+                Err(e) if desc.format.is_compressed() => {
+                    eprintln!("{:?}: skipping {}: {e}", device.backend(), desc.format.name().unwrap());
+                    continue;
+                }
+                Err(e) => panic!("{:?} {desc:?}: {e}", device.backend()),
+            };
+            let info = texture.info().texture.unwrap();
+            assert_eq!((info.dimension, info.format, info.width, info.height, info.depth, info.slices, info.mips), (desc.dimension, desc.format, desc.width, desc.height, desc.depth, desc.layers, desc.mips));
+            for (ext, enc) in [("dds", TextureEncoding::Dds), ("ktx2", TextureEncoding::Ktx2)] {
+                // by extension, then through a second texture with the encoding given
+                let (path, keep) = kept(&format!("texture{i}.{ext}"));
+                if desc.cube {
+                    save_texture_as(&path, &texture, enc, true).unwrap();
+                } else {
+                    save_texture(&path, &texture, None).unwrap();
+                }
+                assert_eq!(load_texture_file(&path).unwrap(), file, "{:?} {desc:?} {ext}", device.backend());
+                let again = load_texture(&device, &path, None).unwrap();
+                let other = tmp(&format!("again{i}.bin"));
+                save_texture_as(&other, &again, enc, desc.cube).unwrap();
+                assert_eq!(load_texture_file(&other).unwrap(), file, "{:?} {desc:?} {ext}", device.backend());
+                std::fs::remove_file(&other).unwrap();
+                if !keep {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+        // the format asked for: the file's, or its sRGB twin
+        let path = tmp("twin.dds");
+        save_texture_file(&path, &filled(d2(4, 4, Format::R8G8B8A8_UNORM)), None).unwrap();
+        let srgb = load_texture(&device, &path, Some(Format::R8G8B8A8_UNORM_SRGB)).unwrap();
+        assert_eq!(srgb.info().texture.unwrap().format, Format::R8G8B8A8_UNORM_SRGB);
+        assert!(matches!(load_texture(&device, &path, Some(Format::R8_UNORM)), Err(Error::Value(_))));
+        std::fs::remove_file(&path).unwrap();
+        // images still want a 2D texture; a cube wants 6 square slices
+        let volume = device.create_texture(TextureDesc::d3(4, 4, 2, Format::R8_UNORM)).unwrap();
+        assert!(matches!(save_texture(tmp("volume.png"), &volume, None), Err(Error::Value(_))));
+        assert!(matches!(save_texture_as(tmp("volume.ktx2"), &volume, TextureEncoding::Ktx2, true), Err(Error::Value(_))));
+        let buffer = device.create_buffer(BufferDesc { size: 16, ..Default::default() }).unwrap();
+        assert!(matches!(save_texture_as(tmp("buffer.dds"), &buffer, TextureEncoding::Dds, false), Err(Error::Value(_))));
+    }
+}
