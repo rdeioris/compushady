@@ -1203,9 +1203,9 @@ let shader = shaders::wgsl(
     "struct Push { tint: vec4<f32>, frame: u32 }
      var<immediate> push: Push;
      @group(0) @binding(0) var source: texture_2d<f32>;
-     @group(0) @binding(1) var target: texture_storage_2d<rgba8unorm, write>;
+     @group(0) @binding(1) var output: texture_storage_2d<rgba8unorm, write>;
      @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-         textureStore(target, id.xy, textureLoad(source, id.xy, 0) * push.tint + f32(push.frame));
+         textureStore(output, id.xy, textureLoad(source, id.xy, 0) * push.tint + f32(push.frame));
      }",
     "main",
 );

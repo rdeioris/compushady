@@ -853,6 +853,7 @@ What can be reflected:
 | MSL, GLSL or WGSL text passed as a blob | Not reflected (`NotImplementedError`) |
 
 `compushady._native.shader_info(shader_or_bytes)` returns the same data as one tuple.
+See [examples/reflection.py](https://github.com/rdeioris/compushady/blob/main/examples/reflection.py).
 
 ### compushady.Heap
 
