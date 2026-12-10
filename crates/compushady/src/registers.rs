@@ -43,7 +43,6 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
             let Ok(resources) = crate::shaders::dxc::dxil_resources(&blob.code) else { return Ok(Registers::Unknown("DXC cannot reflect the DXIL")) };
             let resources: Vec<_> = resources.into_iter().filter(|r| r.space == 0).collect();
             if resources.iter().any(|r| r.count != 1) {
-                check_bound(blobs, bound, push_size)?;
                 return Ok(Registers::Unknown("the shader has resource arrays"));
             }
             reflected.push(resources);
