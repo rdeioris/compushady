@@ -67,6 +67,12 @@ pub struct RayTracerDesc<'a> {
     /// Samplers by name, instead of `samplers`.
     pub named_samplers: &'a [(&'a str, &'a Sampler)],
     pub push_size: u32,
+    /// Bindless slots per class, as [`ComputeDesc::bindless`](crate::ComputeDesc::bindless):
+    /// with `n` > 0 every stage of the library also reads CBV `i`, SRV `i` and UAV `i` from
+    /// `ResourceDescriptorHeap[i]`, `[n + i]` and `[2n + i]` (HLSL Shader Model 6.6, a
+    /// `lib_6_6` library), and slots past the initial lists are bound with `bind_*`. Needs
+    /// `Capabilities::bindless`, and `heap_acceleration_structures` for a TLAS in `srv`.
+    pub bindless: u32,
     /// Dynamic constant buffers: the window size of CBV slots `0..dynamic_cbv.len()`, which
     /// take an offset per dispatch (see [`ComputeDesc::dynamic_cbv`](crate::ComputeDesc::dynamic_cbv)).
     pub dynamic_cbv: &'a [u32],
@@ -90,6 +96,7 @@ impl Default for RayTracerDesc<'_> {
             named: &[],
             named_samplers: &[],
             push_size: 0,
+            bindless: 0,
             dynamic_cbv: &[],
         }
     }
@@ -130,16 +137,27 @@ impl Device {
                 return Err(Error::Value("an empty hit group".into()));
             }
         }
-        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), 0, desc.dynamic_cbv.len())?;
+        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
+        if desc.bindless > 0 && !self.capabilities().bindless {
+            return Err(Error::Unsupported(format!("bindless ray tracing pipelines on {}", self.info().name)));
+        }
+        crate::heap::check_bindless_slots(desc.bindless, desc.srv)?;
         let lists = crate::binding_lists(|| library.reflection(), || library.declared_reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
+        if desc.bindless > 0 {
+            for (name, n) in [("CBVs", lists.cbv.len()), ("SRVs", lists.srv.len()), ("UAVs", lists.uav.len())] {
+                if n > desc.bindless as usize {
+                    return Err(Error::Value(format!("Invalid number of initial {name} ({n}) for bindless RayTracer (max: {})", desc.bindless)));
+                }
+            }
+        }
         // D3D12 libraries number their registers as DXIL does: holes cannot be placed.
         if self.shader_binary_type() == crate::ShaderBinaryType::Dxil {
             lists.refuse_holes("ray tracing libraries are not matched by name")?;
         }
         // A library's reflection is every export's. By slot only where it is the pipeline's own
         // SPIR-V (Vulkan): on Metal it would compile the library once more.
-        lists.check_reads(self, &[library as &dyn ShaderSource], desc.heap.is_some(), self.shader_binary_type() == crate::ShaderBinaryType::Spirv)?;
-        crate::check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, &[library as &dyn ShaderSource], false)?;
+        lists.check_reads(self, &[library as &dyn ShaderSource], desc.bindless > 0 || desc.heap.is_some(), self.shader_binary_type() == crate::ShaderBinaryType::Spirv)?;
+        crate::check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, &[library as &dyn ShaderSource], desc.bindless > 0)?;
         let (cbv, srv, uav, samplers) = lists.backend_lists();
         let desc_impl = backend::RayTracerDescImpl {
             raygen: desc.raygen,
@@ -149,7 +167,7 @@ impl Device {
             max_payload_size: desc.max_payload_size,
             max_attribute_size: desc.max_attribute_size,
             max_recursion: desc.max_recursion,
-            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, registers: None, push_size: desc.push_size, bindless: 0, heap: desc.heap.map(|h| &h.inner), dynamic_cbv: desc.dynamic_cbv },
+            bindings: backend::ComputeDescImpl { cbv: &cbv, srv: &srv, uav: &uav, samplers: &samplers, registers: None, push_size: desc.push_size, bindless: desc.bindless, heap: desc.heap.map(|h| &h.inner), dynamic_cbv: desc.dynamic_cbv },
         };
         let library = if self.shader_binary_type() == crate::ShaderBinaryType::Msl {
             // Metal: no ray tracing stages in MSL from SPIR-V; the library becomes a compute

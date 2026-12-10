@@ -599,3 +599,114 @@ fn rays_indirect_refusals_leave_the_list_usable() {
         debug_common::clean(&device);
     }
 }
+
+// Bindless ray tracing: the TLAS and the output in slots (t0, u0), each instance's colour read
+// by the closest hit shader from the texture its InstanceID picks in ResourceDescriptorHeap,
+// the miss colour from a buffer there.
+const BINDLESS_LIBRARY: &str = r#"
+static const uint SLOTS = 8;
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float4> result : register(u0);
+SamplerState point_clamp : register(s0);
+
+struct Payload { float4 color; };
+
+[shader("raygeneration")]
+void raygen()
+{
+    uint i = DispatchRaysIndex().x;
+    RayDesc ray;
+    ray.Origin = float3(0.25 + 50 * i, 5, 0.25);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload p;
+    p.color = 0;
+    TraceRay(scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, p);
+    result[i] = p.color;
+}
+
+[shader("miss")]
+void miss(inout Payload p)
+{
+    StructuredBuffer<float4> sky = ResourceDescriptorHeap[SLOTS + 1];
+    p.color = sky[0];
+}
+
+[shader("closesthit")]
+void hit(inout Payload p, in BuiltInTriangleIntersectionAttributes a)
+{
+    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(SLOTS + InstanceID())];
+    p.color = t.SampleLevel(point_clamp, float2(0.5, 0.5), 0);
+}
+"#;
+
+#[test]
+fn bindless_ray_tracing_pipeline() {
+    if !shaders::dxc::available() {
+        eprintln!("DXC not available, skipping");
+        return;
+    }
+    for device in debug_common::devices() {
+        let backend = device.backend();
+        let caps = device.capabilities();
+        if !caps.raytracing_pipeline || !caps.bindless {
+            eprintln!("{}: no bindless ray tracing pipelines, skipping", backend.name());
+            continue;
+        }
+        let tri = gpu_buffer(&device, &floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
+        let blas = device
+            .create_blas(&[BlasGeometry::Triangles { vertices: &tri, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }])
+            .unwrap();
+        // Instances 2 and 3 at x = 0 and x = 50; the ray at x = 100 misses.
+        let tlas = device.create_tlas(2).unwrap();
+        let far = [[1.0, 0.0, 0.0, 50.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 2), TlasInstance::new(&blas, far, 3)]).unwrap();
+        let texture = |rgba: [u8; 4]| {
+            let t = device.create_texture(TextureDesc::d2(1, 1, Format::R8G8B8A8_UNORM)).unwrap();
+            let up = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+            up.upload(&rgba, 0).unwrap();
+            up.copy_to(&t, &CopyRegion::default()).unwrap();
+            t
+        };
+        let (red, blue) = (texture([255, 0, 0, 255]), texture([0, 0, 255, 255]));
+        let sky = debug_common::gpu_buffer(&device, &floats(&[0.0, 1.0, 0.0, 1.0]), 16);
+        let out = device.create_buffer(BufferDesc { size: 48, stride: 16, ..Default::default() }).unwrap();
+        let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
+        let created = device.create_raytracer(
+            &shaders::hlsl(BINDLESS_LIBRARY, "", "lib_6_6"),
+            RayTracerDesc {
+                raygen: "raygen",
+                miss: &["miss"],
+                hit_groups: &[HitGroup::closest_hit("hit")],
+                max_payload_size: 16,
+                srv: &[tlas.resource(), &sky, &red],
+                uav: &[&out],
+                samplers: &[&sampler],
+                bindless: 8,
+                ..Default::default()
+            },
+        );
+        let rt = match created {
+            Err(Error::Unsupported(m)) => {
+                eprintln!("{}: {m}", backend.name());
+                continue;
+            }
+            other => other.unwrap(),
+        };
+        // SRV 3 bound after creation.
+        rt.bind_srv(3, &blue).unwrap();
+        assert!(rt.bind_srv(8, &blue).is_err(), "{}", backend.name());
+        rt.dispatch_rays(3, 1, 1, &[]).unwrap();
+        let r: Vec<f32> = read_bytes(&device, &out).chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(r, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0], "{}", backend.name());
+        // More initial SRVs than slots are refused.
+        let many: Vec<&Resource> = (0..9).map(|_| &sky as &Resource).collect();
+        let refused = device.create_raytracer(
+            &shaders::hlsl(BINDLESS_LIBRARY, "", "lib_6_6"),
+            RayTracerDesc { raygen: "raygen", miss: &["miss"], hit_groups: &[HitGroup::closest_hit("hit")], srv: &many, uav: &[&out], samplers: &[&sampler], bindless: 8, ..Default::default() },
+        );
+        assert!(matches!(refused, Err(Error::Value(_))), "{}", backend.name());
+        debug_common::clean(&device);
+    }
+}
