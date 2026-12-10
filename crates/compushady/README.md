@@ -1329,6 +1329,13 @@ compute.dispatch(32, 32, 1, &bytes)?;
   MSL, GLSL, WGSL and DXBC blobs, are `Error::Unsupported`.
 * Types are named as in HLSL (`float4x4`, `uint3`, `float4[2]`) whatever the source language.
   `MemberLayout` tells how a member lies in memory.
+* The push constants are packed the same way on every backend, whatever the shading
+  language: a scalar at the next multiple of its size, vectors, matrix columns, array
+  elements and nested structs one right after the other (`uint a; float3 b; uint c[2];` is 24
+  bytes). On D3D12, where HLSL alone would start every array element, matrix column and nested
+  struct on a 16-byte row, compushady moves the bytes to where the compiled shader reads
+  them. Two cases keep the HLSL layout there: ray tracing libraries, and DXIL blobs used
+  where no DXC is around to reflect them.
 * A pipeline given fewer resources than its shaders read is refused with an `Error::Value`
   that names them, also for SPIR-V blobs without names and for DXIL blobs.
 
