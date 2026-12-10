@@ -327,6 +327,9 @@ pixels = texture.to_numpy()              # shape (32, 64, 4), uint8, row padding
   tensor is copied on the GPU into a shared buffer (see
   [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices)); one on any other device
   is refused with a `BufferError` (move it to the CPU first).
+* [examples/learn_mandelbrot.py](https://github.com/rdeioris/compushady/blob/main/examples/learn_mandelbrot.py)
+  trains a PyTorch network on a picture a compute shader keeps drawing, through tensors over
+  these buffers (or over shared GPU memory, when PyTorch has CUDA).
 
 ```python
 import torch
@@ -592,6 +595,12 @@ values *= 2                                               # CuPy writes it in pl
 cupy.cuda.Stream.null.synchronize()
 Compute(other_shader, srv=[buffer]).dispatch(1024, 1, 1)  # and a shader reads the result
 ```
+
+[examples/learn_mandelbrot.py](https://github.com/rdeioris/compushady/blob/main/examples/learn_mandelbrot.py)
+is this with PyTorch, live: a compute shader draws a Mandelbrot zoom into a shared buffer, a
+small network trains on that buffer as a CUDA tensor and writes its own picture into a second
+shared buffer, and a window shows both side by side. Without CUDA it runs the same thing over
+mapped readback and upload buffers.
 
 ### Formats and capabilities
 
