@@ -193,6 +193,30 @@ float4 vs(uint id : SV_VertexID) : SV_Position { return verts[id]; }
 float4 ps() : SV_Target0 { return 1; }
 "#;
 
+/// Fire and forget: the fence and everything the list uses are dropped while it runs. The
+/// objects stay until the work completes (D3D12 ERROR 921 "referenced by GPU operations
+/// in-flight", then a process abort, when they went with the fence).
+#[test]
+fn a_dropped_fence_keeps_what_its_list_uses() {
+    for device in ts_devices() {
+        let Some((c, data)) = long_compute(&device, 1 << 16) else { return };
+        let q = device.create_timestamps(2).unwrap();
+        let rb = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.write_timestamp(&q, 0).unwrap();
+        list.dispatch(&c, 64, 1, 1, &[]).unwrap();
+        list.write_timestamp(&q, 1).unwrap();
+        list.resolve_timestamps(&q, 0..2, &rb, 0).unwrap();
+        drop(device.submit(list).unwrap());
+        drop((q, rb, c, data));
+        // Later submissions free them once the work is done.
+        for _ in 0..2 {
+            device.submit(device.create_command_list().unwrap()).unwrap().wait().unwrap();
+        }
+        clean(&device);
+    }
+}
+
 /// A slot written twice in one list: a later list resolves the second write (review I-2).
 #[test]
 fn a_later_list_resolves_the_last_write_of_a_slot() {

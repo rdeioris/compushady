@@ -26,12 +26,13 @@ use crate::backend::{FenceImpl, QueueIndex};
 use crate::lost::Lost;
 use crate::stamps::QUEUES;
 
-/// Completion of queued GPU work. Keeps the resources and pipelines it uses alive until it is
-/// dropped (dropping a pending fence does not cancel the work).
+/// Completion of queued GPU work. The resources and pipelines the work uses stay alive until
+/// it completes, also when the fence is dropped first (dropping a pending fence does not cancel
+/// the work).
 #[derive(Clone)]
 pub struct Fence {
     inner: Arc<dyn FenceImpl>,
-    _keep: Arc<Vec<Arc<dyn Any + Send + Sync>>>,
+    _keep: Arc<Kept>,
     /// The physical queue the work ran on (spec 2026-12-02-async-queues §4.1).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     queue: QueueIndex,
@@ -52,7 +53,10 @@ impl Fence {
     /// `inner`, the work of a submission on physical queue `queue`.
     pub(crate) fn new(inner: Arc<dyn FenceImpl>, queue: QueueIndex, keep: Vec<Arc<dyn Any + Send + Sync>>, waits: &Arc<QueueWaits>, lost: &Arc<Lost>) -> Self {
         debug_assert!(inner.point().is_none_or(|(q, _)| q == queue), "a fence of queue {queue} waits on another queue");
-        Self { inner, _keep: Arc::new(keep), queue, waits: waits.clone(), lost: lost.clone() }
+        // Every submission makes a fence: what earlier, dropped fences left is freed here.
+        waits.parked.sweep();
+        let _keep = Arc::new(Kept { items: keep, work: inner.clone(), waits: waits.clone() });
+        Self { inner, _keep, queue, waits: waits.clone(), lost: lost.clone() }
     }
 
     /// The fence belongs to `device`.
@@ -95,7 +99,7 @@ impl Fence {
         #[cfg(not(target_arch = "wasm32"))]
         if !self.inner.is_done() {
             let start = Instant::now();
-            let waits = &self.waits[self.queue];
+            let waits = &self.waits.stats[self.queue];
             let budget = waits.budget();
             let mut done = false;
             while !done && start.elapsed() < budget {
@@ -118,9 +122,78 @@ impl Fence {
     }
 }
 
-/// A device's [`WaitStats`], one per physical queue: long waits on one queue (a compute-queue
-/// refit) do not make another queue's short waits block.
-pub(crate) type QueueWaits = [WaitStats; QUEUES];
+/// What a fence keeps alive for its work. Dropped with the last copy of the fence: if the work
+/// is still running then, the objects are parked on the device until it completes (a native
+/// object released while the GPU uses it is undefined behaviour, and D3D12's debug layer
+/// reports it as corruption).
+struct Kept {
+    items: Vec<Arc<dyn Any + Send + Sync>>,
+    work: Arc<dyn FenceImpl>,
+    waits: Arc<QueueWaits>,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if !self.items.is_empty() && !self.work.is_done() {
+            self.waits.parked.park(self.work.clone(), std::mem::take(&mut self.items));
+        }
+    }
+}
+
+/// The objects of work whose fences were dropped while it was running, each with its work.
+#[derive(Default)]
+pub(crate) struct Parked {
+    entries: Mutex<Vec<(Arc<dyn FenceImpl>, Vec<Arc<dyn Any + Send + Sync>>)>>,
+}
+
+impl Parked {
+    fn park(&self, work: Arc<dyn FenceImpl>, items: Vec<Arc<dyn Any + Send + Sync>>) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((work, items));
+    }
+
+    /// Free the objects of the work that has completed. They are dropped outside the lock, and
+    /// the callers hold no device lock: a resource's drop takes the device state lock.
+    fn sweep(&self) {
+        let done: Vec<_> = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if entries.is_empty() {
+                return;
+            }
+            let (done, running) = std::mem::take(&mut *entries).into_iter().partition(|(work, _)| work.is_done());
+            *entries = running;
+            done
+        };
+        drop(done);
+    }
+
+    /// Entries not freed yet (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+}
+
+impl Drop for Parked {
+    /// The device and its fences are gone: wait for the work still running before its objects
+    /// go (browsers cannot block: there the objects go with the page's device).
+    fn drop(&mut self) {
+        for (work, items) in self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = work.wait();
+            #[cfg(target_arch = "wasm32")]
+            let _ = &work;
+            drop(items);
+        }
+    }
+}
+
+/// A device's [`WaitStats`], one per physical queue (long waits on one queue, a compute-queue
+/// refit, do not make another queue's short waits block), and what its dropped fences left.
+#[derive(Default)]
+pub(crate) struct QueueWaits {
+    stats: [WaitStats; QUEUES],
+    pub(crate) parked: Parked,
+}
 
 /// How long the waits on a queue's fences took recently, which sets how long
 /// [`Fence::wait`] polls before blocking.

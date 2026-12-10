@@ -142,6 +142,28 @@ class LabelAndGroupTests(unittest.TestCase):
             cl.resolve_timestamps(q, (0, 2), rb)
             cl.submit().wait()
 
+    def test_a_dropped_fence_keeps_what_its_list_uses(self):
+        # Fire and forget: nothing the list uses is released while it runs (D3D12 aborted).
+        device = compushady.get_current_device()
+        if not device.has_timestamps:
+            self.skipTest("no timestamp queries")
+        device.get_debug_messages()  # drop what earlier tests left
+
+        def fire():
+            q = device.create_timestamps(2)
+            rb = Buffer(16, HEAP_READBACK)
+            cl = CommandList()
+            cl.write_timestamp(q, 0)
+            cl.write_timestamp(q, 1)
+            cl.resolve_timestamps(q, (0, 2), rb)
+            cl.submit()
+
+        for _ in range(8):
+            fire()
+        CommandList().submit().wait()
+        released = [m for m in device.get_debug_messages() if "in-flight" in m or "CORRUPTION" in m]
+        self.assertEqual(released, [])
+
     def test_groups(self):
         data = Buffer(64 * 4, stride=4)
         compute = Compute(hlsl.compile("RWStructuredBuffer<uint> d : register(u0); [numthreads(1,1,1)] void main() { d[0] = 1; }"), uav=[data])

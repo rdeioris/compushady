@@ -1041,3 +1041,39 @@ fn a_busy_copy_is_waited_for_then_taken() {
     assert_eq!(list.debug_replays(), 1);
     assert_eq!(log.lock().unwrap().wait_readies, 1);
 }
+
+/// Fire and forget: what a list uses outlives a fence dropped while the work runs, and is freed
+/// by a later submission once the work has completed (D3D12 reported the early release as
+/// corruption, ERROR 921, and the process could abort).
+#[test]
+fn a_dropped_pending_fence_keeps_its_resources_until_the_work_completes() {
+    let (device, log) = fake_queues(1);
+    let (a, b) = (buffer(&device), buffer(&device));
+    let used = Arc::downgrade(&a.inner);
+    drop(submit_copy(&device, QueueKind::Main, &a, &b));
+    drop((a, b));
+    assert!(used.upgrade().is_some(), "freed while its work runs");
+    assert_eq!(device.waits.parked.len(), 1);
+    // A submission while the work still runs frees nothing.
+    let (c, d) = (buffer(&device), buffer(&device));
+    let later = submit_copy(&device, QueueKind::Main, &c, &d);
+    assert!(used.upgrade().is_some());
+    // The work completes: the next submission frees its objects.
+    later.wait().unwrap();
+    assert!(used.upgrade().is_some(), "only a submission sweeps");
+    let last = submit_copy(&device, QueueKind::Main, &c, &d);
+    assert!(used.upgrade().is_none());
+    assert_eq!(device.waits.parked.len(), 0);
+    // A fence dropped after its work completed parks nothing.
+    last.wait().unwrap();
+    drop(last);
+    assert_eq!(device.waits.parked.len(), 0);
+    // The device goes with work running: it is waited for before its objects go.
+    let (e, f) = (buffer(&device), buffer(&device));
+    let used = Arc::downgrade(&e.inner);
+    drop(submit_copy(&device, QueueKind::Main, &e, &f));
+    let value = log.lock().unwrap().values[crate::stamps::MAIN];
+    drop((later, c, d, e, f, device));
+    assert!(used.upgrade().is_none());
+    assert!(log.lock().unwrap().completed[crate::stamps::MAIN] >= value, "freed without waiting for the work");
+}
