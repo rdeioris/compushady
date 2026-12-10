@@ -1072,6 +1072,23 @@ impl D3d12Device {
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &mut options5 as *mut _ as *mut _, std::mem::size_of_val(&options5) as u32)
                 .is_ok()
                 && options5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+            // The driver's first ray tracing call on a device, made here under the driver lock
+            // both callers hold: NVIDIA sets up state shared with its Vulkan driver in it, and
+            // deadlocks against a `vkCreateDevice` on another thread (each driver holds its
+            // lock and waits for the other's). Later calls do not (driver 610.88, RTX 3070).
+            if raytracing {
+                if let Ok(device5) = device.cast::<ID3D12Device5>() {
+                    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+                        NumDescs: 0,
+                        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: 0 },
+                    };
+                    let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                    device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
+                }
+            }
             // D3D12_RAYTRACING_TIER_1_2 (DXR 1.2: opacity micromaps), newer than these headers.
             let opacity_micromap = raytracing && options5.RaytracingTier.0 >= 12;
             let mut options13 = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();

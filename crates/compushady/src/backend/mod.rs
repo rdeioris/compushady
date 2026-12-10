@@ -1352,7 +1352,8 @@ thread_local! {
 /// (NVIDIA's Vulkan driver crashes in vkGetPhysicalDeviceProperties2 & co. called
 /// concurrently): device discovery, logical device creation and destruction, wgpu setup. NVIDIA
 /// also deadlocks creating a Vulkan device while another thread destroys a D3D12 device (their
-/// drivers share locks taken in opposite orders). Reentrant per thread.
+/// drivers share locks taken in opposite orders), and while another thread makes a D3D12 device's
+/// first ray tracing call (made at device creation for that reason). Reentrant per thread.
 pub(crate) struct DriverGuard(Option<std::sync::MutexGuard<'static, ()>>);
 
 impl Drop for DriverGuard {
