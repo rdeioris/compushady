@@ -157,6 +157,11 @@ fn load() -> Result<&'static Dxc> {
     .map_err(|e| Error::Compiler(e.clone()))
 }
 
+/// The file of the DXC compushady compiles with, when one loads.
+pub(crate) fn path() -> Option<PathBuf> {
+    load().ok().map(|dxc| dxc.path.clone())
+}
+
 /// Raw COM pointer with vtable access.
 struct Com(*mut c_void);
 

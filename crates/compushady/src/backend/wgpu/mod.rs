@@ -96,6 +96,13 @@ fn fxc_twin(adapter: &wgpu::Adapter) -> Option<wgpu::Adapter> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn dxc_path() -> Option<String> {
+    // The DXC compushady compiles HLSL with, wherever it was found (the one downloaded at
+    // build time too). FXC is a poor second: it reads only the first component of a vector
+    // in the immediates (`push.values.y` is `push.values.x`).
+    #[cfg(all(windows, feature = "dxc"))]
+    if let Some(path) = crate::shaders::dxc::path() {
+        return Some(path.to_string_lossy().into_owned());
+    }
     let name = "dxcompiler.dll";
     let mut candidates = Vec::new();
     for var in ["COMPUSHADY_DXC_PATH", "COMPUSHADY_LIB_DIR"] {
