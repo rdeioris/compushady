@@ -52,6 +52,8 @@ pub(crate) use reflect::class_letter;
 #[cfg(feature = "dxc")]
 pub(crate) use reflect::spirv_push_constant;
 #[cfg(feature = "spirv-cross")]
+pub(crate) mod msl_int64;
+#[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
 pub(crate) mod rt_emulation;
@@ -405,6 +407,9 @@ pub(crate) enum Int64Need {
     None,
     /// `Capabilities::int64_atomics`: atomics on storage buffers only.
     Buffer(Int64Atomic),
+    /// `Capabilities::int64_atomics_min_max` (or `int64_atomics`): only unsigned min and max on
+    /// storage buffers, their results unused.
+    BufferMinMax(Int64Atomic),
     /// `Capabilities::int64_atomics_shared`: an atomic on group-shared memory, or on memory
     /// whose storage class the scan could not find.
     Shared(Int64Atomic),
@@ -416,6 +421,7 @@ pub(crate) fn check_int64_need(need: Int64Need, capabilities: &crate::Capabiliti
     let (atomic, name) = match need {
         Int64Need::None => return Ok(()),
         Int64Need::Buffer(a) if !capabilities.int64_atomics => (a, "int64_atomics"),
+        Int64Need::BufferMinMax(a) if !capabilities.int64_atomics && !capabilities.int64_atomics_min_max => (a, "int64_atomics_min_max"),
         Int64Need::Shared(a) if !capabilities.int64_atomics_shared => (a, "int64_atomics_shared"),
         _ => return Ok(()),
     };
@@ -470,6 +476,9 @@ pub(crate) fn spirv_int64_atomics(code: &[u8]) -> Result<Int64Need> {
     let mut pointer_types: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut pointers: HashMap<u32, u32> = HashMap::new();
     let (mut buffer, mut shared) = (None, None);
+    // Unsigned min and max on storage buffers, by result id (they need only
+    // `int64_atomics_min_max` if nothing reads their results).
+    let mut min_max: Vec<(u32, Int64Atomic)> = Vec::new();
     let mut i = 5;
     while i < words.len() {
         let head = words[i];
@@ -511,7 +520,14 @@ pub(crate) fn spirv_int64_atomics(code: &[u8]) -> Result<Int64Need> {
                 match class_and_pointee.map(|(class, _)| class) {
                     // Uniform, StorageBuffer, PhysicalStorageBuffer
                     Some(2 | 12 | 5349) => {
-                        buffer.get_or_insert(Int64Atomic { op, memory: "a storage buffer" });
+                        let atomic = Int64Atomic { op, memory: "a storage buffer" };
+                        // OpAtomicUMin, OpAtomicUMax (result type, result, pointer, ...).
+                        match operand(2) {
+                            Some(result) if opcode == 237 || opcode == 239 => min_max.push((result, atomic)),
+                            _ => {
+                                buffer.get_or_insert(atomic);
+                            }
+                        }
                     }
                     // Workgroup
                     Some(4) => {
@@ -527,7 +543,28 @@ pub(crate) fn spirv_int64_atomics(code: &[u8]) -> Result<Int64Need> {
         }
         i += count;
     }
-    Ok(shared.map(Int64Need::Shared).or(buffer.map(Int64Need::Buffer)).unwrap_or(Int64Need::None))
+    // A min or max whose result another instruction reads (names and decorations aside) needs
+    // `int64_atomics`.
+    if !min_max.is_empty() && buffer.is_none() {
+        let results: HashMap<u32, Int64Atomic> = min_max.iter().copied().collect();
+        let mut i = 5;
+        while i < words.len() {
+            let count = (words[i] >> 16) as usize;
+            let opcode = words[i] & 0xffff;
+            let Some(inst) = words.get(i..i + count).filter(|_| count > 0) else { break };
+            let defines = (opcode == 237 || opcode == 239) && inst.get(2).is_some_and(|r| results.contains_key(r));
+            if !defines
+                && !matches!(opcode, 5 | 6 | 71 | 72 | 332)
+                && let Some(a) = inst[1..].iter().find_map(|w| results.get(w))
+            {
+                buffer = Some(*a);
+                break;
+            }
+            i += count;
+        }
+    }
+    let min_max = min_max.first().map(|(_, a)| Int64Need::BufferMinMax(*a));
+    Ok(shared.map(Int64Need::Shared).or(buffer.map(Int64Need::Buffer)).or(min_max).unwrap_or(Int64Need::None))
 }
 
 /// The 64-bit atomic rules for DXIL (spec §4.2), from the SFI0 flags. The windows crate's
@@ -1180,7 +1217,7 @@ void main(uint3 id : SV_DispatchThreadID) { bab.METHOD((id.x % 16) * 8, value_of
         spirv_int64_atomics(&hlsl_blob(body, profile, options, ShaderBinaryType::Spirv).unwrap().code)
     }
     fn is_buffer(n: &Result<Int64Need>) -> bool {
-        matches!(n, Ok(Int64Need::Buffer(Int64Atomic { memory: "a storage buffer", .. })))
+        matches!(n, Ok(Int64Need::Buffer(Int64Atomic { memory: "a storage buffer", .. }) | Int64Need::BufferMinMax(Int64Atomic { memory: "a storage buffer", .. })))
     }
     fn is_shared(n: &Result<Int64Need>) -> bool {
         matches!(n, Ok(Int64Need::Shared(Int64Atomic { memory: "group-shared memory", .. })))
@@ -1212,8 +1249,9 @@ void main(uint3 id : SV_DispatchThreadID) { bab.METHOD((id.x % 16) * 8, value_of
         let add = need(STRUCTURED_ADD, "cs_6_6", &d);
         assert!(is_buffer(&add), "{add:?}");
         assert!(matches!(add, Ok(Int64Need::Buffer(Int64Atomic { op: "OpAtomicIAdd", .. }))), "{add:?}");
+        // A min whose result is unused needs only int64_atomics_min_max.
         let min = need(STRUCTURED_MIN, "cs_6_6", &d);
-        assert!(matches!(min, Ok(Int64Need::Buffer(Int64Atomic { op: "OpAtomicUMin", .. }))), "{min:?}");
+        assert!(matches!(min, Ok(Int64Need::BufferMinMax(Int64Atomic { op: "OpAtomicUMin", .. }))), "{min:?}");
         // All three of item 1, the descriptor heap, a raygen library and a mesh shader.
         for (body, profile) in [(STRUCTURED, "cs_6_6"), (HEAP, "cs_6_6"), (RAYGEN, "lib_6_6"), (MESH, "ms_6_6")] {
             let n = need(body, profile, &d);
@@ -1336,7 +1374,7 @@ void main(uint3 id : SV_DispatchThreadID) { bab.METHOD((id.x % 16) * 8, value_of
     #[test]
     fn malformed_spirv_is_safe() {
         let good = words_to_bytes(&storage_buffer_module(&[(7 << 16) | 237, 1, 6, 3, 9, 9, 9]));
-        assert!(matches!(spirv_int64_atomics(&good), Ok(Int64Need::Buffer(_))));
+        assert!(matches!(spirv_int64_atomics(&good), Ok(Int64Need::BufferMinMax(_))));
         // Every truncation, at every byte, returns without panicking.
         for len in 0..good.len() {
             let _ = spirv_int64_atomics(&good[..len]);
@@ -1389,9 +1427,20 @@ void main(uint3 id : SV_DispatchThreadID) { bab.METHOD((id.x % 16) * 8, value_of
         let all = crate::Capabilities { int64_atomics: true, int64_atomics_shared: true, ..Default::default() };
         let r = check_features(&buffer, &none, false, "test device");
         assert!(
-            matches!(&r, Err(Error::Unsupported(m)) if m == "64-bit atomic OpAtomicUMin on a storage buffer needs Capabilities::int64_atomics, which test device lacks"),
+            matches!(&r, Err(Error::Unsupported(m)) if m == "64-bit atomic OpAtomicIAdd on a storage buffer needs Capabilities::int64_atomics, which test device lacks"),
             "{r:?}"
         );
+        // A min alone needs int64_atomics_min_max; the add still needs int64_atomics.
+        let min = hlsl_blob(STRUCTURED_MIN, "cs_6_6", &d, ShaderBinaryType::Spirv).unwrap();
+        let min_max = crate::Capabilities { int64_atomics_min_max: true, ..Default::default() };
+        let r = check_features(&min, &none, false, "test device");
+        assert!(
+            matches!(&r, Err(Error::Unsupported(m)) if m == "64-bit atomic OpAtomicUMin on a storage buffer needs Capabilities::int64_atomics_min_max, which test device lacks"),
+            "{r:?}"
+        );
+        check_features(&min, &min_max, false, "test device").unwrap();
+        check_features(&min, &buffers, false, "test device").unwrap();
+        assert!(matches!(check_features(&buffer, &min_max, false, "test device"), Err(Error::Unsupported(_))));
         check_features(&buffer, &buffers, false, "test device").unwrap();
         let r = check_features(&shared, &buffers, false, "test device");
         assert!(

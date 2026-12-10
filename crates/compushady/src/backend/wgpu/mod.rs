@@ -2133,6 +2133,8 @@ impl DeviceImpl for WgpuDevice {
             // Metal and in browsers it is never there.
             int64_atomics: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
             int64_atomics_shared: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
+            // (wgpu's SHADER_INT64_ATOMIC_MIN_MAX alone, over Metal, is not used.)
+            int64_atomics_min_max: features.contains(wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS),
             // Uniform bindings with dynamic offsets (`set_bind_group`).
             dynamic_constant_buffers: true,
             // No descriptor heaps or bindless pipelines on wgpu.

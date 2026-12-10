@@ -1383,12 +1383,18 @@ pipeline gives `Error::Unsupported`.
 ### 64-bit atomics
 
 Shaders can run every atomic operation on 64-bit integers (add, and, or, xor, exchange,
-compare-exchange, min and max, signed and unsigned) where the device allows it. Two capabilities
-say where:
+compare-exchange, min and max, signed and unsigned) where the device allows it. Three
+capabilities say where:
 
 * `Capabilities::int64_atomics`: in storage buffers (`RWStructuredBuffer<uint64_t>`, WGSL
   `array<atomic<u64>>`), and in byte-address buffers on D3D12 only (see below).
 * `Capabilities::int64_atomics_shared`: in group-shared memory too. It implies `int64_atomics`.
+* `Capabilities::int64_atomics_min_max`: unsigned min and max only, on storage buffers, whose
+  original value is not read (`InterlockedMin`/`InterlockedMax` on `RWStructuredBuffer<uint64_t>`
+  without the third argument). `int64_atomics` implies it; Metal has it alone, from Apple8 GPUs
+  (M2) with macOS 14: compushady turns each such atomic into a helper call before SPIRV-Cross,
+  and the helper into MSL 3.1's `atomic_min_explicit`/`atomic_max_explicit` on `atomic_ulong`
+  after. Metal has no signed 64-bit atomics.
 
 Creating a pipeline whose shader needs more than the device has gives `Error::Unsupported` naming
 the missing capability, for example "64-bit atomic OpAtomicUMin on group-shared memory needs
@@ -1455,7 +1461,7 @@ Where they are available:
 | d3d12 | shader model 6.6, `Int64ShaderOps` and `AtomicInt64OnDescriptorHeapResourceSupported` | also `AtomicInt64OnGroupSharedSupported` |
 | vulkan | `shaderInt64` and `shaderBufferInt64Atomics` (Vulkan 1.2, or `VK_KHR_shader_atomic_int64`) | also `shaderSharedInt64Atomics` |
 | vulkan on MoltenVK | ❌ (MoltenVK translates to Metal with SPIRV-Cross, as below) | ❌ |
-| metal | ❌: compushady translates shaders to MSL with SPIRV-Cross, which can't express any 64-bit atomic | ❌ |
+| metal | ❌: compushady translates shaders to MSL with SPIRV-Cross, which can't express any 64-bit atomic; unsigned min and max are rewritten around it (`int64_atomics_min_max`, Apple8 and later) | ❌ |
 | wgpu over D3D12 or Vulkan | `SHADER_INT64_ATOMIC_ALL_OPS` | the same (wgpu has it only with group-shared support) |
 | wgpu over Metal, browsers | ❌ (wgpu has only 64-bit min and max there, which compushady's shaders can't use) | ❌ |
 
@@ -1492,10 +1498,11 @@ Notes:
 * **HLSL profiles:** DXC refuses 64-bit atomics in DXIL below shader model 6.6, so use `cs_6_6`
   (or `lib_6_6`, `ms_6_6`, ...). SPIR-V output ignores the profile's shader model.
 
-The front ends have the same two capabilities: `compushady_device_has_int64_atomics` and
-`compushady_device_has_int64_atomics_shared` in C (1 or 0), `Device.has_int64_atomics` and
-`has_int64_atomics_shared` in Python, and `device.hasInt64Atomics` and `hasInt64AtomicsShared`
-in JavaScript (always false in browsers).
+The front ends have the same three capabilities: `compushady_device_has_int64_atomics`,
+`compushady_device_has_int64_atomics_shared` and `compushady_device_has_int64_atomics_min_max` in
+C (1 or 0), `Device.has_int64_atomics`, `has_int64_atomics_shared` and `has_int64_atomics_min_max`
+in Python, and `device.hasInt64Atomics`, `hasInt64AtomicsShared` and `hasInt64AtomicsMinMax` in
+JavaScript (always false in browsers).
 
 **Source break.** `Capabilities` has the two new fields, so full struct literals need them (or
 `..Default::default()`).

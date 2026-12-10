@@ -126,6 +126,12 @@ pub struct Capabilities {
     pub int64_atomics: bool,
     /// `int64_atomics`, and on group-shared memory too.
     pub int64_atomics_shared: bool,
+    /// Unsigned 64-bit integer atomic min and max on storage buffers whose original value is not
+    /// read (HLSL `InterlockedMin`/`InterlockedMax` on `RWStructuredBuffer<uint64_t>` without the
+    /// third argument, WGSL `atomicMin`/`atomicMax` on `u64` unused). True wherever
+    /// `int64_atomics` is, and on Metal from Apple8 GPUs (M2) with MSL 3.1, where they are the
+    /// only 64-bit atomics (Metal has no signed 64-bit atomics).
+    pub int64_atomics_min_max: bool,
     /// [`QueueKind::Compute`] runs concurrently with the main queue (where it doesn't, the
     /// compute queue aliases the main one: same API and results, no overlap).
     pub async_compute: bool,

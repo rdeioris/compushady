@@ -59,8 +59,12 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
 /// SPIRV-Cross can't translate them, and Metal has neither `Capabilities::int64_atomics` nor
 /// `int64_atomics_shared`.
 pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u32; 3])> {
-    crate::shaders::check_int64_need(crate::shaders::spirv_int64_atomics(spirv)?, &crate::Capabilities::default(), "Metal")?;
-    let words = words(spirv)?;
+    // Metal has 64-bit atomic min and max only (`msl_int64`); the device's own capability is
+    // checked when its pipeline is created.
+    let metal = crate::Capabilities { int64_atomics_min_max: true, ..Default::default() };
+    crate::shaders::check_int64_need(crate::shaders::spirv_int64_atomics(spirv)?, &metal, "Metal")?;
+    let mut words = words(spirv)?;
+    let helpers = crate::shaders::msl_int64::rewrite(&mut words)?;
     let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
     let resources = compiler.shader_resources().map_err(err)?;
     let mut found: Vec<(u32, Kind)> = Vec::new();
@@ -103,7 +107,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     .find_map(|m| entries.iter().find(|(_, em)| em == m).cloned())
     .ok_or_else(|| crate::shaders::shader_error("no compute, vertex, pixel, amplification or mesh entry point in the SPIR-V", Vec::new()))?;
     if model != spirv::ExecutionModel::GLCompute {
-        return graphics_msl(compiler, found, &heap, has_push, ray_query, &name, model);
+        return graphics_msl(compiler, found, &heap, has_push, ray_query, &name, model, &helpers);
     }
     let bindless = use_resource_heap(&mut compiler, &heap, model)?;
     let (mut buffer, mut texture, mut sampler) = (0u32, 0u32, 0u32);
@@ -166,6 +170,10 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     if bindless {
         heap_options(&mut options);
     }
+    if !helpers.is_empty() {
+        // 64-bit atomic min and max need MSL 3.1.
+        options.version = MslVersion::new(3, 1, 0);
+    }
     let msl = compiler.compile(&options).map_err(compile_err)?;
     // Classic shaders number their buffers (and the push constants after them) from 0: the
     // size table must come after them.
@@ -187,7 +195,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
         .map_err(err)?
         .map(|s| s.to_string())
         .unwrap_or(name);
-    let mut msl = msl.to_string();
+    let mut msl = crate::shaders::msl_int64::patch_msl(msl.as_ref(), &helpers)?;
     if bindless {
         msl = heap_accel_views(&msl);
     }
@@ -200,6 +208,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
 /// Vertex/pixel (and object/mesh) shaders: fixed slots per class (`backend::msl_graphics`), so the
 /// stages of a Rasterizer agree. Object and mesh shaders need MSL 3 and report their threadgroup
 /// size (Metal takes it at draw time).
+#[allow(clippy::too_many_arguments)]
 fn graphics_msl(
     mut compiler: Compiler<Msl>,
     found: Vec<(u32, Kind)>,
@@ -208,6 +217,7 @@ fn graphics_msl(
     ray_query: bool,
     name: &str,
     model: spirv::ExecutionModel,
+    helpers: &[crate::shaders::msl_int64::Helper],
 ) -> Result<(String, String, [u32; 3])> {
     use crate::backend::msl_graphics as slots;
     for (binding, kind) in found {
@@ -241,9 +251,13 @@ fn graphics_msl(
     if bindless {
         heap_options(&mut options);
     }
+    if !helpers.is_empty() {
+        // 64-bit atomic min and max need MSL 3.1.
+        options.version = MslVersion::new(3, 1, 0);
+    }
     let msl = compiler.compile(&options).map_err(compile_err)?;
     let entry = msl.cleansed_entry_point_name(name, model).map_err(err)?.map(|s| s.to_string()).unwrap_or_else(|| name.to_string());
-    let mut msl = msl.to_string();
+    let mut msl = crate::shaders::msl_int64::patch_msl(msl.as_ref(), helpers)?;
     if bindless {
         msl = heap_accel_views(&msl);
     }

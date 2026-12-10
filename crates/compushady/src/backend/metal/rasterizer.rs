@@ -171,6 +171,7 @@ fn function(gpu: &Gpu, blob: &ShaderBlob, stage: &str) -> Result<Retained<Protoc
         return Err(Error::Value(format!("the metal backend expects MSL shaders, got {:?}", blob.binary_type)));
     }
     let source = std::str::from_utf8(&blob.code).map_err(|_| Error::Value("MSL source must be UTF-8".into()))?;
+    super::check_int64_min_max(gpu, source)?;
     let library = gpu
         .device
         .newLibraryWithSource_options_error(&NSString::from_str(source), None)

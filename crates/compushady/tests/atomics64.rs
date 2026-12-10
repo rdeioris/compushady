@@ -126,6 +126,22 @@ fn atomic_devices(shared: bool) -> Vec<Device> {
         .collect()
 }
 
+/// The devices with 64-bit atomic min and max on buffers (`int64_atomics` or
+/// `int64_atomics_min_max`, as on Metal); says why the others are skipped.
+fn min_max_devices() -> Vec<Device> {
+    devices()
+        .into_iter()
+        .filter(|d| {
+            let caps = d.capabilities();
+            assert!(!caps.int64_atomics || caps.int64_atomics_min_max, "{:?}: int64_atomics without int64_atomics_min_max", d.backend());
+            if !caps.int64_atomics_min_max {
+                println!("skipped: {:?} has no int64_atomics_min_max", d.backend());
+            }
+            caps.int64_atomics_min_max
+        })
+        .collect()
+}
+
 /// Per slot `i % slots` of `threads` threads, `pick` (min or max) of `value_of(i)` over `init`.
 fn expected(threads: u32, slots: u32, init: u64, pick: fn(u64, u64) -> u64) -> Vec<u64> {
     let mut out = vec![init; slots as usize];
@@ -153,7 +169,7 @@ void main(uint3 id : SV_DispatchThreadID) {{ InterlockedMin(slots[id.x % 16], va
     let want = expected(1024, 16, u64::MAX, u64::min);
     // A 32-bit atomic would order by the low words (the thread index): slot s would end at s.
     assert!(want.iter().enumerate().any(|(s, v)| *v as u32 != s as u32));
-    for device in atomic_devices(false) {
+    for device in min_max_devices() {
         assert_eq!(run(&device, &shader, &[u64::MAX; 16], 8, 16), want, "{:?}", device.backend());
         clean(&device);
     }
@@ -174,8 +190,91 @@ void main(uint3 id : SV_DispatchThreadID) {{ InterlockedMax(slots[id.x % 16], va
     );
     let shader = shaders::hlsl(source, "main", "cs_6_6");
     let want = expected(1024, 16, 0, u64::max);
-    for device in atomic_devices(false) {
+    for device in min_max_devices() {
         assert_eq!(run(&device, &shader, &[0; 16], 8, 16), want, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Signed min and max (`int64_t`): slots 0..8 min, 8..16 max of `value_of(i)` minus 2^47, so
+/// half the values are negative. They need `int64_atomics` (Metal has no signed 64-bit atomics).
+#[test]
+fn signed_min_and_max() {
+    if no_dxc() {
+        return;
+    }
+    let source = format!(
+        "RWStructuredBuffer<int64_t> slots : register(u0);
+{VALUE_OF}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{{
+    // 2^47, from a run-time value: wgpu over DX12 truncates folded 64-bit literals.
+    int64_t v = (int64_t)value_of(id.x) - ((int64_t)(0x8000u + (id.x >> 31)) << 32);
+    InterlockedMin(slots[id.x % 8], v);
+    InterlockedMax(slots[8 + id.x % 8], v);
+}}
+"
+    );
+    let shader = shaders::hlsl(source, "main", "cs_6_6");
+    let mut want = vec![i64::MAX; 8];
+    want.extend([i64::MIN; 8]);
+    for i in 0..1024u32 {
+        let v = value_of(i) as i64 - (1i64 << 47);
+        let s = (i % 8) as usize;
+        want[s] = want[s].min(v);
+        want[8 + s] = want[8 + s].max(v);
+    }
+    assert!(want.iter().any(|v| *v < 0) && want.iter().any(|v| *v > 0));
+    let init: Vec<u64> = want.iter().enumerate().map(|(s, _)| if s < 8 { i64::MAX as u64 } else { i64::MIN as u64 }).collect();
+    for device in atomic_devices(false) {
+        let got: Vec<i64> = run(&device, &shader, &init, 8, 16).into_iter().map(|v| v as i64).collect();
+        assert_eq!(got, want, "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
+/// Where only min and max are there (`int64_atomics_min_max` without `int64_atomics`, as on
+/// Metal), a min that reads the original value, a signed max and an add are refused with
+/// `Unsupported`.
+#[test]
+fn min_max_only_refuses_the_rest() {
+    if no_dxc() {
+        return;
+    }
+    let returning = shaders::hlsl(
+        "RWStructuredBuffer<uint64_t> slots : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { uint64_t was; InterlockedMin(slots[0], (uint64_t)id.x, was); slots[1 + id.x] = was; }
+",
+        "main",
+        "cs_6_6",
+    );
+    let signed = shaders::hlsl(
+        "RWStructuredBuffer<int64_t> slots : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { InterlockedMax(slots[0], (int64_t)id.x - 32); }
+",
+        "main",
+        "cs_6_6",
+    );
+    let add = shaders::hlsl(
+        "RWStructuredBuffer<uint64_t> slots : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { InterlockedAdd(slots[0], (uint64_t)id.x); }
+",
+        "main",
+        "cs_6_6",
+    );
+    for device in devices() {
+        let caps = device.capabilities();
+        if caps.int64_atomics || !caps.int64_atomics_min_max {
+            continue;
+        }
+        for (shader, what) in [(&returning, "returning min"), (&signed, "signed max"), (&add, "add")] {
+            let result = try_run(&device, shader, &[0; 65], 8, 1);
+            assert!(matches!(result, Err(Error::Unsupported(_))), "{:?}: {what}: {:?}", device.backend(), result.err());
+        }
         clean(&device);
     }
 }

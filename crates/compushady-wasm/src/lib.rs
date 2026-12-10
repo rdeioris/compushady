@@ -155,6 +155,13 @@ impl Device {
         self.inner.capabilities().int64_atomics_shared
     }
 
+    /// Unsigned 64-bit atomic min and max on storage buffers, their original value unread
+    /// (always false in browsers).
+    #[wasm_bindgen(getter, js_name = hasInt64AtomicsMinMax)]
+    pub fn has_int64_atomics_min_max(&self) -> bool {
+        self.inner.capabilities().int64_atomics_min_max
+    }
+
     #[wasm_bindgen(getter, js_name = isLost)]
     pub fn is_lost(&self) -> bool {
         self.inner.is_lost()

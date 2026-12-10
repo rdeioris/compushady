@@ -153,6 +153,7 @@ impl MetalCompute {
         if heap {
             check_support(&gpu)?;
         }
+        super::check_int64_min_max(&gpu, source)?;
         let library = gpu
             .device
             .newLibraryWithSource_options_error(&NSString::from_str(source), None)

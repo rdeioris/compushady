@@ -1194,6 +1194,7 @@ impl DeviceImpl for D3d12Device {
             reusable_lists: true,
             int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
             int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
+            int64_atomics_min_max: l.as_ref().is_some_and(|l| l.int64_atomics),
             // Every D3D12 device has COMPUTE and COPY queues; the driver decides how much they
             // overlap (spec 2026-12-02-async-queues §3.3, §6.1). Copy lists write timestamps
             // into a second, COPY_QUEUE_TIMESTAMP heap of each set (§5).

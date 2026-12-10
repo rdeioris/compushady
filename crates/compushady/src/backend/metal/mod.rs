@@ -296,6 +296,31 @@ pub(crate) const QUEUES: usize = 3;
 /// from a command buffer of `Gpu::sync` that waits for the other queues first.
 pub(crate) type Gate = (Retained<ProtocolObject<dyn MTLSharedEvent>>, u64);
 
+/// Whether `device` has 64-bit atomic min and max on device memory: Apple8 GPUs (M2) and later
+/// with MSL 3.1 (macOS 14), checked by compiling a kernel that uses them.
+fn int64_min_max(device: &MtlDevice) -> bool {
+    if !device.supportsFamily(MTLGPUFamily::Apple8) {
+        return false;
+    }
+    let source = objc2_foundation::NSString::from_str(
+        "#include <metal_stdlib>
+using namespace metal;
+kernel void probe(device atomic_ulong* k [[buffer(0)]]) { atomic_min_explicit(k, 1ul, memory_order_relaxed); atomic_max_explicit(k, 1ul, memory_order_relaxed); }
+",
+    );
+    let options = MTLCompileOptions::new();
+    options.setLanguageVersion(MTLLanguageVersion::Version3_1);
+    device.newLibraryWithSource_options_error(&source, Some(&options)).is_ok()
+}
+
+/// MSL with the 64-bit atomic min and max helpers (`shaders::msl_int64`) needs the capability.
+pub(crate) fn check_int64_min_max(gpu: &Gpu, msl: &str) -> Result<()> {
+    if msl.contains("cs_atomic64_") && !gpu.int64_min_max {
+        return Err(Error::Unsupported("64-bit atomic min and max need Capabilities::int64_atomics_min_max (Apple8 GPUs, macOS 14)".into()));
+    }
+    Ok(())
+}
+
 pub(crate) struct Gpu {
     pub device: Retained<MtlDevice>,
     /// Main, compute and copy (`QUEUES`).
@@ -337,6 +362,8 @@ pub(crate) struct Gpu {
     /// `BackendOptions::breadcrumbs`: lists' command buffers report their encoders' execution
     /// status, and a failure keeps what it tells (spec §6.2).
     pub breadcrumbs: bool,
+    /// 64-bit atomic min and max on device memory (`Capabilities::int64_atomics_min_max`).
+    pub int64_min_max: bool,
     /// What the most telling failed command buffer told (with breadcrumbs), for `lost_info`
     /// (`keep_failure`).
     pub failure: Mutex<Option<Failure>>,
@@ -726,6 +753,7 @@ impl MetalDevice {
         let timestamp_set = timestamps::timestamp_set(&device);
         let correlation = Mutex::new(timestamps::Correlation::new(&device));
         let scratch = device.newBufferWithLength_options(16, MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked).expect("Metal timestamp scratch buffer");
+        let int64_min_max = int64_min_max(&device);
         let gpu = Gpu {
             device,
             queues,
@@ -743,6 +771,7 @@ impl MetalDevice {
             sample_pool: Mutex::new(timestamps::SamplePool::default()),
             queue_lock: lock,
             breadcrumbs,
+            int64_min_max,
             failure: Mutex::new(None),
         };
         Self { gpu: Arc::new(gpu), info }
@@ -804,6 +833,8 @@ impl DeviceImpl for MetalDevice {
             // No descriptor heaps; a bindless table (tier 2 argument buffer) takes a TLAS by its
             // gpuResourceID (`bindless`).
             heap_acceleration_structures: self.gpu.device.supportsRaytracing() && self.gpu.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2, shared_memory: false,
+            // Translated from SPIR-V by `shaders::msl_int64`; no other 64-bit atomic.
+            int64_atomics_min_max: self.gpu.int64_min_max && cfg!(feature = "spirv-cross"),
             // A GPU draw count would need an indirect command buffer: no native call takes one.
             draw_indirect_count: false }
     }

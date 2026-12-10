@@ -778,6 +778,9 @@ Shaders can run every atomic operation on 64-bit integers where the device allow
 * `has_int64_atomics`: in storage buffers (`RWStructuredBuffer<uint64_t>`, WGSL
   `array<atomic<u64>>`), and in byte-address buffers on D3D12 only;
 * `has_int64_atomics_shared`: in group-shared memory too. It implies `has_int64_atomics`.
+* `has_int64_atomics_min_max`: unsigned min and max only, in storage buffers, their original
+  value unread (`InterlockedMin`/`InterlockedMax` on `RWStructuredBuffer<uint64_t>` without the
+  third argument). Implied by `has_int64_atomics`; Metal has it alone, from M2 GPUs.
 
 ```py
 import compushady

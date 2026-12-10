@@ -2722,6 +2722,7 @@ impl DeviceImpl for VulkanDevice {
             reusable_lists: true,
             int64_atomics: l.as_ref().is_some_and(|l| l.int64_atomics),
             int64_atomics_shared: l.as_ref().is_some_and(|l| l.int64_atomics_shared),
+            int64_atomics_min_max: l.as_ref().is_some_and(|l| l.int64_atomics),
             // Spec 2026-12-02-async-queues §3.3, §6.2: true where the kind has a physical queue
             // of its own (copy may share the compute queue's). An aliased copy queue's
             // `copy_timestamps` is set by `Device::capabilities`.

@@ -608,6 +608,13 @@ pub unsafe extern "C" fn compushady_device_has_int64_atomics_shared(device: *con
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().int64_atomics_shared) as u32
 }
 
+/// 1 when shaders can use unsigned 64-bit atomic min and max on storage buffers, their original
+/// value unread (`Capabilities::int64_atomics_min_max`: also on Metal from M2 GPUs).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_int64_atomics_min_max(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().int64_atomics_min_max) as u32
+}
+
 /// Create a buffer. `format` 0 = untyped; `heap` may be NULL.
 /// Dynamic constant buffers (`dynamic_cbv` of the create functions, `Capabilities::dynamic_constant_buffers`).
 #[unsafe(no_mangle)]
@@ -5150,6 +5157,8 @@ mod tests {
         assert_eq!(unsafe { compushady_device_has_int64_atomics_shared(device) }, caps.int64_atomics_shared as u32);
         assert_eq!(unsafe { compushady_device_has_int64_atomics(ptr::null()) }, 0);
         assert_eq!(unsafe { compushady_device_has_int64_atomics_shared(ptr::null()) }, 0);
+        assert_eq!(unsafe { compushady_device_has_int64_atomics_min_max(device) }, caps.int64_atomics_min_max as u32);
+        assert_eq!(unsafe { compushady_device_has_int64_atomics_min_max(ptr::null()) }, 0);
         unsafe { compushady_device_free(device) };
     }
 
