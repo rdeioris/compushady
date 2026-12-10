@@ -46,7 +46,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
   * DRM/KMS to present straight to a display from a Linux console, with no X11 or Wayland.
 * **Multithreading:** the GIL is released while the GPU works.
 * **Python 3.6+**, through ctypes: one wheel per platform serves every Python version. No
-  compiler and no numpy needed.
+  compiler and no numpy needed; with numpy, or any DLPack library such as PyTorch, mapped
+  buffers are arrays with no copy.
 * **Rust crate** (`compushady`) and **JavaScript/WebAssembly** package (see [js/](https://github.com/rdeioris/compushady/blob/main/js/README.md)),
   sharing the same core.
 
@@ -299,6 +300,38 @@ floats[:] = numpy.linspace(0, 1, 256)    # written straight into the buffer
 texture = Texture2D(64, 32, R8G8B8A8_UNORM)
 texture.from_numpy(numpy.zeros((32, 64, 4), dtype="uint8"))
 pixels = texture.to_numpy()              # shape (32, 64, 4), uint8, row padding removed
+```
+
+* HEAP_UPLOAD and HEAP_READBACK buffers also speak [DLPack](https://dmlc.github.io/dlpack/latest/),
+  so numpy, PyTorch, JAX and the other array libraries wrap the mapped memory with no copy,
+  and without compushady needing any of them:
+  * the buffer itself is a DLPack producer (`__dlpack__`, `__dlpack_device__`) of flat uint8
+    on the CPU device: `numpy.from_dlpack(buffer)`, `torch.from_dlpack(buffer)`;
+  * `as_dlpack(dtype="uint8", shape=None, offset=0)` says what the bytes are, like `numpy()`:
+    `dtype` is a name ("float32", "int16", "bool"...) or a numpy or torch dtype;
+  * the array a consumer makes keeps the buffer alive, as `map()` views do: the memory is
+    released when both the `Buffer` and the last array (or unconsumed capsule) are gone;
+  * a readback buffer is exported read-only. That needs a DLPack 1.0 consumer (current numpy and
+    PyTorch are; PyTorch has no read-only tensors, so do not write to one over a readback
+    buffer); an older consumer gets a copy of the bytes instead, or a `BufferError` if it
+    asked for `copy=False`;
+  * not for range views, and not on the wgpu backend (as `map()`).
+* `compushady.from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None)` goes
+  the other way: a new buffer holding a copy of a CPU tensor (anything with `__dlpack__`, or a
+  "dltensor" capsule). The tensor must be C-contiguous; one living on a GPU is refused with a
+  `BufferError` (move it to the CPU first: sharing GPU memory is a separate feature). This
+  works on every backend.
+
+```python
+import torch
+import compushady
+from compushady import Buffer, HEAP_UPLOAD
+
+staging = Buffer(1024, HEAP_UPLOAD)
+weights = torch.from_dlpack(staging.as_dlpack("float32", (16, 16)))  # no copy
+weights.normal_()                                 # written straight into the buffer
+
+on_gpu = compushady.from_dlpack(torch.ones(4, 4))  # a 64 byte HEAP_DEFAULT buffer
 ```
 
 

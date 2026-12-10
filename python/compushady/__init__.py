@@ -257,6 +257,27 @@ def _numpy():
     return numpy
 
 
+def from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None):
+    """A new Buffer holding a copy of a CPU tensor: any object with ``__dlpack__`` (numpy
+    arrays, torch tensors...) or a "dltensor" capsule. The buffer has the tensor's size in
+    bytes and nothing of its dtype or shape. The tensor must be C-contiguous and on the CPU:
+    sharing GPU memory through DLPack is a separate feature (GPU memory export)."""
+    from . import _dlpack
+
+    tensor = _dlpack.Imported(obj)
+    try:
+        if not tensor.nbytes:
+            raise ValueError("from_dlpack needs a tensor with at least one element")
+        buffer = Buffer(tensor.nbytes, heap_type, stride, format, device=device)
+        staging = buffer if heap_type == HEAP_UPLOAD else Buffer(tensor.nbytes, HEAP_UPLOAD, device=device)
+        staging.upload(tensor.memory)
+        if staging is not buffer:
+            staging.copy_to(buffer)
+    finally:
+        tensor.close()
+    return buffer
+
+
 def get_best_device():
     if "COMPUSHADY_DEVICE" in os.environ:
         return get_discovered_devices()[int(os.environ["COMPUSHADY_DEVICE"])]
@@ -576,6 +597,26 @@ class Buffer(Resource):
         if self.handle.heap_type == HEAP_READBACK:
             array.flags.writeable = False
         return array if shape is None else array.reshape(shape)
+
+    def as_dlpack(self, dtype="uint8", shape=None, offset=0):
+        """The mapped memory (``map()``) as an object ``from_dlpack`` of numpy, torch and other
+        DLPack consumers wraps with no copy: elements of ``dtype`` (a name such as "float32",
+        or a numpy or torch dtype) in ``shape``. ``shape`` None: one dimension, as many whole
+        elements as fit after ``offset``. The consumer's array keeps the buffer alive. The
+        buffer itself is such an object too, of flat uint8. Read-only for readback buffers."""
+        from . import _dlpack
+
+        self.map()  # refuses what cannot be mapped
+        return _dlpack.View(self, dtype, shape, offset, self.handle.heap_type == HEAP_READBACK)
+
+    def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+        """The DLPack capsule of ``as_dlpack()``. A consumer older than DLPack 1.0 (no
+        ``max_version``) cannot be told that readback memory is read-only: it gets a copy,
+        or a BufferError with ``copy=False``."""
+        return self.as_dlpack().__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
+
+    def __dlpack_device__(self):
+        return (1, 0)  # kDLCPU: the mapping is system memory
 
     def upload_numpy(self, array, offset=0):
         """``upload`` of an array of any shape (copied first only when not contiguous)."""
