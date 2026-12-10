@@ -525,6 +525,7 @@ _sig("compushady_resource_upload_chunked", [_vp, _vp, _usize, _u32, _vp, _usize]
 _sig("compushady_resource_readback", [_vp, _u64, _u64, _vp, _usize, ctypes.POINTER(_usize)])
 _sig("compushady_resource_readback_into", [_vp, _vp, _usize, _u64])
 _sig("compushady_resource_readback2d", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
+_sig("compushady_resource_map", [_vp, ctypes.POINTER(_vp), ctypes.POINTER(_u64)])
 _sig("compushady_resource_copy_to", [_vp, _vp, ctypes.POINTER(_CopyRegion)])
 _sig("compushady_resource_bind_tile", [_vp, _u32, _u32, _u32, _vp, _u64, _u32])
 _sig("compushady_device_create_sampler", [_vp, _u32, _u32, _u32, _u32, _u32, _out])
@@ -832,6 +833,67 @@ def _take_string(ptr):
         _lib.compushady_string_free(ptr)
 
 
+class _PyBuffer(ctypes.Structure):
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.c_void_p),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.c_void_p),
+        ("strides", ctypes.c_void_p),
+        ("suboffsets", ctypes.c_void_p),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+try:
+    # CPython: read-only buffers are read in place and bytes results are filled in place.
+    _get_buffer = ctypes.pythonapi.PyObject_GetBuffer
+    _get_buffer.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBuffer), ctypes.c_int]
+    _get_buffer.restype = ctypes.c_int
+    _release_buffer = ctypes.pythonapi.PyBuffer_Release
+    _release_buffer.argtypes = [ctypes.POINTER(_PyBuffer)]
+    _release_buffer.restype = None
+    _new_bytes = ctypes.pythonapi.PyBytes_FromStringAndSize
+    _new_bytes.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t]
+    _new_bytes.restype = ctypes.py_object
+    _bytes_address = ctypes.pythonapi.PyBytes_AsString
+    _bytes_address.argtypes = [ctypes.py_object]
+    _bytes_address.restype = ctypes.c_void_p
+    _CPYTHON = True
+except Exception:
+    _CPYTHON = False
+
+
+class _Pinned(object):
+    """The address of a buffer-protocol object (PyObject_GetBuffer), held until dropped."""
+
+    def __init__(self, obj):
+        self.view = _PyBuffer()
+        self.held = False
+        _get_buffer(obj, ctypes.byref(self.view), 0)  # PyBUF_SIMPLE; raises BufferError
+        self.held = True
+
+    def __del__(self):
+        if getattr(self, "held", False):
+            self.held = False
+            _release_buffer(ctypes.byref(self.view))
+
+
+def _filled_bytes(size, fill):
+    """bytes of ``size`` written by ``fill(address)``: one copy on CPython."""
+    if _CPYTHON and size > 0:
+        out = _new_bytes(None, size)
+        fill(_bytes_address(out))
+        return out
+    out = ctypes.create_string_buffer(max(size, 1))
+    fill(ctypes.addressof(out))
+    return out.raw[:size]
+
+
 def _readable(data):
     """(pointer, length, keepalive) for any bytes-like object."""
     if isinstance(data, bytes):
@@ -840,6 +902,9 @@ def _readable(data):
     if view.format != "B" or view.ndim != 1:
         view = view.cast("B")
     if view.readonly:
+        if _CPYTHON and view.c_contiguous:
+            pinned = _Pinned(view)
+            return _vp(pinned.view.buf), pinned.view.len, (view, pinned)
         data = view.tobytes()
         return ctypes.cast(ctypes.c_char_p(data), _vp), len(data), data
     array = (ctypes.c_char * view.nbytes).from_buffer(view)
@@ -1523,10 +1588,19 @@ class Resource(_Labelled):
 
     def readback(self, size=0, offset=0):
         wanted = size if size else max(self.size - offset, 0)
-        out = ctypes.create_string_buffer(max(wanted, 1))
         written = _usize()
-        _check(_lib.compushady_resource_readback(self, size, offset, out, wanted, ctypes.byref(written)))
-        return out.raw[: written.value]
+        out = _filled_bytes(wanted, lambda address: _check(_lib.compushady_resource_readback(self, size, offset, address, wanted, ctypes.byref(written))))
+        return out if written.value == wanted else out[: written.value]
+
+    def map(self, readonly):
+        ptr, size = _vp(), _u64()
+        _check(_lib.compushady_resource_map(self, ctypes.byref(ptr), ctypes.byref(size)))
+        array = (ctypes.c_ubyte * size.value).from_address(ptr.value)
+        array._compushady_owner = self  # the memory lives as long as the native resource
+        view = memoryview(array).cast("B")
+        if readonly and hasattr(view, "toreadonly"):
+            view = view.toreadonly()
+        return view
 
     def readback_to_buffer(self, buffer, offset=0):
         ptr, length, keep = _writable(buffer)
@@ -1534,9 +1608,7 @@ class Resource(_Labelled):
 
     def readback2d(self, pitch, width, height, bytes_per_pixel):
         wanted = width * height * bytes_per_pixel
-        out = ctypes.create_string_buffer(max(wanted, 1))
-        _check(_lib.compushady_resource_readback2d(self, pitch, width, height, bytes_per_pixel, out, wanted))
-        return out.raw[:wanted]
+        return _filled_bytes(wanted, lambda address: _check(_lib.compushady_resource_readback2d(self, pitch, width, height, bytes_per_pixel, address, wanted)))
 
     def copy_to(
         self,

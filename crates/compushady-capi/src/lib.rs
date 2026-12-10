@@ -891,6 +891,24 @@ pub unsafe extern "C" fn compushady_resource_readback_into(resource: *const Comp
     guard(|| unsafe { obj(resource)? }.0.readback_into(unsafe { bytes_mut_arg(dst, dst_len) }, offset).check())
 }
 
+/// The address and size of a host-visible buffer's own memory (no copy). Valid until the
+/// resource is freed; every call returns the same address.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_map(resource: *const CompushadyResource, data: *mut *mut u8, size: *mut u64) -> i32 {
+    guard(|| {
+        if data.is_null() || size.is_null() {
+            return Err(set_error(COMPUSHADY_ERROR_VALUE, "unexpected NULL output pointer".into()));
+        }
+        // The `Mapped` is dropped here: the address stays valid while the caller holds the resource.
+        let mapped = unsafe { obj(resource)? }.0.map().check()?;
+        unsafe {
+            *data = mapped.as_ptr();
+            *size = mapped.len() as u64;
+        }
+        Ok(())
+    })
+}
+
 /// Read rows laid out with `pitch` into `dst` (must hold `width * height * bytes_per_pixel`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_resource_readback2d(resource: *const CompushadyResource, pitch: u32, width: u32, height: u32, bytes_per_pixel: u32, dst: *mut u8, dst_len: usize) -> i32 {

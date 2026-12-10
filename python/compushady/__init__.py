@@ -493,6 +493,16 @@ class Buffer(Resource):
         pitch, width, height, bytes_per_pixel = _rows(pitch, width, height, bytes_per_pixel, texture, mip, plane)
         return self.handle.readback2d(pitch, width, height, bytes_per_pixel)
 
+    def map(self):
+        """A memoryview (format 'B') of the buffer's own memory: no copy in either direction.
+        HEAP_UPLOAD and HEAP_READBACK buffers only, not range views, not on the wgpu backend.
+        Writable for upload buffers; read-only for readback buffers on Python 3.8+ (on older
+        versions do not write it). The view keeps the buffer alive. Readback memory shows what
+        finished work wrote."""
+        if getattr(self, "_parent", None) is not None:
+            raise ValueError("views cannot be mapped: map the buffer itself")
+        return self.handle.map(self.handle.heap_type == HEAP_READBACK)
+
     def view(self, offset=0, size=0, stride=0, format=0):
         """A range view of the buffer: ``size`` bytes (0: to the end) at ``offset``, with its own
         ``stride`` (structured) or ``format`` (typed; 0: the buffer's), bound like a buffer as
