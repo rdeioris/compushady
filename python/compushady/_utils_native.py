@@ -23,6 +23,7 @@ class _WindowDesc(ctypes.Structure):
         ("format", _u32),
         ("num_buffers", _u32),
         ("close_on_request", _u32),
+        ("color_space", _u32),
     ]
 
 
@@ -138,6 +139,10 @@ if HAS_UTILS_WINDOW:
         _sig("compushady_utils_app_run", [_vp, FRAME_CALLBACK, _vp])
     _sig("compushady_utils_window_is_open", [_vp, _u64, ctypes.POINTER(_u32)])
     _sig("compushady_utils_window_size", [_vp, _u64, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
+    _sig("compushady_utils_window_surface_formats", [_vp, _u64, _vp, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)])
+    _sig("compushady_utils_window_swapchain_format", [_vp, _u64, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
+    _sig("compushady_utils_window_display_info", [_vp, _u64, _vp])
+    _sig("compushady_utils_window_set_hdr_metadata", [_vp, _u64, _vp])
     _sig("compushady_utils_window_scale_factor", [_vp, _u64, ctypes.POINTER(ctypes.c_double)])
     _sig("compushady_utils_window_close", [_vp, _u64])
     _sig("compushady_utils_window_set_title", [_vp, _u64, _cstr])

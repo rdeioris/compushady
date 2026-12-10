@@ -237,7 +237,7 @@ impl ApplicationHandler for App {
             .create_window(Window::default_attributes().with_title(title).with_inner_size(winit::dpi::PhysicalSize::new(self.size.0, self.size.1)))
             .expect("window");
         let size = window.inner_size();
-        let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width: size.width, height: size.height };
+        let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width: size.width, height: size.height, color_space: None };
         let swapchain =
             unsafe { self.device.create_swapchain(window.display_handle().unwrap().as_raw(), window.window_handle().unwrap().as_raw(), desc) }.expect("swapchain");
         let (accum, output, compute) = self.targets(swapchain.width(), swapchain.height()).expect("targets");

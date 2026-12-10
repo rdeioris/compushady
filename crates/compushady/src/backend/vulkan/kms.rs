@@ -286,6 +286,9 @@ impl KmsSwapchain {
                 "presenting to KMS needs VK_EXT_image_drm_format_modifier, VK_EXT_external_memory_dma_buf and VK_KHR_external_memory_fd".into(),
             ));
         }
+        if let Some(space) = desc.color_space.filter(|s| s.is_hdr()) {
+            return Err(crate::backend::unlisted_pair(desc.format, space));
+        }
         let (card, path) = if fd >= 0 {
             let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| Error::Value(format!("the DRM fd {fd} cannot be duplicated: {e}")))?;
             (Card(owned), format!("fd {fd}"))
@@ -486,6 +489,14 @@ fn barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) -> vk::
 }
 
 impl SwapchainImpl for KmsSwapchain {
+    fn format(&self) -> Format {
+        if self.vk_format == vk::Format::B8G8R8A8_UNORM { Format::B8G8R8A8_UNORM } else { Format::R8G8B8A8_UNORM }
+    }
+
+    fn color_space(&self) -> crate::ColorSpace {
+        crate::ColorSpace::Srgb
+    }
+
     fn size(&self) -> (u32, u32) {
         let (w, h) = self.mode.size();
         (u32::from(w), u32::from(h))

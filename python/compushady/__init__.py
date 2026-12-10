@@ -782,11 +782,52 @@ class VideoEncoder(object):
 
 class Swapchain:
     def __init__(
-        self, window_handle, format, num_buffers=3, device=None, width=0, height=0
+        self, window_handle, format, num_buffers=3, device=None, width=0, height=0, color_space=None
     ):
+        """``color_space``: "srgb", "scrgb" (linear values in R16G16B16A16_FLOAT, 1.0 is SDR
+        white) or "hdr10" (PQ-encoded BT.2020 values in R10G10B10A2_UNORM): exactly that
+        colour space with exactly ``format``, or NotImplementedError when the window's display
+        does not take the pair now (``Device.surface_formats`` lists those it takes). None, as
+        before: SDR, converting from ``format`` when the window has another; on D3D12
+        R10G10B10A2_UNORM is HDR10 and R16G16B16A16_FLOAT scRGB, as they always were.
+        ``present`` to an HDR swapchain takes textures of its format only: nothing is tone
+        mapped."""
         self.device = device if device else get_current_device()
         self.handle = self.device.create_swapchain(
-            window_handle, format, num_buffers, width, height
+            window_handle, format, num_buffers, width, height, color_space
+        )
+
+    @property
+    def format(self):
+        """The format of the swapchain images."""
+        return self.handle.format
+
+    @property
+    def color_space(self):
+        """"srgb", "scrgb" or "hdr10": what was chosen."""
+        return self.handle.color_space
+
+    def display_info(self):
+        """The display the window is on now: a ``DisplayInfo`` with ``hdr`` and, where the
+        system reports them (None otherwise), ``max_luminance``, ``max_full_frame_luminance``,
+        ``min_luminance``, ``sdr_white`` (nits) and ``edr_headroom``."""
+        return self.handle.display_info()
+
+    def set_hdr_metadata(
+        self,
+        max_mastering_luminance=1000.0,
+        min_mastering_luminance=0.001,
+        max_content_light_level=1000.0,
+        max_frame_average_light_level=400.0,
+        red=(0.708, 0.292),
+        green=(0.170, 0.797),
+        blue=(0.131, 0.046),
+        white=(0.3127, 0.3290),
+    ):
+        """Describe the content of an HDR swapchain to the display: luminances in nits, CIE xy
+        chromaticities of the mastering display (BT.2020 and D65 by default)."""
+        self.handle.set_hdr_metadata(
+            red, green, blue, white, max_mastering_luminance, min_mastering_luminance, max_content_light_level, max_frame_average_light_level
         )
 
     @property
@@ -1097,6 +1138,7 @@ class Compute(_NamedBind):
 
 
 from compushady._native import Device  # noqa: E402,F401  (Device.adopt)
+from compushady._native import DisplayInfo  # noqa: E402,F401  (Swapchain.display_info)
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)
 from compushady._native import (  # noqa: E402,F401

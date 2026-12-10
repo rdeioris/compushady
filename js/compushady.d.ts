@@ -499,8 +499,10 @@ export declare class Queue {
 
 export declare class Swapchain {
   /** Present to a canvas; its current width/height is the swapchain size. */
-  constructor(canvas: HTMLCanvasElement | OffscreenCanvas, format?: number, numBuffers?: number, device?: Device);
+  constructor(canvas: HTMLCanvasElement | OffscreenCanvas, format?: number, numBuffers?: number, device?: Device, colorSpace?: "srgb");
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+  /** Always "srgb" in the browser. */
+  readonly colorSpace: "srgb";
   readonly width: number;
   readonly height: number;
   /** Copy `texture` to the canvas at `(x, y)`, converting its format when needed. */

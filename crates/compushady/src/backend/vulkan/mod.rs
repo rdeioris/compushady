@@ -1205,6 +1205,10 @@ impl VulkanDevice {
             let swapchain = self.instance.surfaces && has(ash::khr::swapchain::NAME);
             if swapchain {
                 extensions.push(ash::khr::swapchain::NAME);
+                // Swapchain::set_hdr_metadata; swapchain.rs asks the same question.
+                if has(ash::ext::hdr_metadata::NAME) {
+                    extensions.push(ash::ext::hdr_metadata::NAME);
+                }
             }
             // SPIR-V compiled with CompileOptions::debug_info for Vulkan 1.2+ uses
             // SPV_KHR_non_semantic_info. It is core in Vulkan 1.3, but the instance asks for 1.2,
@@ -3091,6 +3095,14 @@ impl DeviceImpl for VulkanDevice {
             return Err(Error::Unsupported("KMS presentation (Linux, `kms` feature)".into()));
         }
         Ok(Arc::new(unsafe { swapchain::VulkanSwapchain::new(self.instance.clone(), self.physical, logical, display, window, desc)? }))
+    }
+    unsafe fn surface_formats(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
+        let logical = self.logical()?;
+        if matches!(display, raw_window_handle::RawDisplayHandle::Drm(_)) {
+            // KMS scans out 8-bit XRGB or XBGR
+            return Ok(vec![(Format::B8G8R8A8_UNORM, crate::ColorSpace::Srgb), (Format::R8G8B8A8_UNORM, crate::ColorSpace::Srgb)]);
+        }
+        unsafe { swapchain::surface_formats(&self.instance, self.physical, &logical, display, window) }
     }
 
     fn debug_messages(&self) -> Vec<String> {

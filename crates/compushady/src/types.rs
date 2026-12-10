@@ -555,11 +555,103 @@ pub struct SwapchainDesc {
     /// Used only when the window system does not dictate the size.
     pub width: u32,
     pub height: u32,
+    /// `Some`: exactly this colour space, with exactly `format`; a pair the surface does not
+    /// list (`Device::surface_formats`) is `Error::Unsupported`, never replaced by another.
+    /// `None`: SDR, with the format fallback described above. Two exceptions on D3D12, kept
+    /// from the original compushady: `R10G10B10A2_UNORM` is HDR10 where the display takes it,
+    /// and `R16G16B16A16_FLOAT` is scRGB. `Swapchain::color_space` says what was chosen.
+    pub color_space: Option<ColorSpace>,
 }
 
 impl Default for SwapchainDesc {
     fn default() -> Self {
-        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0 }
+        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0, color_space: None }
+    }
+}
+
+/// How the display reads the values of a swapchain. compushady does no tone mapping: the
+/// shaders write values that are already in the colour space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ColorSpace {
+    /// SDR: sRGB-encoded values, BT.709 primaries.
+    #[default]
+    Srgb,
+    /// Linear values with BT.709 primaries in `R16G16B16A16_FLOAT`: 1.0 is SDR white (80
+    /// nits), values above it are brighter.
+    ScRgbLinear,
+    /// HDR10: BT.2020 primaries, values encoded with SMPTE ST 2084 (PQ) by the shader, in
+    /// `R10G10B10A2_UNORM` (Metal also takes `R16G16B16A16_FLOAT`).
+    Hdr10Pq,
+}
+
+impl ColorSpace {
+    /// Anything but `Srgb`.
+    pub fn is_hdr(self) -> bool {
+        self != ColorSpace::Srgb
+    }
+
+    /// "srgb", "scrgb" or "hdr10".
+    pub fn name(self) -> &'static str {
+        match self {
+            ColorSpace::Srgb => "srgb",
+            ColorSpace::ScRgbLinear => "scrgb",
+            ColorSpace::Hdr10Pq => "hdr10",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ColorSpace> {
+        [ColorSpace::Srgb, ColorSpace::ScRgbLinear, ColorSpace::Hdr10Pq].into_iter().find(|c| c.name() == name)
+    }
+}
+
+/// What is known of the display a swapchain's window is on. `None`: the system does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DisplayInfo {
+    /// The display is in an HDR mode now.
+    pub hdr: bool,
+    /// Peak luminance, in nits.
+    pub max_luminance: Option<f32>,
+    /// Peak luminance of a full white frame, in nits.
+    pub max_full_frame_luminance: Option<f32>,
+    /// In nits.
+    pub min_luminance: Option<f32>,
+    /// Nits of SDR white (the "SDR content brightness" of Windows).
+    pub sdr_white: Option<f32>,
+    /// macOS: how many times brighter than SDR white the display shows now (1.0: no headroom).
+    pub edr_headroom: Option<f32>,
+}
+
+/// The mastering display and the content of an HDR swapchain (SMPTE ST 2086 and CTA-861.3),
+/// for the display's own tone mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrMetadata {
+    /// CIE 1931 xy of the primaries and of the white point.
+    pub red: [f32; 2],
+    pub green: [f32; 2],
+    pub blue: [f32; 2],
+    pub white: [f32; 2],
+    /// In nits.
+    pub max_mastering_luminance: f32,
+    pub min_mastering_luminance: f32,
+    /// The brightest pixel of the content, in nits.
+    pub max_content_light_level: f32,
+    /// The brightest frame average of the content, in nits.
+    pub max_frame_average_light_level: f32,
+}
+
+impl Default for HdrMetadata {
+    /// BT.2020 primaries, D65 white, mastered between 0.001 and 1000 nits.
+    fn default() -> Self {
+        Self {
+            red: [0.708, 0.292],
+            green: [0.170, 0.797],
+            blue: [0.131, 0.046],
+            white: [0.3127, 0.3290],
+            max_mastering_luminance: 1000.0,
+            min_mastering_luminance: 0.001,
+            max_content_light_level: 1000.0,
+            max_frame_average_light_level: 400.0,
+        }
     }
 }
 

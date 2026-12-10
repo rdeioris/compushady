@@ -643,6 +643,17 @@ impl Device {
         }
         Ok(Swapchain { inner: self.observe(unsafe { self.inner.create_swapchain(display, window, &desc) })?, device: self.clone() })
     }
+
+    /// The (format, colour space) pairs a swapchain on this window can be created with now:
+    /// what `SwapchainDesc::color_space` `Some` accepts. The HDR pairs come and go with the
+    /// display's HDR mode.
+    ///
+    /// # Safety
+    /// `display` and `window` must be valid handles.
+    pub unsafe fn surface_formats(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
+        self.alive()?;
+        self.observe(unsafe { self.inner.surface_formats(display, window) })
+    }
 }
 
 /// Presents textures to a window.
@@ -658,10 +669,49 @@ impl Swapchain {
     pub fn height(&self) -> u32 {
         self.inner.size().1
     }
-    /// Copy `texture` to the next image at `(x, y)` (clipped) and present it.
+    /// The format of the swapchain images: the one asked for, or the one chosen in its place
+    /// when no colour space was given and the surface lacks it.
+    pub fn format(&self) -> Format {
+        self.inner.format()
+    }
+    /// The colour space the display reads the images in.
+    pub fn color_space(&self) -> ColorSpace {
+        self.inner.color_space()
+    }
+    /// The display the window is on now (it changes when the window moves, and when HDR is
+    /// switched on or off).
+    pub fn display_info(&self) -> DisplayInfo {
+        self.inner.display_info()
+    }
+    /// Describe the content to the display. `Error::Unsupported` on a swapchain that is not in
+    /// an HDR colour space, and where the system has no such call.
+    pub fn set_hdr_metadata(&self, metadata: &HdrMetadata) -> Result<()> {
+        if !self.color_space().is_hdr() {
+            return Err(Error::Unsupported("HDR metadata on a swapchain that is not in an HDR colour space".into()));
+        }
+        let m = metadata;
+        let xy = [m.red, m.green, m.blue, m.white];
+        let nits = [m.max_mastering_luminance, m.min_mastering_luminance, m.max_content_light_level, m.max_frame_average_light_level];
+        if xy.iter().flatten().any(|v| !(0.0..=1.0).contains(v)) || nits.iter().any(|v| !(0.0..=65535.0).contains(v)) || m.min_mastering_luminance > m.max_mastering_luminance {
+            return Err(Error::Value(format!("invalid HDR metadata {m:?}: chromaticities are 0 to 1, luminances 0 to 65535 nits")));
+        }
+        self.device.lost.observe(self.inner.set_hdr_metadata(metadata))
+    }
+    /// Copy `texture` to the next image at `(x, y)` (clipped) and present it. With an HDR
+    /// colour space the texture must have the swapchain's format: nothing is converted, since
+    /// that would read SDR values as HDR ones.
     pub fn present(&self, texture: &Resource, x: u32, y: u32) -> Result<()> {
         if texture.info().texture.is_none_or(|t| t.dimension != TextureDimension::D2) {
             return Err(Error::Value("Expected a Texture2D object".into()));
+        }
+        let (format, space) = (self.inner.format(), self.inner.color_space());
+        if space.is_hdr() && texture.info().texture.is_some_and(|t| t.format != format) {
+            return Err(Error::Value(format!(
+                "a {} swapchain presents {} textures only, not {}",
+                space.name(),
+                format.name().unwrap_or("?"),
+                texture.info().texture.and_then(|t| t.format.name()).unwrap_or("?")
+            )));
         }
         // The present path (swapchain or KMS) reads the texture with a submission of its own,
         // whatever state the lists left it in: a list with only a full barrier settles it (and,

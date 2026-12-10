@@ -110,6 +110,48 @@ class _ResourceInfo(ctypes.Structure):
     ]
 
 
+class _DisplayInfo(ctypes.Structure):
+    _fields_ = [("hdr", ctypes.c_uint32)] + [
+        (name, ctypes.c_float) for name in ("max_luminance", "max_full_frame_luminance", "min_luminance", "sdr_white", "edr_headroom")
+    ]
+
+
+class _HdrMetadata(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_float * 2) for name in ("red", "green", "blue", "white")] + [
+        (name, ctypes.c_float)
+        for name in ("max_mastering_luminance", "min_mastering_luminance", "max_content_light_level", "max_frame_average_light_level")
+    ]
+
+
+# SwapchainDesc::color_space: None is "not given"
+_COLOR_SPACES = {None: 0, "srgb": 1, "scrgb": 2, "hdr10": 3}
+_COLOR_SPACE_NAMES = {1: "srgb", 2: "scrgb", 3: "hdr10"}
+
+
+def _color_space(color_space):
+    if color_space not in _COLOR_SPACES:
+        raise ValueError("color_space must be None, 'srgb', 'scrgb' or 'hdr10', not {0!r}".format(color_space))
+    return _COLOR_SPACES[color_space]
+
+
+class DisplayInfo(object):
+    """The display a swapchain's window is on: ``hdr`` (it is in an HDR mode), and, where the
+    system reports them (None otherwise), ``max_luminance``, ``max_full_frame_luminance``,
+    ``min_luminance`` and ``sdr_white`` in nits and ``edr_headroom`` (macOS: how many times
+    brighter than SDR white the display shows now)."""
+
+    __slots__ = ("hdr", "max_luminance", "max_full_frame_luminance", "min_luminance", "sdr_white", "edr_headroom")
+
+    def __init__(self, info):
+        self.hdr = bool(info.hdr)
+        for name in self.__slots__[1:]:
+            value = getattr(info, name)
+            setattr(self, name, value if value >= 0 else None)
+
+    def __repr__(self):
+        return "DisplayInfo({0})".format(", ".join("{0}={1!r}".format(name, getattr(self, name)) for name in self.__slots__))
+
+
 class _CopyRegion(ctypes.Structure):
     _fields_ = [
         ("size", ctypes.c_uint64),
@@ -568,6 +610,11 @@ _sig(
 )
 _sig("compushady_shader_free", [_vp], None)
 _sig("compushady_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_device_create_swapchain2", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_device_surface_formats", [_vp, _u32, _usize, _usize, _vp, _usize, ctypes.POINTER(_usize)])
+_sig("compushady_swapchain_format", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
+_sig("compushady_swapchain_display_info", [_vp, ctypes.POINTER(_DisplayInfo)])
+_sig("compushady_swapchain_set_hdr_metadata", [_vp, ctypes.POINTER(_HdrMetadata)])
 _sig("compushady_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
 _sig("compushady_swapchain_present", [_vp, _vp, _u32, _u32])
 _sig("compushady_swapchain_free", [_vp], None)
@@ -1499,12 +1546,9 @@ class Device(_Handle):
         raytracer._keep = [list(cbv), list(srv), list(uav), list(samplers)]
         return raytracer
 
-    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0):
-        """``window_handle`` as the legacy module took it: an HWND (int) on Windows, a
-        ``(display, window)`` X11 tuple on Linux, or an explicit ``(kind, display, window)``
-        tuple with kind in "win32", "xlib", "xcb", "wayland", "android", "drm" (for "drm":
-        ``display`` is a DRM card fd or -1 for the first connected display, ``window`` the
-        plane, 0 for the primary one)."""
+    @staticmethod
+    def _window(window_handle):
+        """(kind, display, window) of a window handle, as the C API takes them."""
         if isinstance(window_handle, tuple) and len(window_handle) == 3:
             kind, display, window = window_handle
             kind = _WINDOW_KINDS[kind]
@@ -1521,10 +1565,29 @@ class Device(_Handle):
             display = 0
         if display < 0:  # size_t argument: -1 travels as its two's complement
             display &= (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
+        return kind, display, window or 0
+
+    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0, color_space=None):
+        """``window_handle`` as the legacy module took it: an HWND (int) on Windows, a
+        ``(display, window)`` X11 tuple on Linux, or an explicit ``(kind, display, window)``
+        tuple with kind in "win32", "xlib", "xcb", "wayland", "android", "drm" (for "drm":
+        ``display`` is a DRM card fd or -1 for the first connected display, ``window`` the
+        plane, 0 for the primary one). ``color_space``: None, "srgb", "scrgb" or "hdr10"."""
+        kind, display, window = self._window(window_handle)
         handle = _create(
-            _lib.compushady_device_create_swapchain, self, kind, display, window or 0, format, num_buffers, width, height
+            _lib.compushady_device_create_swapchain2, self, kind, display, window, format, num_buffers, width, height, _color_space(color_space)
         )
         return Swapchain(handle)
+
+    def surface_formats(self, window_handle):
+        """The (format, color_space) pairs a swapchain on this window can be created with now;
+        color_space is "srgb", "scrgb" or "hdr10"."""
+        kind, display, window = self._window(window_handle)
+        count = _usize()
+        _check(_lib.compushady_device_surface_formats(self, kind, display, window, None, 0, ctypes.byref(count)))
+        pairs = (_u32 * (2 * count.value))()
+        _check(_lib.compushady_device_surface_formats(self, kind, display, window, pairs, count.value, ctypes.byref(count)))
+        return [(pairs[2 * i], _COLOR_SPACE_NAMES[pairs[2 * i + 1]]) for i in range(min(count.value, len(pairs) // 2))]
 
 
 class Heap(_Labelled):
@@ -2044,6 +2107,37 @@ class Swapchain(_Handle):
 
     def present(self, resource, x=0, y=0):
         _check(_lib.compushady_swapchain_present(self, resource, x, y))
+
+    def _format(self):
+        format, color_space = _u32(), _u32()
+        _check(_lib.compushady_swapchain_format(self, ctypes.byref(format), ctypes.byref(color_space)))
+        return format.value, _COLOR_SPACE_NAMES[color_space.value]
+
+    @property
+    def format(self):
+        return self._format()[0]
+
+    @property
+    def color_space(self):
+        return self._format()[1]
+
+    def display_info(self):
+        info = _DisplayInfo()
+        _check(_lib.compushady_swapchain_display_info(self, ctypes.byref(info)))
+        return DisplayInfo(info)
+
+    def set_hdr_metadata(self, red, green, blue, white, max_mastering_luminance, min_mastering_luminance, max_content_light_level, max_frame_average_light_level):
+        metadata = _HdrMetadata(
+            (ctypes.c_float * 2)(*red),
+            (ctypes.c_float * 2)(*green),
+            (ctypes.c_float * 2)(*blue),
+            (ctypes.c_float * 2)(*white),
+            max_mastering_luminance,
+            min_mastering_luminance,
+            max_content_light_level,
+            max_frame_average_light_level,
+        )
+        _check(_lib.compushady_swapchain_set_hdr_metadata(self, ctypes.byref(metadata)))
 
 
 class CommandList(_Handle):

@@ -13,8 +13,8 @@ use windows::core::Interface;
 
 use super::resource::{D3d12Resource, transition, weak};
 use super::{Logical, dxgi_format, hr};
-use crate::backend::{ResourceImpl, SwapchainImpl};
-use crate::types::SwapchainDesc;
+use crate::backend::{ResourceImpl, SwapchainImpl, dxgi_display, unlisted_pair};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
 use crate::{Error, Format, Result};
 
 struct State {
@@ -28,6 +28,9 @@ pub struct D3d12Swapchain {
     swapchain: IDXGISwapChain3,
     hwnd: HWND,
     format: DXGI_FORMAT,
+    /// The format asked for (the buffers of an `_SRGB` one are UNORM).
+    wanted: Format,
+    color_space: ColorSpace,
     state: Mutex<State>,
 }
 
@@ -64,12 +67,41 @@ fn client_size(hwnd: HWND) -> Option<(u32, u32)> {
     Some(((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32))
 }
 
+fn dxgi_color_space(space: ColorSpace) -> DXGI_COLOR_SPACE_TYPE {
+    match space {
+        ColorSpace::Srgb => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        ColorSpace::ScRgbLinear => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        ColorSpace::Hdr10Pq => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    }
+}
+
+fn win32(window: RawWindowHandle) -> Result<HWND> {
+    match window {
+        RawWindowHandle::Win32(handle) => Ok(HWND(handle.hwnd.get() as *mut _)),
+        _ => Err(Error::Unsupported("the d3d12 backend presents only to Win32 windows".into())),
+    }
+}
+
+/// The SDR formats always; the HDR pairs while the window's display is in HDR mode.
+pub fn surface_formats(window: RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
+    let hwnd = win32(window)?;
+    let mut pairs: Vec<(Format, ColorSpace)> =
+        [Format::B8G8R8A8_UNORM, Format::B8G8R8A8_UNORM_SRGB, Format::R8G8B8A8_UNORM, Format::R8G8B8A8_UNORM_SRGB, Format::R10G10B10A2_UNORM].into_iter().map(|f| (f, ColorSpace::Srgb)).collect();
+    if dxgi_display::display_info(hwnd.0 as isize).hdr {
+        pairs.push((Format::R16G16B16A16_FLOAT, ColorSpace::ScRgbLinear));
+        pairs.push((Format::R10G10B10A2_UNORM, ColorSpace::Hdr10Pq));
+    }
+    Ok(pairs)
+}
+
 impl D3d12Swapchain {
     pub fn new(logical: Arc<Logical>, window: RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
-        let RawWindowHandle::Win32(handle) = window else {
-            return Err(Error::Unsupported("the d3d12 backend presents only to Win32 windows".into()));
-        };
-        let hwnd = HWND(handle.hwnd.get() as *mut _);
+        let hwnd = win32(window)?;
+        if let Some(space) = desc.color_space {
+            if !surface_formats(window)?.contains(&(desc.format, space)) {
+                return Err(unlisted_pair(desc.format, space));
+            }
+        }
         dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let format = buffer_format(desc.format)
             .ok_or_else(|| Error::Value(format!("{:?} cannot be used for a D3D12 swapchain", desc.format.name().unwrap_or("format"))))?;
@@ -91,11 +123,20 @@ impl D3d12Swapchain {
         let swapchain: IDXGISwapChain1 =
             unsafe { factory.CreateSwapChainForHwnd(&logical.main().queue, hwnd, &sc_desc, None, None) }.map_err(hr("unable to create Swapchain"))?;
         let swapchain: IDXGISwapChain3 = swapchain.cast().map_err(hr("IDXGISwapChain3 not available"))?;
-        if format == DXGI_FORMAT_R10G10B10A2_UNORM {
-            // HDR10, as the legacy backend did.
-            unsafe { swapchain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) }.map_err(hr("unable to set ColorSpace on Swapchain"))?;
+        let presents = |space: ColorSpace| unsafe { swapchain.CheckColorSpaceSupport(dxgi_color_space(space)) }.is_ok_and(|flags| flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0);
+        let color_space = match desc.color_space {
+            Some(space) if presents(space) => space,
+            Some(space) => return Err(unlisted_pair(desc.format, space)),
+            // As the legacy backend did, but asking first: HDR10 for 10-bit buffers, and what
+            // Windows takes float buffers for.
+            None if format == DXGI_FORMAT_R10G10B10A2_UNORM && presents(ColorSpace::Hdr10Pq) => ColorSpace::Hdr10Pq,
+            None if format == DXGI_FORMAT_R16G16B16A16_FLOAT && presents(ColorSpace::ScRgbLinear) => ColorSpace::ScRgbLinear,
+            None => ColorSpace::Srgb,
+        };
+        if color_space.is_hdr() {
+            unsafe { swapchain.SetColorSpace1(dxgi_color_space(color_space)) }.map_err(hr("unable to set ColorSpace on Swapchain"))?;
         }
-        let sc = Self { logical, swapchain, hwnd, format, state: Mutex::new(State { backbuffers: Vec::new(), width, height }) };
+        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, state: Mutex::new(State { backbuffers: Vec::new(), width, height }) };
         {
             let mut state = sc.state.lock().unwrap();
             sc.fetch_buffers(&mut state)?;
@@ -128,6 +169,36 @@ impl D3d12Swapchain {
 }
 
 impl SwapchainImpl for D3d12Swapchain {
+    fn format(&self) -> Format {
+        self.wanted
+    }
+
+    fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    fn display_info(&self) -> DisplayInfo {
+        dxgi_display::display_info(self.hwnd.0 as isize)
+    }
+
+    fn set_hdr_metadata(&self, m: &HdrMetadata) -> Result<()> {
+        let swapchain: IDXGISwapChain4 = self.swapchain.cast().map_err(hr("IDXGISwapChain4 not available"))?;
+        // chromaticities in 1/50000, mastering luminances in 1/10000 nit, light levels in nits
+        let xy = |v: [f32; 2]| [(v[0] * 50000.0) as u16, (v[1] * 50000.0) as u16];
+        let metadata = DXGI_HDR_METADATA_HDR10 {
+            RedPrimary: xy(m.red),
+            GreenPrimary: xy(m.green),
+            BluePrimary: xy(m.blue),
+            WhitePoint: xy(m.white),
+            MaxMasteringLuminance: (m.max_mastering_luminance * 10000.0) as u32,
+            MinMasteringLuminance: (m.min_mastering_luminance * 10000.0) as u32,
+            MaxContentLightLevel: m.max_content_light_level as u16,
+            MaxFrameAverageLightLevel: m.max_frame_average_light_level as u16,
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(&metadata as *const _ as *const u8, size_of::<DXGI_HDR_METADATA_HDR10>()) };
+        unsafe { swapchain.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) }.map_err(hr("unable to set the HDR metadata of the Swapchain"))
+    }
+
     fn size(&self) -> (u32, u32) {
         let mut state = self.state.lock().unwrap();
         let _ = self.resize_if_needed(&mut state);

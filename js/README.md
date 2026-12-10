@@ -49,7 +49,7 @@ Browsers cannot block, so:
   front unless `ccw: true`), clip space is y-up and `dsv` is a `D32_FLOAT` texture with a
   less-than depth test. See `examples/pyramid.html`.
 - `new Swapchain(canvas, format)` presents a `Texture2D` to a `<canvas>` (or `OffscreenCanvas`)
-  and converts formats when they differ from the canvas'.
+  and converts formats when they differ from the canvas'; canvases are SDR (`colorSpace` is always `"srgb"`).
 - WebGPU limits apply (as on the wgpu backend): no heaps, sparse resources, bindless or typed
   buffers; texture rows are 256-byte aligned (`rowPitch`); push constants are not available.
 - No 64-bit atomics: WebGPU has none, so `device.hasInt64Atomics` and

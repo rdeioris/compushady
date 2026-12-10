@@ -3,7 +3,7 @@
 use super::event::{Event, EventKind, TouchPhase, WindowId};
 use super::input::Input;
 use super::keys::{self, Key};
-use crate::{Device, Error, Format, Result, Swapchain, SwapchainDesc, Texture};
+use crate::{ColorSpace, Device, Error, Format, Result, Swapchain, SwapchainDesc, Texture};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -22,6 +22,8 @@ pub struct WindowDesc {
     pub resizable: bool,
     pub visible: bool,
     pub format: Format,
+    /// The swapchain's colour space, as `SwapchainDesc::color_space`: `None` is SDR.
+    pub color_space: Option<ColorSpace>,
     pub num_buffers: u32,
     /// Close the window when the user asks (title bar, Alt+F4). When false, CLOSE_REQUESTED
     /// is still reported and the caller decides.
@@ -30,7 +32,7 @@ pub struct WindowDesc {
 
 impl Default for WindowDesc {
     fn default() -> Self {
-        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, num_buffers: 3, close_on_request: true }
+        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, color_space: None, num_buffers: 3, close_on_request: true }
     }
 }
 
@@ -74,7 +76,7 @@ impl Window {
         self.swapchain = None;
         let display = self.window.display_handle().map_err(handle_err)?.as_raw();
         let handle = self.window.window_handle().map_err(handle_err)?.as_raw();
-        let desc = SwapchainDesc { format: self.desc.format, num_buffers: self.desc.num_buffers, width: self.size.0, height: self.size.1 };
+        let desc = SwapchainDesc { format: self.desc.format, num_buffers: self.desc.num_buffers, width: self.size.0, height: self.size.1, color_space: self.desc.color_space };
         // SAFETY: the swapchain is dropped before the native window: it is declared first, and
         // `suspended` drops it while the native window still exists.
         self.swapchain = Some(unsafe { self.device.create_swapchain(display, handle, desc)? });
@@ -130,6 +132,14 @@ impl Window {
     /// `None` while an Android app is suspended.
     pub fn swapchain(&self) -> Option<&Swapchain> {
         self.swapchain.as_ref()
+    }
+    /// The (format, colour space) pairs `WindowDesc` can ask for on this window's display now
+    /// (`Device::surface_formats`).
+    pub fn surface_formats(&self) -> Result<Vec<(Format, ColorSpace)>> {
+        let display = self.window.display_handle().map_err(handle_err)?.as_raw();
+        let handle = self.window.window_handle().map_err(handle_err)?.as_raw();
+        // SAFETY: the handles are those of the live window.
+        unsafe { self.device.surface_formats(display, handle) }
     }
     /// Present `texture` at `(x, y)`; does nothing while minimised, suspended or closed.
     pub fn present(&self, texture: &Texture, x: u32, y: u32) -> Result<()> {

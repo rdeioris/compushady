@@ -853,8 +853,15 @@ export class Queue {
 }
 
 export class Swapchain {
-  /** Present to a `<canvas>` (or `OffscreenCanvas`); its current width/height is the swapchain size. */
-  constructor(canvas, format = formats.B8G8R8A8_UNORM, numBuffers = 3, device = undefined) {
+  /**
+   * Present to a `<canvas>` (or `OffscreenCanvas`); its current width/height is the swapchain size.
+   * `colorSpace` is "srgb": WebGPU canvases are SDR here.
+   */
+  constructor(canvas, format = formats.B8G8R8A8_UNORM, numBuffers = 3, device = undefined, colorSpace = "srgb") {
+    if (colorSpace !== "srgb") {
+      throw new Error(`the ${colorSpace} colour space is not supported in the browser (only "srgb")`);
+    }
+    this.colorSpace = colorSpace;
     this.device = device || getCurrentDevice();
     this.canvas = canvas;
     this.handle = this.device.handle.createSwapchain(canvas, format, numBuffers, canvas.width, canvas.height);

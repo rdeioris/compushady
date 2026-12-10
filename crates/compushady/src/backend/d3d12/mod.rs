@@ -1330,6 +1330,9 @@ impl DeviceImpl for D3d12Device {
     ) -> Result<Arc<dyn super::SwapchainImpl>> {
         Ok(Arc::new(swapchain::D3d12Swapchain::new(self.logical()?, window, desc)?))
     }
+    unsafe fn surface_formats(&self, _display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
+        swapchain::surface_formats(window)
+    }
 
     fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
         let queue = match desc.kind {

@@ -468,6 +468,62 @@ class Window(object):
         self._call("size", ctypes.byref(w), ctypes.byref(h))
         return (w.value, h.value)
 
+    def surface_formats(self):
+        """The (format, color_space) pairs ``create_window`` can ask for on this window's
+        display now; color_space is "srgb", "scrgb" or "hdr10"."""
+        from compushady._native import _COLOR_SPACE_NAMES
+
+        count = ctypes.c_size_t()
+        self._call("surface_formats", None, 0, ctypes.byref(count))
+        pairs = (_u32 * (2 * count.value))()
+        self._call("surface_formats", pairs, count.value, ctypes.byref(count))
+        return [(pairs[2 * i], _COLOR_SPACE_NAMES[pairs[2 * i + 1]]) for i in range(min(count.value, len(pairs) // 2))]
+
+    def _swapchain_format(self):
+        from compushady._native import _COLOR_SPACE_NAMES
+
+        format, color_space = _u32(), _u32()
+        self._call("swapchain_format", ctypes.byref(format), ctypes.byref(color_space))
+        return format.value, _COLOR_SPACE_NAMES[color_space.value]
+
+    @property
+    def format(self):
+        """The format of the window's swapchain images."""
+        return self._swapchain_format()[0]
+
+    @property
+    def color_space(self):
+        """"srgb", "scrgb" or "hdr10": the colour space of the window's swapchain."""
+        return self._swapchain_format()[1]
+
+    def display_info(self):
+        """The display the window is on now, as ``compushady.Swapchain.display_info``."""
+        from compushady._native import DisplayInfo, _DisplayInfo
+
+        info = _DisplayInfo()
+        self._call("display_info", ctypes.byref(info))
+        return DisplayInfo(info)
+
+    def set_hdr_metadata(
+        self,
+        max_mastering_luminance=1000.0,
+        min_mastering_luminance=0.001,
+        max_content_light_level=1000.0,
+        max_frame_average_light_level=400.0,
+        red=(0.708, 0.292),
+        green=(0.170, 0.797),
+        blue=(0.131, 0.046),
+        white=(0.3127, 0.3290),
+    ):
+        """As ``compushady.Swapchain.set_hdr_metadata``; set it again after a resize."""
+        from compushady._native import _HdrMetadata
+
+        f2 = ctypes.c_float * 2
+        metadata = _HdrMetadata(
+            f2(*red), f2(*green), f2(*blue), f2(*white), max_mastering_luminance, min_mastering_luminance, max_content_light_level, max_frame_average_light_level
+        )
+        self._call("set_hdr_metadata", ctypes.byref(metadata))
+
     @property
     def width(self):
         return self.size[0]
@@ -539,11 +595,13 @@ class App(object):
         self._windows = []
         self._events = None
 
-    def create_window(self, device=None, title="compushady", width=1024, height=768, resizable=True, visible=True, format=B8G8R8A8_UNORM, num_buffers=3, close_on_request=True):
+    def create_window(self, device=None, title="compushady", width=1024, height=768, resizable=True, visible=True, format=B8G8R8A8_UNORM, num_buffers=3, close_on_request=True, color_space=None):
+        """``color_space``: None, "srgb", "scrgb" or "hdr10", as ``compushady.Swapchain``."""
         from compushady import get_current_device
+        from compushady._native import _color_space
 
         device = device if device else get_current_device()
-        desc = _WindowDesc(title.encode("utf8"), width, height, int(resizable), int(visible), format, num_buffers, int(close_on_request))
+        desc = _WindowDesc(title.encode("utf8"), width, height, int(resizable), int(visible), format, num_buffers, int(close_on_request), _color_space(color_space))
         wid = _u64()
         _check(_lib.compushady_utils_app_create_window(self._handle, device, ctypes.byref(desc), ctypes.byref(wid)))
         self._events = None  # the native event list is invalid after create_window

@@ -332,6 +332,61 @@ class UtilsTests(unittest.TestCase):
         b.close()
         self.assertFalse(app.poll())
 
+    _COLOUR_SCRIPT = """
+import compushady
+from compushady import Texture2D, formats
+from compushady.utils import App
+
+def raises(kind, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except kind:
+        return
+    raise AssertionError("expected {0}".format(kind.__name__))
+
+app = App()
+raises(ValueError, app.create_window, color_space="rec709")
+window = app.create_window(title="sdr", width=128, height=96, color_space="srgb")
+assert app.poll()
+pairs = window.surface_formats()
+assert (formats.B8G8R8A8_UNORM, "srgb") in pairs, pairs
+assert (window.format, window.color_space) == (formats.B8G8R8A8_UNORM, "srgb")
+info = window.display_info()
+assert isinstance(info, compushady.DisplayInfo) and isinstance(info.hdr, bool)
+assert "hdr=" in repr(info)
+# metadata describes HDR content only
+raises(NotImplementedError, window.set_hdr_metadata)
+window.present(Texture2D(128, 96, formats.B8G8R8A8_UNORM))
+# a pair the display does not list is refused, never replaced
+assert (formats.R8G8B8A8_UNORM, "hdr10") not in pairs
+raises(NotImplementedError, app.create_window, format=formats.R8G8B8A8_UNORM, color_space="hdr10")
+tried = []
+for format, space in pairs:
+    if space == "srgb":
+        continue
+    hdr = app.create_window(title=space, width=128, height=96, format=format, color_space=space)
+    assert app.poll()
+    assert (hdr.format, hdr.color_space) == (format, space)
+    hdr.set_hdr_metadata(max_content_light_level=600.0)
+    raises(ValueError, hdr.set_hdr_metadata, red=(2.0, 0.0))
+    hdr.present(Texture2D(128, 96, format))
+    # nothing is tone mapped: another format is refused
+    raises(ValueError, hdr.present, Texture2D(128, 96, formats.B8G8R8A8_UNORM))
+    hdr.close()
+    tried.append(space)
+print("colour spaces ok", tried)
+"""
+
+    @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
+    def test_window_colour_spaces(self):
+        # One App per process: run in a fresh interpreter.
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._COLOUR_SCRIPT], universal_newlines=True)
+        self.assertIn("colour spaces ok", out)
+        print(out.strip())
+
     _RUN_SCRIPT = """
 import compushady
 from compushady import Texture2D

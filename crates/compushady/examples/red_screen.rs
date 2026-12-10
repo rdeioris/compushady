@@ -36,7 +36,7 @@ impl Frame {
     fn new(device: &Device, window: &Window) -> Result<Frame> {
         // Physical pixels: on HiDPI screens (Retina, scaled Windows/Wayland) this is the real size.
         let size = window.inner_size();
-        let desc = SwapchainDesc { format: FORMAT, num_buffers: 3, width: size.width, height: size.height };
+        let desc = SwapchainDesc { format: FORMAT, num_buffers: 3, width: size.width, height: size.height, color_space: None };
         // SAFETY: `App` drops every Frame before the window (see `resize` and `main`).
         let swapchain = unsafe {
             device.create_swapchain(window.display_handle().unwrap().as_raw(), window.window_handle().unwrap().as_raw(), desc)?

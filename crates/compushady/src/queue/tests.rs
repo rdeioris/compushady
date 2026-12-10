@@ -331,6 +331,12 @@ fn barrier_then_other_queue_waits() {
 struct FakeSwapchain;
 
 impl SwapchainImpl for FakeSwapchain {
+    fn format(&self) -> Format {
+        Format::B8G8R8A8_UNORM
+    }
+    fn color_space(&self) -> crate::ColorSpace {
+        crate::ColorSpace::Srgb
+    }
     fn size(&self) -> (u32, u32) {
         (16, 16)
     }

@@ -377,6 +377,8 @@ mod window_api {
         pub format: u32,
         pub num_buffers: u32,
         pub close_on_request: u32,
+        /// As `compushady_device_create_swapchain2`: 0 not given, 1 sRGB, 2 scRGB, 3 HDR10.
+        pub color_space: u32,
     }
 
     fn window(app: &mut CompushadyApp, id: u64) -> Result<&Window, i32> {
@@ -433,7 +435,7 @@ mod window_api {
             }
             let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL window desc".into()))?;
             let title = if c.title.is_null() { "compushady".to_string() } else { unsafe { str_arg(c.title)? }.to_string() };
-            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0 };
+            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0, color_space: crate::color_space_arg(c.color_space)? };
             let w = a.app()?.create_window(&d.0, &desc).check()?;
             unsafe { put(id, w.0) }
         })
@@ -523,6 +525,65 @@ mod window_api {
         guard(|| {
             let o = unsafe { obj_mut(app)? }.app()?.window(WindowId(id)).is_some_and(|w| w.is_open());
             unsafe { put(open, o as u32) }
+        })
+    }
+
+    fn swapchain(app: &mut CompushadyApp, id: u64) -> Result<&cs::Swapchain, i32> {
+        window(app, id)?.swapchain().ok_or_else(|| value_error(format!("window {id} has no swapchain now")))
+    }
+
+    /// As `compushady_device_surface_formats`, for a window of the app.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_surface_formats(app: *mut CompushadyApp, id: u64, formats: *mut crate::CompushadySurfaceFormat, capacity: usize, count: *mut usize) -> i32 {
+        guard(|| {
+            let pairs = window(unsafe { obj_mut(app)? }, id)?.surface_formats().check()?;
+            let count = unsafe { count.as_mut() }.ok_or_else(|| value_error("NULL output pointer".into()))?;
+            *count = pairs.len();
+            if !formats.is_null() {
+                for (i, (format, space)) in pairs.iter().take(capacity).enumerate() {
+                    unsafe { *formats.add(i) = crate::CompushadySurfaceFormat { format: format.0, color_space: crate::color_space_code(*space) } };
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// As `compushady_swapchain_format`, for the window's swapchain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_swapchain_format(app: *mut CompushadyApp, id: u64, format: *mut u32, color_space: *mut u32) -> i32 {
+        guard(|| {
+            let s = swapchain(unsafe { obj_mut(app)? }, id)?;
+            unsafe {
+                if let Some(f) = format.as_mut() {
+                    *f = s.format().0;
+                }
+                if let Some(c) = color_space.as_mut() {
+                    *c = crate::color_space_code(s.color_space());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// As `compushady_swapchain_display_info`, for the window's swapchain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_display_info(app: *mut CompushadyApp, id: u64, info: *mut crate::CompushadyDisplayInfo) -> i32 {
+        guard(|| {
+            let s = swapchain(unsafe { obj_mut(app)? }, id)?;
+            let info = unsafe { info.as_mut() }.ok_or_else(|| value_error("NULL output pointer".into()))?;
+            *info = crate::display_info_c(s.display_info());
+            Ok(())
+        })
+    }
+
+    /// As `compushady_swapchain_set_hdr_metadata`, for the window's swapchain (to be set
+    /// again when the swapchain is rebuilt, as after a resize).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_hdr_metadata(app: *mut CompushadyApp, id: u64, metadata: *const crate::CompushadyHdrMetadata) -> i32 {
+        guard(|| {
+            let s = swapchain(unsafe { obj_mut(app)? }, id)?;
+            let m = unsafe { metadata.as_ref() }.ok_or_else(|| value_error("NULL HDR metadata".into()))?;
+            s.set_hdr_metadata(&crate::hdr_metadata_rust(m)).check()
         })
     }
 

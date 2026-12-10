@@ -13,14 +13,21 @@ use raw_window_handle::RawWindowHandle;
 
 use super::resource::MetalResource;
 use super::{Gpu, mtl_format};
-use crate::backend::{ResourceImpl, SwapchainImpl};
-use crate::types::SwapchainDesc;
+use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_pair};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
 use crate::{Error, Format, Result};
 
 pub struct MetalSwapchain {
     gpu: Arc<Gpu>,
     layer: Retained<CAMetalLayer>,
     format: MTLPixelFormat,
+    /// The compushady name of the layer's format.
+    named: Format,
+    color_space: ColorSpace,
+    /// The NSView or CAMetalLayer the swapchain was made on (not retained: the caller keeps
+    /// it alive), to find its screen.
+    target: *mut AnyObject,
+    appkit: bool,
     lock: Mutex<()>,
     convert: Mutex<Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     /// `COMPUSHADY_METAL_SHOT`: a copy of the last presented drawable (testing aid).
@@ -38,6 +45,79 @@ fn layer_format(f: Format) -> MTLPixelFormat {
         Format::R8G8B8A8_UNORM_SRGB => MTLPixelFormat::BGRA8Unorm_sRGB,
         _ => MTLPixelFormat::BGRA8Unorm,
     }
+}
+
+fn target_of(window: RawWindowHandle) -> Result<(*mut AnyObject, bool)> {
+    match window {
+        RawWindowHandle::AppKit(h) => Ok((h.ns_view.as_ptr() as *mut AnyObject, true)),
+        RawWindowHandle::UiKit(h) => Ok((h.ui_view.as_ptr() as *mut AnyObject, false)),
+        _ => Err(Error::Unsupported("the metal backend presents to AppKit/UIKit views or CAMetalLayers".into())),
+    }
+}
+
+/// (potential, current) extended dynamic range of the screen showing an NSView, or of the main
+/// screen for a bare CAMetalLayer or a view without a window: how many times brighter than SDR
+/// white the screen can go, and goes now. `None` off macOS.
+#[cfg(target_os = "macos")]
+unsafe fn headroom(target: *mut AnyObject, appkit: bool) -> Option<(f64, f64)> {
+    if !appkit || target.is_null() {
+        return None;
+    }
+    unsafe {
+        let object: &AnyObject = &*target;
+        let mut screen: *mut AnyObject = std::ptr::null_mut();
+        if msg_send![object, respondsToSelector: objc2::sel!(window)] {
+            let window: *mut AnyObject = msg_send![object, window];
+            if !window.is_null() {
+                screen = msg_send![&*window, screen];
+            }
+        }
+        if screen.is_null() {
+            let class = objc2::runtime::AnyClass::get(c"NSScreen")?;
+            screen = msg_send![class, mainScreen];
+        }
+        if screen.is_null() {
+            return None;
+        }
+        let potential: f64 = msg_send![&*screen, maximumPotentialExtendedDynamicRangeColorComponentValue];
+        let current: f64 = msg_send![&*screen, maximumExtendedDynamicRangeColorComponentValue];
+        Some((potential, current))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+unsafe fn headroom(_target: *mut AnyObject, _appkit: bool) -> Option<(f64, f64)> {
+    None
+}
+
+/// The layer formats in sRGB; the HDR pairs when the screen has extended dynamic range.
+pub unsafe fn surface_formats(window: RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
+    let (target, appkit) = target_of(window)?;
+    let mut pairs = vec![(Format::B8G8R8A8_UNORM, ColorSpace::Srgb), (Format::B8G8R8A8_UNORM_SRGB, ColorSpace::Srgb), (Format::R10G10B10A2_UNORM, ColorSpace::Srgb)];
+    if unsafe { headroom(target, appkit) }.is_some_and(|(potential, _)| potential > 1.0) {
+        pairs.extend([(Format::R16G16B16A16_FLOAT, ColorSpace::ScRgbLinear), (Format::R10G10B10A2_UNORM, ColorSpace::Hdr10Pq), (Format::R16G16B16A16_FLOAT, ColorSpace::Hdr10Pq)]);
+    }
+    Ok(pairs)
+}
+
+/// The layer shows its values in `space`.
+fn set_color_space(layer: &CAMetalLayer, space: ColorSpace) -> Result<()> {
+    use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceITUR_2100_PQ, kCGColorSpaceSRGB};
+    let name = unsafe {
+        match space {
+            ColorSpace::Srgb => kCGColorSpaceSRGB,
+            ColorSpace::ScRgbLinear => kCGColorSpaceExtendedLinearSRGB,
+            ColorSpace::Hdr10Pq => kCGColorSpaceITUR_2100_PQ,
+        }
+    };
+    let cg = CGColorSpace::with_name(Some(name)).ok_or_else(|| Error::Backend(format!("no {} CGColorSpace", space.name())))?;
+    #[allow(unused_unsafe)]
+    unsafe {
+        layer.setColorspace(Some(&cg));
+        #[cfg(target_os = "macos")]
+        layer.setWantsExtendedDynamicRangeContent(space.is_hdr());
+    }
+    Ok(())
 }
 
 /// Copies a float-readable texture into a drawable of another format (a blit cannot convert).
@@ -60,10 +140,20 @@ fragment float4 compushady_fs(Out in [[stage_in]], texture2d<float, access::read
 impl MetalSwapchain {
     pub unsafe fn new(gpu: Arc<Gpu>, window: RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
         let format = layer_format(desc.format);
-        let ptr = match window {
-            RawWindowHandle::AppKit(h) => h.ns_view.as_ptr(),
-            RawWindowHandle::UiKit(h) => h.ui_view.as_ptr(),
-            _ => return Err(Error::Unsupported("the metal backend presents to AppKit/UIKit views or CAMetalLayers".into())),
+        let (target, appkit) = target_of(window)?;
+        let ptr = target as *mut std::ffi::c_void;
+        if let Some(space) = desc.color_space {
+            if !unsafe { surface_formats(window)? }.contains(&(desc.format, space)) {
+                return Err(unlisted_pair(desc.format, space));
+            }
+        }
+        // What the layer holds, when it is not the format asked for.
+        let named = if mtl_format(desc.format) == Some(format) {
+            desc.format
+        } else if format == MTLPixelFormat::BGRA8Unorm_sRGB {
+            Format::B8G8R8A8_UNORM_SRGB
+        } else {
+            Format::B8G8R8A8_UNORM
         };
         let object: &AnyObject = unsafe { &*(ptr as *const AnyObject) };
         let is_layer: bool = unsafe { msg_send![object, isKindOfClass: CAMetalLayer::class()] };
@@ -97,7 +187,12 @@ impl MetalSwapchain {
             }
         }
         layer.setMaximumDrawableCount(desc.num_buffers.clamp(2, 3) as usize);
-        Ok(Self { gpu, layer, format, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None) })
+        // Without a colour space the layer is left as it is, as before.
+        if let Some(space) = desc.color_space {
+            set_color_space(&layer, space)?;
+        }
+        let color_space = desc.color_space.unwrap_or_default();
+        Ok(Self { gpu, layer, format, named, color_space, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None) })
     }
 }
 
@@ -129,6 +224,51 @@ impl MetalSwapchain {
 }
 
 impl SwapchainImpl for MetalSwapchain {
+    fn format(&self) -> Format {
+        self.named
+    }
+
+    fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    fn display_info(&self) -> DisplayInfo {
+        // macOS reports headroom over SDR white, not nits.
+        match unsafe { headroom(self.target, self.appkit) } {
+            Some((potential, current)) => DisplayInfo { hdr: potential > 1.0, edr_headroom: Some(current as f32), ..Default::default() },
+            None => DisplayInfo::default(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_hdr_metadata(&self, m: &HdrMetadata) -> Result<()> {
+        if self.color_space != ColorSpace::Hdr10Pq {
+            // scRGB values are linear already: the system needs no description of them.
+            return Ok(());
+        }
+        // The HEVC SEI payloads: mastering display colour volume (G, B, R, white in 1/50000,
+        // luminances in 1/10000 nit) and content light level (nits), big endian.
+        let mut display = Vec::with_capacity(24);
+        for xy in [m.green, m.blue, m.red, m.white] {
+            for v in xy {
+                display.extend_from_slice(&((v * 50000.0) as u16).to_be_bytes());
+            }
+        }
+        display.extend_from_slice(&((m.max_mastering_luminance * 10000.0) as u32).to_be_bytes());
+        display.extend_from_slice(&((m.min_mastering_luminance * 10000.0) as u32).to_be_bytes());
+        let mut content = Vec::with_capacity(4);
+        content.extend_from_slice(&(m.max_content_light_level as u16).to_be_bytes());
+        content.extend_from_slice(&(m.max_frame_average_light_level as u16).to_be_bytes());
+        let (display, content) = (objc2_foundation::NSData::with_bytes(&display), objc2_foundation::NSData::with_bytes(&content));
+        #[allow(unused_unsafe)]
+        unsafe {
+            // 100 nits: the luminance PQ content takes SDR white for
+            let metadata = objc2_quartz_core::CAEDRMetadata::HDR10MetadataWithDisplayInfo_contentInfo_opticalOutputScale(Some(&display), Some(&content), 100.0);
+            self.layer.setEDRMetadata(Some(&metadata));
+        }
+        Ok(())
+    }
+
     fn size(&self) -> (u32, u32) {
         let s = self.layer.drawableSize();
         (s.width as u32, s.height as u32)

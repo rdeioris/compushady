@@ -1535,6 +1535,66 @@ pub const CS_WINDOW_DRM: u32 = 6;
 /// macOS/iOS: `window` = an NSView/UIView or a CAMetalLayer.
 pub const CS_WINDOW_APPKIT: u32 = 7;
 
+/// The raw handles of a `CS_WINDOW_*` kind and its two values.
+fn window_handles(kind: u32, display: usize, window: usize) -> Result<(cs::raw_window_handle::RawDisplayHandle, cs::raw_window_handle::RawWindowHandle), i32> {
+    use std::num::{NonZeroIsize, NonZeroU32};
+    use std::ptr::NonNull;
+
+    use cs::raw_window_handle::*;
+    let invalid = |what: &str| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid {what} handle"));
+    let ptr = |v: usize, what: &str| NonNull::new(v as *mut c_void).ok_or_else(|| invalid(what));
+    Ok(match kind {
+        CS_WINDOW_WIN32 => (
+            RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+            RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(window as isize).ok_or_else(|| invalid("window"))?)),
+        ),
+        CS_WINDOW_XLIB => (
+            RawDisplayHandle::Xlib(XlibDisplayHandle::new(Some(ptr(display, "display")?), 0)),
+            RawWindowHandle::Xlib(XlibWindowHandle::new(window as _)),
+        ),
+        CS_WINDOW_XCB => (
+            RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(ptr(display, "display")?), 0)),
+            RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(window as u32).ok_or_else(|| invalid("window"))?)),
+        ),
+        CS_WINDOW_WAYLAND => (
+            RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr(display, "display")?)),
+            RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr(window, "surface")?)),
+        ),
+        CS_WINDOW_DRM => (
+            RawDisplayHandle::Drm(DrmDisplayHandle::new(display as isize as i32)),
+            RawWindowHandle::Drm(DrmWindowHandle::new(window as u32)),
+        ),
+        CS_WINDOW_APPKIT => (
+            RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
+            RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr(window, "view")?)),
+        ),
+        CS_WINDOW_ANDROID => (
+            RawDisplayHandle::Android(AndroidDisplayHandle::new()),
+            RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(ptr(window, "window")?)),
+        ),
+        _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown window kind {kind}"))),
+    })
+}
+
+/// 0: not given (SDR, with the legacy D3D12 exceptions), 1 sRGB, 2 scRGB linear, 3 HDR10 PQ.
+fn color_space_arg(value: u32) -> Result<Option<cs::ColorSpace>, i32> {
+    Ok(match value {
+        0 => None,
+        1 => Some(cs::ColorSpace::Srgb),
+        2 => Some(cs::ColorSpace::ScRgbLinear),
+        3 => Some(cs::ColorSpace::Hdr10Pq),
+        v => return Err(value_error(format!("unknown colour space {v}"))),
+    })
+}
+
+fn color_space_code(space: cs::ColorSpace) -> u32 {
+    match space {
+        cs::ColorSpace::Srgb => 1,
+        cs::ColorSpace::ScRgbLinear => 2,
+        cs::ColorSpace::Hdr10Pq => 3,
+    }
+}
+
 /// Create a swapchain for a native window.
 ///
 /// `kind` and handles: WIN32 (`window` = HWND), XLIB (`display` = Display*, `window` = Window),
@@ -1552,49 +1612,155 @@ pub unsafe extern "C" fn compushady_device_create_swapchain(
     height: u32,
     swapchain: *mut *mut CompushadySwapchain,
 ) -> i32 {
-    use std::num::{NonZeroIsize, NonZeroU32};
-    use std::ptr::NonNull;
+    unsafe { compushady_device_create_swapchain2(device, kind, display, window, format, num_buffers, width, height, 0, swapchain) }
+}
 
-    use cs::raw_window_handle::*;
+/// `compushady_device_create_swapchain` with a colour space: 0 not given, 1 sRGB, 2 scRGB
+/// linear (`R16G16B16A16_FLOAT`), 3 HDR10 PQ (`R10G10B10A2_UNORM`). A given colour space takes
+/// exactly `format`: a pair `compushady_device_surface_formats` does not list is
+/// COMPUSHADY_ERROR_UNSUPPORTED.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_swapchain2(
+    device: *const CompushadyDevice,
+    kind: u32,
+    display: usize,
+    window: usize,
+    format: u32,
+    num_buffers: u32,
+    width: u32,
+    height: u32,
+    color_space: u32,
+    swapchain: *mut *mut CompushadySwapchain,
+) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
-        let invalid = |what: &str| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid {what} handle"));
-        let ptr = |v: usize, what: &str| NonNull::new(v as *mut c_void).ok_or_else(|| invalid(what));
-        let (display, window) = match kind {
-            CS_WINDOW_WIN32 => (
-                RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
-                RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(window as isize).ok_or_else(|| invalid("window"))?)),
-            ),
-            CS_WINDOW_XLIB => (
-                RawDisplayHandle::Xlib(XlibDisplayHandle::new(Some(ptr(display, "display")?), 0)),
-                RawWindowHandle::Xlib(XlibWindowHandle::new(window as _)),
-            ),
-            CS_WINDOW_XCB => (
-                RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(ptr(display, "display")?), 0)),
-                RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(window as u32).ok_or_else(|| invalid("window"))?)),
-            ),
-            CS_WINDOW_WAYLAND => (
-                RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr(display, "display")?)),
-                RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr(window, "surface")?)),
-            ),
-            CS_WINDOW_DRM => (
-                RawDisplayHandle::Drm(DrmDisplayHandle::new(display as isize as i32)),
-                RawWindowHandle::Drm(DrmWindowHandle::new(window as u32)),
-            ),
-            CS_WINDOW_APPKIT => (
-                RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
-                RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr(window, "view")?)),
-            ),
-            CS_WINDOW_ANDROID => (
-                RawDisplayHandle::Android(AndroidDisplayHandle::new()),
-                RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(ptr(window, "window")?)),
-            ),
-            _ => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("unknown window kind {kind}"))),
-        };
-        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height };
+        let (display, window) = window_handles(kind, display, window)?;
+        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height, color_space: color_space_arg(color_space)? };
         // SAFETY: the caller guarantees the handles outlive the swapchain.
         let s = unsafe { d.0.create_swapchain(display, window, desc) }.check()?;
         unsafe { out(swapchain, CompushadySwapchain(s)) }
+    })
+}
+
+/// A (format, colour space) pair of `compushady_device_surface_formats`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompushadySurfaceFormat {
+    pub format: u32,
+    /// 1 sRGB, 2 scRGB linear, 3 HDR10 PQ.
+    pub color_space: u32,
+}
+
+/// The pairs a swapchain on this window can be created with now. Writes at most `capacity`
+/// entries to `formats` (which may be NULL) and the number there are to `count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_surface_formats(device: *const CompushadyDevice, kind: u32, display: usize, window: usize, formats: *mut CompushadySurfaceFormat, capacity: usize, count: *mut usize) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let count = unsafe { count.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
+        let (display, window) = window_handles(kind, display, window)?;
+        // SAFETY: the caller guarantees the handles are valid.
+        let pairs = unsafe { d.0.surface_formats(display, window) }.check()?;
+        *count = pairs.len();
+        if !formats.is_null() {
+            for (i, (format, space)) in pairs.iter().take(capacity).enumerate() {
+                unsafe { *formats.add(i) = CompushadySurfaceFormat { format: format.0, color_space: color_space_code(*space) } };
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The format and the colour space (1 sRGB, 2 scRGB linear, 3 HDR10 PQ) of the swapchain
+/// images; either pointer may be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_format(swapchain: *const CompushadySwapchain, format: *mut u32, color_space: *mut u32) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(swapchain)? };
+        unsafe {
+            if let Some(f) = format.as_mut() {
+                *f = s.0.format().0;
+            }
+            if let Some(c) = color_space.as_mut() {
+                *c = color_space_code(s.0.color_space());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The display a swapchain's window is on now. Luminances are in nits; a negative value is
+/// one the system does not report.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompushadyDisplayInfo {
+    /// Not 0: the display is in an HDR mode.
+    pub hdr: u32,
+    pub max_luminance: f32,
+    pub max_full_frame_luminance: f32,
+    pub min_luminance: f32,
+    /// Nits of SDR white.
+    pub sdr_white: f32,
+    /// macOS: how many times brighter than SDR white the display shows now.
+    pub edr_headroom: f32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_display_info(swapchain: *const CompushadySwapchain, info: *mut CompushadyDisplayInfo) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(swapchain)? };
+        let info = unsafe { info.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
+        *info = display_info_c(s.0.display_info());
+        Ok(())
+    })
+}
+
+fn display_info_c(i: cs::DisplayInfo) -> CompushadyDisplayInfo {
+    CompushadyDisplayInfo {
+        hdr: i.hdr as u32,
+        max_luminance: i.max_luminance.unwrap_or(-1.0),
+        max_full_frame_luminance: i.max_full_frame_luminance.unwrap_or(-1.0),
+        min_luminance: i.min_luminance.unwrap_or(-1.0),
+        sdr_white: i.sdr_white.unwrap_or(-1.0),
+        edr_headroom: i.edr_headroom.unwrap_or(-1.0),
+    }
+}
+
+fn hdr_metadata_rust(m: &CompushadyHdrMetadata) -> cs::HdrMetadata {
+    cs::HdrMetadata {
+        red: m.red,
+        green: m.green,
+        blue: m.blue,
+        white: m.white,
+        max_mastering_luminance: m.max_mastering_luminance,
+        min_mastering_luminance: m.min_mastering_luminance,
+        max_content_light_level: m.max_content_light_level,
+        max_frame_average_light_level: m.max_frame_average_light_level,
+    }
+}
+
+/// The mastering display (CIE xy chromaticities, luminances in nits) and the content light
+/// levels (nits) of an HDR swapchain.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompushadyHdrMetadata {
+    pub red: [f32; 2],
+    pub green: [f32; 2],
+    pub blue: [f32; 2],
+    pub white: [f32; 2],
+    pub max_mastering_luminance: f32,
+    pub min_mastering_luminance: f32,
+    pub max_content_light_level: f32,
+    pub max_frame_average_light_level: f32,
+}
+
+/// Describe the content of an HDR swapchain to the display.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_set_hdr_metadata(swapchain: *const CompushadySwapchain, metadata: *const CompushadyHdrMetadata) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(swapchain)? };
+        let m = unsafe { metadata.as_ref() }.ok_or_else(|| value_error("NULL HDR metadata".into()))?;
+        s.0.set_hdr_metadata(&hdr_metadata_rust(m)).check()
     })
 }
 

@@ -2250,6 +2250,22 @@ impl DeviceImpl for WgpuDevice {
     ) -> Result<Arc<dyn SwapchainImpl>> {
         Ok(Arc::new(WgpuSwapchain::new(self.gpu()?, display, window, desc)?))
     }
+
+    unsafe fn surface_formats(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
+        let gpu = self.gpu()?;
+        let surface = unsafe {
+            instance(BackendOptions::default())
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window })
+        }
+        .map_err(|e| Error::Backend(format!("unable to create wgpu surface: {e}")))?;
+        // WebGPU presents SDR only.
+        Ok(surface.get_capabilities(&gpu.adapter).formats.iter().flat_map(|f| formats_of(*f)).map(|f| (f, crate::ColorSpace::Srgb)).collect())
+    }
+}
+
+/// The compushady formats of a wgpu format.
+fn formats_of(format: wgpu::TextureFormat) -> impl Iterator<Item = Format> {
+    Format::ALL.iter().copied().filter(move |f| wgpu_format(*f) == Some(format))
 }
 
 /// A wgpu surface (any native window, or a browser canvas). `present` copies the texture when
@@ -2258,6 +2274,7 @@ pub struct WgpuSwapchain {
     gpu: Arc<Gpu>,
     window: raw_window_handle::RawWindowHandle,
     surface: wgpu::Surface<'static>,
+    format: Format,
     config: Mutex<wgpu::SurfaceConfiguration>,
     blit: Mutex<Option<Blit>>,
 }
@@ -2311,6 +2328,9 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 impl WgpuSwapchain {
     fn new(gpu: Arc<Gpu>, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
+        if let Some(space) = desc.color_space.filter(|s| s.is_hdr()) {
+            return Err(super::unlisted_pair(desc.format, space));
+        }
         let (width, height) = match (desc.width, desc.height, window_size(&window)) {
             (0, _, Some(size)) | (_, 0, Some(size)) => size,
             (0, _, None) | (_, 0, None) => return Err(Error::Value("the wgpu backend needs the swapchain width and height for this window".into())),
@@ -2328,6 +2348,8 @@ impl WgpuSwapchain {
         let wanted = wgpu_format(desc.format);
         config.format = match wanted {
             Some(f) if caps.formats.contains(&f) => f,
+            // An explicit colour space takes no other format.
+            _ if desc.color_space.is_some() => return Err(super::unlisted_pair(desc.format, crate::ColorSpace::Srgb)),
             // Prefer a plain 8 bit format (conversion happens in `present`).
             _ => caps
                 .formats
@@ -2342,7 +2364,8 @@ impl WgpuSwapchain {
         config.present_mode = wgpu::PresentMode::Fifo;
         config.desired_maximum_frame_latency = desc.num_buffers.saturating_sub(1).max(1);
         surface.configure(&gpu.device, &config);
-        Ok(Self { gpu, window, surface, config: Mutex::new(config), blit: Mutex::new(None) })
+        let format = if wanted == Some(config.format) { desc.format } else { formats_of(config.format).next().unwrap_or(desc.format) };
+        Ok(Self { gpu, window, surface, format, config: Mutex::new(config), blit: Mutex::new(None) })
     }
 
     fn blit(&self, format: wgpu::TextureFormat) -> Blit {
@@ -2397,6 +2420,14 @@ impl WgpuSwapchain {
 }
 
 impl SwapchainImpl for WgpuSwapchain {
+    fn format(&self) -> Format {
+        self.format
+    }
+
+    fn color_space(&self) -> crate::ColorSpace {
+        crate::ColorSpace::Srgb
+    }
+
     fn size(&self) -> (u32, u32) {
         let mut c = self.config.lock().unwrap();
         // Follow window resizes, as the native swapchains do.

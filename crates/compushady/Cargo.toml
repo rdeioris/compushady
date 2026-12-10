@@ -20,7 +20,7 @@ wgpu = ["dep:wgpu", "dep:pollster", "dep:naga"]
 # Only effective on Windows.
 d3d12 = ["dep:windows"]
 # Only effective on Apple platforms.
-metal = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-core-foundation", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-video-toolbox"]
+metal = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:objc2-quartz-core", "dep:objc2-core-foundation", "dep:objc2-core-graphics", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-video-toolbox"]
 # Present straight to a display through DRM/KMS (no X11/Wayland), with GBM loaded at run time.
 # Only effective on Linux.
 kms = ["vulkan", "dep:drm", "dep:libc", "dep:libloading"]
@@ -86,6 +86,7 @@ libc = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
+objc2-core-graphics = { workspace = true, optional = true }
 objc2-quartz-core = { workspace = true, optional = true }
 # H.264 encoding through VideoToolbox.
 objc2-core-foundation = { workspace = true, optional = true }
@@ -103,6 +104,11 @@ sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 winit = "0.30"
+
+[[test]]
+name = "swapchain"
+harness = false
+required-features = ["utils-window"]
 
 [[test]]
 name = "utils_image"

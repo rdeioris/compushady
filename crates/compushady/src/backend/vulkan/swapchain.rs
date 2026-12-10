@@ -9,9 +9,57 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use super::format::vk_format;
 use super::resource::{Kind, VulkanResource, color_range};
 use super::{Instance, Logical, lost_or, vkerr};
-use crate::backend::{ResourceImpl, SwapchainImpl};
-use crate::types::SwapchainDesc;
-use crate::{Error, Result};
+use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_pair};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
+use crate::{Error, Format, Result};
+
+fn vk_color_space(space: ColorSpace) -> vk::ColorSpaceKHR {
+    match space {
+        ColorSpace::Srgb => vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        ColorSpace::ScRgbLinear => vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+        ColorSpace::Hdr10Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+    }
+}
+
+/// The compushady formats of a Vulkan format (an UNORM one and its sRGB twin differ in Vulkan,
+/// so this is one format, or none).
+fn formats_of(format: vk::Format) -> impl Iterator<Item = Format> {
+    Format::ALL.iter().copied().filter(move |f| vk_format(*f) == Some(format))
+}
+
+/// The pairs of a surface that compushady has a name for: any format in sRGB, scRGB in half
+/// floats, HDR10 in 10 bits.
+fn pairs(formats: &[vk::SurfaceFormatKHR]) -> Vec<(Format, ColorSpace)> {
+    let mut out = Vec::new();
+    for entry in formats {
+        let space = match entry.color_space {
+            vk::ColorSpaceKHR::SRGB_NONLINEAR => ColorSpace::Srgb,
+            vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT if entry.format == vk::Format::R16G16B16A16_SFLOAT => ColorSpace::ScRgbLinear,
+            vk::ColorSpaceKHR::HDR10_ST2084_EXT if entry.format == vk::Format::A2B10G10R10_UNORM_PACK32 => ColorSpace::Hdr10Pq,
+            _ => continue,
+        };
+        for format in formats_of(entry.format) {
+            if !out.contains(&(format, space)) {
+                out.push((format, space));
+            }
+        }
+    }
+    out
+}
+
+/// What a window's surface lists, through a surface of its own (a window may have several;
+/// only a second swapchain is refused).
+pub unsafe fn surface_formats(instance: &Instance, physical: vk::PhysicalDevice, logical: &Logical, display: RawDisplayHandle, window: RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
+    if !logical.swapchain {
+        return Err(Error::Unsupported("swapchains (VK_KHR_swapchain or surface extensions missing)".into()));
+    }
+    let surface = unsafe { ash_window::create_surface(&instance.entry, &instance.instance, display, with_hinstance(window), None) }
+        .map_err(|e| Error::Backend(format!("unable to create vulkan surface: {e}")))?;
+    let loader = ash::khr::surface::Instance::new(&instance.entry, &instance.instance);
+    let formats = unsafe { loader.get_physical_device_surface_formats(physical, surface) };
+    unsafe { loader.destroy_surface(surface, None) };
+    Ok(pairs(&formats.map_err(vkerr)?))
+}
 
 /// VK_KHR_win32_surface needs the window's HINSTANCE; callers that only have an HWND (the
 /// legacy Python API) get it filled from the window itself. Window classes registered with a
@@ -49,6 +97,7 @@ struct State {
     initialized: Vec<bool>,
     extent: vk::Extent2D,
     format: vk::Format,
+    color_space: vk::ColorSpaceKHR,
 }
 
 pub struct VulkanSwapchain {
@@ -60,6 +109,11 @@ pub struct VulkanSwapchain {
     loader: ash::khr::swapchain::Device,
     wanted: vk::Format,
     desc: SwapchainDesc,
+    /// The window, to ask Windows about its monitor.
+    #[cfg_attr(not(all(windows, feature = "d3d12")), allow(dead_code))]
+    window: RawWindowHandle,
+    /// VK_EXT_hdr_metadata, enabled on the device whenever it has it.
+    hdr_metadata: Option<ash::ext::hdr_metadata::Device>,
     acquired: vk::Semaphore,
     rendered: vk::Semaphore,
     state: Mutex<State>,
@@ -92,6 +146,9 @@ impl VulkanSwapchain {
             return Err(Error::Unsupported("the compute queue cannot present to this surface".into()));
         }
         let loader = ash::khr::swapchain::Device::new(&instance.instance, &logical.device);
+        let has_metadata = unsafe { instance.instance.enumerate_device_extension_properties(physical) }
+            .is_ok_and(|all| all.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::hdr_metadata::NAME)));
+        let hdr_metadata = has_metadata.then(|| ash::ext::hdr_metadata::Device::new(&instance.instance, &logical.device));
         let d = &logical.device;
         let acquired = unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(vkerr)?;
         let rendered = unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(vkerr)?;
@@ -104,6 +161,8 @@ impl VulkanSwapchain {
             loader,
             wanted,
             desc: *desc,
+            window,
+            hdr_metadata,
             acquired,
             rendered,
             state: Mutex::new(State {
@@ -112,12 +171,12 @@ impl VulkanSwapchain {
                 initialized: Vec::new(),
                 extent: vk::Extent2D::default(),
                 format: wanted,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
             }),
         };
-        {
-            let mut state = sc.state.lock().unwrap();
-            unsafe { sc.recreate(&mut state)? };
-        }
+        // Drop destroys what was made so far when the first build fails.
+        let built = unsafe { sc.recreate(&mut sc.state.lock().unwrap()) };
+        built?;
         Ok(sc)
     }
 
@@ -127,16 +186,31 @@ impl VulkanSwapchain {
         let sl = &self.surface_loader;
         let caps = unsafe { sl.get_physical_device_surface_capabilities(self.physical, self.surface) }.map_err(vkerr)?;
         let formats = unsafe { sl.get_physical_device_surface_formats(self.physical, self.surface) }.map_err(vkerr)?;
-        let format = formats
-            .iter()
-            .find(|f| f.format == self.wanted)
-            .or_else(|| {
-                // Same size class, so present can blit (RGBA8 surfaces on Android, BGRA8 elsewhere).
-                formats.iter().find(|f| matches!(f.format, vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM))
-            })
-            .or_else(|| formats.first())
-            .copied()
-            .ok_or_else(|| Error::Backend("surface exposes no formats".into()))?;
+        let format = match self.desc.color_space {
+            // Exactly the pair asked for, among those compushady names.
+            Some(space) => {
+                let listed = pairs(&formats).contains(&(self.desc.format, space));
+                formats
+                    .iter()
+                    .find(|f| listed && f.format == self.wanted && f.color_space == vk_color_space(space))
+                    .copied()
+                    .ok_or_else(|| unlisted_pair(self.desc.format, space))?
+            }
+            // SDR: the wanted format, never one of its HDR entries.
+            None => {
+                let sdr = || formats.iter().filter(|f| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR);
+                sdr()
+                    .find(|f| f.format == self.wanted)
+                    .or_else(|| {
+                        // Same size class, so present can blit (RGBA8 surfaces on Android, BGRA8 elsewhere).
+                        sdr().find(|f| matches!(f.format, vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM))
+                    })
+                    .or_else(|| sdr().next())
+                    .or_else(|| formats.first())
+                    .copied()
+                    .ok_or_else(|| Error::Backend("surface exposes no formats".into()))?
+            }
+        };
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
@@ -186,6 +260,7 @@ impl VulkanSwapchain {
         state.swapchain = swapchain;
         state.extent = extent;
         state.format = format.format;
+        state.color_space = format.color_space;
         Ok(())
     }
 }
@@ -219,6 +294,49 @@ fn barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) -> vk::
 }
 
 impl SwapchainImpl for VulkanSwapchain {
+    fn format(&self) -> Format {
+        let state = self.state.lock().unwrap();
+        // The wanted format when the surface has it (it may be one of several names of the
+        // Vulkan format), else the name of what was chosen in its place.
+        if state.format == self.wanted { self.desc.format } else { formats_of(state.format).next().unwrap_or(self.desc.format) }
+    }
+
+    fn color_space(&self) -> ColorSpace {
+        match self.state.lock().unwrap().color_space {
+            vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT => ColorSpace::ScRgbLinear,
+            vk::ColorSpaceKHR::HDR10_ST2084_EXT => ColorSpace::Hdr10Pq,
+            _ => ColorSpace::Srgb,
+        }
+    }
+
+    fn display_info(&self) -> DisplayInfo {
+        #[cfg(all(windows, feature = "d3d12"))]
+        if let RawWindowHandle::Win32(h) = self.window {
+            return crate::backend::dxgi_display::display_info(h.hwnd.get());
+        }
+        // No portable query: the swapchain's colour space is all that is known.
+        DisplayInfo { hdr: self.color_space().is_hdr(), ..Default::default() }
+    }
+
+    fn set_hdr_metadata(&self, m: &HdrMetadata) -> Result<()> {
+        let Some(ext) = &self.hdr_metadata else {
+            return Err(Error::Unsupported("HDR metadata (VK_EXT_hdr_metadata) on this device".into()));
+        };
+        let xy = |v: [f32; 2]| vk::XYColorEXT { x: v[0], y: v[1] };
+        let metadata = vk::HdrMetadataEXT::default()
+            .display_primary_red(xy(m.red))
+            .display_primary_green(xy(m.green))
+            .display_primary_blue(xy(m.blue))
+            .white_point(xy(m.white))
+            .max_luminance(m.max_mastering_luminance)
+            .min_luminance(m.min_mastering_luminance)
+            .max_content_light_level(m.max_content_light_level)
+            .max_frame_average_light_level(m.max_frame_average_light_level);
+        let state = self.state.lock().unwrap();
+        unsafe { ext.set_hdr_metadata(&[state.swapchain], &[metadata]) };
+        Ok(())
+    }
+
     fn size(&self) -> (u32, u32) {
         let s = self.state.lock().unwrap();
         (s.extent.width, s.extent.height)

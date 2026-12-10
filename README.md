@@ -1358,6 +1358,52 @@ On Linux, with the vulkan backend, `compushady.utils.create_swapchain_kms()` pre
 a connected display from a text console: no X11, no Wayland. Use it for kiosks, embedded boards
 and similar setups. See [examples/kms_gradient.py](https://github.com/rdeioris/compushady/blob/main/examples/kms_gradient.py).
 
+#### HDR and colour spaces
+
+A swapchain shows its values as sRGB unless you ask for something else with `color_space`:
+
+| `color_space` | Format | What the shader writes |
+| --- | --- | --- |
+| `"srgb"` | any 8 or 10 bit format the window takes | SDR, sRGB-encoded values |
+| `"scrgb"` | `R16G16B16A16_FLOAT` | linear values, BT.709 primaries: 1.0 is SDR white (80 nits), above it is brighter |
+| `"hdr10"` | `R10G10B10A2_UNORM` | BT.2020 values encoded with the PQ curve (SMPTE ST 2084) |
+
+```python
+from compushady import Swapchain, Texture2D, get_current_device
+from compushady.formats import R16G16B16A16_FLOAT
+
+pairs = get_current_device().surface_formats(window_handle)  # [(format, "srgb"), ...]
+if (R16G16B16A16_FLOAT, "scrgb") in pairs:
+    swapchain = Swapchain(window_handle, R16G16B16A16_FLOAT, color_space="scrgb")
+    print(swapchain.display_info())  # hdr, max_luminance, sdr_white, ...
+    swapchain.set_hdr_metadata(max_content_light_level=800.0)
+    swapchain.present(Texture2D(width, height, R16G16B16A16_FLOAT))
+```
+
+With a `color_space` you get exactly that pair or a `NotImplementedError`: nothing is replaced
+with something close. `Device.surface_formats(window_handle)` lists the pairs the window's display
+takes now; the HDR ones come and go when HDR is switched on or off in the system. compushady does
+no tone mapping, so an HDR swapchain presents only textures of its own format. `swapchain.format`
+and `swapchain.color_space` say what you got, `display_info()` describes the display (luminances
+in nits where the system reports them, `edr_headroom` on macOS) and `set_hdr_metadata()` tells the
+display about your content. Windows of `compushady.utils.App` take the same `color_space` argument
+in `create_window()` and have the same four members.
+
+Without `color_space` everything is as it always was: SDR, except that on D3D12 an
+`R10G10B10A2_UNORM` swapchain is HDR10 and an `R16G16B16A16_FLOAT` one is scRGB.
+
+| Backend | HDR |
+| --- | --- |
+| D3D12 | scRGB and HDR10, while the display is in HDR mode |
+| Vulkan | what the driver lists (`VK_EXT_swapchain_colorspace`); metadata needs `VK_EXT_hdr_metadata` |
+| Metal | scRGB and HDR10 on macOS displays with extended dynamic range (not on iOS) |
+| wgpu, KMS, browsers | SDR only |
+
+In Rust this is `SwapchainDesc::color_space`, `Device::surface_formats`,
+`Swapchain::{format, color_space, display_info, set_hdr_metadata}`; in C
+`compushady_device_create_swapchain2`, `compushady_device_surface_formats` and
+`compushady_swapchain_{format, display_info, set_hdr_metadata}`.
+
 ## Rust
 
 The Python module is a thin ctypes layer over the `compushady` crate, which you can use directly:

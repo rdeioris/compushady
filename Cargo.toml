@@ -29,6 +29,9 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    # The monitor a window is on and its SDR white level (Swapchain::display_info).
+    "Win32_Graphics_Gdi",
+    "Win32_Devices_Display",
     # D3D12 Video Encode (ID3D12VideoDevice3 and friends live there).
     "Win32_Media_MediaFoundation",
     "Win32_UI_WindowsAndMessaging",
@@ -40,6 +43,8 @@ objc2-foundation = "0.3"
 objc2-metal = "0.3"
 objc2-quartz-core = "0.3"
 objc2-core-foundation = "0.3"
+# Colour spaces of CAMetalLayer swapchains (already a dependency of objc2-quartz-core).
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColorSpace"] }
 objc2-core-media = { version = "0.3", default-features = false }
 objc2-core-video = { version = "0.3", default-features = false }
 objc2-video-toolbox = { version = "0.3", default-features = false }

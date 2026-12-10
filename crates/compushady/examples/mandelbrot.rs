@@ -72,7 +72,7 @@ impl ApplicationHandler for App {
             .create_window(Window::default_attributes().with_title(title).with_inner_size(winit::dpi::LogicalSize::new(1024, 640)))
             .expect("window");
         let size = window.inner_size();
-        let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width: size.width, height: size.height };
+        let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width: size.width, height: size.height, color_space: None };
         // SAFETY: the window outlives the swapchain (both live in `Surface`, swapchain dropped first).
         let swapchain = unsafe {
             self.device.create_swapchain(window.display_handle().unwrap().as_raw(), window.window_handle().unwrap().as_raw(), desc)
@@ -151,7 +151,7 @@ fn run_kms(device: &Device, shader: &Shader, frames: u64) -> Result<()> {
     // fd -1: the first DRM card with a connected output; plane 0: the CRTC's primary plane.
     let display = RawDisplayHandle::Drm(DrmDisplayHandle::new(-1));
     let window = RawWindowHandle::Drm(DrmWindowHandle::new(0));
-    let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width: 0, height: 0 };
+    let desc = SwapchainDesc { format: Format::R8G8B8A8_UNORM, num_buffers: 3, width: 0, height: 0, color_space: None };
     let swapchain = unsafe { device.create_swapchain(display, window, desc)? };
     let (w, h) = (swapchain.width(), swapchain.height());
     println!("KMS {w}x{h}");

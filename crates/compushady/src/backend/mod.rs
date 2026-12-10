@@ -17,6 +17,8 @@ pub use crate::render_pass::{IndexFormat, Load, Rect, Viewport};
 
 #[cfg(all(feature = "d3d12", windows))]
 pub mod d3d12;
+#[cfg(all(feature = "d3d12", windows))]
+pub(crate) mod dxgi_display;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
 #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
@@ -234,6 +236,13 @@ pub trait DeviceImpl: Send + Sync {
         _window: raw_window_handle::RawWindowHandle,
         _desc: &SwapchainDesc,
     ) -> Result<Arc<dyn SwapchainImpl>> {
+        Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
+    }
+    /// The (format, colour space) pairs a swapchain on this window can be asked for.
+    ///
+    /// # Safety
+    /// The handles must be valid.
+    unsafe fn surface_formats(&self, _display: raw_window_handle::RawDisplayHandle, _window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
     }
     /// A hardware video encoder (the core checks the size).
@@ -813,8 +822,25 @@ pub trait TlasInstancesImpl: Any + Send + Sync {
 pub trait SwapchainImpl: Send + Sync {
     /// Current size of the swapchain images.
     fn size(&self) -> (u32, u32);
-    /// Copy (or convert) `texture` at `(x, y)` of the next image and present it.
+    /// Copy (or convert) `texture` at `(x, y)` of the next image and present it. The core has
+    /// checked that the texture has the swapchain's format when the colour space is an HDR one.
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()>;
+    /// The format of the swapchain images.
+    fn format(&self) -> Format;
+    fn color_space(&self) -> ColorSpace;
+    fn display_info(&self) -> DisplayInfo {
+        DisplayInfo::default()
+    }
+    /// The core has checked the values.
+    fn set_hdr_metadata(&self, _metadata: &HdrMetadata) -> Result<()> {
+        Err(crate::Error::Unsupported("HDR metadata on this swapchain".into()))
+    }
+}
+
+/// The error of a `SwapchainDesc` asking for a pair the surface does not list.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn unlisted_pair(format: Format, space: ColorSpace) -> crate::Error {
+    crate::Error::Unsupported(format!("the surface has no {} swapchain in the {} colour space (see Device::surface_formats)", format.name().unwrap_or("such"), space.name()))
 }
 
 pub trait VideoEncoderImpl: Send + Sync {

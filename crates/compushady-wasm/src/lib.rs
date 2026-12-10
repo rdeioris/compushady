@@ -367,7 +367,7 @@ impl Device {
             return Err(js_error("expected an HTMLCanvasElement or OffscreenCanvas"));
         };
         let display = raw_window_handle::RawDisplayHandle::Web(raw_window_handle::WebDisplayHandle::new());
-        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers: num_buffers.max(2), width, height };
+        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers: num_buffers.max(2), width, height, color_space: None };
         // SAFETY: the canvas JsValue is owned by the returned Swapchain, which owns the surface.
         let inner = unsafe { self.inner.create_swapchain(display, window, desc) }.map_err(js_err)?;
         Ok(Swapchain { inner, _canvas: canvas })
