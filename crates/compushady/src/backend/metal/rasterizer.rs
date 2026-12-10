@@ -639,7 +639,12 @@ impl MetalRasterizer {
         for r in &table.used {
             enc.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
         }
+        let blases = table.blases(residency);
+        for r in &blases {
+            enc.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+        }
         residency.keep.extend(table.used);
+        residency.keep.extend(blases);
     }
 
     fn bind_all(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, resources: &Slots, push: &[u8], offsets: &[u32], residency: &mut Residency<'_>) {

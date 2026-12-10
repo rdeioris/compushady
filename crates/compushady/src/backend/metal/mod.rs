@@ -801,9 +801,9 @@ impl DeviceImpl for MetalDevice {
             copy_timestamps: self.gpu.timestamp_set.is_some(),
             // Bound with setBuffer:offset: at the view offset plus the operation's offset.
             dynamic_constant_buffers: true,
-            // No descriptor heaps; bindless argument buffers skip acceleration structures (plan
-            // 2026-12-04-bindless-gaps Q4).
-            heap_acceleration_structures: false, shared_memory: false,
+            // No descriptor heaps; a bindless table (tier 2 argument buffer) takes a TLAS by its
+            // gpuResourceID (`bindless`).
+            heap_acceleration_structures: self.gpu.device.supportsRaytracing() && self.gpu.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2, shared_memory: false,
             // A GPU draw count would need an indirect command buffer: no native call takes one.
             draw_indirect_count: false }
     }

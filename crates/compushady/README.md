@@ -1095,7 +1095,7 @@ The capability is per device:
 |---|---|
 | D3D12 | true with ray tracing |
 | Vulkan | true where the device accepts acceleration structures among its mutable descriptor types, update-after-bind (checked with `vkGetDescriptorSetLayoutSupport` at device creation): true on NVIDIA (RTX 3070), false on RADV (Mesa 26) and MoltenVK |
-| Metal | false |
+| Metal | true with ray tracing and tier 2 argument buffers: in bindless pipelines (Metal has no `DescriptorHeap`), the TLAS's table entry is its `gpuResourceID`, and its BLASes are made resident with it |
 | wgpu | false |
 
 ### Metal notes
@@ -1110,7 +1110,10 @@ The capability is per device:
   fixed buffer and texture indices per class as graphics shaders. Before, a CBV and a UAV of the
   same slot number collided. MSL of such shaders translated by an earlier version must be
   translated again.
-* No acceleration structures in bindless slots (`heap_acceleration_structures` is false).
+* Acceleration structures in bindless slots: a TLAS in an SRV slot of a bindless pipeline is
+  read through `ResourceDescriptorHeap[i]` too (`heap_acceleration_structures` is true with ray
+  tracing). Bindless ray tracers reading `ResourceDescriptorHeap` hold their dispatch size at
+  the last CBV index, so they take CBVs `b0` to `b6`.
 
 ### Other front ends
 

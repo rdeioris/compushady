@@ -143,8 +143,9 @@ pub struct Capabilities {
     /// (`add_srv`, read as `ResourceDescriptorHeap[i]`) and in bindless slots (spec
     /// docs/superpowers/specs/2026-11-28-bindless-gaps-design.md §6). D3D12 with ray tracing;
     /// Vulkan where the device takes them in its mutable descriptors (NVIDIA does, RADV in Mesa
-    /// 26 does not); never on Metal or wgpu. Where it is false, `add_srv` of an acceleration
-    /// structure is `Error::Unsupported`, and so is one in a Vulkan bindless pipeline.
+    /// 26 does not); Metal with ray tracing and tier 2 argument buffers (bindless slots only: it
+    /// has no descriptor heaps); never on wgpu. Where it is false, `add_srv` of an acceleration
+    /// structure is `Error::Unsupported`, and so is one in a bindless pipeline.
     pub heap_acceleration_structures: bool,
     /// Buffers and textures created `shared` export their memory as an OS handle
     /// ([`Resource::export_shared`](crate::Resource::export_shared)) and such handles are

@@ -111,6 +111,15 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     // Per class (the sort keeps CBV < SRV < UAV < sampler), buffers and textures counted apart.
     // Heap shaders run in bindless pipelines, whose slots are not sequential: they take the
     // fixed slots of graphics shaders, which the backend binds the same way.
+    if bindless
+        && found.iter().any(|(b, _)| *b == crate::shaders::rt_emulation::DISPATCH_BINDING)
+        && found.iter().any(|(b, _)| *b == crate::backend::MSL_HEAP_RT_DISPATCH)
+    {
+        return Err(crate::shaders::shader_error(
+            format!("ray tracers reading ResourceDescriptorHeap on Metal take CBVs b0 to b{} (b{} holds the dispatch size)", crate::backend::MSL_HEAP_RT_DISPATCH - 1, crate::backend::MSL_HEAP_RT_DISPATCH),
+            Vec::new(),
+        ));
+    }
     for (binding, kind) in found {
         if bindless {
             targets.push((binding, fixed_target(binding, kind, "compute shaders reading ResourceDescriptorHeap")?));
@@ -173,6 +182,9 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
         .map(|s| s.to_string())
         .unwrap_or(name);
     let mut msl = msl.to_string();
+    if bindless {
+        msl = heap_accel_views(&msl);
+    }
     if ray_query && !raw_user_ids {
         msl = mask_user_ids(&msl);
     }
@@ -226,6 +238,9 @@ fn graphics_msl(
     let msl = compiler.compile(&options).map_err(compile_err)?;
     let entry = msl.cleansed_entry_point_name(name, model).map_err(err)?.map(|s| s.to_string()).unwrap_or_else(|| name.to_string());
     let mut msl = msl.to_string();
+    if bindless {
+        msl = heap_accel_views(&msl);
+    }
     if ray_query {
         msl = mask_user_ids(&msl);
     }
@@ -236,6 +251,9 @@ fn graphics_msl(
 /// compute shaders reading the resource heap. `what` names them in errors.
 fn fixed_target(binding: u32, kind: Kind, what: &str) -> Result<BindTarget> {
     use crate::backend::msl_graphics as slots;
+    if binding == crate::shaders::rt_emulation::DISPATCH_BINDING && matches!(kind, Kind::Buffer) {
+        return Ok(BindTarget { buffer: crate::backend::MSL_HEAP_RT_DISPATCH, texture: 0, sampler: 0, count: None });
+    }
     let (class, slot) = match binding {
         b if b >= 3072 => (3, b - 3072),
         b if b >= 2048 => (2, b - 2048),
@@ -298,6 +316,31 @@ fn heap_options(options: &mut spirv_cross2::compile::msl::CompilerOptions) {
     options.version = MslVersion::new(3, 0, 0);
 }
 
+/// SPIRV-Cross views the resource heap's acceleration structures as
+/// `reinterpret_cast<const device spvUnsafeArray<T, N>>(&table)`, a cast Metal refuses; every
+/// other view of the heap is `reinterpret_cast<const device spvDescriptor<T>*>(&table)`, which
+/// `spvDescriptorArray<T>` takes as well (8 byte entries: an acceleration structure's is its
+/// `gpuResourceID`).
+fn heap_accel_views(msl: &str) -> String {
+    const HEAD: &str = "reinterpret_cast<const device spvUnsafeArray<";
+    const TAIL: &str = ">>(&";
+    let mut out = String::with_capacity(msl.len());
+    let mut rest = msl;
+    while let Some(pos) = rest.find(HEAD) {
+        let after = &rest[pos + HEAD.len()..];
+        let Some(end) = after.find(TAIL) else { break };
+        // `T, N`: the element type ends at the last ", ".
+        let Some(comma) = after[..end].rfind(", ") else { break };
+        out.push_str(&rest[..pos]);
+        out.push_str("reinterpret_cast<const device spvDescriptor<");
+        out.push_str(&after[..comma]);
+        out.push_str(">*>(&");
+        rest = &after[end + TAIL.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `q.get_committed_user_instance_id()` -> `(q.get_committed_user_instance_id() & 0xFFFFFFu)`
 /// (candidates too): TLAS user IDs carry the hit group offset in their top 8 bits.
 fn mask_user_ids(msl: &str) -> String {
@@ -325,4 +368,16 @@ pub fn to_glsl(spirv: &[u8]) -> Result<String> {
     let compiler = Compiler::<Glsl>::new(Module::from_words(&words)).map_err(err)?;
     let options = Glsl::options();
     Ok(compiler.compile(&options).map_err(err)?.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn heap_accel_views_cast_to_descriptors() {
+        let line = "spvDescriptorArray<raytracing::acceleration_structure<raytracing::instancing>> H {reinterpret_cast<const device spvUnsafeArray<raytracing::acceleration_structure<raytracing::instancing>, 1>>(&spvDescriptorSet1.H_1)};";
+        let want = "spvDescriptorArray<raytracing::acceleration_structure<raytracing::instancing>> H {reinterpret_cast<const device spvDescriptor<raytracing::acceleration_structure<raytracing::instancing>>*>(&spvDescriptorSet1.H_1)};";
+        assert_eq!(super::heap_accel_views(line), want);
+        let other = "spvDescriptorArray<texture2d<float>> H_2 {reinterpret_cast<const device spvDescriptor<texture2d<float>>*>(&spvDescriptorSet1.H_1)};";
+        assert_eq!(super::heap_accel_views(other), other);
+    }
 }

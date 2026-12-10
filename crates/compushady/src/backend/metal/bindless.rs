@@ -8,7 +8,9 @@
 //! Dynamic constant buffers are read there at offset 0, as on D3D12 and Vulkan. A fresh table is
 //! built for every recorded operation (from the bindings it recorded), and the resources it points
 //! to are made resident with `useResource` and kept alive by the command list until its command
-//! buffer completes (`useResource` does not retain them).
+//! buffer completes (`useResource` does not retain them). An acceleration structure's entry is
+//! its `gpuResourceID`; a TLAS's BLASes are only referenced from inside it, so they are made
+//! resident too (`HeapTable::blases`, at encoding, where pending builds are known).
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
 use super::Gpu;
+use super::command_list::Residency;
+use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
 use crate::backend::ResourceImpl;
 use crate::{Error, Result};
@@ -45,6 +49,8 @@ pub(crate) fn check_support(gpu: &Gpu) -> Result<()> {
 pub(crate) struct HeapTable {
     pub buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub used: Vec<Retained<ProtocolObject<dyn MTLResource>>>,
+    /// The table's TLASes, whose BLASes `blases` makes resident.
+    accels: Vec<Arc<dyn ResourceImpl>>,
 }
 
 impl HeapTable {
@@ -52,8 +58,18 @@ impl HeapTable {
         let n = slots as usize;
         let mut table = vec![0u64; 3 * n];
         let mut used: Vec<Retained<ProtocolObject<dyn MTLResource>>> = Vec::new();
+        let mut accels = Vec::new();
         for (class, list) in resources.iter().enumerate() {
             for (i, slot) in list.iter().enumerate().take(n) {
+                if let Some(a) = slot.as_ref().filter(|r| r.as_any().is::<MetalAccel>()) {
+                    let accel = a.as_any().downcast_ref::<MetalAccel>().unwrap().accel();
+                    // MTLResourceID is a single u64.
+                    table[class * n + i] = unsafe { std::mem::transmute::<MTLResourceID, u64>(accel.gpuResourceID()) };
+                    let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&**accel);
+                    used.push(r.retain());
+                    accels.push(a.clone());
+                    continue;
+                }
                 let Some(m) = slot.as_ref().and_then(|r| r.as_any().downcast_ref::<MetalResource>()) else { continue };
                 let entry = &mut table[class * n + i];
                 if let Some(t) = &m.texture {
@@ -77,6 +93,19 @@ impl HeapTable {
             )
         }
         .ok_or_else(|| Error::Backend("unable to create the Metal resource heap table".into()))?;
-        Ok(Self { buffer, used })
+        Ok(Self { buffer, used, accels })
+    }
+
+    /// The BLASes the table's TLASes reference (as of the builds recorded before), to make
+    /// resident (read) beside `used`.
+    pub fn blases(&self, residency: &Residency<'_>) -> Vec<Retained<ProtocolObject<dyn MTLResource>>> {
+        let mut out = Vec::new();
+        for a in &self.accels {
+            for blas in a.as_any().downcast_ref::<MetalAccel>().unwrap().resident(residency) {
+                let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*blas);
+                out.push(r.retain());
+            }
+        }
+        out
     }
 }

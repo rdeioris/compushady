@@ -480,6 +480,11 @@ impl MetalAccel {
         }
     }
 
+    /// The acceleration structure, for an argument buffer entry (`bindless::HeapTable`).
+    pub(super) fn accel(&self) -> &Accel {
+        &self.accel
+    }
+
     /// Bind at `index` of a compute encoder, with the BLASes it references made resident.
     pub(crate) fn bind(&self, enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, index: usize, residency: &mut Residency<'_>) {
         unsafe { enc.setAccelerationStructure_atBufferIndex(Some(&self.accel), index) };

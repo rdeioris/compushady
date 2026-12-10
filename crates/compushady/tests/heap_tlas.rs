@@ -147,6 +147,9 @@ fn heap_tlas_capability_matches_backend() {
                     assert!(!caps.heap_acceleration_structures, "Vulkan: RADV (Mesa 26) refused acceleration structures in mutable descriptors; a newer Mesa may take them ({})", info.name);
                 }
             }
+            // A bindless table (tier 2 argument buffer) takes a TLAS's gpuResourceID; Metal has no
+            // descriptor heaps.
+            BackendKind::Metal => assert_eq!(caps.heap_acceleration_structures, caps.raytracing && caps.bindless, "Metal: TLASes in bindless tables with ray tracing"),
             _ => assert!(!caps.heap_acceleration_structures, "{backend:?}"),
         }
         if !caps.raytracing {
@@ -182,7 +185,12 @@ fn tlas_in_heap_ray_query() {
         let backend = device.backend();
         let blas = box_blas(&device);
         let tlas = scene(&device, &blas, 3.0);
-        let heap = device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }).unwrap();
+        let heap = match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
+            Ok(h) => h,
+            // Metal: no descriptor heaps (its TLASes go in bindless tables).
+            Err(Error::Unsupported(_)) => continue,
+            Err(e) => panic!("{backend:?}: {e}"),
+        };
         let out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
         let (is, io) = (heap.add_srv(tlas.resource()).unwrap(), heap.add_uav(&out).unwrap());
         let c = device.create_compute(&shaders::hlsl(format!("{TRACE}{HEAP}"), "main", "cs_6_6"), ComputeDesc { heap: Some(&heap), push_size: 8, ..Default::default() }).unwrap();
@@ -213,6 +221,33 @@ fn tlas_in_bindless_slot() {
     }
 }
 
+/// A TLAS in a bindless slot, built on the GPU in the same list as the trace and moved: the
+/// trace sees each build, its BLAS resident (on Metal the TLAS is a bindless table entry, its
+/// BLASes are made resident as the list's pending builds say).
+#[test]
+fn tlas_in_bindless_slot_after_gpu_rebuild() {
+    for device in heap_tlas_devices() {
+        let backend = device.backend();
+        if !device.capabilities().bindless {
+            continue;
+        }
+        let blas = box_blas(&device);
+        let tlas = device.create_tlas(1).unwrap();
+        let instances = device.create_tlas_instances(1).unwrap();
+        let out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
+        let c = device.create_compute(&shaders::hlsl(format!("{TRACE}{BINDLESS}"), "main", "cs_6_6"), ComputeDesc { srv: &[tlas.resource()], uav: &[&out], bindless: 1, ..Default::default() }).unwrap();
+        for x in [3.0f32, 6.0] {
+            instances.write(&[at(&blas, x, 7)]).unwrap();
+            let mut list = device.create_command_list().unwrap();
+            list.build_tlas_from(&tlas, &instances, BuildMode::Build).unwrap();
+            list.dispatch(&c, 1, 1, 1, &[]).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            assert_hit(backend, hit(&device, &out), x - 0.5, &format!("box at {x}"));
+        }
+        clean(&device);
+    }
+}
+
 /// The TLAS is built on the GPU in the same list as the declared heap trace (twice, moving the
 /// box): the declaration orders the trace after the build.
 #[test]
@@ -222,7 +257,12 @@ fn tlas_in_heap_after_gpu_rebuild() {
         let blas = box_blas(&device);
         let tlas = device.create_tlas(1).unwrap();
         let instances = device.create_tlas_instances(1).unwrap();
-        let heap = device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }).unwrap();
+        let heap = match device.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
+            Ok(h) => h,
+            // Metal: no descriptor heaps (its TLASes go in bindless tables).
+            Err(Error::Unsupported(_)) => continue,
+            Err(e) => panic!("{backend:?}: {e}"),
+        };
         let out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
         let (is, io) = (heap.add_srv(tlas.resource()).unwrap(), heap.add_uav(&out).unwrap());
         let c = device.create_compute(&shaders::hlsl(format!("{TRACE}{HEAP}"), "main", "cs_6_6"), ComputeDesc { heap: Some(&heap), push_size: 8, ..Default::default() }).unwrap();

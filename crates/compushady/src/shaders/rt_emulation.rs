@@ -228,6 +228,8 @@ pub fn library_from_blob(blob: &ShaderBlob) -> Result<LibrarySource> {
 /// The emulation's entry point and threadgroup size.
 pub const ENTRY: &str = "cs_rt_main";
 pub const THREADS: [u32; 3] = [8, 8, 1];
+/// The SPIR-V binding of the dispatch constants (`b1023`, CBVs at bindings 0..1024).
+pub const DISPATCH_BINDING: u32 = 1023;
 
 /// Remove `[shader("...")]` attributes.
 fn strip_shader_attributes(source: &str) -> String {

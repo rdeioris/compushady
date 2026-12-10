@@ -12,7 +12,7 @@ use super::bindless::{HeapTable, check_support, uses_heap};
 use super::command_list::Residency;
 use super::raytracing::MetalAccel;
 use super::resource::MetalResource;
-use crate::backend::{MSL_BUFFER_SIZES, MSL_HEAP_PUSH_CONSTANTS, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl, msl_graphics as slots};
+use crate::backend::{MSL_BUFFER_SIZES, MSL_HEAP_PUSH_CONSTANTS, MSL_HEAP_RT_DISPATCH, MSL_RESOURCE_HEAP_BUFFER, ComputeDescImpl, ComputeImpl, ResourceImpl, SamplerImpl, msl_graphics as slots};
 use crate::types::*;
 use crate::{Error, Result};
 
@@ -224,7 +224,12 @@ impl MetalCompute {
             for r in &table.used {
                 enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
             }
+            let blases = table.blases(residency);
+            for r in &blases {
+                enc.useResource_usage(r, MTLResourceUsage::Read);
+            }
             residency.keep.extend(table.used);
+            residency.keep.extend(blases);
         }
         let (mut buffer_index, mut texture_index) = (0usize, 0usize);
         // With buffer sizes, their table takes the last bindless buffer slot.
@@ -234,10 +239,12 @@ impl MetalCompute {
         for (class, list) in resources.iter().enumerate() {
             if class == 1 {
                 if let Some(c) = &constants {
+                    // Heap shaders read them at a fixed index (the last CBV's).
+                    let at = if self.heap { MSL_HEAP_RT_DISPATCH as usize } else { buffer_index };
                     match c {
-                        RayConstants::Inline(v) => unsafe { enc.setBytes_length_atIndex(NonNull::new(v.as_ptr() as *mut _).unwrap(), 16, buffer_index) },
+                        RayConstants::Inline(v) => unsafe { enc.setBytes_length_atIndex(NonNull::new(v.as_ptr() as *mut _).unwrap(), 16, at) },
                         // `b` is `&&ProtocolObject<..>` here (matched through `&constants`): deref once.
-                        RayConstants::Buffer(b, offset) => unsafe { enc.setBuffer_offset_atIndex(Some(*b), *offset, buffer_index) },
+                        RayConstants::Buffer(b, offset) => unsafe { enc.setBuffer_offset_atIndex(Some(*b), *offset, at) },
                     }
                     buffer_index += 1;
                 }

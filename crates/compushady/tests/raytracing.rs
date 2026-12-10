@@ -707,6 +707,16 @@ fn bindless_ray_tracing_pipeline() {
             RayTracerDesc { raygen: "raygen", miss: &["miss"], hit_groups: &[HitGroup::closest_hit("hit")], srv: &many, uav: &[&out], samplers: &[&sampler], bindless: 8, ..Default::default() },
         );
         assert!(matches!(refused, Err(Error::Value(_))), "{}", backend.name());
+        if backend == BackendKind::Metal {
+            // Metal's heap ray tracers hold the dispatch size at the last CBV index: b7 is refused.
+            let library = BINDLESS_LIBRARY.replace("SamplerState point_clamp : register(s0);", "SamplerState point_clamp : register(s0);
+cbuffer extra : register(b7) { float4 tint; };").replace("p.color = sky[0];", "p.color = sky[0] * tint;");
+            let c = device.create_raytracer(
+                &shaders::hlsl(library, "", "lib_6_6"),
+                RayTracerDesc { raygen: "raygen", miss: &["miss"], hit_groups: &[HitGroup::closest_hit("hit")], max_payload_size: 16, srv: &[tlas.resource(), &sky, &red], uav: &[&out], samplers: &[&sampler], bindless: 8, ..Default::default() },
+            );
+            assert!(matches!(&c, Err(Error::Shader { message, .. }) if message.contains("b0 to b6")), "Metal: {:?}", c.err());
+        }
         debug_common::clean(&device);
     }
 }
