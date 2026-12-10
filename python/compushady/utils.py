@@ -29,12 +29,14 @@ def load_image(filename):
     return (rgba.tobytes(), *rgba.size)
 
 
-def create_swapchain_kms(format=R8G8B8A8_UNORM, num_buffers=3, card_fd=-1, width=0, height=0):
+def create_swapchain_kms(format=R8G8B8A8_UNORM, num_buffers=3, card_fd=-1, width=0, height=0, color_space=None):
     """A swapchain presenting straight to a display through DRM/KMS (Linux console, no X11 or
     Wayland), Vulkan backend. ``card_fd`` -1 picks the first DRM card with a connected output;
     ``width``/``height`` 0 use the display's preferred mode. Only one program can drive the
-    display (DRM master) at a time."""
-    return Swapchain(("drm", card_fd, 0), format, num_buffers, width=width, height=height)
+    display (DRM master) at a time. ``color_space="hdr10"`` with ``R10G10B10A2_UNORM`` puts
+    the display in HDR10 where ``device.surface_formats(("drm", card_fd, 0))`` lists the
+    pair."""
+    return Swapchain(("drm", card_fd, 0), format, num_buffers, width=width, height=height, color_space=color_space)
 
 
 # ---------------------------------------------------------------------------------------------

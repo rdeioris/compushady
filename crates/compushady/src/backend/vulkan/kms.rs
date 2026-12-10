@@ -11,6 +11,15 @@
 //! with a connected output) and `RawWindowHandle::Drm` (plane, 0 = the CRTC's primary plane).
 //! `COMPUSHADY_KMS_CONNECTOR` picks a connector by id. `COMPUSHADY_KMS_SHOT=<file.ppm>` saves
 //! what the display scans out when the swapchain is dropped (testing aid).
+//!
+//! HDR10 (`ColorSpace::Hdr10Pq` with `R10G10B10A2_UNORM`) is offered when the display's EDID
+//! declares the PQ transfer function, the connector has the `HDR_OUTPUT_METADATA` and
+//! `Colorspace` properties and the primary plane scans out XBGR2101010 or XRGB2101010. The
+//! first present then sets the two properties (an atomic commit, the rest stays on the legacy
+//! calls) before the mode; dropping the swapchain puts back what they held. A program that is
+//! killed leaves the display in HDR mode, like it leaves its mode. `COMPUSHADY_KMS_HDR10=1`
+//! takes the display's word for granted where its EDID is lost on the way (switches,
+//! receivers); the kernel may still refuse.
 
 use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -19,12 +28,13 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 use drm::buffer::{DrmFourcc, DrmModifier, Handle as BufferHandle, PlanarBuffer};
 use drm::Device as _;
-use drm::control::{self, Device as _, FbCmd2Flags, ModeTypeFlags, PageFlipFlags, connector, crtc, framebuffer};
+use drm::control::{self, AtomicCommitFlags, Device as _, FbCmd2Flags, ModeTypeFlags, PageFlipFlags, atomic::AtomicModeReq, connector, crtc, framebuffer, property};
 
 use super::resource::{Kind, VulkanResource, color_range};
 use super::{Instance, Logical, vkerr};
-use crate::backend::{ResourceImpl, SwapchainImpl};
-use crate::types::SwapchainDesc;
+use crate::backend::edid::{self, EdidHdr};
+use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_pair};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
 use crate::{Error, Format, Result};
 
 const FLIP_TIMEOUT_MS: i32 = 1000;
@@ -176,7 +186,92 @@ pub struct KmsSwapchain {
     mode: control::Mode,
     saved: crtc::Info,
     vk_format: vk::Format,
+    sink: Sink,
+    /// `Some` on an HDR10 swapchain.
+    hdr: Option<Mutex<HdrState>>,
     state: Mutex<FlipState>,
+}
+
+/// What the connector says of its display, and the properties HDR output is set through.
+#[derive(Default)]
+struct Sink {
+    edid: Option<EdidHdr>,
+    /// `HDR_OUTPUT_METADATA` and the blob it holds now.
+    metadata: Option<(property::Handle, u64)>,
+    /// `Colorspace`, its value now and the value of `BT2020_RGB`.
+    colorspace: Option<(property::Handle, u64, u64)>,
+}
+
+impl Sink {
+    fn read(card: &Card, connector: connector::Handle) -> Sink {
+        let mut sink = Sink::default();
+        let Ok(props) = card.get_properties(connector) else { return sink };
+        for (&id, &value) in props.iter() {
+            let Ok(info) = card.get_property(id) else { continue };
+            match info.name().to_bytes() {
+                b"EDID" if value != 0 => sink.edid = card.get_property_blob(value).ok().and_then(|blob| edid::parse(&blob)),
+                b"HDR_OUTPUT_METADATA" => sink.metadata = Some((id, value)),
+                b"Colorspace" => {
+                    if let property::ValueType::Enum(values) = info.value_type() {
+                        let bt2020 = values.values().1.iter().find(|v| v.name().to_bytes() == b"BT2020_RGB");
+                        sink.colorspace = bt2020.map(|v| (id, value, v.value()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        sink
+    }
+
+    /// The display takes PQ (or `COMPUSHADY_KMS_HDR10=1` says so) and the connector can
+    /// announce it.
+    fn hdr10(&self) -> bool {
+        let pq = self.edid.is_some_and(|e| e.pq) || std::env::var("COMPUSHADY_KMS_HDR10").is_ok_and(|v| v == "1");
+        pq && self.metadata.is_some() && self.colorspace.is_some()
+    }
+}
+
+struct HdrState {
+    metadata: HdrMetadata,
+    /// The blob compushady made for `HDR_OUTPUT_METADATA`; 0 until the display is in HDR mode.
+    blob: u64,
+}
+
+/// `struct hdr_output_metadata` of the kernel: the HDMI static metadata infoframe (CTA-861-G).
+#[repr(C)]
+struct HdrOutputMetadata {
+    metadata_type: u32,
+    eotf: u8,
+    infoframe_type: u8,
+    /// x, y of red, green and blue, in units of 0.00002.
+    primaries: [[u16; 2]; 3],
+    white: [u16; 2],
+    /// In nits.
+    max_mastering_luminance: u16,
+    /// In units of 0.0001 nits.
+    min_mastering_luminance: u16,
+    max_cll: u16,
+    max_fall: u16,
+}
+
+const EOTF_ST2084: u8 = 2;
+
+impl HdrOutputMetadata {
+    fn new(m: &HdrMetadata) -> Self {
+        let xy = |v: [f32; 2]| [(v[0] * 50000.0).round() as u16, (v[1] * 50000.0).round() as u16];
+        let nits = |v: f32| v.round().clamp(0.0, 65535.0) as u16;
+        Self {
+            metadata_type: 0,
+            eotf: EOTF_ST2084,
+            infoframe_type: 0,
+            primaries: [xy(m.red), xy(m.green), xy(m.blue)],
+            white: xy(m.white),
+            max_mastering_luminance: nits(m.max_mastering_luminance),
+            min_mastering_luminance: nits(m.min_mastering_luminance * 10000.0),
+            max_cll: nits(m.max_content_light_level),
+            max_fall: nits(m.max_frame_average_light_level),
+        }
+    }
 }
 
 unsafe impl Send for KmsSwapchain {}
@@ -184,6 +279,9 @@ unsafe impl Sync for KmsSwapchain {}
 
 /// Scanout formats compushady draws into: (DRM fourcc, Vulkan format of the same byte order).
 const FORMATS: [(DrmFourcc, vk::Format); 2] = [(DrmFourcc::Xbgr8888, vk::Format::R8G8B8A8_UNORM), (DrmFourcc::Xrgb8888, vk::Format::B8G8R8A8_UNORM)];
+/// The same for HDR10. `R10G10B10A2_UNORM` is the first; `present` blits into the second.
+const FORMATS_10: [(DrmFourcc, vk::Format); 2] =
+    [(DrmFourcc::Xbgr2101010, vk::Format::A2B10G10R10_UNORM_PACK32), (DrmFourcc::Xrgb2101010, vk::Format::A2R10G10B10_UNORM_PACK32)];
 
 fn os(e: std::io::Error, what: &str) -> Error {
     match e.raw_os_error() {
@@ -229,16 +327,27 @@ fn is_primary(card: &Card, plane: control::plane::Handle) -> bool {
     props.iter().any(|(&id, &value)| value == 1 && card.get_property(id).is_ok_and(|p| p.name().to_bytes() == b"type"))
 }
 
-/// The scanout formats the CRTC's primary plane takes, preferring the byte order of `wanted`.
-fn scanout_format(card: &Card, crtc: crtc::Handle, wanted: Format) -> Result<(DrmFourcc, vk::Format)> {
+/// The formats the CRTC's primary plane lists; `None` when the display does not say.
+fn plane_formats(card: &Card, crtc: crtc::Handle) -> Result<Option<Vec<u32>>> {
     let _ = card.set_client_capability(drm::ClientCapability::UniversalPlanes, true);
     let resources = card.resource_handles().map_err(|e| os(e, "read the display resources"))?;
-    let listed: Option<Vec<u32>> = card.plane_handles().ok().and_then(|planes| {
+    Ok(card.plane_handles().ok().and_then(|planes| {
         planes.into_iter().find_map(|p| {
             let info = card.get_plane(p).ok()?;
             (resources.filter_crtcs(info.possible_crtcs()).contains(&crtc) && is_primary(card, p)).then(|| info.formats().to_vec())
         })
-    });
+    }))
+}
+
+/// The 10-bit scanout format of an HDR10 swapchain: one the primary plane lists.
+fn scanout_format_10(card: &Card, crtc: crtc::Handle) -> Result<Option<(DrmFourcc, vk::Format)>> {
+    let listed = plane_formats(card, crtc)?.unwrap_or_default();
+    Ok(FORMATS_10.into_iter().find(|(f, _)| listed.contains(&(*f as u32))))
+}
+
+/// The scanout formats the CRTC's primary plane takes, preferring the byte order of `wanted`.
+fn scanout_format(card: &Card, crtc: crtc::Handle, wanted: Format) -> Result<(DrmFourcc, vk::Format)> {
+    let listed = plane_formats(card, crtc)?;
     let mut order = FORMATS.to_vec();
     if matches!(wanted, Format::B8G8R8A8_UNORM | Format::B8G8R8A8_UNORM_SRGB) {
         order.reverse();
@@ -279,6 +388,33 @@ fn choose(card: &Card, desc: &SwapchainDesc) -> Result<(connector::Handle, crtc:
     Ok((info.handle(), crtc, mode, name(&info)))
 }
 
+/// The card of a `DrmDisplayHandle`: a duplicate of its fd, or the first card with a display.
+fn open(fd: i32) -> Result<(Card, String)> {
+    if fd >= 0 {
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| Error::Value(format!("the DRM fd {fd} cannot be duplicated: {e}")))?;
+        Ok((Card(owned), format!("fd {fd}")))
+    } else {
+        open_first_card()
+    }
+}
+
+/// The pairs a display takes: 8 bits in sRGB always, HDR10 when the display declares it.
+pub fn surface_formats(fd: i32) -> Vec<(Format, ColorSpace)> {
+    let mut out = vec![(Format::B8G8R8A8_UNORM, ColorSpace::Srgb), (Format::R8G8B8A8_UNORM, ColorSpace::Srgb)];
+    let hdr10 = || -> Result<bool> {
+        let (card, _) = open(fd)?;
+        let (connector, crtc, ..) = choose(&card, &SwapchainDesc::default())?;
+        Ok(Sink::read(&card, connector).hdr10() && scanout_format_10(&card, crtc)?.is_some())
+    };
+    match hdr10() {
+        Ok(true) => out.push((Format::R10G10B10A2_UNORM, ColorSpace::Hdr10Pq)),
+        Ok(false) => {}
+        // creating the swapchain says why
+        Err(e) => log::debug!("compushady KMS: the display was not read: {e}"),
+    }
+    out
+}
+
 impl KmsSwapchain {
     pub unsafe fn new(instance: Arc<Instance>, physical: vk::PhysicalDevice, logical: Arc<Logical>, fd: i32, desc: &SwapchainDesc) -> Result<Self> {
         if !logical.dmabuf_import {
@@ -286,18 +422,24 @@ impl KmsSwapchain {
                 "presenting to KMS needs VK_EXT_image_drm_format_modifier, VK_EXT_external_memory_dma_buf and VK_KHR_external_memory_fd".into(),
             ));
         }
-        if let Some(space) = desc.color_space.filter(|s| s.is_hdr()) {
-            return Err(crate::backend::unlisted_pair(desc.format, space));
-        }
-        let (card, path) = if fd >= 0 {
-            let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| Error::Value(format!("the DRM fd {fd} cannot be duplicated: {e}")))?;
-            (Card(owned), format!("fd {fd}"))
-        } else {
-            open_first_card()?
+        let hdr = match desc.color_space {
+            Some(ColorSpace::Hdr10Pq) if desc.format == Format::R10G10B10A2_UNORM => true,
+            Some(space) if space.is_hdr() => return Err(unlisted_pair(desc.format, space)),
+            _ => false,
         };
+        let (card, path) = open(fd)?;
         let (connector, crtc, mode, name) = choose(&card, desc)?;
         let saved = card.get_crtc(crtc).map_err(|e| os(e, "read the CRTC"))?;
-        let (fourcc, vk_format) = scanout_format(&card, crtc, desc.format)?;
+        let sink = Sink::read(&card, connector);
+        let (fourcc, vk_format) = if hdr {
+            let format = scanout_format_10(&card, crtc)?.filter(|_| sink.hdr10()).ok_or_else(|| unlisted_pair(desc.format, ColorSpace::Hdr10Pq))?;
+            // The two connector properties are set together, which the legacy calls cannot do.
+            card.set_client_capability(drm::ClientCapability::Atomic, true)
+                .map_err(|e| Error::Unsupported(format!("HDR10 on {name}: the display driver has no atomic mode setting ({e})")))?;
+            format
+        } else {
+            scanout_format(&card, crtc, desc.format)?
+        };
         let modifiers = card.get_driver_capability(drm::DriverCapability::AddFB2Modifiers).is_ok_and(|v| v != 0);
         let (w, h) = mode.size();
         let size = (u32::from(w), u32::from(h));
@@ -325,6 +467,8 @@ impl KmsSwapchain {
             mode,
             saved,
             vk_format,
+            sink,
+            hdr: hdr.then(|| Mutex::new(HdrState { metadata: HdrMetadata::default(), blob: 0 })),
             state: Mutex::new(FlipState { set: false, front: None, pending: None, initialized: Vec::new() }),
         };
         let count = desc.num_buffers.clamp(2, 4);
@@ -442,7 +586,50 @@ impl KmsSwapchain {
         }
     }
 
-    /// Save what the display scans out (the front buffer) as a binary PPM.
+    /// Put the connector in HDR10 mode with the metadata of `hdr` (the display may blank for
+    /// a moment: most drivers set the mode again).
+    fn set_hdr(&self, hdr: &mut HdrState) -> Result<()> {
+        let (Some((metadata, _)), Some((colorspace, _, bt2020))) = (self.sink.metadata, self.sink.colorspace) else {
+            return Err(Error::Unsupported("HDR metadata on this display".into()));
+        };
+        let blob = match self.card.create_property_blob(&HdrOutputMetadata::new(&hdr.metadata)).map_err(|e| os(e, "store the HDR metadata"))? {
+            property::Value::Blob(id) => id,
+            _ => unreachable!(),
+        };
+        let mut request = AtomicModeReq::new();
+        request.add_property(self.connector, metadata, property::Value::Blob(blob));
+        request.add_raw_property(self.connector.into(), colorspace, bt2020);
+        if let Err(e) = self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request) {
+            let _ = self.card.destroy_property_blob(blob);
+            return Err(os(e, "switch the display to HDR10"));
+        }
+        // The connector holds the new blob: the old one can go.
+        if hdr.blob != 0 {
+            let _ = self.card.destroy_property_blob(hdr.blob);
+        }
+        hdr.blob = blob;
+        Ok(())
+    }
+
+    /// Give the connector back the colour space and metadata it had.
+    fn restore_hdr(&self, hdr: &mut HdrState) {
+        if hdr.blob == 0 {
+            return;
+        }
+        if let (Some((metadata, was)), Some((colorspace, space, _))) = (self.sink.metadata, self.sink.colorspace) {
+            let mut request = AtomicModeReq::new();
+            request.add_property(self.connector, metadata, property::Value::Blob(was));
+            request.add_raw_property(self.connector.into(), colorspace, space);
+            if let Err(e) = self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request) {
+                log::warn!("compushady KMS: the display could not be taken out of HDR10: {e}");
+            }
+        }
+        let _ = self.card.destroy_property_blob(hdr.blob);
+        hdr.blob = 0;
+    }
+
+    /// Save what the display scans out (the front buffer) as a binary PPM (16-bit samples up
+    /// to 1023 for a 10-bit buffer: the PQ codes as they are).
     fn save_shot(&self, path: &str, front: usize) -> std::io::Result<()> {
         let b = &self.buffers[front];
         let (w, h) = self.mode.size();
@@ -458,12 +645,19 @@ impl KmsSwapchain {
             return Err(std::io::Error::last_os_error());
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-        let bgr = self.vk_format == vk::Format::B8G8R8A8_UNORM;
-        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        let bgr = matches!(self.vk_format, vk::Format::B8G8R8A8_UNORM | vk::Format::A2R10G10B10_UNORM_PACK32);
+        let deep = self.format() == Format::R10G10B10A2_UNORM;
+        let mut out = format!("P6\n{w} {h}\n{}\n", if deep { 1023 } else { 255 }).into_bytes();
         for y in 0..h {
             let row = &bytes[b.offset as usize + y * b.stride as usize..][..w * 4];
             for px in row.chunks_exact(4) {
-                if bgr {
+                if deep {
+                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    let (low, mid, high) = ((v & 0x3FF) as u16, (v >> 10 & 0x3FF) as u16, (v >> 20 & 0x3FF) as u16);
+                    for sample in if bgr { [high, mid, low] } else { [low, mid, high] } {
+                        out.extend_from_slice(&sample.to_be_bytes());
+                    }
+                } else if bgr {
                     out.extend_from_slice(&[px[2], px[1], px[0]]);
                 } else {
                     out.extend_from_slice(&px[..3]);
@@ -490,11 +684,41 @@ fn barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) -> vk::
 
 impl SwapchainImpl for KmsSwapchain {
     fn format(&self) -> Format {
-        if self.vk_format == vk::Format::B8G8R8A8_UNORM { Format::B8G8R8A8_UNORM } else { Format::R8G8B8A8_UNORM }
+        match self.vk_format {
+            vk::Format::B8G8R8A8_UNORM => Format::B8G8R8A8_UNORM,
+            vk::Format::R8G8B8A8_UNORM => Format::R8G8B8A8_UNORM,
+            // either order of the 10-bit channels: compushady names one
+            _ => Format::R10G10B10A2_UNORM,
+        }
     }
 
-    fn color_space(&self) -> crate::ColorSpace {
-        crate::ColorSpace::Srgb
+    fn color_space(&self) -> ColorSpace {
+        if self.hdr.is_some() { ColorSpace::Hdr10Pq } else { ColorSpace::Srgb }
+    }
+
+    /// The luminances of the display's EDID; `hdr` once this swapchain has put it in HDR10.
+    fn display_info(&self) -> DisplayInfo {
+        let hdr = self.hdr.as_ref().is_some_and(|h| h.lock().unwrap().blob != 0);
+        self.sink.edid.unwrap_or_default().display_info(hdr)
+    }
+
+    /// Kept for the first present when nothing is shown yet, else sent at once.
+    fn set_hdr_metadata(&self, metadata: &HdrMetadata) -> Result<()> {
+        let Some(hdr) = &self.hdr else {
+            return Err(Error::Unsupported("HDR metadata on a swapchain that is not in an HDR colour space".into()));
+        };
+        let mut state = self.state.lock().unwrap();
+        let mut hdr = hdr.lock().unwrap();
+        hdr.metadata = *metadata;
+        if !state.set {
+            return Ok(());
+        }
+        // No commit while a flip is on its way.
+        if let Some(previous) = state.pending.take() {
+            self.wait_flip()?;
+            state.front = Some(previous);
+        }
+        self.set_hdr(&mut hdr)
     }
 
     fn size(&self) -> (u32, u32) {
@@ -557,6 +781,9 @@ impl SwapchainImpl for KmsSwapchain {
         }
         let fb = self.buffers[slot].fb;
         if !state.set {
+            if let Some(hdr) = &self.hdr {
+                self.set_hdr(&mut hdr.lock().unwrap())?;
+            }
             self.card.set_crtc(self.crtc, Some(fb), (0, 0), &[self.connector], Some(self.mode)).map_err(|e| os(e, "set the display mode"))?;
             state.set = true;
             state.front = Some(slot);
@@ -581,6 +808,9 @@ impl Drop for KmsSwapchain {
                 Ok(()) => log::info!("compushady KMS: saved the displayed frame to {path}"),
                 Err(e) => log::warn!("compushady KMS: unable to save {path}: {e}"),
             }
+        }
+        if let Some(hdr) = self.hdr.take() {
+            self.restore_hdr(&mut hdr.into_inner().unwrap());
         }
         if self.state.get_mut().unwrap().set {
             let mode = self.saved.mode();

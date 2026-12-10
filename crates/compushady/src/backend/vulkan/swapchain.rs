@@ -314,8 +314,15 @@ impl SwapchainImpl for VulkanSwapchain {
         if let RawWindowHandle::Win32(h) = self.window {
             return crate::backend::dxgi_display::display_info(h.hwnd.get());
         }
-        // No portable query: the swapchain's colour space is all that is known.
-        DisplayInfo { hdr: self.color_space().is_hdr(), ..Default::default() }
+        // No window system call says whether the display is in an HDR mode: the swapchain's
+        // colour space stands for it.
+        let hdr = self.color_space().is_hdr();
+        // Linux: the luminances of the display's EDID, when there is one display only.
+        #[cfg(target_os = "linux")]
+        if let Some(edid) = crate::backend::edid::sole_display() {
+            return edid.display_info(hdr);
+        }
+        DisplayInfo { hdr, ..Default::default() }
     }
 
     fn set_hdr_metadata(&self, m: &HdrMetadata) -> Result<()> {

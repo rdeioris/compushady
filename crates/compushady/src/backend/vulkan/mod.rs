@@ -3120,6 +3120,10 @@ impl DeviceImpl for VulkanDevice {
     }
     unsafe fn surface_formats(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
         let logical = self.logical()?;
+        #[cfg(all(feature = "kms", target_os = "linux"))]
+        if let raw_window_handle::RawDisplayHandle::Drm(drm) = display {
+            return Ok(kms::surface_formats(drm.fd));
+        }
         if matches!(display, raw_window_handle::RawDisplayHandle::Drm(_)) {
             // KMS scans out 8-bit XRGB or XBGR
             return Ok(vec![(Format::B8G8R8A8_UNORM, crate::ColorSpace::Srgb), (Format::R8G8B8A8_UNORM, crate::ColorSpace::Srgb)]);

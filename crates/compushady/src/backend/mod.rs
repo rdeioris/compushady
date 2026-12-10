@@ -19,6 +19,9 @@ pub use crate::render_pass::{IndexFormat, Load, Rect, Viewport};
 pub mod d3d12;
 #[cfg(all(feature = "d3d12", windows))]
 pub(crate) mod dxgi_display;
+#[cfg(any(test, all(feature = "vulkan", target_os = "linux")))]
+#[cfg_attr(not(all(feature = "vulkan", target_os = "linux")), allow(dead_code))]
+mod edid;
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub mod metal;
 #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
