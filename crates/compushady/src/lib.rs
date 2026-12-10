@@ -1015,6 +1015,10 @@ impl Resource {
                 self.size()
             )));
         }
+        if size == 0 {
+            // nothing left at the end of the buffer: backends need not take empty ranges
+            return Ok(Vec::new());
+        }
         let data = self.device.observe(crate::backend::read_vec(self.inner.as_ref(), offset, size as usize))?;
         self.device.lost.poll()?;
         Ok(data)
@@ -1051,6 +1055,9 @@ impl Resource {
             )));
         }
         let n = (out.len() as u64).min(self.size() - offset) as usize;
+        if n == 0 {
+            return Ok(());
+        }
         self.device.observe(self.inner.read(offset, &mut out[..n]))?;
         self.device.lost.poll()
     }

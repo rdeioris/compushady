@@ -106,3 +106,13 @@ fn typed_buffers_take_legacy_formats() {
         typed(Format::R32_FLOAT).unwrap();
     }
 }
+
+#[test]
+fn reading_nothing_at_the_end() {
+    for device in devices() {
+        let up = device.create_buffer(BufferDesc { size: 16, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+        up.upload(&[1; 16], 0).unwrap();
+        assert_eq!(up.readback(0, 16).unwrap(), b"", "{:?}", device.backend());
+        up.readback_into(&mut [], 16).unwrap();
+    }
+}
