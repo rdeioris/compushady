@@ -1405,7 +1405,8 @@ In Rust this is `SwapchainDesc::color_space`, `Device::surface_formats`,
 `compushady_swapchain_{format, display_info, set_hdr_metadata}`.
 
 [examples/hdr.py](https://github.com/rdeioris/compushady/blob/main/examples/hdr.py) shows a test card
-with patches from 80 to 4000 nits in the best colour space the display lists.
+with patches from 80 to 4000 nits in the best colour space the display lists; the same in Rust is
+`cargo run -p compushady --features utils-window --example hdr`.
 
 ## Rust
 

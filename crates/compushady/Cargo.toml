@@ -125,3 +125,7 @@ required-features = ["utils-window"]
 [[example]]
 name = "utils_fractals"
 required-features = ["utils-window"]
+
+[[example]]
+name = "hdr"
+required-features = ["utils-window"]
