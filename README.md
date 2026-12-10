@@ -48,6 +48,9 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 * **Python 3.6+**, through ctypes: one wheel per platform serves every Python version. No
   compiler and no numpy needed; with numpy, or any DLPack library such as PyTorch, mapped
   buffers are arrays with no copy.
+* **GPU memory sharing:** shared buffers and textures export their memory as an OS handle, for
+  another device or API; on NVIDIA GPUs [CUDA frameworks](#sharing-gpu-memory-cuda-and-other-devices)
+  (CuPy, PyTorch, Numba) see a shared buffer as a CUDA array, with no copy and no CUDA toolkit.
 * **Rust crate** (`compushady`) and **JavaScript/WebAssembly** package (see [js/](https://github.com/rdeioris/compushady/blob/main/js/README.md)),
   sharing the same core.
 
@@ -72,6 +75,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
+| [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
 
@@ -234,6 +238,7 @@ A compushady.Device object has the following fields:
 * `is_hardware`: True if it is a hardware device (not an emulated one)
 * `is_discrete`: True if it is a discrete adapter (a dedicated GPU)
 * `mesh_shader_limits`: the mesh pipeline limits, or None when the device has no mesh shaders
+* `has_shared_memory`: True if buffers and textures can be created `shared` (see [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices))
 
 `compushady.get_current_device()` returns the GPU device currently in use. You can switch it
 with `compushady.set_current_device(index)`, where `index` is the position of one of the
@@ -318,9 +323,10 @@ pixels = texture.to_numpy()              # shape (32, 64, 4), uint8, row padding
   * not for range views, and not on the wgpu backend (as `map()`).
 * `compushady.from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None)` goes
   the other way: a new buffer holding a copy of a CPU tensor (anything with `__dlpack__`, or a
-  "dltensor" capsule). The tensor must be C-contiguous; one living on a GPU is refused with a
-  `BufferError` (move it to the CPU first: sharing GPU memory is a separate feature). This
-  works on every backend.
+  "dltensor" capsule). The tensor must be C-contiguous. This works on every backend. A CUDA
+  tensor is copied on the GPU into a shared buffer (see
+  [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices)); one on any other device
+  is refused with a `BufferError` (move it to the CPU first).
 
 ```python
 import torch
@@ -496,6 +502,96 @@ they are also multiples of 512 (other offsets are refused as unsupported there).
 needs the same format on both sides and copies a whole mip: origins 0 and the full extent, on
 mips of the same size. On D3D12, the planes of `NV12`, `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT` have
 256-byte rows in buffers (always check `row_pitch`).
+
+### Sharing GPU memory: CUDA and other devices
+
+A buffer or texture created with `shared=True` has memory of its own that can leave the
+device: `export_shared()` returns a `compushady.SharedMemory`, an OS handle with what an
+importer needs. `device.has_shared_memory` says whether the device can (D3D12; Vulkan with
+`VK_KHR_external_memory_win32` on Windows or `VK_KHR_external_memory_fd` elsewhere; never
+Metal, MoltenVK or wgpu, where `shared=True` raises `NotImplementedError`). Shared resources
+are HEAP_DEFAULT, not sparse, not placed in a `Heap`, and textures neither depth nor planar.
+
+| `SharedMemory` | |
+|---|---|
+| `handle_type` | `SHARED_HANDLE_D3D12_RESOURCE` (a committed `ID3D12Resource`, from `CreateSharedHandle`), `SHARED_HANDLE_OPAQUE_WIN32` or `SHARED_HANDLE_OPAQUE_FD` (a Vulkan allocation). The values are those of `VkExternalMemoryHandleTypeFlagBits` |
+| `handle` | a Windows `HANDLE` or a file descriptor |
+| `size`, `offset` | bytes of the whole allocation, and where the resource starts in it (0) |
+| `dedicated` | 1: the allocation holds this resource alone (always, today): importers say so (`VkMemoryDedicatedAllocateInfo`, `CUDA_EXTERNAL_MEMORY_DEDICATED`) |
+| `memory_type` | Vulkan: the memory type index, which a Vulkan importer repeats |
+| `resource_size` | the buffer's size (the allocation may be bigger), or the texture's |
+| `dimension`, `format`, `width`, `height`, `depth`, `slices`, `mips`, `mutable_format` | the texture (`dimension` is 0 for a buffer) |
+
+Every `export_shared()` gives a new handle, closed by `close()`, by the end of a `with` block
+or with the object. An importer keeps the memory alive by itself, so the handle can be closed
+as soon as the import is made; `detach()` gives away a file descriptor that the importer took
+over (Vulkan and CUDA do). The memory lives as long as the resource or any import of it.
+
+**Another compushady device** imports with `Buffer.import_shared(shared, size=None, stride=0,
+format=0, device=None)` and `compushady.import_shared_texture(shared, device=None)`: a new
+resource of that device over the same bytes. Vulkan imports Vulkan and D3D12 memory, D3D12
+imports D3D12 memory, always of the same GPU.
+
+```python
+from compushady import Buffer
+
+buffer = Buffer(1024, shared=True)
+with buffer.export_shared() as shared:
+    twin = Buffer.import_shared(shared, device=other_device)   # the same 1024 bytes
+```
+
+**Synchronisation** is by waiting: neither side knows about the other's pending work. The
+blocking calls (`dispatch`, `copy_to`, ...) are done when they return; after `*_submit` calls,
+wait for the fence or call `device.wait_idle()` before the other side reads, and let the other
+side finish its writes before using the resource here. An exported texture rests in COMMON
+(Vulkan: GENERAL) between submissions, which is the state importers expect. There are no shared
+semaphores or fences yet.
+
+#### CUDA
+
+`buffer.cuda()` maps a shared buffer into CUDA (`cuImportExternalMemory`) and returns a
+`compushady.cuda.CudaMemory`: `ptr` is a CUDA device pointer to the buffer's own memory. The
+module needs only the NVIDIA driver (its CUDA driver library, `nvcuda.dll` or `libcuda.so.1`,
+is loaded with ctypes on first use): no CUDA toolkit, and CuPy, PyTorch and Numba are neither
+required nor imported. The mapping is made in the device's primary context, which is the one
+those frameworks use. `compushady.cuda.available()` says whether CUDA is there.
+
+* A shared buffer is a CUDA array: `__cuda_array_interface__` (version 3) and DLPack on
+  `(kDLCUDA, device)`, as flat uint8; `as_dlpack(dtype, shape, offset)` gives the dtype and
+  shape, as for mapped buffers. So `cupy.asarray(x)`, `cupy.from_dlpack(x)`,
+  `torch.from_dlpack(x)`, `torch.as_tensor(x, device="cuda")` and
+  `numba.cuda.as_cuda_array(x)` all wrap the buffer's memory with no copy, where `x` is the
+  buffer or `buffer.as_dlpack("float32", (h, w))`.
+* The array or tensor keeps the buffer and its CUDA mapping alive. `CudaMemory.close()` unmaps
+  (so does the end of the buffer and of everything made from it); the unmapping waits for
+  DLPack tensors still in use, while `__cuda_array_interface__` consumers must be gone first.
+* Handing the memory out waits for the compushady device to be idle. After writing with a
+  framework, synchronise its stream (`cupy.cuda.Stream.null.synchronize()`,
+  `torch.cuda.synchronize()`) before a shader reads; `CudaMemory.synchronize()` waits for both
+  sides.
+* `CudaMemory.read(size, offset)`, `write(data, offset)` and `copy_from(ptr, size, offset)` copy
+  with the CUDA driver itself, without any framework.
+* `compushady.from_dlpack(tensor)` takes CUDA tensors too: CUDA cannot give its own memory to
+  D3D12 or Vulkan, so the tensor is copied once, on the GPU, into a new shared buffer. To have
+  no copy at all, create the shared buffer first and let the framework write into it.
+* Textures have no linear CUDA address: copy them to a shared buffer (`copy_to`, on the GPU),
+  or import their `SharedMemory` with `cudaExternalMemoryGetMappedMipmappedArray` yourself.
+* With several NVIDIA GPUs the CUDA device is matched by name; `buffer.cuda(cuda_device=n)`
+  names the ordinal.
+
+```python
+import cupy
+from compushady import Buffer, Compute
+from compushady.formats import R32_FLOAT
+
+buffer = Buffer(1024 * 4, format=R32_FLOAT, shared=True)
+Compute(shader, uav=[buffer]).dispatch(1024, 1, 1)       # a shader writes 1024 floats
+
+values = cupy.from_dlpack(buffer.as_dlpack("float32"))   # no copy: the same GPU memory
+values *= 2                                               # CuPy writes it in place
+cupy.cuda.Stream.null.synchronize()
+Compute(other_shader, srv=[buffer]).dispatch(1024, 1, 1)  # and a shader reads the result
+```
 
 ### Formats and capabilities
 

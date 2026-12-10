@@ -1382,6 +1382,51 @@ heap writes), before the backend sees them. The message names the limit and the 
 * The buffer itself can be bigger ([`Limits::max_buffer_size`]): it can still be created, copied,
   and used for vertices, indices or indirect arguments.
 
+## Shared memory
+
+A buffer or texture created `shared` ([`BufferDesc::shared`], [`TextureDesc::shared`],
+`TextureDesc::with_shared`) owns an allocation that can be given to another device or API:
+[`Resource::export_shared`] returns a [`SharedMemory`], an OS handle with the handle type, the
+allocation's size and offset, whether it is dedicated, the Vulkan memory type and, for a
+texture, its format and dimensions. [`Capabilities::shared_memory`] says whether the device
+can; elsewhere a `shared` description is `Error::Unsupported`.
+
+| Backend | Export | Handle | Import ([`Device::import_buffer`], [`Device::import_texture`]) |
+|---|---|---|---|
+| D3D12 | committed resource in a `D3D12_HEAP_FLAG_SHARED` heap, `CreateSharedHandle` | `SHARED_HANDLE_D3D12_RESOURCE` | D3D12 handles (`OpenSharedHandle`) |
+| Vulkan | dedicated allocation with `VkExportMemoryAllocateInfo` | `SHARED_HANDLE_OPAQUE_WIN32` (Windows), `SHARED_HANDLE_OPAQUE_FD` | Vulkan and D3D12 handles |
+| Metal, wgpu | no | | no |
+
+```rust
+let desc = BufferDesc { size: 1024, shared: true, ..Default::default() };
+let buffer = device.create_buffer(desc)?;
+let shared = buffer.export_shared()?;
+// CUDA: cudaImportExternalMemory(type of shared.handle_type, shared.handle, shared.size,
+// CUDA_EXTERNAL_MEMORY_DEDICATED), then cudaExternalMemoryGetMappedBuffer(shared.offset, 1024).
+// Another compushady device (the same GPU):
+let twin = unsafe { other.import_buffer(&shared, desc)? };
+unsafe { shared.close()? }; // the import keeps the memory
+```
+
+* Shared resources are `HeapType::Default`, not sparse, not placed in a heap; textures are
+  neither depth nor planar. Views of them work as usual and export nothing.
+* Every export is a new handle, the caller's to close ([`SharedMemory::close`]), except a file
+  descriptor an importer took over (a successful Vulkan or CUDA import does). The memory lives
+  as long as the resource or any import of it.
+* An imported Vulkan image acquires the exporter's contents (a transfer from
+  `VK_QUEUE_FAMILY_EXTERNAL` in GENERAL), and exported and imported textures rest in COMMON
+  (Vulkan: GENERAL) between submissions.
+* Each side tracks only its own work. Before one side reads what the other wrote, the writer's
+  submissions must be done: the blocking calls are when they return, otherwise wait for the
+  [`Fence`] or call [`Device::wait_idle`]. There are no shared semaphores or fences yet.
+* C API: `compushady_device_has_shared_memory`, the `COMPUSHADY_RESOURCE_SHARED` bit of the
+  create functions' `sparse` argument and field, `compushady_resource_export_shared`,
+  `compushady_shared_memory_close`, `compushady_device_import_buffer`,
+  `compushady_device_import_texture`, and `compushady_resource_dlpack_device` (a DLPack tensor
+  over a shared buffer that another API mapped). Python: `shared=True`, `export_shared()`,
+  `Buffer.import_shared`, `compushady.import_shared_texture`, and `Buffer.cuda()` with
+  `compushady.cuda`, which maps shared buffers into CUDA for CuPy, PyTorch and Numba.
+
 ## Utilities (compushady::utils)
 
 Optional helpers for the things almost every program needs around the GPU: a window with input,
