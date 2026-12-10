@@ -145,6 +145,9 @@ mod tests {
         }
         assert_eq!(unsafe { compushady_utils_hid_list_get(l, count, &mut info) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_hid_list_get(l, 0, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_hid_list_count(l, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_hid_list_count(ptr::null(), &mut count) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_hid_list_get(ptr::null(), 0, &mut info) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_utils_hid_list_destroy(l) };
     }
 
@@ -162,6 +165,9 @@ mod tests {
         assert_eq!(unsafe { compushady_utils_hid_write(d, buf.as_ptr(), 8, &mut n) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_hid_get_feature(d, buf.as_mut_ptr(), 8, &mut n) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_hid_send_feature(d, buf.as_ptr(), 8) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_hid_read(d, buf.as_mut_ptr(), 8, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_hid_write(d, buf.as_ptr(), 8, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_hid_get_feature(d, buf.as_mut_ptr(), 8, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_utils_hid_close(d) };
         unsafe { compushady_utils_hid_list_destroy(ptr::null_mut()) };
     }

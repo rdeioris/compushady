@@ -802,9 +802,12 @@ class Gamepad(object):
 
     def rumble(self, strong, weak, seconds):
         """Run the motors (0 to 1: ``strong`` is the low rumble, ``weak`` the buzz) for
-        ``seconds``, in steps of 0.05. Replaces the rumble in course; two zeros stop it.
+        ``seconds``, in steps of 0.05. Replaces the rumble in course; two zeros stop it; a
+        motor below 0.05 stays still. Fine to call every frame.
         NotImplementedError if the pad or the platform (macOS) has no rumble."""
-        milliseconds = min(max(0, int(seconds * 1000)), 0xFFFFFFFF)
+        if math.isnan(seconds):
+            raise ValueError("rumble for NaN seconds")
+        milliseconds = int(min(max(seconds * 1000.0, 0.0), 0xFFFFFFFF))
         _check(_lib.compushady_utils_gamepad_rumble(self._handle, self.id, strong, weak, milliseconds))
 
 
@@ -817,8 +820,8 @@ class Gamepads(object):
     """The gamepads of this machine: make one per program, use it from one thread.
 
     Call ``update()`` once per frame, then iterate over the connected pads, or read ``events``.
-    On Windows input arrives only while a window of the program has focus, and pads show up a
-    moment after creation."""
+    On Windows input arrives only while a window of the program has focus. On Windows and macOS
+    pads show up a moment after creation, as CONNECTED events."""
 
     def __init__(self):
         _need(HAS_UTILS_GAMEPAD, "gamepad")
@@ -854,6 +857,8 @@ class Gamepads(object):
     def get(self, id):
         """A pad by id, even if it has been disconnected (or connected and gone again within
         one update); None for an id never seen."""
+        if isinstance(id, bool):  # True would find pad 1
+            return None
         pad = self._pads.get(id)
         if pad is None and isinstance(id, int) and 0 <= id <= 0xFFFFFFFF:
             try:
@@ -903,6 +908,12 @@ def hid_devices():
     return devices
 
 
+def _report_size(size):
+    if size < 1:
+        raise ValueError("a HID report of {0} bytes".format(size))
+    return size
+
+
 class HidDevice(object):
     """An open HID device, from a HidInfo or a path. The first byte of a report given to
     ``write`` or ``send_feature`` is the report id, 0 when the device has none. Errors are
@@ -911,9 +922,13 @@ class HidDevice(object):
     def __init__(self, info_or_path):
         _need(HAS_UTILS_HID, "HID")
         path = info_or_path.path if isinstance(info_or_path, HidInfo) else info_or_path
-        if "\0" in path:
+        if isinstance(path, str):
+            path = path.encode("utf8")
+        if not isinstance(path, bytes):
+            raise TypeError("a HID device is a HidInfo or a path, not {0!r}".format(info_or_path))
+        if b"\0" in path:
             raise ValueError("a NUL in a HID device path")
-        self._handle = _HidHandle(_create(_lib.compushady_utils_hid_open, path.encode("utf8")))
+        self._handle = _HidHandle(_create(_lib.compushady_utils_hid_open, path))
 
     def _open(self):
         if self._handle is None:
@@ -922,7 +937,7 @@ class HidDevice(object):
 
     def read(self, size=64):
         """The next input report as bytes, b"" if none is waiting. Never blocks."""
-        buffer = (ctypes.c_char * max(size, 0))()
+        buffer = (ctypes.c_char * _report_size(size))()
         count = _usize()
         _check(_lib.compushady_utils_hid_read(self._open(), buffer, len(buffer), ctypes.byref(count)))
         return buffer.raw[: count.value]
@@ -936,9 +951,8 @@ class HidDevice(object):
 
     def get_feature(self, report_id, size):
         """A feature report of up to ``size`` bytes, its id included."""
-        buffer = (ctypes.c_char * max(size, 0))()
-        if size > 0:
-            buffer[0] = bytes(bytearray([report_id]))
+        buffer = (ctypes.c_char * _report_size(size))()
+        buffer[0] = bytes(bytearray([report_id]))
         count = _usize()
         _check(_lib.compushady_utils_hid_get_feature(self._open(), buffer, len(buffer), ctypes.byref(count)))
         return buffer.raw[: count.value]

@@ -140,6 +140,8 @@ mod tests {
         assert_eq!(unsafe { compushady_utils_gamepads_count(g, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_gamepad_info(g, 0, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_gamepads_events(g, ptr::null_mut(), &mut n) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_gamepads_events(g, &mut events, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_gamepad_state(g, 0, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_utils_gamepads_destroy(g) };
     }
 
@@ -150,6 +152,12 @@ mod tests {
         assert_eq!(unsafe { compushady_utils_gamepads_create(ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_gamepads_update(g) }, COMPUSHADY_ERROR_VALUE);
         assert_eq!(unsafe { compushady_utils_gamepad_state(g, 0, &mut state) }, COMPUSHADY_ERROR_VALUE);
+        let (mut count, mut info) = (0u32, unsafe { std::mem::zeroed::<CompushadyGamepadInfo>() });
+        assert_eq!(unsafe { compushady_utils_gamepads_count(g, &mut count) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_gamepad_info(g, 0, &mut info) }, COMPUSHADY_ERROR_VALUE);
+        let (mut events, mut n) = (ptr::null(), 0usize);
+        assert_eq!(unsafe { compushady_utils_gamepads_events(g, &mut events, &mut n) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_utils_gamepad_rumble(g, 0, 1.0, 1.0, 50) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_utils_gamepads_destroy(g) };
     }
 }

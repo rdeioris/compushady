@@ -29,7 +29,8 @@ pub struct Gamepads {
     /// None only while being dropped.
     gilrs: Option<Gilrs>,
     pads: Pads,
-    rumbles: HashMap<u32, Effect>,
+    /// Per pad, its strong and weak motor: made once, then driven by gain and restarted.
+    rumbles: HashMap<u32, [Effect; 2]>,
     /// `new` reported the pads already there; the first `update` keeps those events.
     fresh: bool,
 }
@@ -109,9 +110,12 @@ impl Gamepads {
         for (id, pad) in gilrs.gamepads() {
             let id = pad_id(id);
             pads.connect(id, info(&pad));
-            for (code, _) in pad.state().buttons().filter(|(_, b)| b.is_pressed()) {
+            for (code, data) in pad.state().buttons() {
                 if let Some(gilrs::ev::AxisOrBtn::Btn(b)) = pad.axis_or_btn_name(code) {
-                    button(b).into_iter().for_each(|b| pads.button(id, b, true));
+                    if data.is_pressed() {
+                        button(b).into_iter().for_each(|b| pads.button(id, b, true));
+                    }
+                    trigger(b).into_iter().for_each(|a| pads.axis(id, a, data.value()));
                 }
             }
             for (code, data) in pad.state().axes() {
@@ -162,36 +166,49 @@ impl Gamepads {
     }
 
     /// Run the pad's motors (0 to 1: `strong` is the low rumble, `weak` the buzz) for
-    /// `duration`, in steps of 50 ms. Replaces the rumble in course; two zeros stop it. Call it
-    /// when the strength changes or the rumble is about to run out, not every frame: each call
-    /// makes a new effect in gilrs.
+    /// `duration`, in steps of 50 ms. Replaces the rumble in course; two zeros stop it. A motor
+    /// below 0.05 stays still. Cheap enough to call every frame: each pad's effects are made
+    /// once and reused.
     pub fn rumble(&mut self, id: GamepadId, strong: f32, weak: f32, duration: Duration) -> Result<()> {
         let pad = self.pads.get(id).filter(|p| p.connected()).ok_or_else(|| Error::Value(format!("no connected gamepad {}", id.0)))?;
         if !pad.rumble_supported() {
             return Err(Error::Unsupported(format!("rumble on gamepad {} ({})", id.0, pad.name())));
         }
-        self.rumbles.remove(&id.0);
-        let magnitude = |v: f32| (v.clamp(0.0, 1.0) * u16::MAX as f32) as u16;
-        let (strong, weak) = (magnitude(strong), magnitude(weak));
-        if strong == 0 && weak == 0 {
+        // NaN is no rumble.
+        let gain = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let (strong, weak) = (gain(strong), gain(weak));
+        if strong == 0.0 && weak == 0.0 {
+            if let Some(effects) = self.rumbles.get(&id.0) {
+                effects.iter().try_for_each(|e| e.stop()).map_err(|e| Error::Backend(format!("rumble: {e}")))?;
+            }
             return Ok(());
         }
         let Some(gilrs) = self.gilrs.as_mut() else { return Ok(()) };
-        let Some((native, _)) = gilrs.gamepads().find(|(g, _)| pad_id(*g) == id) else {
-            return Err(Error::Value(format!("no connected gamepad {}", id.0)));
-        };
+        if !self.rumbles.contains_key(&id.0) {
+            let Some((native, _)) = gilrs.gamepads().find(|(g, _)| pad_id(*g) == id) else {
+                return Err(Error::Value(format!("no connected gamepad {}", id.0)));
+            };
+            // Always on at full strength (a 1-tick cycle with no pause); gain sets the strength
+            // and `Repeat::For` how long it lasts.
+            let scheduling = Replay { play_for: Ticks::from_ms(1), ..Default::default() };
+            let mut motor = |kind| {
+                EffectBuilder::new()
+                    .add_effect(BaseEffect { kind, scheduling, ..Default::default() })
+                    .gamepads(&[native])
+                    .finish(gilrs)
+                    .map_err(|e| Error::Backend(format!("rumble: {e}")))
+            };
+            let effects = [motor(BaseEffectType::Strong { magnitude: u16::MAX })?, motor(BaseEffectType::Weak { magnitude: u16::MAX })?];
+            self.rumbles.insert(id.0, effects);
+        }
         let play_for = Ticks::from_ms(duration.as_millis().clamp(1, 86_400_000) as u32);
-        // Once: the long pause keeps the effect from starting over before `Repeat::For` ends it.
-        let scheduling = Replay { play_for, with_delay: Ticks::from_ms(1000), ..Default::default() };
-        let effect = EffectBuilder::new()
-            .add_effect(BaseEffect { kind: BaseEffectType::Strong { magnitude: strong }, scheduling, ..Default::default() })
-            .add_effect(BaseEffect { kind: BaseEffectType::Weak { magnitude: weak }, scheduling, ..Default::default() })
-            .gamepads(&[native])
-            .repeat(Repeat::For(play_for))
-            .finish(gilrs)
-            .and_then(|e| e.play().map(|_| e))
-            .map_err(|e| Error::Backend(format!("rumble: {e}")))?;
-        self.rumbles.insert(id.0, effect);
+        for (effect, gain) in self.rumbles[&id.0].iter().zip([strong, weak]) {
+            effect
+                .set_gain(gain)
+                .and_then(|_| effect.set_repeat(Repeat::For(play_for)))
+                .and_then(|_| effect.play())
+                .map_err(|e| Error::Backend(format!("rumble: {e}")))?;
+        }
         Ok(())
     }
 }
@@ -225,6 +242,15 @@ mod tests {
                 let pad = g.get(id).unwrap();
                 assert!(pad.connected());
                 eprintln!("{:?} {} {:04x?}:{:04x?} rumble {}", id, pad.name(), pad.vendor_id(), pad.product_id(), pad.rumble_supported());
+                if pad.rumble_supported() {
+                    // Every frame, below what moves a motor (0.05): reuses the same two effects.
+                    for _ in 0..100 {
+                        g.rumble(id, 0.01, f32::NAN, Duration::from_millis(100)).unwrap();
+                    }
+                    assert_eq!(g.rumbles[&id.0].len(), 2);
+                    assert_eq!(g.rumbles.len(), 1 + g.rumbles.keys().filter(|k| **k != id.0).count());
+                    g.rumble(id, 0.0, 0.0, Duration::from_millis(100)).unwrap();
+                }
             }
             match g.rumble(GamepadId(1000), 1.0, 1.0, Duration::from_millis(50)) {
                 Err(Error::Value(_)) => {}

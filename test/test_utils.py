@@ -232,7 +232,16 @@ class UtilsTests(unittest.TestCase):
             self.assertLessEqual(x * x + y * y, 1.001)
             with self.assertRaises(ValueError):
                 pad.stick("middle")
+            if pad.rumble_supported:
+                for _ in range(50):  # every frame, below what moves a motor
+                    pad.rumble(0.01, 0.01, 0.1)
+                pad.rumble(0.01, 0.0, float("inf"))
+                pad.rumble(0.0, 0.0, 0.1)
+            with self.assertRaises(ValueError):
+                pad.rumble(0.0, 0.0, float("nan"))
         self.assertIsNone(pads.get(1000))
+        self.assertIsNone(pads.get(True))
+        self.assertIsNone(pads.get("1"))
 
     @unittest.skipUnless(utils.HAS_UTILS_GAMEPAD, "built without gamepads")
     def test_gamepads_freed_without_gc(self):  # no reference cycle: dropping it frees the native object
@@ -273,6 +282,10 @@ class UtilsTests(unittest.TestCase):
         self.assertNotEqual(pad.stick("left", deadzone=0), (0.0, 0.0))
         x, y = pad.stick("right")
         self.assertAlmostEqual(x * x + y * y, 1.0, places=5)
+        pad._state = utils._GamepadState(1, 0, 0, 0, (ctypes.c_float * 6)(0.0, -0.575, 0.0, 0.0, 0.0, 0.0))
+        x, y = pad.stick("left")  # rescaled from the deadzone's edge: (0.575 - 0.15) / 0.85
+        self.assertAlmostEqual(x, 0.0)
+        self.assertAlmostEqual(y, -0.5, places=5)
 
     @unittest.skipUnless(utils.HAS_UTILS_HID, "built without HID")
     def test_hid(self):
@@ -283,6 +296,15 @@ class UtilsTests(unittest.TestCase):
             utils.HidDevice("no/such/device")
         with self.assertRaises(ValueError):
             utils.HidDevice("a\0b")
+        with self.assertRaises(OSError):
+            utils.HidDevice(b"no/such/device")
+        with self.assertRaises(TypeError):
+            utils.HidDevice(5)
+        closed = utils.HidDevice.__new__(utils.HidDevice)
+        closed._handle = None
+        for call in (closed.read, lambda: closed.write(b"\0"), lambda: closed.get_feature(0, 8), lambda: closed.read(0), lambda: closed.get_feature(0, -1)):
+            with self.assertRaises(ValueError):
+                call()
 
     def test_missing_native_groups(self):
         saved = utils.HAS_UTILS_IMAGE, utils.HAS_UTILS_WINDOW, utils.HAS_UTILS_GAMEPAD, utils.HAS_UTILS_HID
