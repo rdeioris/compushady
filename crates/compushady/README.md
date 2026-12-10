@@ -1541,7 +1541,9 @@ can; elsewhere a `shared` description is `Error::Unsupported`.
 | Vulkan | dedicated allocation with `VkExportMemoryAllocateInfo` | `SHARED_HANDLE_OPAQUE_WIN32` (Windows), `SHARED_HANDLE_OPAQUE_FD` | Vulkan and D3D12 handles |
 | Metal, wgpu | no | | no |
 
-```rust
+```rust,no_run
+# use compushady::*;
+# fn run(device: Device, other: Device) -> Result<()> {
 let desc = BufferDesc { size: 1024, shared: true, ..Default::default() };
 let buffer = device.create_buffer(desc)?;
 let shared = buffer.export_shared()?;
@@ -1550,6 +1552,8 @@ let shared = buffer.export_shared()?;
 // Another compushady device (the same GPU):
 let twin = unsafe { other.import_buffer(&shared, desc)? };
 unsafe { shared.close()? }; // the import keeps the memory
+# Ok(())
+# }
 ```
 
 * Shared resources are `HeapType::Default`, not sparse, not placed in a heap; textures are
