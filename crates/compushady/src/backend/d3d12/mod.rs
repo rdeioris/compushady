@@ -578,6 +578,12 @@ impl Logical {
     /// Without this, a recorded list's second native copy, which records into a new pair, ran
     /// its builds about 5× slower than the first (spec 2026-12-03-gpu-tlas-transforms, Errata).
     fn warm(&self, s: &mut Submission, allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList) -> Result<()> {
+        // Serialized with device creation on every backend: NVIDIA's D3D12 driver enters its
+        // ray tracing library here, which then waits for a lock of the Vulkan driver, while a
+        // vkCreateDevice on another thread holds that lock and waits for the library's. Seen as
+        // test binaries hanging when one test dispatched on D3D12 as another opened a Vulkan
+        // device (driver 610.88). This runs once per allocator and list pair.
+        let _driver = crate::backend::driver_lock();
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
