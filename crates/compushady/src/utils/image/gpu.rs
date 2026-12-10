@@ -87,14 +87,28 @@ fn buffer_bytes(buffer: &Buffer, offset: u64, size: u64) -> Result<Vec<u8>> {
 }
 
 /// Save mip 0, slice 0 of a 2D texture as an image (see `image_layout` for the formats).
+///
+/// Radiance HDR holds three channels and no texture format has three 16-bit floats, so saving a
+/// four-channel float texture as `.hdr` **drops its alpha**. Every other encoding refuses what
+/// it cannot hold.
 pub fn save_texture(path: impl AsRef<Path>, texture: &Texture, enc: Option<Encoding>) -> Result<()> {
+    let path = path.as_ref();
     let t = texture.info().texture.filter(|t| t.dimension == TextureDimension::D2).ok_or_else(|| Error::Value("save_texture takes a 2D texture".into()))?;
-    let (channels, sample, swizzle) = image_layout(t.format).ok_or_else(|| Error::Value(format!("{} has no image form: use save_binary", format_name(t.format))))?;
+    let (mut channels, sample, swizzle) = image_layout(t.format).ok_or_else(|| Error::Value(format!("{} has no image form: use save_binary", format_name(t.format))))?;
+    let enc = match enc {
+        Some(e) => e,
+        None => Encoding::from_path(path)?,
+    };
     let mut pixels = download(texture, Plane::All)?;
     if swizzle {
         swap_red_blue(&mut pixels);
     }
-    save_with(path.as_ref(), &pixels, &ImageDesc::new(t.width, t.height, channels, sample), enc, t.format.is_srgb())
+    if enc == Encoding::Hdr && channels == 4 && sample.is_float() {
+        let size = sample.size() as usize;
+        pixels = pixels.chunks_exact(4 * size).flat_map(|p| &p[..3 * size]).copied().collect();
+        channels = 3;
+    }
+    save_with(path, &pixels, &ImageDesc::new(t.width, t.height, channels, sample), Some(enc), t.format.is_srgb())
 }
 
 /// Save an image stored in a buffer at `offset` (rows at `desc.pitch()`).

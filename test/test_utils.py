@@ -53,6 +53,41 @@ class UtilsTests(unittest.TestCase):
         self.assertEqual((desc.channels, desc.sample), (5, "f32"))
         self.assertEqual(back, data)
 
+    def test_exr_round_trip(self):
+        data = struct.pack("<48f", *[i * 0.25 for i in range(48)])
+        sizes = {}
+        for compression in ("zip", "zips", "rle", "none"):
+            name = self.path(compression + ".exr")
+            save_image(name, data, 4, 3, 4, sample="f32", compression=compression)
+            desc, back = load_image_data(name)
+            self.assertEqual((desc.width, desc.height, desc.channels, desc.sample), (4, 3, 4, "f32"))
+            self.assertEqual(back, data)
+            sizes[compression] = os.path.getsize(name)
+        self.assertLess(sizes["zip"], sizes["none"])
+        save_image(self.path("default.exr"), data, 4, 3, 4, sample="f32")
+        self.assertEqual(os.path.getsize(self.path("default.exr")), sizes["zip"])
+        with self.assertRaises(ValueError):
+            save_image(self.path("x.exr"), data, 4, 3, 4, sample="f32", compression="lzw")
+        with self.assertRaises(ValueError):
+            save_image(self.path("x.exr"), bytes(48), 4, 3, 4)
+
+    def test_compression_applies_without_an_encoding(self):
+        data = bytes(64 * 64)
+        save_image(self.path("d.tiff"), data, 64, 64, 1)
+        save_image(self.path("n.tiff"), data, 64, 64, 1, compression="none")
+        self.assertLess(os.path.getsize(self.path("d.tiff")), os.path.getsize(self.path("n.tiff")))
+
+    def test_hdr_round_trip(self):
+        values = [0.5, 0.25, 8.0] * 12
+        data = struct.pack("<36f", *values)
+        save_image(self.path("a.hdr"), data, 4, 3, 3, sample="f32")
+        desc, back = load_image_data(self.path("a.hdr"))
+        self.assertEqual((desc.width, desc.height, desc.channels, desc.sample), (4, 3, 3, "f32"))
+        for a, b in zip(struct.unpack("<36f", back), values):
+            self.assertAlmostEqual(a, b, delta=8.0 / 128)
+        with self.assertRaises(ValueError):
+            save_image(self.path("b.hdr"), struct.pack("<48f", *([1.0] * 48)), 4, 3, 4, sample="f32")
+
     def test_errors(self):
         with self.assertRaises(OSError):
             load_image_data(self.path("missing.png"))

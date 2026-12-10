@@ -49,8 +49,10 @@ from compushady._utils_native import HAS_UTILS_IMAGE, HAS_UTILS_WINDOW, _ImageDe
 
 _SAMPLES = {"u8": 0, "u16": 1, "u32": 2, "f16": 3, "f32": 4}
 _SAMPLE_NAMES = dict((v, k) for k, v in _SAMPLES.items())
-_ENCODINGS = {"png": 1, "jpeg": 2, "jpg": 2, "tiff": 3, "tif": 3}
+_ENCODINGS = {"png": 1, "jpeg": 2, "jpg": 2, "tiff": 3, "tif": 3, "exr": 4, "hdr": 5}
 _COMPRESSIONS = {"deflate": 0, "none": 1, "lzw": 2}
+# "deflate", the default of the save functions, is EXR's ZIP
+_EXR_COMPRESSIONS = {"deflate": 0, "zip": 0, "none": 1, "rle": 2, "zips": 3}
 
 ImageDesc = collections.namedtuple("ImageDesc", "width height channels sample row_pitch")
 Event = collections.namedtuple("Event", "kind flags window code extra x y")
@@ -89,37 +91,48 @@ def _image_desc(width, height, channels, sample, row_pitch):
     return _ImageDesc(width, height, channels, _SAMPLES[sample], row_pitch)
 
 
-def _encoding(encoding, quality, compression):
-    """None (from the extension) or a ctypes reference to an _ImageEncoding."""
+def _encoding(path, encoding, quality, compression):
+    """None (the library reads the extension) or a ctypes reference to an _ImageEncoding."""
     if encoding is None:
-        return None
+        # a known extension: taken here, so that quality and compression apply
+        encoding = os.path.splitext(str(path))[1][1:].lower()
+        if encoding not in _ENCODINGS:
+            return None
     if encoding not in _ENCODINGS:
-        raise ValueError("encoding must be png, jpeg or tiff, not {0!r}".format(encoding))
-    if compression not in _COMPRESSIONS:
-        raise ValueError("compression must be deflate, none or lzw, not {0!r}".format(compression))
-    return ctypes.byref(_ImageEncoding(_ENCODINGS[encoding], quality, _COMPRESSIONS[compression]))
+        raise ValueError("encoding must be png, jpeg, tiff, exr or hdr, not {0!r}".format(encoding))
+    compressions = _EXR_COMPRESSIONS if encoding == "exr" else _COMPRESSIONS
+    if compression not in compressions:
+        if encoding not in ("tiff", "tif", "exr"):
+            compression = "deflate"  # not used by this encoding
+        else:
+            raise ValueError("{0} compression must be one of {1}, not {2!r}".format(encoding, ", ".join(sorted(compressions)), compression))
+    return ctypes.byref(_ImageEncoding(_ENCODINGS[encoding], quality, compressions[compression]))
 
 
 def save_image(path, data, width, height, channels, sample="u8", row_pitch=0, encoding=None, quality=90, compression="deflate"):
-    """Save pixels (any bytes-like object) as PNG, JPEG or TIFF; ``encoding`` None picks it
-    from the extension. TIFF takes any number of channels of u8/u16/u32/f16/f32."""
+    """Save pixels (any bytes-like object) as PNG, JPEG, TIFF, OpenEXR or Radiance HDR;
+    ``encoding`` None picks it from the extension (png, jpg/jpeg, tif/tiff, exr, hdr). TIFF takes
+    any number of channels of u8/u16/u32/f16/f32, with ``compression`` deflate, none or lzw; EXR
+    1 to 4 channels of f16/f32/u32, with ``compression`` zip, zips, rle or none; HDR 3 channels
+    of f32/f16."""
     _need_image()
     ptr, length, keep = _readable(data)
     desc = _image_desc(width, height, channels, sample, row_pitch)
-    _check(_lib.compushady_utils_save_image(_path(path), ptr, length, ctypes.byref(desc), _encoding(encoding, quality, compression)))
+    _check(_lib.compushady_utils_save_image(_path(path), ptr, length, ctypes.byref(desc), _encoding(path, encoding, quality, compression)))
 
 
 def save_texture(path, texture, encoding=None, quality=90, compression="deflate"):
-    """Save mip 0, slice 0 of a Texture2D (BGRA textures are written as RGBA)."""
+    """Save mip 0, slice 0 of a Texture2D (BGRA textures are written as RGBA). Saving a
+    four-channel float texture as Radiance HDR (.hdr) drops its alpha: the format has none."""
     _need_image()
-    _check(_lib.compushady_utils_save_texture(_path(path), texture.handle, _encoding(encoding, quality, compression)))
+    _check(_lib.compushady_utils_save_texture(_path(path), texture.handle, _encoding(path, encoding, quality, compression)))
 
 
 def save_buffer_image(path, buffer, width, height, channels, sample="u8", offset=0, row_pitch=0, encoding=None, quality=90, compression="deflate"):
     """Save an image stored in a Buffer at ``offset``."""
     _need_image()
     desc = _image_desc(width, height, channels, sample, row_pitch)
-    _check(_lib.compushady_utils_save_buffer_image(_path(path), buffer.handle, offset, ctypes.byref(desc), _encoding(encoding, quality, compression)))
+    _check(_lib.compushady_utils_save_buffer_image(_path(path), buffer.handle, offset, ctypes.byref(desc), _encoding(path, encoding, quality, compression)))
 
 
 def save_binary(path, resource):
@@ -129,7 +142,8 @@ def save_binary(path, resource):
 
 
 def load_image_data(path):
-    """(ImageDesc, bytes) of a PNG, JPEG or TIFF; the pixels are tightly packed."""
+    """(ImageDesc, bytes) of a PNG, JPEG, TIFF, OpenEXR or Radiance HDR file; the pixels are
+    tightly packed."""
     _need_image()
     desc = _ImageDesc()
     data = _vp()

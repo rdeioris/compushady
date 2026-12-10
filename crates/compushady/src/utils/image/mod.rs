@@ -1,6 +1,9 @@
-//! Image and binary files from buffers and textures: PNG, JPEG, TIFF (any channel count).
+//! Image and binary files from buffers and textures: PNG, JPEG, TIFF (any channel count), and
+//! the float formats OpenEXR and Radiance HDR.
 
+mod exr;
 mod gpu;
+mod hdr;
 mod jpeg;
 mod png;
 mod tiff;
@@ -112,6 +115,16 @@ pub enum TiffCompression {
     Lzw,
 }
 
+/// OpenEXR scanline compression: `Zips` deflates each scanline, `Zip` 16 at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExrCompression {
+    None,
+    Rle,
+    Zips,
+    #[default]
+    Zip,
+}
+
 /// A file encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
@@ -119,17 +132,64 @@ pub enum Encoding {
     /// `quality` 1..=100.
     Jpeg { quality: u8 },
     Tiff { compression: TiffCompression },
+    /// OpenEXR: 1 to 4 channels of F16, F32 or U32.
+    Exr { compression: ExrCompression },
+    /// Radiance HDR (RGBE): 3 channels of F32 or F16, stored with 8-bit mantissas and a shared
+    /// exponent. Negative values are stored as 0.
+    Hdr,
+}
+
+/// A half float's value.
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
+    let (exponent, mantissa) = ((h >> 10) & 0x1F, (h & 0x3FF) as f32);
+    let value = match exponent {
+        0 => mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + mantissa / 1024.0) * 2f32.powi(e as i32 - 15),
+    };
+    if h & 0x8000 != 0 { -value } else { value }
+}
+
+/// The half float nearest to `v` (ties to even; infinity past the range).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xFF) as i32;
+    let mantissa = bits & 0x7F_FFFF;
+    if exponent == 255 {
+        return sign | 0x7C00 | if mantissa != 0 { 0x200 } else { 0 };
+    }
+    let e = exponent - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e < -10 {
+        return sign;
+    }
+    // normal halves keep 10 of the 23 mantissa bits; subnormal ones lose 1 - e more
+    let (shift, base) = if e <= 0 { (14 - e, 0) } else { (13, (e as u32) << 10) };
+    let m = mantissa | 0x80_0000;
+    let (kept, rest, half) = (m >> shift, m & ((1 << shift) - 1), 1 << (shift - 1));
+    let up = (rest > half || (rest == half && kept & 1 == 1)) as u32;
+    // a carry out of the mantissa moves into the exponent, as it should
+    sign | (base + (kept & if e <= 0 { 0x7FF } else { 0x3FF }) + up) as u16
 }
 
 impl Encoding {
-    /// From the extension: .png, .jpg/.jpeg (quality 90), .tif/.tiff (Deflate); case ignored.
+    /// From the extension: .png, .jpg/.jpeg (quality 90), .tif/.tiff (Deflate), .exr (ZIP),
+    /// .hdr; case ignored.
     pub fn from_path(path: &Path) -> Result<Encoding> {
         let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         match ext.as_deref() {
             Some("png") => Ok(Encoding::Png),
             Some("jpg") | Some("jpeg") => Ok(Encoding::Jpeg { quality: 90 }),
             Some("tif") | Some("tiff") => Ok(Encoding::Tiff { compression: TiffCompression::Deflate }),
-            _ => Err(Error::Value(format!("{}: unknown image extension (use .png, .jpg, .jpeg, .tif or .tiff, or pass an Encoding)", path.display()))),
+            Some("exr") => Ok(Encoding::Exr { compression: ExrCompression::Zip }),
+            Some("hdr") => Ok(Encoding::Hdr),
+            Some("dds") | Some("ktx2") => Err(Error::Value(format!("{}: DDS and KTX2 hold whole textures: use save_texture or save_texture_file", path.display()))),
+            _ => Err(Error::Value(format!("{}: unknown image extension (use .png, .jpg, .jpeg, .tif, .tiff, .exr or .hdr, or pass an Encoding)", path.display()))),
         }
     }
 }
@@ -146,6 +206,8 @@ fn encode_with(out: &mut dyn Write, data: &[u8], desc: &ImageDesc, enc: Encoding
         Encoding::Png => png::encode(out, &packed, desc, srgb),
         Encoding::Jpeg { quality } => jpeg::encode(out, &packed, desc, quality),
         Encoding::Tiff { compression } => tiff::encode(out, &packed, desc, compression),
+        Encoding::Exr { compression } => exr::encode(out, &packed, desc, compression),
+        Encoding::Hdr => hdr::encode(out, &packed, desc),
     }
 }
 
@@ -165,7 +227,8 @@ pub(crate) fn save_with(path: &Path, data: &[u8], desc: &ImageDesc, enc: Option<
     std::fs::write(path, bytes).map_err(|e| super::io(path, e))
 }
 
-/// Decode a PNG, JPEG or TIFF (recognised by its first bytes) into tightly packed rows.
+/// Decode a PNG, JPEG, TIFF, OpenEXR or Radiance HDR (recognised by its first bytes) into
+/// tightly packed rows.
 pub fn decode_image(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         png::decode(data)
@@ -173,12 +236,17 @@ pub fn decode_image(data: &[u8]) -> Result<(ImageDesc, Vec<u8>)> {
         jpeg::decode(data)
     } else if data.starts_with(b"II") || data.starts_with(b"MM") {
         tiff::decode(data)
+    } else if data.starts_with(&exr::MAGIC) {
+        exr::decode(data)
+    } else if hdr::is_hdr(data) {
+        hdr::decode(data)
     } else {
-        Err(Error::Value("unknown image format (not PNG, JPEG or TIFF)".into()))
+        Err(Error::Value("unknown image format (not PNG, JPEG, TIFF, EXR or HDR)".into()))
     }
 }
 
-/// Read a PNG, JPEG or TIFF file (by its content): the description and tightly packed pixels.
+/// Read a PNG, JPEG, TIFF, OpenEXR or Radiance HDR file (by its content): the description and
+/// tightly packed pixels.
 pub fn load_image(path: impl AsRef<Path>) -> Result<(ImageDesc, Vec<u8>)> {
     let path = path.as_ref();
     decode_image(&std::fs::read(path).map_err(|e| super::io(path, e))?)

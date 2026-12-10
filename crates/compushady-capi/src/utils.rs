@@ -1,7 +1,7 @@
 //! compushady::utils over the C ABI: image files, MP4 muxing, windows and input.
 
 use super::*;
-use cs::utils::image::{self as img, Encoding, ImageDesc, Sample, TiffCompression};
+use cs::utils::image::{self as img, Encoding, ExrCompression, ImageDesc, Sample, TiffCompression};
 use cs::utils::video::Mp4Writer;
 
 #[repr(C)]
@@ -17,11 +17,11 @@ pub struct CompushadyImageDesc {
 
 #[repr(C)]
 pub struct CompushadyImageEncoding {
-    /// 0 from the file extension, 1 PNG, 2 JPEG, 3 TIFF.
+    /// 0 from the file extension, 1 PNG, 2 JPEG, 3 TIFF, 4 OpenEXR, 5 Radiance HDR.
     pub kind: u32,
     /// JPEG, 1..=100.
     pub quality: u32,
-    /// TIFF: 0 Deflate, 1 none, 2 LZW.
+    /// TIFF: 0 Deflate, 1 none, 2 LZW. OpenEXR: 0 ZIP, 1 none, 2 RLE, 3 ZIPS.
     pub compression: u32,
 }
 
@@ -45,6 +45,16 @@ unsafe fn encoding(e: *const CompushadyImageEncoding) -> Result<Option<Encoding>
                 c => return Err(value_error(format!("unknown TIFF compression {c}"))),
             },
         }),
+        4 => Some(Encoding::Exr {
+            compression: match e.compression {
+                0 => ExrCompression::Zip,
+                1 => ExrCompression::None,
+                2 => ExrCompression::Rle,
+                3 => ExrCompression::Zips,
+                c => return Err(value_error(format!("unknown EXR compression {c}"))),
+            },
+        }),
+        5 => Some(Encoding::Hdr),
         k => return Err(value_error(format!("unknown image encoding {k}"))),
     })
 }

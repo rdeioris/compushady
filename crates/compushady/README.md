@@ -1438,9 +1438,9 @@ Python twin `examples/utils_fractals.py` uses `App.run`, which Python and the C 
 
 ### Image files
 
-PNG, JPEG and TIFF are read and written (the codecs are pure Rust). When saving, the format
-comes from the extension (png, jpg/jpeg, tif/tiff) unless an `Encoding` is given; when loading,
-from the file's contents. A combination a format cannot hold is an
+PNG, JPEG, TIFF, OpenEXR and Radiance HDR are read and written (the codecs are pure Rust). When
+saving, the format comes from the extension (png, jpg/jpeg, tif/tiff, exr, hdr) unless an
+`Encoding` is given; when loading, from the file's contents. A combination a format cannot hold is an
 `Error::Value` and no file is left behind.
 
 ```rust,no_run
@@ -1471,6 +1471,8 @@ writes the raw bytes of a buffer, or of mip 0 / slice 0 of a texture.
 | PNG | 1 to 4 | U8, U16 | |
 | JPEG | 1 or 3 | U8 | quality 1 to 100 (90 by default) |
 | TIFF | any number | U8, U16, U32, F16, F32 | write: none, Deflate (default) or LZW; read: baseline strips (not tiles, planar or BigTIFF) |
+| OpenEXR | 1 to 4 (read: any number) | F16, F32, U32 | scanline files, uncompressed or RLE, ZIPS, ZIP (default). 1 and 2 channels are `Y` and `Y, A`. Read: `R, G, B` (or `Y`) and `A` come first, other channels after them in the file's order; all channels of one type. Not read: tiled, multi-part and deep files, PIZ, PXR24, B44 and DWA compression |
+| Radiance HDR | 3 | F32, F16 (read: F32) | RGBE: 8-bit mantissas and a shared exponent, so values are approximate and negative ones become 0. `save_texture` drops the alpha of four-channel float textures. Read: run-length coded and flat files, any orientation; not XYZE |
 
 ### MP4
 
