@@ -467,4 +467,10 @@ with `_numpy()` importing numpy or raising `ImportError("this method needs numpy
 
 ## Results
 
-(filled in during execution)
+2026-12-10, commits fab2de3 to 5f653c0:
+
+- Windows (RTX 3070): `tests/map.rs` passes on D3D12 and Vulkan, wgpu refuses as specified. Python `test_map` and `test_numpy` pass on D3D12, Vulkan and wgpu (map cases skipped on wgpu); the whole Python suite passes on D3D12 and Vulkan (253 tests). `test_map` also passes on Python 3.6, 3.7 and 3.8.
+- Mac (M2 Pro): `tests/map.rs` and the Python tests pass on Metal and MoltenVK.
+- Linux (RX 6650 XT, RADV): `tests/map.rs` and `test_map` pass; `test_numpy` is skipped there (numpy is not installed on that machine).
+- Found on the way: a zero-length `readback` at the end of a buffer panicked on wgpu; the core now answers it without calling the backend (61a09cb).
+- Texture `to_numpy`/`from_numpy` copy a 3D mip whole (its depth slices follow each other in the staging buffer), not slice by slice as the plan first said: buffer-texture copies always cover the whole mip.
