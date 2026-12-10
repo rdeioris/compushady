@@ -834,6 +834,45 @@ pub struct Resource {
     label: Arc<Mutex<Option<String>>>,
 }
 
+/// The memory of a mapped buffer ([`Resource::map`]). Keeps the buffer alive.
+pub struct Mapped {
+    resource: Resource,
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+// The pointer is to memory the resource owns; the unsafe accessors carry the aliasing rules.
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+    /// Bytes mapped: the buffer's size.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The mapped buffer.
+    pub fn resource(&self) -> &Resource {
+        &self.resource
+    }
+    /// # Safety
+    /// Nothing the GPU is running writes these bytes while the slice is alive.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+    /// # Safety
+    /// Nothing the GPU is running reads or writes these bytes while the slice is alive, and
+    /// no other `Mapped` of the buffer is used meanwhile.
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
 /// Buffers and textures share one type; these aliases document intent.
 pub type Buffer = Resource;
 pub type Texture = Resource;
@@ -1014,6 +1053,22 @@ impl Resource {
         let n = (out.len() as u64).min(self.size() - offset) as usize;
         self.device.observe(self.inner.read(offset, &mut out[..n]))?;
         self.device.lost.poll()
+    }
+
+    /// The CPU address of a host-visible buffer's memory: no copy in either direction. Upload
+    /// and Readback buffers only (not views, textures or sparse buffers; not on wgpu). Every
+    /// call returns the same address and the mapping lasts as long as the buffer, which the
+    /// returned [`Mapped`] keeps alive. Readback memory shows what finished work wrote: wait
+    /// for the work first, as with `readback`. Do not write Readback memory (D3D12 forbids it).
+    pub fn map(&self) -> Result<Mapped> {
+        self.device.alive()?;
+        self.check_host_visible()?;
+        if !self.info().is_buffer() {
+            return Err(Error::Value("textures cannot be mapped".into()));
+        }
+        let ptr = self.device.observe(self.inner.map())?;
+        let ptr = std::ptr::NonNull::new(ptr).ok_or_else(|| Error::Backend("the backend mapped the buffer at a null address".into()))?;
+        Ok(Mapped { resource: self.clone(), ptr, len: self.size() as usize })
     }
 
     /// Read rows laid out with `pitch` bytes into a tightly packed vector. For a

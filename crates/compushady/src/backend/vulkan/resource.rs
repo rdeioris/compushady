@@ -753,7 +753,7 @@ impl VulkanResource {
     }
 
     /// The CPU address of the resource's memory.
-    fn map(&self) -> Result<*mut u8> {
+    fn mapped_ptr(&self) -> Result<*mut u8> {
         let Some(mapping) = &self.mapping else {
             return Err(Error::Value("resource has no memory bound".into()));
         };
@@ -931,15 +931,21 @@ impl ResourceImpl for VulkanResource {
         &self.info
     }
     fn write(&self, offset: u64, data: &[u8]) -> Result<()> {
-        let ptr = self.map()?;
+        let ptr = self.mapped_ptr()?;
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset as usize), data.len()) };
         Ok(())
+    }
+    fn map(&self) -> Result<*mut u8> {
+        if self.info.buffer.is_some_and(|b| b.sparse) {
+            return Err(Error::Unsupported("mapped sparse buffers".into()));
+        }
+        self.mapped_ptr()
     }
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         self.read_uninit(offset, crate::backend::as_uninit(out))
     }
     fn read_uninit(&self, offset: u64, out: &mut [std::mem::MaybeUninit<u8>]) -> Result<()> {
-        let ptr = self.map()?;
+        let ptr = self.mapped_ptr()?;
         unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset as usize), out.as_mut_ptr().cast(), out.len()) };
         Ok(())
     }

@@ -928,6 +928,11 @@ pub trait ResourceImpl: Any + Send + Sync {
     }
     /// Write `data` at `offset` of a CPU visible (upload) resource. Bounds already checked.
     fn write(&self, offset: u64, data: &[u8]) -> Result<()>;
+    /// The CPU address of this host-visible buffer's memory, valid until the resource is
+    /// dropped (`Resource::map`). The core refuses views, textures and Default-heap buffers.
+    fn map(&self) -> Result<*mut u8> {
+        Err(crate::Error::Unsupported("mapped buffers on this backend".into()))
+    }
     /// Read `out.len()` bytes at `offset` of a CPU visible (readback) resource. Bounds already checked.
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()>;
     /// `read` into memory that may be uninitialised; every byte of `out` is written on success.

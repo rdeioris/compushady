@@ -904,6 +904,9 @@ impl ResourceImpl for WgpuResource {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn map(&self) -> Result<*mut u8> {
+        Err(Error::Unsupported("mapped buffers on wgpu".into()))
+    }
     fn info(&self) -> &ResourceInfo {
         &self.info
     }

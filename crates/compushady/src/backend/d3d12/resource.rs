@@ -87,6 +87,8 @@ pub struct D3d12Resource {
     /// Set on buffer views: the range they show (and the buffer, kept alive). `info` is the
     /// view's (`buffer_view_info`) and `resource` the buffer's.
     pub(crate) buffer_view: Option<(ResolvedBufferView, Arc<dyn ResourceImpl>)>,
+    /// The address `ResourceImpl::map` mapped the buffer at, kept mapped until release.
+    persistent: std::sync::OnceLock<usize>,
 }
 
 unsafe impl Send for D3d12Resource {}
@@ -276,6 +278,7 @@ impl D3d12Resource {
             heaps: Mutex::new(Vec::new()),
             view: None,
             buffer_view: None,
+            persistent: std::sync::OnceLock::new(),
         })
     }
 
@@ -319,6 +322,7 @@ impl D3d12Resource {
             heaps: Mutex::new(Vec::new()),
             view: None,
             buffer_view: None,
+            persistent: std::sync::OnceLock::new(),
         })
     }
 
@@ -385,6 +389,7 @@ impl D3d12Resource {
             heaps: Mutex::new(heaps),
             view: None,
             buffer_view: None,
+            persistent: std::sync::OnceLock::new(),
         })
     }
 
@@ -484,6 +489,7 @@ impl D3d12Resource {
             heaps: Mutex::new(heaps),
             view: None,
             buffer_view: None,
+            persistent: std::sync::OnceLock::new(),
         })
     }
 
@@ -675,7 +681,7 @@ impl D3d12Resource {
         Some(desc)
     }
 
-    fn map<R>(&self, read: Option<(u64, u64)>, f: impl FnOnce(*mut u8) -> R) -> Result<R> {
+    fn with_map<R>(&self, read: Option<(u64, u64)>, f: impl FnOnce(*mut u8) -> R) -> Result<R> {
         let mut ptr = std::ptr::null_mut();
         let range = read.map(|(begin, end)| D3D12_RANGE { Begin: begin as usize, End: end as usize });
         unsafe {
@@ -700,13 +706,26 @@ impl ResourceImpl for D3d12Resource {
         if self.info.heap_type == HeapType::Readback {
             return Err(Error::Value("cannot upload to a HEAP_READBACK resource".into()));
         }
-        self.map(None, |p| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(offset as usize), data.len()) })
+        self.with_map(None, |p| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(offset as usize), data.len()) })
+    }
+    fn map(&self) -> Result<*mut u8> {
+        if self.info.buffer.is_some_and(|b| b.sparse) {
+            return Err(Error::Unsupported("mapped sparse buffers".into()));
+        }
+        if let Some(p) = self.persistent.get() {
+            return Ok(*p as *mut u8);
+        }
+        // Mapped once and left mapped (allowed for Upload and Readback heaps); releasing the
+        // resource unmaps it. A null read range: the whole resource may be read.
+        let mut ptr = std::ptr::null_mut();
+        unsafe { self.resource.Map(0, None, Some(&mut ptr)) }.map_err(hr("Unable to Map ID3D12Resource"))?;
+        Ok(*self.persistent.get_or_init(|| ptr as usize) as *mut u8)
     }
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         self.read_uninit(offset, crate::backend::as_uninit(out))
     }
     fn read_uninit(&self, offset: u64, out: &mut [std::mem::MaybeUninit<u8>]) -> Result<()> {
-        self.map(Some((offset, offset + out.len() as u64)), |p| unsafe {
+        self.with_map(Some((offset, offset + out.len() as u64)), |p| unsafe {
             std::ptr::copy_nonoverlapping(p.add(offset as usize), out.as_mut_ptr().cast(), out.len())
         })
     }
@@ -778,6 +797,7 @@ impl ResourceImpl for D3d12Resource {
             heaps: Mutex::new(Vec::new()),
             view: Some((v.clone(), this.clone())),
             buffer_view: None,
+            persistent: std::sync::OnceLock::new(),
         }))
     }
 
@@ -802,6 +822,7 @@ impl ResourceImpl for D3d12Resource {
             heaps: Mutex::new(Vec::new()),
             view: None,
             buffer_view: Some((*v, this.clone())),
+            persistent: std::sync::OnceLock::new(),
         }))
     }
 

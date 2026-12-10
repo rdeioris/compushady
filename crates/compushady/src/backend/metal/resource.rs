@@ -488,6 +488,9 @@ impl ResourceImpl for MetalResource {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(offset as usize), data.len()) };
         Ok(())
     }
+    fn map(&self) -> Result<*mut u8> {
+        self.contents()
+    }
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         self.read_uninit(offset, crate::backend::as_uninit(out))
     }
