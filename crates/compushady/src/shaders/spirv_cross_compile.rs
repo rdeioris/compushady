@@ -53,7 +53,8 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
 }
 
 /// `to_msl`; `raw_user_ids` keeps the hit group offset that Metal TLAS user IDs carry in their
-/// top 8 bits (the emulated RayTracer reads it), otherwise `InstanceID()` masks it away.
+/// top 8 bits (the emulated RayTracer reads it), otherwise a ray query's `InstanceID()` masks it
+/// away (`msl_user_ids`).
 ///
 /// SPIR-V with 64-bit atomics is refused (`Error::Unsupported` naming the capability): this
 /// SPIRV-Cross can't translate them, and Metal has neither `Capabilities::int64_atomics` nor
@@ -65,6 +66,7 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     crate::shaders::check_int64_need(crate::shaders::spirv_int64_atomics(spirv)?, &metal, "Metal")?;
     let mut words = words(spirv)?;
     let helpers = crate::shaders::msl_int64::rewrite(&mut words)?;
+    crate::shaders::msl_user_ids::rewrite(&mut words, !raw_user_ids);
     let mut compiler = Compiler::<Msl>::new(Module::from_words(&words)).map_err(err)?;
     let resources = compiler.shader_resources().map_err(err)?;
     let mut found: Vec<(u32, Kind)> = Vec::new();
@@ -199,9 +201,6 @@ pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, 
     if bindless {
         msl = heap_accel_views(&msl);
     }
-    if ray_query && !raw_user_ids {
-        msl = mask_user_ids(&msl);
-    }
     Ok((msl, entry, workgroup))
 }
 
@@ -260,9 +259,6 @@ fn graphics_msl(
     let mut msl = crate::shaders::msl_int64::patch_msl(msl.as_ref(), helpers)?;
     if bindless {
         msl = heap_accel_views(&msl);
-    }
-    if ray_query {
-        msl = mask_user_ids(&msl);
     }
     Ok((msl, entry, workgroup))
 }
@@ -356,27 +352,6 @@ fn heap_accel_views(msl: &str) -> String {
         out.push_str(&after[..comma]);
         out.push_str(">*>(&");
         rest = &after[end + TAIL.len()..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `q.get_committed_user_instance_id()` -> `(q.get_committed_user_instance_id() & 0xFFFFFFu)`
-/// (candidates too): TLAS user IDs carry the hit group offset in their top 8 bits.
-fn mask_user_ids(msl: &str) -> String {
-    let mut out = String::with_capacity(msl.len());
-    let mut rest = msl;
-    let tail = "_user_instance_id()";
-    while let Some(pos) = rest.find(tail) {
-        let head = &rest[..pos];
-        // Back to the start of `<ident>.get_committed` / `<ident>.get_candidate`.
-        let start = head.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).map_or(0, |i| i + 1);
-        out.push_str(&head[..start]);
-        out.push('(');
-        out.push_str(&head[start..]);
-        out.push_str(tail);
-        out.push_str(" & 0xFFFFFFu)");
-        rest = &rest[pos + tail.len()..];
     }
     out.push_str(rest);
     out

@@ -541,6 +541,57 @@ fn batched_builds() {
     }
 }
 
+/// Ray queries report each instance's id and hit group offset (`InstanceID()`,
+/// `InstanceContributionToHitGroupIndex()`), candidate and committed: two instances of one
+/// non-opaque triangle, (id 0x123456, offset 7) at x = 0 and (id 3, offset 0) at x = 2. On Metal
+/// both share the TLAS user ID (`msl_user_ids`).
+#[test]
+fn hit_group_offset_in_ray_queries() {
+    const SHADER: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<uint> result : register(u0);
+[numthreads(2, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    RayDesc ray;
+    ray.Origin = float3(2 * id.x + 0.25, 10, 0.25);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    result[id.x * 4] = 0xdead;
+    result[id.x * 4 + 1] = 0xdead;
+    while (q.Proceed())
+    {
+        result[id.x * 4] = q.CandidateInstanceID();
+        result[id.x * 4 + 1] = q.CandidateInstanceContributionToHitGroupIndex();
+        q.CommitNonOpaqueTriangleHit();
+    }
+    result[id.x * 4 + 2] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedInstanceID() : 0xdead;
+    result[id.x * 4 + 3] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedInstanceContributionToHitGroupIndex() : 0xdead;
+}
+"#;
+    for device in rt_devices() {
+        let v = gpu_buffer(&device, &tri_at(0.0, 0.0), 0);
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags { opaque: false, no_duplicate_any_hit: false } };
+        let blas = device.create_blas_with(&BlasDesc { geometry: &[desc], flags: AccelFlags::default() }).unwrap();
+        let tlas = device.create_tlas(2).unwrap();
+        let right = [[1.0, 0.0, 0.0, 2.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let mut list = device.create_command_list().unwrap();
+        list.build_blas(&blas, &[BlasGeometry::Triangles { vertices: &v, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 }], BuildMode::Build).unwrap();
+        let instances = [TlasInstance { hit_group: 7, ..TlasInstance::new(&blas, TlasInstance::IDENTITY, 0x12_3456) }, TlasInstance::new(&blas, right, 3)];
+        list.build_tlas(&tlas, &instances, BuildMode::Build).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let out = device.create_buffer(BufferDesc { size: 32, stride: 4, ..Default::default() }).unwrap();
+        let c = device.create_compute(&shaders::hlsl(SHADER, "main", "cs_6_5"), ComputeDesc { srv: &[tlas.resource()], uav: &[&out], ..Default::default() }).unwrap();
+        c.dispatch(1, 1, 1, &[]).unwrap();
+        let got: Vec<u32> = words_of(&device, &out).into_iter().map(u32::from_le_bytes).collect();
+        assert_eq!(got, [0x12_3456, 7, 0x12_3456, 7, 3, 0, 3, 0], "{:?}", device.backend());
+        clean(&device);
+    }
+}
+
 /// A triangle at height `y` from (x, z) = (`x`, 0), one unit wide and deep.
 fn tri_at(x: f32, y: f32) -> Vec<u8> {
     bytes(&[x, y, 0.0, x + 1.0, y, 0.0, x, y, 1.0])

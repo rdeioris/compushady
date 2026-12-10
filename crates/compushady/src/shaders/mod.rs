@@ -54,6 +54,8 @@ pub(crate) use reflect::spirv_push_constant;
 #[cfg(feature = "spirv-cross")]
 pub(crate) mod msl_int64;
 #[cfg(feature = "spirv-cross")]
+pub(crate) mod msl_user_ids;
+#[cfg(feature = "spirv-cross")]
 pub mod spirv_cross_compile;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
 pub(crate) mod rt_emulation;

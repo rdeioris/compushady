@@ -36,7 +36,7 @@ const OP_RETURN: u32 = 253;
 const OP_ATOMIC_UMIN: u32 = 237;
 const OP_ATOMIC_UMAX: u32 = 239;
 
-fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
+pub(crate) fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(operands.len() + 1);
     out.push(((operands.len() as u32 + 1) << 16) | opcode);
     out.extend_from_slice(operands);
@@ -54,7 +54,7 @@ fn string_words(s: &str) -> Vec<u32> {
 }
 
 /// The instructions of `words` (from word 5): (start, word count, opcode).
-fn instructions(words: &[u32]) -> Vec<(usize, usize, u32)> {
+pub(crate) fn instructions(words: &[u32]) -> Vec<(usize, usize, u32)> {
     let mut out = Vec::new();
     let mut i = 5;
     while i < words.len() {
