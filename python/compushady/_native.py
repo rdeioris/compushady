@@ -12,6 +12,7 @@ import functools
 import os
 import types
 import platform
+import struct as _struct
 import sys
 
 __all__ = [
@@ -699,6 +700,10 @@ _sig("compushady_reflect_hlsl_used_with", [_cstr, _cstr, _cstr, ctypes.POINTER(_
 _sig("compushady_reflect_wgsl_used", [_cstr, _cstr, _out])
 _sig("compushady_reflect_glsl_used", [_cstr, _cstr, _out])
 _sig("compushady_reflect_spirv_used", [_vp, _usize, _out])
+_sig("compushady_shader_reflection_blob", [_vp, _usize, _u32, _cstr, _out])
+_sig("compushady_shader_reflection_hlsl", [_cstr, _cstr, _cstr, ctypes.POINTER(_CompileOptions), _out])
+_sig("compushady_shader_reflection_wgsl", [_cstr, _cstr, _out])
+_sig("compushady_shader_reflection_glsl", [_cstr, _cstr, _out])
 _sig("compushady_device_create_blas_triangles", [_vp, _vp, _u64, _u32, _u32, _vp, _u32, _out])
 _sig("compushady_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("compushady_blas_free", [_vp], None)
@@ -2499,12 +2504,75 @@ for _cls in [c for c in list(globals().values()) if isinstance(c, type) and issu
 del _cls, _name, _method
 
 
+ShaderBinding = collections.namedtuple("ShaderBinding", "kind slot name count")
+ShaderBinding.__doc__ = """A resource a shader reads: ``kind`` ("cbv", "srv", "uav" or "sampler"), ``slot``, ``name``
+and ``count`` (elements of a resource array: 1 for a single resource, 0 for an unbounded array)."""
+
+PushMember = collections.namedtuple("PushMember", "name offset size type scalar scalar_size components vectors stride")
+PushMember.__doc__ = """A member of a shader's push constants: ``name``, ``offset`` and ``size`` in bytes, and
+``type`` in HLSL's words ("float", "uint3", "float4x4", "int[8]", a struct's name).
+
+``scalar`` ("float", "int", "uint", "bool", or None for structs and other members that only
+take bytes) with ``scalar_size`` bytes: the member is ``vectors`` vectors of ``components``
+scalars, ``stride`` bytes apart."""
+
+ShaderInfo = collections.namedtuple("ShaderInfo", "stage entry_point thread_group_size bindings push_name push_size push_members")
+
+_PUSH_FORMATS = {
+    "float": {2: "e", 4: "f", 8: "d"},
+    "int": {1: "b", 2: "h", 4: "i", 8: "q"},
+    "uint": {1: "B", 2: "H", 4: "I", 8: "Q"},
+    "bool": {4: "I"},
+}
+
+
+def _flatten(value):
+    if hasattr(value, "tolist"):  # numpy arrays and scalars
+        value = value.tolist()
+    if hasattr(value, "__iter__") and not isinstance(value, (str, bytes)):
+        return [scalar for item in value for scalar in _flatten(item)]
+    return [value]
+
+
+def _pack_member(member, value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        data = bytes(value)
+        if len(data) > member.size:
+            raise ValueError("{0} bytes for push constant '{1}' ({2}), which takes {3}".format(len(data), member.name, member.type, member.size))
+        return [(member.offset, data)]
+    code = _PUSH_FORMATS.get(member.scalar, {}).get(member.scalar_size)
+    if code is None:
+        raise ValueError("push constant '{0}' ({1}) takes bytes only".format(member.name, member.type))
+    values = _flatten(value)
+    if len(values) != member.components * member.vectors:
+        raise ValueError(
+            "push constant '{0}' ({1}) takes {2} values, got {3}".format(member.name, member.type, member.components * member.vectors, len(values))
+        )
+    if member.scalar == "bool":
+        values = [1 if v else 0 for v in values]
+    elif member.scalar != "float":
+        values = [int(v) if isinstance(v, bool) else v for v in values]
+    chunks = []
+    try:
+        for i in range(member.vectors):
+            vector = values[i * member.components:(i + 1) * member.components]
+            chunks.append((member.offset + i * member.stride, _struct.pack("<{0}{1}".format(member.components, code), *vector)))
+    except _struct.error as error:
+        raise ValueError("push constant '{0}' ({1}): {2}".format(member.name, member.type, error))
+    return chunks
+
+
 class Shader(bytes):
     """A compiled shader (``bytes``) with ``entry_point``, ``workgroup_size`` and ``binary_type``.
 
     ``reflection`` maps the name of every resource the shader uses to its ``(class, slot)``,
     class being "cbv", "srv", "uav" or "sampler" (computed on first use); ``declared`` also
-    has the resources it declares and does not use."""
+    has the resources it declares and does not use.
+
+    What the shader declares, reflected on first use (see ``shader_info``): ``stage``,
+    ``thread_group_size``, ``bindings`` (``ShaderBinding`` tuples), ``push_size`` and
+    ``push_members`` (``PushMember`` tuples), and ``pack_push(name=value, ...)`` to build the
+    push constants."""
 
     entry_point = None
     workgroup_size = (0, 0, 0)
@@ -2512,6 +2580,60 @@ class Shader(bytes):
     _source = None
     _reflection = None
     _declared = None
+    _info = None
+
+    @property
+    def info(self):
+        if self._info is None:
+            self._info = shader_info(self)
+        return self._info
+
+    @property
+    def stage(self):
+        """"compute", "vertex", "pixel", "geometry", "hull", "domain", "amplification", "mesh"
+        or "library"."""
+        return self.info.stage
+
+    @property
+    def thread_group_size(self):
+        """``(x, y, z)`` of a compute, amplification or mesh shader, else None."""
+        return self.info.thread_group_size
+
+    @property
+    def bindings(self):
+        """The resources the shader reads, as ``ShaderBinding(kind, slot, name, count)``."""
+        return self.info.bindings
+
+    @property
+    def push_size(self):
+        """Bytes of push constants the shader declares (the ``push_size`` its pipeline needs);
+        0 when it has none, or when they cannot be told (a DXIL blob without its source)."""
+        return self.info.push_size
+
+    @property
+    def push_members(self):
+        """The members of the push constants, as ``PushMember`` tuples."""
+        return self.info.push_members
+
+    def pack_push(self, **values):
+        """The push constants (``push_size`` bytes) with each ``name=value`` at its member's
+        place; members not given are zero.
+
+        A value is a number, a sequence of numbers (nested or flat, numpy arrays too) with one
+        number per component, or bytes (at most the member's size, copied as they are: the
+        only way for structs). Matrices take their vectors in the order the shader stores
+        them: columns for HLSL (unless compiled ``row_major``) and WGSL."""
+        info = self.info
+        members = dict((member.name, member) for member in info.push_members)
+        data = bytearray(info.push_size)
+        for name, value in values.items():
+            if name not in members:
+                raise ValueError(
+                    "the push constants have no member called '{0}' (members: {1})".format(name, ", ".join(m.name for m in info.push_members) or "none")
+                )
+            for offset, chunk in _pack_member(members[name], value):
+                data[offset:offset + len(chunk)] = chunk
+        return bytes(data)
 
     @property
     def reflection(self):
@@ -2526,6 +2648,7 @@ class Shader(bytes):
         return self._declared
 
 
+_DXIL = 0
 _SPIRV = 1
 
 
@@ -2572,6 +2695,65 @@ def reflect(shader, used=False):
         fn = _lib.compushady_reflect_spirv_used if used else _lib.compushady_reflect_spirv
         return _parse_reflection(_take_string(_create(fn, code, length)))
     raise ValueError("resource names need a shader compiled by compushady.shaders (or SPIR-V)")
+
+
+def _parse_shader_info(text):
+    stage, entry, threads, bindings, push_name, push_size, members = None, None, None, [], None, 0, []
+    for line in text.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "stage":
+            stage = rest
+        elif kind == "entry":
+            entry = rest
+        elif kind == "threads":
+            threads = tuple(int(v) for v in rest.split(" "))
+        elif kind == "resource":
+            cls, slot, count, name = rest.split(" ", 3)
+            bindings.append(ShaderBinding(cls, int(slot), name, int(count)))
+        elif kind == "push":
+            size, push_name = rest.split(" ", 1)
+            push_size = int(size)
+        elif kind == "member":
+            offset, size, ty, scalar, scalar_size, components, vectors, stride, name = rest.split(" ", 8)
+            members.append(
+                PushMember(name, int(offset), int(size), ty, None if scalar == "-" else scalar, int(scalar_size), int(components), int(vectors), int(stride))
+            )
+    return ShaderInfo(stage, entry, threads, tuple(bindings), push_name, push_size, tuple(members))
+
+
+def shader_info(shader):
+    """What a shader declares, as a ``ShaderInfo``: ``stage``, ``entry_point``,
+    ``thread_group_size``, ``bindings``, ``push_name``, ``push_size`` and ``push_members``.
+
+    A shader compiled by ``compushady.shaders`` is reflected from its source (HLSL is compiled
+    again, with the options it was compiled with), the same on every backend. Other bytes must
+    be SPIR-V or DXIL: DXIL has no push constants to tell (they are one more "cbv") and DXIL
+    libraries are not reflected. MSL and GLSL raise ``NotImplementedError``."""
+    source = getattr(shader, "_source", None)
+    binary_type = getattr(shader, "binary_type", None)
+    if source is not None:
+        kind = source[0]
+        try:
+            if kind == "hlsl":
+                args = [s.encode("utf8") for s in source[1:4]]
+                options, keep = _options_struct(**((source[4] if len(source) > 4 else None) or {}))
+                ptr = _create(_lib.compushady_shader_reflection_hlsl, *(args + [ctypes.byref(options) if options is not None else None]))
+            else:
+                fn = _lib.compushady_shader_reflection_wgsl if kind == "wgsl" else _lib.compushady_shader_reflection_glsl
+                ptr = _create(fn, source[1].encode("utf8"), source[2].encode("utf8"))
+            return _parse_shader_info(_take_string(ptr))
+        except Exception:
+            # HLSL that only compiles for this backend: what its blob says, if it can be read
+            if binary_type not in (_DXIL, _SPIRV):
+                raise
+    if binary_type is None:
+        binary_type = _SPIRV if bytes(shader[:4]) == b"\x03\x02\x23\x07" else _DXIL if bytes(shader[:4]) == b"DXBC" else None
+    if binary_type is None:
+        raise ValueError("reflection needs a shader compiled by compushady.shaders, SPIR-V or DXIL")
+    code, length, keep = _readable(shader)
+    entry = getattr(shader, "entry_point", None)
+    ptr = _create(_lib.compushady_shader_reflection_blob, code, length, binary_type, entry.encode("utf8") if entry else None)
+    return _parse_shader_info(_take_string(ptr))
 
 
 def _shader(handle):

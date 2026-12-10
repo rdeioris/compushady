@@ -3178,6 +3178,124 @@ pub unsafe extern "C" fn compushady_reflect_spirv_used(code: *const u8, code_len
     guard(|| unsafe { reflection_out(out_string, cs::shaders::reflect_spirv_used(bytes_arg(code, code_len))) })
 }
 
+// What a shader declares (`compushady::shaders::ShaderReflection`), as lines of text:
+//
+//   stage <vertex|hull|domain|geometry|pixel|compute|amplification|mesh|library>
+//   entry <name>                                   (when known)
+//   threads <x> <y> <z>                            (compute, amplification and mesh shaders)
+//   resource <cbv|srv|uav|sampler> <slot> <count> <name>     (count 0: an unbounded array)
+//   push <size> <name>                             (when the shader has push constants)
+//   member <offset> <size> <type> <scalar> <scalar size> <components> <vectors> <stride> <name>
+//
+// `scalar` is float, int, uint or bool, or `-` (and zeros) for a member with no simple layout.
+
+fn shader_reflection_string(r: &cs::shaders::ShaderReflection) -> String {
+    use std::fmt::Write;
+    let mut out = format!("stage {}\n", r.stage.name());
+    if let Some(entry) = &r.entry_point {
+        let _ = writeln!(out, "entry {entry}");
+    }
+    if let Some([x, y, z]) = r.thread_group_size {
+        let _ = writeln!(out, "threads {x} {y} {z}");
+    }
+    for b in &r.resources {
+        let class = match b.class {
+            cs::BindingClass::Cbv => "cbv",
+            cs::BindingClass::Srv => "srv",
+            cs::BindingClass::Uav => "uav",
+            cs::BindingClass::Sampler => "sampler",
+        };
+        let _ = writeln!(out, "resource {class} {} {} {}", b.slot, b.count, b.name);
+    }
+    if let Some(push) = &r.push_constants {
+        let _ = writeln!(out, "push {} {}", push.size, push.name);
+        for m in &push.members {
+            let layout = match m.layout {
+                Some(l) => {
+                    let scalar = match l.scalar {
+                        cs::shaders::ScalarKind::Float => "float",
+                        cs::shaders::ScalarKind::Int => "int",
+                        cs::shaders::ScalarKind::Uint => "uint",
+                        cs::shaders::ScalarKind::Bool => "bool",
+                    };
+                    format!("{scalar} {} {} {} {}", l.scalar_size, l.components, l.vectors, l.stride)
+                }
+                None => "- 0 0 0 0".into(),
+            };
+            let _ = writeln!(out, "member {} {} {} {layout} {}", m.offset, m.size, m.ty.replace(' ', ""), m.name);
+        }
+    }
+    out
+}
+
+unsafe fn shader_reflection_out(out_string: *mut *mut c_char, r: cs::Result<cs::shaders::ShaderReflection>) -> Result<(), i32> {
+    let r = r.map_err(fail_shader)?;
+    let ptr = owned_string(shader_reflection_string(&r));
+    match unsafe { out_string.as_mut() } {
+        Some(o) => {
+            *o = ptr;
+            Ok(())
+        }
+        None => {
+            unsafe { compushady_string_free(ptr) };
+            Err(set_error(COMPUSHADY_ERROR_VALUE, "NULL output pointer".into()))
+        }
+    }
+}
+
+/// What a compiled shader declares (the text above; free it with `compushady_string_free`).
+/// SPIR-V and DXIL only: DXIL gives no push constants (they are one more cbv) and libraries
+/// are not reflected; other formats are `COMPUSHADY_ERROR_UNSUPPORTED`. The functions taking
+/// the source reflect every format the same way, at compushady's slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_reflection(shader: *const CompushadyShader, out_string: *mut *mut c_char) -> i32 {
+    guard(|| unsafe { shader_reflection_out(out_string, obj(shader)?.blob.shader_reflection()) })
+}
+
+/// `compushady_shader_reflection` for the bytes of a shader (`entry_point` may be NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_reflection_blob(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| unsafe {
+        let blob = blob_arg(code, code_len, binary_type, entry_point)?;
+        shader_reflection_out(out_string, blob.shader_reflection())
+    })
+}
+
+/// What HLSL source declares, push constants and their members included (`options` may be
+/// NULL: the defaults).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_reflection_hlsl(
+    source: *const c_char,
+    entry_point: *const c_char,
+    target: *const c_char,
+    options: *const CompushadyCompileOptions,
+    out_string: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        let (s, e, t) = unsafe { (str_arg(source)?, str_arg(entry_point)?, str_arg(target)?) };
+        let o = unsafe { compile_options(options)? };
+        unsafe { shader_reflection_out(out_string, cs::shaders::hlsl_with(s, e, t, o).shader_reflection().map(|r| (*r).clone())) }
+    })
+}
+
+/// What `entry_point` of WGSL source declares.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_reflection_wgsl(source: *const c_char, entry_point: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        unsafe { shader_reflection_out(out_string, cs::shaders::wgsl(s, e).shader_reflection().map(|r| (*r).clone())) }
+    })
+}
+
+/// What `entry_point` of GLSL compute shader source declares.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_reflection_glsl(source: *const c_char, entry_point: *const c_char, out_string: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        unsafe { shader_reflection_out(out_string, cs::shaders::glsl(s, e).shader_reflection().map(|r| (*r).clone())) }
+    })
+}
+
 /// A shader blob with its threadgroup size (`workgroup_size`: 3 x u32, may be NULL; Metal needs
 /// it for amplification and mesh shaders, as for compute).
 unsafe fn blob_with_size(code: *const u8, code_len: usize, binary_type: u32, entry_point: *const c_char, workgroup_size: *const u32) -> Result<cs::ShaderBlob, i32> {
@@ -4577,6 +4695,41 @@ mod tests {
     use super::*;
 
     const BROKEN_WGSL: &CStr = c"@compute @workgroup_size(1)\nfn main() {\n    let x = ;\n}\n";
+
+    const REFLECTED_WGSL: &CStr = c"struct Push { scale: u32, tint: vec4<f32> }\nvar<immediate> push: Push;\n@group(0) @binding(0) var<storage, read_write> output: array<u32>;\n@compute @workgroup_size(8, 4, 2) fn main() { output[0] = push.scale + u32(push.tint.x); }\n";
+
+    #[test]
+    fn shader_reflection_text() {
+        let take = |ptr: *mut c_char| {
+            let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            unsafe { compushady_string_free(ptr) };
+            text
+        };
+        let mut text = ptr::null_mut();
+        assert_eq!(unsafe { compushady_shader_reflection_wgsl(REFLECTED_WGSL.as_ptr(), c"main".as_ptr(), &mut text) }, COMPUSHADY_OK);
+        assert_eq!(
+            take(text),
+            "stage compute\nentry main\nthreads 8 4 2\nresource uav 0 1 output\npush 32 push\nmember 0 4 uint uint 4 1 1 0 scale\nmember 16 16 float4 float 4 4 1 0 tint\n"
+        );
+        // The SPIR-V of the same shader, through the handle and through its bytes: no names.
+        let mut shader = ptr::null_mut();
+        assert_eq!(unsafe { compushady_compile_wgsl(REFLECTED_WGSL.as_ptr(), c"main".as_ptr(), 1, &mut shader) }, COMPUSHADY_OK);
+        let mut from_handle = ptr::null_mut();
+        assert_eq!(unsafe { compushady_shader_reflection(shader, &mut from_handle) }, COMPUSHADY_OK);
+        let from_handle = take(from_handle);
+        assert!(from_handle.starts_with("stage compute\nentry main\nthreads 8 4 2\nresource uav 0 1 u0\npush 32 "), "{from_handle}");
+        let (mut code, mut len) = (ptr::null(), 0);
+        assert_eq!(unsafe { compushady_shader_info(shader, &mut code, &mut len, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) }, COMPUSHADY_OK);
+        let mut from_bytes = ptr::null_mut();
+        assert_eq!(unsafe { compushady_shader_reflection_blob(code, len, 1, ptr::null(), &mut from_bytes) }, COMPUSHADY_OK);
+        assert_eq!(take(from_bytes), from_handle);
+        // MSL is not reflected, and NULL outputs are refused.
+        let mut none = ptr::null_mut();
+        assert_eq!(unsafe { compushady_shader_reflection_blob(code, len, 3, ptr::null(), &mut none) }, COMPUSHADY_ERROR_UNSUPPORTED);
+        assert!(none.is_null());
+        assert_eq!(unsafe { compushady_shader_reflection(shader, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        unsafe { compushady_shader_free(shader) };
+    }
 
     #[test]
     fn shader_errors_carry_diagnostics() {

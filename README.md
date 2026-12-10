@@ -806,6 +806,54 @@ SPIRV-Cross, which can't express 64-bit atomics. Also:
 See the [Rust crate's documentation](https://github.com/rdeioris/compushady/blob/main/crates/compushady/README.md#64-bit-atomics)
 for the details.
 
+### Shader reflection
+
+A compiled shader tells what it declares, so you don't have to repeat it by hand:
+
+```py
+shader = hlsl.compile("""
+struct Push { float4 tint; uint frame; };
+[[vk::push_constant]] ConstantBuffer<Push> push;
+Texture2D<float4> source : register(t0);
+RWTexture2D<float4> target : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) { target[id.xy] = source[id.xy] * push.tint + push.frame; }
+""")
+shader.stage              # "compute"
+shader.entry_point        # "main"
+shader.thread_group_size  # (8, 8, 1)
+shader.bindings           # (ShaderBinding(kind='srv', slot=0, name='source', count=1),
+                          #  ShaderBinding(kind='uav', slot=0, name='target', count=1))
+shader.push_size          # 20
+shader.push_members       # (PushMember(name='tint', offset=0, size=16, type='float4', ...),
+                          #  PushMember(name='frame', offset=16, size=4, type='uint', ...))
+
+compute = Compute(shader, srv=[source], uav=[target], push_size=shader.push_size)
+compute.dispatch(32, 32, 1, shader.pack_push(tint=(1, 0.5, 0.5, 1), frame=7))
+```
+
+* `bindings` lists the resources the entry point reads: `kind` is `"cbv"`, `"srv"`, `"uav"` or
+  `"sampler"`, and `count` is the length of a resource array (0 for an unbounded one).
+* `pack_push(name=value, ...)` returns `push_size` bytes with each value at its member's
+  offset, and zeros elsewhere. A value is a number, a sequence with one number per component
+  (nested or flat, numpy arrays too), or bytes. Structs and arrays of matrices only take
+  bytes. Matrices are filled in the order the shader stores them: column by column for HLSL
+  (unless compiled with `row_major`) and for WGSL. Types are named as in HLSL (`float4x4`,
+  `uint3`, `float4[2]`) whatever the source language.
+* A pipeline given fewer resources than its shader reads is refused with a `ValueError` that
+  names them, for example `no resource for u0 ('target'): the shader reads it but none is bound`.
+
+What can be reflected:
+
+| Shader | Reflection |
+| --- | --- |
+| Compiled by `compushady.shaders` from HLSL, WGSL or GLSL | Everything, the same on every backend |
+| SPIR-V bytes | Everything; resources without debug names are called by their slot (`u0`) |
+| DXIL bytes | Stage, thread group size and bindings at their registers. No push constants: DXIL keeps them as one more `cbv`, and nothing says which. Libraries are not reflected. Needs DXC. |
+| MSL, GLSL or WGSL text passed as a blob | Not reflected (`NotImplementedError`) |
+
+`compushady._native.shader_info(shader_or_bytes)` returns the same data as one tuple.
+
 ### compushady.Heap
 
 By default resources (Buffers, Textures) allocate their memory automatically, based on the heap

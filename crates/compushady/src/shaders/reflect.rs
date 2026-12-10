@@ -360,6 +360,12 @@ pub(crate) fn reflect_spirv_slots(code: &[u8]) -> Result<Reflection> {
     reflect_spirv_inner(code, false, true)
 }
 
+/// The bindings of set 0 the module's functions use, named or not (an unnamed one is called by
+/// its slot): what a pipeline binding by slot must be given.
+pub(crate) fn reflect_spirv_slots_used(code: &[u8]) -> Result<Reflection> {
+    reflect_spirv_inner(code, true, true)
+}
+
 fn reflect_spirv_with(code: &[u8], used_only: bool) -> Result<Reflection> {
     reflect_spirv_inner(code, used_only, false)
 }

@@ -1678,7 +1678,7 @@ impl BindingLists<'_> {
         for (i, stage) in stages.iter().enumerate() {
             // By slot a stage without a reflection (MSL or DXIL blobs) is not known: the
             // backend reports what it finds. By name, the reflection was made already.
-            let reflection = match stage.reflection() {
+            let reflection = match if named { stage.reflection() } else { stage.used_slots() } {
                 Ok(r) => r,
                 Err(_) if !named => continue,
                 Err(e) => return Err(e),

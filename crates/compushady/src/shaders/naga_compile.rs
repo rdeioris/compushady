@@ -101,7 +101,7 @@ pub fn reflect_entry(module: &Module, entry_point: &str) -> crate::shaders::Refl
 }
 
 /// Any entry point (compute, vertex or fragment) by name; `main` also selects a module's only one.
-fn any_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::EntryPoint> {
+pub(crate) fn any_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m naga::EntryPoint> {
     module
         .entry_points
         .iter()

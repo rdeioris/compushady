@@ -1188,6 +1188,53 @@ compiles it for the device:
 `shaders::compile_hlsl`, `compile_wgsl` and `compile_glsl` compile ahead of time, and the
 `reflect_*` functions list a shader's bindings.
 
+### Reflection
+
+`Shader::shader_reflection()` returns a `ShaderReflection`: the stage, the entry point, the
+thread-group size, the resources the entry point reads (class, slot, name and array count) and
+the push constants with their members (name, offset, size, type and layout).
+
+```rust,no_run
+use compushady::*;
+
+# let device = Device::best(BackendKind::platform_default())?;
+# let (source, target): (Texture, Texture) = todo!();
+let shader = shaders::wgsl(
+    "struct Push { tint: vec4<f32>, frame: u32 }
+     var<immediate> push: Push;
+     @group(0) @binding(0) var source: texture_2d<f32>;
+     @group(0) @binding(1) var target: texture_storage_2d<rgba8unorm, write>;
+     @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+         textureStore(target, id.xy, textureLoad(source, id.xy, 0) * push.tint + f32(push.frame));
+     }",
+    "main",
+);
+let reflection = shader.shader_reflection()?;
+assert_eq!(reflection.stage, shaders::ShaderStage::Compute);
+assert_eq!(reflection.thread_group_size, Some([8, 8, 1]));
+for r in &reflection.resources {
+    println!("{:?} {} '{}' x{}", r.class, r.slot, r.name, r.count);
+}
+let push = reflection.push_constants.as_ref().unwrap();
+let tint: Vec<u8> = [1.0f32, 0.5, 0.5, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+let bytes = push.pack(&[("tint", &tint), ("frame", &7u32.to_le_bytes())])?;
+let compute = device.create_compute(&shader, ComputeDesc { srv: &[&source], uav: &[&target], push_size: push.size, ..Default::default() })?;
+compute.dispatch(32, 32, 1, &bytes)?;
+# Ok::<(), compushady::Error>(())
+```
+
+* A `Shader` made from HLSL, WGSL or GLSL source reflects the same on every backend, at
+  compushady's slots. HLSL is reflected from its SPIR-V compile.
+* `ShaderBlob::shader_reflection()` reads SPIR-V and DXIL blobs. SPIR-V gives everything, and
+  resources without debug names are called by their slot (`u0`). DXIL (through DXC) gives the
+  stage, the thread-group size and the resources at their registers, but no push constants:
+  DXIL keeps them as one more constant buffer, and nothing says which. DXIL libraries, and
+  MSL, GLSL, WGSL and DXBC blobs, are `Error::Unsupported`.
+* Types are named as in HLSL (`float4x4`, `uint3`, `float4[2]`) whatever the source language.
+  `MemberLayout` tells how a member lies in memory.
+* A pipeline given fewer resources than its shaders read is refused with an `Error::Value`
+  that names them, also for SPIR-V blobs without names and for DXIL blobs.
+
 ### Compile options and diagnostics
 
 `shaders::hlsl_with` (and `compile_hlsl_with`, `reflect_hlsl_with`) take a `CompileOptions`: defines,

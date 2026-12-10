@@ -4,6 +4,7 @@ fn main() {
     let blob = compushady::shaders::compile_hlsl(src, "main", "cs_6_0", compushady::ShaderBinaryType::Spirv).expect("compile");
     let words: Vec<String> = blob.code.chunks(4).take(2).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap()))).collect();
     println!("spirv bytes={} header={:?}", blob.code.len(), words);
+    println!("{:#?}", blob.shader_reflection().expect("reflect"));
     match compushady::shaders::compile_hlsl("this is not hlsl", "main", "cs_6_0", compushady::ShaderBinaryType::Spirv) {
         Ok(_) => println!("ERROR: invalid source compiled"),
         Err(e) => println!("error reporting ok: {}", e.to_string().lines().next().unwrap_or("")),

@@ -665,6 +665,11 @@ struct InputBindDesc {
 /// The resources a DXIL shader (not a library) reads, with their registers, from DXC's
 /// reflection of its container (IDxcUtils::CreateReflection).
 pub(crate) fn dxil_resources(code: &[u8]) -> Result<Vec<DxilResource>> {
+    dxil_reflection(code).map(|(resources, _)| resources)
+}
+
+/// [`dxil_resources`] with the thread-group size (zeros for stages without one).
+pub(crate) fn dxil_reflection(code: &[u8]) -> Result<(Vec<DxilResource>, [u32; 3])> {
     let dxc = load()?;
     unsafe {
         let mut utils = std::ptr::null_mut();
@@ -703,7 +708,13 @@ pub(crate) fn dxil_resources(code: &[u8]) -> Result<Vec<DxilResource>> {
             let name = if desc.name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(desc.name).to_string_lossy().into_owned() };
             out.push(DxilResource { name, class, register: desc.bind_point, count: desc.bind_count, space: desc.space });
         }
-        Ok(out)
+        // ID3D12ShaderReflection::GetThreadGroupSize
+        type GetThreadGroupSize = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> u32;
+        let threads: GetThreadGroupSize = reflection.method(iunknown_slots() + 17);
+        let mut size = [0u32; 3];
+        let [x, y, z] = &mut size;
+        threads(reflection.0, x, y, z);
+        Ok((out, size))
     }
 }
 

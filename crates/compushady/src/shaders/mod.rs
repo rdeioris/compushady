@@ -29,6 +29,10 @@ pub mod dxc;
 #[cfg(feature = "naga")]
 pub mod naga_compile;
 mod reflect;
+mod info;
+pub use info::{MemberLayout, PushConstantMember, PushConstants, ScalarKind, ShaderReflection, ShaderResource, ShaderStage};
+#[cfg(feature = "dxc")]
+pub(crate) use info::unbound_registers;
 mod diagnostics;
 pub use diagnostics::{Diagnostic, Severity};
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
@@ -78,6 +82,8 @@ pub struct Shader {
     reflection: Arc<Mutex<Option<Arc<Reflection>>>>,
     /// Every resource declared, used or not (names given for unused ones are ignored).
     declared: Arc<Mutex<Option<Arc<Reflection>>>>,
+    /// What the shader declares (`shader_reflection`).
+    info: Arc<Mutex<Option<Arc<ShaderReflection>>>>,
     /// The resources the SPIR-V its MSL was made from declares: what the MSL numbers.
     msl_numbered: Arc<Mutex<Option<Arc<Vec<MslSlot>>>>>,
     /// Compiles done for this shader (tests check each target compiles once).
@@ -98,7 +104,7 @@ impl std::fmt::Debug for Shader {
 
 impl Shader {
     fn new(source: Source) -> Self {
-        Self { source: Arc::new(source), cache: Arc::default(), reflection: Arc::default(), declared: Arc::default(), msl_numbered: Arc::default(), compiles: Arc::default() }
+        Self { source: Arc::new(source), cache: Arc::default(), reflection: Arc::default(), declared: Arc::default(), info: Arc::default(), msl_numbered: Arc::default(), compiles: Arc::default() }
     }
 
     /// How many times this shader was compiled (once per binary type it was needed for).
@@ -155,6 +161,39 @@ impl Shader {
             Source::Blob(b) => b.reflect()?,
         });
         *self.declared.lock().unwrap() = Some(r.clone());
+        Ok(r)
+    }
+
+    /// What the shader declares (computed once): stage, entry point, thread-group size, the
+    /// resources its entry point reads at compushady's slots, and its push constants with
+    /// their members. The same on every backend: HLSL is reflected from its SPIR-V compile
+    /// (from its DXIL, without push constants, when it only compiles to DXIL), WGSL and GLSL
+    /// from naga, a precompiled blob with [`ShaderBlob::shader_reflection`].
+    pub fn shader_reflection(&self) -> Result<Arc<ShaderReflection>> {
+        if let Some(r) = self.info.lock().unwrap().clone() {
+            return Ok(r);
+        }
+        let r = Arc::new(match &*self.source {
+            Source::Hlsl { source, entry_point, profile, options } => {
+                let entry = (!profile.starts_with("lib_")).then_some(entry_point.as_str());
+                match self.compile(ShaderBinaryType::Spirv) {
+                    Ok(blob) => info::reflect_spirv_info(&blob.code, entry)?,
+                    // The SPIR-V is refused for what it would run, not for what it declares.
+                    #[cfg(feature = "dxc")]
+                    Err(Error::Unsupported(m)) if m.starts_with(BYTE_ADDRESS_REFUSAL) => {
+                        info::reflect_spirv_info(&dxc::compile_with_options(source, entry_point, profile, dxc::DxcOutput::Spirv, &[], options)?, entry)?
+                    }
+                    Err(e) => {
+                        let _ = (source, options);
+                        self.compile(ShaderBinaryType::Dxil).and_then(|blob| blob.shader_reflection()).map_err(|_| e)?
+                    }
+                }
+            }
+            Source::Wgsl { source, entry_point } => reflect_naga_source(source, entry_point, false)?,
+            Source::Glsl { source, entry_point } => reflect_naga_source(source, entry_point, true)?,
+            Source::Blob(b) => b.shader_reflection()?,
+        });
+        *self.info.lock().unwrap() = Some(r.clone());
         Ok(r)
     }
 
@@ -215,6 +254,12 @@ pub trait ShaderSource {
     fn declared_slots(&self) -> Result<Arc<Reflection>> {
         self.declared_reflection()
     }
+    /// The slots the entry point uses, named or not (naga's SPIR-V has no names): what a
+    /// pipeline binding by slot is checked against.
+    #[doc(hidden)]
+    fn used_slots(&self) -> Result<Arc<Reflection>> {
+        self.reflection()
+    }
     /// The DXIL has each resource at the register of its slot (WGSL/GLSL through naga): D3D12
     /// may leave holes in its tables.
     #[doc(hidden)]
@@ -272,6 +317,12 @@ impl ShaderSource for ShaderBlob {
         match self.binary_type {
             ShaderBinaryType::Spirv => reflect::reflect_spirv_slots(&self.code).map(Arc::new),
             _ => self.declared_reflection(),
+        }
+    }
+    fn used_slots(&self) -> Result<Arc<Reflection>> {
+        match self.binary_type {
+            ShaderBinaryType::Spirv => reflect::reflect_spirv_slots_used(&self.code).map(Arc::new),
+            _ => self.reflection(),
         }
     }
 }
@@ -638,6 +689,21 @@ fn reflect_entry(source: &str, entry_point: &str, glsl: bool) -> Result<Reflecti
         let mut module = if glsl { naga_compile::parse_glsl(source)? } else { naga_compile::parse_wgsl(source)? };
         naga_compile::remap_to_compushady(&mut module);
         Ok(naga_compile::reflect_entry(&module, entry_point))
+    }
+    #[cfg(not(feature = "naga"))]
+    {
+        let _ = (source, entry_point);
+        Err(Error::Unsupported(format!("{} reflection (naga feature)", if glsl { "GLSL" } else { "WGSL" })))
+    }
+}
+
+/// What `entry_point` of WGSL (or, `glsl`, GLSL) source declares.
+fn reflect_naga_source(source: &str, entry_point: &str, glsl: bool) -> Result<ShaderReflection> {
+    #[cfg(feature = "naga")]
+    {
+        let mut module = if glsl { naga_compile::parse_glsl(source)? } else { naga_compile::parse_wgsl(source)? };
+        naga_compile::remap_to_compushady(&mut module);
+        info::reflect_naga_info(&module, entry_point)
     }
     #[cfg(not(feature = "naga"))]
     {

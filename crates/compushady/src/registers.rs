@@ -23,6 +23,8 @@ use crate::{Result, ShaderBlob};
 pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderBlob>], bound: [&[bool]; 4], push_size: u32) -> Result<Registers> {
     // naga writes every resource at the register of its slot: holes stay holes.
     if stages.iter().all(|s| s.registers_are_slots()) {
+        #[cfg(feature = "dxc")]
+        check_bound(blobs, bound, push_size)?;
         return Ok(Registers::SlotIsRegister);
     }
     #[cfg(feature = "dxc")]
@@ -41,6 +43,7 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
             let Ok(resources) = crate::shaders::dxc::dxil_resources(&blob.code) else { return Ok(Registers::Unknown("DXC cannot reflect the DXIL")) };
             let resources: Vec<_> = resources.into_iter().filter(|r| r.space == 0).collect();
             if resources.iter().any(|r| r.count != 1) {
+                check_bound(blobs, bound, push_size)?;
                 return Ok(Registers::Unknown("the shader has resource arrays"));
             }
             reflected.push(resources);
@@ -68,7 +71,11 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
         // Slots read and not bound, each once with the stages reading it.
         let mut unbound: Vec<(crate::shaders::ShaderBinding, Vec<usize>)> = Vec::new();
         for (stage, (source, resources)) in stages.iter().zip(&reflected).enumerate() {
-            let Some(Ok(spirv)) = source.hlsl_spirv() else { return Ok(Registers::Unknown("the shader is not HLSL source compiling to SPIR-V too")) };
+            let Some(Ok(spirv)) = source.hlsl_spirv() else {
+                // Slot n is bound at register n, whatever the stages read.
+                check_bound(blobs, bound, push_size)?;
+                return Ok(Registers::Unknown("the shader is not HLSL source compiling to SPIR-V too"));
+            };
             // Declared bindings too: DXIL may keep a resource SPIR-V only declares (unoptimized).
             let reflection = crate::shaders::reflect_spirv(&spirv.code)?;
             let push = crate::shaders::spirv_push_constant(&spirv.code);
@@ -101,6 +108,23 @@ pub(crate) fn stage_registers(stages: &[&dyn ShaderSource], blobs: &[Arc<ShaderB
     }
     #[cfg(not(feature = "dxc"))]
     Ok(Registers::Unknown("compushady was built without DXC"))
+}
+
+/// Pipelines binding slot `n` at register `n`: every register a DXIL stage reads must have
+/// its slot bound, or the pipeline is refused naming each one. Stages DXC cannot reflect are
+/// not checked.
+#[cfg(feature = "dxc")]
+fn check_bound(blobs: &[Arc<ShaderBlob>], bound: [&[bool]; 4], push_size: u32) -> Result<()> {
+    let mut stages = Vec::new();
+    for blob in blobs {
+        let resources = match blob.binary_type {
+            crate::ShaderBinaryType::Dxil => crate::shaders::dxc::dxil_resources(&blob.code).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        stages.push(resources.into_iter().filter(|r| r.space == 0).map(|r| (r.name, r.class, r.register)).collect::<Vec<_>>());
+    }
+    let items = crate::shaders::unbound_registers(&stages, bound, push_size);
+    if items.is_empty() { Ok(()) } else { Err(crate::shaders::unbound_error(&items)) }
 }
 
 /// Where the stages of a D3D12 pipeline read their slots.
