@@ -1247,6 +1247,9 @@ impl DeviceImpl for D3d12Device {
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::D3d12Resource::adopt_texture(self.logical()?, native, desc)?))
     }
+    unsafe fn adopt_accel(&self, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { raytracing::D3d12AccelerationStructure::adopt(self.logical()?, native, tlas)? }))
+    }
     unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::D3d12Resource::import_buffer(self.logical()?, shared, desc)?))
     }

@@ -272,7 +272,11 @@ pub struct VulkanAccelerationStructure {
     logical: Arc<Logical>,
     pub(crate) handle: vk::AccelerationStructureKHR,
     pub(crate) address: u64,
-    _storage: RawBuffer,
+    /// The buffer the structure lives in; `None` for one adopted from another copy of the
+    /// crate, whose handle and storage that copy owns.
+    _storage: Option<RawBuffer>,
+    /// The storage buffer's handle (also of an adopted structure): what `export_native` gives.
+    storage_buffer: vk::Buffer,
     info: ResourceInfo,
     tlas: Option<Arc<Mutex<TlasState>>>,
     /// Scratch bytes of a build and of an update.
@@ -465,6 +469,37 @@ impl VulkanAccelerationStructure {
         Ok((handle, address, storage))
     }
 
+    /// A BLAS (`tlas: None`) or a TLAS of room for `tlas` instances exported by another copy of
+    /// the crate (`export_native`: the `VkAccelerationStructureKHR`, then its storage
+    /// `VkBuffer`). Only traced and referenced from TLASes here: the core refuses its builds.
+    ///
+    /// # Safety
+    /// `native` names a live structure of this `VkDevice`, outliving the result.
+    pub unsafe fn adopt(logical: Arc<Logical>, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Self> {
+        use vk::Handle;
+        let accel = logical.accel.as_ref().ok_or_else(|| Error::Unsupported("ray tracing on this vulkan device".into()))?;
+        let handle = vk::AccelerationStructureKHR::from_raw(native.handles[0]);
+        let storage_buffer = vk::Buffer::from_raw(native.handles[1]);
+        if handle == vk::AccelerationStructureKHR::null() || storage_buffer == vk::Buffer::null() {
+            return Err(Error::Value("the native acceleration structure has a null VkAccelerationStructureKHR or VkBuffer".into()));
+        }
+        let address = unsafe { accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle)) };
+        let size = unsafe { logical.device.get_buffer_memory_requirements(storage_buffer) }.size;
+        Ok(Self {
+            logical,
+            handle,
+            address,
+            _storage: None,
+            storage_buffer,
+            info: info(size),
+            tlas: tlas.map(|max| Arc::new(Mutex::new(TlasState { max, blases: Arc::new(()) }))),
+            scratch: [0, 0],
+            descs: Vec::new(),
+            flags: AccelFlags::default(),
+            micromaps: Vec::new(),
+        })
+    }
+
     /// A BLAS sized for `desc`, not built yet: a command list builds it (`prepare_build_blas`).
     pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
         Self::new_blas_linked(logical, desc, Vec::new())
@@ -515,7 +550,8 @@ impl VulkanAccelerationStructure {
             logical,
             handle,
             address,
-            _storage: storage,
+            storage_buffer: storage.buffer,
+            _storage: Some(storage),
             info: info(sizes.acceleration_structure_size),
             tlas: None,
             scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
@@ -567,7 +603,8 @@ impl VulkanAccelerationStructure {
             logical,
             handle,
             address,
-            _storage: storage,
+            storage_buffer: storage.buffer,
+            _storage: Some(storage),
             info: info(sizes.acceleration_structure_size),
             tlas: Some(Arc::new(Mutex::new(TlasState { max, blases: Arc::new(()) }))),
             scratch: [sizes.build_scratch_size, sizes.update_scratch_size],
@@ -769,12 +806,20 @@ impl ResourceImpl for VulkanAccelerationStructure {
     }
     fn set_label(&self, label: &str) {
         self.logical.name(self.handle, label);
-        self.logical.name(self._storage.buffer, label);
+        self.logical.name(self.storage_buffer, label);
+    }
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        use vk::Handle;
+        Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [self.handle.as_raw(), self.storage_buffer.as_raw()], offset: 0, state: crate::NATIVE_STATE_COMMON })
     }
 }
 
 impl Drop for VulkanAccelerationStructure {
     fn drop(&mut self) {
+        if self._storage.is_none() {
+            // Adopted: the exporting copy owns the structure.
+            return;
+        }
         // Work on any queue may still use it (spec 2026-12-02-async-queues §4.4).
         self.logical.wait_idle_all();
         if let Some(accel) = &self.logical.accel {

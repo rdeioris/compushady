@@ -2175,6 +2175,7 @@ impl CommandList {
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
+        blas.state.check_not_adopted("BLAS")?;
         let inputs: Vec<_> = geometry.iter().map(|g| g.input_shape()).collect();
         let built = Built::Blas(crate::accel::check_inputs(blas.descs(), &inputs)?);
         if self.device.backend() == BackendKind::Metal {
@@ -2290,6 +2291,7 @@ impl CommandList {
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
+        tlas.state.check_not_adopted("TLAS")?;
         for i in instances {
             self.check_device(&i.blas.device)?;
         }
@@ -2344,6 +2346,7 @@ impl CommandList {
         if !self.device.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
+        tlas.state.check_not_adopted("TLAS")?;
         if instances.max > tlas.max_instances() {
             return Err(Error::Value(format!("TLAS instances with room for {}, {} holds at most {}", instances.max, tlas.name(), tlas.max_instances())));
         }

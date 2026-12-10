@@ -117,6 +117,27 @@ Both copies submit to the same queues and use the same memory. There are three r
 - **Lifetime:** adopted Python objects hold an optional `owner` reference, which the host
   supplies, so the exporter outlives them.
 
+## Acceleration structures
+
+Added 2026-12-10, so a host's scene can be traced, and its BLASes reused, by user shaders on the
+adopted device. Vulkan and D3D12; Metal and wgpu return Unsupported.
+
+- **Rust:** `Blas::export_native()`, `Tlas::export_native()`, `Device::adopt_blas(native)` and
+  `Device::adopt_tlas(native, max_instances)`. Handles: Vulkan the `VkAccelerationStructureKHR`
+  and its storage `VkBuffer`; D3D12 the `ID3D12Resource` (AddRef'd by the adopter).
+- **Built by the exporter only:** an adopted BLAS counts as built, so it can go in the adopter's
+  own TLASes; an adopted TLAS is traced. Building or updating either on the adopter is a Value
+  error.
+- **Sync:** acceleration structures have no resting state; the shared queue's order is enough
+  (every submission ends with a full barrier). Work the adopter submits after the exporter's
+  build or refit sees it.
+- **Lifetime:** the exporter keeps the structure (and a TLAS's BLASes) alive; a BLAS must keep
+  its geometry while an adopter's TLAS references it.
+- **C API:** `compushady_blas_export_native`, `compushady_tlas_export_native`,
+  `compushady_device_adopt_blas`, `compushady_device_adopt_tlas`. **Python:**
+  `BLAS.adopt(device, native, owner=None)`, `TLAS.adopt(device, native, max_instances,
+  owner=None)` and their `export_native()`.
+
 ## Video encoding from Python
 
 The crate's `VideoEncoder` (H.264 through Vulkan Video) has no C API or Python binding yet. A

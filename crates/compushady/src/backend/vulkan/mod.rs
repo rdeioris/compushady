@@ -2772,6 +2772,9 @@ impl DeviceImpl for VulkanDevice {
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { VulkanResource::adopt_texture(self.logical()?, native, desc)? }))
     }
+    unsafe fn adopt_accel(&self, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { raytracing::VulkanAccelerationStructure::adopt(self.logical()?, native, tlas)? }))
+    }
     unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::build_buffer(self.logical()?, desc, None, Some(shared))?))
     }

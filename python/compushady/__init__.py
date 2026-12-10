@@ -1787,6 +1787,22 @@ class BLAS(_Labelled):
         lst.build_blas(self, geometry, mode)
         lst.submit().wait()
 
+    @classmethod
+    def adopt(cls, device, native, owner=None):
+        """A built BLAS another copy of compushady sharing ``device`` exported (``native``: the
+        40 bytes of ``export_native``; see ``Device.adopt``). Put it in this copy's TLASes; it
+        is never built here. ``owner`` stays referenced: it must keep the BLAS alive. Vulkan
+        and D3D12."""
+        self = cls.__new__(cls)
+        self.device = device
+        self.handle = device.adopt_blas(native, owner)
+        return self
+
+    def export_native(self):
+        """This BLAS as the 40 bytes of a NativeResource, for ``BLAS.adopt`` in another copy of
+        compushady sharing its device. Vulkan and D3D12."""
+        return self.handle.export_native()
+
 
 class TLASInstance:
     """A BLAS placed in a TLAS: ``transform`` is a row-major 3x4 matrix (12 floats),
@@ -1840,6 +1856,24 @@ class TLAS(Resource):
         lst.build_tlas(self, instances, UPDATE)
         lst.submit().wait()
         self._blases = [i.blas for i in instances]
+
+    @classmethod
+    def adopt(cls, device, native, max_instances, owner=None):
+        """A TLAS of room for ``max_instances`` another copy of compushady sharing ``device``
+        exported (``native``: the 40 bytes of ``export_native``; see ``Device.adopt``). Bind it
+        as an SRV and trace it; it is never built here. Work submitted on the shared queue sees
+        the exporter's builds submitted before it. ``owner`` stays referenced: it must keep the
+        TLAS and its BLASes alive. Vulkan and D3D12."""
+        self = cls.__new__(cls)
+        self.device = device
+        self.tlas = device.adopt_tlas(native, max_instances, owner)
+        self.handle = self.tlas.resource()
+        return self
+
+    def export_native(self):
+        """This TLAS as the 40 bytes of a NativeResource, for ``TLAS.adopt`` in another copy of
+        compushady sharing its device. Vulkan and D3D12."""
+        return self.tlas.export_native()
 
 
 class TlasInstances:

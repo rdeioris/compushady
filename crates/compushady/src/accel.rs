@@ -6,7 +6,7 @@ use crate::backend::{self, FenceImpl, ResourceImpl, TlasInstancesImpl};
 use crate::command_list::Keep;
 use crate::tracker::{Access, DeviceState, ExtraUse, KeyMap, KeySet, ResourceKey, Stages, State, Sub, TlasBlases};
 use crate::types::{BufferDesc, HeapType};
-use crate::{Buffer, Device, Error, IndexFormat, Resource, Result, TrackGuard};
+use crate::{Buffer, Device, Error, IndexFormat, NativeResource, Resource, Result, TrackGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BuildPreference {
@@ -190,11 +190,27 @@ pub(crate) struct AccelState {
     pub(crate) flags: AccelFlags,
     /// Set at submit, under the device state lock (which orders submissions).
     pub(crate) submitted: Mutex<Option<Built>>,
+    /// Adopted from another copy of the crate ([`Device::adopt_blas`], [`Device::adopt_tlas`]):
+    /// that copy builds it, so builds and updates here are refused.
+    pub(crate) adopted: bool,
 }
 
 impl AccelState {
     pub(crate) fn new(kind: AccelKind, flags: AccelFlags) -> Self {
-        Self { kind, flags, submitted: Mutex::new(None) }
+        Self { kind, flags, submitted: Mutex::new(None), adopted: false }
+    }
+
+    /// The state of a structure adopted already built (by its exporter).
+    fn adopted(kind: AccelKind, built: Built) -> Self {
+        Self { kind, flags: AccelFlags::default(), submitted: Mutex::new(Some(built)), adopted: true }
+    }
+
+    /// Refuse a build or update of an adopted structure (`what`: "BLAS" or "TLAS").
+    pub(crate) fn check_not_adopted(&self, what: &str) -> Result<()> {
+        if self.adopted {
+            return Err(Error::Value(format!("an adopted {what} is built by the copy of compushady that exported it, not here")));
+        }
+        Ok(())
     }
 
     pub(crate) fn key(self: &Arc<Self>) -> usize {
@@ -866,6 +882,14 @@ impl Blas {
         self.inner.scratch_size(mode)
     }
 
+    /// This BLAS for another copy of compushady sharing its device ([`Device::adopt_blas`]),
+    /// which can put it in its own TLASes. Vulkan and D3D12; `Unsupported` elsewhere. The
+    /// adopter must not use it once this BLAS is dropped or rebuilt with other geometry.
+    pub fn export_native(&self) -> Result<NativeResource> {
+        self.device.alive()?;
+        self.inner.export_native()
+    }
+
     pub(crate) fn descs(&self) -> &[GeometryDesc] {
         match &self.state.kind {
             AccelKind::Blas(d) => d,
@@ -917,6 +941,15 @@ impl Tlas {
     /// The TLAS as a resource, to put in a pipeline's SRVs.
     pub fn resource(&self) -> &Resource {
         &self.resource
+    }
+
+    /// This TLAS for another copy of compushady sharing its device ([`Device::adopt_tlas`]),
+    /// which can trace it. Vulkan and D3D12; `Unsupported` elsewhere. The adopter sees every
+    /// later build and update of it in submission order; it must not use it once this TLAS is
+    /// dropped.
+    pub fn export_native(&self) -> Result<NativeResource> {
+        self.resource.device.alive()?;
+        self.resource.inner.export_native()
     }
 
     /// Scratch bytes of one build or update (tests).
@@ -1216,6 +1249,45 @@ impl Device {
         }
         let inner = self.observe(self.inner.create_blas(desc))?;
         Ok(Blas::new(self, inner, desc, Arc::new([])))
+    }
+
+    /// A BLAS exported by the other copy sharing this device ([`Blas::export_native`]), built
+    /// there: put it in TLASes of this copy. Building or updating it here is refused.
+    ///
+    /// # Safety
+    /// `native` comes from [`Blas::export_native`] of a BLAS of this device, built, and alive
+    /// (with that geometry) as long as the result and every TLAS built from it.
+    pub unsafe fn adopt_blas(&self, native: &NativeResource) -> Result<Blas> {
+        self.alive()?;
+        crate::check_native_resource(native)?;
+        if !self.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
+        let inner = self.observe(unsafe { self.inner.adopt_accel(native, None) })?;
+        let tracked = self.track(&inner);
+        let state = Arc::new(AccelState::adopted(AccelKind::Blas(Vec::new()), Built::Blas(Vec::new())));
+        Ok(Blas { inner, device: self.clone(), state, micromaps: Arc::new([]), _tracked: tracked })
+    }
+
+    /// A TLAS of room for `max_instances` exported by the other copy sharing this device
+    /// ([`Tlas::export_native`]), built there: trace it (bind [`Tlas::resource`]). Building or
+    /// updating it here is refused. Work submitted on the shared queue after the exporter's
+    /// builds sees them.
+    ///
+    /// # Safety
+    /// `native` comes from [`Tlas::export_native`] of a TLAS of this device, alive (with the
+    /// BLASes it references) as long as the result.
+    pub unsafe fn adopt_tlas(&self, native: &NativeResource, max_instances: u32) -> Result<Tlas> {
+        self.alive()?;
+        crate::check_native_resource(native)?;
+        if !self.capabilities().raytracing {
+            return Err(Error::Unsupported("ray tracing on this device".into()));
+        }
+        let inner = self.observe(unsafe { self.inner.adopt_accel(native, Some(max_instances)) })?;
+        Ok(Tlas {
+            resource: self.new_resource(inner, None),
+            state: Arc::new(AccelState::adopted(AccelKind::Tlas { max_instances }, Built::Tlas(Vec::new()))),
+        })
     }
 
     /// An unbuilt TLAS for up to `desc.max_instances` instances.

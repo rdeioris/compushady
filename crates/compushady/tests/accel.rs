@@ -733,3 +733,46 @@ fn ray_queries_in_a_rasterizer() {
         clean(&device);
     }
 }
+
+/// Native adoption (spec 2026-12-08-native-adopt): a TLAS and a BLAS built by one copy are
+/// traced, and put in TLASes of its own, by a device adopted from it; builds of them are refused.
+#[test]
+fn adopted_blas_and_tlas() {
+    let tri = [[0.0f32, 0.5, 0.0], [1.0, 0.5, 0.0], [0.0, 0.5, 1.0]];
+    for exporter in rt_devices() {
+        let vertices = gpu_buffer(&exporter, &bytes(&tri.concat()), 0);
+        let desc = GeometryDesc::Triangles { vertex_format: VertexFormat::F32x3, max_vertices: 3, index_format: None, max_indices: 0, flags: GeometryFlags::default() };
+        let geometry = BlasGeometry::Triangles { vertices: &vertices, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+        let (exported_blas, exported_tlas) = scene(&exporter, desc, geometry, InstanceFlags::default());
+        let natives = exporter.export_native().and_then(|d| Ok((d, exported_blas.export_native()?, exported_tlas.export_native()?)));
+        let (device_native, blas_native, tlas_native) = match natives {
+            Ok(n) => n,
+            Err(Error::Unsupported(m)) => {
+                eprintln!("skipped {}: {m}", exporter.backend().name());
+                continue;
+            }
+            Err(e) => panic!("{:?}: {e}", exporter.backend()),
+        };
+        let adopter = unsafe { Device::adopt_native(&device_native) }.unwrap();
+        let tlas = unsafe { adopter.adopt_tlas(&tlas_native, 1) }.unwrap();
+        let blas = unsafe { adopter.adopt_blas(&blas_native) }.unwrap();
+        // The exporter's TLAS, traced by the adopter: its instance id 5.
+        let r = trace(&adopter, &tlas, &[[0.25, 0.25], [0.75, 0.75]], "RAY_FLAG_NONE", false);
+        assert!((r[0][0] - 9.5).abs() < 1e-5 && r[0][2] == 5.0, "{:?}: {:?}", exporter.backend(), r[0]);
+        assert_eq!(r[1][0], -1.0, "{:?}: a miss", exporter.backend());
+        // A TLAS of the adopter's own from the adopted BLAS, moved up by 2 and with id 9.
+        let own = adopter.create_tlas(2).unwrap();
+        let up = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 2.0], [0.0, 0.0, 1.0, 0.0]];
+        own.build(&[TlasInstance::new(&blas, up, 9)]).unwrap();
+        let r = trace(&adopter, &own, &[[0.25, 0.25]], "RAY_FLAG_NONE", false)[0];
+        assert!((r[0] - 7.5).abs() < 1e-5 && r[2] == 9.0, "{:?}: {r:?}", exporter.backend());
+        // The adopter never builds them.
+        assert!(matches!(tlas.build(&[TlasInstance::new(&blas, TlasInstance::IDENTITY, 1)]), Err(Error::Value(_))));
+        let mine = gpu_buffer(&adopter, &bytes(&tri.concat()), 0);
+        let geometry = BlasGeometry::Triangles { vertices: &mine, vertex_offset: 0, vertex_stride: 12, vertex_count: 3, indices: None, index_offset: 0, index_count: 0 };
+        assert!(matches!(blas.build(&[geometry], BuildMode::Build), Err(Error::Value(_))));
+        drop((own, tlas, blas, mine));
+        clean(&adopter);
+        clean(&exporter);
+    }
+}

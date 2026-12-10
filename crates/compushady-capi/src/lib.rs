@@ -2152,6 +2152,52 @@ pub unsafe extern "C" fn compushady_blas_free(blas: *mut CompushadyBlas) {
     unsafe { free(blas) }
 }
 
+/// Writes `blas` as a NativeResource (40 bytes) for another copy of compushady sharing its
+/// device (`compushady_device_adopt_blas`). Vulkan and D3D12; UNSUPPORTED elsewhere.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_blas_export_native(blas: *const CompushadyBlas, native: *mut cs::NativeResource) -> i32 {
+    guard(|| {
+        let n = unsafe { obj(blas)? }.0.export_native().check()?;
+        *unsafe { native.as_mut() }.ok_or_else(|| value_error("NULL native resource".into()))? = n;
+        Ok(())
+    })
+}
+
+/// Writes `tlas` as a NativeResource (40 bytes) for another copy of compushady sharing its
+/// device (`compushady_device_adopt_tlas`). Vulkan and D3D12; UNSUPPORTED elsewhere.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_tlas_export_native(tlas: *const CompushadyTlas, native: *mut cs::NativeResource) -> i32 {
+    guard(|| {
+        let n = unsafe { obj(tlas)? }.0.export_native().check()?;
+        *unsafe { native.as_mut() }.ok_or_else(|| value_error("NULL native resource".into()))? = n;
+        Ok(())
+    })
+}
+
+/// A built BLAS exported by the other copy sharing `device`: for this copy's TLASes, never
+/// built here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_blas(device: *const CompushadyDevice, native: *const cs::NativeResource, blas: *mut *mut CompushadyBlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
+        let b = unsafe { d.0.adopt_blas(n) }.check()?;
+        unsafe { out(blas, CompushadyBlas(b)) }
+    })
+}
+
+/// A TLAS of room for `max_instances` exported by the other copy sharing `device`: to trace,
+/// never built here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_tlas(device: *const CompushadyDevice, native: *const cs::NativeResource, max_instances: u32, tlas: *mut *mut CompushadyTlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
+        let t = unsafe { d.0.adopt_tlas(n, max_instances) }.check()?;
+        unsafe { out(tlas, CompushadyTlas(t)) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_tlas(device: *const CompushadyDevice, max_instances: u32, tlas: *mut *mut CompushadyTlas) -> i32 {
     guard(|| {

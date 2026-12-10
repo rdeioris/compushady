@@ -382,6 +382,29 @@ impl D3d12AccelerationStructure {
         unsafe { self.result.GetGPUVirtualAddress() }
     }
 
+    /// A BLAS (`tlas: None`) or a TLAS of room for `tlas` instances exported by another copy of
+    /// the crate (`export_native`: its `ID3D12Resource`, referenced here). Only traced and
+    /// referenced from TLASes here: the core refuses its builds.
+    ///
+    /// # Safety
+    /// `native` names a live acceleration structure buffer of this `ID3D12Device`.
+    pub unsafe fn adopt(logical: Arc<Logical>, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Self> {
+        let raw = native.handles[0] as usize as *mut std::ffi::c_void;
+        let result = unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned().ok_or_else(|| Error::Value("the native acceleration structure has a null ID3D12Resource".into()))?;
+        let size = unsafe { result.GetDesc() }.Width;
+        Ok(Self {
+            logical,
+            result,
+            info: info(size),
+            tlas: tlas.map(|max| Arc::new(Mutex::new(TlasState { max, blases: Arc::new(()) }))),
+            scratch: [0, 0],
+            descs: Vec::new(),
+            flags: AccelFlags::default(),
+            micromaps: Vec::new(),
+            micromap: None,
+        })
+    }
+
     /// A BLAS sized for `desc`, not built yet: a command list builds it (`record_build_blas`).
     pub fn new_blas(logical: Arc<Logical>, desc: &BlasDesc<'_>) -> Result<Self> {
         Self::new_blas_linked(logical, desc, Vec::new())
@@ -737,6 +760,12 @@ impl ResourceImpl for D3d12AccelerationStructure {
     }
     fn set_label(&self, label: &str) {
         set_name(&self.result, label);
+    }
+    fn export_native(&self) -> Result<crate::NativeResource> {
+        if self.micromap.is_some() {
+            return Err(Error::Unsupported("exporting an opacity micromap".into()));
+        }
+        Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [self.result.as_raw() as usize as u64, 0], offset: 0, state: crate::NATIVE_STATE_COMMON })
     }
 }
 

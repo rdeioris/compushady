@@ -584,6 +584,10 @@ _sig("compushady_device_adopt_native", [ctypes.POINTER(_NativeDevice), _out])
 _sig("compushady_resource_export_native", [_vp, ctypes.POINTER(_NativeResource)])
 _sig("compushady_device_adopt_buffer", [_vp, ctypes.POINTER(_NativeResource), _u32, _u64, _u32, _u32, _out])
 _sig("compushady_device_adopt_texture", [_vp, ctypes.POINTER(_NativeResource), ctypes.POINTER(_TextureDesc), _out])
+_sig("compushady_device_adopt_blas", [_vp, ctypes.POINTER(_NativeResource), _out])
+_sig("compushady_device_adopt_tlas", [_vp, ctypes.POINTER(_NativeResource), _u32, _out])
+_sig("compushady_blas_export_native", [_vp, ctypes.POINTER(_NativeResource)])
+_sig("compushady_tlas_export_native", [_vp, ctypes.POINTER(_NativeResource)])
 _sig("compushady_device_has_shared_memory", [_vp], _u32)
 _sig("compushady_resource_export_shared", [_vp, ctypes.POINTER(_SharedMemory)])
 _sig("compushady_shared_memory_close", [ctypes.POINTER(_SharedMemory)])
@@ -1238,6 +1242,20 @@ class Device(_Handle):
         resource = Resource(handle)
         resource._owner = owner
         return resource
+
+    def adopt_blas(self, native, owner=None):
+        """A built Blas another copy of compushady exported (``Blas.export_native``): for this
+        copy's TLASes, never built here. `owner` stays referenced."""
+        blas = Blas(_create(_lib.compushady_device_adopt_blas, self, ctypes.byref(_struct_from(_NativeResource, native))))
+        blas._owner = owner
+        return blas
+
+    def adopt_tlas(self, native, max_instances, owner=None):
+        """A Tlas of room for `max_instances` another copy exported (``Tlas.export_native``): to
+        trace, never built here. `owner` stays referenced."""
+        tlas = Tlas(_create(_lib.compushady_device_adopt_tlas, self, ctypes.byref(_struct_from(_NativeResource, native)), max_instances))
+        tlas._owner = owner
+        return tlas
 
     def create_video_encoder(self, width, height, fps, bitrate, gop):
         """An H.264 encoder (NotImplementedError where the device has none: on Vulkan the
@@ -2117,6 +2135,13 @@ class Blas(_Labelled):
     _free = _lib.compushady_blas_free
     _label_kind = "blas"
 
+    def export_native(self):
+        """This BLAS as the 40 bytes of a NativeResource, for ``Device.adopt_blas`` in another
+        copy of compushady sharing its device."""
+        native = _NativeResource()
+        _check(_lib.compushady_blas_export_native(self, ctypes.byref(native)))
+        return ctypes.string_at(ctypes.addressof(native), ctypes.sizeof(native))
+
 
 def _instance_arrays(instances):
     """The C arrays of TLAS instances: (blases, transforms, ids, masks, hit_groups, flags, count)
@@ -2231,6 +2256,13 @@ class Tlas(_Handle):
         resource = Resource(_create(_lib.compushady_tlas_resource, self))
         resource._tlas = self
         return resource
+
+    def export_native(self):
+        """This TLAS as the 40 bytes of a NativeResource, for ``Device.adopt_tlas`` in another
+        copy of compushady sharing its device."""
+        native = _NativeResource()
+        _check(_lib.compushady_tlas_export_native(self, ctypes.byref(native)))
+        return ctypes.string_at(ctypes.addressof(native), ctypes.sizeof(native))
 
     def build(self, instances):
         """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group) tuples."""

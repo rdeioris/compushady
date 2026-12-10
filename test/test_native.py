@@ -3,7 +3,8 @@ import unittest
 
 import compushady
 import compushady.config
-from compushady import Buffer, Device, Texture2D, HEAP_DEFAULT, HEAP_UPLOAD, HEAP_READBACK
+from compushady import BLAS, TLAS, Buffer, Compute, Device, TLASInstance, Texture2D, HEAP_DEFAULT, HEAP_UPLOAD, HEAP_READBACK
+from compushady.shaders import hlsl
 from compushady.formats import R8G8B8A8_UNORM
 
 compushady.config.set_debug(True)
@@ -27,6 +28,35 @@ def _probe():
     except NotImplementedError as e:
         return "{0} cannot adopt devices: {1}".format(device.backend, e)
     return None
+
+
+# One ray straight down from (x, 10, z) of each origin: [t or -1, instance id].
+QUERY = """
+RaytracingAccelerationStructure scene : register(t0);
+RWStructuredBuffer<float2> result : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    float2 origins[2] = { float2(0.25, 0.25), float2(0.75, 0.75) };
+    RayDesc ray;
+    ray.Origin = float3(origins[id.x].x, 10, origins[id.x].y);
+    ray.Direction = float3(0, -1, 0);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    q.Proceed();
+    result[id.x] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? float2(q.CommittedRayT(), q.CommittedInstanceID()) : float2(-1, -1);
+}
+"""
+
+
+def trace(device, tlas):
+    out = Buffer(16, HEAP_DEFAULT, stride=8, device=device)
+    Compute(hlsl.compile(QUERY, target="cs_6_5"), srv=[tlas], uav=[out], device=device).dispatch(2, 1, 1)
+    readback = Buffer(16, HEAP_READBACK, device=device)
+    out.copy_to(readback)
+    return struct.unpack("<4f", readback.readback(16))
 
 
 class NativeAdoptTests(unittest.TestCase):
@@ -57,6 +87,28 @@ class NativeAdoptTests(unittest.TestCase):
         readback = Buffer(16, HEAP_READBACK, device=adopter)
         a.copy_to(readback)
         self.assertEqual(struct.unpack("<4I", readback.readback(16)), (1, 2, 3, 4))
+
+    def test_blas_tlas_round_trip(self):
+        exporter = compushady.get_current_device()
+        if exporter.backend not in ("vulkan", "d3d12"):
+            self.skipTest("acceleration structure adoption is Vulkan and D3D12")
+        triangle = struct.pack("<9f", 0, 0.5, 0, 1, 0.5, 0, 0, 0.5, 1)
+        upload = Buffer(36, HEAP_UPLOAD)
+        upload.upload(triangle)
+        vertices = Buffer(36, HEAP_DEFAULT)
+        upload.copy_to(vertices)
+        blas = BLAS(vertices, vertex_stride=12, vertex_count=3)
+        tlas = TLAS([TLASInstance(blas, id=5)])
+        adopter = Device.adopt(exporter.export_native(), owner=exporter)
+        # The exporter's TLAS, traced on the adopter.
+        adopted = TLAS.adopt(adopter, tlas.export_native(), 1, owner=tlas)
+        self.assertEqual(trace(adopter, adopted), (9.5, 5.0, -1.0, -1.0))
+        # The exporter's BLAS in a TLAS of the adopter's own, moved up by 2.
+        mine = BLAS.adopt(adopter, blas.export_native(), owner=blas)
+        own = TLAS([TLASInstance(mine, (1, 0, 0, 0, 0, 1, 0, 2, 0, 0, 1, 0), id=9)], device=adopter)
+        self.assertEqual(trace(adopter, own), (7.5, 9.0, -1.0, -1.0))
+        with self.assertRaises(ValueError):
+            adopted.build([TLASInstance(mine)])
 
     def test_texture_round_trip(self):
         exporter = compushady.get_current_device()

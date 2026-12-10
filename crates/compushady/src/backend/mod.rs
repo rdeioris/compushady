@@ -284,6 +284,13 @@ pub trait DeviceImpl: Send + Sync {
         let _ = (native, desc);
         Err(crate::Error::Unsupported(format!("native texture adoption on the {} backend", self.backend().name())))
     }
+    /// A BLAS (`tlas: None`) or a TLAS of room for `tlas` instances of the device this one was
+    /// adopted from, or that adopted this one: traced and referenced, never built here.
+    /// Safety: `native` names a live acceleration structure of this device.
+    unsafe fn adopt_accel(&self, native: &crate::NativeResource, tlas: Option<u32>) -> Result<Arc<dyn ResourceImpl>> {
+        let _ = (native, tlas);
+        Err(crate::Error::Unsupported(format!("native acceleration structure adoption on the {} backend", self.backend().name())))
+    }
     /// A buffer over memory exported with `ResourceImpl::export_shared` (any device or API).
     /// Safety: `shared` is an open handle of memory holding a buffer of `desc`.
     unsafe fn import_buffer(&self, shared: &crate::SharedMemory, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
