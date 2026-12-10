@@ -297,6 +297,40 @@ class ComputeTests(unittest.TestCase):
             (100, 100, 100, 100, 200, 200, 200, 200),
         )
 
+    def test_push_array(self):
+        # D3D12 compiles the HLSL itself, where each element of an array in a constant
+        # buffer starts a new 16-byte row; the other backends read the 4-byte stride of the
+        # SPIR-V, wgpu over D3D12 included.
+        if compushady.get_backend().name == "d3d12":
+            self.skipTest("HLSL arrays in push constants have a 16-byte stride on D3D12")
+        b0 = Buffer(64, format=R32G32B32A32_UINT)
+        b1 = Buffer(b0.size, HEAP_READBACK)
+        shader = hlsl.compile(
+            """
+        RWBuffer<uint4> buffer : register(u0);
+
+        struct PushConstants
+        {
+            uint first;
+            uint values[3];
+        };
+
+        [[vk::push_constant]]
+        ConstantBuffer<PushConstants> push_constants;
+
+        [numthreads(1, 1, 1)]
+        void main(uint3 tid : SV_DispatchThreadID)
+        {
+            uint value = tid.x == 0 ? push_constants.first : push_constants.values[tid.x - 1];
+            buffer[tid.x] = uint4(value, value, value, value);
+        }
+        """
+        )
+        compute = Compute(shader, uav=[b0], push_size=16)
+        compute.dispatch(4, 1, 1, struct.pack("<4I", 100, 200, 300, 400))
+        b0.copy_to(b1)
+        self.assertEqual(struct.unpack("16I", b1.readback(64))[::4], (100, 200, 300, 400))
+
     @skip_unsupported
     def test_bindless(self):
         try:

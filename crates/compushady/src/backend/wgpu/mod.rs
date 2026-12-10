@@ -9,6 +9,7 @@
 //! calls only queue work (the queue runs it in order before any later readback).
 
 mod command_list;
+mod immediates;
 mod packed_vectors;
 mod texel_buffers;
 
@@ -1473,6 +1474,15 @@ fn refuse_wide_literals(gpu: &Gpu, module: &naga::Module) -> Result<()> {
     }
 }
 
+/// `parse_module`, with the immediates as wgpu's HLSL can read them (`immediates`).
+fn module_for(gpu: &Gpu, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga::Module> {
+    let mut module = parse_module(shader, desc)?;
+    if gpu.adapter.get_info().backend == wgpu::Backend::Dx12 {
+        immediates::rewrite(&mut module);
+    }
+    Ok(module)
+}
+
 fn parse_module(shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<naga::Module> {
     // (checked first: naga cannot read the descriptor heap SPIR-V of bindless shaders)
     if desc.bindless > 0 {
@@ -1746,7 +1756,7 @@ pub struct WgpuCompute {
 
 impl WgpuCompute {
     fn new(gpu: Arc<Gpu>, shader: &ShaderBlob, desc: &ComputeDescImpl<'_>) -> Result<Self> {
-        let mut module = parse_module(shader, desc)?;
+        let mut module = module_for(&gpu, shader, desc)?;
         refuse_wide_literals(&gpu, &module)?;
         let (bindings, layout) = Bindings::new(gpu.clone(), &mut [(&mut module, wgpu::ShaderStages::COMPUTE)], desc)?;
         let pipeline = gpu.checked_internal(|| {
@@ -1886,8 +1896,8 @@ impl WgpuRasterizer {
             conservative: false,
         };
 
-        let mut vm = parse_module(vs, &desc.bindings)?;
-        let mut pm = parse_module(ps, &desc.bindings)?;
+        let mut vm = module_for(&gpu, vs, &desc.bindings)?;
+        let mut pm = module_for(&gpu, ps, &desc.bindings)?;
         refuse_wide_literals(&gpu, &vm)?;
         refuse_wide_literals(&gpu, &pm)?;
         pair_blend_src(&mut pm);
