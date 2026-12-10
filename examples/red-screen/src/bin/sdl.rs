@@ -22,7 +22,7 @@ fn red_texture(device: &Device, width: u32, height: u32) -> Result<Texture> {
 /// A swapchain for the window at its current size in pixels, and its red texture.
 fn frame(device: &Device, window: &sdl3::video::Window) -> Result<(Swapchain, Texture)> {
     let (width, height) = window.size_in_pixels();
-    let desc = SwapchainDesc { format: FORMAT, num_buffers: 3, width, height };
+    let desc = SwapchainDesc { format: FORMAT, num_buffers: 3, width, height, ..Default::default() };
     // SAFETY: the swapchain is dropped before the window (see `main`).
     let swapchain = unsafe {
         device.create_swapchain(window.display_handle().unwrap().as_raw(), window.window_handle().unwrap().as_raw(), desc)?

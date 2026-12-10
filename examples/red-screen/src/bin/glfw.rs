@@ -21,7 +21,7 @@ fn red_texture(device: &Device, width: u32, height: u32) -> Result<Texture> {
 /// A swapchain for the window at its current framebuffer size (pixels), and its red texture.
 fn frame(device: &Device, window: &glfw::PWindow) -> Result<(Swapchain, Texture)> {
     let (width, height) = window.get_framebuffer_size();
-    let desc = SwapchainDesc { format: FORMAT, num_buffers: 3, width: width as u32, height: height as u32 };
+    let desc = SwapchainDesc { format: FORMAT, num_buffers: 3, width: width as u32, height: height as u32, ..Default::default() };
     // SAFETY: the swapchain is dropped before the window (see `main`).
     let swapchain = unsafe {
         device.create_swapchain(window.display_handle().unwrap().as_raw(), window.window_handle().unwrap().as_raw(), desc)?
