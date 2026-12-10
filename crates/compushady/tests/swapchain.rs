@@ -1,4 +1,4 @@
-//! Swapchain colour spaces, on real windows: `cargo test -p compushady --features utils-window
+//! Swapchain colour spaces and present modes, on real windows: `cargo test -p compushady --features utils-window
 //! --test swapchain`. Not a libtest binary (`harness = false`): the event loop wants the main
 //! thread. `COMPUSHADY_TEST_BACKEND` restricts the backends; without a display the run says so
 //! and passes. `COMPUSHADY_TEST_KMS=1` (Linux console, the display must be free) first runs the
@@ -214,6 +214,65 @@ fn kms() {
 #[cfg(not(all(target_os = "linux", feature = "kms")))]
 fn kms() {}
 
+/// Presents per second of a window in `mode`, over `frames` frames after a warm-up.
+fn rate(app: &mut App, device: &Device, mode: PresentMode, frames: usize) -> Option<f64> {
+    let backend = device.backend();
+    let window = WindowDesc { title: format!("{backend:?} {}", mode.name()), width: 256, height: 256, present_mode: mode, ..Default::default() };
+    let id = app.create_window(device, &window).unwrap_or_else(|e| panic!("{backend:?} {mode:?}: {e}"));
+    assert_eq!(app.window(id).unwrap().swapchain().unwrap().present_mode(), mode, "{backend:?}");
+    let texture = picture(device, Format::B8G8R8A8_UNORM, ColorSpace::Srgb);
+    let mut start = std::time::Instant::now();
+    for frame in 0..frames + 10 {
+        if !app.poll().unwrap() {
+            return None;
+        }
+        if frame == 10 {
+            start = std::time::Instant::now();
+        }
+        app.window(id)?.present(&texture, 96, 96).unwrap_or_else(|e| panic!("{backend:?} {mode:?}: {e}"));
+    }
+    let rate = frames as f64 / start.elapsed().as_secs_f64();
+    app.window_mut(id)?.close();
+    app.poll().unwrap();
+    Some(rate)
+}
+
+/// Present modes: vsync everywhere, the others where listed and an error where not. With
+/// `COMPUSHADY_TEST_PRESENT_RATES=1` the modes that do not wait must outrun vsync (a display
+/// and a GPU are needed for that to be true: not a software rasteriser, not a hidden session).
+fn present_modes(app: &mut App, device: &Device) {
+    let backend = device.backend();
+    let id = app.create_window(device, &WindowDesc { width: 256, height: 256, ..Default::default() }).unwrap();
+    let window = app.window(id).unwrap();
+    assert_eq!(window.swapchain().unwrap().present_mode(), PresentMode::Vsync, "{backend:?}: the default");
+    let modes = window.surface_present_modes().unwrap();
+    println!("{backend:?}: present modes {modes:?}");
+    assert!(modes.contains(&PresentMode::Vsync), "{backend:?}: no vsync in {modes:?}");
+    app.window_mut(id).unwrap().close();
+    app.poll().unwrap();
+
+    let strict = std::env::var("COMPUSHADY_TEST_PRESENT_RATES").is_ok_and(|v| v == "1");
+    let Some(vsync) = rate(app, device, PresentMode::Vsync, 60) else { return };
+    println!("{backend:?}: vsync {vsync:.0} presents per second");
+    for mode in [PresentMode::Immediate, PresentMode::Mailbox] {
+        if !modes.contains(&mode) {
+            // never replaced by another mode
+            match app.create_window(device, &WindowDesc { width: 256, height: 256, present_mode: mode, ..Default::default() }) {
+                Err(Error::Unsupported(why)) => assert!(why.contains(mode.name()), "{why}"),
+                Err(e) => panic!("{backend:?} {mode:?}: {e}"),
+                Ok(_) => panic!("{backend:?} made an unlisted {mode:?} swapchain"),
+            }
+            println!("{backend:?}: {} is not listed, and refused", mode.name());
+            continue;
+        }
+        let Some(free) = rate(app, device, mode, 600) else { return };
+        println!("{backend:?}: {} {free:.0} presents per second ({:.1} times vsync)", mode.name(), free / vsync);
+        if strict {
+            assert!(free > vsync * 1.5, "{backend:?}: {} presents at {free:.0} per second, vsync at {vsync:.0}", mode.name());
+        }
+    }
+}
+
 fn main() {
     kms();
     let mut app = match App::new() {
@@ -225,6 +284,7 @@ fn main() {
     };
     for device in debug_common::devices() {
         run(&mut app, &device);
+        present_modes(&mut app, &device);
     }
     println!("swapchain: ok");
 }

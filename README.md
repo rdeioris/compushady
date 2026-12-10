@@ -1556,6 +1556,53 @@ and similar setups. See [examples/kms_gradient.py](https://github.com/rdeioris/c
 It takes a `color_space` too: `"hdr10"` with `R10G10B10A2_UNORM` puts the display in HDR10 mode
 (see below) until the swapchain is released.
 
+#### Present modes
+
+`present()` waits for the display by default: one frame per refresh, no tearing. `present_mode`
+changes that when the swapchain is created:
+
+| `present_mode` | `present()` | On screen |
+| --- | --- | --- |
+| `"vsync"` (or `None`) | waits when the display is behind | every frame, in order, one per refresh |
+| `"immediate"` | does not wait | the frame at once: the picture may tear |
+| `"mailbox"` | does not wait | the newest frame at each refresh, no tearing; older ones are dropped |
+
+```python
+from compushady import Swapchain, get_current_device
+from compushady.formats import B8G8R8A8_UNORM
+
+modes = get_current_device().surface_present_modes(window_handle)  # ["vsync", "immediate", ...]
+mode = "mailbox" if "mailbox" in modes else "vsync"
+swapchain = Swapchain(window_handle, B8G8R8A8_UNORM, present_mode=mode)
+print(swapchain.present_mode)
+```
+
+`"vsync"` is always there. A mode that `Device.surface_present_modes(window_handle)` does not list
+is a `NotImplementedError`, never replaced with another one. The mode belongs to the swapchain
+for its whole life (D3D12 and Vulkan fix it when the swapchain is built): for another one, make
+another swapchain. Windows of `compushady.utils.App` take `present_mode` in `create_window()` and
+have `surface_present_modes()` and `present_mode` too.
+
+| Backend | Present modes |
+| --- | --- |
+| D3D12 | vsync, mailbox, and immediate where DXGI allows tearing (Windows 10 1607 and later) |
+| Vulkan | vsync, and what the surface lists of immediate and mailbox |
+| Metal | vsync, and immediate on macOS (`displaySyncEnabled` off); iOS is vsync only |
+| wgpu | vsync, and what the surface lists of immediate and mailbox |
+| KMS, browsers | vsync only |
+
+Without vsync a loop runs as fast as the GPU presents: on a 60 Hz display with an RTX 3070, a
+256x256 window that presents a small texture reaches about 900 frames per second on D3D12 and
+2300 on Vulkan with `"immediate"`, against 60 with `"vsync"`. Whether an immediate frame really
+tears in a window is up to the compositor; mailbox on D3D12 is a flip-model swapchain presented
+with no sync interval, which the compositor may pace (between 150 and 900 frames per second in
+the same test).
+
+In Rust this is `SwapchainDesc::present_mode` (a `PresentMode`), `Device::surface_present_modes`
+and `Swapchain::present_mode`, with the same on `WindowDesc` and `Window`; in C
+`compushady_device_create_swapchain3`, `compushady_device_surface_present_modes`,
+`compushady_swapchain_present_mode` and `compushady_utils_app_create_window2`.
+
 #### HDR and colour spaces
 
 A swapchain shows its values as sRGB unless you ask for something else with `color_space`:

@@ -9,8 +9,8 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use super::format::vk_format;
 use super::resource::{Kind, VulkanResource, color_range};
 use super::{Instance, Logical, lost_or, vkerr};
-use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_pair};
-use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
+use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_mode, unlisted_pair};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, PresentMode, SwapchainDesc};
 use crate::{Error, Format, Result};
 
 fn vk_color_space(space: ColorSpace) -> vk::ColorSpaceKHR {
@@ -19,6 +19,19 @@ fn vk_color_space(space: ColorSpace) -> vk::ColorSpaceKHR {
         ColorSpace::ScRgbLinear => vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
         ColorSpace::Hdr10Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
     }
+}
+
+fn vk_present_mode(mode: PresentMode) -> vk::PresentModeKHR {
+    match mode {
+        PresentMode::Vsync => vk::PresentModeKHR::FIFO,
+        PresentMode::Immediate => vk::PresentModeKHR::IMMEDIATE,
+        PresentMode::Mailbox => vk::PresentModeKHR::MAILBOX,
+    }
+}
+
+/// The compushady modes among those a surface lists (FIFO is always there).
+fn modes(listed: &[vk::PresentModeKHR]) -> Vec<PresentMode> {
+    PresentMode::ALL.into_iter().filter(|m| *m == PresentMode::Vsync || listed.contains(&vk_present_mode(*m))).collect()
 }
 
 /// The compushady formats of a Vulkan format (an UNORM one and its sRGB twin differ in Vulkan,
@@ -59,6 +72,19 @@ pub unsafe fn surface_formats(instance: &Instance, physical: vk::PhysicalDevice,
     let formats = unsafe { loader.get_physical_device_surface_formats(physical, surface) };
     unsafe { loader.destroy_surface(surface, None) };
     Ok(pairs(&formats.map_err(vkerr)?))
+}
+
+/// The present modes a window's surface lists, through a surface of its own.
+pub unsafe fn surface_present_modes(instance: &Instance, physical: vk::PhysicalDevice, logical: &Logical, display: RawDisplayHandle, window: RawWindowHandle) -> Result<Vec<PresentMode>> {
+    if !logical.swapchain {
+        return Err(Error::Unsupported("swapchains (VK_KHR_swapchain or surface extensions missing)".into()));
+    }
+    let surface = unsafe { ash_window::create_surface(&instance.entry, &instance.instance, display, with_hinstance(window), None) }
+        .map_err(|e| Error::Backend(format!("unable to create vulkan surface: {e}")))?;
+    let loader = ash::khr::surface::Instance::new(&instance.entry, &instance.instance);
+    let listed = unsafe { loader.get_physical_device_surface_present_modes(physical, surface) };
+    unsafe { loader.destroy_surface(surface, None) };
+    Ok(modes(&listed.map_err(vkerr)?))
 }
 
 /// VK_KHR_win32_surface needs the window's HINSTANCE; callers that only have an HWND (the
@@ -211,6 +237,12 @@ impl VulkanSwapchain {
                     .ok_or_else(|| Error::Backend("surface exposes no formats".into()))?
             }
         };
+        if self.desc.present_mode != PresentMode::Vsync {
+            let listed = unsafe { sl.get_physical_device_surface_present_modes(self.physical, self.surface) }.map_err(vkerr)?;
+            if !listed.contains(&vk_present_mode(self.desc.present_mode)) {
+                return Err(unlisted_mode(self.desc.present_mode));
+            }
+        }
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
@@ -245,7 +277,7 @@ impl VulkanSwapchain {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(transform)
             .composite_alpha(alpha)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(vk_present_mode(self.desc.present_mode))
             .clipped(true)
             .old_swapchain(state.swapchain);
         let swapchain = unsafe { self.loader.create_swapchain(&info, None) }.map_err(|e| Error::Backend(format!("unable to create Swapchain: {e}")))?;
@@ -307,6 +339,10 @@ impl SwapchainImpl for VulkanSwapchain {
             vk::ColorSpaceKHR::HDR10_ST2084_EXT => ColorSpace::Hdr10Pq,
             _ => ColorSpace::Srgb,
         }
+    }
+
+    fn present_mode(&self) -> PresentMode {
+        self.desc.present_mode
     }
 
     fn display_info(&self) -> DisplayInfo {

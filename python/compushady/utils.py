@@ -498,6 +498,26 @@ class Window(object):
         """"srgb", "scrgb" or "hdr10": the colour space of the window's swapchain."""
         return self._swapchain_format()[1]
 
+    def surface_present_modes(self):
+        """The present modes ``create_window`` can ask for on this window: "vsync" always,
+        "immediate" and "mailbox" where the window system has them."""
+        from compushady._native import _PRESENT_MODE_NAMES
+
+        count = ctypes.c_size_t()
+        self._call("surface_present_modes", None, 0, ctypes.byref(count))
+        modes = (_u32 * count.value)()
+        self._call("surface_present_modes", modes, count.value, ctypes.byref(count))
+        return [_PRESENT_MODE_NAMES[modes[i]] for i in range(min(count.value, len(modes)))]
+
+    @property
+    def present_mode(self):
+        """"vsync", "immediate" or "mailbox": the present mode of the window's swapchain."""
+        from compushady._native import _PRESENT_MODE_NAMES
+
+        mode = _u32()
+        self._call("present_mode", ctypes.byref(mode))
+        return _PRESENT_MODE_NAMES[mode.value]
+
     def display_info(self):
         """The display the window is on now, as ``compushady.Swapchain.display_info``."""
         from compushady._native import DisplayInfo, _DisplayInfo
@@ -597,15 +617,16 @@ class App(object):
         self._windows = []
         self._events = None
 
-    def create_window(self, device=None, title="compushady", width=1024, height=768, resizable=True, visible=True, format=B8G8R8A8_UNORM, num_buffers=3, close_on_request=True, color_space=None):
-        """``color_space``: None, "srgb", "scrgb" or "hdr10", as ``compushady.Swapchain``."""
+    def create_window(self, device=None, title="compushady", width=1024, height=768, resizable=True, visible=True, format=B8G8R8A8_UNORM, num_buffers=3, close_on_request=True, color_space=None, present_mode=None):
+        """``color_space``: None, "srgb", "scrgb" or "hdr10", and ``present_mode``: None,
+        "vsync", "immediate" or "mailbox", as ``compushady.Swapchain``."""
         from compushady import get_current_device
-        from compushady._native import _color_space
+        from compushady._native import _color_space, _present_mode
 
         device = device if device else get_current_device()
         desc = _WindowDesc(title.encode("utf8"), width, height, int(resizable), int(visible), format, num_buffers, int(close_on_request), _color_space(color_space))
         wid = _u64()
-        _check(_lib.compushady_utils_app_create_window(self._handle, device, ctypes.byref(desc), ctypes.byref(wid)))
+        _check(_lib.compushady_utils_app_create_window2(self._handle, device, ctypes.byref(desc), _present_mode(present_mode), ctypes.byref(wid)))
         self._events = None  # the native event list is invalid after create_window
         window = Window(self, wid.value)
         self._windows.append(window)

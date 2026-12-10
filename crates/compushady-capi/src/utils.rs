@@ -428,6 +428,13 @@ mod window_api {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn compushady_utils_app_create_window(app: *mut CompushadyApp, device: *const CompushadyDevice, desc: *const CompushadyWindowDesc, id: *mut u64) -> i32 {
+        unsafe { compushady_utils_app_create_window2(app, device, desc, 0, id) }
+    }
+
+    /// `compushady_utils_app_create_window` with the present mode of the window's swapchain,
+    /// as `compushady_device_create_swapchain3`: 0 vsync, 1 immediate, 2 mailbox.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_create_window2(app: *mut CompushadyApp, device: *const CompushadyDevice, desc: *const CompushadyWindowDesc, present_mode: u32, id: *mut u64) -> i32 {
         guard(|| {
             let (a, d) = unsafe { (obj_mut(app)?, obj(device)?) };
             if id.is_null() {
@@ -435,7 +442,7 @@ mod window_api {
             }
             let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL window desc".into()))?;
             let title = if c.title.is_null() { "compushady".to_string() } else { unsafe { str_arg(c.title)? }.to_string() };
-            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0, color_space: crate::color_space_arg(c.color_space)? };
+            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0, color_space: crate::color_space_arg(c.color_space)?, present_mode: crate::present_mode_arg(present_mode)? };
             let w = a.app()?.create_window(&d.0, &desc).check()?;
             unsafe { put(id, w.0) }
         })
@@ -544,6 +551,26 @@ mod window_api {
                     unsafe { *formats.add(i) = crate::CompushadySurfaceFormat { format: format.0, color_space: crate::color_space_code(*space) } };
                 }
             }
+            Ok(())
+        })
+    }
+
+    /// As `compushady_device_surface_present_modes`, for a window of the app.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_surface_present_modes(app: *mut CompushadyApp, id: u64, modes: *mut u32, capacity: usize, count: *mut usize) -> i32 {
+        guard(|| {
+            let listed = window(unsafe { obj_mut(app)? }, id)?.surface_present_modes().check()?;
+            unsafe { crate::put_present_modes(&listed, modes, capacity, count) }
+        })
+    }
+
+    /// As `compushady_swapchain_present_mode`, for the window's swapchain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_present_mode(app: *mut CompushadyApp, id: u64, present_mode: *mut u32) -> i32 {
+        guard(|| {
+            let s = swapchain(unsafe { obj_mut(app)? }, id)?;
+            let mode = unsafe { present_mode.as_mut() }.ok_or_else(|| value_error("NULL output pointer".into()))?;
+            *mode = crate::present_mode_code(s.present_mode());
             Ok(())
         })
     }

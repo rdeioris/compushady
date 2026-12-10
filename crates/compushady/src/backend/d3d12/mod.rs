@@ -1342,6 +1342,9 @@ impl DeviceImpl for D3d12Device {
     unsafe fn surface_formats(&self, _display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
         swapchain::surface_formats(window)
     }
+    unsafe fn surface_present_modes(&self, _display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<crate::PresentMode>> {
+        swapchain::surface_present_modes(window)
+    }
 
     fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
         let queue = match desc.kind {

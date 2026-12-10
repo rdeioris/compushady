@@ -14,7 +14,7 @@ use raw_window_handle::RawWindowHandle;
 use super::resource::MetalResource;
 use super::{Gpu, mtl_format};
 use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_pair};
-use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, PresentMode, SwapchainDesc};
 use crate::{Error, Format, Result};
 
 pub struct MetalSwapchain {
@@ -24,6 +24,7 @@ pub struct MetalSwapchain {
     /// The compushady name of the layer's format.
     named: Format,
     color_space: ColorSpace,
+    present_mode: PresentMode,
     /// The NSView or CAMetalLayer the swapchain was made on (not retained: the caller keeps
     /// it alive), to find its screen.
     target: *mut AnyObject,
@@ -100,6 +101,12 @@ pub unsafe fn surface_formats(window: RawWindowHandle) -> Result<Vec<(Format, Co
     Ok(pairs)
 }
 
+/// A CAMetalLayer waits for the display unless `displaySyncEnabled` is off, which only macOS
+/// has; there is no mailbox.
+pub fn surface_present_modes() -> Vec<PresentMode> {
+    if cfg!(target_os = "macos") { vec![PresentMode::Vsync, PresentMode::Immediate] } else { vec![PresentMode::Vsync] }
+}
+
 /// The layer shows its values in `space`.
 fn set_color_space(layer: &CAMetalLayer, space: ColorSpace) -> Result<()> {
     use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceITUR_2100_PQ, kCGColorSpaceSRGB};
@@ -147,6 +154,9 @@ impl MetalSwapchain {
                 return Err(unlisted_pair(desc.format, space));
             }
         }
+        if !surface_present_modes().contains(&desc.present_mode) {
+            return Err(crate::backend::unlisted_mode(desc.present_mode));
+        }
         // What the layer holds, when it is not the format asked for.
         let named = if mtl_format(desc.format) == Some(format) {
             desc.format
@@ -192,7 +202,12 @@ impl MetalSwapchain {
             set_color_space(&layer, space)?;
         }
         let color_space = desc.color_space.unwrap_or_default();
-        Ok(Self { gpu, layer, format, named, color_space, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None) })
+        // With vsync the layer is left as it is (synced, unless the host made it otherwise).
+        #[cfg(target_os = "macos")]
+        if desc.present_mode == PresentMode::Immediate {
+            let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
+        }
+        Ok(Self { gpu, layer, format, named, color_space, present_mode: desc.present_mode, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None) })
     }
 }
 
@@ -230,6 +245,10 @@ impl SwapchainImpl for MetalSwapchain {
 
     fn color_space(&self) -> ColorSpace {
         self.color_space
+    }
+
+    fn present_mode(&self) -> PresentMode {
+        self.present_mode
     }
 
     fn display_info(&self) -> DisplayInfo {

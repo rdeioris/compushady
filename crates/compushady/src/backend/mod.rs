@@ -248,6 +248,13 @@ pub trait DeviceImpl: Send + Sync {
     unsafe fn surface_formats(&self, _display: raw_window_handle::RawDisplayHandle, _window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, ColorSpace)>> {
         Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
     }
+    /// The present modes a swapchain on this window can be asked for (`Vsync` among them).
+    ///
+    /// # Safety
+    /// The handles must be valid.
+    unsafe fn surface_present_modes(&self, _display: raw_window_handle::RawDisplayHandle, _window: raw_window_handle::RawWindowHandle) -> Result<Vec<PresentMode>> {
+        Err(crate::Error::Unsupported(format!("swapchains on the {} backend", self.backend().name())))
+    }
     /// A hardware video encoder (the core checks the size).
     fn create_video_encoder(&self, desc: &crate::VideoEncoderDesc) -> Result<Arc<dyn VideoEncoderImpl>> {
         let _ = desc;
@@ -843,6 +850,10 @@ pub trait SwapchainImpl: Send + Sync {
     /// The format of the swapchain images.
     fn format(&self) -> Format;
     fn color_space(&self) -> ColorSpace;
+    /// The mode the swapchain was created with.
+    fn present_mode(&self) -> PresentMode {
+        PresentMode::Vsync
+    }
     fn display_info(&self) -> DisplayInfo {
         DisplayInfo::default()
     }
@@ -856,6 +867,12 @@ pub trait SwapchainImpl: Send + Sync {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn unlisted_pair(format: Format, space: ColorSpace) -> crate::Error {
     crate::Error::Unsupported(format!("the surface has no {} swapchain in the {} colour space (see Device::surface_formats)", format.name().unwrap_or("such"), space.name()))
+}
+
+/// The error of a `SwapchainDesc` asking for a present mode the surface does not list.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn unlisted_mode(mode: PresentMode) -> crate::Error {
+    crate::Error::Unsupported(format!("the surface has no {} present mode (see Device::surface_present_modes)", mode.name()))
 }
 
 pub trait VideoEncoderImpl: Send + Sync {

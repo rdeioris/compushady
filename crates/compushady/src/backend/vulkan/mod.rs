@@ -3131,6 +3131,14 @@ impl DeviceImpl for VulkanDevice {
         }
         unsafe { swapchain::surface_formats(&self.instance, self.physical, &logical, display, window) }
     }
+    unsafe fn surface_present_modes(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<crate::PresentMode>> {
+        let logical = self.logical()?;
+        if matches!(display, raw_window_handle::RawDisplayHandle::Drm(_)) {
+            // KMS flips pages at the vertical blank
+            return Ok(vec![crate::PresentMode::Vsync]);
+        }
+        unsafe { swapchain::surface_present_modes(&self.instance, self.physical, &logical, display, window) }
+    }
 
     fn debug_messages(&self) -> Vec<String> {
         if !self.instance.debug {

@@ -934,7 +934,8 @@ class VideoEncoder(object):
 
 class Swapchain:
     def __init__(
-        self, window_handle, format, num_buffers=3, device=None, width=0, height=0, color_space=None
+        self, window_handle, format, num_buffers=3, device=None, width=0, height=0, color_space=None,
+        present_mode=None
     ):
         """``color_space``: "srgb", "scrgb" (linear values in R16G16B16A16_FLOAT, 1.0 is SDR
         white) or "hdr10" (PQ-encoded BT.2020 values in R10G10B10A2_UNORM): exactly that
@@ -943,10 +944,16 @@ class Swapchain:
         before: SDR, converting from ``format`` when the window has another; on D3D12
         R10G10B10A2_UNORM is HDR10 and R16G16B16A16_FLOAT scRGB, as they always were.
         ``present`` to an HDR swapchain takes textures of its format only: nothing is tone
-        mapped."""
+        mapped.
+
+        ``present_mode``: "vsync" (None is the same: ``present`` waits for the display, one
+        frame per refresh), "immediate" (no wait, the picture may tear) or "mailbox" (no
+        wait, the display shows the newest frame at each refresh). It is fixed for the life
+        of the swapchain; a mode ``Device.surface_present_modes`` does not list for the
+        window is a NotImplementedError."""
         self.device = device if device else get_current_device()
         self.handle = self.device.create_swapchain(
-            window_handle, format, num_buffers, width, height, color_space
+            window_handle, format, num_buffers, width, height, color_space, present_mode
         )
 
     @property
@@ -958,6 +965,11 @@ class Swapchain:
     def color_space(self):
         """"srgb", "scrgb" or "hdr10": what was chosen."""
         return self.handle.color_space
+
+    @property
+    def present_mode(self):
+        """"vsync", "immediate" or "mailbox": what the swapchain was created with."""
+        return self.handle.present_mode
 
     def display_info(self):
         """The display the window is on now: a ``DisplayInfo`` with ``hdr`` and, where the

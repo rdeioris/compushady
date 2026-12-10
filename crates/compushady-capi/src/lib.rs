@@ -1685,6 +1685,24 @@ fn color_space_code(space: cs::ColorSpace) -> u32 {
     }
 }
 
+/// 0 vsync, 1 immediate, 2 mailbox.
+fn present_mode_arg(value: u32) -> Result<cs::PresentMode, i32> {
+    Ok(match value {
+        0 => cs::PresentMode::Vsync,
+        1 => cs::PresentMode::Immediate,
+        2 => cs::PresentMode::Mailbox,
+        v => return Err(value_error(format!("unknown present mode {v}"))),
+    })
+}
+
+fn present_mode_code(mode: cs::PresentMode) -> u32 {
+    match mode {
+        cs::PresentMode::Vsync => 0,
+        cs::PresentMode::Immediate => 1,
+        cs::PresentMode::Mailbox => 2,
+    }
+}
+
 /// Create a swapchain for a native window.
 ///
 /// `kind` and handles: WIN32 (`window` = HWND), XLIB (`display` = Display*, `window` = Window),
@@ -1722,13 +1740,72 @@ pub unsafe extern "C" fn compushady_device_create_swapchain2(
     color_space: u32,
     swapchain: *mut *mut CompushadySwapchain,
 ) -> i32 {
+    unsafe { compushady_device_create_swapchain3(device, kind, display, window, format, num_buffers, width, height, color_space, 0, swapchain) }
+}
+
+/// `compushady_device_create_swapchain2` with a present mode: 0 vsync (what the older entries
+/// give), 1 immediate (no wait, may tear), 2 mailbox (no wait, the newest frame at each
+/// refresh). A mode `compushady_device_surface_present_modes` does not list is
+/// COMPUSHADY_ERROR_UNSUPPORTED. The mode is fixed for the life of the swapchain.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_swapchain3(
+    device: *const CompushadyDevice,
+    kind: u32,
+    display: usize,
+    window: usize,
+    format: u32,
+    num_buffers: u32,
+    width: u32,
+    height: u32,
+    color_space: u32,
+    present_mode: u32,
+    swapchain: *mut *mut CompushadySwapchain,
+) -> i32 {
     guard(|| {
         let d = unsafe { obj(device)? };
         let (display, window) = window_handles(kind, display, window)?;
-        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height, color_space: color_space_arg(color_space)? };
+        let desc = cs::SwapchainDesc { format: cs::Format(format), num_buffers, width, height, color_space: color_space_arg(color_space)?, present_mode: present_mode_arg(present_mode)? };
         // SAFETY: the caller guarantees the handles outlive the swapchain.
         let s = unsafe { d.0.create_swapchain(display, window, desc) }.check()?;
         unsafe { out(swapchain, CompushadySwapchain(s)) }
+    })
+}
+
+/// Writes `modes` (which may be NULL) as present mode codes, at most `capacity` of them, and
+/// how many there are to `count`.
+pub(crate) unsafe fn put_present_modes(listed: &[cs::PresentMode], modes: *mut u32, capacity: usize, count: *mut usize) -> Result<(), i32> {
+    let count = unsafe { count.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
+    *count = listed.len();
+    if !modes.is_null() {
+        for (i, mode) in listed.iter().take(capacity).enumerate() {
+            unsafe { *modes.add(i) = present_mode_code(*mode) };
+        }
+    }
+    Ok(())
+}
+
+/// The present modes (0 vsync, 1 immediate, 2 mailbox) a swapchain on this window can be
+/// created with. Writes at most `capacity` entries to `modes` (which may be NULL) and the
+/// number there are to `count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_surface_present_modes(device: *const CompushadyDevice, kind: u32, display: usize, window: usize, modes: *mut u32, capacity: usize, count: *mut usize) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let (display, window) = window_handles(kind, display, window)?;
+        // SAFETY: the caller guarantees the handles are valid.
+        let listed = unsafe { d.0.surface_present_modes(display, window) }.check()?;
+        unsafe { put_present_modes(&listed, modes, capacity, count) }
+    })
+}
+
+/// The present mode (0 vsync, 1 immediate, 2 mailbox) the swapchain was created with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_present_mode(swapchain: *const CompushadySwapchain, present_mode: *mut u32) -> i32 {
+    guard(|| {
+        let s = unsafe { obj(swapchain)? };
+        let mode = unsafe { present_mode.as_mut() }.ok_or_else(|| value_error("unexpected NULL output pointer".into()))?;
+        *mode = present_mode_code(s.0.present_mode());
+        Ok(())
     })
 }
 

@@ -734,6 +734,16 @@ impl Device {
         self.alive()?;
         self.observe(unsafe { self.inner.surface_formats(display, window) })
     }
+
+    /// The present modes a swapchain on this window can be created with: what
+    /// `SwapchainDesc::present_mode` accepts. `PresentMode::Vsync` is always among them.
+    ///
+    /// # Safety
+    /// `display` and `window` must be valid handles.
+    pub unsafe fn surface_present_modes(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<PresentMode>> {
+        self.alive()?;
+        self.observe(unsafe { self.inner.surface_present_modes(display, window) })
+    }
 }
 
 /// Presents textures to a window.
@@ -757,6 +767,10 @@ impl Swapchain {
     /// The colour space the display reads the images in.
     pub fn color_space(&self) -> ColorSpace {
         self.inner.color_space()
+    }
+    /// The present mode the swapchain was created with.
+    pub fn present_mode(&self) -> PresentMode {
+        self.inner.present_mode()
     }
     /// The display the window is on now (it changes when the window moves, and when HDR is
     /// switched on or off).

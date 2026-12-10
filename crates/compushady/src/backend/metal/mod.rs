@@ -964,6 +964,9 @@ impl DeviceImpl for MetalDevice {
     unsafe fn surface_formats(&self, _display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<(Format, crate::ColorSpace)>> {
         unsafe { swapchain::surface_formats(window) }
     }
+    unsafe fn surface_present_modes(&self, _display: raw_window_handle::RawDisplayHandle, _window: raw_window_handle::RawWindowHandle) -> Result<Vec<crate::PresentMode>> {
+        Ok(swapchain::surface_present_modes())
+    }
     fn create_command_list(&self, desc: &super::CommandListImplDesc) -> Result<Box<dyn super::CommandListImpl>> {
         Ok(Box::new(command_list::MetalCommandList::new(self.gpu.clone(), desc.kind as usize)?))
     }

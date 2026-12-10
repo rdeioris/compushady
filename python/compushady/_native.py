@@ -129,6 +129,17 @@ _COLOR_SPACES = {None: 0, "srgb": 1, "scrgb": 2, "hdr10": 3}
 _COLOR_SPACE_NAMES = {1: "srgb", 2: "scrgb", 3: "hdr10"}
 
 
+# SwapchainDesc::present_mode: None is vsync
+_PRESENT_MODES = {None: 0, "vsync": 0, "immediate": 1, "mailbox": 2}
+_PRESENT_MODE_NAMES = {0: "vsync", 1: "immediate", 2: "mailbox"}
+
+
+def _present_mode(present_mode):
+    if present_mode not in _PRESENT_MODES:
+        raise ValueError("present_mode must be None, 'vsync', 'immediate' or 'mailbox', not {0!r}".format(present_mode))
+    return _PRESENT_MODES[present_mode]
+
+
 def _color_space(color_space):
     if color_space not in _COLOR_SPACES:
         raise ValueError("color_space must be None, 'srgb', 'scrgb' or 'hdr10', not {0!r}".format(color_space))
@@ -639,7 +650,10 @@ _sig(
 _sig("compushady_shader_free", [_vp], None)
 _sig("compushady_device_create_swapchain", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _out])
 _sig("compushady_device_create_swapchain2", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_device_create_swapchain3", [_vp, _u32, _usize, _usize, _u32, _u32, _u32, _u32, _u32, _u32, _out])
 _sig("compushady_device_surface_formats", [_vp, _u32, _usize, _usize, _vp, _usize, ctypes.POINTER(_usize)])
+_sig("compushady_device_surface_present_modes", [_vp, _u32, _usize, _usize, _vp, _usize, ctypes.POINTER(_usize)])
+_sig("compushady_swapchain_present_mode", [_vp, ctypes.POINTER(_u32)])
 _sig("compushady_swapchain_format", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
 _sig("compushady_swapchain_display_info", [_vp, ctypes.POINTER(_DisplayInfo)])
 _sig("compushady_swapchain_set_hdr_metadata", [_vp, ctypes.POINTER(_HdrMetadata)])
@@ -1690,15 +1704,17 @@ class Device(_Handle):
             display &= (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
         return kind, display, window or 0
 
-    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0, color_space=None):
+    def create_swapchain(self, window_handle, format, num_buffers=3, width=0, height=0, color_space=None, present_mode=None):
         """``window_handle`` as the legacy module took it: an HWND (int) on Windows, a
         ``(display, window)`` X11 tuple on Linux, or an explicit ``(kind, display, window)``
         tuple with kind in "win32", "xlib", "xcb", "wayland", "android", "drm" (for "drm":
         ``display`` is a DRM card fd or -1 for the first connected display, ``window`` the
-        plane, 0 for the primary one). ``color_space``: None, "srgb", "scrgb" or "hdr10"."""
+        plane, 0 for the primary one). ``color_space``: None, "srgb", "scrgb" or "hdr10".
+        ``present_mode``: None, "vsync", "immediate" or "mailbox"."""
         kind, display, window = self._window(window_handle)
         handle = _create(
-            _lib.compushady_device_create_swapchain2, self, kind, display, window, format, num_buffers, width, height, _color_space(color_space)
+            _lib.compushady_device_create_swapchain3, self, kind, display, window, format, num_buffers, width, height, _color_space(color_space),
+            _present_mode(present_mode)
         )
         return Swapchain(handle)
 
@@ -1711,6 +1727,16 @@ class Device(_Handle):
         pairs = (_u32 * (2 * count.value))()
         _check(_lib.compushady_device_surface_formats(self, kind, display, window, pairs, count.value, ctypes.byref(count)))
         return [(pairs[2 * i], _COLOR_SPACE_NAMES[pairs[2 * i + 1]]) for i in range(min(count.value, len(pairs) // 2))]
+
+    def surface_present_modes(self, window_handle):
+        """The present modes a swapchain on this window can be created with: "vsync" always,
+        "immediate" and "mailbox" where the window system has them."""
+        kind, display, window = self._window(window_handle)
+        count = _usize()
+        _check(_lib.compushady_device_surface_present_modes(self, kind, display, window, None, 0, ctypes.byref(count)))
+        modes = (_u32 * count.value)()
+        _check(_lib.compushady_device_surface_present_modes(self, kind, display, window, modes, count.value, ctypes.byref(count)))
+        return [_PRESENT_MODE_NAMES[modes[i]] for i in range(min(count.value, len(modes)))]
 
 
 class Heap(_Labelled):
@@ -2273,6 +2299,12 @@ class Swapchain(_Handle):
     @property
     def color_space(self):
         return self._format()[1]
+
+    @property
+    def present_mode(self):
+        mode = _u32()
+        _check(_lib.compushady_swapchain_present_mode(self, ctypes.byref(mode)))
+        return _PRESENT_MODE_NAMES[mode.value]
 
     def display_info(self):
         info = _DisplayInfo()

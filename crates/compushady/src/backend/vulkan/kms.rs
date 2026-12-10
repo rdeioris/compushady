@@ -427,6 +427,10 @@ impl KmsSwapchain {
             Some(space) if space.is_hdr() => return Err(unlisted_pair(desc.format, space)),
             _ => false,
         };
+        // Page flips happen at the vertical blank.
+        if desc.present_mode != crate::PresentMode::Vsync {
+            return Err(crate::backend::unlisted_mode(desc.present_mode));
+        }
         let (card, path) = open(fd)?;
         let (connector, crtc, mode, name) = choose(&card, desc)?;
         let saved = card.get_crtc(crtc).map_err(|e| os(e, "read the CRTC"))?;

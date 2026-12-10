@@ -585,11 +585,47 @@ pub struct SwapchainDesc {
     /// and `R16G16B16A16_FLOAT` is scRGB (also on wgpu over D3D12, which has no SDR half
     /// floats). `Swapchain::color_space` says what was chosen.
     pub color_space: Option<ColorSpace>,
+    /// When `present` shows a frame. Fixed for the life of the swapchain; a mode the window
+    /// does not list (`Device::surface_present_modes`) is `Error::Unsupported`, never replaced
+    /// by another.
+    pub present_mode: PresentMode,
 }
 
 impl Default for SwapchainDesc {
     fn default() -> Self {
-        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0, color_space: None }
+        Self { format: Format::B8G8R8A8_UNORM, num_buffers: 3, width: 0, height: 0, color_space: None, present_mode: PresentMode::Vsync }
+    }
+}
+
+/// When a presented frame reaches the display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PresentMode {
+    /// Frames are shown in order, one per refresh: `present` waits when the display is behind,
+    /// so a loop runs at the refresh rate. No tearing. Every swapchain has it.
+    #[default]
+    Vsync,
+    /// Frames are shown at once, without waiting for the refresh: `present` does not wait and
+    /// the picture may tear.
+    Immediate,
+    /// `present` does not wait and nothing tears: at each refresh the display shows the newest
+    /// frame, older ones that were never shown are dropped.
+    Mailbox,
+}
+
+impl PresentMode {
+    pub const ALL: [PresentMode; 3] = [PresentMode::Vsync, PresentMode::Immediate, PresentMode::Mailbox];
+
+    /// "vsync", "immediate" or "mailbox".
+    pub fn name(self) -> &'static str {
+        match self {
+            PresentMode::Vsync => "vsync",
+            PresentMode::Immediate => "immediate",
+            PresentMode::Mailbox => "mailbox",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<PresentMode> {
+        PresentMode::ALL.into_iter().find(|m| m.name() == name)
     }
 }
 

@@ -2285,6 +2285,16 @@ impl DeviceImpl for WgpuDevice {
         .map_err(|e| Error::Backend(format!("unable to create wgpu surface: {e}")))?;
         Ok(pairs(&surface.get_capabilities(&gpu.adapter)))
     }
+
+    unsafe fn surface_present_modes(&self, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Vec<crate::PresentMode>> {
+        let gpu = self.gpu()?;
+        let surface = unsafe {
+            instance(BackendOptions::default())
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window })
+        }
+        .map_err(|e| Error::Backend(format!("unable to create wgpu surface: {e}")))?;
+        Ok(present_modes(&surface.get_capabilities(&gpu.adapter).present_modes))
+    }
 }
 
 /// The pairs of a surface that compushady has a name for: any format in sRGB, scRGB in half
@@ -2319,6 +2329,19 @@ fn wgpu_color_space(space: ColorSpace) -> wgpu::SurfaceColorSpace {
     }
 }
 
+fn wgpu_present_mode(mode: crate::PresentMode) -> wgpu::PresentMode {
+    match mode {
+        crate::PresentMode::Vsync => wgpu::PresentMode::Fifo,
+        crate::PresentMode::Immediate => wgpu::PresentMode::Immediate,
+        crate::PresentMode::Mailbox => wgpu::PresentMode::Mailbox,
+    }
+}
+
+/// The compushady modes among those a surface lists (Fifo is always there).
+fn present_modes(listed: &[wgpu::PresentMode]) -> Vec<crate::PresentMode> {
+    crate::PresentMode::ALL.into_iter().filter(|m| *m == crate::PresentMode::Vsync || listed.contains(&wgpu_present_mode(*m))).collect()
+}
+
 /// The compushady formats of a wgpu format.
 fn formats_of(format: wgpu::TextureFormat) -> impl Iterator<Item = Format> {
     Format::ALL.iter().copied().filter(move |f| wgpu_format(*f) == Some(format))
@@ -2332,6 +2355,7 @@ pub struct WgpuSwapchain {
     surface: wgpu::Surface<'static>,
     format: Format,
     space: ColorSpace,
+    present_mode: crate::PresentMode,
     config: Mutex<wgpu::SurfaceConfiguration>,
     blit: Mutex<Option<Blit>>,
 }
@@ -2434,11 +2458,14 @@ impl WgpuSwapchain {
         if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
             config.usage |= wgpu::TextureUsages::COPY_DST;
         }
-        config.present_mode = wgpu::PresentMode::Fifo;
+        if !present_modes(&caps.present_modes).contains(&desc.present_mode) {
+            return Err(super::unlisted_mode(desc.present_mode));
+        }
+        config.present_mode = wgpu_present_mode(desc.present_mode);
         config.desired_maximum_frame_latency = desc.num_buffers.saturating_sub(1).max(1);
         surface.configure(&gpu.device, &config);
         let format = if wanted == Some(config.format) { desc.format } else { formats_of(config.format).next().unwrap_or(desc.format) };
-        Ok(Self { gpu, window, surface, format, space, config: Mutex::new(config), blit: Mutex::new(None) })
+        Ok(Self { gpu, window, surface, format, space, present_mode: desc.present_mode, config: Mutex::new(config), blit: Mutex::new(None) })
     }
 
     fn blit(&self, format: wgpu::TextureFormat) -> Blit {
@@ -2522,6 +2549,10 @@ impl SwapchainImpl for WgpuSwapchain {
 
     fn set_hdr_metadata(&self, _metadata: &HdrMetadata) -> Result<()> {
         Err(Error::Unsupported("HDR metadata on the wgpu backend (wgpu sends none to the display)".into()))
+    }
+
+    fn present_mode(&self) -> crate::PresentMode {
+        self.present_mode
     }
 
     fn size(&self) -> (u32, u32) {

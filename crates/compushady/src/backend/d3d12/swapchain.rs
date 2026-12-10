@@ -13,8 +13,8 @@ use windows::core::Interface;
 
 use super::resource::{D3d12Resource, transition, weak};
 use super::{Logical, dxgi_format, hr};
-use crate::backend::{ResourceImpl, SwapchainImpl, dxgi_display, unlisted_pair};
-use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, SwapchainDesc};
+use crate::backend::{ResourceImpl, SwapchainImpl, dxgi_display, unlisted_mode, unlisted_pair};
+use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, PresentMode, SwapchainDesc};
 use crate::{Error, Format, Result};
 
 struct State {
@@ -31,6 +31,7 @@ pub struct D3d12Swapchain {
     /// The format asked for (the buffers of an `_SRGB` one are UNORM).
     wanted: Format,
     color_space: ColorSpace,
+    present_mode: PresentMode,
     state: Mutex<State>,
 }
 
@@ -94,6 +95,34 @@ pub fn surface_formats(window: RawWindowHandle) -> Result<Vec<(Format, ColorSpac
     Ok(pairs)
 }
 
+/// DXGI lets a windowed flip-model swapchain tear (Windows 10 1607 and later, where the
+/// hardware can).
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    let mut allowed = windows::core::BOOL::default();
+    factory
+        .cast::<IDXGIFactory5>()
+        .and_then(|f| unsafe { f.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &mut allowed as *mut _ as *mut _, size_of::<windows::core::BOOL>() as u32) })
+        .is_ok()
+        && allowed.as_bool()
+}
+
+fn factory() -> Result<IDXGIFactory2> {
+    unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(hr("unable to create IDXGIFactory2"))
+}
+
+/// A flip-model swapchain presented with sync interval 0 never waits and the compositor shows
+/// the newest frame at each refresh (mailbox); with the tearing flag, where DXGI has it, the
+/// frame is shown at once (immediate).
+pub fn surface_present_modes(window: RawWindowHandle) -> Result<Vec<PresentMode>> {
+    win32(window)?;
+    let mut modes = vec![PresentMode::Vsync];
+    if tearing(&factory()?) {
+        modes.push(PresentMode::Immediate);
+    }
+    modes.push(PresentMode::Mailbox);
+    Ok(modes)
+}
+
 impl D3d12Swapchain {
     pub fn new(logical: Arc<Logical>, window: RawWindowHandle, desc: &SwapchainDesc) -> Result<Self> {
         let hwnd = win32(window)?;
@@ -105,7 +134,10 @@ impl D3d12Swapchain {
         dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let format = buffer_format(desc.format)
             .ok_or_else(|| Error::Value(format!("{:?} cannot be used for a D3D12 swapchain", desc.format.name().unwrap_or("format"))))?;
-        let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.map_err(hr("unable to create IDXGIFactory2"))?;
+        let factory = factory()?;
+        if desc.present_mode == PresentMode::Immediate && !tearing(&factory) {
+            return Err(unlisted_mode(desc.present_mode));
+        }
         let (width, height) = if desc.width > 0 && desc.height > 0 { (desc.width, desc.height) } else { client_size(hwnd).unwrap_or((1, 1)) };
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
@@ -118,7 +150,7 @@ impl D3d12Swapchain {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: 0,
+            Flags: if desc.present_mode == PresentMode::Immediate { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
         };
         let swapchain: IDXGISwapChain1 =
             unsafe { factory.CreateSwapChainForHwnd(&logical.main().queue, hwnd, &sc_desc, None, None) }.map_err(hr("unable to create Swapchain"))?;
@@ -136,7 +168,7 @@ impl D3d12Swapchain {
         if color_space.is_hdr() {
             unsafe { swapchain.SetColorSpace1(dxgi_color_space(color_space)) }.map_err(hr("unable to set ColorSpace on Swapchain"))?;
         }
-        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, state: Mutex::new(State { backbuffers: Vec::new(), width, height }) };
+        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, present_mode: desc.present_mode, state: Mutex::new(State { backbuffers: Vec::new(), width, height }) };
         {
             let mut state = sc.state.lock().unwrap();
             sc.fetch_buffers(&mut state)?;
@@ -163,7 +195,9 @@ impl D3d12Swapchain {
         }
         self.logical.flush()?;
         state.backbuffers.clear();
-        unsafe { self.swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) }.map_err(hr("unable to resize Swapchain"))?;
+        // The flags of the creation, or the tearing one is lost.
+        let flags = if self.present_mode == PresentMode::Immediate { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+        unsafe { self.swapchain.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, flags) }.map_err(hr("unable to resize Swapchain"))?;
         self.fetch_buffers(state)
     }
 }
@@ -175,6 +209,10 @@ impl SwapchainImpl for D3d12Swapchain {
 
     fn color_space(&self) -> ColorSpace {
         self.color_space
+    }
+
+    fn present_mode(&self) -> PresentMode {
+        self.present_mode
     }
 
     fn display_info(&self) -> DisplayInfo {
@@ -251,7 +289,12 @@ impl SwapchainImpl for D3d12Swapchain {
             list.ResourceBarrier(&after);
             Ok(())
         })?;
-        unsafe { self.swapchain.Present(1, DXGI_PRESENT(0)) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))
+        let (interval, flags) = match self.present_mode {
+            PresentMode::Vsync => (1, DXGI_PRESENT(0)),
+            PresentMode::Immediate => (0, DXGI_PRESENT_ALLOW_TEARING),
+            PresentMode::Mailbox => (0, DXGI_PRESENT(0)),
+        };
+        unsafe { self.swapchain.Present(interval, flags) }.ok().map_err(|e| self.logical.or_lost(hr("unable to Present() Swapchain")(e)))
     }
 }
 

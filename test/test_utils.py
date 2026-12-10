@@ -413,6 +413,63 @@ print("colour spaces ok", tried)
         self.assertIn("colour spaces ok", out)
         print(out.strip())
 
+    _PRESENT_SCRIPT = """
+import time
+import compushady
+from compushady import Texture2D, formats
+from compushady.utils import App
+
+def raises(kind, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except kind:
+        return
+    raise AssertionError("expected {0}".format(kind.__name__))
+
+def rate(window, frames):
+    texture = Texture2D(128, 96, formats.B8G8R8A8_UNORM)
+    for _ in range(5):
+        assert app.poll()
+        window.present(texture)
+    start = time.time()
+    for _ in range(frames):
+        assert app.poll()
+        window.present(texture)
+    return frames / (time.time() - start)
+
+app = App()
+raises(ValueError, app.create_window, present_mode="fast")
+raises(ValueError, compushady.Swapchain, 0, formats.B8G8R8A8_UNORM, present_mode="fast")
+window = app.create_window(title="vsync", width=128, height=96)
+assert app.poll()
+assert window.present_mode == "vsync"
+modes = window.surface_present_modes()
+assert "vsync" in modes and set(modes) <= {"vsync", "immediate", "mailbox"}, modes
+rates = {"vsync": rate(window, 30)}
+window.close()
+for mode in ("immediate", "mailbox"):
+    if mode not in modes:
+        # refused, never replaced
+        raises(NotImplementedError, app.create_window, present_mode=mode)
+        continue
+    window = app.create_window(title=mode, width=128, height=96, present_mode=mode)
+    assert app.poll()
+    assert window.present_mode == mode
+    rates[mode] = rate(window, 200)
+    window.close()
+print("present modes ok", modes, " ".join("{0}={1:.0f}/s".format(m, r) for m, r in sorted(rates.items())))
+"""
+
+    @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
+    def test_window_present_modes(self):
+        # One App per process: run in a fresh interpreter.
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._PRESENT_SCRIPT], universal_newlines=True)
+        self.assertIn("present modes ok", out)
+        print(out.strip())
+
     _RUN_SCRIPT = """
 import compushady
 from compushady import Texture2D
