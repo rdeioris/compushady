@@ -283,13 +283,16 @@ class FrameworkTests(unittest.TestCase):
             self.assertEqual(array.data.ptr, buffer.cuda().ptr)
             self.assertEqual(array.shape, (COUNT,))
             self.assertEqual(cupy.asnumpy(array).tolist(), [i * 0.5 for i in range(COUNT)])
-        # and the reverse: CuPy writes in place, the shader reads
-        array += 10
+        # and the reverse: CuPy writes in place, the shader reads. set() and asarray() are plain
+        # copies: arithmetic would have CuPy compile a kernel, which needs the CUDA toolkit
+        array.set(cupy.asnumpy(array) + 10)
         cupy.cuda.Stream.null.synchronize()
         run(HALVE, buffer)
         self.assertEqual(words(buffer, "f"), tuple((i * 0.5 + 10) * 0.5 for i in range(COUNT)))
         # a CuPy array of its own becomes a buffer with one GPU copy
-        copy = compushady.from_dlpack(cupy.arange(COUNT, dtype=cupy.uint32), format=R32_UINT)
+        import numpy as host
+
+        copy = compushady.from_dlpack(cupy.asarray(host.arange(COUNT, dtype=host.uint32)), format=R32_UINT)
         self.assertEqual(words(copy), tuple(range(COUNT)))
 
     def test_torch(self):
