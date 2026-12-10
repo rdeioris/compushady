@@ -1836,7 +1836,7 @@ compushady = { version = "1.0.0-alpha.3", default-features = false, features = [
 
 The [examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run
 from a clone of the repository with `cargo run -p compushady --example <name>`. They include
-`devices`, `mandelbrot`, `triangle`, `indirect`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
+`devices`, `mandelbrot`, `triangle`, `indirect`, `meshlets`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
 [Android example](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
 
 ## License
