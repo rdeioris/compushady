@@ -257,18 +257,30 @@ def _numpy():
     return numpy
 
 
-def from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None):
-    """A new Buffer holding a copy of a CPU tensor: any object with ``__dlpack__`` (numpy
-    arrays, torch tensors...) or a "dltensor" capsule. The buffer has the tensor's size in
-    bytes and nothing of its dtype or shape. The tensor must be C-contiguous and on the CPU:
-    sharing GPU memory through DLPack is a separate feature (GPU memory export)."""
+def from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None, shared=False):
+    """A new Buffer holding a copy of a tensor: any object with ``__dlpack__`` (numpy arrays,
+    torch tensors, cupy arrays...) or a "dltensor" capsule. The buffer has the tensor's size in
+    bytes and nothing of its dtype or shape. The tensor must be C-contiguous, and on the CPU
+    or on CUDA.
+
+    A CUDA tensor is copied on the GPU, never through the CPU: the new buffer is a ``shared``
+    one (HEAP_DEFAULT only) that CUDA maps and copies into, on a device with
+    ``has_shared_memory`` that is the tensor's GPU. CUDA cannot hand its own memory to D3D12 or
+    Vulkan, so there is one GPU copy; to have none, create the shared buffer first and let the
+    framework write into ``buffer.cuda()``."""
     from . import _dlpack
 
-    tensor = _dlpack.Imported(obj)
+    tensor = _dlpack.Imported(obj, cuda=True)
     try:
         if not tensor.nbytes:
             raise ValueError("from_dlpack needs a tensor with at least one element")
-        buffer = Buffer(tensor.nbytes, heap_type, stride, format, device=device)
+        if tensor.on_cuda:
+            if heap_type != HEAP_DEFAULT:
+                raise ValueError("a CUDA tensor is copied into a HEAP_DEFAULT buffer")
+            buffer = Buffer(tensor.nbytes, heap_type, stride, format, device=device, shared=True)
+            buffer.cuda(tensor.device_id).copy_from(tensor.address, tensor.nbytes)
+            return buffer
+        buffer = Buffer(tensor.nbytes, heap_type, stride, format, device=device, shared=shared)
         staging = buffer if heap_type == HEAP_UPLOAD else Buffer(tensor.nbytes, HEAP_UPLOAD, device=device)
         staging.upload(tensor.memory)
         if staging is not buffer:
@@ -351,6 +363,20 @@ class Resource(_Labelled):
         ``Texture2D.adopt`` in another copy of compushady sharing its device. From now on it
         rests in COMMON between submissions."""
         return self.handle.export_native()
+
+    def export_shared(self):
+        """The memory of a resource created with ``shared=True`` as a ``SharedMemory``: an OS
+        handle (a new one at every call, closed with the object) and what an importer needs,
+        for CUDA (``Buffer.cuda()`` does it all), another Vulkan or D3D12 device, or
+        ``import_shared`` on another compushady device. The memory lives as long as the
+        resource or any import of it.
+
+        Nothing tells the importer when this device's work is done: the blocking calls
+        (``dispatch``, ``copy_to``) are done when they return; after ``*_submit`` calls wait
+        for the fence or ``device.wait_idle()`` before the other side reads, and let the other
+        side finish its writes before using the resource here. An exported texture rests in
+        COMMON (Vulkan: GENERAL) between submissions."""
+        return self.handle.export_shared()
 
     def copy_to_submit(self, destination, **kwargs):
         """Queue ``copy_to`` without waiting; returns a ``Fence``."""
@@ -518,6 +544,26 @@ class Resource(_Labelled):
         return self.handle.tile_depth
 
 
+def import_shared_texture(shared, device=None):
+    """A Texture1D, Texture2D or Texture3D of ``device`` over the memory of a ``SharedMemory``
+    another device exported from a shared texture, which describes it (size, format, slices,
+    mips): the same pixels, no copy. As ``Buffer.import_shared`` for the rest."""
+    if not isinstance(shared, SharedMemory):
+        raise TypeError("expected a SharedMemory, not {0}".format(type(shared).__name__))
+    device = device if device else get_current_device()
+    cls = {1: Texture1D, 2: Texture2D, 3: Texture3D}.get(shared.dimension)
+    if cls is None:
+        raise ValueError("the shared memory holds a buffer, not a texture")
+    self = cls.__new__(cls)
+    self.device = device
+    self.heap = None
+    self.format = shared.format
+    self.handle = device.import_texture(shared)
+    if shared.handle_type == SHARED_HANDLE_OPAQUE_FD:
+        shared.detach()
+    return self
+
+
 class Buffer(Resource):
     def __init__(
         self,
@@ -529,9 +575,13 @@ class Buffer(Resource):
         heap_offset=0,
         sparse=False,
         device=None,
+        shared=False,
     ):
+        """``shared``: the buffer's memory can be exported (``export_shared``, ``cuda()``):
+        HEAP_DEFAULT only, not sparse or in a heap, on a device with ``has_shared_memory``."""
         self.device = device if device else get_current_device()
         self.heap = heap
+        self.shared = bool(shared)
         self.handle = self.device.create_buffer(
             heap_type,
             size,
@@ -540,7 +590,52 @@ class Buffer(Resource):
             heap.handle if heap else None,
             heap_offset,
             sparse,
+            shared,
         )
+
+    @classmethod
+    def import_shared(cls, shared, size=None, stride=0, format=0, device=None):
+        """A Buffer of ``device`` over the memory of a ``SharedMemory`` another device exported
+        (``export_shared``): the same bytes, no copy. ``size`` None: the exporter's. Vulkan
+        imports Vulkan and D3D12 memory, D3D12 imports D3D12 memory, of the same GPU. The
+        handle stays the ``SharedMemory``'s to close, except a file descriptor (Linux), which
+        the import takes over."""
+        if not isinstance(shared, SharedMemory):
+            raise TypeError("expected a SharedMemory, not {0}".format(type(shared).__name__))
+        self = cls.__new__(cls)
+        self.device = device if device else get_current_device()
+        self.heap = None
+        self.shared = True
+        self.handle = self.device.import_buffer(shared, shared.resource_size if size is None else size, stride, format)
+        if shared.handle_type == SHARED_HANDLE_OPAQUE_FD:
+            shared.detach()
+        return self
+
+    def cuda(self, cuda_device=None):
+        """The memory of a ``shared`` buffer mapped into CUDA (``compushady.cuda.CudaMemory``):
+        a device pointer, ``__cuda_array_interface__`` and DLPack on a CUDA device, with no
+        copy. Mapped once and kept; the mapping and what is made from it keep the buffer
+        alive. ``cuda_device``: the CUDA ordinal of this buffer's GPU, when it cannot be told."""
+        from . import cuda
+
+        if not getattr(self, "shared", False) or getattr(self, "_parent", None) is not None:
+            raise ValueError("only buffers created with shared=True are mapped into CUDA (not their views)")
+        memory = getattr(self, "_cuda", None)
+        if memory is None or memory.closed:
+            memory = self._cuda = cuda.CudaMemory(self.handle, cuda_device)
+        return memory
+
+    @property
+    def __cuda_array_interface__(self):
+        """Shared buffers only (an AttributeError otherwise, or without CUDA): flat uint8."""
+        from . import cuda
+
+        if not getattr(self, "shared", False):
+            raise AttributeError("__cuda_array_interface__ (the buffer was not created with shared=True)")
+        try:
+            return self.cuda().__cuda_array_interface__
+        except (cuda.CudaError, ValueError) as e:
+            raise AttributeError("__cuda_array_interface__ ({0})".format(e))
 
     @classmethod
     def adopt(cls, device, native, size, heap_type=HEAP_DEFAULT, stride=0, format=0, owner=None):
@@ -549,6 +644,7 @@ class Buffer(Resource):
         self = cls.__new__(cls)
         self.device = device
         self.heap = None
+        self.shared = False
         self.handle = device.adopt_buffer(native, size, heap_type, stride, format, owner)
         return self
 
@@ -606,6 +702,9 @@ class Buffer(Resource):
         buffer itself is such an object too, of flat uint8. Read-only for readback buffers."""
         from . import _dlpack
 
+        if getattr(self, "shared", False):
+            # device memory: a CUDA tensor (and __cuda_array_interface__), see cuda()
+            return self.cuda().view(dtype, shape, offset)
         self.map()  # refuses what cannot be mapped
         return _dlpack.View(self, dtype, shape, offset, self.handle.heap_type == HEAP_READBACK)
 
@@ -616,6 +715,8 @@ class Buffer(Resource):
         return self.as_dlpack().__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
 
     def __dlpack_device__(self):
+        if getattr(self, "shared", False):
+            return self.cuda().__dlpack_device__()  # (kDLCUDA, ordinal)
         return (1, 0)  # kDLCPU: the mapping is system memory
 
     def upload_numpy(self, array, offset=0):
@@ -645,6 +746,7 @@ class Buffer(Resource):
         view.device = self.device
         view.heap = None
         view.handle = self.handle.buffer_view(offset, size, stride, format)
+        view.shared = False  # a view exports nothing
         view._parent = self
         return view
 
@@ -661,6 +763,7 @@ class Texture1D(Resource):
         device=None,
         mips=1,
         mutable_format=False,
+        shared=False,
     ):
         self.device = device if device else get_current_device()
         self.heap = heap
@@ -668,7 +771,7 @@ class Texture1D(Resource):
             mips = width.bit_length()
         self.format = format
         self.handle = self.device.create_texture1d(
-            width, format, heap.handle if heap else None, heap_offset, slices, sparse, mips, mutable_format
+            width, format, heap.handle if heap else None, heap_offset, slices, sparse, mips, mutable_format, shared
         )
 
     @property
@@ -697,8 +800,11 @@ class Texture2D(Resource):
         device=None,
         mips=1,
         mutable_format=False,
+        shared=False,
     ):
-        """``mips``: mip levels (0 for the whole chain down to 1x1)."""
+        """``mips``: mip levels (0 for the whole chain down to 1x1). ``shared``: the texture's
+        memory can be exported (``export_shared``): not sparse, in a heap, depth or planar, on
+        a device with ``has_shared_memory``."""
         self.device = device if device else get_current_device()
         self.heap = heap
         if mips == 0:
@@ -714,6 +820,7 @@ class Texture2D(Resource):
             sparse,
             mips,
             mutable_format,
+            shared,
         )
 
     @classmethod
@@ -762,6 +869,7 @@ class Texture3D(Resource):
         device=None,
         mips=1,
         mutable_format=False,
+        shared=False,
     ):
         self.device = device if device else get_current_device()
         self.heap = heap
@@ -778,6 +886,7 @@ class Texture3D(Resource):
             sparse,
             mips,
             mutable_format,
+            shared,
         )
 
     @property
@@ -1179,6 +1288,7 @@ class Compute(_NamedBind):
 
 
 from compushady._native import Device  # noqa: E402,F401  (Device.adopt)
+from compushady._native import SharedMemory, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_HANDLE_D3D12_RESOURCE  # noqa: E402,F401
 from compushady._native import DisplayInfo  # noqa: E402,F401  (Swapchain.display_info)
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)

@@ -621,6 +621,19 @@ pub unsafe extern "C" fn compushady_device_has_heap_acceleration_structures(devi
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().heap_acceleration_structures) as u32
 }
 
+/// 1 when buffers and textures can be created shared and shared memory imported
+/// (`Capabilities::shared_memory`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_shared_memory(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().shared_memory) as u32
+}
+
+/// Bit of the `sparse` argument and field of the create functions: a sparse resource.
+pub const COMPUSHADY_RESOURCE_SPARSE: u32 = 1;
+/// Bit of the `sparse` argument and field of the create functions: a shared resource, whose
+/// memory `compushady_resource_export_shared` exports.
+pub const COMPUSHADY_RESOURCE_SHARED: u32 = 2;
+
 /// What every buffer view offset is a multiple of (`Limits::min_buffer_view_offset_alignment`);
 /// 0 for a NULL device.
 #[unsafe(no_mangle)]
@@ -628,6 +641,7 @@ pub unsafe extern "C" fn compushady_device_min_buffer_view_offset_alignment(devi
     unsafe { device.as_ref() }.map_or(0, |d| d.0.limits().min_buffer_view_offset_alignment)
 }
 
+/// `sparse` is a combination of `COMPUSHADY_RESOURCE_SPARSE` (1) and `COMPUSHADY_RESOURCE_SHARED`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_buffer(
     device: *const CompushadyDevice,
@@ -647,7 +661,8 @@ pub unsafe extern "C" fn compushady_device_create_buffer(
             heap_type: heap_type(heap_type_id, cs::Error::Buffer)?,
             stride,
             format: (format > 0).then_some(cs::Format(format)),
-            sparse: sparse != 0,
+            sparse: sparse & COMPUSHADY_RESOURCE_SPARSE != 0,
+            shared: sparse & COMPUSHADY_RESOURCE_SHARED != 0,
         };
         let heap = unsafe { heap_arg(heap, heap_offset) };
         let r = d.0.create_buffer_placed(desc, heap.as_ref().map(|(h, o)| (h, *o))).check()?;
@@ -655,7 +670,8 @@ pub unsafe extern "C" fn compushady_device_create_buffer(
     })
 }
 
-/// A texture description for `compushady_device_create_texture2`. `dimension` is 1, 2 or 3.
+/// A texture description for `compushady_device_create_texture2`. `dimension` is 1, 2 or 3;
+/// `sparse` is a combination of `COMPUSHADY_RESOURCE_SPARSE` (1) and `COMPUSHADY_RESOURCE_SHARED`.
 #[repr(C)]
 pub struct CompushadyTextureDesc {
     pub dimension: u32,
@@ -678,7 +694,8 @@ unsafe fn texture_desc(desc: *const CompushadyTextureDesc) -> Result<cs::Texture
         v => return Err(set_error(COMPUSHADY_ERROR_VALUE, format!("invalid texture dimension {v}"))),
     };
     desc.slices = t.slices;
-    desc.sparse = t.sparse != 0;
+    desc.sparse = t.sparse & COMPUSHADY_RESOURCE_SPARSE != 0;
+    desc.shared = t.sparse & COMPUSHADY_RESOURCE_SHARED != 0;
     desc.mips = t.mips;
     desc.mutable_format = t.mutable_format != 0;
     Ok(desc)
@@ -743,6 +760,7 @@ pub unsafe extern "C" fn compushady_device_adopt_buffer(
             stride,
             format: (format > 0).then_some(cs::Format(format)),
             sparse: false,
+            shared: false,
         };
         let r = unsafe { d.0.adopt_buffer(n, desc) }.check()?;
         unsafe { out(resource, CompushadyResource(r)) }
@@ -763,6 +781,69 @@ pub unsafe extern "C" fn compushady_device_adopt_texture(
         let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
         let desc = unsafe { texture_desc(desc)? };
         let r = unsafe { d.0.adopt_texture(n, desc) }.check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// Writes the memory of `resource`, created shared, as a `SharedMemory` (80 bytes: version,
+/// handle_type, handle, size, offset, dedicated, memory_type, dimension, format, width, height,
+/// depth, slices, mips, mutable_format, resource_size) for another API or device to import:
+/// CUDA, Vulkan, D3D12, or `compushady_device_import_buffer`. Every call writes a new handle,
+/// the caller's to close (`compushady_shared_memory_close`). Wait for the work that writes the
+/// resource before the importer reads it (`compushady_device_wait_idle`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_export_shared(resource: *const CompushadyResource, shared: *mut cs::SharedMemory) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let dst = unsafe { shared.as_mut() }.ok_or_else(|| value_error("NULL shared memory".into()))?;
+        *dst = r.0.export_shared().check()?;
+        Ok(())
+    })
+}
+
+/// Closes the handle of a `SharedMemory` (not a file descriptor an importer took over).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_memory_close(shared: *const cs::SharedMemory) -> i32 {
+    guard(|| {
+        let s = unsafe { shared.as_ref() }.ok_or_else(|| value_error("NULL shared memory".into()))?;
+        unsafe { s.close() }.check()
+    })
+}
+
+/// A buffer of `device` over the memory `shared` names, of the exporter's size, stride and
+/// format (as `compushady_device_create_buffer`). The handle stays the caller's, except a file
+/// descriptor, which a successful import takes over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_import_buffer(
+    device: *const CompushadyDevice,
+    shared: *const cs::SharedMemory,
+    size: u64,
+    stride: u32,
+    format: u32,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let s = unsafe { shared.as_ref() }.ok_or_else(|| value_error("NULL shared memory".into()))?;
+        let desc = cs::BufferDesc { size, stride, format: (format > 0).then_some(cs::Format(format)), shared: true, ..Default::default() };
+        let r = unsafe { d.0.import_buffer(s, desc) }.check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// As `compushady_device_import_buffer`, for a texture of `desc` (the exporter's).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_import_texture(
+    device: *const CompushadyDevice,
+    shared: *const cs::SharedMemory,
+    desc: *const CompushadyTextureDesc,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let s = unsafe { shared.as_ref() }.ok_or_else(|| value_error("NULL shared memory".into()))?;
+        let desc = unsafe { texture_desc(desc)? };
+        let r = unsafe { d.0.import_texture(s, desc) }.check()?;
         unsafe { out(resource, CompushadyResource(r)) }
     })
 }
@@ -851,7 +932,7 @@ pub unsafe extern "C" fn compushady_resource_texture_desc(resource: *const Compu
             slices: t.slices,
             mips: t.mips,
             format: t.format.0,
-            sparse: t.sparse as u32,
+            sparse: t.sparse as u32 * COMPUSHADY_RESOURCE_SPARSE | t.shared as u32 * COMPUSHADY_RESOURCE_SHARED,
             mutable_format: t.mutable_format as u32,
         };
         Ok(())

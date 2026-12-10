@@ -1,4 +1,5 @@
-"""DLPack interop for CPU memory: mapped buffers out, CPU tensors in.
+"""DLPack interop: mapped buffers out and CPU tensors in, and the device memory of shared
+buffers out as CUDA tensors (see cuda.py).
 
 The exported tensors are built and deleted by the native library (see dlpack.rs): no Python
 code runs when a consumer drops one, so that can happen on any thread, at interpreter exit or
@@ -14,6 +15,7 @@ _lib = _native._lib
 _vp = ctypes.c_void_p
 
 kDLCPU = 1
+kDLCUDA = 2
 kDLCUDAHost = 3
 
 _DEVICE_NAMES = {
@@ -41,6 +43,11 @@ _CODES = {"int": 0, "uint": 1, "float": 2, "bfloat": 4, "complex": 5, "bool": 6}
 _DTYPE = re.compile(r"^(bool|uint|int|float|bfloat|complex)(\d*)$")
 
 _native._sig("compushady_resource_dlpack", [_vp, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_int64), ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_vp)])
+_native._sig(
+    "compushady_resource_dlpack_device",
+    [_vp, ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int64), ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32]
+    + [ctypes.POINTER(ctypes.c_int64), ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(_vp)],
+)
 _native._sig("compushady_dlpack_live", [], ctypes.c_uint64)
 _native._sig("compushady_dlpack_delete", [_vp, ctypes.c_uint32], None)
 _native._sig("compushady_dlpack_capsule_name", [ctypes.c_uint32], _vp)
@@ -162,6 +169,25 @@ def export(resource, code, bits, shape, offset, readonly, stream=None, max_versi
         raise
 
 
+def export_device(resource, address, device, users, code, bits, shape, offset, versioned):
+    """The PyCapsule of ``__dlpack__`` for the device memory of the shared native ``resource``,
+    which another API mapped at ``address`` on DLPack ``device`` (type, id). ``users``: a
+    ``ctypes.c_int64`` the caller keeps, one more for every such tensor not yet deleted."""
+    dims = (ctypes.c_int64 * len(shape))(*shape)
+    managed = _vp()
+    flags = _VERSIONED if versioned else 0
+    _native._check(
+        _lib.compushady_resource_dlpack_device(
+            resource, address, device[0], device[1], ctypes.byref(users), offset, code, bits, dims, len(shape), flags, ctypes.byref(managed)
+        )
+    )
+    try:
+        return _capsule_new(managed, _NAMES[1 if versioned else 0], _destructor)
+    except BaseException:
+        _lib.compushady_dlpack_delete(managed, 1 if versioned else 0)
+        raise
+
+
 class View(object):
     """What ``Buffer.as_dlpack`` returns: the buffer's memory with a dtype and a shape, for
     ``from_dlpack`` of numpy, torch and the like. It keeps the buffer alive."""
@@ -183,9 +209,11 @@ class View(object):
 
 class Imported(object):
     """The tensor of a DLPack producer (or of a "dltensor" capsule), consumed: ``memory`` is its
-    bytes in place, valid until ``close()`` calls the producer's deleter."""
+    bytes in place, valid until ``close()`` calls the producer's deleter. With ``cuda``, CUDA
+    tensors are taken too: ``memory`` is None and ``address`` their device pointer, on CUDA
+    device ``device_id``."""
 
-    def __init__(self, obj):
+    def __init__(self, obj, cuda=False):
         self._managed = None
         if type(obj).__name__ == "PyCapsule":
             capsule = obj
@@ -193,7 +221,7 @@ class Imported(object):
             if not hasattr(obj, "__dlpack__"):
                 raise TypeError("from_dlpack needs an object with __dlpack__, not {0}".format(type(obj).__name__))
             if hasattr(obj, "__dlpack_device__"):
-                _check_device(int(obj.__dlpack_device__()[0]))
+                _check_device(int(obj.__dlpack_device__()[0]), cuda)
             try:
                 capsule = obj.__dlpack__(max_version=(1, 0))
             except TypeError:  # a producer older than DLPack 1.0
@@ -210,7 +238,7 @@ class Imported(object):
         else:
             raise ValueError("not a DLPack capsule, or one that was already consumed")
         tensor = managed.dl_tensor
-        _check_device(tensor.device.device_type)
+        _check_device(tensor.device.device_type, cuda)
         if tensor.dtype.lanes != 1 or tensor.dtype.bits % 8:
             raise BufferError("unsupported DLPack data type: {0} bits, {1} lanes".format(tensor.dtype.bits, tensor.dtype.lanes))
         self.code, self.bits = tensor.dtype.code, tensor.dtype.bits
@@ -225,7 +253,13 @@ class Imported(object):
                     raise BufferError("from_dlpack needs a C-contiguous tensor: make it contiguous first")
                 expected *= self.shape[i]
         self.nbytes = count * (self.bits // 8)
-        self.memory = (ctypes.c_ubyte * self.nbytes).from_address((tensor.data or 0) + tensor.byte_offset) if self.nbytes else b""
+        self.address = (tensor.data or 0) + tensor.byte_offset
+        self.on_cuda = tensor.device.device_type == kDLCUDA
+        self.device_id = tensor.device.device_id
+        if self.on_cuda:
+            self.memory = None
+        else:
+            self.memory = (ctypes.c_ubyte * self.nbytes).from_address(self.address) if self.nbytes else b""
         # consumed from here on: the capsule no longer deletes the tensor, close() does
         if _capsule_set_name(capsule, _NAMES[2 + versioned]) != 0:
             raise ValueError("unable to consume the DLPack capsule")
@@ -237,9 +271,8 @@ class Imported(object):
             _lib.compushady_dlpack_delete(managed, self._versioned)
 
 
-def _check_device(device_type):
-    if device_type not in (kDLCPU, kDLCUDAHost):
+def _check_device(device_type, cuda=False):
+    if device_type not in (kDLCPU, kDLCUDAHost) and not (cuda and device_type == kDLCUDA):
         raise BufferError(
-            "from_dlpack copies CPU tensors only and this one is on {0}: move it to the CPU first "
-            "(sharing GPU memory through DLPack is a separate feature, GPU memory export)".format(_device_name(device_type))
+            "from_dlpack copies CPU and CUDA tensors only and this one is on {0}: move it to the CPU first".format(_device_name(device_type))
         )

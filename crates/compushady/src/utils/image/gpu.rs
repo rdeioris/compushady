@@ -208,7 +208,7 @@ pub fn load_texture_from(device: &Device, file: &TextureFile, format: Option<For
         Some(f) if f == d.format || srgb_twin(d.format) == Some(f) => f,
         Some(f) => return Err(Error::Value(format!("the file holds {}, not {}", format_name(d.format), format_name(f)))),
     };
-    let texture = device.create_texture(TextureDesc { dimension: d.dimension, width: d.width, height: d.height, depth: d.depth, format, mips: d.mips, slices: d.layers, sparse: false, mutable_format: false })?;
+    let texture = device.create_texture(TextureDesc { dimension: d.dimension, width: d.width, height: d.height, depth: d.depth, format, mips: d.mips, slices: d.layers, sparse: false, mutable_format: false, shared: false })?;
     let first = texture.plane_layout(0, Plane::All)?;
     let size = first.size.max(first.row_pitch as u64 * first.blocks_high as u64 * d.depth as u64);
     let up = device.create_buffer(BufferDesc { size, heap_type: HeapType::Upload, ..Default::default() })?;

@@ -432,6 +432,27 @@ class _NativeResource(ctypes.Structure):
     _fields_ = [("version", ctypes.c_uint32), ("handles", ctypes.c_uint64 * 2), ("offset", ctypes.c_uint64), ("state", ctypes.c_uint32)]
 
 
+class _SharedMemory(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("handle_type", ctypes.c_uint32),
+        ("handle", ctypes.c_uint64),
+        ("size", ctypes.c_uint64),
+        ("offset", ctypes.c_uint64),
+        ("dedicated", ctypes.c_uint32),
+        ("memory_type", ctypes.c_uint32),
+        ("dimension", ctypes.c_uint32),
+        ("format", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("depth", ctypes.c_uint32),
+        ("slices", ctypes.c_uint32),
+        ("mips", ctypes.c_uint32),
+        ("mutable_format", ctypes.c_uint32),
+        ("resource_size", ctypes.c_uint64),
+    ]
+
+
 class _VideoEncoderDesc(ctypes.Structure):
     _fields_ = [
         ("codec", ctypes.c_uint32),
@@ -551,6 +572,11 @@ _sig("compushady_device_adopt_native", [ctypes.POINTER(_NativeDevice), _out])
 _sig("compushady_resource_export_native", [_vp, ctypes.POINTER(_NativeResource)])
 _sig("compushady_device_adopt_buffer", [_vp, ctypes.POINTER(_NativeResource), _u32, _u64, _u32, _u32, _out])
 _sig("compushady_device_adopt_texture", [_vp, ctypes.POINTER(_NativeResource), ctypes.POINTER(_TextureDesc), _out])
+_sig("compushady_device_has_shared_memory", [_vp], _u32)
+_sig("compushady_resource_export_shared", [_vp, ctypes.POINTER(_SharedMemory)])
+_sig("compushady_shared_memory_close", [ctypes.POINTER(_SharedMemory)])
+_sig("compushady_device_import_buffer", [_vp, ctypes.POINTER(_SharedMemory), _u64, _u32, _u32, _out])
+_sig("compushady_device_import_texture", [_vp, ctypes.POINTER(_SharedMemory), ctypes.POINTER(_TextureDesc), _out])
 _sig("compushady_device_create_sampler2", [_vp, ctypes.POINTER(_SamplerDesc), _out])
 _sig("compushady_texture_view", [_vp, ctypes.POINTER(_ViewDesc), _out])
 _sig("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(_FormatCaps)])
@@ -985,6 +1011,72 @@ class _Handle(object):
             self._as_parameter_ = None
 
 
+# The `sparse` argument and field of the create functions: bits.
+_RESOURCE_SPARSE, _RESOURCE_SHARED = 1, 2
+
+# SharedMemory.handle_type (the values of VkExternalMemoryHandleTypeFlagBits)
+SHARED_HANDLE_OPAQUE_FD = 0x1
+SHARED_HANDLE_OPAQUE_WIN32 = 0x2
+SHARED_HANDLE_D3D12_RESOURCE = 0x40
+
+
+class SharedMemory(object):
+    """The memory of a shared buffer or texture as an OS handle (``Resource.export_shared``),
+    with what an importer needs: ``handle_type`` (a ``SHARED_HANDLE_*`` constant), ``handle``
+    (a Windows HANDLE or a file descriptor), ``size`` (bytes of the allocation), ``offset``,
+    ``dedicated``, ``memory_type`` (Vulkan), ``resource_size`` and, for a texture,
+    ``dimension`` (0 for a buffer), ``format``, ``width``, ``height``, ``depth``, ``slices``,
+    ``mips`` and ``mutable_format``.
+
+    The handle is this object's: ``close()`` (or the end of a ``with`` block, or the object's
+    end) closes it, which every importer allows once it has imported the memory. ``detach()``
+    gives it away instead: for a file descriptor handed to an importer that takes it over
+    (Vulkan, CUDA)."""
+
+    def __init__(self, native):
+        self._native = native
+        self._open = True
+        for field, _ in _SharedMemory._fields_:
+            setattr(self, field, getattr(native, field))
+
+    def close(self):
+        if self._open:
+            self._open = False
+            _check(_lib.compushady_shared_memory_close(ctypes.byref(self._native)))
+
+    def detach(self):
+        """The handle, no longer closed by this object."""
+        self._open = False
+        return self.handle
+
+    @property
+    def closed(self):
+        return not self._open
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # interpreter shutdown
+            pass
+
+    def __repr__(self):
+        return "SharedMemory(handle_type={0:#x}, handle={1:#x}, size={2}, dimension={3})".format(self.handle_type, self.handle, self.size, self.dimension)
+
+
+def _shared_arg(shared):
+    if not isinstance(shared, SharedMemory):
+        raise TypeError("expected a SharedMemory, not {0}".format(type(shared).__name__))
+    if shared.closed:
+        raise ValueError("the shared memory handle was closed or detached")
+    return ctypes.byref(shared._native)
+
+
 class _Labelled(_Handle):
     """A handle whose C API has ``compushady_<_label_kind>_set_label``."""
 
@@ -1137,25 +1229,38 @@ class Device(_Handle):
     def create_heap(self, heap_type, size):
         return Heap(_create(_lib.compushady_device_create_heap, self, heap_type, size))
 
-    def create_buffer(self, heap_type, size, stride=0, format=0, heap=None, heap_offset=0, sparse=False):
-        handle = _create(
-            _lib.compushady_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, 1 if sparse else 0
-        )
+    def create_buffer(self, heap_type, size, stride=0, format=0, heap=None, heap_offset=0, sparse=False, shared=False):
+        flags = (_RESOURCE_SPARSE if sparse else 0) | (_RESOURCE_SHARED if shared else 0)
+        handle = _create(_lib.compushady_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, flags)
         return Resource(handle, heap)
 
-    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1, mutable_format=False):
-        desc = _TextureDesc(dimension, width, height, depth, slices, mips, format, 1 if sparse else 0, 1 if mutable_format else 0)
+    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1, mutable_format=False, shared=False):
+        flags = (_RESOURCE_SPARSE if sparse else 0) | (_RESOURCE_SHARED if shared else 0)
+        desc = _TextureDesc(dimension, width, height, depth, slices, mips, format, flags, 1 if mutable_format else 0)
         handle = _create(_lib.compushady_device_create_texture2, self, ctypes.byref(desc), heap, heap_offset)
         return Resource(handle, heap)
 
-    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False):
-        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format)
+    def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False):
+        return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared)
 
-    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False):
-        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format)
+    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False):
+        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared)
 
-    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1, mutable_format=False):
-        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse, mips, mutable_format)
+    def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1, mutable_format=False, shared=False):
+        return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse, mips, mutable_format, shared)
+
+    def import_buffer(self, shared, size, stride=0, format=0):
+        """A buffer of this device over the memory of a ``SharedMemory``."""
+        return Resource(_create(_lib.compushady_device_import_buffer, self, _shared_arg(shared), size, stride, format))
+
+    def import_texture(self, shared):
+        """A texture of this device over the memory of a ``SharedMemory`` (which describes it)."""
+        if shared.dimension == 0:
+            raise ValueError("the shared memory holds a buffer, not a texture")
+        desc = _TextureDesc(
+            shared.dimension, shared.width, shared.height, shared.depth, shared.slices, shared.mips, shared.format, _RESOURCE_SHARED, shared.mutable_format
+        )
+        return Resource(_create(_lib.compushady_device_import_texture, self, _shared_arg(shared), ctypes.byref(desc)))
 
     def create_sampler(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag):
         return Sampler(
@@ -1409,6 +1514,12 @@ class Device(_Handle):
         return bool(_lib.compushady_device_has_dynamic_constant_buffers(self))
 
     @property
+    def has_shared_memory(self):
+        """Buffers and textures can be created ``shared`` and shared memory imported
+        (``Capabilities::shared_memory``): D3D12, and Vulkan with external memory."""
+        return bool(_lib.compushady_device_has_shared_memory(self))
+
+    @property
     def has_heap_acceleration_structures(self):
         """TLASes go in descriptor heaps and bindless slots (``Capabilities::heap_acceleration_structures``)."""
         return bool(_lib.compushady_device_has_heap_acceleration_structures(self))
@@ -1636,6 +1747,12 @@ class Resource(_Labelled):
         native = _NativeResource()
         _check(_lib.compushady_resource_export_native(self, ctypes.byref(native)))
         return ctypes.string_at(ctypes.addressof(native), ctypes.sizeof(native))
+
+    def export_shared(self):
+        """The memory of a resource created ``shared``, as a ``SharedMemory`` with a new handle."""
+        native = _SharedMemory()
+        _check(_lib.compushady_resource_export_shared(self, ctypes.byref(native)))
+        return SharedMemory(native)
 
     def upload(self, data, offset=0):
         ptr, length, keep = _readable(data)

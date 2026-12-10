@@ -1,4 +1,5 @@
-//! DLPack export of mapped buffers (CPU memory).
+//! DLPack export of mapped buffers (CPU memory) and of shared buffers another API mapped
+//! (device memory: CUDA).
 //!
 //! The managed tensor, its shape and what keeps the memory alive are one allocation owned by
 //! this library, and the deleter is native code: consumers call it from any thread and while a
@@ -7,7 +8,7 @@
 //! needs through pointers the Python module hands over once (`compushady_dlpack_python`).
 
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use compushady as cs;
 
@@ -75,17 +76,22 @@ enum Managed {
     Versioned(DLManagedTensorVersioned),
 }
 
-/// What the tensor points into: the buffer's mapping (which keeps the buffer) or a copy.
+/// What the tensor points into: the buffer's mapping (which keeps the buffer), a copy, or
+/// the buffer's device memory as another API mapped it (the buffer is kept; the mapping is the
+/// caller's, who learns from `Export::users` when no tensor uses it any more).
 #[allow(dead_code)]
 enum Memory {
     Mapped(cs::Mapped),
     Copy(Vec<u64>),
+    Device(cs::Resource),
 }
 
 struct Export {
     _memory: Memory,
     _shape: Vec<i64>,
     managed: Managed,
+    /// The caller's count of tensors over one device mapping (NULL: none): one less on drop.
+    users: *const AtomicI64,
 }
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -93,7 +99,124 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 impl Drop for Export {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::SeqCst);
+        if let Some(users) = unsafe { self.users.as_ref() } {
+            users.fetch_sub(1, Ordering::SeqCst);
+        }
     }
+}
+
+/// The managed tensor of `memory` at `data`, boxed with what it needs: `*managed` gets it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn publish(memory: Memory, mut dims: Vec<i64>, data: *mut c_void, device: DLDevice, code: u32, bits: u32, versioned: bool, dl_flags: u64, users: *const AtomicI64, managed: *mut *mut c_void) {
+    let tensor = DLTensor {
+        data,
+        device,
+        ndim: dims.len() as i32,
+        dtype: DLDataType { code: code as u8, bits: bits as u8, lanes: 1 },
+        // The Vec's heap block does not move when the Vec does.
+        shape: if dims.is_empty() { std::ptr::null_mut() } else { dims.as_mut_ptr() },
+        strides: std::ptr::null_mut(),
+        byte_offset: 0,
+    };
+    let inner = if versioned {
+        Managed::Versioned(DLManagedTensorVersioned {
+            version: DLPackVersion { major: 1, minor: 0 },
+            manager_ctx: std::ptr::null_mut(),
+            deleter: Some(delete_versioned),
+            flags: dl_flags,
+            dl_tensor: tensor,
+        })
+    } else {
+        Managed::Legacy(DLManagedTensor { dl_tensor: tensor, manager_ctx: std::ptr::null_mut(), deleter: Some(delete_legacy) })
+    };
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    if let Some(users) = unsafe { users.as_ref() } {
+        users.fetch_add(1, Ordering::SeqCst);
+    }
+    let export = Box::into_raw(Box::new(Export { _memory: memory, _shape: dims, managed: inner, users }));
+    unsafe {
+        *managed = match &mut (*export).managed {
+            Managed::Legacy(m) => {
+                m.manager_ctx = export as *mut c_void;
+                m as *mut DLManagedTensor as *mut c_void
+            }
+            Managed::Versioned(m) => {
+                m.manager_ctx = export as *mut c_void;
+                m as *mut DLManagedTensorVersioned as *mut c_void
+            }
+        };
+    }
+}
+
+/// The checks of a tensor's type and shape: its dimensions and its size in bytes.
+unsafe fn tensor_layout(code: u32, bits: u32, shape: *const i64, ndim: u32) -> Result<(Vec<i64>, u64), i32> {
+    if shape.is_null() && ndim != 0 {
+        return Err(value_error("unexpected NULL pointer".into()));
+    }
+    if code > u8::MAX as u32 || bits == 0 || !bits.is_multiple_of(8) || bits > u8::MAX as u32 {
+        return Err(value_error(format!("unsupported DLPack data type: code {code}, {bits} bits")));
+    }
+    if ndim > 64 {
+        return Err(value_error(format!("too many dimensions: {ndim}")));
+    }
+    let dims: Vec<i64> = if ndim == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(shape, ndim as usize) }.to_vec() };
+    let mut bytes = (bits / 8) as u64;
+    for &d in &dims {
+        let d = u64::try_from(d).map_err(|_| value_error(format!("negative dimension: {d}")))?;
+        bytes = bytes.checked_mul(d).ok_or_else(|| value_error("the shape is too big".into()))?;
+    }
+    Ok((dims, bytes))
+}
+
+/// A DLPack managed tensor over the device memory of a shared buffer, which another API
+/// imported and mapped at `address` (CUDA: the `CUdeviceptr` of the whole buffer): `ndim`
+/// dimensions of `shape`, elements of `code` and `bits`, starting `offset` bytes in, on device
+/// (`device_type`, `device_id`), e.g. (kDLCUDA, ordinal). `flags`: `COMPUSHADY_DLPACK_VERSIONED`
+/// or 0. The tensor keeps the buffer alive until its deleter is called, on any thread. It
+/// cannot keep the other API's mapping: `users` (may be NULL) points to an int64 that is one
+/// more for every such tensor alive, updated atomically; the caller unmaps once it is 0, and
+/// keeps the int64 itself until then.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_dlpack_device(
+    resource: *const CompushadyResource,
+    address: u64,
+    device_type: i32,
+    device_id: i32,
+    users: *mut i64,
+    offset: u64,
+    code: u32,
+    bits: u32,
+    shape: *const i64,
+    ndim: u32,
+    flags: u32,
+    managed: *mut *mut c_void,
+) -> i32 {
+    guard(|| {
+        if managed.is_null() || address == 0 {
+            return Err(value_error("unexpected NULL pointer".into()));
+        }
+        if flags & !COMPUSHADY_DLPACK_VERSIONED != 0 {
+            return Err(value_error("device memory is exported as it is: no copy, never read-only".into()));
+        }
+        if device_type == DL_CPU {
+            return Err(value_error("device memory is not on the CPU".into()));
+        }
+        let (dims, bytes) = unsafe { tensor_layout(code, bits, shape, ndim)? };
+        let r = &unsafe { obj(resource)? }.0;
+        let len = r.size();
+        if !r.info().buffer.is_some_and(|b| b.shared) {
+            return Err(value_error("only shared buffers have their device memory mapped by another API".into()));
+        }
+        if offset > len || bytes > len - offset {
+            return Err(value_error(format!("{bytes} bytes at offset {offset} do not fit the {len} bytes of the buffer")));
+        }
+        let data = (address + offset) as usize as *mut c_void;
+        let versioned = flags & COMPUSHADY_DLPACK_VERSIONED != 0;
+        // An i64 the caller owns, updated atomically from here on.
+        let users = users as *const AtomicI64;
+        unsafe { publish(Memory::Device(r.clone()), dims, data, DLDevice { device_type, device_id }, code, bits, versioned, 0, users, managed) };
+        Ok(())
+    })
 }
 
 unsafe extern "C" fn delete_legacy(managed: *mut DLManagedTensor) {
@@ -129,14 +252,8 @@ pub unsafe extern "C" fn compushady_resource_dlpack(
     managed: *mut *mut c_void,
 ) -> i32 {
     guard(|| {
-        if managed.is_null() || (shape.is_null() && ndim != 0) {
+        if managed.is_null() {
             return Err(value_error("unexpected NULL pointer".into()));
-        }
-        if code > u8::MAX as u32 || bits == 0 || !bits.is_multiple_of(8) || bits > u8::MAX as u32 {
-            return Err(value_error(format!("unsupported DLPack data type: code {code}, {bits} bits")));
-        }
-        if ndim > 64 {
-            return Err(value_error(format!("too many dimensions: {ndim}")));
         }
         let versioned = flags & COMPUSHADY_DLPACK_VERSIONED != 0;
         let copy = flags & COMPUSHADY_DLPACK_COPY != 0;
@@ -144,12 +261,7 @@ pub unsafe extern "C" fn compushady_resource_dlpack(
         if read_only && !versioned {
             return Err(value_error("read-only memory needs a versioned DLPack tensor or a copy".into()));
         }
-        let mut dims: Vec<i64> = if ndim == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(shape, ndim as usize) }.to_vec() };
-        let mut bytes = (bits / 8) as u64;
-        for &d in &dims {
-            let d = u64::try_from(d).map_err(|_| value_error(format!("negative dimension: {d}")))?;
-            bytes = bytes.checked_mul(d).ok_or_else(|| value_error("the shape is too big".into()))?;
-        }
+        let (dims, bytes) = unsafe { tensor_layout(code, bits, shape, ndim)? };
         let mapped = unsafe { obj(resource)? }.0.map().check()?;
         let len = mapped.len() as u64;
         if offset > len || bytes > len - offset {
@@ -164,47 +276,14 @@ pub unsafe extern "C" fn compushady_resource_dlpack(
         } else {
             (Memory::Mapped(mapped), source as *mut c_void)
         };
-        let tensor = DLTensor {
-            data,
-            device: DLDevice { device_type: DL_CPU, device_id: 0 },
-            ndim: ndim as i32,
-            dtype: DLDataType { code: code as u8, bits: bits as u8, lanes: 1 },
-            // The Vec's heap block does not move when the Vec does.
-            shape: if dims.is_empty() { std::ptr::null_mut() } else { dims.as_mut_ptr() },
-            strides: std::ptr::null_mut(),
-            byte_offset: 0,
-        };
-        let inner = if versioned {
-            let flags = if copy { DL_FLAG_IS_COPIED } else if read_only { DL_FLAG_READ_ONLY } else { 0 };
-            Managed::Versioned(DLManagedTensorVersioned {
-                version: DLPackVersion { major: 1, minor: 0 },
-                manager_ctx: std::ptr::null_mut(),
-                deleter: Some(delete_versioned),
-                flags,
-                dl_tensor: tensor,
-            })
-        } else {
-            Managed::Legacy(DLManagedTensor { dl_tensor: tensor, manager_ctx: std::ptr::null_mut(), deleter: Some(delete_legacy) })
-        };
-        LIVE.fetch_add(1, Ordering::SeqCst);
-        let export = Box::into_raw(Box::new(Export { _memory: memory, _shape: dims, managed: inner }));
-        unsafe {
-            *managed = match &mut (*export).managed {
-                Managed::Legacy(m) => {
-                    m.manager_ctx = export as *mut c_void;
-                    m as *mut DLManagedTensor as *mut c_void
-                }
-                Managed::Versioned(m) => {
-                    m.manager_ctx = export as *mut c_void;
-                    m as *mut DLManagedTensorVersioned as *mut c_void
-                }
-            };
-        }
+        let dl_flags = if copy { DL_FLAG_IS_COPIED } else if read_only { DL_FLAG_READ_ONLY } else { 0 };
+        unsafe { publish(memory, dims, data, DLDevice { device_type: DL_CPU, device_id: 0 }, code, bits, versioned, if versioned { dl_flags } else { 0 }, std::ptr::null(), managed) };
         Ok(())
     })
 }
 
-/// How many tensors made by `compushady_resource_dlpack` have not been deleted yet.
+/// How many tensors made by `compushady_resource_dlpack` and
+/// `compushady_resource_dlpack_device` have not been deleted yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn compushady_dlpack_live() -> u64 {
     LIVE.load(Ordering::SeqCst) as u64
