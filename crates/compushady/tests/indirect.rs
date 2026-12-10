@@ -143,3 +143,151 @@ fn dispatch_indirect_refusals() {
         assert_eq!(got, want, "{backend:?}");
     }
 }
+
+/// A compute shader storing `values` from word `first` of `args`.
+fn writer(device: &Device, target: &Buffer, first: usize, values: &[u32]) -> Compute {
+    let body: String = values.iter().enumerate().map(|(i, v)| format!("    args[{}] = {v};\n", first + i)).collect();
+    let source = format!("RWStructuredBuffer<uint> args : register(u0);\n[numthreads(1, 1, 1)]\nvoid main()\n{{\n{body}}}\n");
+    device.create_compute(&shaders::hlsl(&source, "main", "cs_6_0"), ComputeDesc { uav: &[target], ..Default::default() }).unwrap()
+}
+
+fn words(device: &Device, buffer: &Buffer) -> Vec<u32> {
+    let rb = device.create_buffer(BufferDesc { size: buffer.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    buffer.copy_to(&rb, &CopyRegion::default()).unwrap();
+    rb.readback(0, 0).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+/// A dispatch whose group count is produced on the GPU: one-shot calls, then both dispatches in
+/// one list (which orders the write before the fetch of the arguments).
+#[test]
+fn dispatch_indirect_gpu_written() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    for device in devices() {
+        let backend = device.backend();
+        let args = gpu_u32(&device, &[0; 8]);
+        let buf = gpu_u32(&device, &[0; 256]);
+        let c = device.create_compute(&shaders::hlsl(INCREMENT, "main", "cs_6_0"), ComputeDesc { uav: &[&buf], ..Default::default() }).unwrap();
+        // (2, 1, 1) groups at word 1: threads 0..128
+        writer(&device, &args, 1, &[2, 1, 1]).dispatch(1, 1, 1, &[]).unwrap();
+        c.dispatch_indirect(&args, 4, &[]).unwrap();
+        let want: Vec<u32> = (0..256).map(|i| u32::from(i < 128)).collect();
+        assert_eq!(words(&device, &buf), want, "{backend:?}: one-shot");
+
+        // (3, 1, 1) groups at word 4, written and used by the same list: threads 0..192 again
+        let w = writer(&device, &args, 4, &[3, 1, 1]);
+        let mut list = device.create_command_list().unwrap();
+        list.dispatch(&w, 1, 1, 1, &[]).unwrap();
+        list.dispatch_indirect(&c, &args, 16, &[]).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let want: Vec<u32> = (0..256).map(|i| u32::from(i < 128) + u32::from(i < 192)).collect();
+        assert_eq!(words(&device, &buf), want, "{backend:?}: in a list");
+    }
+}
+
+/// Multi-draws whose arguments and count are produced on the GPU, indexed or not, one-shot and
+/// in a list. Draw 0 covers the left half, draw 1 the right: the count decides whether the
+/// right one is drawn. Without `Capabilities::draw_indirect_count` the count is `Unsupported`.
+#[test]
+fn multi_draw_gpu_count() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    for device in devices() {
+        let caps = device.capabilities();
+        if !caps.rasterizer {
+            continue;
+        }
+        let backend = device.backend();
+        if backend == BackendKind::D3D12 {
+            assert!(caps.draw_indirect_count, "ExecuteIndirect always takes a count");
+        }
+        println!("{backend:?} ({}): draw_indirect_count {}", device.info().name, caps.draw_indirect_count);
+        let target = device.create_texture(TextureDesc::d2(64, 32, Format::R8G8B8A8_UNORM)).unwrap();
+        let r = device
+            .create_rasterizer(&shaders::hlsl(SHADER, "vs", "vs_6_0"), &shaders::hlsl(SHADER, "ps", "ps_6_0"), RasterizerDesc { rtv: &[&target], ..Default::default() })
+            .unwrap();
+        // Indices 0..3 are the left triangle, 3..6 the right one. `SV_VertexID` is the index on
+        // every backend with a zero base vertex.
+        let indices = gpu_u32(&device, &[0, 1, 2, 3, 4, 5]);
+
+        // Non-indexed, 16 bytes each: the left triangle, then both.
+        let draws = gpu_u32(&device, &[0; 8]);
+        writer(&device, &draws, 0, &[3, 1, 0, 0, 6, 1, 0, 0]).dispatch(1, 1, 1, &[]).unwrap();
+        // Indexed, 20 bytes each: indices 0..3, then 3..6.
+        let indexed = gpu_u32(&device, &[0; 10]);
+        writer(&device, &indexed, 0, &[3, 1, 0, 0, 0, 3, 1, 3, 0, 0]).dispatch(1, 1, 1, &[]).unwrap();
+
+        // Without a count: both draws, everywhere.
+        r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+        r.draw_indexed_indirect(&indices, 0, IndexFormat::U32, DrawIndirect::multi(&indexed, 0, 2, 20), &[]).unwrap();
+        assert_eq!(sides(&device, &target), (RED, RED), "{backend:?}: indexed multi");
+        r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+        r.draw_indexed_indirect(&indices, 0, IndexFormat::U32, DrawIndirect::indexed(&indexed, 0), &[]).unwrap();
+        assert_eq!(sides(&device, &target), (RED, BLACK), "{backend:?}: indexed single");
+        r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+        r.draw_indexed_indirect_submit(&indices, 0, IndexFormat::U32, DrawIndirect::indexed(&indexed, 20), &[]).unwrap().wait().unwrap();
+        assert_eq!(sides(&device, &target), (BLACK, RED), "{backend:?}: indexed, second record");
+
+        // The count lives at word 1 of its buffer; it starts at 0 (nothing drawn).
+        let count = gpu_u32(&device, &[7, 0]);
+        let counted = DrawIndirect::multi(&draws, 0, 2, 16).with_count(&count, 4);
+        let counted_indexed = DrawIndirect::multi(&indexed, 0, 2, 20).with_count(&count, 4);
+        if !caps.draw_indirect_count {
+            assert!(matches!(r.draw_indirect(counted, &[]), Err(Error::Unsupported(_))), "{backend:?}");
+            assert!(matches!(r.draw_indexed_indirect(&indices, 0, IndexFormat::U32, counted_indexed, &[]), Err(Error::Unsupported(_))), "{backend:?}");
+            let mut list = device.create_command_list().unwrap();
+            assert!(matches!(list.draw_indirect(&r, counted, &[]), Err(Error::Unsupported(_))), "{backend:?}: in a list");
+            eprintln!("{backend:?}: no indirect draw count");
+            continue;
+        }
+        for (n, want) in [(0, (BLACK, BLACK)), (1, (RED, BLACK)), (2, (RED, RED)), (9, (RED, RED))] {
+            writer(&device, &count, 1, &[n]).dispatch(1, 1, 1, &[]).unwrap();
+            r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+            r.draw_indirect(counted, &[]).unwrap();
+            assert_eq!(sides(&device, &target), want, "{backend:?}: count {n}");
+            r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+            r.draw_indexed_indirect(&indices, 0, IndexFormat::U32, counted_indexed, &[]).unwrap();
+            assert_eq!(sides(&device, &target), want, "{backend:?}: indexed, count {n}");
+        }
+
+        // One list: the count is written, then read by the draw (a count of 1, then of 2).
+        for (n, want) in [(1, (RED, BLACK)), (2, (RED, RED))] {
+            let w = writer(&device, &count, 1, &[n]);
+            for is_indexed in [false, true] {
+                let mut list = device.create_command_list().unwrap();
+                list.dispatch(&w, 1, 1, 1, &[]).unwrap();
+                list.clear(&r, [0.0, 0.0, 0.0, 1.0]).unwrap();
+                if is_indexed {
+                    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Load, store: true }], depth: None }).unwrap();
+                    list.set_index_buffer(&indices, 0, IndexFormat::U32).unwrap();
+                    list.draw_indexed_indirect(&r, counted_indexed, &[]).unwrap();
+                    list.end_render().unwrap();
+                } else {
+                    list.draw_indirect(&r, counted, &[]).unwrap();
+                }
+                device.submit(list).unwrap().wait().unwrap();
+                assert_eq!(sides(&device, &target), want, "{backend:?}: list, count {n}, indexed {is_indexed}");
+            }
+        }
+
+        // A stride that skips words between records (wgpu's counted draws are packed only).
+        let wide = gpu_u32(&device, &[3, 1, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0]);
+        writer(&device, &count, 1, &[2]).dispatch(1, 1, 1, &[]).unwrap();
+        r.clear([0.0, 0.0, 0.0, 1.0]).unwrap();
+        match r.draw_indirect(DrawIndirect::multi(&wide, 0, 2, 32).with_count(&count, 4), &[]) {
+            Ok(()) => assert_eq!(sides(&device, &target), (RED, RED), "{backend:?}: count, stride 32"),
+            Err(Error::Unsupported(_)) => assert_eq!(backend, BackendKind::Wgpu, "only wgpu wants packed arguments"),
+            Err(e) => panic!("{backend:?}: {e}"),
+        }
+
+        // validation
+        assert!(matches!(r.draw_indirect(DrawIndirect::multi(&draws, 0, 2, 16).with_count(&count, 6), &[]), Err(Error::Value(_))));
+        assert!(matches!(r.draw_indirect(DrawIndirect::multi(&draws, 0, 2, 16).with_count(&count, 8), &[]), Err(Error::Value(_))));
+        assert!(matches!(r.draw_indexed_indirect(&indices, 0, IndexFormat::U32, DrawIndirect::multi(&indexed, 0, 2, 16), &[]), Err(Error::Value(_))));
+        assert!(matches!(r.draw_indexed_indirect(&indices, 0, IndexFormat::U32, DrawIndirect::multi(&indexed, 0, 3, 20), &[]), Err(Error::Value(_))));
+    }
+}

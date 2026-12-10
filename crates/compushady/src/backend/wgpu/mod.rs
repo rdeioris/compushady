@@ -146,6 +146,7 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::SHADER_INT64
         | wgpu::Features::SHADER_INT64_ATOMIC_ALL_OPS
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | wgpu::Features::POLYGON_MODE_LINE
         | wgpu::Features::DUAL_SOURCE_BLENDING
         | wgpu::Features::TEXTURE_COMPRESSION_BC
@@ -2121,8 +2122,14 @@ impl DeviceImpl for WgpuDevice {
             // No descriptor heaps or bindless pipelines on wgpu.
             heap_acceleration_structures: false,
             shared_memory: false,
+            draw_indirect_count: self.draw_indirect_count(),
             ..Default::default()
         }
+    }
+    /// `MULTI_DRAW_INDIRECT_COUNT`, requested whenever the adapter has it (`wanted`): native
+    /// Vulkan and DX12.
+    fn draw_indirect_count(&self) -> bool {
+        self.features().contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
     }
     fn limits(&self) -> crate::Limits {
         // The limits the device is created with: those of the adapter (`required_limits`). The

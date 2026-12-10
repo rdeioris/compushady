@@ -150,6 +150,16 @@ fn rasterizer(p: &dyn Any) -> Result<&WgpuRasterizer> {
     p.downcast_ref::<WgpuRasterizer>().ok_or_else(|| Error::Value("Expected a wgpu Rasterizer".into()))
 }
 
+/// The buffer and offset of a GPU draw count. wgpu's counted multi-draws read tightly packed
+/// arguments: another stride is `Unsupported`.
+fn packed_count<'a>(count: Option<(&'a dyn ResourceImpl, u64)>, stride: u32, packed: u32) -> Result<Option<(&'a wgpu::Buffer, u64)>> {
+    let Some((c, o)) = count else { return Ok(None) };
+    if stride != packed {
+        return Err(Error::Unsupported(format!("indirect draw counts with a stride of {stride} on wgpu (its counted draws read arguments {packed} bytes apart)")));
+    }
+    Ok(Some((indirect(c)?, o)))
+}
+
 /// The buffer of an indirect argument resource.
 fn indirect(r: &dyn ResourceImpl) -> Result<&wgpu::Buffer> {
     as_wgpu(r)?.buffer().ok_or_else(|| Error::Value("indirect arguments must be a Buffer".into()))
@@ -238,14 +248,18 @@ impl CommandListImpl for WgpuCommandList {
                 }
             }
             Op::DrawIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push, offsets } => {
-                if count.is_some() {
-                    return Err(Error::Unsupported("indirect draw counts on wgpu/WebGPU".into()));
-                }
+                let count = packed_count(count, stride, crate::DRAW_INDIRECT_ARGS_SIZE)?;
                 let (r, groups, buffer) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
-                // One drawIndirect per draw: WebGPU has no multi-draw.
-                let draw = |p: &mut wgpu::RenderPass<'_>| {
-                    for i in 0..draw_count as u64 {
-                        p.draw_indirect(buffer, offset + i * stride as u64);
+                let draw = |p: &mut wgpu::RenderPass<'_>| match count {
+                    // The core checked `Capabilities::draw_indirect_count` (MULTI_DRAW_INDIRECT_COUNT).
+                    Some((c, o)) => p.multi_draw_indirect_count(buffer, offset, c, o, draw_count),
+                    None if stride == crate::DRAW_INDIRECT_ARGS_SIZE && draw_count > 1 => p.multi_draw_indirect(buffer, offset, draw_count),
+                    // One drawIndirect per draw: wgpu's multi-draw reads packed arguments only
+                    // (and WebGPU has none).
+                    None => {
+                        for i in 0..draw_count as u64 {
+                            p.draw_indirect(buffer, offset + i * stride as u64);
+                        }
                     }
                 };
                 match self.render.as_mut() {
@@ -264,16 +278,20 @@ impl CommandListImpl for WgpuCommandList {
                 pass.draw_indexed(first_index..first_index + indices, base_vertex, first_instance..first_instance + instances);
             }
             Op::DrawIndexedIndirect { pipeline, bindings, args, offset, draw_count, stride, count, push, offsets } => {
-                if count.is_some() {
-                    return Err(Error::Unsupported("indexed indirect draw counts on wgpu/WebGPU".into()));
-                }
+                let count = packed_count(count, stride, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
                 let (r, groups, buffer) = (rasterizer(pipeline.as_ref() as &dyn Any)?, version(bindings)?, indirect(args)?);
                 let index = self.index_format;
                 let pass = self.render()?;
                 r.prepare(pass, groups, offsets, push, index);
-                // One drawIndexedIndirect per draw: WebGPU has no multi-draw.
-                for i in 0..draw_count as u64 {
-                    pass.draw_indexed_indirect(buffer, offset + i * stride as u64);
+                match count {
+                    Some((c, o)) => pass.multi_draw_indexed_indirect_count(buffer, offset, c, o, draw_count),
+                    None if stride == crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE && draw_count > 1 => pass.multi_draw_indexed_indirect(buffer, offset, draw_count),
+                    // One drawIndexedIndirect per draw (see DrawIndirect).
+                    None => {
+                        for i in 0..draw_count as u64 {
+                            pass.draw_indexed_indirect(buffer, offset + i * stride as u64);
+                        }
+                    }
                 }
             }
             Op::BeginRender { pass } => self.begin_render(pass)?,

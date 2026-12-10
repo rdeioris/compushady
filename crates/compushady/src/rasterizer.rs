@@ -127,6 +127,27 @@ pub struct RasterizerDesc<'a> {
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
 /// vertex, first instance), the layout of `D3D12_DRAW_ARGUMENTS`, `VkDrawIndirectCommand`,
 /// `MTLDrawPrimitivesIndirectArguments` and WebGPU's `drawIndirect`.
+///
+/// # Indirect argument layouts
+///
+/// compushady's layouts are little-endian 32-bit words, the same on every backend; an offset or
+/// stride is a multiple of 4 and a stride at least the size:
+///
+/// | Call | Size | Words |
+/// |---|---|---|
+/// | `dispatch_indirect` | 12 | groups x, y, z |
+/// | `draw_indirect` | 16 | vertex count, instance count, first vertex, first instance |
+/// | `draw_indexed_indirect` | 20 | index count, instance count, first index, base vertex (i32), first instance |
+/// | `dispatch_mesh_indirect` | 12 | groups x, y, z |
+/// | `dispatch_rays_indirect` | 12 | width, height, depth |
+/// | a count ([`DrawIndirect::count`]) | 4 | number of draws |
+///
+/// The native structures differ in places and the backends hide it: D3D12 reads them through a
+/// command signature per kind and stride, Vulkan's `VkDrawIndexedIndirectCommand` and Metal's
+/// `MTLDrawIndexedPrimitivesIndirectArguments` have these words under other names, and
+/// `dispatch_rays_indirect` is patched into each API's own (much larger) structure. What the
+/// shader sees still follows each API: `SV_VertexID` and `SV_InstanceID` include the first
+/// vertex, base vertex and first instance on Vulkan, Metal and WebGPU, not on D3D12.
 pub const DRAW_INDIRECT_ARGS_SIZE: u32 = 16;
 
 /// Draws whose arguments live in a GPU buffer (written by a compute shader, typically).
@@ -144,7 +165,9 @@ pub struct DrawIndirect<'a> {
     /// indexed draws spell it out with [`multi`](Self::multi).
     pub stride: u32,
     /// A u32 in a buffer (and its byte offset) holding the number of draws, so the GPU can
-    /// decide it too. D3D12 and Vulkan (`VK_KHR_draw_indirect_count`) only.
+    /// decide it too: the smaller of it and `draw_count` is drawn. Only with
+    /// [`Capabilities::draw_indirect_count`](crate::Capabilities::draw_indirect_count)
+    /// (`Error::Unsupported` without); wgpu also wants the default stride then.
     pub count: Option<(&'a Resource, u64)>,
 }
 
@@ -157,6 +180,19 @@ impl<'a> DrawIndirect<'a> {
     /// `draw_count` draws, `stride` bytes apart.
     pub fn multi(args: &'a Resource, offset: u64, draw_count: u32, stride: u32) -> Self {
         Self { args, offset, draw_count, stride, count: None }
+    }
+
+    /// One indexed draw whose arguments
+    /// ([`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE) bytes) are at
+    /// `offset` in `args`.
+    pub fn indexed(args: &'a Resource, offset: u64) -> Self {
+        Self { args, offset, draw_count: 1, stride: crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE, count: None }
+    }
+
+    /// Take the number of draws from the u32 at `offset` in `count` (at most `draw_count` are
+    /// drawn). Needs [`Capabilities::draw_indirect_count`](crate::Capabilities::draw_indirect_count).
+    pub fn with_count(self, count: &'a Resource, offset: u64) -> Self {
+        Self { count: Some((count, offset)), ..self }
     }
 }
 
@@ -538,6 +574,12 @@ impl Rasterizer {
 
     /// Queue an indexed draw without waiting.
     pub fn draw_indexed_submit(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence> {
+        self.indexed_one_shot(index_buffer, index_offset, format, |l| l.draw_indexed(self, indices, instances, first_index, base_vertex, first_instance, push))
+    }
+
+    /// A one-operation list: `draw` in a pass over the baked targets (loaded and stored) with
+    /// the index buffer set.
+    fn indexed_one_shot(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, draw: impl FnOnce(&mut crate::CommandList) -> Result<()>) -> Result<Fence> {
         let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true }).collect();
         // A baked depth-stencil target keeps its stencil as well.
         let depth = self.depth_target.as_ref().map(|t| {
@@ -547,7 +589,7 @@ impl Rasterizer {
         self.device.one_shot(|l| {
             l.begin_render_baked(&RenderPassDesc { color: &color, depth })?;
             l.set_index_buffer(index_buffer, index_offset, format)?;
-            l.draw_indexed(self, indices, instances, first_index, base_vertex, first_instance, push)?;
+            draw(l)?;
             l.end_render()
         })
     }
@@ -555,6 +597,25 @@ impl Rasterizer {
     /// `draw_indexed` as a future.
     pub fn draw_indexed_async(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> GpuFuture {
         GpuFuture::from_result(self.draw_indexed_submit(index_buffer, index_offset, format, indices, instances, first_index, base_vertex, first_instance, push))
+    }
+
+    /// Indexed draws with arguments from a GPU buffer
+    /// ([`DRAW_INDEXED_INDIRECT_ARGS_SIZE`](crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE) bytes each:
+    /// build `indirect` with [`DrawIndirect::indexed`] or [`DrawIndirect::multi`] and a stride of
+    /// at least 20) into the baked targets, as [`draw_indexed`](Self::draw_indexed) does, and wait
+    /// (in browsers: queue only).
+    pub fn draw_indexed_indirect(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<()> {
+        Device::finish(self.draw_indexed_indirect_submit(index_buffer, index_offset, format, indirect, push)?)
+    }
+
+    /// Queue indexed indirect draws without waiting.
+    pub fn draw_indexed_indirect_submit(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indirect: DrawIndirect<'_>, push: &[u8]) -> Result<Fence> {
+        self.indexed_one_shot(index_buffer, index_offset, format, |l| l.draw_indexed_indirect(self, indirect, push))
+    }
+
+    /// `draw_indexed_indirect` as a future.
+    pub fn draw_indexed_indirect_async(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indirect: DrawIndirect<'_>, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.draw_indexed_indirect_submit(index_buffer, index_offset, format, indirect, push))
     }
 
     /// Draw with arguments from a GPU buffer and wait (in browsers: queue only).

@@ -215,6 +215,12 @@ impl Device {
         self.inner.capabilities().copy_timestamps
     }
 
+    /// Indirect draws take a GPU draw count: never in browsers.
+    #[wasm_bindgen(getter, js_name = hasDrawIndirectCount)]
+    pub fn has_draw_indirect_count(&self) -> bool {
+        self.inner.capabilities().draw_indirect_count
+    }
+
     #[wasm_bindgen(getter, js_name = hasDynamicConstantBuffers)]
     pub fn has_dynamic_constant_buffers(&self) -> bool {
         self.inner.capabilities().dynamic_constant_buffers

@@ -587,6 +587,7 @@ impl DeviceImpl for FakeDevice {
             dynamic_constant_buffers: !log.no_dynamic_cbv,
             heap_acceleration_structures: !log.no_raytracing,
             shared_memory: false,
+            draw_indirect_count: self.draw_indirect_count(),
             ..Default::default()
         }
     }

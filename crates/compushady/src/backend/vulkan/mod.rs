@@ -2730,6 +2730,7 @@ impl DeviceImpl for VulkanDevice {
             // Where the device takes them in its mutable descriptors (`mutable_types`).
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)),
             shared_memory: l.as_ref().is_some_and(|l| l.external_memory),
+            draw_indirect_count: l.as_ref().is_some_and(|l| l.draw_indirect_count.is_some()),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

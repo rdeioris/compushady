@@ -65,7 +65,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Push constants | ✅ | ✅ | ✅ | ✅ (if the adapter has them; not in browsers) |
 | Rasterizer | ✅ | ✅ | ✅ | ✅ |
 | Indirect draws / dispatches | ✅ | ✅ | ✅ | ✅ |
-| GPU draw counts (`count_buffer`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ❌ |
+| GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
@@ -971,8 +971,17 @@ rasterizer.draw(num_vertices=36, num_instances=10)
 ```
 
 * `wireframe=True`: draws the triangles' edges only
-* `draw_indirect(buffer, offset=0, draw_count=1, stride=16, count_buffer=None)`: 4 uint32 per
-  draw. With `count_buffer`, the GPU decides how many draws run.
+* `draw_indirect(buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0)`:
+  4 uint32 per draw (vertex count, instance count, first vertex, first instance), `draw_count`
+  draws `stride` bytes apart. With `count_buffer`, the GPU decides how many draws run: the
+  uint32 at `count_offset`, at most `draw_count`. Counts need `device.has_draw_indirect_count`
+  (`NotImplementedError` without).
+* `draw_indexed_indirect(index_buffer, buffer, offset=0, draw_count=1, stride=20, count_buffer=None, count_offset=0, index_offset=0, format=INDEX_U32)`:
+  the same for indexed draws, 5 uint32 per draw (index count, instance count, first index, base
+  vertex, first instance). Both have `_submit` and `_async` forms and `CommandList` methods of
+  the same name (there the indexed one runs in a render pass, after `set_index_buffer`). The
+  layouts are the same on every backend; `SV_VertexID` and `SV_InstanceID` still exclude the
+  first vertex, base vertex and first instance on D3D12 only.
 * `ms=` (with an optional `amplification=`) instead of `vs` makes a mesh pipeline, run with
   `dispatch_mesh(x, y, z)` or `dispatch_mesh_indirect(...)`
 * `draw_indexed(index_buffer, num_indices, ..., offset=0, format=INDEX_U32)`: an indexed draw

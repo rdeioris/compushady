@@ -1163,6 +1163,7 @@ impl DeviceImpl for D3d12Device {
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.raytracing && l.bindless),
             // Committed resources in SHARED heaps and CreateSharedHandle: every D3D12 device.
             shared_memory: l.is_some(),
+            draw_indirect_count: self.draw_indirect_count(),
         }
     }
     fn int64_ops(&self) -> bool {

@@ -615,6 +615,14 @@ pub unsafe extern "C" fn compushady_device_has_dynamic_constant_buffers(device: 
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().dynamic_constant_buffers) as u32
 }
 
+/// Indirect draws take a `count` buffer (`Capabilities::draw_indirect_count`): D3D12, Vulkan
+/// with `VK_KHR_draw_indirect_count`, wgpu over those two. Without it a non-NULL `count` is
+/// `COMPUSHADY_ERROR_UNSUPPORTED`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_draw_indirect_count(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().draw_indirect_count) as u32
+}
+
 /// TLASes in descriptor heaps and bindless slots (`Capabilities::heap_acceleration_structures`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_heap_acceleration_structures(device: *const CompushadyDevice) -> u32 {
@@ -3538,6 +3546,41 @@ pub unsafe extern "C" fn compushady_rasterizer_draw_indexed(
     guard(|| {
         let (r, b) = unsafe { (obj(rasterizer)?, obj(buffer)?) };
         r.0.draw_indexed(&b.0, offset, index_format(format)?, indices, instances, first_index, base_vertex, first_instance, unsafe { bytes_arg(push, push_len) }).check()
+    })
+}
+
+/// Indexed draws into the pipeline's targets (which keep their contents) with the indices of
+/// `buffer` from byte `index_offset` (`format` 0 = u16, 1 = u32) and arguments in `args` (5 x u32
+/// per draw: index count, instance count, first index, base vertex, first instance) at `offset`,
+/// `draw_count` draws `stride` (at least 20) bytes apart; `count` (may be NULL) holds the actual
+/// number of draws (u32 at `count_offset`). `fence` may be NULL: then it waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_rasterizer_draw_indexed_indirect(
+    rasterizer: *const CompushadyRasterizer,
+    buffer: *const CompushadyResource,
+    index_offset: u64,
+    format: u32,
+    args: *const CompushadyResource,
+    offset: u64,
+    draw_count: u32,
+    stride: u32,
+    count: *const CompushadyResource,
+    count_offset: u64,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CompushadyFence,
+) -> i32 {
+    guard(|| {
+        let (r, b, a) = unsafe { (obj(rasterizer)?, obj(buffer)?, obj(args)?) };
+        let c = if count.is_null() { None } else { Some((&unsafe { obj(count)? }.0, count_offset)) };
+        let indirect = cs::DrawIndirect { args: &a.0, offset, draw_count, stride, count: c };
+        let (format, push) = (index_format(format)?, unsafe { bytes_arg(push, push_len) });
+        if fence.is_null() {
+            r.0.draw_indexed_indirect(&b.0, index_offset, format, indirect, push).check()
+        } else {
+            let f = r.0.draw_indexed_indirect_submit(&b.0, index_offset, format, indirect, push).check()?;
+            unsafe { out(fence, CompushadyFence(f)) }
+        }
     })
 }
 

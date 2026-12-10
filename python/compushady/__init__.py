@@ -77,6 +77,8 @@ LOAD, DONT_CARE = "load", "dont_care"
 # _native._INDEX_CODE maps them to the C API's own codes (0 U32, 1 U16, 2 none).
 INDEX_U16, INDEX_U32 = 0, 1
 DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
+DRAW_INDIRECT_ARGS_SIZE = 16
+DISPATCH_INDIRECT_ARGS_SIZE = 12
 DISPATCH_RAYS_ARGS_SIZE = 12
 # Dynamic constant buffers: at most MAX_DYNAMIC_CBV per pipeline (``dynamic_cbv``), their offsets
 # (``CommandList.set_dynamic_offsets``) multiples of DYNAMIC_OFFSET_ALIGNMENT.
@@ -1259,6 +1261,8 @@ class Compute(_NamedBind):
         self.device.submit(command_list).wait()
 
     def dispatch_indirect(self, indirect_buffer, offset=0, push=None):
+        """Dispatch with the group counts read from ``indirect_buffer`` at ``offset`` (a multiple
+        of 4): 3 uint32 (x, y, z; ``DISPATCH_INDIRECT_ARGS_SIZE`` bytes), on every backend."""
         self.handle.dispatch_indirect(
             indirect_buffer.handle, offset, push if push else b""
         )
@@ -1517,11 +1521,89 @@ class Rasterizer(_NamedBind):
             index_buffer.handle, num_indices, num_instances, start_index, base_vertex, start_instance, push if push is not None else b"", offset, format
         )
 
+    def draw_indexed_indirect(
+        self,
+        index_buffer,
+        indirect_buffer,
+        offset=0,
+        draw_count=1,
+        stride=DRAW_INDEXED_INDIRECT_ARGS_SIZE,
+        count_buffer=None,
+        count_offset=0,
+        push=None,
+        index_offset=0,
+        format=INDEX_U32,
+    ):
+        """Indexed draws into the targets (which keep their contents) with the indices of
+        ``index_buffer`` (from byte ``index_offset``, INDEX_U16 or INDEX_U32) and arguments read
+        from ``indirect_buffer`` at ``offset``: 5 uint32 per draw (index count, instance count,
+        first index, base vertex, first instance), ``draw_count`` draws ``stride`` bytes apart.
+        With ``count_buffer`` the number of draws is the uint32 at ``count_offset`` there (at
+        most ``draw_count``; needs ``device.has_draw_indirect_count``)."""
+        self.handle.draw_indexed_indirect(
+            index_buffer.handle,
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+            index_offset,
+            format,
+        )
+
+    def draw_indexed_indirect_submit(
+        self,
+        index_buffer,
+        indirect_buffer,
+        offset=0,
+        draw_count=1,
+        stride=DRAW_INDEXED_INDIRECT_ARGS_SIZE,
+        count_buffer=None,
+        count_offset=0,
+        push=None,
+        index_offset=0,
+        format=INDEX_U32,
+    ):
+        """Queue ``draw_indexed_indirect`` without waiting; returns a ``Fence``."""
+        return self.handle.draw_indexed_indirect(
+            index_buffer.handle,
+            indirect_buffer.handle,
+            offset,
+            draw_count,
+            stride,
+            count_buffer.handle if count_buffer is not None else None,
+            count_offset,
+            push if push is not None else b"",
+            index_offset,
+            format,
+            submit=True,
+        )
+
+    async def draw_indexed_indirect_async(
+        self,
+        index_buffer,
+        indirect_buffer,
+        offset=0,
+        draw_count=1,
+        stride=DRAW_INDEXED_INDIRECT_ARGS_SIZE,
+        count_buffer=None,
+        count_offset=0,
+        push=None,
+        index_offset=0,
+        format=INDEX_U32,
+    ):
+        await self.draw_indexed_indirect_submit(
+            index_buffer, indirect_buffer, offset, draw_count, stride, count_buffer, count_offset, push, index_offset, format
+        )
+
     def draw_indirect(self, indirect_buffer, offset=0, draw_count=1, stride=16, count_buffer=None, count_offset=0, push=None):
         """Draw with arguments read from ``indirect_buffer`` at ``offset``: 4 uint32 per draw
         (vertex count, instance count, first vertex, first instance), ``draw_count`` draws
         ``stride`` bytes apart. With ``count_buffer`` the number of draws is the uint32 at
-        ``count_offset`` there (at most ``draw_count``; D3D12 and Vulkan only)."""
+        ``count_offset`` there (at most ``draw_count``; needs ``device.has_draw_indirect_count``:
+        D3D12, Vulkan, wgpu over them)."""
         self.handle.draw_indirect(
             indirect_buffer.handle,
             offset,

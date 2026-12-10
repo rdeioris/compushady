@@ -795,7 +795,9 @@ impl DeviceImpl for MetalDevice {
             dynamic_constant_buffers: true,
             // No descriptor heaps; bindless argument buffers skip acceleration structures (plan
             // 2026-12-04-bindless-gaps Q4).
-            heap_acceleration_structures: false, shared_memory: false }
+            heap_acceleration_structures: false, shared_memory: false,
+            // A GPU draw count would need an indirect command buffer: no native call takes one.
+            draw_indirect_count: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

@@ -57,7 +57,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Sparse (tiled) resources | ✅ | ✅ | ❌ | ❌ |
 | Push constants | ✅ | ✅ | ✅ | ✅ (if the adapter has them; not in browsers) |
 | Rasterizer, indirect draws and dispatches | ✅ | ✅ | ✅ | ✅ |
-| GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ❌ |
+| GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 (packed arguments); not in browsers |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Bindless slots | ✅ | ✅ (not MoltenVK) | ✅ | ❌ |
@@ -236,6 +236,91 @@ Since 2026-12, `dispatch_indirect` (in a list and as `Compute::dispatch_indirect
 `offset + 12` that overflows or runs past the buffer.
 The Python (`CommandList`), C (`compushady_device_create_command_list`, `compushady_command_list_*`
 and `compushady_device_submit`) and JavaScript (`CommandList`) APIs have the same feature.
+
+## Indirect execution
+
+An indirect call reads its arguments from a GPU buffer when the GPU runs it, so an earlier pass
+(a compute shader, typically) decides how much work follows, with no readback. Every form is a
+one-shot call (with `_submit` and `_async`) and a `CommandList` operation:
+
+| Call | Reads | Backends |
+|---|---|---|
+| `Compute::dispatch_indirect(args, offset, push)` | one record | all |
+| `Rasterizer::draw_indirect(DrawIndirect::new(args, offset), push)` | one record | all |
+| `Rasterizer::draw_indexed_indirect(index_buffer, index_offset, format, DrawIndirect::indexed(args, offset), push)` | one record | all |
+| `DrawIndirect::multi(args, offset, draw_count, stride)` | `draw_count` records, `stride` bytes apart | all |
+| `.with_count(count, count_offset)` | the smaller of `draw_count` and the u32 in `count` | `Capabilities::draw_indirect_count` |
+| `Rasterizer::dispatch_mesh_indirect`, `RayTracer::dispatch_rays_indirect` | see their sections | mesh shaders, ray tracing pipelines |
+
+In a list, `draw_indexed_indirect(rasterizer, indirect, push)` runs inside a render pass after
+`set_index_buffer`; the other forms are recorded as their one-shot calls are made.
+
+**Argument layouts.** compushady defines its own, the same on every backend: little-endian
+32-bit words, at an offset that is a multiple of 4.
+
+| Record | Size | Words |
+|---|---|---|
+| dispatch (`DISPATCH_MESH_ARGS_SIZE`, also for compute) | 12 | groups x, y, z |
+| draw (`DRAW_INDIRECT_ARGS_SIZE`) | 16 | vertex count, instance count, first vertex, first instance |
+| indexed draw (`DRAW_INDEXED_INDIRECT_ARGS_SIZE`) | 20 | index count, instance count, first index, base vertex (signed), first instance |
+| rays (`DISPATCH_RAYS_ARGS_SIZE`) | 12 | width, height, depth |
+| count | 4 | number of draws |
+
+A stride is a multiple of 4 and at least the record's size, so records can sit inside larger
+structures. The native calls differ (D3D12 runs every form through `ExecuteIndirect` and a
+command signature, Vulkan and Metal have a call per form, Metal and WebGPU have no stride, a ray
+dispatch has a different structure in each API) and the backends convert. What a shader sees is
+not converted: `SV_VertexID` and `SV_InstanceID` include the first vertex, base vertex and first
+instance on Vulkan, Metal and WebGPU, and not on D3D12. Keep them 0 in portable code and pass
+per-draw data another way.
+
+```rust,no_run
+use compushady::*;
+# fn record(device: &Device, cull: &Shader, rasterizer: &Rasterizer) -> Result<()> {
+// up to 1024 draws, and how many of them the cull pass kept
+let draws = device.create_buffer(BufferDesc { size: 1024 * DRAW_INDIRECT_ARGS_SIZE as u64, stride: 4, ..Default::default() })?;
+let count = device.create_buffer(BufferDesc { size: 4, stride: 4, ..Default::default() })?;
+let culler = device.create_compute(cull, ComputeDesc { uav: &[&draws, &count], ..Default::default() })?;
+let mut list = device.create_command_list()?;
+list.dispatch(&culler, 16, 1, 1, &[])?; // writes the records and the count
+let all = DrawIndirect::multi(&draws, 0, 1024, DRAW_INDIRECT_ARGS_SIZE);
+if device.capabilities().draw_indirect_count {
+    list.draw_indirect(rasterizer, all.with_count(&count, 0), &[])?; // ordered after the writes
+} else {
+    list.draw_indirect(rasterizer, all, &[])?; // the cull pass zeroes the records it drops
+}
+device.submit(list)?.wait()?;
+# Ok(())
+# }
+```
+
+* **Counts.** `Capabilities::draw_indirect_count` is true on D3D12, on Vulkan with
+  `VK_KHR_draw_indirect_count` (core in 1.2), and on wgpu when the adapter has
+  `MULTI_DRAW_INDIRECT_COUNT` (over Vulkan and DX12). Metal has no call that takes a count, and
+  browsers have none either. Without it a draw with a count is `Error::Unsupported`. A count
+  above `draw_count` draws `draw_count`. wgpu's counted draws read packed records: with a count,
+  a stride other than the record's size is `Error::Unsupported` there.
+* **Multi-draws** without a count work everywhere: where the API has no multi-draw (Metal,
+  WebGPU, Vulkan without `multiDrawIndirect`, wgpu with a stride) the backend issues one indirect
+  draw per record. A record with a vertex or instance count of 0 draws nothing.
+* **Buffers.** Arguments and counts live in buffers, not in buffer views or textures (and
+  dispatch arguments not in Readback buffers), and the whole range
+  (`offset + stride * (draw_count - 1) + size`) must fit: anything else is `Error::Value` when
+  the call is made. What the GPU writes there is not checked.
+* **Ordering.** In a list, a dispatch that writes the buffer and the indirect call that reads it
+  are ordered by the list (the barrier is inserted for you). One-shot calls each wait, so they
+  are ordered too.
+* The C API has `compushady_compute_dispatch_indirect`, `compushady_rasterizer_draw_indirect`,
+  `compushady_rasterizer_draw_indexed_indirect`, their `compushady_command_list_*` forms (each
+  takes a `count` resource that may be NULL) and `compushady_device_has_draw_indirect_count`.
+  Python has `Compute.dispatch_indirect`, `Rasterizer.draw_indirect` and
+  `Rasterizer.draw_indexed_indirect` (with `_submit` and `_async`), the same names on
+  `CommandList`, and `device.has_draw_indirect_count`. JavaScript has `dispatchIndirect`, and on
+  `CommandList` `drawIndirect` and `drawIndexedIndirect`, without counts
+  (`hasDrawIndirectCount` is false in browsers).
+
+`examples/indirect.rs` culls a grid of quads on the GPU and draws the survivors with one
+indirect draw.
 
 ## Reusable command lists
 
@@ -1751,7 +1836,7 @@ compushady = { version = "1.0.0-alpha.3", default-features = false, features = [
 
 The [examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run
 from a clone of the repository with `cargo run -p compushady --example <name>`. They include
-`devices`, `mandelbrot`, `triangle`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
+`devices`, `mandelbrot`, `triangle`, `indirect`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
 [Android example](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
 
 ## License

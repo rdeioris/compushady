@@ -617,6 +617,7 @@ _sig(
 _sig("compushady_buffer_view", [_vp, ctypes.POINTER(_BufferViewDesc), _out])
 _sig("compushady_device_has_dynamic_constant_buffers", [_vp], _u32)
 _sig("compushady_device_has_heap_acceleration_structures", [_vp], _u32)
+_sig("compushady_device_has_draw_indirect_count", [_vp], _u32)
 _sig("compushady_device_min_buffer_view_offset_alignment", [_vp], _u64)
 _sig("compushady_command_list_heap_accesses", [_vp, ctypes.POINTER(_HeapAccess), _usize])
 _sig("compushady_command_list_set_heap_accesses", [_vp, ctypes.POINTER(_HeapAccess), _usize])
@@ -666,6 +667,7 @@ _sig(
     [_vp, _vp, _usize, _u32, _cstr, _vp, _usize, _u32, _cstr, ctypes.POINTER(_RasterizerDesc), _out],
 )
 _sig("compushady_rasterizer_draw_indexed", [_vp, _vp, _u64, _u32, _u32, _u32, _u32, ctypes.c_int32, _u32, _vp, _usize])
+_sig("compushady_rasterizer_draw_indexed_indirect", [_vp, _vp, _u64, _u32, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
 _sig("compushady_rasterizer_free", [_vp], None)
 _sig("compushady_rasterizer_draw", [_vp, _u32, _u32, _u32, _u32, _vp, _usize])
 _sig("compushady_rasterizer_draw_submit", [_vp, _u32, _u32, _u32, _u32, _vp, _usize, _out])
@@ -1525,6 +1527,11 @@ class Device(_Handle):
         return bool(_lib.compushady_device_has_shared_memory(self))
 
     @property
+    def has_draw_indirect_count(self):
+        """Indirect draws take a ``count_buffer`` (``Capabilities::draw_indirect_count``)."""
+        return bool(_lib.compushady_device_has_draw_indirect_count(self))
+
+    @property
     def has_heap_acceleration_structures(self):
         """TLASes go in descriptor heaps and bindless slots (``Capabilities::heap_acceleration_structures``)."""
         return bool(_lib.compushady_device_has_heap_acceleration_structures(self))
@@ -2033,6 +2040,30 @@ class Rasterizer(_Labelled):
                 self, index_buffer, offset, format, indices, instances, first_index, base_vertex, first_instance, ptr, length
             )
         )
+
+    def draw_indexed_indirect(
+        self, index_buffer, args, offset=0, draw_count=1, stride=20, count=None, count_offset=0, push=None, index_offset=0, format=1, submit=False
+    ):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        fence = _vp()
+        _check(
+            _lib.compushady_rasterizer_draw_indexed_indirect(
+                self,
+                index_buffer,
+                index_offset,
+                format,
+                args,
+                offset,
+                draw_count,
+                stride,
+                count,
+                count_offset,
+                ptr,
+                length,
+                ctypes.byref(fence) if submit else None,
+            )
+        )
+        return Fence(fence.value) if submit else None
 
     def clear(self, color=(0.0, 0.0, 0.0, 0.0)):
         _check(_lib.compushady_rasterizer_clear(self, (ctypes.c_float * 4)(*color)))

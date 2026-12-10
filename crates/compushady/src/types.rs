@@ -152,6 +152,13 @@ pub struct Capabilities {
     /// `VK_KHR_external_memory_win32` (Windows) or `VK_KHR_external_memory_fd`; never on Metal
     /// or wgpu.
     pub shared_memory: bool,
+    /// Indirect draws take their draw count from a GPU buffer ([`DrawIndirect::count`](crate::DrawIndirect::count)):
+    /// always on D3D12 (`ExecuteIndirect`), Vulkan with `VK_KHR_draw_indirect_count` (core in
+    /// 1.2), wgpu with `MULTI_DRAW_INDIRECT_COUNT` (native Vulkan and DX12, tightly packed
+    /// arguments only), never on Metal or in browsers. Where it is false a draw with a count is
+    /// `Error::Unsupported`. Indirect dispatches, draws and multi-draws without a count work on
+    /// every backend.
+    pub draw_indirect_count: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
