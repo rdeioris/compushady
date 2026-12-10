@@ -14,6 +14,7 @@ use spirv_cross2::reflect::{DecorationValue, ExecutionModeArguments, ResourceTyp
 use spirv_cross2::targets::{Glsl, Msl};
 use spirv_cross2::{Compiler, Module, spirv};
 
+use super::cache;
 use crate::types::{SPIRV_RESOURCE_HEAP_BINDING, SPIRV_SAMPLER_HEAP_BINDING};
 use crate::{Error, Result};
 
@@ -59,7 +60,27 @@ pub fn to_msl(spirv: &[u8]) -> Result<(String, String, [u32; 3])> {
 /// SPIR-V with 64-bit atomics is refused (`Error::Unsupported` naming the capability): this
 /// SPIRV-Cross can't translate them, and Metal has neither `Capabilities::int64_atomics` nor
 /// `int64_atomics_shared`.
+///
+/// Answered from the shader cache (`shaders::cache`) when it has this conversion.
 pub fn to_msl_with(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u32; 3])> {
+    let key = cache::key("spirv-cross msl", |k| {
+        k.u32(raw_user_ids as u32).bytes(spirv);
+    });
+    let hit = cache::fetch(&key, |payload| {
+        let mut entry = cache::Reader(payload);
+        let found = (entry.str()?.to_string(), entry.str()?.to_string(), [entry.u32()?, entry.u32()?, entry.u32()?]);
+        entry.end()?;
+        Some(found)
+    });
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    let (msl, entry, size) = msl_uncached(spirv, raw_user_ids)?;
+    cache::store(&key, &cache::Writer::default().str(&msl).str(&entry).u32(size[0]).u32(size[1]).u32(size[2]).finish());
+    Ok((msl, entry, size))
+}
+
+fn msl_uncached(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u32; 3])> {
     // Metal has 64-bit atomic min and max only (`msl_int64`); the device's own capability is
     // checked when its pipeline is created.
     let metal = crate::Capabilities { int64_atomics_min_max: true, ..Default::default() };
@@ -358,11 +379,20 @@ fn heap_accel_views(msl: &str) -> String {
 }
 
 /// GLSL source (SPIRV-Cross defaults, as the legacy `dxc.compile(..., SHADER_BINARY_TYPE_GLSL)`).
+/// Answered from the shader cache (`shaders::cache`) when it has this conversion.
 pub fn to_glsl(spirv: &[u8]) -> Result<String> {
+    let key = cache::key("spirv-cross glsl", |k| {
+        k.bytes(spirv);
+    });
+    if let Some(hit) = cache::fetch(&key, |payload| String::from_utf8(payload.to_vec()).ok()) {
+        return Ok(hit);
+    }
     let words = words(spirv)?;
     let compiler = Compiler::<Glsl>::new(Module::from_words(&words)).map_err(err)?;
     let options = Glsl::options();
-    Ok(compiler.compile(&options).map_err(err)?.to_string())
+    let glsl = compiler.compile(&options).map_err(err)?.to_string();
+    cache::store(&key, glsl.as_bytes());
+    Ok(glsl)
 }
 
 #[cfg(test)]

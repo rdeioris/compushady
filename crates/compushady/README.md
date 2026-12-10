@@ -1380,6 +1380,77 @@ itself is missing or broken. Code that matched `Error::Compiler(_)` for bad shad
 `CompileOptions::enable_16bit_types` needs `Capabilities::shader_16bit`; without it, creating the
 pipeline gives `Error::Unsupported`.
 
+### Shader cache
+
+Compiling is the slow part of starting up: DXC takes milliseconds for a small shader and
+hundreds for a large one, every run. compushady keeps what the compilers produce on disk and
+looks each compile up before running it, so a shader is compiled once per machine:
+
+```rust,no_run
+use compushady::shaders::{self, cache};
+
+let shader = shaders::compile_hlsl("[numthreads(1, 1, 1)] void main() {}", "main", "cs_6_0", compushady::ShaderBinaryType::Spirv)?;
+let stats = cache::stats(); // hits and misses of this process, entries and bytes on disk
+println!("{} hits, {} misses, {} entries ({} bytes) in {:?}", stats.hits, stats.misses, stats.entries, stats.bytes, cache::dir());
+cache::clear()?;            // delete every entry
+# Ok::<(), compushady::Error>(())
+```
+
+**What is cached.** Every compile through DXC (HLSL to DXIL or SPIR-V, the SPIR-V that MSL and
+GLSL are made from, the HLSL naga writes for WGSL and GLSL on D3D12, and the compiles reflection
+runs), WGSL and GLSL through naga, and SPIR-V to MSL or GLSL through SPIRV-Cross. A `Shader`,
+`compile_*` and `reflect_*` all go through it. Compiles that fail are not stored: the error and
+its diagnostics come from the compiler every time.
+
+**The key.** An entry is named by a SHA-256 over everything its output depends on: the source,
+the entry point, the profile, every field of `CompileOptions` (defines, name, HLSL version,
+16-bit types, optimisation, debug info, warnings as errors, row-major, SPIR-V target), the output
+kind, and the compilers: compushady's version, a fingerprint of its shader sources (taken at
+build time, so a patched compushady never reads another build's entries), the naga and SPIRV-Cross
+versions its `Cargo.lock` resolved, and the DXC that is loaded (version, commit, library size).
+`#include`d files cannot be known before DXC asks for them, so an HLSL entry also lists every
+path DXC asked the `IncludeResolver` for, with a hash of the text it got (or that there was no
+such file). The entry is a hit only if the resolver still answers each of them the same way:
+editing an included file, deleting it, or adding one that would now be found first compiles
+again. The resolver is therefore called on hits too.
+
+**Where.** One file per entry under `shaders/` in the cache directory:
+`%LOCALAPPDATA%\compushady\cache` on Windows, `~/Library/Caches/compushady` on macOS,
+`$XDG_CACHE_HOME/compushady` (or `~/.cache/compushady`) elsewhere, or `COMPUSHADY_CACHE_DIR`.
+Entries are written under a temporary name and renamed, so processes sharing the directory
+never read half a file. An entry that is truncated, corrupt (each one carries a checksum) or
+unreadable is a miss, and the compile that follows replaces it; a directory that cannot be
+written to costs nothing but the caching. On `wasm32` there is no file system and the cache is
+always off.
+
+**Switches.** The cache is on by default. `COMPUSHADY_CACHE=0` turns it off, and
+`COMPUSHADY_CACHE_MAX_MB` sets its size cap (256 by default): when the entries outgrow it, the
+least recently used are deleted until an eighth of the cap is free. `cache::set_enabled`,
+`cache::set_dir` and `cache::set_max_size` do the same from code and win over the environment.
+
+**In this repository** the cache is off for everything cargo runs (`.cargo/config.toml` sets
+`COMPUSHADY_CACHE=0`), and for Python running from the checkout, so the test suites always run
+the compilers and a warm cache cannot hide a compiler regression. The cache's own tests point it
+at fresh directories. Run an example with the cache on with `COMPUSHADY_CACHE=1 cargo run
+--example raytracer`.
+
+**What a hit still costs.** About 0.2 ms to read and check the entry. Resource names are
+reflected from the cached blob again (tens of microseconds for SPIR-V), a WGSL or GLSL
+`Shader` is parsed by naga again when it is reflected, and DXC is still loaded once per
+process (to know which DXC the entries must come from, and for the DXIL reflection D3D12
+pipelines need).
+
+**Driver pipeline caches.** Turning shader bytecode into GPU code is the driver's work, done
+when a pipeline is created. With `BackendOptions { pipeline_cache: true, ..Default::default() }`
+(or `COMPUSHADY_PIPELINE_CACHE=1`) compushady also keeps the driver's result: a
+`VkPipelineCache` on Vulkan, an `ID3D12PipelineLibrary` on D3D12 (compute and graphics
+pipelines; ray tracing pipelines are state objects, which it cannot hold). The file is read
+when the device opens and written when it is dropped, in `pipelines/` of the cache directory
+(so this, too, is off while the shader cache is off), one per adapter, device and driver
+version. A file the driver does not take (another driver build, a damaged file) is ignored and
+replaced. It is off by default: the drivers keep caches of their own, so what it saves depends
+on the driver. Metal and wgpu devices ignore the option.
+
 ### 64-bit atomics
 
 Shaders can run every atomic operation on 64-bit integers (add, and, or, xor, exchange,
@@ -1857,6 +1928,10 @@ compushady = { version = "1.0.0-alpha.3", default-features = false, features = [
 | `COMPUSHADY_LIB_DIR` | folder searched first for DXC |
 | `COMPUSHADY_DXC_DOWNLOAD` | `0` skips the `dxc-download` feature's download |
 | `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device |
+| `COMPUSHADY_CACHE` | `0` turns the [shader cache](#shader-cache) off |
+| `COMPUSHADY_CACHE_DIR` | the shader cache's directory instead of the platform's cache directory |
+| `COMPUSHADY_CACHE_MAX_MB` | the shader cache's size cap in MB (256 by default) |
+| `COMPUSHADY_PIPELINE_CACHE` | `1` keeps the driver pipeline caches on disk for every device |
 
 ## Examples
 

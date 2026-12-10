@@ -56,6 +56,8 @@ spirv-cross2 = { version = "0.7", optional = true, default-features = false, fea
 
 # Vulkan is not available in browsers.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The shader cache names its entries by SHA-256 (already built for the DXC download).
+sha2 = "0.10"
 ash = { workspace = true, optional = true }
 ash-window = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }

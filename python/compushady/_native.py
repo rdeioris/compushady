@@ -57,6 +57,10 @@ def _load():
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     for profile in ("release", "debug"):
         candidates.append(os.path.join(root, "target", profile, name))
+    # A source checkout (the tests and examples of compushady itself): the shader cache is off
+    # unless asked for, so the test suite always runs the compilers.
+    if os.path.isfile(os.path.join(root, "Cargo.toml")) and os.path.isdir(os.path.join(root, "crates", "compushady")):
+        os.environ.setdefault("COMPUSHADY_CACHE", "0")
     for path in candidates:
         if os.path.isfile(path):
             # DXC and friends live next to the native library
@@ -563,6 +567,19 @@ _sig("compushady_last_error", [], _cstr)
 _sig("compushady_string_free", [_vp], None)
 _sig("compushady_available_backends", [], _vp)
 _sig("compushady_default_backend", [], _vp)
+
+
+class _ShaderCacheStats(ctypes.Structure):
+    _fields_ = [("hits", ctypes.c_uint64), ("misses", ctypes.c_uint64), ("entries", ctypes.c_uint64), ("bytes", ctypes.c_uint64)]
+
+
+_sig("compushady_shader_cache_stats", [ctypes.POINTER(_ShaderCacheStats)])
+_sig("compushady_shader_cache_clear", [])
+_sig("compushady_shader_cache_dir", [], _vp)
+_sig("compushady_shader_cache_set_dir", [_cstr])
+_sig("compushady_shader_cache_set_enabled", [ctypes.c_int32])
+_sig("compushady_shader_cache_max_size", [], ctypes.c_uint64)
+_sig("compushady_shader_cache_set_max_size", [ctypes.c_uint64])
 _sig("compushady_device_list_create", [_cstr, _u32, _out])
 _sig("compushady_device_list_len", [_vp], _u32)
 _sig("compushady_device_list_get", [_vp, _u32, _out])
@@ -1152,6 +1169,40 @@ def available_backends():
 
 def default_backend():
     return _take_string(_lib.compushady_default_backend())
+
+
+ShaderCacheStats = collections.namedtuple("ShaderCacheStats", ["hits", "misses", "entries", "bytes"])
+
+
+def shader_cache_stats():
+    stats = _ShaderCacheStats()
+    _check(_lib.compushady_shader_cache_stats(ctypes.byref(stats)))
+    return ShaderCacheStats(stats.hits, stats.misses, stats.entries, stats.bytes)
+
+
+def shader_cache_clear():
+    _check(_lib.compushady_shader_cache_clear())
+
+
+def shader_cache_dir():
+    ptr = _lib.compushady_shader_cache_dir()
+    return _take_string(ptr) if ptr else None
+
+
+def shader_cache_set_dir(path):
+    _check(_lib.compushady_shader_cache_set_dir(os.fspath(path).encode("utf8")))
+
+
+def shader_cache_set_enabled(enabled):
+    _check(_lib.compushady_shader_cache_set_enabled(int(bool(enabled))))
+
+
+def shader_cache_max_size():
+    return _lib.compushady_shader_cache_max_size()
+
+
+def shader_cache_set_max_size(size):
+    _check(_lib.compushady_shader_cache_set_max_size(int(size)))
 
 
 class Backend(object):

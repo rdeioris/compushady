@@ -1,0 +1,6 @@
+# Everything cargo runs in this checkout (tests, examples) has the shader cache off, so the
+# suites always run the compilers: a warm cache cannot hide a compiler regression. The cache
+# tests point it at directories of their own. A variable set in the environment wins:
+# COMPUSHADY_CACHE=1 cargo run --example mandelbrot
+[env]
+COMPUSHADY_CACHE = "0"

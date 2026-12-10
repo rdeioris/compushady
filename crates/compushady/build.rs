@@ -15,8 +15,52 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    cache_identity();
     #[cfg(feature = "dxc-download")]
     dxc::download();
+}
+
+/// What the shader cache's keys hold about this build (`shaders::cache::identity`), so entries
+/// written by another build are never taken for this one's:
+/// `COMPUSHADY_SHADERS_FINGERPRINT`, a hash of `src/shaders` (the compiler arguments, the
+/// binding remaps and everything else the output depends on live there), and
+/// `COMPUSHADY_COMPILERS`, the versions of the compiler crates as the `Cargo.lock` of this
+/// build resolved them (found above the target directory; "unknown" when there is none).
+fn cache_identity() {
+    println!("cargo:rerun-if-changed=src/shaders");
+    let mut files: Vec<_> = std::fs::read_dir("src/shaders").map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    files.sort();
+    // FNV-1a; line endings left out, so a checkout with CRLF has the same fingerprint.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |bytes: &[u8]| {
+        for b in bytes.iter().filter(|b| **b != b'\r') {
+            hash = (hash ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for file in &files {
+        add(file.file_name().unwrap_or_default().to_string_lossy().as_bytes());
+        add(&std::fs::read(file).unwrap_or_default());
+    }
+    println!("cargo:rustc-env=COMPUSHADY_SHADERS_FINGERPRINT={hash:016x}");
+
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
+    let mut versions = Vec::new();
+    if let Some(lock) = out.ancestors().map(|d| d.join("Cargo.lock")).find(|p| p.is_file()) {
+        println!("cargo:rerun-if-changed={}", lock.display());
+        let text = std::fs::read_to_string(&lock).unwrap_or_default();
+        let value = |line: &str, key: &str| line.strip_prefix(key).map(|v| v.trim().trim_matches('"').to_string());
+        let mut name = String::new();
+        for line in text.lines() {
+            if let Some(n) = value(line, "name = ") {
+                name = n;
+            } else if let Some(version) = value(line, "version = ") {
+                if ["naga", "spirv-cross2", "spirv-cross-sys"].contains(&name.as_str()) {
+                    versions.push(format!("{name} {version}"));
+                }
+            }
+        }
+    }
+    println!("cargo:rustc-env=COMPUSHADY_COMPILERS={}", if versions.is_empty() { "unknown".to_string() } else { versions.join(", ") });
 }
 
 #[cfg(feature = "dxc-download")]

@@ -818,6 +818,41 @@ SPIRV-Cross, which can't express 64-bit atomics. Also:
 See the [Rust crate's documentation](https://github.com/rdeioris/compushady/blob/main/crates/compushady/README.md#64-bit-atomics)
 for the details.
 
+### Shader cache
+
+Compiled shaders are kept on disk, so each one is compiled once per machine and later runs
+start faster (DXC takes milliseconds for a small shader, hundreds for a large one):
+
+```python
+from compushady.shaders import cache
+
+print(cache.get_dir())   # %LOCALAPPDATA%\compushady\cache, ~/Library/Caches/compushady, ~/.cache/compushady
+print(cache.stats())     # ShaderCacheStats(hits=12, misses=0, entries=57, bytes=412345)
+cache.clear()            # delete every entry
+```
+
+Every `compile()` (HLSL, WGSL, GLSL) and the compiles reflection runs go through it. An entry is
+found by a hash of everything its output depends on: the source, the entry point, the target,
+every compile option, the compilers (compushady's version and build, DXC, naga, SPIRV-Cross),
+and, for HLSL, the text of every file it includes, so editing an included file compiles again.
+An `includes` callable is still called on a hit, to check that the files are the same. Shaders
+that fail to compile are never stored.
+
+The cache is on by default. `COMPUSHADY_CACHE=0` turns it off, `COMPUSHADY_CACHE_DIR` names
+another directory and `COMPUSHADY_CACHE_MAX_MB` sets the size cap (256 by default; the least
+recently used entries are deleted first). `cache.set_enabled(False)`, `cache.set_dir(path)` and
+`cache.set_max_size(bytes)` do the same from code and win over the environment. Processes can
+share a directory (entries are written to a temporary file and renamed), and a damaged entry is
+compiled again rather than reported. When compushady runs from a source checkout (its own tests
+and examples) the cache is off unless `COMPUSHADY_CACHE=1` or `cache.set_dir`/`set_enabled`
+turns it on, so the test suite always runs the compilers.
+
+`compushady.config.set_pipeline_cache(True)` (before the first backend use, or
+`COMPUSHADY_PIPELINE_CACHE=1`) also keeps what the driver compiles for each pipeline, on Vulkan
+and D3D12; see the
+[Rust crate's documentation](https://github.com/rdeioris/compushady/blob/main/crates/compushady/README.md#shader-cache)
+for the details of both.
+
 ### Shader reflection
 
 A compiled shader tells what it declares, so you don't have to repeat it by hand:
@@ -1911,6 +1946,10 @@ the buffer otherwise (vertices, indices, indirect arguments, copies) stays allow
 | `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING` | `1` makes Vulkan record render passes with `VkRenderPass` and framebuffers even where dynamic rendering exists |
 | `COMPUSHADY_SYNC_VALIDATION` | `1` turns on D3D12 GPU-based validation on debug devices (slow). Vulkan debug devices run the layer's synchronization validation (missing barriers, reported as `SYNC-HAZARD-*`) whenever the layer offers `VK_EXT_validation_features`; `0` turns it off |
 | `COMPUSHADY_BREADCRUMBS` | `1` records breadcrumbs for device-lost reports on every device (see [Profiling and debugging](#profiling-and-debugging)) |
+| `COMPUSHADY_CACHE` | `0` turns the [shader cache](#shader-cache) off; `1` turns it on in a source checkout, where it is off by default |
+| `COMPUSHADY_CACHE_DIR` | the shader cache's directory instead of the platform's cache directory |
+| `COMPUSHADY_CACHE_MAX_MB` | the shader cache's size cap in MB (256 by default) |
+| `COMPUSHADY_PIPELINE_CACHE` | `1` keeps the driver pipeline caches (Vulkan, D3D12) on disk for every device |
 | `COMPUSHADY_TEST_DEBUG` | (Rust tests) `1` runs the tests on debug devices, with the validation layers (on Vulkan, synchronization validation included) |
 
 ## Building from source

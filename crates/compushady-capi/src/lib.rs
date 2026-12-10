@@ -406,6 +406,79 @@ pub extern "C" fn compushady_default_backend() -> *mut c_char {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Shader cache (`compushady::shaders::cache`)
+
+/// `compushady::shaders::cache::CacheStats`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompushadyShaderCacheStats {
+    /// Compiles this process answered from the cache.
+    pub hits: u64,
+    /// Compiles that found no usable entry.
+    pub misses: u64,
+    /// Entries in the cache directory.
+    pub entries: u64,
+    /// Their size in bytes.
+    pub bytes: u64,
+}
+
+/// Hits and misses of this process, entries and bytes of the cache directory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_cache_stats(stats: *mut CompushadyShaderCacheStats) -> i32 {
+    guard(|| {
+        let out = unsafe { stats.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "NULL output pointer".into()))?;
+        let s = cs::shaders::cache::stats();
+        *out = CompushadyShaderCacheStats { hits: s.hits, misses: s.misses, entries: s.entries, bytes: s.bytes };
+        Ok(())
+    })
+}
+
+/// Delete every entry of the shader cache.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_shader_cache_clear() -> i32 {
+    guard(|| cs::shaders::cache::clear().check())
+}
+
+/// The cache directory, NULL while the cache is off (free with `compushady_string_free`).
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_shader_cache_dir() -> *mut c_char {
+    catch_unwind(cs::shaders::cache::dir).ok().flatten().map_or(ptr::null_mut(), |d| owned_string(d.to_string_lossy().into_owned()))
+}
+
+/// Use `dir` as the cache directory and turn the cache on, whatever the environment says.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shader_cache_set_dir(dir: *const c_char) -> i32 {
+    guard(|| {
+        cs::shaders::cache::set_dir(unsafe { str_arg(dir) }?);
+        Ok(())
+    })
+}
+
+/// Turn the shader cache on (non-zero) or off, whatever `COMPUSHADY_CACHE` says.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_shader_cache_set_enabled(enabled: i32) -> i32 {
+    guard(|| {
+        cs::shaders::cache::set_enabled(enabled != 0);
+        Ok(())
+    })
+}
+
+/// The size cap of the shader cache in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_shader_cache_max_size() -> u64 {
+    catch_unwind(cs::shaders::cache::max_size).unwrap_or(0)
+}
+
+/// Set the size cap: past it, the least recently used entries are deleted.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_shader_cache_set_max_size(bytes: u64) -> i32 {
+    guard(|| {
+        cs::shaders::cache::set_max_size(bytes);
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
 // Devices
 
 pub struct CompushadyDeviceList(Vec<cs::Device>);
@@ -4911,6 +4984,57 @@ mod tests {
         assert!(none.is_null());
         assert_eq!(unsafe { compushady_shader_reflection(shader, ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
         unsafe { compushady_shader_free(shader) };
+    }
+
+    #[test]
+    fn shader_cache_functions() {
+        let take = |p: *mut c_char| {
+            let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            unsafe { compushady_string_free(p) };
+            s
+        };
+        let dir = std::env::temp_dir().join(format!("compushady-capi-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { compushady_shader_cache_set_dir(c_dir.as_ptr()) }, COMPUSHADY_OK);
+        assert_eq!(take(compushady_shader_cache_dir()), dir.to_string_lossy());
+        let stats = || {
+            let mut stats = CompushadyShaderCacheStats::default();
+            assert_eq!(unsafe { compushady_shader_cache_stats(&mut stats) }, COMPUSHADY_OK);
+            stats
+        };
+        // A source of this test's own: the other tests may compile while the cache is on.
+        let source = c"@group(0) @binding(0) var<storage, read_write> cached: array<u32>;\n@compute @workgroup_size(1) fn main() { cached[0] = 41u; }\n";
+        let compile = || {
+            let before = stats();
+            let mut shader = ptr::null_mut();
+            assert_eq!(unsafe { compushady_compile_wgsl(source.as_ptr(), c"main".as_ptr(), 1, &mut shader) }, COMPUSHADY_OK);
+            let (mut code, mut len) = (ptr::null(), 0);
+            assert_eq!(unsafe { compushady_shader_info(shader, &mut code, &mut len, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) }, COMPUSHADY_OK);
+            let bytes = unsafe { slice::from_raw_parts(code, len) }.to_vec();
+            unsafe { compushady_shader_free(shader) };
+            (bytes, before)
+        };
+        let (first, before) = compile();
+        assert!(stats().misses > before.misses);
+        assert!(stats().entries >= 1 && stats().bytes > first.len() as u64);
+        let (second, before) = compile();
+        assert!(stats().hits > before.hits);
+        assert_eq!(first, second);
+        // The cap, and clearing.
+        assert_eq!(compushady_shader_cache_set_max_size(1 << 20), COMPUSHADY_OK);
+        assert_eq!(compushady_shader_cache_max_size(), 1 << 20);
+        assert_eq!(compushady_shader_cache_clear(), COMPUSHADY_OK);
+        let (third, before) = compile();
+        assert!(stats().misses > before.misses);
+        assert_eq!(first, third);
+        // Off: no directory, and NULL arguments are refused.
+        assert_eq!(compushady_shader_cache_set_enabled(0), COMPUSHADY_OK);
+        assert!(compushady_shader_cache_dir().is_null());
+        assert_eq!((stats().entries, stats().bytes), (0, 0));
+        assert_eq!(unsafe { compushady_shader_cache_set_dir(ptr::null()) }, COMPUSHADY_ERROR_VALUE);
+        assert_eq!(unsafe { compushady_shader_cache_stats(ptr::null_mut()) }, COMPUSHADY_ERROR_VALUE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

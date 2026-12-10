@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::cache;
 use super::diagnostics::{SOURCE_NAME, normalize_include_path, parse_clang, shader_error};
 use super::options::{CompileOptions, IncludeResolver, Optimization, SpirvEnv};
 use crate::{Error, Result};
@@ -22,6 +23,8 @@ const IID_IDXC_COMPILER3: Guid = Guid(0x228b4687, 0x5a6a, 0x4730, [0x90, 0x0c, 0
 const IID_IDXC_RESULT: Guid = Guid(0x58346cda, 0xdde7, 0x4497, [0x94, 0x61, 0x6f, 0x87, 0xaf, 0x5e, 0x06, 0x59]);
 const CLSID_DXC_VALIDATOR: Guid = Guid(0x8ca3e215, 0xf728, 0x4cf3, [0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1]);
 const IID_IDXC_VALIDATOR: Guid = Guid(0xa6e82bd2, 0x1fd7, 0x4826, [0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a]);
+const IID_IDXC_VERSION_INFO: Guid = Guid(0xb04f5b50, 0x2059, 0x4f12, [0xa8, 0xff, 0xa1, 0xe0, 0xcd, 0xe1, 0xcc, 0x7e]);
+const IID_IDXC_VERSION_INFO2: Guid = Guid(0xfb6904c4, 0x42f0, 0x4b62, [0x9c, 0x46, 0x98, 0x3a, 0xf7, 0xda, 0x7c, 0x83]);
 
 type CreateInstance = unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> i32;
 
@@ -218,6 +221,34 @@ struct IncludeHandler {
     resolver: Option<Arc<dyn IncludeResolver>>,
     /// Every file handed to DXC, by normalized path (first load only).
     loaded: Mutex<Vec<(String, String)>>,
+    /// Every path the resolver had no file for (DXC may then try the next include directory).
+    missed: Mutex<Vec<String>>,
+}
+
+/// The files DXC asked its include handler for during a compile: what it depends on besides
+/// the source and the arguments.
+#[derive(Default)]
+struct Asked {
+    /// `(normalized path, text)` of the files it was given.
+    loaded: Vec<(String, String)>,
+    /// The paths that had no file.
+    missed: Vec<String>,
+}
+
+impl Asked {
+    /// Add what a later attempt of the same compile asked for.
+    fn merge(&mut self, other: Asked) {
+        for file in other.loaded {
+            if !self.loaded.iter().any(|(p, _)| *p == file.0) {
+                self.loaded.push(file);
+            }
+        }
+        for path in other.missed {
+            if !self.missed.contains(&path) {
+                self.missed.push(path);
+            }
+        }
+    }
 }
 
 /// The compile's handle on its [`IncludeHandler`]. Dropping it frees the handler, unless DXC
@@ -237,7 +268,7 @@ impl OwnedHandler {
             slots.push(handler_destructor as *const () as usize);
         }
         slots.push(handler_load_source as *const () as usize);
-        let mut handler = Box::new(IncludeHandler { vtable: std::ptr::null(), refs: AtomicU32::new(1), slots, create, resolver, loaded: Mutex::default() });
+        let mut handler = Box::new(IncludeHandler { vtable: std::ptr::null(), refs: AtomicU32::new(1), slots, create, resolver, loaded: Mutex::default(), missed: Mutex::default() });
         handler.vtable = handler.slots.as_ptr();
         Self(Box::into_raw(handler))
     }
@@ -246,10 +277,13 @@ impl OwnedHandler {
         self.0 as *mut c_void
     }
 
-    /// The files DXC loaded so far, taken out of the handler.
-    fn take_loaded(&self) -> Vec<(String, String)> {
+    /// What DXC asked for so far, taken out of the handler.
+    fn take_asked(&self) -> Asked {
         let handler = unsafe { &*self.0 };
-        std::mem::take(&mut *handler.loaded.lock().unwrap_or_else(|e| e.into_inner()))
+        Asked {
+            loaded: std::mem::take(&mut *handler.loaded.lock().unwrap_or_else(|e| e.into_inner())),
+            missed: std::mem::take(&mut *handler.missed.lock().unwrap_or_else(|e| e.into_inner())),
+        }
     }
 }
 
@@ -332,7 +366,13 @@ unsafe fn load_source(handler: &IncludeHandler, filename: *const WChar, out: *mu
         return E_FAIL;
     }
     let path = normalize_include_path(&unsafe { from_wide(filename) });
-    let Some(text) = resolver.resolve(&path) else { return E_FAIL };
+    let Some(text) = resolver.resolve(&path) else {
+        let mut missed = handler.missed.lock().unwrap_or_else(|e| e.into_inner());
+        if !missed.contains(&path) {
+            missed.push(path);
+        }
+        return E_FAIL;
+    };
     let Ok(size) = u32::try_from(text.len()) else { return E_FAIL };
     unsafe {
         let mut library = std::ptr::null_mut();
@@ -448,7 +488,20 @@ pub fn compile_with_options(source: &str, entry_point: &str, target: &str, outpu
 
 /// As [`compile_with_options`], also returning every include file DXC loaded,
 /// `(normalized path, text)` (Metal ray tracing libraries keep them, see `rt_emulation`).
+///
+/// Answered from the shader cache when it has this compile ([`cached`]).
 pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    let kind = match output {
+        DxcOutput::Dxil => "dxc dxil",
+        DxcOutput::Spirv => "dxc spirv",
+        DxcOutput::SpirvInferredFormats => "dxc spirv inferred formats",
+    };
+    cached(kind, source, entry_point, target, extra_args, options, || compile_uncached(source, entry_point, target, output, extra_args, options))
+}
+
+/// [`compile_recording`] without the cache: the output, and what DXC asked the include handler
+/// for (over every attempt).
+fn compile_uncached(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], options: &CompileOptions) -> (Result<Vec<u8>>, Asked) {
     // Newer-DXC flags: an older DXC that reports one as unknown gets it dropped and the
     // compile retried (the features they enable are then not available).
     let mut optional: Vec<&[&str]> = Vec::new();
@@ -481,17 +534,115 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
         extra.push("-fspv-target-env=vulkan1.2");
     }
     let tail = tail_args(options, output, &extra, auto.then_some(SpirvEnv::Vulkan1_2));
-    let (result, loaded) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
+    let (result, asked) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
     // Ray queries only an include uses show up once DXC has loaded it: compile again for Vulkan
     // 1.2, whether the first compile failed or not (only these shaders pay a second compile).
-    if may_pick && !auto && loaded.iter().any(|(_, text)| uses_ray_queries(text)) {
+    if may_pick && !auto && asked.loaded.iter().any(|(_, text)| uses_ray_queries(text)) {
         extra.push("-fspv-target-env=vulkan1.2");
         let tail = tail_args(options, output, &extra, Some(SpirvEnv::Vulkan1_2));
-        let (result, loaded) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
-        return result.map(|code| (code, loaded));
+        let (result, again) = compile_retrying(source, entry_point, target, output, &extra, &mut optional, options, &tail);
+        // The files of the second compile first: they are the ones its output was made from.
+        let mut all = again;
+        all.merge(asked);
+        return (result, all);
     }
-    result.map(|code| (code, loaded))
+    (result, asked)
 }
+
+/// `compile` through the shader cache (`shaders::cache`). The key is every input but the
+/// included files, which are only known once DXC has asked for them: the entry lists each path
+/// it asked for with the SHA-256 of the text it got (or that there was none), and is a hit only
+/// if `options.includes` still answers each of them the same way. Only successful compiles are
+/// stored. Returns the output and the files DXC was given.
+fn cached(kind: &str, source: &str, entry_point: &str, target: &str, extra_args: &[&str], options: &CompileOptions, compile: impl FnOnce() -> (Result<Vec<u8>>, Asked)) -> Result<(Vec<u8>, Vec<(String, String)>)> {
+    // Naming every field: a new option must be added to the key (or ignored) here to compile.
+    let CompileOptions { defines, includes, name, hlsl_version, enable_16bit_types, optimization, debug_info, warnings_as_errors, row_major, spirv_env } = options;
+    let key = cache::key(kind, |k| {
+        k.str(identity().unwrap_or("no dxc")).str(source).str(entry_point).str(target).strs(extra_args);
+        k.u32(defines.len() as u32);
+        for (name, value) in defines {
+            k.str(name).str(value);
+        }
+        k.u32(name.is_some() as u32).str(name.as_deref().unwrap_or(""));
+        k.u32(*hlsl_version).u32(*enable_16bit_types as u32).u32(*optimization as u32).u32(*debug_info as u32).u32(*warnings_as_errors as u32).u32(*row_major as u32);
+        k.str(spirv_env.map_or("", SpirvEnv::dxc_name));
+    });
+    // A resolver that panics has no file, as in the include handler.
+    let resolve = |path: &str| includes.as_ref().and_then(|r| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.resolve(path))).ok().flatten());
+    let hit = cache::fetch(&key, |payload| {
+        let mut entry = cache::Reader(payload);
+        let mut loaded = Vec::new();
+        for _ in 0..entry.u32()? {
+            let path = entry.str()?;
+            let digest = entry.bytes()?;
+            match resolve(path) {
+                Some(text) if digest == cache::digest(text.as_bytes()) => loaded.push((path.to_string(), text)),
+                None if digest.is_empty() => {}
+                _ => return None,
+            }
+        }
+        let code = entry.bytes()?.to_vec();
+        entry.end()?;
+        Some((code, loaded))
+    });
+    if let Some(hit) = hit {
+        return Ok(hit);
+    }
+    let (result, asked) = compile();
+    let code = result?;
+    if key.is_some() {
+        let mut entry = cache::Writer::default().u32((asked.loaded.len() + asked.missed.len()) as u32);
+        for (path, text) in &asked.loaded {
+            entry = entry.str(path).bytes(&cache::digest(text.as_bytes()));
+        }
+        for path in &asked.missed {
+            entry = entry.str(path).bytes(&[]);
+        }
+        cache::store(&key, &entry.bytes(&code).finish());
+    }
+    Ok((code, asked.loaded))
+}
+
+/// The DXC build compushady compiles with, for the shader cache's keys: its version and commit
+/// (`IDxcVersionInfo2`), the size of its library and of the validator's beside it. `None` when
+/// no DXC loads.
+pub(crate) fn identity() -> Option<&'static str> {
+    static IDENTITY: OnceLock<Option<String>> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            let dxc = load().ok()?;
+            let size = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |m| m.len());
+            let (_, dxil) = lib_names();
+            let validator = dxc.path.parent().map_or(0, |dir| size(&dir.join(dxil)));
+            let mut identity = format!("dxc {} bytes, validator {} ({validator} bytes)", size(&dxc.path), dxc.validator_create.is_some());
+            unsafe {
+                let mut info = std::ptr::null_mut();
+                let two = (dxc.create)(&CLSID_DXC_COMPILER, &IID_IDXC_VERSION_INFO2, &mut info) >= 0 && !info.is_null();
+                if !two && ((dxc.create)(&CLSID_DXC_COMPILER, &IID_IDXC_VERSION_INFO, &mut info) < 0 || info.is_null()) {
+                    return Some(identity);
+                }
+                let info = Com(info);
+                // IDxcVersionInfo: GetVersion, GetFlags; IDxcVersionInfo2: GetCommitInfo
+                let get_version: unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32 = info.method(iunknown_slots());
+                let (mut major, mut minor) = (0, 0);
+                if get_version(info.0, &mut major, &mut minor) >= 0 {
+                    identity.push_str(&format!(", version {major}.{minor}"));
+                }
+                if two {
+                    let get_commit: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut std::ffi::c_char) -> i32 = info.method(iunknown_slots() + 2);
+                    let (mut count, mut hash) = (0, std::ptr::null_mut());
+                    // The hash is a few bytes DXC allocated, read once per process: not freed.
+                    if get_commit(info.0, &mut count, &mut hash) >= 0 && !hash.is_null() {
+                        identity.push_str(&format!(", commit {count} {}", std::ffi::CStr::from_ptr(hash).to_string_lossy()));
+                    }
+                }
+            }
+            Some(identity)
+        })
+        .as_deref()
+}
+
+
 
 /// The text of `source` after DXC's preprocessor (`-P`), with the same defines, includes and
 /// SPIR-V predefines as a SPIR-V compile for `target`: includes are inlined and macros
@@ -499,9 +650,11 @@ pub(crate) fn compile_recording(source: &str, entry_point: &str, target: &str, o
 pub(crate) fn preprocess(source: &str, entry_point: &str, target: &str, options: &CompileOptions) -> Result<String> {
     // Debug info and -WX change nothing the preprocessor writes.
     let options = CompileOptions { debug_info: false, warnings_as_errors: false, ..options.clone() };
-    let tail = tail_args(&options, DxcOutput::Spirv, &[], None);
-    let (result, _) = compile_retrying(source, entry_point, target, DxcOutput::Spirv, &["-P"], &mut Vec::new(), &options, &tail);
-    result.map(|text| String::from_utf8_lossy(&text).trim_end_matches('\0').to_string())
+    let (text, _) = cached("dxc preprocess", source, entry_point, target, &[], &options, || {
+        let tail = tail_args(&options, DxcOutput::Spirv, &[], None);
+        compile_retrying(source, entry_point, target, DxcOutput::Spirv, &["-P"], &mut Vec::new(), &options, &tail)
+    })?;
+    Ok(String::from_utf8_lossy(&text).trim_end_matches('\0').to_string())
 }
 
 /// HLSL text using inline ray tracing, which needs SPIR-V 1.4+ (Vulkan 1.2).
@@ -510,19 +663,19 @@ fn uses_ray_queries(text: &str) -> bool {
 }
 
 /// One compile, each attempt with its own include handler, retried without the `optional`
-/// flags an older DXC reports as unknown. Also returns the includes the last attempt loaded,
-/// whether it succeeded or not.
+/// flags an older DXC reports as unknown. Also returns what the last attempt asked the include
+/// handler for, whether it succeeded or not.
 #[allow(clippy::too_many_arguments)]
-fn compile_retrying(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &mut Vec<&[&str]>, options: &CompileOptions, tail: &[String]) -> (Result<Vec<u8>>, Vec<(String, String)>) {
+fn compile_retrying(source: &str, entry_point: &str, target: &str, output: DxcOutput, extra_args: &[&str], optional: &mut Vec<&[&str]>, options: &CompileOptions, tail: &[String]) -> (Result<Vec<u8>>, Asked) {
     let dxc = match load() {
         Ok(dxc) => dxc,
-        Err(e) => return (Err(e), Vec::new()),
+        Err(e) => return (Err(e), Asked::default()),
     };
     loop {
         let flags: Vec<&str> = optional.iter().flat_map(|f| f.iter().copied()).collect();
         let handler = OwnedHandler::new(dxc.create, options.includes.clone());
         let result = compile_with(dxc, &handler, source, entry_point, target, output, extra_args, &flags, tail, options.name.is_some());
-        let loaded = handler.take_loaded();
+        let loaded = handler.take_asked();
         match result {
             Err(Error::Shader { message, diagnostics }) if message.starts_with("Unknown argument") => {
                 let before = optional.len();

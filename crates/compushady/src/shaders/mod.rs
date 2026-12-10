@@ -24,6 +24,7 @@
 //! Without a SPIR-V target, ray queries get Vulkan 1.2, found by also scanning the includes DXC
 //! loaded (possibly compiling twice); an explicit `spirv_env` skips the scan and the second compile.
 
+pub mod cache;
 #[cfg(feature = "dxc")]
 pub mod dxc;
 #[cfg(feature = "naga")]
@@ -904,28 +905,12 @@ fn calls(text: &str, name: &str) -> bool {
 
 /// Compile WGSL for `binary_type` now.
 pub fn compile_wgsl(source: &str, entry_point: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
-    #[cfg(feature = "naga")]
-    {
-        from_module(naga_compile::parse_wgsl(source)?, entry_point, binary_type, "WGSL").map(|(b, _)| b)
-    }
-    #[cfg(not(feature = "naga"))]
-    {
-        let _ = (source, entry_point);
-        Err(unsupported("WGSL", binary_type))
-    }
+    compile_naga(source, entry_point, binary_type, false).map(|(b, _)| b)
 }
 
 /// Compile a GLSL compute shader for `binary_type` now.
 pub fn compile_glsl(source: &str, entry_point: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
-    #[cfg(feature = "naga")]
-    {
-        from_module(naga_compile::parse_glsl(source)?, entry_point, binary_type, "GLSL").map(|(b, _)| b)
-    }
-    #[cfg(not(feature = "naga"))]
-    {
-        let _ = (source, entry_point);
-        Err(unsupported("GLSL", binary_type))
-    }
+    compile_naga(source, entry_point, binary_type, true).map(|(b, _)| b)
 }
 
 /// SPIR-V in compushady's binding model to MSL (with entry point and threadgroup size) or GLSL.
@@ -973,12 +958,50 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
 }
 
 /// WGSL (or, `glsl`, GLSL) compiled for `binary_type`, with the SPIR-V MSL and GLSL are made
-/// from.
+/// from. Answered from the shader cache ([`cache`]) when it has this compile.
 fn compile_naga(source: &str, entry_point: &str, binary_type: ShaderBinaryType, glsl: bool) -> Result<(ShaderBlob, Option<Vec<u8>>)> {
     #[cfg(feature = "naga")]
     {
+        let key = cache::key(if glsl { "naga glsl" } else { "naga wgsl" }, |k| {
+            k.str(&format!("{binary_type:?}")).str(source).str(entry_point);
+            // DXIL is naga's HLSL compiled by the DXC that is loaded.
+            #[cfg(feature = "dxc")]
+            if binary_type == ShaderBinaryType::Dxil {
+                k.str(dxc::identity().unwrap_or("no dxc"));
+            }
+        });
+        let hit = cache::fetch(&key, |payload| {
+            let mut entry = cache::Reader(payload);
+            let code = entry.bytes()?.to_vec();
+            let entry_point = match entry.u32()? {
+                0 => None,
+                _ => Some(entry.str()?.to_string()),
+            };
+            let workgroup_size = [entry.u32()?, entry.u32()?, entry.u32()?];
+            let spirv = match entry.u32()? {
+                0 => None,
+                _ => Some(entry.bytes()?.to_vec()),
+            };
+            entry.end()?;
+            Some((ShaderBlob { binary_type, code, entry_point, workgroup_size }, spirv))
+        });
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
         let module = if glsl { naga_compile::parse_glsl(source)? } else { naga_compile::parse_wgsl(source)? };
-        from_module(module, entry_point, binary_type, if glsl { "GLSL" } else { "WGSL" })
+        let (blob, spirv) = from_module(module, entry_point, binary_type, if glsl { "GLSL" } else { "WGSL" })?;
+        if key.is_some() {
+            let mut entry = cache::Writer::default().bytes(&blob.code).u32(blob.entry_point.is_some() as u32);
+            if let Some(name) = &blob.entry_point {
+                entry = entry.str(name);
+            }
+            entry = entry.u32(blob.workgroup_size[0]).u32(blob.workgroup_size[1]).u32(blob.workgroup_size[2]).u32(spirv.is_some() as u32);
+            if let Some(spirv) = &spirv {
+                entry = entry.bytes(spirv);
+            }
+            cache::store(&key, &entry.finish());
+        }
+        Ok((blob, spirv))
     }
     #[cfg(not(feature = "naga"))]
     {
