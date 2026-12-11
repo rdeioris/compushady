@@ -59,7 +59,7 @@ mod view;
 use std::sync::{Arc, Mutex, Weak};
 
 pub use accel::{AccelFlags, Blas, BlasDesc, BlasGeometry, BuildMode, BuildPreference, GeometryDesc, GeometryFlags, InstanceFlags, Tlas, TlasDesc, TlasInstance, TlasInstances, VertexFormat};
-pub use backend::{BackendKind, BackendOptions, ResourceInfo, TileInfo};
+pub use backend::{AdapterSelector, BackendKind, BackendOptions, ResourceInfo, TileInfo};
 use bindings::{BindingTable, Bindings};
 pub use command_list::CommandList;
 use tracker::DeviceState;
@@ -365,6 +365,20 @@ impl Device {
     }
 
     /// The device compushady picks by default: hardware first, then discrete, then most video memory.
+    /// The device of one adapter of `kind`, by LUID ([`DeviceInfo::luid`]), creating nothing on
+    /// the other adapters: what [`Device::discover`] followed by a search costs on every adapter
+    /// (a D3D12 probe each, which takes hundreds of milliseconds in a browser's process), this
+    /// pays on one. `Error::Value` when no adapter has the LUID.
+    pub fn open(kind: BackendKind, luid: [u8; 8]) -> Result<Device> {
+        Self::open_with(kind, AdapterSelector::Luid(luid), BackendOptions::default())
+    }
+
+    /// As [`Device::open`], with `options` and an [`AdapterSelector`] (a LUID or an index).
+    pub fn open_with(kind: BackendKind, adapter: AdapterSelector, options: BackendOptions) -> Result<Device> {
+        let devices = Self::discover_with(kind, BackendOptions { adapter: Some(adapter), ..options })?;
+        devices.into_iter().next().ok_or_else(|| Error::Value(format!("no {} adapter {adapter:?}", kind.name())))
+    }
+
     pub fn best(kind: BackendKind) -> Result<Device> {
         Self::pick_best(Self::discover(kind)?)
     }

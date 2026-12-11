@@ -263,6 +263,12 @@ the command line with the `COMPUSHADY_DEVICE` environment variable:
 COMPUSHADY_DEVICE=2 python3 your_gpu_app.py
 ```
 
+`get_discovered_devices()` opens every adapter of the backend (on D3D12 a device probe each,
+hundreds of milliseconds in some processes). When you know the adapter, open only that one:
+`compushady.open_device(luid=...)` (8 bytes, as another API's adapter LUID or `Device.luid`) or
+`open_device(index=...)` (the API's enumeration order), and make it current with
+`compushady.use_device(device)`.
+
 ### compushady.Buffer
 
 This class represents a resource accessible by the GPU, living in system RAM or in dedicated GPU

@@ -216,6 +216,20 @@ def get_discovered_devices():
     return _discovered_devices
 
 
+def open_device(luid=None, index=None):
+    """The device of one adapter of the current backend, by ``luid`` (8 bytes, ``Device.luid``)
+    or ``index``, without opening the others (``get_discovered_devices`` opens every adapter).
+    ``set_current_device`` does not change: pass it as ``device=`` or make it current with
+    ``use_device``."""
+    return get_backend().open_device(luid=luid, index=index)
+
+
+def use_device(device):
+    """Make ``device`` (from ``open_device``) the current device."""
+    global _current_device
+    _current_device = device
+
+
 def set_current_device(index):
     global _current_device
     _current_device = get_discovered_devices()[index]

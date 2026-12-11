@@ -231,15 +231,26 @@ pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn Devic
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
+    // One adapter only (`registryID` for a LUID), the others not opened.
+    let wanted = |index: usize, d: &ProtocolObject<dyn MTLDevice>| match options.adapter {
+        None => true,
+        Some(super::AdapterSelector::Index(i)) => index == i as usize,
+        Some(super::AdapterSelector::Luid(l)) => d.registryID() == u64::from_le_bytes(l),
+    };
     #[cfg(target_os = "macos")]
     {
         let all = MTLCopyAllDevices();
-        for d in all.iter() {
-            devices.push(Arc::new(MetalDevice::new(d, options.breadcrumbs)));
+        for (index, d) in all.iter().enumerate() {
+            if wanted(index, &d) {
+                devices.push(Arc::new(MetalDevice::new(d, options.breadcrumbs)));
+            }
+        }
+        if !all.is_empty() {
+            return Ok(devices);
         }
     }
-    if devices.is_empty() {
-        if let Some(d) = MTLCreateSystemDefaultDevice() {
+    if let Some(d) = MTLCreateSystemDefaultDevice() {
+        if wanted(0, &d) {
             devices.push(Arc::new(MetalDevice::new(d, options.breadcrumbs)));
         }
     }

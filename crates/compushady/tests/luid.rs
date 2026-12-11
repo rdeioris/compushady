@@ -60,3 +60,42 @@ fn d3d12_luid_is_the_adapter_luid() {
         assert_eq!(d.info().luid, Some(bytes), "{}", d.info().name);
     }
 }
+
+/// `Device::open`: the adapter of a LUID, or of an index, alone; an unknown LUID is
+/// `Error::Value`. Prints how long it takes next to `discover`, in a fresh order each time so
+/// neither pays the driver's first load for the other.
+#[test]
+fn open_one_adapter() {
+    for kind in BackendKind::available() {
+        let all = discovered(kind);
+        for (index, d) in all.iter().enumerate() {
+            let info = d.info();
+            if let Some(luid) = info.luid {
+                let opened = Device::open(kind, luid).unwrap_or_else(|e| panic!("{kind:?} {}: {e}", info.name));
+                assert_eq!(opened.info().luid, Some(luid));
+                assert_eq!((opened.info().vendor_id, opened.info().device_id), (info.vendor_id, info.device_id));
+                assert_eq!(Device::discover_with(kind, BackendOptions { adapter: Some(AdapterSelector::Luid(luid)), ..Default::default() }).unwrap().len(), 1);
+            }
+            // Indices are the API's enumeration order, discover's when every adapter qualifies.
+            if let Ok(by_index) = Device::open_with(kind, AdapterSelector::Index(index as u32), BackendOptions::default()) {
+                println!("{kind:?} index {index}: {} (discover: {})", by_index.info().name, info.name);
+            }
+        }
+        let unknown = Device::open(kind, [0xfe, 0xca, 0xad, 0xde, 0x11, 0x22, 0x33, 0x44]);
+        assert!(matches!(unknown, Err(Error::Value(_))), "{kind:?}: {unknown:?}");
+        assert!(Device::open_with(kind, AdapterSelector::Index(1000), BackendOptions::default()).is_err());
+        let Some(luid) = Device::pick_best(all).ok().and_then(|d| d.info().luid) else { continue };
+        // Logical devices open on first use: time discovery plus the first buffer.
+        let first_use = |d: &Device| d.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();
+        let t = std::time::Instant::now();
+        let d = Device::open(kind, luid).unwrap();
+        first_use(&d);
+        let open = t.elapsed();
+        drop(d);
+        let t = std::time::Instant::now();
+        let d = Device::pick_best(Device::discover(kind).unwrap()).unwrap();
+        first_use(&d);
+        let discover = t.elapsed();
+        println!("{kind:?}: open {open:?}, discover + pick {discover:?}");
+    }
+}

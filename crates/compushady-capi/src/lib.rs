@@ -523,6 +523,27 @@ pub unsafe extern "C" fn compushady_device_list_create(backend: *const c_char, d
     })
 }
 
+/// The device of one adapter of `backend`, creating nothing on the others
+/// (`Device::open_with`): by LUID when `luid` is not NULL (8 bytes, as
+/// `CompushadyDeviceInfo::luid`), else the `index`-th adapter of the API's enumeration.
+/// `COMPUSHADY_ERROR_VALUE` when there is no such adapter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_open(backend: *const c_char, debug: u32, luid: *const u8, index: u32, device: *mut *mut CompushadyDevice) -> i32 {
+    guard(|| {
+        let name = unsafe { str_arg(backend)? };
+        let kind = BackendKind::from_name(name)
+            .filter(|k| BackendKind::available().contains(k))
+            .ok_or_else(|| set_error(COMPUSHADY_ERROR_UNKNOWN_BACKEND, format!("backend '{name}' is not available in this build")))?;
+        let adapter = match unsafe { luid.cast::<[u8; 8]>().as_ref() } {
+            Some(l) => cs::AdapterSelector::Luid(*l),
+            None => cs::AdapterSelector::Index(index),
+        };
+        let options = BackendOptions { debug: debug != 0, breadcrumbs: BREADCRUMBS.load(Ordering::Relaxed), pipeline_cache: PIPELINE_CACHE.load(Ordering::Relaxed), ..Default::default() };
+        let d = cs::Device::open_with(kind, adapter, options).check()?;
+        unsafe { out(device, CompushadyDevice(d)) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_list_len(list: *const CompushadyDeviceList) -> u32 {
     unsafe { list.as_ref() }.map_or(0, |l| l.0.len() as u32)

@@ -126,7 +126,13 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _setup = crate::backend::driver_lock();
-        let adapters = block_on(instance(options).enumerate_adapters(wgpu::Backends::all()));
+        let mut adapters = block_on(instance(options).enumerate_adapters(wgpu::Backends::all()));
+        // wgpu has no lookup: every adapter is enumerated, the one asked for kept.
+        match options.adapter {
+            None => {}
+            Some(crate::AdapterSelector::Index(i)) => adapters = adapters.into_iter().nth(i as usize).into_iter().collect(),
+            Some(crate::AdapterSelector::Luid(l)) => adapters.retain(|a| adapter_luid(a) == Some(l)),
+        }
         Ok(adapters.into_iter().map(|a| Arc::new(WgpuDevice::new(a)) as Arc<dyn DeviceImpl>).collect())
     }
 }

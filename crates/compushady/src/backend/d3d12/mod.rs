@@ -244,8 +244,27 @@ pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     }
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(hr("unable to create DXGI factory"))?;
     let mut devices: Vec<Arc<dyn DeviceImpl>> = Vec::new();
+    // One adapter only: looked up, the others neither probed nor opened.
+    let only: Option<IDXGIAdapter1> = match options.adapter {
+        None => None,
+        Some(super::AdapterSelector::Index(i)) => match unsafe { factory.EnumAdapters1(i) } {
+            Ok(a) => Some(a),
+            Err(_) => return Ok(devices),
+        },
+        Some(super::AdapterSelector::Luid(l)) => {
+            let luid = windows::Win32::Foundation::LUID { LowPart: u32::from_le_bytes([l[0], l[1], l[2], l[3]]), HighPart: i32::from_le_bytes([l[4], l[5], l[6], l[7]]) };
+            let factory4: IDXGIFactory4 = factory.cast().map_err(hr("unable to look adapters up by LUID (IDXGIFactory4)"))?;
+            match unsafe { factory4.EnumAdapterByLuid::<IDXGIAdapter1>(luid) } {
+                Ok(a) => Some(a),
+                Err(_) => return Ok(devices),
+            }
+        }
+    };
     let mut i = 0;
-    while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+    while let Some(adapter) = match &only {
+        Some(a) => (i == 0).then(|| a.clone()),
+        None => unsafe { factory.EnumAdapters1(i) }.ok(),
+    } {
         i += 1;
         let Some(info) = adapter_info(&adapter) else { continue };
         // Skip adapters that cannot do D3D12 at all.

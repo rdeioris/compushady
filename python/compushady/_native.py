@@ -588,6 +588,8 @@ _sig("compushady_shader_cache_max_size", [], ctypes.c_uint64)
 _sig("compushady_shader_cache_set_max_size", [ctypes.c_uint64])
 _sig("compushady_device_list_create", [_cstr, _u32, _out])
 _sig("compushady_device_list_len", [_vp], _u32)
+if hasattr(_lib, "compushady_device_open"):
+    _sig("compushady_device_open", [_cstr, _u32, ctypes.c_char_p, _u32, _out])
 _sig("compushady_device_list_get", [_vp, _u32, _out])
 _sig("compushady_device_list_free", [_vp], None)
 _sig("compushady_device_free", [_vp], None)
@@ -1361,6 +1363,23 @@ class Backend(object):
             finally:
                 _lib.compushady_device_list_free(handle)
         return list(self._devices)
+
+    def open_device(self, luid=None, index=None):
+        """The ``Device`` of one adapter, by ``luid`` (8 bytes, as ``Device.luid``) or ``index``
+        (the API's enumeration order), without opening the other adapters as
+        ``get_discovered_devices`` does. ValueError when there is no such adapter."""
+        if (luid is None) == (index is None):
+            raise ValueError("give luid or index")
+        if luid is not None and len(luid) != 8:
+            raise ValueError("a LUID has 8 bytes")
+        _lib.compushady_set_breadcrumbs(1 if self._breadcrumbs else 0)
+        _lib.compushady_set_pipeline_cache(1 if self._pipeline_cache else 0)
+        try:
+            handle = _create(_lib.compushady_device_open, self.name.encode("utf8"), 1 if self._debug else 0, bytes(luid) if luid is not None else None, index or 0)
+        finally:
+            _lib.compushady_set_breadcrumbs(0)
+            _lib.compushady_set_pipeline_cache(0)
+        return Device(handle)
 
     def get_shader_binary_type(self):
         devices = self.get_discovered_devices()

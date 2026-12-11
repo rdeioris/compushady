@@ -281,8 +281,18 @@ impl Instance {
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {
     let instance = instance(options)?;
-    let physical = unsafe { instance.instance.enumerate_physical_devices() }
+    let mut physical = unsafe { instance.instance.enumerate_physical_devices() }
         .map_err(|e| Error::Backend(format!("unable to enumerate vulkan devices: {e}")))?;
+    // One adapter only, picked before anything else is asked of the others.
+    match options.adapter {
+        None => {}
+        Some(super::AdapterSelector::Index(i)) => physical = physical.get(i as usize).copied().into_iter().collect(),
+        Some(super::AdapterSelector::Luid(l)) => physical.retain(|&pd| {
+            let api = unsafe { instance.instance.get_physical_device_properties(pd) }.api_version;
+            let luid = unsafe { device_luid(&instance.instance, pd, api) };
+            luid == Some(l)
+        }),
+    }
     Ok(physical
         .into_iter()
         .map(|pd| Arc::new(VulkanDevice::new(instance.clone(), pd, options.breadcrumbs, options.video, options.pipeline_cache)) as Arc<dyn DeviceImpl>)

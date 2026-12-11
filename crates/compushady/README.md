@@ -79,6 +79,11 @@ When a device lacks a feature, you get an `Error` that names the missing feature
 
 ## Your first compute shader
 
+[`Device::discover`] opens every adapter of a backend (on D3D12 a probe each); [`Device::open`]
+opens one, by LUID ([`DeviceInfo::luid`], as another API names the GPU), and
+[`Device::open_with`] by [`AdapterSelector`] (a LUID or an index) with [`BackendOptions`]; so
+does `BackendOptions::adapter` for `discover_with`. C API: `compushady_device_open`.
+
 ```rust,no_run
 use compushady::*;
 

@@ -74,6 +74,16 @@ class DeviceLuidTests(unittest.TestCase):
         if unsupported_reason() is None:
             self.assertEqual(Device.adopt(device.export_native()).luid, device.luid)
 
+    def test_open_device(self):
+        device = compushady.get_current_device()
+        if device.luid is not None:
+            opened = compushady.open_device(luid=device.luid)
+            self.assertEqual((opened.luid, opened.name), (device.luid, device.name))
+        self.assertIsNotNone(compushady.open_device(index=0).name)
+        self.assertRaises(ValueError, compushady.open_device, luid=b"\xfe\xca\xad\xde\x11\x22\x33\x44")
+        self.assertRaises(ValueError, compushady.open_device, index=1000)
+        self.assertRaises(ValueError, compushady.open_device)
+
 
 class NativeAdoptTests(unittest.TestCase):
 

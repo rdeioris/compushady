@@ -137,6 +137,18 @@ pub enum CrossQueue {
     Transition,
 }
 
+/// One adapter to open, instead of every one ([`BackendOptions::adapter`], [`crate::Device::open`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterSelector {
+    /// The adapter of this LUID ([`crate::DeviceInfo::luid`]): DXGI's `AdapterLuid`, Vulkan's
+    /// `deviceLUID`, Metal's `registryID` (little-endian), wgpu's over D3D12 and Vulkan.
+    Luid([u8; 8]),
+    /// The adapter at this position of the API's own enumeration (`EnumAdapters1`,
+    /// `vkEnumeratePhysicalDevices`, `MTLCopyAllDevices`, wgpu's adapters): `discover`'s order
+    /// where every adapter qualifies.
+    Index(u32),
+}
+
 /// Global backend switches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BackendOptions {
@@ -163,6 +175,11 @@ pub struct BackendOptions {
     /// version; a file the driver does not take is ignored and replaced. Off by default;
     /// `COMPUSHADY_PIPELINE_CACHE=1` also enables it.
     pub pipeline_cache: bool,
+    /// Open this adapter only (`None`: every adapter). The others are not touched: D3D12 looks
+    /// the adapter up (`EnumAdapterByLuid`) without probing the rest, Vulkan picks the physical
+    /// device before anything else is asked of it, Metal matches the `registryID`. wgpu still
+    /// enumerates every adapter (it has no lookup) and keeps the one asked for.
+    pub adapter: Option<AdapterSelector>,
 }
 
 pub trait DeviceImpl: Send + Sync {
