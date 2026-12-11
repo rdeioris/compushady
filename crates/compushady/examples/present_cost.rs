@@ -2,6 +2,7 @@
 //!
 //!   present_cost copy      clear a texture, then `Swapchain::present` copies it into the image
 //!   present_cost acquire   clear the image itself (`Swapchain::acquire`, `present_acquired`)
+//!   present_cost bare      acquire and present the image, no command list at all
 //!
 //! `COMPUSHADY_BACKEND` picks the backend (d3d12 by default on Windows). Runs until closed.
 
@@ -36,6 +37,10 @@ fn main() {
             list.end_render().unwrap();
             device.submit(list).unwrap();
             window.present(t, 0, 0).unwrap();
+        } else if mode == "bare" {
+            drop(list);
+            swapchain.acquire().unwrap();
+            swapchain.present_acquired().unwrap();
         } else {
             if swapchain.out_of_date() {
                 texture = None;
