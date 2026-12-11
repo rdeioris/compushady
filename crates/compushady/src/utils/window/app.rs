@@ -12,6 +12,7 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, StartC
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+pub use winit::window::{CursorIcon, Theme};
 
 /// Options of a window and its swapchain.
 #[derive(Debug, Clone)]
@@ -31,11 +32,14 @@ pub struct WindowDesc {
     /// Close the window when the user asks (title bar, Alt+F4). When false, CLOSE_REQUESTED
     /// is still reported and the caller decides.
     pub close_on_request: bool,
+    /// Light or dark window decorations (title bar), as `Window::set_theme`: `None` follows the
+    /// system.
+    pub theme: Option<Theme>,
 }
 
 impl Default for WindowDesc {
     fn default() -> Self {
-        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, color_space: None, present_mode: PresentMode::Vsync, num_buffers: 3, close_on_request: true }
+        Self { title: "compushady".into(), width: 1024, height: 768, resizable: true, visible: true, format: Format::B8G8R8A8_UNORM, color_space: None, present_mode: PresentMode::Vsync, num_buffers: 3, close_on_request: true, theme: None }
     }
 }
 
@@ -61,6 +65,25 @@ pub struct Window {
     scale: f64,
     open: bool,
     input: Input,
+    /// The theme last asked for (winit doesn't report it back on Windows).
+    theme: std::cell::Cell<Option<Theme>>,
+}
+
+/// The apps theme of the Windows settings (Personalization > Colors).
+#[cfg(windows)]
+fn system_theme() -> Theme {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut std::ffi::c_void, size: *mut u32) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), wide("AppsUseLightTheme"));
+    let (mut light, mut size) = (1u32, 4u32);
+    // SAFETY: the strings are NUL terminated, the data a DWORD of `size` bytes.
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut light as *mut u32 as *mut _, &mut size) };
+    if r == 0 && light == 0 { Theme::Dark } else { Theme::Light }
 }
 
 fn handle_err(e: HandleError) -> Error {
@@ -70,7 +93,7 @@ fn handle_err(e: HandleError) -> Error {
 impl Window {
     fn new(id: WindowId, window: winit::window::Window, device: Device, desc: WindowDesc) -> Result<Window> {
         let s = window.inner_size();
-        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default() };
+        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default(), theme: std::cell::Cell::new(None) };
         w.rebuild_swapchain()?;
         Ok(w)
     }
@@ -117,6 +140,64 @@ impl Window {
     /// Show or hide the cursor over the window.
     pub fn set_cursor_visible(&self, on: bool) {
         self.window.set_cursor_visible(on);
+    }
+    /// The cursor's shape over the window (winit's `CursorIcon`: `Default`, `Pointer` (hand),
+    /// `Text`, `Move`, `Crosshair`, `Wait`, `NotAllowed`, the `*Resize` directions...). Its CSS
+    /// name parses into it (`"pointer".parse::<CursorIcon>()`). Where the platform lacks a shape
+    /// it shows its nearest one.
+    pub fn set_cursor(&self, icon: CursorIcon) {
+        self.window.set_cursor(icon);
+    }
+    /// The window's icon (title bar, task bar) from `width` x `height` RGBA8 pixels, row by row;
+    /// `None` restores the default. Windows and X11; ignored on Wayland (the desktop file names
+    /// the icon) and macOS (the application bundle has it).
+    pub fn set_icon(&self, icon: Option<(&[u8], u32, u32)>) -> Result<()> {
+        let icon = match icon {
+            Some((rgba, width, height)) => {
+                if width == 0 || height == 0 || rgba.len() as u64 != width as u64 * height as u64 * 4 {
+                    return Err(Error::Value(format!("an icon of {width}x{height} RGBA8 pixels is {} bytes, not {}", width as u64 * height as u64 * 4, rgba.len())));
+                }
+                Some(winit::window::Icon::from_rgba(rgba.to_vec(), width, height).map_err(|e| Error::Value(format!("icon: {e}")))?)
+            }
+            None => None,
+        };
+        self.window.set_window_icon(icon);
+        Ok(())
+    }
+    /// Light or dark decorations; `None` follows the system. Windows: the title bar through
+    /// `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` (Windows 10 20H1 and later; build
+    /// 18985 and earlier use the older attribute 19). X11: the `_GTK_THEME_VARIANT` hint;
+    /// Wayland: winit's own decorations; macOS: the window's appearance.
+    pub fn set_theme(&self, theme: Option<Theme>) {
+        self.theme.set(theme);
+        self.window.set_theme(theme);
+        #[cfg(windows)]
+        self.dark_title_bar(theme.unwrap_or_else(system_theme));
+    }
+    /// The theme the window has now: the one asked for, else the system's (`None` where the
+    /// platform can't say).
+    pub fn theme(&self) -> Option<Theme> {
+        #[cfg(windows)]
+        return Some(self.theme.get().unwrap_or_else(system_theme));
+        #[cfg(not(windows))]
+        self.theme.get().or_else(|| self.window.theme())
+    }
+    #[cfg(windows)]
+    fn dark_title_bar(&self, theme: Theme) {
+        use winit::raw_window_handle::RawWindowHandle;
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const std::ffi::c_void, size: u32) -> i32;
+        }
+        let Ok(RawWindowHandle::Win32(h)) = self.window.window_handle().map(|h| h.as_raw()) else { return };
+        let dark: i32 = (theme == Theme::Dark) as i32;
+        // DWMWA_USE_IMMERSIVE_DARK_MODE: 20, or 19 before Windows 10 20H1.
+        for attribute in [20, 19] {
+            // SAFETY: the handle is the live window's; the value is a BOOL.
+            if unsafe { DwmSetWindowAttribute(h.hwnd.get(), attribute, &dark as *const i32 as *const _, 4) } >= 0 {
+                break;
+            }
+        }
     }
     /// Locked falls back to Confined where the platform cannot lock, and vice versa.
     pub fn set_cursor_grab(&self, grab: CursorGrab) -> Result<()> {
@@ -240,10 +321,15 @@ impl State {
                 .with_title(desc.title.clone())
                 .with_inner_size(PhysicalSize::new(desc.width, desc.height))
                 .with_resizable(desc.resizable)
-                .with_visible(desc.visible);
+                .with_visible(desc.visible)
+                .with_theme(desc.theme);
+            let theme = desc.theme;
             let window = el.create_window(attrs).map_err(|e| Error::Backend(format!("window: {e}"))).and_then(|w| Window::new(id, w, device, desc));
             match window {
                 Ok(w) => {
+                    if theme.is_some() {
+                        w.set_theme(theme);
+                    }
                     self.windows.push(w);
                     self.created_any = true;
                 }
@@ -412,6 +498,9 @@ pub struct App {
     pub(super) state: State,
     event_loop: Option<EventLoop<()>>,
     waker: Waker,
+    /// Opened on first use; kept, so text set here stays served (X11) while the App lives.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl App {
@@ -442,7 +531,13 @@ impl App {
             e => Error::Backend(format!("event loop: {e}")),
         })?;
         let waker = Waker(Arc::new(Mutex::new(event_loop.create_proxy())));
-        Ok(App { state: State::new(), event_loop: Some(event_loop), waker })
+        Ok(App {
+            state: State::new(),
+            event_loop: Some(event_loop),
+            waker,
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+            clipboard: None,
+        })
     }
 
     /// Android: the `AndroidApp` the android-activity entry point receives.
@@ -561,6 +656,33 @@ impl App {
     /// timeout): [`Waker::wake`] makes a blocked `wait` return and reports [`EventKind::WAKE`].
     pub fn waker(&self) -> Waker {
         self.waker.clone()
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(arboard::Clipboard::new().map_err(|e| Error::Unsupported(format!("clipboard: {e}")))?);
+        }
+        Ok(self.clipboard.as_mut().unwrap())
+    }
+
+    /// The system clipboard's text: `None` when it holds no text (empty, or an image).
+    /// Windows, macOS, Linux X11 and Wayland (through the compositor's data-control protocol
+    /// where it has one, otherwise through Xwayland). Not on Android and iOS.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    pub fn clipboard_text(&mut self) -> Result<Option<String>> {
+        match self.clipboard()?.get_text() {
+            Ok(t) => Ok(Some(t)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(e) => Err(Error::Backend(format!("clipboard: {e}"))),
+        }
+    }
+
+    /// Put `text` on the system clipboard. On X11 the App serves it until another program
+    /// takes the clipboard (when the App goes, a clipboard manager keeps it where one runs).
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    pub fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        self.clipboard()?.set_text(text).map_err(|e| Error::Backend(format!("clipboard: {e}")))
     }
 
     /// Every event of the current frame, every window, in arrival order.

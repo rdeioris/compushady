@@ -1977,6 +1977,19 @@ reacts to events and to other threads can then block instead of polling on a tim
 `wake()` returns false once the App is gone. Python: `app.waker().wake()`; C:
 `compushady_utils_app_waker`, `compushady_utils_waker_wake` (any thread), `compushady_utils_waker_free`.
 
+Windows also have `set_cursor(CursorIcon)` (winit's cursor shapes: `Default`, `Pointer`, `Text`,
+`Move`, `Crosshair`, `Wait`, `NotAllowed`, the resize directions...; their CSS names parse into
+them, and are what Python's `set_cursor("pointer")` and C's `compushady_utils_window_set_cursor`
+take), `set_icon(Some((rgba, width, height)))` (Windows and X11; Wayland and macOS take the icon
+from the application) and `set_theme(Some(Theme::Dark))` (also `WindowDesc::theme`): on Windows a
+dark title bar through `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`, elsewhere what
+winit does (the `_GTK_THEME_VARIANT` hint on X11, its own decorations on Wayland, the window's
+appearance on macOS). `App::clipboard_text()` and `App::set_clipboard_text()` read and write the
+system clipboard's text on Windows, macOS and Linux, through the
+[arboard](https://crates.io/crates/arboard) crate: X11, and Wayland where the compositor has the
+data-control protocol (wlroots compositors, KDE), otherwise through Xwayland. Python:
+`window.set_cursor`, `set_icon`, `set_theme`, `theme`, `app.clipboard_text` (a property).
+
 ### Image files
 
 PNG, JPEG, TIFF, OpenEXR and Radiance HDR are read and written (the codecs are pure Rust). When

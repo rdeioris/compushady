@@ -3,7 +3,8 @@
 //! wants the main thread (macOS). Without a display (Linux with neither X11 nor Wayland) the run
 //! says so and passes.
 
-use compushady::utils::window::{App, EventKind};
+use compushady::utils::window::{App, CursorIcon, EventKind, Theme, WindowDesc};
+use compushady::{BackendKind, Device};
 use std::time::{Duration, Instant};
 
 /// Another thread wakes a `wait` that has no timeout.
@@ -45,6 +46,68 @@ fn waker(app: &mut App) {
     println!("waker: ok (woken after {elapsed:?})");
 }
 
+/// Cursor shapes, icons and themes on a hidden window of the first backend's best device.
+fn window_features(app: &mut App) {
+    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    let Some(device) = BackendKind::available().into_iter().filter(|b| only.is_none_or(|o| o == *b)).find_map(|b| Device::best(b).ok()) else {
+        println!("window features: skipped (no device)");
+        return;
+    };
+    let id = app.create_window(&device, &WindowDesc { title: "hidden".into(), width: 64, height: 64, visible: false, theme: Some(Theme::Dark), ..Default::default() }).unwrap();
+    let w = app.window(id).unwrap();
+    for name in ["default", "pointer", "text", "move", "crosshair", "wait", "progress", "not-allowed", "grab", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "n-resize", "se-resize", "help"] {
+        let icon: CursorIcon = name.parse().unwrap();
+        assert_eq!(icon.name(), name);
+        w.set_cursor(icon);
+    }
+    let rgba: Vec<u8> = (0..32 * 32).flat_map(|i| [(i % 32 * 8) as u8, (i / 32 * 8) as u8, 128, 255]).collect();
+    w.set_icon(Some((&rgba, 32, 32))).unwrap();
+    assert!(w.set_icon(Some((&rgba, 32, 31))).is_err(), "the size must match the pixels");
+    w.set_icon(None).unwrap();
+    let dark = w.theme();
+    w.set_theme(Some(Theme::Light));
+    let light = w.theme();
+    w.set_theme(None);
+    println!("window features: ok (system theme {:?})", w.theme());
+    assert_eq!((dark, light), (Some(Theme::Dark), Some(Theme::Light)));
+    #[cfg(windows)]
+    {
+        // What DWM has for the title bar.
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmGetWindowAttribute(hwnd: isize, attribute: u32, value: *mut std::ffi::c_void, size: u32) -> i32;
+        }
+        let RawWindowHandle::Win32(h) = w.window_handle().unwrap().as_raw() else { unreachable!() };
+        let dwm = |theme| {
+            w.set_theme(theme);
+            let mut dark = -1i32;
+            assert!(unsafe { DwmGetWindowAttribute(h.hwnd.get(), 20, &mut dark as *mut i32 as *mut _, 4) } >= 0);
+            dark
+        };
+        assert_eq!((dwm(Some(Theme::Dark)), dwm(Some(Theme::Light))), (1, 0));
+    }
+    app.window_mut(id).unwrap().close();
+    app.poll().unwrap();
+}
+
+/// A text round trip through the system clipboard, which is the user's: only with
+/// `COMPUSHADY_TEST_CLIPBOARD=1`, and the text it held is put back.
+fn clipboard(app: &mut App) {
+    if std::env::var("COMPUSHADY_TEST_CLIPBOARD").as_deref() != Ok("1") {
+        println!("clipboard: skipped (COMPUSHADY_TEST_CLIPBOARD=1 runs it)");
+        return;
+    }
+    let before = app.clipboard_text().unwrap();
+    let text = format!("compushady clipboard \u{e8}\u{1f600} {}", std::process::id());
+    app.set_clipboard_text(&text).unwrap();
+    assert_eq!(app.clipboard_text().unwrap().as_deref(), Some(text.as_str()));
+    if let Some(b) = before {
+        app.set_clipboard_text(&b).unwrap();
+    }
+    println!("clipboard: ok");
+}
+
 fn main() {
     let mut app = match App::new() {
         Ok(app) => app,
@@ -55,6 +118,8 @@ fn main() {
     };
     let waker_handle = app.waker();
     waker(&mut app);
+    window_features(&mut app);
+    clipboard(&mut app);
     drop(app);
     assert!(!waker_handle.wake(), "no loop to wake once the App is gone");
     println!("window_utils: all passed");

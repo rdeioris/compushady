@@ -36,7 +36,7 @@ naga = ["dep:naga"]
 spirv-cross = ["dep:spirv-cross2"]
 # compushady::utils: windows and input (winit), image files, MP4 muxing. Not on wasm32.
 utils = ["utils-window", "utils-image", "utils-video"]
-utils-window = ["dep:winit", "dep:objc2"]
+utils-window = ["dep:winit", "dep:objc2", "dep:arboard"]
 utils-image = ["dep:png", "dep:jpeg-encoder", "dep:zune-jpeg", "dep:flate2", "dep:weezl", "dep:ruzstd"]
 utils-video = []
 # Not part of `utils`: gilrs needs libudev on Linux.
@@ -68,6 +68,10 @@ flate2 = { workspace = true, optional = true }
 weezl = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 gilrs = { workspace = true, optional = true }
+
+# The clipboard of utils-window (text only; Wayland through data-control, else Xwayland).
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))'.dependencies]
+arboard = { version = "3.6", optional = true, default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hidapi = { workspace = true, optional = true, features = ["macos-shared-device"] }

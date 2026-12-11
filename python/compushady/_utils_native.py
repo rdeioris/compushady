@@ -156,6 +156,14 @@ if HAS_UTILS_WINDOW:
     _sig("compushady_utils_window_set_fullscreen", [_vp, _u64, _u32])
     _sig("compushady_utils_window_set_cursor_visible", [_vp, _u64, _u32])
     _sig("compushady_utils_window_set_cursor_grab", [_vp, _u64, _u32])
+    if hasattr(_lib, "compushady_utils_window_set_cursor"):  # libraries built before them lack these
+        _sig("compushady_utils_window_set_cursor", [_vp, _u64, _cstr])
+        _sig("compushady_utils_window_set_icon", [_vp, _u64, _vp, _u32, _u32])
+        _sig("compushady_utils_window_set_theme", [_vp, _u64, _u32])
+        _sig("compushady_utils_window_theme", [_vp, _u64, ctypes.POINTER(_u32)])
+    if hasattr(_lib, "compushady_utils_app_clipboard_text"):
+        _sig("compushady_utils_app_clipboard_text", [_vp, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(_u32)])
+        _sig("compushady_utils_app_set_clipboard_text", [_vp, _cstr])
     _sig("compushady_utils_window_input", [_vp, _u64, ctypes.POINTER(_InputState)])
     _sig("compushady_utils_window_text", [_vp, _u64, ctypes.POINTER(ctypes.c_char_p)])
     _sig("compushady_utils_window_touches", [_vp, _u64, ctypes.POINTER(ctypes.POINTER(_Touch)), ctypes.POINTER(_usize)])

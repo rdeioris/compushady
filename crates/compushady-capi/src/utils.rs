@@ -339,7 +339,7 @@ pub unsafe extern "C" fn compushady_utils_mp4_destroy(writer_: *mut CompushadyMp
 #[cfg(not(target_os = "android"))]
 mod window_api {
     use super::*;
-    use cs::utils::window::{App, CursorGrab, Event, InputState, Touch, Waker, Window, WindowDesc, WindowId};
+    use cs::utils::window::{App, CursorGrab, CursorIcon, Event, InputState, Theme, Touch, Waker, Window, WindowDesc, WindowId};
     use std::ffi::CString;
     use std::sync::OnceLock;
     use std::time::Duration;
@@ -442,7 +442,7 @@ mod window_api {
             }
             let c = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL window desc".into()))?;
             let title = if c.title.is_null() { "compushady".to_string() } else { unsafe { str_arg(c.title)? }.to_string() };
-            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0, color_space: crate::color_space_arg(c.color_space)?, present_mode: crate::present_mode_arg(present_mode)? };
+            let desc = WindowDesc { title, width: c.width, height: c.height, resizable: c.resizable != 0, visible: c.visible != 0, format: cs::Format(c.format), num_buffers: c.num_buffers, close_on_request: c.close_on_request != 0, color_space: crate::color_space_arg(c.color_space)?, present_mode: crate::present_mode_arg(present_mode)?, theme: None };
             let w = a.app()?.create_window(&d.0, &desc).check()?;
             unsafe { put(id, w.0) }
         })
@@ -715,6 +715,93 @@ mod window_api {
                 m => return Err(value_error(format!("unknown cursor grab mode {m}"))),
             };
             window(unsafe { obj_mut(app)? }, id)?.set_cursor_grab(grab).check()
+        })
+    }
+
+    /// The cursor's shape over the window, by its CSS name ("default", "pointer", "text",
+    /// "move", "crosshair", "wait", "not-allowed", "ew-resize", "nwse-resize"...: winit's
+    /// `CursorIcon`).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_cursor(app: *mut CompushadyApp, id: u64, name: *const c_char) -> i32 {
+        guard(|| {
+            let n = unsafe { str_arg(name)? };
+            let icon: CursorIcon = n.parse().map_err(|_| value_error(format!("unknown cursor {n:?}")))?;
+            window(unsafe { obj_mut(app)? }, id)?.set_cursor(icon);
+            Ok(())
+        })
+    }
+
+    /// The window's icon from `width` x `height` RGBA8 pixels (`width * height * 4` bytes); NULL
+    /// `rgba` restores the default.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_icon(app: *mut CompushadyApp, id: u64, rgba: *const u8, width: u32, height: u32) -> i32 {
+        guard(|| {
+            let w = window(unsafe { obj_mut(app)? }, id)?;
+            let icon = (!rgba.is_null()).then(|| unsafe { slice::from_raw_parts(rgba, width as usize * height as usize * 4) });
+            w.set_icon(icon.map(|p| (p, width, height))).check()
+        })
+    }
+
+    /// `theme` 0 follows the system, 1 light, 2 dark (Windows: a dark title bar).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_theme(app: *mut CompushadyApp, id: u64, theme: u32) -> i32 {
+        guard(|| {
+            let t = match theme {
+                0 => None,
+                1 => Some(Theme::Light),
+                2 => Some(Theme::Dark),
+                t => return Err(value_error(format!("unknown theme {t}"))),
+            };
+            window(unsafe { obj_mut(app)? }, id)?.set_theme(t);
+            Ok(())
+        })
+    }
+
+    /// The window's theme now: 0 unknown, 1 light, 2 dark.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_theme(app: *mut CompushadyApp, id: u64, theme: *mut u32) -> i32 {
+        guard(|| {
+            let t = match window(unsafe { obj_mut(app)? }, id)?.theme() {
+                None => 0,
+                Some(Theme::Light) => 1,
+                Some(Theme::Dark) => 2,
+            };
+            unsafe { put(theme, t) }
+        })
+    }
+
+    /// The clipboard's text (UTF-8, valid until the next call on this app), or NULL with
+    /// `*has_text` 0 when it holds none.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_clipboard_text(app: *mut CompushadyApp, text: *mut *const c_char, has_text: *mut u32) -> i32 {
+        guard(|| {
+            if text.is_null() || has_text.is_null() {
+                return Err(value_error("NULL output pointer".into()));
+            }
+            let a = unsafe { obj_mut(app)? };
+            match a.app()?.clipboard_text().check()? {
+                Some(t) => {
+                    a.text = c_string(&t);
+                    unsafe {
+                        put(has_text, 1)?;
+                        put(text, a.text.as_ptr())
+                    }
+                }
+                None => unsafe {
+                    put(has_text, 0)?;
+                    put(text, ptr::null())
+                },
+            }
+        })
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_set_clipboard_text(app: *mut CompushadyApp, text: *const c_char) -> i32 {
+        guard(|| {
+            let t = unsafe { str_arg(text)? };
+            unsafe { obj_mut(app)? }.app()?.set_clipboard_text(t).check()
         })
     }
 

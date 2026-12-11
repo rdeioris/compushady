@@ -444,6 +444,7 @@ class Input(object):
 
 
 _GRABS = {"none": 0, "confined": 1, "locked": 2}
+_THEMES = {None: 0, "light": 1, "dark": 2}
 
 _memory_view = ctypes.pythonapi.PyMemoryView_FromMemory
 _memory_view.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int]
@@ -574,6 +575,39 @@ class Window(object):
     def set_cursor_visible(self, visible):
         self._call("set_cursor_visible", 1 if visible else 0)
 
+    def set_cursor(self, name):
+        """The cursor's shape over the window, by its CSS name: "default", "pointer" (hand),
+        "text", "move", "crosshair", "wait", "progress", "not-allowed", "grab", "grabbing",
+        "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "n-resize" (and the other
+        directions), "col-resize", "row-resize", "all-scroll", "help", "zoom-in"... (winit's
+        CursorIcon)."""
+        self._call("set_cursor", name.encode("utf8"))
+
+    def set_icon(self, rgba, width=0, height=0):
+        """The window's icon from ``width`` x ``height`` RGBA8 pixels (bytes-like, ``width *
+        height * 4`` bytes); None restores the default. Windows and X11 (Wayland and macOS take
+        the icon from the application)."""
+        if rgba is None:
+            self._call("set_icon", None, 0, 0)
+            return
+        data = bytes(rgba)
+        if width <= 0 or height <= 0 or len(data) != width * height * 4:
+            raise ValueError("an icon of {0}x{1} RGBA8 pixels is {2} bytes, not {3}".format(width, height, max(width, 0) * max(height, 0) * 4, len(data)))
+        self._call("set_icon", data, width, height)
+
+    def set_theme(self, theme):
+        """None (follow the system), "light" or "dark" decorations (Windows: a dark title bar)."""
+        if theme not in _THEMES:
+            raise ValueError("theme must be None, light or dark, not {0!r}".format(theme))
+        self._call("set_theme", _THEMES[theme])
+
+    @property
+    def theme(self):
+        """"light", "dark", or None where the platform can't say."""
+        t = _u32()
+        self._call("theme", ctypes.byref(t))
+        return {1: "light", 2: "dark"}.get(t.value)
+
     def set_cursor_grab(self, mode):
         """``"none"``, ``"confined"`` or ``"locked"``."""
         if mode not in _GRABS:
@@ -669,6 +703,18 @@ class App(object):
 
     def exit(self):
         _check(_lib.compushady_utils_app_exit(self._handle))
+
+    @property
+    def clipboard_text(self):
+        """The system clipboard's text, or None when it holds none. Assign a str to set it."""
+        text = ctypes.c_char_p()
+        has = _u32()
+        _check(_lib.compushady_utils_app_clipboard_text(self._handle, ctypes.byref(text), ctypes.byref(has)))
+        return text.value.decode("utf8") if has.value else None
+
+    @clipboard_text.setter
+    def clipboard_text(self, text):
+        _check(_lib.compushady_utils_app_set_clipboard_text(self._handle, text.encode("utf8")))
 
     def waker(self):
         """A Waker another thread can wake this loop with (instead of polling ``wait`` on a

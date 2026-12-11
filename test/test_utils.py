@@ -546,5 +546,56 @@ print("after", waker.wake())
         self.assertIn("after False", out)
 
 
+    _FEATURES_SCRIPT = """
+import os
+from compushady.utils import App
+try:
+    app = App()
+except Exception as e:
+    print("no app", e)
+    raise SystemExit(0)
+w = app.create_window(title="hidden", width=64, height=64, visible=False)
+for name in ("default", "pointer", "text", "move", "crosshair", "wait", "not-allowed", "ew-resize", "nwse-resize"):
+    w.set_cursor(name)
+try:
+    w.set_cursor("no-such-cursor")
+except ValueError:
+    print("bad cursor refused")
+w.set_icon(bytes(range(256)) * 16, 32, 32)
+try:
+    w.set_icon(b"1234", 32, 32)
+except ValueError:
+    print("bad icon refused")
+w.set_icon(None)
+w.set_theme("dark")
+print("dark", w.theme)
+w.set_theme("light")
+print("light", w.theme)
+w.set_theme(None)
+if os.environ.get("COMPUSHADY_TEST_CLIPBOARD") == "1":
+    before = app.clipboard_text
+    app.clipboard_text = u"compushady \u00e8 clipboard"
+    print("clipboard", app.clipboard_text == u"compushady \u00e8 clipboard")
+    if before is not None:
+        app.clipboard_text = before
+w.close()
+app.poll()
+print("done")
+"""
+
+    def test_window_features(self):
+        # One App per process: a hidden window in a fresh interpreter.
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._FEATURES_SCRIPT], universal_newlines=True)
+        if out.startswith("no app"):
+            self.skipTest(out.strip())
+        for line in ("bad cursor refused", "bad icon refused", "dark dark", "light light", "done"):
+            self.assertIn(line, out)
+        if os.environ.get("COMPUSHADY_TEST_CLIPBOARD") == "1":
+            self.assertIn("clipboard True", out)
+
+
 if __name__ == "__main__":
     unittest.main()
