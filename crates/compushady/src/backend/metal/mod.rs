@@ -838,6 +838,7 @@ impl DeviceImpl for MetalDevice {
             // No descriptor heaps; a bindless table (tier 2 argument buffer) takes a TLAS by its
             // gpuResourceID (`bindless`).
             heap_acceleration_structures: self.gpu.device.supportsRaytracing() && self.gpu.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2, shared_memory: false,
+            shared_fences: false,
             // Translated from SPIR-V by `shaders::msl_int64`; no other 64-bit atomic.
             int64_atomics_min_max: self.gpu.int64_min_max && cfg!(feature = "spirv-cross"),
             // A GPU draw count would need an indirect command buffer: no native call takes one.

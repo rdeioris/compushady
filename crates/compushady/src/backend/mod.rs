@@ -332,6 +332,31 @@ pub trait DeviceImpl: Send + Sync {
         let _ = (shared, desc);
         Err(crate::Error::Unsupported(format!("shared memory import on the {} backend", self.backend().name())))
     }
+    /// A timeline fence of this device that can be exported (`TimelineImpl::export_shared`),
+    /// at `initial`.
+    fn create_shared_fence(&self, initial: u64) -> Result<Arc<dyn TimelineImpl>> {
+        let _ = initial;
+        Err(crate::Error::Unsupported(format!("shared fences on the {} backend", self.backend().name())))
+    }
+    /// A timeline fence over the one `shared` names (another device or API). The core checked
+    /// the version.
+    /// Safety: `shared` is an open handle of a fence of this physical device.
+    unsafe fn import_fence(&self, shared: &crate::SharedFence) -> Result<Arc<dyn TimelineImpl>> {
+        let _ = shared;
+        Err(crate::Error::Unsupported(format!("shared fences on the {} backend", self.backend().name())))
+    }
+    /// Make the later work of queue `q` wait on the GPU until `fence` (of this device) reaches
+    /// `value`.
+    fn queue_wait_fence(&self, q: QueueIndex, fence: &dyn TimelineImpl, value: u64) -> Result<()> {
+        let _ = (q, fence, value);
+        Err(crate::Error::Unsupported(format!("shared fences on the {} backend", self.backend().name())))
+    }
+    /// Set `fence` (of this device) to `value` on the GPU once the work submitted so far to
+    /// queue `q` is done.
+    fn queue_signal_fence(&self, q: QueueIndex, fence: &dyn TimelineImpl, value: u64) -> Result<()> {
+        let _ = (q, fence, value);
+        Err(crate::Error::Unsupported(format!("shared fences on the {} backend", self.backend().name())))
+    }
     /// A command list recording work to submit as one unit (`desc.reusable`: from
     /// `Device::create_reusable_command_list`, so `CommandListImpl::finish` may follow).
     fn create_command_list(&self, desc: &CommandListImplDesc) -> Result<Box<dyn CommandListImpl>>;
@@ -1303,6 +1328,21 @@ pub trait RasterizerImpl: Any + Send + Sync {
     fn bind(&self, class: BindingClass, index: u32, resource: &Arc<dyn ResourceImpl>) -> Result<()>;
     /// Name the object in the backend (no-op where the API has no setter).
     fn set_label(&self, _label: &str) {}
+}
+
+/// A 64-bit timeline fence shared with other devices and APIs (`ID3D12Fence` created shared, a
+/// Vulkan timeline semaphore with an exportable handle type).
+pub trait TimelineImpl: Send + Sync {
+    /// The value the fence has reached.
+    fn completed(&self) -> Result<u64>;
+    /// Set the value from the CPU.
+    fn signal(&self, value: u64) -> Result<()>;
+    /// Block until the value reaches `value`, at most `timeout_ns` (`u64::MAX`: no limit).
+    /// `false` on timeout.
+    fn wait(&self, value: u64, timeout_ns: u64) -> Result<bool>;
+    /// A new OS handle of the fence.
+    fn export_shared(&self) -> Result<crate::SharedFence>;
+    fn as_any(&self) -> &dyn Any;
 }
 
 /// Completion of queued GPU work. Backends keep whatever the work needs alive until it is done.

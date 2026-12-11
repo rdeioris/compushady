@@ -913,6 +913,100 @@ pub unsafe extern "C" fn compushady_shared_memory_close(shared: *const cs::Share
     })
 }
 
+/// 1 when timeline fences can be shared with other devices and APIs
+/// (`Capabilities::shared_fences`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_shared_fences(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().shared_fences) as u32
+}
+
+/// A 64-bit timeline fence shared with other devices and APIs.
+pub struct CompushadySharedTimeline(cs::SharedTimeline);
+
+/// A timeline fence of `device` at `initial` that other devices and APIs can import
+/// (`compushady_shared_timeline_export`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_shared_fence(device: *const CompushadyDevice, initial: u64, timeline: *mut *mut CompushadySharedTimeline) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let t = d.0.create_shared_fence(initial).check()?;
+        unsafe { out(timeline, CompushadySharedTimeline(t)) }
+    })
+}
+
+/// A timeline fence of `device` over the one a `SharedFence` (16 bytes: version, handle_type,
+/// handle) names: a D3D12 or D3D11 fence (`SHARED_FENCE_D3D12_FENCE`, 0x8) or a Vulkan
+/// semaphore (`OPAQUE_WIN32`, 0x2; `OPAQUE_FD`, 0x1, which the import takes over).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_import_fence(device: *const CompushadyDevice, shared: *const cs::SharedFence, timeline: *mut *mut CompushadySharedTimeline) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let s = unsafe { shared.as_ref() }.ok_or_else(|| value_error("NULL shared fence".into()))?;
+        let t = unsafe { d.0.import_fence(s) }.check()?;
+        unsafe { out(timeline, CompushadySharedTimeline(t)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_timeline_free(timeline: *mut CompushadySharedTimeline) {
+    unsafe { free(timeline) }
+}
+
+/// The value the fence has reached.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_timeline_value(timeline: *const CompushadySharedTimeline, value: *mut u64) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(timeline)? };
+        let v = t.0.value().check()?;
+        if let Some(value) = unsafe { value.as_mut() } {
+            *value = v;
+        }
+        Ok(())
+    })
+}
+
+/// Set the value from the CPU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_timeline_signal(timeline: *const CompushadySharedTimeline, value: u64) -> i32 {
+    guard(|| unsafe { obj(timeline)? }.0.signal(value).check())
+}
+
+/// Block until the fence reaches `value`, at most `timeout_ns` (`UINT64_MAX`: no limit);
+/// `reached` (may be NULL) is 0 on timeout.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_timeline_wait(timeline: *const CompushadySharedTimeline, value: u64, timeout_ns: u64, reached: *mut u32) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(timeline)? };
+        let timeout = (timeout_ns != u64::MAX).then(|| std::time::Duration::from_nanos(timeout_ns));
+        let r = t.0.wait(value, timeout).check()?;
+        if let Some(reached) = unsafe { reached.as_mut() } {
+            *reached = r as u32;
+        }
+        Ok(())
+    })
+}
+
+/// Writes a new OS handle of the fence as a `SharedFence`, the caller's to close
+/// (`compushady_shared_fence_close`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_timeline_export(timeline: *const CompushadySharedTimeline, shared: *mut cs::SharedFence) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(timeline)? };
+        let dst = unsafe { shared.as_mut() }.ok_or_else(|| value_error("NULL shared fence".into()))?;
+        *dst = t.0.export_shared().check()?;
+        Ok(())
+    })
+}
+
+/// Closes the handle of a `SharedFence` (not a file descriptor an import took over).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_shared_fence_close(shared: *const cs::SharedFence) -> i32 {
+    guard(|| {
+        let s = unsafe { shared.as_ref() }.ok_or_else(|| value_error("NULL shared fence".into()))?;
+        unsafe { s.close() }.check()
+    })
+}
+
 /// A buffer of `device` over the memory `shared` names, of the exporter's size, stride and
 /// format (as `compushady_device_create_buffer`). The handle stays the caller's, except a file
 /// descriptor, which a successful import takes over.
@@ -5101,6 +5195,27 @@ pub unsafe extern "C" fn compushady_queue_wait(queue: *const CompushadyQueue, fe
     })
 }
 
+/// Make the work submitted to this queue from now on wait on the GPU until the shared fence
+/// reaches `value` (what another device or API signals). `COMPUSHADY_ERROR_VALUE` for a fence of
+/// another device.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_wait_shared(queue: *const CompushadyQueue, timeline: *const CompushadySharedTimeline, value: u64) -> i32 {
+    guard(|| {
+        let (q, t) = unsafe { (obj(queue)?, obj(timeline)?) };
+        q.0.wait_shared(&t.0, value).check()
+    })
+}
+
+/// Set the shared fence to `value` on the GPU once the work submitted to this queue so far is
+/// done.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queue_signal_shared(queue: *const CompushadyQueue, timeline: *const CompushadySharedTimeline, value: u64) -> i32 {
+    guard(|| {
+        let (q, t) = unsafe { (obj(queue)?, obj(timeline)?) };
+        q.0.signal_shared(&t.0, value).check()
+    })
+}
+
 /// Nanoseconds per tick of timestamps written on this queue; 0 where its lists can't write
 /// timestamps (and for a NULL queue).
 #[unsafe(no_mangle)]
@@ -5520,6 +5635,45 @@ mod tests {
         assert_eq!(unsafe { compushady_device_has_int64_atomics_shared(ptr::null()) }, 0);
         assert_eq!(unsafe { compushady_device_has_int64_atomics_min_max(device) }, caps.int64_atomics_min_max as u32);
         assert_eq!(unsafe { compushady_device_has_int64_atomics_min_max(ptr::null()) }, 0);
+        unsafe { compushady_device_free(device) };
+    }
+
+    #[test]
+    fn shared_fences_round_trip() {
+        let device = first_device();
+        let has = unsafe { compushady_device_has_shared_fences(device) };
+        assert_eq!(has, unsafe { &*device }.0.capabilities().shared_fences as u32);
+        let mut t = ptr::null_mut();
+        let r = unsafe { compushady_device_create_shared_fence(device, 2, &mut t) };
+        if has == 0 {
+            assert_eq!(r, COMPUSHADY_ERROR_UNSUPPORTED);
+            unsafe { compushady_device_free(device) };
+            return;
+        }
+        assert_eq!(r, 0);
+        let mut v = 0;
+        assert_eq!(unsafe { compushady_shared_timeline_value(t, &mut v) }, 0);
+        assert_eq!(v, 2);
+        assert_eq!(unsafe { compushady_shared_timeline_signal(t, 4) }, 0);
+        let mut reached = 9;
+        assert_eq!(unsafe { compushady_shared_timeline_wait(t, 5, 1_000_000, &mut reached) }, 0);
+        assert_eq!(reached, 0);
+        let mut shared = cs::SharedFence::default();
+        assert_eq!(unsafe { compushady_shared_timeline_export(t, &mut shared) }, 0);
+        let mut imported = ptr::null_mut();
+        assert_eq!(unsafe { compushady_device_import_fence(device, &shared, &mut imported) }, 0, "{shared:?}");
+        if shared.handle_type != cs::SHARED_FENCE_OPAQUE_FD {
+            assert_eq!(unsafe { compushady_shared_fence_close(&shared) }, 0);
+        }
+        let queue = CompushadyQueue(unsafe { &*device }.0.queue(cs::QueueKind::Main));
+        assert_eq!(unsafe { compushady_queue_signal_shared(&queue, imported, 6) }, 0);
+        assert_eq!(unsafe { compushady_shared_timeline_wait(t, 6, u64::MAX, &mut reached) }, 0);
+        assert_eq!(reached, 1);
+        assert_eq!(unsafe { compushady_queue_wait_shared(&queue, imported, 6) }, 0);
+        unsafe { (&*device).0.wait_idle() }.unwrap();
+        unsafe { compushady_shared_timeline_free(imported) };
+        unsafe { compushady_shared_timeline_free(t) };
+        drop(queue);
         unsafe { compushady_device_free(device) };
     }
 

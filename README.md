@@ -82,6 +82,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 | Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
 | [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, HIP, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
+| Shared fences (D3D11/D3D12 fences, timeline semaphores) | ✅ | ✅ (`VK_KHR_external_semaphore_win32` / `_fd`) | ❌ | ❌ |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
 
@@ -251,6 +252,7 @@ A compushady.Device object has the following fields:
 * `mesh_shader_limits`: the mesh pipeline limits, or None when the device has no mesh shaders
 * `shading_rate_limits`: what [variable rate shading](#variable-rate-shading) can do, or None without it
 * `has_shared_memory`: True if buffers and textures can be created `shared` (see [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices))
+* `has_shared_fences`: True if timeline fences can be shared with other devices and APIs (same section)
 
 `compushady.get_current_device()` returns the GPU device currently in use. You can switch it
 with `compushady.set_current_device(index)`, where `index` is the position of one of the
@@ -563,8 +565,33 @@ with buffer.export_shared() as shared:
 blocking calls (`dispatch`, `copy_to`, ...) are done when they return; after `*_submit` calls,
 wait for the fence or call `device.wait_idle()` before the other side reads, and let the other
 side finish its writes before using the resource here. An exported texture rests in COMMON
-(Vulkan: GENERAL) between submissions, which is the state importers expect. There are no shared
-semaphores or fences yet.
+(Vulkan: GENERAL) between submissions, which is the state importers expect.
+
+**Shared fences** order the two sides on the GPU instead. `device.has_shared_fences` says whether
+the device can (D3D12; Vulkan with timeline semaphores and `VK_KHR_external_semaphore_win32` or
+`_fd`; never Metal or wgpu). `device.create_shared_fence(initial=0)` makes a 64-bit timeline
+fence (`SharedTimeline`) whose `export_shared()` gives a `SharedFence` (`handle_type`, `handle`;
+closed as `SharedMemory` is), and `device.import_fence(shared)` opens one another device or API
+exported: D3D12 opens `SHARED_FENCE_D3D12_FENCE` handles (a shared `ID3D12Fence`, or an
+`ID3D11Fence` created `D3D11_FENCE_FLAG_SHARED`), Vulkan `SHARED_FENCE_OPAQUE_WIN32` and, where
+the driver does, `SHARED_FENCE_D3D12_FENCE` on Windows, `SHARED_FENCE_OPAQUE_FD` elsewhere (the
+values are those of `VkExternalSemaphoreHandleTypeFlagBits`). Queues wait and signal on the GPU:
+`queue.wait_shared(timeline, value)` makes the work submitted to the queue from then on wait for
+the value, `queue.signal_shared(timeline, value)` sets it once the work submitted so far is done;
+the CPU has `timeline.value`, `signal(value)` and `wait(value, timeout=None)`.
+
+```python
+from compushady import QueueKind, SharedFence, SHARED_FENCE_D3D12_FENCE
+
+hub = device.import_fence(SharedFence(SHARED_FENCE_D3D12_FENCE, d3d11_fence_handle))
+queue = device.queue(QueueKind.MAIN)
+queue.wait_shared(hub, frame)      # the copy below runs once D3D11 signalled `frame`
+hub_texture.copy_to(staging)
+queue.signal_shared(hub, frame + 1)
+```
+
+NVIDIA's Vulkan driver exports its semaphores as `OPAQUE_WIN32` only, which D3D12 cannot open:
+share fences from D3D12 (or D3D11) to Vulkan, not the other way, on Windows.
 
 #### CUDA (NVIDIA) and HIP (AMD)
 

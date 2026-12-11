@@ -8,6 +8,7 @@ mod heap;
 mod raytracing;
 mod resource;
 mod swapchain;
+mod timeline;
 mod video;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1349,6 +1350,7 @@ impl DeviceImpl for D3d12Device {
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.raytracing && l.bindless),
             // Committed resources in SHARED heaps and CreateSharedHandle: every D3D12 device.
             shared_memory: l.is_some(),
+            shared_fences: l.is_some(),
             draw_indirect_count: self.draw_indirect_count(),
             shading_rate: l.as_ref().is_some_and(|l| l.shading_rates.is_some()),
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rates.is_some_and(|s| s.image)),
@@ -1418,6 +1420,18 @@ impl DeviceImpl for D3d12Device {
     }
     unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(resource::D3d12Resource::import_texture(self.logical()?, shared, desc)?))
+    }
+    fn create_shared_fence(&self, initial: u64) -> Result<Arc<dyn super::TimelineImpl>> {
+        Ok(Arc::new(timeline::D3d12Timeline::create(self.logical()?, initial)?))
+    }
+    unsafe fn import_fence(&self, shared: &crate::SharedFence) -> Result<Arc<dyn super::TimelineImpl>> {
+        Ok(Arc::new(unsafe { timeline::D3d12Timeline::import(self.logical()?, shared)? }))
+    }
+    fn queue_wait_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
+        self.logical()?.queue_wait_fence(q, fence, value)
+    }
+    fn queue_signal_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
+        self.logical()?.queue_signal_fence(q, fence, value)
     }
     /// The queue lock, until the result drops: a recorded body and its settle tail go to the
     /// queue back to back (ruling R3). Each submit inside takes the queue's own mutex after it,

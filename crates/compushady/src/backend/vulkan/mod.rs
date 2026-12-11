@@ -14,6 +14,7 @@ mod suballoc;
 mod kms;
 mod resource;
 mod swapchain;
+mod timeline;
 mod video;
 
 use std::collections::HashMap;
@@ -644,6 +645,8 @@ pub(crate) struct Logical {
     pub dmabuf_import: bool,
     /// `shared` resources: VK_KHR_external_memory with the platform's handle extension.
     pub external_memory: bool,
+    /// Shared fences: timeline semaphores with VK_KHR_external_semaphore_win32 or _fd.
+    pub external_semaphore: bool,
     /// Inline ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query): buffers get
     /// device addresses and the acceleration structure entry points are loaded.
     pub raytracing: bool,
@@ -1094,6 +1097,7 @@ chosen!(
     shading_rate,
     shading_rate_image,
     multiview,
+    external_semaphore,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
@@ -1483,6 +1487,15 @@ impl VulkanDevice {
             let timestamps = !portability && i.get_physical_device_properties(self.physical).limits.timestamp_compute_and_graphics != 0 && families[family as usize].timestamp_valid_bits > 0;
             // Timeline semaphores (Vulkan 1.2 core) drive asynchronous submissions.
             let timeline = timeline_supported(i, self.physical);
+            // Shared fences: timeline semaphores exported and imported as OS handles.
+            let external_semaphore = timeline && has(timeline::SEMAPHORE_EXTENSION);
+            if external_semaphore {
+                for name in [ash::khr::external_semaphore::NAME, timeline::SEMAPHORE_EXTENSION] {
+                    if has(name) && !extensions.contains(&name) {
+                        extensions.push(name);
+                    }
+                }
+            }
             // ASTC HDR (spec §5.2). The instance asks for Vulkan 1.2, so the 1.3 core feature
             // (VkPhysicalDeviceVulkan13Features) cannot be chained: only the extension enables it.
             let astc_hdr = has(ash::ext::texture_compression_astc_hdr::NAME) && {
@@ -1597,6 +1610,7 @@ impl VulkanDevice {
                 debug_utils: self.instance.debug_utils,
                 surfaces: self.instance.surfaces,
                 external_memory,
+                external_semaphore,
                 shading_rate,
                 shading_rate_image,
                 extensions,
@@ -1949,6 +1963,7 @@ impl VulkanDevice {
                 swapchain: chosen.swapchain,
                 dmabuf_import: chosen.dmabuf_import,
                 external_memory: chosen.external_memory,
+                external_semaphore: chosen.external_semaphore,
                 raytracing: chosen.raytracing,
                 accel,
                 rt_pipeline,
@@ -2968,6 +2983,7 @@ impl DeviceImpl for VulkanDevice {
             // Where the device takes them in its mutable descriptors (`mutable_types`).
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)),
             shared_memory: l.as_ref().is_some_and(|l| l.external_memory),
+            shared_fences: l.as_ref().is_some_and(|l| l.external_semaphore),
             draw_indirect_count: l.as_ref().is_some_and(|l| l.draw_indirect_count.is_some()),
             shading_rate: l.as_ref().is_some_and(|l| l.shading_rate.is_some()),
             max_views: l.as_ref().map_or(0, |l| l.max_views),
@@ -3018,6 +3034,18 @@ impl DeviceImpl for VulkanDevice {
     }
     unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::build_texture(self.logical()?, desc, None, Some(shared), vk::ImageUsageFlags::empty())?))
+    }
+    fn create_shared_fence(&self, initial: u64) -> Result<Arc<dyn super::TimelineImpl>> {
+        Ok(Arc::new(timeline::VulkanTimeline::create(self.logical()?, initial)?))
+    }
+    unsafe fn import_fence(&self, shared: &crate::SharedFence) -> Result<Arc<dyn super::TimelineImpl>> {
+        Ok(Arc::new(unsafe { timeline::VulkanTimeline::import(self.logical()?, shared)? }))
+    }
+    fn queue_wait_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
+        self.logical()?.queue_wait_fence(q, fence, value)
+    }
+    fn queue_signal_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
+        self.logical()?.queue_signal_fence(q, fence, value)
     }
     /// The queue's mutex, then the queue lock (the order of every queue call, D3), until the
     /// result drops: the body and tail submits inside it, on this queue and thread, take

@@ -1752,8 +1752,8 @@ can; elsewhere a `shared` description is `Error::Unsupported`.
 
 | Backend | Export | Handle | Import ([`Device::import_buffer`], [`Device::import_texture`]) |
 |---|---|---|---|
-| D3D12 | committed resource in a `D3D12_HEAP_FLAG_SHARED` heap, `CreateSharedHandle` | `SHARED_HANDLE_D3D12_RESOURCE` | D3D12 handles (`OpenSharedHandle`) |
-| Vulkan | dedicated allocation with `VkExportMemoryAllocateInfo` | `SHARED_HANDLE_OPAQUE_WIN32` (Windows), `SHARED_HANDLE_OPAQUE_FD` | Vulkan and D3D12 handles |
+| D3D12 | committed resource in a `D3D12_HEAP_FLAG_SHARED` heap, `CreateSharedHandle` | `SHARED_HANDLE_D3D12_RESOURCE` | D3D12 handles and D3D11 textures, `SHARED_HANDLE_D3D11_TEXTURE` (`OpenSharedHandle`) |
+| Vulkan | dedicated allocation with `VkExportMemoryAllocateInfo` | `SHARED_HANDLE_OPAQUE_WIN32` (Windows), `SHARED_HANDLE_OPAQUE_FD` | Vulkan, D3D12 and D3D11 handles |
 | Metal, wgpu | no | | no |
 
 ```rust,no_run
@@ -1771,8 +1771,10 @@ unsafe { shared.close()? }; // the import keeps the memory
 # }
 ```
 
-* Shared resources are `HeapType::Default`, not sparse, not placed in a heap; textures are
-  neither depth nor planar. Views of them work as usual and export nothing.
+* Shared resources are `HeapType::Default`, not sparse, not placed in a heap; textures are not
+  planar. Depth textures (`D16_UNORM`, `D32_FLOAT`, `D24_UNORM_S8_UINT`, `D32_FLOAT_S8X24_UINT`)
+  live in their typeless family on D3D12 and are read through plane views on both sides. Views
+  of them work as usual and export nothing.
 * Every export is a new handle, the caller's to close ([`SharedMemory::close`]), except a file
   descriptor an importer took over (a successful Vulkan or CUDA import does). The memory lives
   as long as the resource or any import of it.
@@ -1781,7 +1783,7 @@ unsafe { shared.close()? }; // the import keeps the memory
   (Vulkan: GENERAL) between submissions.
 * Each side tracks only its own work. Before one side reads what the other wrote, the writer's
   submissions must be done: the blocking calls are when they return, otherwise wait for the
-  [`Fence`] or call [`Device::wait_idle`]. There are no shared semaphores or fences yet.
+  [`Fence`] or call [`Device::wait_idle`] -- or share a fence (below) and wait on the GPU.
 * C API: `compushady_device_has_shared_memory`, the `COMPUSHADY_RESOURCE_SHARED` bit of the
   create functions' `sparse` argument and field, `compushady_resource_export_shared`,
   `compushady_shared_memory_close`, `compushady_device_import_buffer`,
@@ -1790,6 +1792,35 @@ unsafe { shared.close()? }; // the import keeps the memory
   `Buffer.import_shared`, `compushady.import_shared_texture`, and `Buffer.device_memory()`
   with `compushady.cuda`, which maps shared buffers into CUDA (NVIDIA) or HIP (AMD, ROCm on
   Linux) for CuPy, PyTorch and Numba.
+
+## Shared fences
+
+[`Device::create_shared_fence`] makes a 64-bit timeline fence ([`SharedTimeline`]) whose
+[`SharedTimeline::export_shared`] gives a [`SharedFence`] (version, handle type, handle: 16
+bytes, the C ABI); [`Device::import_fence`] opens one another device or API exported.
+[`Queue::wait_shared`] makes the work submitted to a queue from then on wait on the GPU for a
+value, [`Queue::signal_shared`] sets one once the work submitted so far is done, and the CPU has
+`value`, `signal` and `wait`. [`Capabilities::shared_fences`] says whether the device can.
+
+| Backend | Export | Import |
+|---|---|---|
+| D3D12 | `ID3D12Fence` created `D3D12_FENCE_FLAG_SHARED`: `SHARED_FENCE_D3D12_FENCE` | `SHARED_FENCE_D3D12_FENCE`: D3D12 fences, D3D11 fences created `D3D11_FENCE_FLAG_SHARED` |
+| Vulkan | timeline semaphore: `SHARED_FENCE_D3D12_FENCE` where the driver exports it, else `SHARED_FENCE_OPAQUE_WIN32` (Windows); `SHARED_FENCE_OPAQUE_FD` | the same types, where the driver imports them (NVIDIA: D3D12/D3D11 fences and its own) |
+| Metal, wgpu | no | no |
+
+* On Vulkan a wait is an empty batch that waits for the value and signals the queue's own
+  timeline, which the next submission waits for (a semaphore wait orders only its batch); a
+  signal is an empty batch after the queue's work. Swapchain presents and video encodes do not
+  wait. A CPU `signal` must follow the queue's pending signals of the same semaphore (wait for
+  them first).
+* Imported Vulkan semaphores are not exported again (export the original). A file descriptor is
+  the import's once it succeeds.
+* C API: `compushady_device_has_shared_fences`, `compushady_device_create_shared_fence`,
+  `compushady_device_import_fence`, `compushady_shared_timeline_value` / `_signal` / `_wait` /
+  `_export` / `_free`, `compushady_shared_fence_close`, `compushady_queue_wait_shared`,
+  `compushady_queue_signal_shared`. Python: `Device.has_shared_fences`,
+  `create_shared_fence`, `import_fence`, `SharedFence`, `SharedTimeline`,
+  `Queue.wait_shared`, `Queue.signal_shared`. No JS: browsers share nothing.
 
 ## Native handles and foreign textures
 

@@ -602,6 +602,7 @@ impl DeviceImpl for FakeDevice {
             dynamic_constant_buffers: !log.no_dynamic_cbv,
             heap_acceleration_structures: !log.no_raytracing,
             shared_memory: false,
+            shared_fences: false,
             draw_indirect_count: self.draw_indirect_count(),
             shading_rate: log.shading_rates.is_some(),
             shading_rate_image: log.shading_rates.is_some_and(|l| l.image),

@@ -46,6 +46,7 @@ mod recorded;
 mod render_pass;
 mod scratch;
 mod shared;
+mod shared_timeline;
 mod stamps;
 pub mod shaders;
 #[cfg(all(any(feature = "utils-window", feature = "utils-image", feature = "utils-video", feature = "utils-gamepad", feature = "utils-hid"), not(target_arch = "wasm32")))]
@@ -84,7 +85,11 @@ pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchM
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
 pub use queue::Queue;
-pub use shared::{SHARED_HANDLE_D3D11_TEXTURE, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_VERSION, SharedMemory};
+pub use shared::{
+    SHARED_FENCE_D3D12_FENCE, SHARED_FENCE_OPAQUE_FD, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_VERSION, SHARED_HANDLE_D3D11_TEXTURE, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD,
+    SHARED_HANDLE_OPAQUE_WIN32, SHARED_VERSION, SharedFence, SharedMemory,
+};
+pub use shared_timeline::SharedTimeline;
 pub use recorded::RecordedList;
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};

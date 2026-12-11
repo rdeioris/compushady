@@ -450,6 +450,10 @@ class _NativeResource(ctypes.Structure):
     _fields_ = [("version", ctypes.c_uint32), ("handles", ctypes.c_uint64 * 2), ("offset", ctypes.c_uint64), ("state", ctypes.c_uint32)]
 
 
+class _SharedFence(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("handle_type", ctypes.c_uint32), ("handle", ctypes.c_uint64)]
+
+
 class _SharedMemory(ctypes.Structure):
     _fields_ = [
         ("version", ctypes.c_uint32),
@@ -612,6 +616,18 @@ _sig("compushady_resource_export_shared", [_vp, ctypes.POINTER(_SharedMemory)])
 _sig("compushady_shared_memory_close", [ctypes.POINTER(_SharedMemory)])
 _sig("compushady_device_import_buffer", [_vp, ctypes.POINTER(_SharedMemory), _u64, _u32, _u32, _out])
 _sig("compushady_device_import_texture", [_vp, ctypes.POINTER(_SharedMemory), ctypes.POINTER(_TextureDesc), _out])
+if hasattr(_lib, "compushady_device_has_shared_fences"):
+    _sig("compushady_device_has_shared_fences", [_vp], _u32)
+    _sig("compushady_device_create_shared_fence", [_vp, _u64, _out])
+    _sig("compushady_device_import_fence", [_vp, ctypes.POINTER(_SharedFence), _out])
+    _sig("compushady_shared_timeline_free", [_vp], None)
+    _sig("compushady_shared_timeline_value", [_vp, ctypes.POINTER(_u64)])
+    _sig("compushady_shared_timeline_signal", [_vp, _u64])
+    _sig("compushady_shared_timeline_wait", [_vp, _u64, _u64, ctypes.POINTER(_u32)])
+    _sig("compushady_shared_timeline_export", [_vp, ctypes.POINTER(_SharedFence)])
+    _sig("compushady_shared_fence_close", [ctypes.POINTER(_SharedFence)])
+    _sig("compushady_queue_wait_shared", [_vp, _vp, _u64])
+    _sig("compushady_queue_signal_shared", [_vp, _vp, _u64])
 _sig("compushady_device_create_sampler2", [_vp, ctypes.POINTER(_SamplerDesc), _out])
 _sig("compushady_texture_view", [_vp, ctypes.POINTER(_ViewDesc), _out])
 _sig("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(_FormatCaps)])
@@ -1084,6 +1100,12 @@ SHARED_HANDLE_D3D12_RESOURCE = 0x40
 # An NT handle of a D3D11 texture (D3D11_RESOURCE_MISC_SHARED_NTHANDLE): imported only.
 SHARED_HANDLE_D3D11_TEXTURE = 0x8
 
+# SharedFence.handle_type (the values of VkExternalSemaphoreHandleTypeFlagBits)
+SHARED_FENCE_OPAQUE_FD = 0x1
+SHARED_FENCE_OPAQUE_WIN32 = 0x2
+# An ID3D12Fence or ID3D11Fence created shared (CreateSharedHandle).
+SHARED_FENCE_D3D12_FENCE = 0x8
+
 
 class SharedMemory(object):
     """The memory of a shared buffer or texture as an OS handle (``Resource.export_shared``),
@@ -1132,6 +1154,80 @@ class SharedMemory(object):
 
     def __repr__(self):
         return "SharedMemory(handle_type={0:#x}, handle={1:#x}, size={2}, dimension={3})".format(self.handle_type, self.handle, self.size, self.dimension)
+
+
+class SharedFence(object):
+    """A timeline fence as an OS handle (``SharedTimeline.export_shared``, or built from another
+    API's handle with ``SharedFence(handle_type, handle)``): ``handle_type`` (a
+    ``SHARED_FENCE_*`` constant) and ``handle``. ``close()``, ``detach()`` and ``with`` as
+    ``SharedMemory``; one built from a handle does not close it unless ``owned=True``."""
+
+    def __init__(self, handle_type, handle, owned=False, version=1):
+        self._native = _SharedFence(version, handle_type, handle)
+        self.version, self.handle_type, self.handle = version, handle_type, handle
+        self._open = owned
+
+    @classmethod
+    def _of(cls, native):
+        return cls(native.handle_type, native.handle, owned=True, version=native.version)
+
+    def close(self):
+        if self._open:
+            self._open = False
+            _check(_lib.compushady_shared_fence_close(ctypes.byref(self._native)))
+
+    def detach(self):
+        """The handle, no longer closed by this object."""
+        self._open = False
+        return self.handle
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # interpreter shutdown
+            pass
+
+    def __repr__(self):
+        return "SharedFence(handle_type={0:#x}, handle={1:#x})".format(self.handle_type, self.handle)
+
+
+class SharedTimeline(_Handle):
+    """A 64-bit timeline fence shared with other devices and APIs (``Device.create_shared_fence``,
+    ``Device.import_fence``): queues wait for and signal its values on the GPU
+    (``Queue.wait_shared``, ``Queue.signal_shared``), the CPU here."""
+
+    _free = _lib.compushady_shared_timeline_free if hasattr(_lib, "compushady_shared_timeline_free") else None
+
+    @property
+    def value(self):
+        """The value the fence has reached."""
+        v = _u64()
+        _check(_lib.compushady_shared_timeline_value(self, ctypes.byref(v)))
+        return v.value
+
+    def signal(self, value):
+        """Set the value from the CPU."""
+        _check(_lib.compushady_shared_timeline_signal(self, value))
+
+    def wait(self, value, timeout=None):
+        """Block until the fence reaches ``value``, at most ``timeout`` seconds (None: no
+        limit). False on timeout."""
+        ns = 0xFFFFFFFFFFFFFFFF if timeout is None else max(0, int(timeout * 1e9))
+        reached = _u32()
+        _check(_lib.compushady_shared_timeline_wait(self, value, ns, ctypes.byref(reached)))
+        return bool(reached.value)
+
+    def export_shared(self):
+        """A new ``SharedFence`` of the fence, closed by its ``close()``."""
+        native = _SharedFence()
+        _check(_lib.compushady_shared_timeline_export(self, ctypes.byref(native)))
+        return SharedFence._of(native)
 
 
 def _shared_arg(shared):
@@ -1379,6 +1475,20 @@ class Device(_Handle):
     def import_buffer(self, shared, size, stride=0, format=0):
         """A buffer of this device over the memory of a ``SharedMemory``."""
         return Resource(_create(_lib.compushady_device_import_buffer, self, _shared_arg(shared), size, stride, format))
+
+    def create_shared_fence(self, initial=0):
+        """A ``SharedTimeline`` at ``initial`` that other devices and APIs can import."""
+        return SharedTimeline(_create(_lib.compushady_device_create_shared_fence, self, initial))
+
+    def import_fence(self, shared):
+        """A ``SharedTimeline`` of this device over the fence a ``SharedFence`` names; a file
+        descriptor is the import's afterwards."""
+        if not isinstance(shared, SharedFence):
+            raise TypeError("expected a SharedFence, not {0}".format(type(shared).__name__))
+        timeline = SharedTimeline(_create(_lib.compushady_device_import_fence, self, ctypes.byref(shared._native)))
+        if shared.handle_type == SHARED_FENCE_OPAQUE_FD:
+            shared.detach()
+        return timeline
 
     def import_texture(self, shared):
         """A texture of this device over the memory of a ``SharedMemory`` (which describes it)."""
@@ -1661,6 +1771,12 @@ class Device(_Handle):
         """Buffers and textures can be created ``shared`` and shared memory imported
         (``Capabilities::shared_memory``): D3D12, and Vulkan with external memory."""
         return bool(_lib.compushady_device_has_shared_memory(self))
+
+    @property
+    def has_shared_fences(self):
+        """Timeline fences can be shared with other devices and APIs
+        (``Capabilities::shared_fences``): D3D12, and Vulkan with external semaphores."""
+        return hasattr(_lib, "compushady_device_has_shared_fences") and bool(_lib.compushady_device_has_shared_fences(self))
 
     @property
     def has_draw_indirect_count(self):
@@ -2411,6 +2527,16 @@ class Queue(_Labelled):
         from another queue of the device. Never needed for what command lists use; it orders
         work compushady cannot see, such as data written through a mapped buffer."""
         _check(_lib.compushady_queue_wait(self, fence))
+
+    def wait_shared(self, timeline, value):
+        """Make the work submitted to this queue from now on wait on the GPU until the
+        ``SharedTimeline`` reaches ``value`` (what another device or API signals)."""
+        _check(_lib.compushady_queue_wait_shared(self, timeline, value))
+
+    def signal_shared(self, timeline, value):
+        """Set the ``SharedTimeline`` to ``value`` on the GPU once the work submitted to this
+        queue so far is done."""
+        _check(_lib.compushady_queue_signal_shared(self, timeline, value))
 
     @property
     def timestamp_period_ns(self):

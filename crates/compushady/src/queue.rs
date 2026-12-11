@@ -194,6 +194,30 @@ impl Queue {
         Ok(())
     }
 
+    /// Make the work submitted to this queue from now on (command lists and the blocking
+    /// calls) wait on the GPU until `fence` reaches `value`: what another device or API
+    /// signals, such as a D3D11 device after writing a shared texture. The CPU does not wait.
+    /// `Error::Value` for a fence of another device.
+    pub fn wait_shared(&self, fence: &crate::SharedTimeline, value: u64) -> Result<()> {
+        if !fence.of(&self.device) {
+            return Err(Error::Value("Queue::wait_shared on a fence of another device".into()));
+        }
+        self.device.alive()?;
+        let q = self.device.queue_index(self.kind);
+        self.device.observe(self.device.inner.queue_wait_fence(q, fence.inner.as_ref(), value))
+    }
+
+    /// Set `fence` to `value` on the GPU once the work submitted to this queue so far is done,
+    /// for another device or API to wait for. The CPU does not wait.
+    pub fn signal_shared(&self, fence: &crate::SharedTimeline, value: u64) -> Result<()> {
+        if !fence.of(&self.device) {
+            return Err(Error::Value("Queue::signal_shared on a fence of another device".into()));
+        }
+        self.device.alive()?;
+        let q = self.device.queue_index(self.kind);
+        self.device.observe(self.device.inner.queue_signal_fence(q, fence.inner.as_ref(), value))
+    }
+
     /// Nanoseconds per tick of timestamps written on this queue (spec 2026-12-02-async-queues
     /// §5); 0.0 where lists of this kind cannot write timestamps. An aliased queue has the main
     /// queue's period. Ticks of different queues compare only approximately (see

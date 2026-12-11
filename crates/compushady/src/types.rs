@@ -168,6 +168,13 @@ pub struct Capabilities {
     /// `VK_KHR_external_memory_win32` (Windows) or `VK_KHR_external_memory_fd`; never on Metal
     /// or wgpu.
     pub shared_memory: bool,
+    /// Timeline fences are shared with other devices and APIs: created exportable
+    /// ([`Device::create_shared_fence`](crate::Device::create_shared_fence)) or imported
+    /// ([`Device::import_fence`](crate::Device::import_fence)), and queues wait for and signal
+    /// their values on the GPU. D3D12 (D3D12 and D3D11 fences); Vulkan with timeline semaphores
+    /// and `VK_KHR_external_semaphore_win32` (Windows) or `VK_KHR_external_semaphore_fd`; never
+    /// on Metal or wgpu.
+    pub shared_fences: bool,
     /// Indirect draws take their draw count from a GPU buffer ([`DrawIndirect::count`](crate::DrawIndirect::count)):
     /// always on D3D12 (`ExecuteIndirect`), Vulkan with `VK_KHR_draw_indirect_count` (core in
     /// 1.2), wgpu with `MULTI_DRAW_INDIRECT_COUNT` (native Vulkan and DX12, tightly packed

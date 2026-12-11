@@ -2182,6 +2182,7 @@ impl DeviceImpl for WgpuDevice {
             // No descriptor heaps or bindless pipelines on wgpu.
             heap_acceleration_structures: false,
             shared_memory: false,
+            shared_fences: false,
             draw_indirect_count: self.draw_indirect_count(),
             ..Default::default()
         }

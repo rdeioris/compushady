@@ -152,5 +152,43 @@ class SharedTests(unittest.TestCase):
                 self.assertAlmostEqual(g, w, delta=1.0 / 65535)
 
 
+
+FENCES = compushady.get_current_device().has_shared_fences
+
+
+@unittest.skipUnless(FENCES, "the device shares no fences")
+class SharedFenceTests(unittest.TestCase):
+    def test_a_fence_orders_two_devices(self):
+        from compushady import QueueKind, SHARED_FENCE_OPAQUE_FD
+
+        device = compushady.get_current_device()
+        timeline = device.create_shared_fence(1)
+        self.assertEqual(timeline.value, 1)
+        timeline.signal(3)
+        self.assertEqual(timeline.value, 3)
+        self.assertFalse(timeline.wait(4, timeout=0.02))
+        with timeline.export_shared() as shared:
+            self.assertIn(shared.handle_type, (SHARED_FENCE_OPAQUE_FD, 0x2, 0x8))
+            twin = device.import_fence(shared)
+        self.assertEqual(twin.value, 3)
+        queue = device.queue(QueueKind.MAIN)
+        # the GPU signals the import, the CPU sees it on the original
+        queue.signal_shared(twin, 5)
+        self.assertTrue(timeline.wait(5, timeout=10))
+        self.assertTrue(twin.wait(5, timeout=10))
+        # later work waits on the GPU for a CPU signal
+        up = Buffer(4, HEAP_UPLOAD)
+        up.upload(struct.pack("I", 77))
+        rb = Buffer(4, HEAP_READBACK)
+        command_list = compushady.CommandList()
+        command_list.copy(up, rb)
+        queue.wait_shared(timeline, 6)
+        fence = queue.submit(command_list)
+        self.assertFalse(fence.done)
+        twin.signal(6)
+        fence.wait()
+        self.assertEqual(struct.unpack("I", rb.readback(4))[0], 77)
+
+
 if __name__ == "__main__":
     unittest.main()
