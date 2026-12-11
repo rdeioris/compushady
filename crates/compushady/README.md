@@ -60,6 +60,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
 | GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 (packed arguments); not in browsers |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
+| [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Bindless slots | ✅ | ✅ (not MoltenVK) | ✅ | ❌ |
 | `DescriptorHeap` | ✅ | ✅ (not MoltenVK) | ❌ | ❌ |
@@ -354,6 +355,53 @@ device.submit(list)?.wait()?;
 
 `examples/indirect.rs` culls a grid of quads on the GPU and draws the survivors with one
 indirect draw.
+
+## Variable rate shading
+
+A draw can run its pixel shader once per block of pixels instead of once per pixel
+(`Capabilities::shading_rate`: D3D12 and Vulkan with `VK_KHR_fragment_shading_rate`; false on
+Metal and wgpu). `Device::shading_rate_limits` says which `ShadingRate`s the device has (1x1,
+2x1 and 2x2 always; 1x2, 2x4, 4x2 and 4x4 where available), whether shading rate images are
+supported (`Capabilities::shading_rate_image`) and their tile size.
+
+```rust,ignore
+// the whole draw in 2 x 2 blocks
+rasterizer.draw_shaded(Shading::Rate(ShadingRate::R2x2), 3, 1, 0, 0, &[])?;
+
+// a rate per tile: the left half coarse, the right half fine
+let image = device.create_shading_rate_image(target.info().width(), target.info().height())?;
+let rates: Vec<_> = (0..image.info().height())
+    .flat_map(|_| (0..image.info().width()).map(|x| if x < image.info().width() / 2 { ShadingRate::R2x2 } else { ShadingRate::R1x1 }))
+    .collect();
+device.upload_shading_rates(&image, &rates)?;
+rasterizer.draw_shaded(Shading::Image(&image), 3, 1, 0, 0, &[])?;
+
+// in a render pass, for draws of any kind
+list.begin_render(&pass)?;
+list.set_shading_rate(ShadingRate::R2x2)?;   // or, once and before the draws: list.set_shading_rate_image(&image)?
+list.draw(&rasterizer, 3, 1, 0, 0, &[])?;
+list.end_render()?;
+```
+
+A shading rate image is an `R8_UINT` texture (`SHADING_RATE_IMAGE_FORMAT`) with one texel per
+tile of `image_tile_size` pixels, undefined until written. `upload_shading_rates` writes it
+from the CPU; a compute shader can write it as a UAV (`RWTexture2D<uint>`, with
+`[[vk::image_format("r8ui")]]` for Vulkan), and a copy from a buffer works too: the byte of a
+rate is `ShadingRate::image_value`, `log2(width) << 2 | log2(height)`, the same on both
+backends.
+
+There is no combiner to choose. A pass has either rates set per draw or an image, and with an
+image the image alone decides: it replaces the per-draw rate (`OVERRIDE` on D3D12, `REPLACE`
+on Vulkan), the one combination every device with images has (min, max and sum are optional
+on Vulkan). Rates written per primitive (`SV_ShadingRate`) are ignored. A rate or an image the
+device lacks is `Error::Unsupported`; on Vulkan images also need dynamic rendering.
+A multisampled pass takes neither. C has `compushady_device_shading_rate_limits`,
+`compushady_rasterizer_draw_shaded`, `compushady_command_list_set_shading_rate` and
+`..._set_shading_rate_image`; Python `Rasterizer.draw(shading_rate=..., shading_rate_image=...)`
+and `ShadingRateImage`.
+
+`examples/shading_rate.rs` draws with an image that is fine in the middle and coarse at the
+edges.
 
 ## Reusable command lists
 
@@ -1984,7 +2032,7 @@ compushady = { version = "1.0.0-alpha.3", default-features = false, features = [
 
 The [examples](https://github.com/rdeioris/compushady/tree/main/crates/compushady/examples) run
 from a clone of the repository with `cargo run -p compushady --example <name>`. They include
-`devices`, `mandelbrot`, `triangle`, `indirect`, `meshlets`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
+`devices`, `mandelbrot`, `triangle`, `indirect`, `meshlets`, `shading_rate`, `red_screen`, `raytracer` and `rtx_cube`. There is also an
 [Android example](https://github.com/rdeioris/compushady/tree/main/examples/android-mandelbrot).
 
 ## License

@@ -723,6 +723,15 @@ _sig(
     + [_u32, _u32, _u32, _u32, _vp, _out],
 )
 _sig("compushady_device_mesh_shader_limits", [_vp, _vp])
+_sig("compushady_device_has_shading_rate", [_vp], _u32)
+_sig("compushady_device_has_shading_rate_image", [_vp], _u32)
+_sig("compushady_device_shading_rate_limits", [_vp, _vp])
+_sig("compushady_shading_rate_image_value", [_u32], _u32)
+_sig("compushady_device_create_shading_rate_image", [_vp, _u32, _u32, _out])
+_sig("compushady_device_upload_shading_rates", [_vp, _vp, _vp, _usize])
+_sig("compushady_rasterizer_draw_shaded", [_vp, _u32, _vp, _u32, _u32, _u32, _u32, _vp, _usize, _vp])
+_sig("compushady_command_list_set_shading_rate", [_vp, _u32])
+_sig("compushady_command_list_set_shading_rate_image", [_vp, _vp])
 _sig("compushady_rasterizer_dispatch_mesh", [_vp, _u32, _u32, _u32, _vp, _usize, _vp])
 _sig("compushady_rasterizer_dispatch_mesh_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
 _sig("compushady_device_create_descriptor_heap", [_vp, _u32, _u32, _out])
@@ -1650,6 +1659,33 @@ class Device(_Handle):
         return bool(_lib.compushady_device_has_draw_indirect_count(self))
 
     @property
+    def has_shading_rate(self):
+        """Draws take a shading rate (``Capabilities::shading_rate``): D3D12 and Vulkan devices
+        with variable rate shading."""
+        return bool(_lib.compushady_device_has_shading_rate(self))
+
+    @property
+    def has_shading_rate_image(self):
+        """Render passes take a shading rate image (``Capabilities::shading_rate_image``)."""
+        return bool(_lib.compushady_device_has_shading_rate_image(self))
+
+    @property
+    def shading_rate_limits(self):
+        """What variable rate shading can do (``ShadingRateLimits``: the supported ``rates``,
+        whether shading rate images are supported and their tile size), None without it."""
+        limits = _ShadingRateLimitsC()
+        if _lib.compushady_device_shading_rate_limits(self, ctypes.byref(limits)) != 0:
+            return None
+        return ShadingRateLimits(tuple(r for r in range(7) if limits.rates & (1 << r)), bool(limits.image), limits.image_tile_size)
+
+    def create_shading_rate_image(self, target_width, target_height):
+        return Resource(_create(_lib.compushady_device_create_shading_rate_image, self, target_width, target_height), None)
+
+    def upload_shading_rates(self, image, rates):
+        data = bytes(bytearray(rates))
+        _check(_lib.compushady_device_upload_shading_rates(self, image, data, len(data)))
+
+    @property
     def has_heap_acceleration_structures(self):
         """TLASes go in descriptor heaps and bindless slots (``Capabilities::heap_acceleration_structures``)."""
         return bool(_lib.compushady_device_has_heap_acceleration_structures(self))
@@ -2092,6 +2128,21 @@ class _MeshShaderLimitsC(ctypes.Structure):
     ]
 
 
+class _ShadingRateLimitsC(ctypes.Structure):
+    _fields_ = [("rates", _u32), ("image", _u32), ("image_tile_size", _u32)]
+
+
+ShadingRateLimits = collections.namedtuple("ShadingRateLimits", ["rates", "image", "image_tile_size"])
+
+
+def shading_rate_image_value(rate):
+    """The byte that stands for shading rate ``rate`` (0..6) in a shading rate image."""
+    value = _lib.compushady_shading_rate_image_value(rate)
+    if value == 0xFF:
+        raise ValueError("invalid shading rate {0!r}".format(rate))
+    return value
+
+
 MeshShaderLimits = collections.namedtuple(
     "MeshShaderLimits",
     [
@@ -2164,6 +2215,16 @@ class Rasterizer(_Labelled):
         return Fence(
             _create(_lib.compushady_rasterizer_draw_submit, self, vertex_count, instance_count, first_vertex, first_instance, ptr, length)
         )
+
+    def draw_shaded(self, rate, image, vertex_count, instance_count=1, first_vertex=0, first_instance=0, push=None, submit=False):
+        ptr, length, keep = _readable(push if push is not None else b"")
+        fence = _vp()
+        _check(
+            _lib.compushady_rasterizer_draw_shaded(
+                self, rate, image, vertex_count, instance_count, first_vertex, first_instance, ptr, length, ctypes.byref(fence) if submit else None
+            )
+        )
+        return Fence(fence.value) if submit else None
 
     def draw_indirect(self, args, offset=0, draw_count=1, stride=16, count=None, count_offset=0, push=None, submit=False):
         ptr, length, keep = _readable(push if push is not None else b"")
@@ -2630,6 +2691,12 @@ class CommandList(_Handle):
 
     def set_blend_constant(self, color):
         _check(_lib.compushady_command_list_set_blend_constant(self, (ctypes.c_float * 4)(*color)))
+
+    def set_shading_rate(self, rate):
+        _check(_lib.compushady_command_list_set_shading_rate(self, rate))
+
+    def set_shading_rate_image(self, image):
+        _check(_lib.compushady_command_list_set_shading_rate_image(self, image))
 
     def set_index_buffer(self, buffer, offset=0, format=1):
         _check(_lib.compushady_command_list_set_index_buffer(self, buffer, offset, format))

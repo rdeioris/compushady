@@ -85,7 +85,7 @@ use crate::backend::{self, RasterizerImpl, SamplerImpl};
 use crate::fence::{Fence, GpuFuture};
 use crate::shaders::ShaderSource;
 use crate::raster_state::RasterState;
-use crate::{BindingClass, BlendState, Buffer, ColorTarget, DepthTarget, IndexFormat, Load, RenderPassDesc, CullMode, DepthState, Device, Error, Format, Resource, Result, Sampler, Texture, Topology};
+use crate::{BindingClass, BlendState, Buffer, ColorTarget, DepthTarget, IndexFormat, Load, RenderPassDesc, CullMode, DepthState, Device, Error, Format, Resource, Result, Sampler, ShadingRate, ShadingRateLimits, Texture, Topology};
 
 /// Targets, resources and state of a [`Rasterizer`].
 ///
@@ -276,6 +276,17 @@ impl<'a> DispatchMeshIndirect<'a> {
     }
 }
 
+/// What decides the shading rate of [`Rasterizer::draw_shaded`]: one rate for the draw, or a
+/// shading rate image with a rate per tile of the targets.
+#[derive(Clone, Copy)]
+pub enum Shading<'a> {
+    /// [`Capabilities::shading_rate`](crate::Capabilities::shading_rate).
+    Rate(ShadingRate),
+    /// An image from [`Device::create_shading_rate_image`]
+    /// ([`Capabilities::shading_rate_image`](crate::Capabilities::shading_rate_image)).
+    Image(&'a Texture),
+}
+
 /// A graphics pipeline with its targets and bound resources.
 pub struct Rasterizer {
     pub(crate) inner: Arc<dyn RasterizerImpl>,
@@ -341,6 +352,90 @@ impl Device {
     /// Mesh pipeline limits, `None` without mesh shaders.
     pub fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         self.inner.mesh_shader_limits()
+    }
+
+    /// What variable rate shading can do on this device: the rates, and whether shading rate
+    /// images are supported and the size of their tiles. `None` without
+    /// [`Capabilities::shading_rate`](crate::Capabilities::shading_rate) (Metal, wgpu, and D3D12
+    /// or Vulkan devices without the feature).
+    ///
+    /// # Variable rate shading
+    ///
+    /// A draw shaded at `R2x2` runs its pixel shader once per 2x2 block of pixels and gives the
+    /// block one colour; depth and coverage stay per pixel. There are two ways to say the rate:
+    ///
+    /// - per draw: [`CommandList::set_shading_rate`](crate::CommandList::set_shading_rate) in a
+    ///   render pass, or [`Rasterizer::draw_shaded`] with [`Shading::Rate`] for a one-shot draw;
+    /// - per tile of the targets, with a shading rate image
+    ///   ([`Device::create_shading_rate_image`]):
+    ///   [`CommandList::set_shading_rate_image`](crate::CommandList::set_shading_rate_image) for a
+    ///   whole pass, or [`Shading::Image`] for a one-shot draw.
+    ///
+    /// A pass uses one or the other: with an image, the image's rate replaces the draw's (D3D12
+    /// `OVERRIDE`, Vulkan `REPLACE`, the one combiner besides "ignore the image" that every
+    /// device with images has). Rates a shader sets per primitive (`SV_ShadingRate`) are ignored.
+    /// Drivers may shade finer than asked where they must: a pixel shader that writes depth or
+    /// reads the sample mask, say, is shaded at `R1x1` on some devices.
+    pub fn shading_rate_limits(&self) -> Option<ShadingRateLimits> {
+        self.inner.shading_rate_limits()
+    }
+
+    /// `Error::Unsupported` unless draws can be shaded at `rate`.
+    pub(crate) fn check_shading_rate(&self, rate: ShadingRate) -> Result<()> {
+        let Some(limits) = self.shading_rate_limits() else {
+            return Err(Error::Unsupported(format!("variable rate shading on this {} device", self.backend().name())));
+        };
+        if !limits.supports(rate) {
+            return Err(Error::Unsupported(format!("shading rate {rate:?} on this {} device", self.backend().name())));
+        }
+        Ok(())
+    }
+
+    /// A shading rate image for render targets of `target_width` x `target_height` pixels: an
+    /// `R8_UINT` 2D texture ([`SHADING_RATE_IMAGE_FORMAT`](crate::SHADING_RATE_IMAGE_FORMAT)) of
+    /// one byte per [`ShadingRateLimits::image_tile_size`] square tile
+    /// ([`ShadingRateLimits::image_size`]), each byte a [`ShadingRate::image_value`]. It starts
+    /// undefined: write every byte (upload, copy, or a compute shader's UAV) before drawing with
+    /// it, and only rates the device supports. `Error::Unsupported` without
+    /// [`Capabilities::shading_rate_image`](crate::Capabilities::shading_rate_image).
+    pub fn create_shading_rate_image(&self, target_width: u32, target_height: u32) -> Result<Texture> {
+        self.alive()?;
+        let Some(limits) = self.shading_rate_limits().filter(|l| l.image) else {
+            return Err(Error::Unsupported(format!("shading rate images on this {} device", self.backend().name())));
+        };
+        if target_width == 0 || target_height == 0 {
+            return Err(Error::Value("a shading rate image needs targets of at least 1 x 1".into()));
+        }
+        let (width, height) = limits.image_size(target_width, target_height).expect("images are supported");
+        let texture = self.new_resource(self.observe(self.inner.create_shading_rate_image(width, height))?, None);
+        if self.inner.needs_texture_init() {
+            let mut list = self.create_command_list()?;
+            list.init_texture(&texture)?;
+            Device::finish(self.submit(list)?)?;
+        }
+        Ok(texture)
+    }
+
+    /// Write `rates` into a shading rate image: one per tile, row by row from the top left
+    /// (`width * height` of the image), each as its [`ShadingRate::image_value`]. A convenience
+    /// over an upload buffer and a copy; a compute shader can write the same bytes through a UAV.
+    /// A rate the device lacks is `Error::Unsupported`.
+    pub fn upload_shading_rates(&self, image: &Texture, rates: &[ShadingRate]) -> Result<()> {
+        self.alive()?;
+        if !image.backend_impl().is_shading_rate_image() {
+            return Err(Error::Value("not a shading rate image: create it with Device::create_shading_rate_image".into()));
+        }
+        let (width, height) = (image.info().width(), image.info().height());
+        if rates.len() as u64 != width as u64 * height as u64 {
+            return Err(Error::Value(format!("{} rates for a shading rate image of {width} x {height} tiles", rates.len())));
+        }
+        for rate in rates {
+            self.check_shading_rate(*rate)?;
+        }
+        let bytes: Vec<u8> = rates.iter().map(|r| r.image_value()).collect();
+        let staging = self.create_buffer(crate::BufferDesc { size: image.size(), heap_type: crate::HeapType::Upload, ..Default::default() })?;
+        staging.upload2d(&bytes, image.row_pitch(), width, height, 1)?;
+        staging.copy_to(image, &crate::CopyRegion::default())
     }
 
     fn build_rasterizer(
@@ -604,6 +699,32 @@ impl Rasterizer {
         Device::finish(self.draw_indexed_submit(index_buffer, index_offset, format, indices, instances, first_index, base_vertex, first_instance, push)?)
     }
 
+    /// [`draw`](Self::draw) at a shading rate, or with a shading rate image over the baked
+    /// targets (see [`Device::shading_rate_limits`]), and wait (in browsers: queue only). The
+    /// other kinds of draw take a rate in a [`CommandList`](crate::CommandList) render pass.
+    pub fn draw_shaded(&self, shading: Shading<'_>, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<()> {
+        Device::finish(self.draw_shaded_submit(shading, vertex_count, instance_count, first_vertex, first_instance, push)?)
+    }
+
+    /// Queue a `draw_shaded` without waiting.
+    pub fn draw_shaded_submit(&self, shading: Shading<'_>, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> Result<Fence> {
+        if self.formats_only() {
+            return Err(Error::Value("this Rasterizer has target formats only: draw it inside a render pass (begin_render)".into()));
+        }
+        self.baked_one_shot(|l| {
+            match shading {
+                Shading::Rate(rate) => l.set_shading_rate(rate)?,
+                Shading::Image(image) => l.set_shading_rate_image(image)?,
+            }
+            l.draw(self, vertex_count, instance_count, first_vertex, first_instance, push)
+        })
+    }
+
+    /// `draw_shaded` as a future.
+    pub fn draw_shaded_async(&self, shading: Shading<'_>, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32, push: &[u8]) -> GpuFuture {
+        GpuFuture::from_result(self.draw_shaded_submit(shading, vertex_count, instance_count, first_vertex, first_instance, push))
+    }
+
     /// Queue an indexed draw without waiting.
     pub fn draw_indexed_submit(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: &[u8]) -> Result<Fence> {
         self.indexed_one_shot(index_buffer, index_offset, format, |l| l.draw_indexed(self, indices, instances, first_index, base_vertex, first_instance, push))
@@ -612,6 +733,14 @@ impl Rasterizer {
     /// A one-operation list: `draw` in a pass over the baked targets (loaded and stored) with
     /// the index buffer set.
     fn indexed_one_shot(&self, index_buffer: &Buffer, index_offset: u64, format: IndexFormat, draw: impl FnOnce(&mut crate::CommandList) -> Result<()>) -> Result<Fence> {
+        self.baked_one_shot(|l| {
+            l.set_index_buffer(index_buffer, index_offset, format)?;
+            draw(l)
+        })
+    }
+
+    /// A one-operation list: `record` in a pass over the baked targets (loaded and stored).
+    fn baked_one_shot(&self, record: impl FnOnce(&mut crate::CommandList) -> Result<()>) -> Result<Fence> {
         let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true }).collect();
         // A baked depth-stencil target keeps its stencil as well.
         let depth = self.depth_target.as_ref().map(|t| {
@@ -620,8 +749,7 @@ impl Rasterizer {
         });
         self.device.one_shot(|l| {
             l.begin_render_baked(&RenderPassDesc { color: &color, depth })?;
-            l.set_index_buffer(index_buffer, index_offset, format)?;
-            draw(l)?;
+            record(l)?;
             l.end_render()
         })
     }

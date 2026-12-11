@@ -217,6 +217,11 @@ pub(crate) struct D3d12CommandList {
     /// The next pipeline operation has a declaration (`CommandListImpl::set_declared`): the
     /// core tracks it, so it needs no segment of its own even on a heap or bindless pipeline.
     declared: bool,
+    /// The open pass changed the list's shading rate or set a shading rate image: `EndRender`
+    /// puts back 1x1 and no image, for the draws outside passes.
+    shading_rate_changed: bool,
+    /// The open pass has a shading rate image (the combiners of its `RSSetShadingRate`).
+    pass_rate_image: bool,
     /// Subresources of the open pass's targets that are not stored (discarded at `EndRender`).
     discards: Vec<(ID3D12Resource, u32)>,
     rtvs: TargetHeap,
@@ -254,6 +259,8 @@ impl D3d12CommandList {
             scratch: Vec::new(),
             in_pass: false,
             pass_untracked: false,
+            shading_rate_changed: false,
+            pass_rate_image: false,
             declared: false,
             discards: Vec::new(),
             rtvs: TargetHeap::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 64),
@@ -493,8 +500,49 @@ impl D3d12CommandList {
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: pass.width as i32, bottom: pass.height as i32 }]);
             list.OMSetBlendFactor(Some(&[0.0; 4]));
         }
+        self.pass_rate_image = false;
+        if let Some(image) = pass.shading_rate {
+            let image = resource(image.as_ref())?;
+            let list5 = list5(&list)?;
+            // The image's rate replaces the draw's (1x1 here); per-primitive rates are ignored.
+            let combiners = [D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_OVERRIDE];
+            unsafe {
+                list5.RSSetShadingRate(D3D12_SHADING_RATE_1X1, Some(combiners.as_ptr()));
+                list5.RSSetShadingRateImage(&image.resource);
+            }
+            self.shading_rate_changed = true;
+            self.pass_rate_image = true;
+        }
         self.in_pass = true;
         self.pass_untracked = pass.untracked;
+        Ok(())
+    }
+
+    /// `Op::SetShadingRate`: the rate of the following draws, with no image and no
+    /// per-primitive rate (tier 1 takes no combiners at all).
+    fn set_shading_rate(&mut self, rate: crate::ShadingRate) -> Result<()> {
+        let list5 = list5(&self.list()?)?;
+        let tier2 = self.logical.shading_rates.is_some_and(|l| l.image);
+        let combiners = [D3D12_SHADING_RATE_COMBINER_PASSTHROUGH; 2];
+        unsafe { list5.RSSetShadingRate(shading_rate(rate), tier2.then_some(combiners.as_ptr())) };
+        self.shading_rate_changed = true;
+        Ok(())
+    }
+
+    /// `EndRender`: what follows the pass is shaded at 1x1 again.
+    fn reset_shading_rate(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.shading_rate_changed) {
+            return Ok(());
+        }
+        let list5 = list5(&self.list()?)?;
+        let tier2 = self.logical.shading_rates.is_some_and(|l| l.image);
+        let combiners = [D3D12_SHADING_RATE_COMBINER_PASSTHROUGH; 2];
+        unsafe {
+            list5.RSSetShadingRate(D3D12_SHADING_RATE_1X1, tier2.then_some(combiners.as_ptr()));
+            if std::mem::take(&mut self.pass_rate_image) {
+                list5.RSSetShadingRateImage(None::<&ID3D12Resource>);
+            }
+        }
         Ok(())
     }
 
@@ -959,6 +1007,7 @@ fn single_direct(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::Storage | Access::AccelWrite => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         Access::Indirect => D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         Access::Index => D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        Access::ShadingRate => D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
         Access::CopySrc => D3D12_RESOURCE_STATE_COPY_SOURCE,
         Access::CopyDst => D3D12_RESOURCE_STATE_COPY_DEST,
         // The copy moves its source to COPY_SOURCE around itself (see `record`).
@@ -968,6 +1017,16 @@ fn single_direct(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::Common => D3D12_RESOURCE_STATE_COMMON,
         Access::Reads(_) => unreachable!("split into kinds by `state`"),
     }
+}
+
+/// Variable rate shading exists only on devices whose command lists are ID3D12GraphicsCommandList5.
+fn list5(list: &ID3D12GraphicsCommandList) -> Result<ID3D12GraphicsCommandList5> {
+    list.cast().map_err(|_| Error::Unsupported("variable rate shading (ID3D12GraphicsCommandList5)".into()))
+}
+
+fn shading_rate(rate: crate::ShadingRate) -> D3D12_SHADING_RATE {
+    // D3D12_SHADING_RATE is log2(width) << 2 | log2(height): the image's bytes as well.
+    D3D12_SHADING_RATE(rate.image_value() as i32)
 }
 
 fn transition(resource: &ID3D12Resource, subresource: u32, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
@@ -1308,6 +1367,7 @@ impl CommandListImpl for D3d12CommandList {
                 for (r, sub) in self.discards.drain(..) {
                     discard(&list, &r, sub);
                 }
+                self.reset_shading_rate()?;
                 self.in_pass = false;
                 // What the pass's heap or bindless draws promoted decays before the rest.
                 untracked = std::mem::take(&mut self.pass_untracked);
@@ -1319,6 +1379,7 @@ impl CommandListImpl for D3d12CommandList {
                 self.list()?.RSSetScissorRects(&[RECT { left: r.x as i32, top: r.y as i32, right: (r.x + r.width) as i32, bottom: (r.y + r.height) as i32 }]);
             },
             Op::SetBlendConstant(c) => unsafe { self.list()?.OMSetBlendFactor(Some(&c)) },
+            Op::SetShadingRate(rate) => self.set_shading_rate(rate)?,
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let r = resource(buffer)?;
                 if !r.is_buffer() {

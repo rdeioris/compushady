@@ -28,6 +28,10 @@ pub(crate) struct Log {
     pub(crate) untracked: Option<bool>,
     /// The device reports no graphics pipelines.
     pub(crate) no_rasterizer: bool,
+    /// What `shading_rate_limits` returns (`None`: no variable rate shading).
+    pub(crate) shading_rates: Option<crate::ShadingRateLimits>,
+    /// Each `SetShadingRate`, and whether each `BeginRender` had a shading rate image.
+    pub(crate) shading: Vec<Option<crate::ShadingRate>>,
     pub(crate) full_barriers: usize,
     /// `full` of each submit.
     pub(crate) submits: Vec<bool>,
@@ -264,7 +268,14 @@ impl CommandListImpl for FakeList {
         let name = match op {
             Op::BeginRender { pass } => {
                 log.untracked = Some(pass.untracked);
+                if pass.shading_rate.is_some() {
+                    log.shading.push(None);
+                }
                 "BeginRender"
+            }
+            Op::SetShadingRate(rate) => {
+                log.shading.push(Some(rate));
+                "SetShadingRate"
             }
             Op::EndRender => "EndRender",
             Op::Draw { .. } => "Draw",
@@ -400,6 +411,9 @@ impl ResourceImpl for FakeResource {
     }
     fn can_be_target(&self) -> bool {
         self.0.texture.is_some_and(|t| !t.sparse)
+    }
+    fn is_shading_rate_image(&self) -> bool {
+        self.0.texture.is_some_and(|t| t.format == crate::SHADING_RATE_IMAGE_FORMAT) && self.1.lock().unwrap().shading_rates.is_some()
     }
     fn info(&self) -> &ResourceInfo {
         &self.0
@@ -589,6 +603,8 @@ impl DeviceImpl for FakeDevice {
             heap_acceleration_structures: !log.no_raytracing,
             shared_memory: false,
             draw_indirect_count: self.draw_indirect_count(),
+            shading_rate: log.shading_rates.is_some(),
+            shading_rate_image: log.shading_rates.is_some_and(|l| l.image),
             ..Default::default()
         }
     }
@@ -624,6 +640,12 @@ impl DeviceImpl for FakeDevice {
     }
     fn create_texture(&self, desc: &TextureDesc, _heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(FakeResource(Self::texture_info(desc), self.log.clone(), false)))
+    }
+    fn shading_rate_limits(&self) -> Option<crate::ShadingRateLimits> {
+        self.log.lock().unwrap().shading_rates
+    }
+    fn create_shading_rate_image(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        self.create_texture(&TextureDesc::d2(width, height, crate::SHADING_RATE_IMAGE_FORMAT), None)
     }
     /// Handle 0 is the log: an adopted fake device logs into the exporter's.
     fn export_native(&self) -> Result<NativeDevice> {

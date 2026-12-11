@@ -25,6 +25,8 @@ pub(crate) struct PassTargets {
     pub height: u32,
     /// Samples per pixel of every target.
     pub samples: u32,
+    /// The shading rate image's view and the side of its tiles (dynamic rendering only).
+    pub shading_rate: Option<(vk::ImageView, u32)>,
 }
 
 /// Open a pass on `t` and reset the dynamic state.
@@ -46,11 +48,23 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             if let Some(stencil) = stencil.as_ref() {
                 info = info.stencil_attachment(stencil);
             }
+            let mut rate = t.shading_rate.map(|(view, tile)| {
+                vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::GENERAL)
+                    .shading_rate_attachment_texel_size(vk::Extent2D { width: tile, height: tile })
+            });
+            if let Some(rate) = rate.as_mut() {
+                info = info.push_next(rate);
+            }
             unsafe { dr.cmd_begin_rendering(cmd, &info) };
         }
+        None if t.shading_rate.is_some() => return Err(crate::Error::Unsupported("shading rate images without VK_KHR_dynamic_rendering".into())),
         None => begin_fallback(logical, cmd, t, area)?,
     }
     set_defaults(&logical.device, cmd, t.width, t.height);
+    // Every graphics pipeline has the rate as dynamic state: 1x1, or the image's rate.
+    set_shading_rate(logical, cmd, crate::ShadingRate::R1x1, t.shading_rate.is_some());
     Ok(())
 }
 
@@ -188,6 +202,18 @@ pub(crate) fn set_defaults(d: &ash::Device, cmd: vk::CommandBuffer, width: u32, 
     unsafe {
         d.cmd_set_scissor(cmd, 0, &[area]);
         d.cmd_set_blend_constants(cmd, &[0.0; 4]);
+    }
+}
+
+/// The rate of the following draws: `rate`, or with `image` the rate of the pass's shading
+/// rate attachment (REPLACE; without an attachment its rate counts as 1x1, so KEEP). Rates set
+/// per primitive by a shader are never used. Nothing on a device without variable rate shading.
+pub(crate) fn set_shading_rate(logical: &Logical, cmd: vk::CommandBuffer, rate: crate::ShadingRate, image: bool) {
+    if let Some((loader, _)) = &logical.shading_rate {
+        let (width, height) = rate.size();
+        let keep = vk::FragmentShadingRateCombinerOpKHR::KEEP;
+        let ops = [keep, if image { vk::FragmentShadingRateCombinerOpKHR::REPLACE } else { keep }];
+        unsafe { (loader.fp().cmd_set_fragment_shading_rate_khr)(cmd, &vk::Extent2D { width, height }, &ops) };
     }
 }
 

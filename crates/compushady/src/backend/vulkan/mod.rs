@@ -657,6 +657,10 @@ pub(crate) struct Logical {
     pub scratch_alignment: u64,
     /// Mesh and task shaders (VK_EXT_mesh_shader) and their limits.
     pub mesh: Option<(ash::ext::mesh_shader::Device, crate::MeshShaderLimits)>,
+    /// Variable rate shading (VK_KHR_fragment_shading_rate with pipelineFragmentShadingRate):
+    /// every graphics pipeline takes its rate as dynamic state. Images
+    /// (attachmentFragmentShadingRate) only with dynamic rendering.
+    pub shading_rate: Option<(ash::khr::fragment_shading_rate::Device, crate::ShadingRateLimits)>,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
@@ -1068,7 +1072,53 @@ chosen!(
     surfaces,
     indexing,
     external_memory,
+    shading_rate,
+    shading_rate_image,
 );
+
+/// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
+/// pipelineFragmentShadingRate. Rates are those of single-sampled targets. Images need
+/// attachmentFragmentShadingRate, `dynamic_rendering` (the attachment is chained to
+/// `VkRenderingInfo`; render pass objects would need VkRenderPassCreateInfo2), R8_UINT as an
+/// attachment format and a square power-of-two texel size.
+unsafe fn shading_rate_support(instance: &Instance, physical: vk::PhysicalDevice, dynamic_rendering: bool) -> Option<crate::ShadingRateLimits> {
+    unsafe {
+        let i = &instance.instance;
+        let mut f = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+        i.get_physical_device_features2(physical, &mut f2);
+        if f.pipeline_fragment_shading_rate == 0 {
+            return None;
+        }
+        let get = ash::khr::fragment_shading_rate::Instance::new(&instance.entry, i).fp().get_physical_device_fragment_shading_rates_khr;
+        let mut count = 0;
+        if get(physical, &mut count, std::ptr::null_mut()) != vk::Result::SUCCESS {
+            return None;
+        }
+        let mut listed = vec![vk::PhysicalDeviceFragmentShadingRateKHR::default(); count as usize];
+        if get(physical, &mut count, listed.as_mut_ptr()) != vk::Result::SUCCESS {
+            return None;
+        }
+        let rates = listed[..count as usize]
+            .iter()
+            .filter(|r| r.sample_counts.contains(vk::SampleCountFlags::TYPE_1))
+            .filter_map(|r| crate::ShadingRate::from_size(r.fragment_size.width, r.fragment_size.height))
+            .fold(1, |bits, r| bits | 1 << r.index());
+        let mut props = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+        i.get_physical_device_properties2(physical, &mut p2);
+        let (min, max) = (props.min_fragment_shading_rate_attachment_texel_size, props.max_fragment_shading_rate_attachment_texel_size);
+        let tile = min.width.max(min.height);
+        let format = i.get_physical_device_format_properties(physical, vk::Format::R8_UINT).optimal_tiling_features;
+        let image = f.attachment_fragment_shading_rate != 0
+            && dynamic_rendering
+            && tile.is_power_of_two()
+            && tile <= max.width
+            && tile <= max.height
+            && format.contains(vk::FormatFeatureFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR);
+        Some(crate::ShadingRateLimits { rates, image, image_tile_size: if image { tile } else { 0 } })
+    }
+}
 
 pub struct VulkanDevice {
     instance: Arc<Instance>,
@@ -1357,6 +1407,13 @@ impl VulkanDevice {
             if dynamic_rendering {
                 extensions.push(ash::khr::dynamic_rendering::NAME);
             }
+            // Variable rate shading: VK_KHR_fragment_shading_rate (its dependencies are Vulkan
+            // 1.2 core).
+            let shading_rates = if vulkan12 && has(ash::khr::fragment_shading_rate::NAME) { shading_rate_support(&self.instance, self.physical, dynamic_rendering) } else { None };
+            let (shading_rate, shading_rate_image) = (shading_rates.is_some(), shading_rates.is_some_and(|l| l.image));
+            if shading_rate {
+                extensions.push(ash::khr::fragment_shading_rate::NAME);
+            }
             let families = i.get_physical_device_queue_family_properties(self.physical);
             let family = main_family(&families).ok_or("no compute queue")?;
             // Video encoding: the extensions and an H.264 encode family the plan does not use.
@@ -1492,6 +1549,8 @@ impl VulkanDevice {
                 debug_utils: self.instance.debug_utils,
                 surfaces: self.instance.surfaces,
                 external_memory,
+                shading_rate,
+                shading_rate_image,
                 extensions,
                 markers,
                 fault,
@@ -1571,7 +1630,11 @@ impl VulkanDevice {
             let mut atomic_int64_features = vk::PhysicalDeviceShaderAtomicInt64Features::default()
                 .shader_buffer_int64_atomics(c.int64_atomics)
                 .shader_shared_int64_atomics(c.int64_atomics_shared);
+            let mut shading_rate_features = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default().pipeline_fragment_shading_rate(true).attachment_fragment_shading_rate(c.shading_rate_image);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
+            if c.shading_rate {
+                features2 = features2.push_next(&mut shading_rate_features);
+            }
             if c.bindless {
                 features2 = features2.push_next(&mut indexing_features).push_next(&mut mutable_features);
             }
@@ -1614,7 +1677,7 @@ impl VulkanDevice {
             }
             let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -1771,6 +1834,14 @@ impl VulkanDevice {
             let draw_indirect_count = chosen.draw_indirect_count.then(|| ash::khr::draw_indirect_count::Device::new(i, &device));
             let mesh = mesh_limits.map(|l| (ash::ext::mesh_shader::Device::new(i, &device), l));
             let dynamic_rendering = chosen.dynamic_rendering.then(|| ash::khr::dynamic_rendering::Device::new(i, &device));
+            // The creator's choice decides (an adopter enabled nothing itself).
+            let shading_rate = chosen.shading_rate.then(|| shading_rate_support(&self.instance, self.physical, chosen.dynamic_rendering)).flatten().map(|mut l| {
+                l.image &= chosen.shading_rate_image;
+                if !l.image {
+                    l.image_tile_size = 0;
+                }
+                (ash::khr::fragment_shading_rate::Device::new(i, &device), l)
+            });
             let debug_utils = self.instance.debug_utils.then(|| ash::ext::debug_utils::Device::new(i, &device));
             // Breadcrumbs are the creator's (D8): an adopted device has none.
             let fault = (owned && chosen.fault).then(|| ash::ext::device_fault::Device::new(i, &device));
@@ -1825,6 +1896,7 @@ impl VulkanDevice {
                 draw_indirect_count,
                 scratch_alignment,
                 mesh,
+                shading_rate,
                 dynamic_rendering,
                 shader_16bit: chosen.shader_16bit,
                 timestamps,
@@ -2780,6 +2852,8 @@ impl DeviceImpl for VulkanDevice {
             heap_acceleration_structures: l.as_ref().is_some_and(|l| l.mutable_types.contains(&vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)),
             shared_memory: l.as_ref().is_some_and(|l| l.external_memory),
             draw_indirect_count: l.as_ref().is_some_and(|l| l.draw_indirect_count.is_some()),
+            shading_rate: l.as_ref().is_some_and(|l| l.shading_rate.is_some()),
+            shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rate.as_ref().is_some_and(|(_, s)| s.image)),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -2825,7 +2899,7 @@ impl DeviceImpl for VulkanDevice {
         Ok(Arc::new(VulkanResource::build_buffer(self.logical()?, desc, None, Some(shared))?))
     }
     unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
-        Ok(Arc::new(VulkanResource::build_texture(self.logical()?, desc, None, Some(shared))?))
+        Ok(Arc::new(VulkanResource::build_texture(self.logical()?, desc, None, Some(shared), vk::ImageUsageFlags::empty())?))
     }
     /// The queue's mutex, then the queue lock (the order of every queue call, D3), until the
     /// result drops: the body and tail submits inside it, on this queue and thread, take
@@ -3112,6 +3186,12 @@ impl DeviceImpl for VulkanDevice {
             max_samplers_per_stage: l.max_per_stage_descriptor_samplers,
             min_buffer_view_offset_alignment: [l.min_storage_buffer_offset_alignment, l.min_uniform_buffer_offset_alignment, l.min_texel_buffer_offset_alignment].into_iter().fold(16, u64::max),
         }
+    }
+    fn shading_rate_limits(&self) -> Option<crate::ShadingRateLimits> {
+        self.logical().ok().and_then(|l| l.shading_rate.as_ref().map(|(_, limits)| *limits))
+    }
+    fn create_shading_rate_image(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::new_shading_rate_image(self.logical()?, width, height)?))
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         self.logical().ok().and_then(|l| l.mesh.as_ref().map(|(_, limits)| *limits))

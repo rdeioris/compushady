@@ -19,7 +19,7 @@ use crate::timestamps::Slot;
 use crate::tracker::{Access, Barrier, DeviceState, KeyMap, KeySet, ListTracker, QueueOracle, ResourceKey, Stages, State, Sub, Transition, Use, subresource, view_subs};
 use crate::{
     BackendKind, BindingClass, Blas, BlasGeometry, Buffer, BuildMode, Compute, CopyRegion, DescriptorHeap, Device, DispatchMeshIndirect, DrawIndirect, Error, Format, HeapAccess, HeapType, IndexFormat, Load, Plane, QueueKind, Rasterizer,
-    RayTracer, Rect, RenderPassDesc, Resource, Result, Texture, TextureDimension, Tlas, TlasInstance, TlasInstances, Viewport, resource_key,
+    RayTracer, Rect, RenderPassDesc, Resource, Result, ShadingRate, Texture, TextureDimension, Tlas, TlasInstance, TlasInstances, Viewport, resource_key,
 };
 
 pub(crate) type Keep = Arc<dyn Any + Send + Sync>;
@@ -1570,6 +1570,7 @@ impl CommandList {
         pass.untracked |= r.pipe.untracked() && !declared;
         pass.declared |= declared;
         pass.commands.push(command(r.pipe.inner.clone(), bindings.clone(), offsets));
+        pass.drawn = true;
         self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
         self.uses = uses;
@@ -1906,7 +1907,7 @@ impl CommandList {
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
-        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, untracked: pass.untracked };
+        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
             match c {
@@ -1963,6 +1964,75 @@ impl CommandList {
         if self.reusable {
             self.log.push(LoggedOp::SetBlendConstant(c));
         }
+        Ok(())
+    }
+
+    /// Shade the following draws of the open render pass at `rate`: one pixel shader invocation
+    /// per block of pixels (until the pass ends or the next `set_shading_rate`; every pass
+    /// starts at `R1x1`). `Error::Unsupported` without
+    /// [`Capabilities::shading_rate`](crate::Capabilities::shading_rate) or for a rate the device
+    /// lacks ([`Device::shading_rate_limits`]); `Error::Value` in a pass with a shading rate
+    /// image, which decides the rate of every draw of the pass.
+    pub fn set_shading_rate(&mut self, rate: ShadingRate) -> Result<()> {
+        let result = self.set_shading_rate_now(rate);
+        self.logged(result, || LoggedOp::SetShadingRate(rate))
+    }
+
+    fn set_shading_rate_now(&mut self, rate: ShadingRate) -> Result<()> {
+        self.usable()?;
+        self.device.check_shading_rate(rate)?;
+        let pass = self.open_pass("set_shading_rate")?;
+        if pass.shading_rate_image.is_some() {
+            return Err(Error::Value("this render pass has a shading rate image: it replaces the rate of every draw of the pass".into()));
+        }
+        if pass.samples > 1 && rate != ShadingRate::R1x1 {
+            return Err(Error::Unsupported("shading rates in a multisampled render pass".into()));
+        }
+        pass.shading_rate_set = true;
+        pass.commands.push(PassCommand::SetShadingRate(rate));
+        Ok(())
+    }
+
+    /// Shade every draw of the open render pass at the rates in `image`
+    /// ([`Device::create_shading_rate_image`], of the pass's targets): each tile of the targets
+    /// at the rate of its byte. Once per pass, before its first draw and instead of
+    /// [`set_shading_rate`](Self::set_shading_rate): the image replaces the draws' own rate (the
+    /// only way to combine the two that every D3D12 and Vulkan device with images has).
+    /// `Error::Unsupported` without
+    /// [`Capabilities::shading_rate_image`](crate::Capabilities::shading_rate_image).
+    pub fn set_shading_rate_image(&mut self, image: &Texture) -> Result<()> {
+        let result = self.set_shading_rate_image_now(image);
+        self.logged(result, || LoggedOp::SetShadingRateImage(image.clone()))
+    }
+
+    fn set_shading_rate_image_now(&mut self, image: &Texture) -> Result<()> {
+        self.usable()?;
+        let limits = self.device.shading_rate_limits().filter(|l| l.image).ok_or_else(|| Error::Unsupported(format!("shading rate images on this {} device", self.device.backend().name())))?;
+        self.check_device(&image.device)?;
+        let pass = self.open_pass("set_shading_rate_image")?;
+        if !image.backend_impl().is_shading_rate_image() {
+            return Err(Error::Value("not a shading rate image: create it with Device::create_shading_rate_image".into()));
+        }
+        if pass.samples > 1 {
+            return Err(Error::Unsupported("shading rate images in a multisampled render pass".into()));
+        }
+        if pass.shading_rate_image.is_some() || pass.shading_rate_set || pass.drawn {
+            return Err(Error::Value("set_shading_rate_image comes once in a render pass, before its draws and without set_shading_rate".into()));
+        }
+        let (size, wanted) = ((image.info().width(), image.info().height()), limits.image_size(pass.size.0, pass.size.1));
+        if Some(size) != wanted {
+            let (w, h) = wanted.unwrap_or_default();
+            return Err(Error::Value(format!(
+                "a {} x {} shading rate image for {} x {} targets: {w} x {h} needed ({} pixel tiles)",
+                size.0, size.1, pass.size.0, pass.size.1, limits.image_tile_size
+            )));
+        }
+        let mut uses = Vec::new();
+        self.touch(&mut uses, image.backend_impl(), Access::ShadingRate, Stages::GRAPHICS);
+        self.not_resolved_late(&uses)?;
+        let pass = self.pass.as_mut().unwrap();
+        pass.add_uses(&uses)?;
+        pass.shading_rate_image = Some(image.backend_impl().clone());
         Ok(())
     }
 

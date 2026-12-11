@@ -3732,6 +3732,128 @@ pub unsafe extern "C" fn compushady_device_mesh_shader_limits(device: *const Com
     })
 }
 
+/// What variable rate shading can do (`compushady_device_shading_rate_limits`).
+#[repr(C)]
+pub struct CompushadyShadingRateLimits {
+    /// Bit `rate` of each supported shading rate (0: 1x1, 1: 1x2, 2: 2x1, 3: 2x2, 4: 2x4,
+    /// 5: 4x2, 6: 4x4).
+    pub rates: u32,
+    /// 1 when shading rate images are supported.
+    pub image: u32,
+    /// Pixels per side of the tile one byte of a shading rate image covers (0 without images).
+    pub image_tile_size: u32,
+}
+
+fn shading_rate(rate: u32) -> Result<cs::ShadingRate, i32> {
+    cs::ShadingRate::ALL.get(rate as usize).copied().ok_or_else(|| value_error(format!("invalid shading rate {rate} (0: 1x1, 1: 1x2, 2: 2x1, 3: 2x2, 4: 2x4, 5: 4x2, 6: 4x4)")))
+}
+
+/// 1 when draws take a shading rate (`Capabilities::shading_rate`): D3D12 and Vulkan devices
+/// with variable rate shading.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_shading_rate(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().shading_rate) as u32
+}
+
+/// 1 when render passes take a shading rate image (`Capabilities::shading_rate_image`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_shading_rate_image(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().shading_rate_image) as u32
+}
+
+/// The shading rates of the device and its shading rate images; COMPUSHADY_ERROR_UNSUPPORTED
+/// without variable rate shading.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_shading_rate_limits(device: *const CompushadyDevice, limits: *mut CompushadyShadingRateLimits) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let l = d.0.shading_rate_limits().ok_or_else(|| set_error(COMPUSHADY_ERROR_UNSUPPORTED, format!("variable rate shading on {}", d.0.info().name)))?;
+        let out = unsafe { limits.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "limits is NULL".into()))?;
+        *out = CompushadyShadingRateLimits { rates: l.rates, image: l.image as u32, image_tile_size: l.image_tile_size };
+        Ok(())
+    })
+}
+
+/// The byte that stands for `rate` in a shading rate image (0xff for an invalid rate): the same
+/// on D3D12 and Vulkan.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_shading_rate_image_value(rate: u32) -> u32 {
+    cs::ShadingRate::ALL.get(rate as usize).map_or(0xff, |r| r.image_value() as u32)
+}
+
+/// A shading rate image for render targets of `target_width` x `target_height` pixels: an
+/// R8_UINT 2D texture of one byte per tile (`compushady_shading_rate_image_value`), to write
+/// like any texture and bind with `compushady_command_list_set_shading_rate_image`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_shading_rate_image(device: *const CompushadyDevice, target_width: u32, target_height: u32, resource: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let r = d.0.create_shading_rate_image(target_width, target_height).check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// Write `count` rates (one byte each, 0..=6 as in `CompushadyShadingRateLimits::rates`) into
+/// a shading rate image: one per tile, row by row.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_upload_shading_rates(device: *const CompushadyDevice, image: *const CompushadyResource, rates: *const u8, count: usize) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let image = unsafe { obj(image)? };
+        let rates = unsafe { bytes_arg(rates, count) }.iter().map(|r| shading_rate(*r as u32)).collect::<Result<Vec<_>, i32>>()?;
+        d.0.upload_shading_rates(&image.0, &rates).check()
+    })
+}
+
+/// `compushady_rasterizer_draw` at shading rate `rate`, or, with a non-NULL `image` (a shading
+/// rate image of the pipeline's targets), at the image's rate per tile (`rate` is then
+/// ignored). `fence` may be NULL: then it waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_rasterizer_draw_shaded(
+    rasterizer: *const CompushadyRasterizer,
+    rate: u32,
+    image: *const CompushadyResource,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+    push: *const u8,
+    push_len: usize,
+    fence: *mut *mut CompushadyFence,
+) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(rasterizer)? };
+        let shading = match unsafe { image.as_ref() } {
+            Some(image) => cs::Shading::Image(&image.0),
+            None => cs::Shading::Rate(shading_rate(rate)?),
+        };
+        let push = unsafe { bytes_arg(push, push_len) };
+        if fence.is_null() {
+            return r.0.draw_shaded(shading, vertex_count, instance_count, first_vertex, first_instance, push).check();
+        }
+        let f = r.0.draw_shaded_submit(shading, vertex_count, instance_count, first_vertex, first_instance, push).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
+/// Shade the following draws of the open pass at `rate` (0..=6).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_shading_rate(list: *mut CompushadyCommandList, rate: u32) -> i32 {
+    guard(|| {
+        let rate = shading_rate(rate)?;
+        unsafe { with_list(list, |l| l.set_shading_rate(rate).check()) }
+    })
+}
+
+/// Shade every draw of the open pass at the rates of `image` (once per pass, before its draws).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_shading_rate_image(list: *mut CompushadyCommandList, image: *const CompushadyResource) -> i32 {
+    guard(|| {
+        let image = unsafe { obj(image)? };
+        unsafe { with_list(list, |l| l.set_shading_rate_image(&image.0).check()) }
+    })
+}
+
 /// Run an `x * y * z` grid of amplification (or mesh) thread groups. `fence` may be NULL: then it waits.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_rasterizer_dispatch_mesh(

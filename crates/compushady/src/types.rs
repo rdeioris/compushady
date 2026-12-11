@@ -166,6 +166,18 @@ pub struct Capabilities {
     /// `Error::Unsupported`. Indirect dispatches, draws and multi-draws without a count work on
     /// every backend.
     pub draw_indirect_count: bool,
+    /// Draws take a shading rate ([`CommandList::set_shading_rate`](crate::CommandList::set_shading_rate),
+    /// [`Rasterizer::draw_shaded`](crate::Rasterizer::draw_shaded)): one pixel shader invocation
+    /// for a block of pixels. D3D12 with variable rate shading tier 1, Vulkan with
+    /// `VK_KHR_fragment_shading_rate` (`pipelineFragmentShadingRate`); never on Metal (its
+    /// rasterization rate maps are another mechanism) or wgpu. The rates are in
+    /// [`Device::shading_rate_limits`](crate::Device::shading_rate_limits).
+    pub shading_rate: bool,
+    /// A render pass takes a shading rate image
+    /// ([`RenderPassDesc::shading_rate`](crate::RenderPassDesc::shading_rate)): a rate per tile
+    /// of the targets. D3D12 with variable rate shading tier 2, Vulkan with
+    /// `attachmentFragmentShadingRate` and dynamic rendering. Never without `shading_rate`.
+    pub shading_rate_image: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
@@ -308,6 +320,92 @@ pub struct MeshShaderLimits {
     pub max_groups_total: u32,
     /// [`DispatchMeshIndirect::count`](crate::DispatchMeshIndirect::count) is supported.
     pub indirect_count: bool,
+}
+
+/// How many pixels one pixel shader invocation shades: `R2x1` is two pixels wide and one high.
+/// Coarse pixels get one colour; depth and coverage stay per pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ShadingRate {
+    #[default]
+    R1x1,
+    R1x2,
+    R2x1,
+    R2x2,
+    R2x4,
+    R4x2,
+    R4x4,
+}
+
+impl ShadingRate {
+    pub const ALL: [ShadingRate; 7] = [Self::R1x1, Self::R1x2, Self::R2x1, Self::R2x2, Self::R2x4, Self::R4x2, Self::R4x4];
+
+    /// Width and height in pixels of what one invocation shades.
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Self::R1x1 => (1, 1),
+            Self::R1x2 => (1, 2),
+            Self::R2x1 => (2, 1),
+            Self::R2x2 => (2, 2),
+            Self::R2x4 => (2, 4),
+            Self::R4x2 => (4, 2),
+            Self::R4x4 => (4, 4),
+        }
+    }
+
+    /// The rate of a `width` x `height` block, if it is one.
+    pub fn from_size(width: u32, height: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.size() == (width, height))
+    }
+
+    /// The byte that stands for this rate in a shading rate image
+    /// ([`Device::create_shading_rate_image`](crate::Device::create_shading_rate_image)):
+    /// `log2(width) << 2 | log2(height)`, which is both `D3D12_SHADING_RATE` and the texel
+    /// layout of a `VK_KHR_fragment_shading_rate` attachment.
+    pub fn image_value(self) -> u8 {
+        let (w, h) = self.size();
+        (w.trailing_zeros() << 2 | h.trailing_zeros()) as u8
+    }
+
+    /// The rate a shading rate image byte stands for.
+    pub fn from_image_value(value: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.image_value() == value)
+    }
+
+    /// Its position in [`ShadingRate::ALL`] (the number the C API and Python use).
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|r| *r == self).unwrap() as u32
+    }
+}
+
+/// The format of shading rate images: one byte per tile ([`ShadingRate::image_value`]).
+pub const SHADING_RATE_IMAGE_FORMAT: crate::Format = crate::Format::R8_UINT;
+
+/// What a device's variable rate shading can do
+/// ([`Device::shading_rate_limits`](crate::Device::shading_rate_limits)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadingRateLimits {
+    /// The supported rates: bit [`ShadingRate::index`] of each (see [`supports`](Self::supports)).
+    /// `R1x1`, `R2x1` and `R2x2` are always there, and `R1x2` on D3D12 (Vulkan lists it on most
+    /// devices); `R2x4`, `R4x2` and `R4x4` where the device has them (D3D12
+    /// `AdditionalShadingRatesSupported`, Vulkan `vkGetPhysicalDeviceFragmentShadingRatesKHR`).
+    pub rates: u32,
+    /// Shading rate images are supported ([`Capabilities::shading_rate_image`]).
+    pub image: bool,
+    /// The side in pixels of the square tile of the targets one byte of a shading rate image
+    /// covers (8, 16 or 32); 0 without images.
+    pub image_tile_size: u32,
+}
+
+impl ShadingRateLimits {
+    pub fn supports(&self, rate: ShadingRate) -> bool {
+        self.rates & (1 << rate.index()) != 0
+    }
+
+    /// The size of the shading rate image of `width` x `height` targets (`None` without images).
+    pub fn image_size(&self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let t = self.image_tile_size;
+        (self.image && t > 0).then(|| (width.div_ceil(t).max(1), height.div_ceil(t).max(1)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

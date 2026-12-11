@@ -836,7 +836,10 @@ impl DeviceImpl for MetalDevice {
             // Translated from SPIR-V by `shaders::msl_int64`; no other 64-bit atomic.
             int64_atomics_min_max: self.gpu.int64_min_max && cfg!(feature = "spirv-cross"),
             // A GPU draw count would need an indirect command buffer: no native call takes one.
-            draw_indirect_count: false }
+            draw_indirect_count: false,
+            // Rasterization rate maps scale regions of the target and need a resolve pass: not
+            // the same thing as a shading rate, so neither is mapped.
+            shading_rate: false, shading_rate_image: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

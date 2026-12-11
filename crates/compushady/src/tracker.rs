@@ -127,6 +127,8 @@ pub(crate) enum Access {
     Common,
     /// An index buffer of a render pass (a read).
     Index,
+    /// The shading rate image of a render pass (a read).
+    ShadingRate,
     /// Reads of more than one kind by one operation (an indirect arguments buffer the pipeline
     /// also binds, a buffer bound as CBV and SRV): the `read_bit`s of each kind. Every one of
     /// those reads must see the resource (`kinds`).
@@ -134,7 +136,7 @@ pub(crate) enum Access {
 }
 
 /// The accesses that only read, in `Access::read_bit` order.
-const READ_KINDS: [Access; 6] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc, Access::Index];
+const READ_KINDS: [Access; 7] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc, Access::Index, Access::ShadingRate];
 
 impl Access {
     pub fn writes(self) -> bool {

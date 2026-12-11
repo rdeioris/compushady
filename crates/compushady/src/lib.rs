@@ -77,7 +77,7 @@ pub use micromap::{
     BlasMicromap, MICROMAP_BUILD_ALIGNMENT, MICROMAP_FULLY_OPAQUE, MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_OPAQUE, MICROMAP_FULLY_UNKNOWN_TRANSPARENT, MICROMAP_TRIANGLE_SIZE, Micromap, MicromapFormat, MicromapUsage, micro_triangle,
 };
 pub use format::{Format, Plane, PlaneInfo};
-pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc};
+pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc, Shading};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
 pub use queue::Queue;

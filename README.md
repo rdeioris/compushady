@@ -27,6 +27,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
   multisampling (MSAA) and indirect draws with GPU-side draw counts.
 * **Mesh shaders**, with optional amplification shaders, and indirect mesh dispatches (D3D12,
   Vulkan, Metal 3).
+* **Variable rate shading**: a shading rate per draw, or per tile of the target from a shading
+  rate image (D3D12 and Vulkan).
 * **Ray tracing** (`RayTracer`, `BLAS`, `TLAS`): raygen, miss, closest hit, any hit,
   intersection (procedural AABBs) and callable shaders.
   * Native on D3D12 (DXR) and Vulkan (`VK_KHR_ray_tracing_pipeline`).
@@ -69,6 +71,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
 | GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
+| [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
@@ -240,6 +243,7 @@ A compushady.Device object has the following fields:
 * `is_hardware`: True if it is a hardware device (not an emulated one)
 * `is_discrete`: True if it is a discrete adapter (a dedicated GPU)
 * `mesh_shader_limits`: the mesh pipeline limits, or None when the device has no mesh shaders
+* `shading_rate_limits`: what [variable rate shading](#variable-rate-shading) can do, or None without it
 * `has_shared_memory`: True if buffers and textures can be created `shared` (see [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices))
 
 `compushady.get_current_device()` returns the GPU device currently in use. You can switch it
@@ -1060,6 +1064,49 @@ rasterizer.draw(num_vertices=36, num_instances=10)
   bias)`, `cull=CULL_NONE|CULL_FRONT|CULL_BACK` and `topology=TOPOLOGY_*` (triangle, line and
   point lists, triangle and line strips). The defaults are the ones above. Mesh pipelines take no
   raster state from Python.
+
+#### Variable rate shading
+
+A draw can run its pixel shader once per block of pixels instead of once per pixel, where the
+device can (`device.has_shading_rate`: D3D12 and Vulkan with `VK_KHR_fragment_shading_rate`;
+not Metal or wgpu). `device.shading_rate_limits` is None without it, else a tuple of:
+
+* `rates`: the `SHADING_RATE_*` constants the device has. `SHADING_RATE_1X1`, `2X1` and `2X2`
+  are always there; `1X2`, `2X4`, `4X2` and `4X4` depend on the device. The first number is the
+  block's width.
+* `image`: shading rate images are supported (`device.has_shading_rate_image`)
+* `image_tile_size`: the side, in pixels, of the square tile one texel of an image covers
+
+```py
+from compushady import SHADING_RATE_1X1, SHADING_RATE_2X2, ShadingRateImage
+
+rasterizer.draw(3, shading_rate=SHADING_RATE_2X2)       # the whole draw, 2 x 2 blocks
+
+image = ShadingRateImage(target.width, target.height)   # image.width x image.height tiles
+image.upload_rates([SHADING_RATE_2X2 if x < image.width // 2 else SHADING_RATE_1X1
+                    for y in range(image.height) for x in range(image.width)])
+rasterizer.draw(3, shading_rate_image=image)            # left half coarse, right half fine
+```
+
+In a render pass, `commands.set_shading_rate(rate)` sets the rate of the draws that follow
+(every pass starts at 1x1), of any kind: indexed, indirect and mesh ones too.
+`commands.set_shading_rate_image(image)` gives the whole pass an image instead: once, before
+its draws.
+
+A `ShadingRateImage` is an `R8_UINT` texture with one byte per tile, undefined until written.
+`upload_rates` takes one rate per tile, or one rate for all of them. It can also be the UAV
+of a compute shader (`RWTexture2D<uint>`, add `[[vk::image_format("r8ui")]]` for Vulkan) or the
+destination of a copy: the byte of a rate is `shading_rate_image_value(rate)`,
+`log2(width) << 2 | log2(height)`, the same on D3D12 and Vulkan.
+
+There is no combiner to choose. A pass has either rates set per draw or an image, and with an
+image the image alone decides: it replaces the per-draw rate (`OVERRIDE` on D3D12, `REPLACE`
+on Vulkan). That is the one combination every device with images has: the others (min, max,
+sum) are optional on Vulkan. Rates a shader writes per primitive (`SV_ShadingRate`) are
+ignored. A rate or an image the device lacks is a `NotImplementedError`; on Vulkan images also
+need dynamic rendering. A multisampled pass takes neither (`NotImplementedError`).
+
+See [examples/rasterizer_shading_rate.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer_shading_rate.py).
 
 #### Render passes
 

@@ -126,6 +126,7 @@ pub(crate) enum PassCommand {
     SetViewport(Viewport),
     SetScissor(Rect),
     SetBlendConstant([f32; 4]),
+    SetShadingRate(crate::ShadingRate),
     SetIndexBuffer { buffer: Arc<dyn ResourceImpl>, offset: u64, format: IndexFormat },
     Draw { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: Vec<u8> },
     DrawIndirect { pipeline: Arc<dyn RasterizerImpl>, bindings: RecordedBindings, offsets: DynamicOffsets, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
@@ -144,6 +145,7 @@ impl PassCommand {
             Self::SetViewport(v) => Op::SetViewport(*v),
             Self::SetScissor(r) => Op::SetScissor(*r),
             Self::SetBlendConstant(c) => Op::SetBlendConstant(*c),
+            Self::SetShadingRate(r) => Op::SetShadingRate(*r),
             Self::SetIndexBuffer { buffer, offset, format } => Op::SetIndexBuffer { buffer: &**buffer, offset: *offset, format: *format },
             Self::Draw { pipeline, bindings, offsets, vertices, instances, first_vertex, first_instance, push } => {
                 Op::Draw { pipeline, bindings, offsets: offsets.as_slice(), vertices: *vertices, instances: *instances, first_vertex: *first_vertex, first_instance: *first_instance, push }
@@ -197,6 +199,12 @@ pub(crate) struct OpenPass {
     /// A draw on a heap or bindless pipeline has a declaration: its declared uses are among
     /// the pass's, so they get their barriers before the pass begins.
     pub declared: bool,
+    /// The shading rate image of the pass (`CommandList::set_shading_rate_image`).
+    pub shading_rate_image: Option<Arc<dyn ResourceImpl>>,
+    /// `CommandList::set_shading_rate` was called in the pass.
+    pub shading_rate_set: bool,
+    /// A draw or mesh dispatch was recorded in the pass.
+    pub drawn: bool,
     pub commands: Vec<PassCommand>,
     uses: Vec<Use>,
 }
@@ -209,7 +217,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, depth, formats, size, samples: 1, index: None, untracked: false, declared: false, commands: Vec::new(), uses: target_uses }
+        Self { color, depth, formats, size, samples: 1, index: None, untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), uses: target_uses }
     }
 
     /// Merge one command's uses into the pass. A use that would need a barrier against an

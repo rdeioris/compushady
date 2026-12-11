@@ -310,6 +310,8 @@ pub(crate) struct Logical {
     pub draw_signatures: Mutex<std::collections::HashMap<(i32, u32), ID3D12CommandSignature>>,
     /// Mesh shader tier 1 and shader model 6.5.
     pub mesh_shader: bool,
+    /// Variable rate shading (OPTIONS6): tier 1 shades draws at a rate, tier 2 adds images.
+    pub shading_rates: Option<crate::ShadingRateLimits>,
     pub tiled_resources: bool,
     pub bindless: bool,
     /// `D3D12_FEATURE_DATA_D3D12_OPTIONS::ResourceBindingTier` (1, 2 or 3).
@@ -1156,6 +1158,18 @@ impl D3d12Device {
                     .is_ok()
                 && options7.MeshShaderTier.0 >= D3D12_MESH_SHADER_TIER_1.0
                 && device.cast::<ID3D12Device2>().is_ok();
+            let mut options6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            let shading_rates = (device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &mut options6 as *mut _ as *mut _, std::mem::size_of_val(&options6) as u32).is_ok()
+                && options6.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0)
+                .then(|| {
+                    use crate::ShadingRate as R;
+                    let mut rates = vec![R::R1x1, R::R1x2, R::R2x1, R::R2x2];
+                    if options6.AdditionalShadingRatesSupported.as_bool() {
+                        rates.extend([R::R2x4, R::R4x2, R::R4x4]);
+                    }
+                    let image = options6.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0 && options6.ShadingRateImageTileSize > 0;
+                    crate::ShadingRateLimits { rates: rates.iter().fold(0, |bits, r| bits | 1 << r.index()), image, image_tile_size: if image { options6.ShadingRateImageTileSize } else { 0 } }
+                });
             let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
             let raytracing = device
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &mut options5 as *mut _ as *mut _, std::mem::size_of_val(&options5) as u32)
@@ -1243,6 +1257,7 @@ impl D3d12Device {
                 dispatch_signature: dispatch_signature.ok_or("Unable to create Command Signature")?,
                 draw_signatures: Mutex::default(),
                 mesh_shader,
+                shading_rates,
                 unrestricted_copy_offsets,
                 shader_16bit,
                 int64_ops,
@@ -1306,6 +1321,8 @@ impl DeviceImpl for D3d12Device {
             // Committed resources in SHARED heaps and CreateSharedHandle: every D3D12 device.
             shared_memory: l.is_some(),
             draw_indirect_count: self.draw_indirect_count(),
+            shading_rate: l.as_ref().is_some_and(|l| l.shading_rates.is_some()),
+            shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rates.is_some_and(|s| s.image)),
         }
     }
     fn int64_ops(&self) -> bool {
@@ -1411,6 +1428,12 @@ impl DeviceImpl for D3d12Device {
     fn rays_indirect_args_access(&self) -> (crate::tracker::Access, crate::tracker::Stages) {
         // Copied into the list's patch slot (spec 2026-12-02 §4.1, §5).
         (crate::tracker::Access::CopySrc, crate::tracker::Stages::TRANSFER)
+    }
+    fn shading_rate_limits(&self) -> Option<crate::ShadingRateLimits> {
+        self.logical().ok().and_then(|l| l.shading_rates)
+    }
+    fn create_shading_rate_image(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(resource::D3d12Resource::new_shading_rate_image(self.logical()?, width, height)?))
     }
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         // Fixed by the D3D12 mesh shader spec.

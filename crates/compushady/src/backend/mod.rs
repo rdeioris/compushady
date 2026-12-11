@@ -211,6 +211,16 @@ pub trait DeviceImpl: Send + Sync {
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         None
     }
+    /// What variable rate shading can do, `None` without it.
+    fn shading_rate_limits(&self) -> Option<crate::ShadingRateLimits> {
+        None
+    }
+    /// A shading rate image of `width` x `height` tiles (the core checked
+    /// `ShadingRateLimits::image` and the size): an `R8_UINT` 2D texture the backend can bind
+    /// as a pass's `RenderPassImpl::shading_rate`, written like any other texture.
+    fn create_shading_rate_image(&self, _width: u32, _height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("shading rate images on the {} backend", self.backend().name())))
+    }
     /// A graphics pipeline from an optional amplification (task) shader, a mesh shader and a pixel shader.
     fn create_mesh_rasterizer(
         &self,
@@ -538,8 +548,8 @@ pub enum Op<'a> {
     /// later work after it.
     BuildMicromap { micromap: &'a dyn ResourceImpl, data: &'a dyn ResourceImpl, data_offset: u64, triangles: &'a dyn ResourceImpl, triangles_offset: u64 },
     InitTexture { texture: &'a dyn ResourceImpl },
-    /// Opens a pass: the backend sets the viewport and scissor to the whole target and the
-    /// blend constant to [0; 4]. Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*
+    /// Opens a pass: the backend sets the viewport and scissor to the whole target, the blend
+    /// constant to [0; 4] and the shading rate to 1x1 (or to the pass's image). Until `EndRender`, Draw/DrawIndirect/DispatchMesh*/DrawIndexed*
     /// draw into this pass (not into the pipeline's baked targets, and with no pass of their own).
     /// The core emits every barrier of the pass before it: none is recorded until `EndRender`.
     BeginRender { pass: &'a RenderPassImpl<'a> },
@@ -547,6 +557,9 @@ pub enum Op<'a> {
     SetViewport(Viewport),
     SetScissor(Rect),
     SetBlendConstant([f32; 4]),
+    /// The shading rate of the following draws of this pass (the core checked that the device
+    /// supports the rate, and that the pass has no shading rate image).
+    SetShadingRate(crate::ShadingRate),
     /// The index buffer of the following indexed draws of this pass.
     SetIndexBuffer { buffer: &'a dyn ResourceImpl, offset: u64, format: IndexFormat },
     DrawIndexed {
@@ -598,6 +611,10 @@ pub struct RenderPassImpl<'a> {
     pub height: u32,
     /// Samples per pixel of every target (1: no multisampling).
     pub samples: u32,
+    /// The shading rate image of the whole pass (from `DeviceImpl::create_shading_rate_image`,
+    /// of the size of the pass's targets in tiles): each draw is shaded at its tile's rate.
+    /// The core sends none to a backend without `Capabilities::shading_rate_image`.
+    pub shading_rate: Option<&'a Arc<dyn ResourceImpl>>,
     /// A draw of the pass reaches resources the tracker cannot see (a heap or bindless slots):
     /// the core put a full barrier before the pass and treats everything as unknown after it.
     /// Backends that split their work around such operations split around the whole pass
@@ -1121,6 +1138,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     /// A TLAS references `blases` from now on (a submitted `Op::BuildTlasFrom`, in submission
     /// order): it keeps them alive until it is built again. Ignored by other resources.
     fn hold_blases(&self, _blases: crate::tracker::TlasBlases) {}
+    /// Made by `DeviceImpl::create_shading_rate_image`.
+    fn is_shading_rate_image(&self) -> bool {
+        false
+    }
     /// A texture created as a colour or depth attachment (render pass target). The core asks
     /// the texture itself, never a mip view.
     fn can_be_target(&self) -> bool {

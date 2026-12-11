@@ -246,6 +246,10 @@ fn vk_stages(logical: &Logical, s: Stages) -> vk::PipelineStageFlags {
         if logical.mesh.is_some() {
             out |= vk::PipelineStageFlags::TASK_SHADER_EXT | vk::PipelineStageFlags::MESH_SHADER_EXT;
         }
+        // Where a pass's shading rate image is read.
+        if logical.shading_rate.as_ref().is_some_and(|(_, l)| l.image) {
+            out |= vk::PipelineStageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
+        }
     }
     if has(Stages::RAY_TRACING) {
         out |= vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
@@ -281,6 +285,7 @@ fn vk_access(access: Access) -> vk::AccessFlags {
         Access::CopyDst => vk::AccessFlags::TRANSFER_WRITE,
         Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
         Access::Index => vk::AccessFlags::INDEX_READ,
+        Access::ShadingRate => vk::AccessFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR,
         Access::ColorTarget | Access::DepthTarget | Access::Common | Access::Reads(_) => unreachable!("handled by vk_stage_access"),
     }
 }
@@ -450,7 +455,7 @@ fn record_barriers(logical: &Logical, queue: QueueIndex, cmd: vk::CommandBuffer,
 }
 
 /// The attachments of a pass the core validated.
-fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
+fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
     let mut color = Vec::with_capacity(pass.color.len());
     for c in pass.color {
         let (view, format) = resource(&**c.view)?.attachment_view()?;
@@ -465,7 +470,9 @@ fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
         }
         None => (None, None),
     };
-    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples })
+    let tile = logical.shading_rate.as_ref().map_or(0, |(_, l)| l.image_tile_size);
+    let shading_rate = pass.shading_rate.map(|image| resource(&**image)?.attachment_view().map(|(view, _)| (view, tile))).transpose()?;
+    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples, shading_rate })
 }
 
 impl CommandListImpl for VulkanCommandList {
@@ -586,7 +593,7 @@ impl CommandListImpl for VulkanCommandList {
             }
             Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
             Op::BeginRender { pass } => {
-                render_pass::begin(&logical, cmd, &pass_targets(pass)?)?;
+                render_pass::begin(&logical, cmd, &pass_targets(&logical, pass)?)?;
                 self.in_pass = true;
             }
             Op::EndRender => {
@@ -599,6 +606,7 @@ impl CommandListImpl for VulkanCommandList {
                 unsafe { d.cmd_set_scissor(cmd, 0, &[rect]) };
             }
             Op::SetBlendConstant(c) => unsafe { d.cmd_set_blend_constants(cmd, &c) },
+            Op::SetShadingRate(rate) => render_pass::set_shading_rate(&logical, cmd, rate, false),
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let b = resource(buffer)?.buffer().ok_or_else(|| Error::Value("the index buffer must be a Buffer".into()))?;
                 unsafe { d.cmd_bind_index_buffer(cmd, b, offset, render_pass::index_type(format)) };

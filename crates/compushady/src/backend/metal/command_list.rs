@@ -916,6 +916,8 @@ impl MetalCommandList {
                 enc.setScissorRect(MTLScissorRect { x: r.x as usize, y: r.y as usize, width: r.width as usize, height: r.height as usize });
                 Ok(())
             }
+            // The core refuses it first (`Capabilities::shading_rate` is false).
+            Op::SetShadingRate(_) => Err(Error::Unsupported("Metal has no shading rates".into())),
             Op::SetBlendConstant([r, g, b, a]) => {
                 self.pass_encoder()?.setBlendColorRed_green_blue_alpha(r, g, b, a);
                 Ok(())

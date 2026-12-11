@@ -770,7 +770,11 @@ impl VulkanCompute {
                 })
                 .collect();
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS];
+            let mut dynamic_states = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS];
+            // Set by every pass when it opens (`render_pass::begin`) and by `Op::SetShadingRate`.
+            if logical.shading_rate.is_some() {
+                dynamic_states.push(vk::DynamicState::FRAGMENT_SHADING_RATE_KHR);
+            }
             let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(&color_formats)
@@ -790,6 +794,10 @@ impl VulkanCompute {
                 .dynamic_state(&dynamic_state)
                 .layout(layout);
             info = if dynamic { info.push_next(&mut rendering) } else { info.render_pass(render_pass).subpass(0) };
+            // A pass with a shading rate image (dynamic rendering only) takes only such pipelines.
+            if dynamic && logical.shading_rate.as_ref().is_some_and(|(_, l)| l.image) {
+                info = info.flags(vk::PipelineCreateFlags::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_KHR);
+            }
             unsafe { d.create_graphics_pipelines(pipeline_cache, &[info], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Graphics Pipeline: {e}")))
@@ -1454,7 +1462,7 @@ impl VulkanCompute {
         }
         let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
         let stencil = g.dsv.as_ref().filter(|t| super::render_pass::has_stencil(t.1)).map(|_| vk::AttachmentLoadOp::LOAD);
-        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples };
+        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
         super::render_pass::begin(&self.logical, cmd, &targets)?;
         f();
         super::render_pass::end(&self.logical, cmd);
@@ -1644,7 +1652,7 @@ impl VulkanCompute {
         if !in_pass.is_empty() {
             // An attachment write, as the tracker records it: no barrier of its own.
             let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) });
-            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples };
+            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
             super::render_pass::begin(&self.logical, cmd, &targets)?;
             super::render_pass::end(&self.logical, cmd);
         }

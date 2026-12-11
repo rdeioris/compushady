@@ -76,6 +76,17 @@ LOAD, DONT_CARE = "load", "dont_care"
 # Index format codes for draws and GeometryDesc; INDEX_NONE (2) is only for GeometryDesc.
 # _native._INDEX_CODE maps them to the C API's own codes (0 U32, 1 U16, 2 none).
 INDEX_U16, INDEX_U32 = 0, 1
+# Shading rates (variable rate shading): how many pixels, wide x high, one pixel shader
+# invocation shades. ``device.shading_rate_limits.rates`` lists the ones a device has.
+(
+    SHADING_RATE_1X1,
+    SHADING_RATE_1X2,
+    SHADING_RATE_2X1,
+    SHADING_RATE_2X2,
+    SHADING_RATE_2X4,
+    SHADING_RATE_4X2,
+    SHADING_RATE_4X4,
+) = range(7)
 DRAW_INDEXED_INDIRECT_ARGS_SIZE = 20
 DRAW_INDIRECT_ARGS_SIZE = 16
 DISPATCH_INDIRECT_ARGS_SIZE = 12
@@ -1350,6 +1361,7 @@ from compushady._native import Device  # noqa: E402,F401  (Device.adopt)
 from compushady._native import SharedMemory, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_HANDLE_D3D12_RESOURCE  # noqa: E402,F401
 from compushady._native import DisplayInfo  # noqa: E402,F401  (Swapchain.display_info)
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
+from compushady._native import ShadingRateLimits, shading_rate_image_value  # noqa: E402,F401  (variable rate shading)
 from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)
 from compushady._native import (  # noqa: E402,F401
     BUILD,
@@ -1460,6 +1472,38 @@ def _depth_target(target):
     return target[0].handle, load, clear[0], store, stencil_load, stencil_clear
 
 
+def _shading_rate(rate):
+    if isinstance(rate, bool) or not isinstance(rate, int) or not SHADING_RATE_1X1 <= rate <= SHADING_RATE_4X4:
+        raise ValueError("a shading rate is a SHADING_RATE_* constant, not {0!r}".format(rate))
+    return rate
+
+
+class ShadingRateImage(Texture2D):
+    """A shading rate image for render targets of ``target_width`` x ``target_height`` pixels
+    (``device.has_shading_rate_image``; NotImplementedError otherwise): an ``R8_UINT`` 2D
+    texture with one byte per tile of ``device.shading_rate_limits.image_tile_size`` pixels,
+    each the ``shading_rate_image_value`` of a rate. Its ``width`` and ``height`` are in tiles.
+
+    It starts undefined: write every tile, with ``upload_rates``, a copy from a buffer or a
+    compute shader (as a UAV), then draw with ``Rasterizer.draw(shading_rate_image=...)`` or
+    ``CommandList.set_shading_rate_image``."""
+
+    def __init__(self, target_width, target_height, device=None):
+        from compushady.formats import R8_UINT
+
+        self.device = device if device else get_current_device()
+        self.heap = None
+        self.format = R8_UINT
+        self.handle = self.device.create_shading_rate_image(target_width, target_height)
+
+    def upload_rates(self, rates):
+        """Write one SHADING_RATE_* per tile, row by row from the top left (``width * height``
+        of them), or a single rate for every tile."""
+        if isinstance(rates, int):
+            rates = [rates] * (self.width * self.height)
+        self.device.upload_shading_rates(self.handle, [_shading_rate(r) for r in rates])
+
+
 class Rasterizer(_NamedBind):
     """A graphics pipeline (the ``rasterizer2`` API): a vertex and a pixel shader drawing
     into ``rtv`` (2D textures of the same size) and an optional ``dsv`` (a ``D32_FLOAT``
@@ -1555,20 +1599,40 @@ class Rasterizer(_NamedBind):
             samples=samples,
         )
 
-    def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+    def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None, shading_rate=None, shading_rate_image=None):
         """Draw ``num_vertices`` vertices from ``start_vertex``, ``num_instances`` times. On D3D12
         ``SV_VertexID`` and ``SV_InstanceID`` start at 0 whatever ``start_vertex`` and
-        ``start_instance`` are; on Vulkan, Metal and wgpu they start at those values."""
-        self.handle.draw(num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b"")
+        ``start_instance`` are; on Vulkan, Metal and wgpu they start at those values.
 
-    def draw_submit(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
+        ``shading_rate`` (a SHADING_RATE_* the device has: ``device.has_shading_rate``) shades
+        the draw once per block of pixels; ``shading_rate_image`` (a ``ShadingRateImage`` of the
+        targets: ``device.has_shading_rate_image``) gives a rate per tile instead. One or the
+        other; NotImplementedError where the device cannot."""
+        push = push if push is not None else b""
+        if shading_rate is None and shading_rate_image is None:
+            self.handle.draw(num_vertices, num_instances, start_vertex, start_instance, push)
+        else:
+            self.handle.draw_shaded(*self._shading(shading_rate, shading_rate_image), num_vertices, num_instances, start_vertex, start_instance, push)
+
+    @staticmethod
+    def _shading(shading_rate, shading_rate_image):
+        if shading_rate is not None and shading_rate_image is not None:
+            raise ValueError("a draw takes a shading_rate or a shading_rate_image, not both")
+        if shading_rate_image is not None:
+            return SHADING_RATE_1X1, shading_rate_image.handle
+        return _shading_rate(shading_rate), None
+
+    def draw_submit(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None, shading_rate=None, shading_rate_image=None):
         """Queue ``draw`` without waiting; returns a ``Fence``."""
-        return self.handle.draw_submit(
-            num_vertices, num_instances, start_vertex, start_instance, push if push is not None else b""
+        push = push if push is not None else b""
+        if shading_rate is None and shading_rate_image is None:
+            return self.handle.draw_submit(num_vertices, num_instances, start_vertex, start_instance, push)
+        return self.handle.draw_shaded(
+            *self._shading(shading_rate, shading_rate_image), num_vertices, num_instances, start_vertex, start_instance, push, True
         )
 
-    async def draw_async(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
-        await self.draw_submit(num_vertices, num_instances, start_vertex, start_instance, push)
+    async def draw_async(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None, shading_rate=None, shading_rate_image=None):
+        await self.draw_submit(num_vertices, num_instances, start_vertex, start_instance, push, shading_rate, shading_rate_image)
 
     def draw_indexed(
         self, index_buffer, num_indices, num_instances=1, start_index=0, base_vertex=0, start_instance=0, push=None, offset=0, format=INDEX_U32
@@ -2307,6 +2371,19 @@ class CommandList:
         if len(color) != 4 or not all(_number(c) for c in color):
             raise ValueError("a blend constant is 4 floats, not {0!r}".format(color))
         self.handle.set_blend_constant(tuple(float(c) for c in color))
+
+    def set_shading_rate(self, rate):
+        """Shade the following draws of the open pass at ``rate`` (SHADING_RATE_*): one pixel
+        shader invocation per block of pixels. Every pass starts at SHADING_RATE_1X1.
+        NotImplementedError without ``device.has_shading_rate`` or for a rate the device lacks
+        (``device.shading_rate_limits.rates``)."""
+        self.handle.set_shading_rate(_shading_rate(rate))
+
+    def set_shading_rate_image(self, image):
+        """Shade every draw of the open pass at the rates of ``image`` (a ``ShadingRateImage``
+        made for targets of the pass's size): once per pass, before its draws, and instead of
+        ``set_shading_rate``. NotImplementedError without ``device.has_shading_rate_image``."""
+        self.handle.set_shading_rate_image(image.handle)
 
     def set_index_buffer(self, buffer, offset=0, format=INDEX_U32):
         """Index buffer of the open pass, from byte ``offset`` (INDEX_U16 or INDEX_U32)."""

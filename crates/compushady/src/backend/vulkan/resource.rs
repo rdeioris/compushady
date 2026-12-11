@@ -243,6 +243,8 @@ pub struct VulkanResource {
     /// Made over memory another device or API exported (`Device::import_buffer`): an image
     /// acquires its contents instead of starting UNDEFINED, and nothing is exported again.
     imported: bool,
+    /// A shading rate image (`DeviceImpl::create_shading_rate_image`).
+    shading_rate: bool,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -492,6 +494,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
+            shading_rate: false,
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -579,11 +582,20 @@ impl VulkanResource {
     }
 
     pub fn new_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
-        Self::build_texture(logical, desc, heap, None)
+        Self::build_texture(logical, desc, heap, None, vk::ImageUsageFlags::empty())
+    }
+
+    /// A shading rate image of `width` x `height` tiles: an R8_UINT image that is also a
+    /// fragment shading rate attachment.
+    pub fn new_shading_rate_image(logical: Arc<Logical>, width: u32, height: u32) -> Result<Self> {
+        let desc = TextureDesc::d2(width, height, crate::SHADING_RATE_IMAGE_FORMAT);
+        let mut image = Self::build_texture(logical, &desc, None, None, vk::ImageUsageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR)?;
+        image.shading_rate = true;
+        Ok(image)
     }
 
     /// As `build_buffer`, for a texture.
-    pub(crate) fn build_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, import: Option<&crate::SharedMemory>) -> Result<Self> {
+    pub(crate) fn build_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, import: Option<&crate::SharedMemory>, extra_usage: vk::ImageUsageFlags) -> Result<Self> {
         let d = &logical.device;
         let external = match import {
             Some(s) => Some(import_type(s)?),
@@ -602,6 +614,7 @@ impl VulkanResource {
         };
         let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
         let (usage, flags) = texture_usage(&logical, desc)?;
+        let usage = usage | extra_usage;
         // A format (or a usage of it) the device lacks is refused here, not by the validation layers.
         let samples = vk::SampleCountFlags::from_raw(desc.samples.max(1));
         let supported = !usage.is_empty()
@@ -659,6 +672,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
+            shading_rate: false,
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -733,6 +747,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
+            shading_rate: false,
         };
         // As `new_buffer`: a typed buffer gets its texel view (none past maxTexelBufferElements).
         let format = match desc.format {
@@ -788,6 +803,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
+            shading_rate: false,
         })
     }
 
@@ -1215,6 +1231,10 @@ impl ResourceImpl for VulkanResource {
         self.view_of.is_some() || self.buffer_view.is_some()
     }
 
+    fn is_shading_rate_image(&self) -> bool {
+        self.shading_rate
+    }
+
     fn can_be_target(&self) -> bool {
         match (self.info.texture, &self.kind) {
             (Some(t), Kind::Image { format, .. }) => !attachment_usage(&t, self.logical.format_features(*format)).is_empty(),
@@ -1280,6 +1300,7 @@ impl ResourceImpl for VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
+            shading_rate: false,
         }))
     }
 
@@ -1316,6 +1337,7 @@ impl ResourceImpl for VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
+            shading_rate: false,
         }))
     }
 

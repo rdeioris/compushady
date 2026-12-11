@@ -89,6 +89,8 @@ pub struct D3d12Resource {
     pub(crate) buffer_view: Option<(ResolvedBufferView, Arc<dyn ResourceImpl>)>,
     /// The address `ResourceImpl::map` mapped the buffer at, kept mapped until release.
     persistent: std::sync::OnceLock<usize>,
+    /// A shading rate image (`DeviceImpl::create_shading_rate_image`).
+    pub(crate) shading_rate: bool,
 }
 
 unsafe impl Send for D3d12Resource {}
@@ -328,6 +330,7 @@ impl D3d12Resource {
             view: None,
             buffer_view: None,
             persistent: std::sync::OnceLock::new(),
+            shading_rate: false,
         })
     }
 
@@ -376,6 +379,7 @@ impl D3d12Resource {
             view: None,
             buffer_view: None,
             persistent: std::sync::OnceLock::new(),
+            shading_rate: false,
         })
     }
 
@@ -445,10 +449,24 @@ impl D3d12Resource {
             view: None,
             buffer_view: None,
             persistent: std::sync::OnceLock::new(),
+            shading_rate: false,
         })
     }
 
     pub fn new_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
+        Self::new_texture_as(logical, desc, heap, false)
+    }
+
+    /// A shading rate image of `width` x `height` tiles: an R8_UINT texture with explicit
+    /// states (a shading rate image cannot be simultaneous-access) that shaders write as a UAV.
+    pub fn new_shading_rate_image(logical: Arc<Logical>, width: u32, height: u32) -> Result<Self> {
+        let mut image = Self::new_texture_as(logical, &TextureDesc::d2(width, height, crate::SHADING_RATE_IMAGE_FORMAT), None, true)?;
+        image.shading_rate = true;
+        Ok(image)
+    }
+
+    /// `new_texture`; `shading_rate`: for `new_shading_rate_image`.
+    fn new_texture_as(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, shading_rate: bool) -> Result<Self> {
         let err: fn(String) -> Error = match desc.dimension {
             TextureDimension::D1 => Error::Texture1D,
             TextureDimension::D2 => Error::Texture2D,
@@ -482,7 +500,7 @@ impl D3d12Resource {
         // Multisampled textures are targets only: no UAVs and no simultaneous access (D3D12
         // refuses both), so they keep explicit states too.
         let multisampled = desc.samples > 1;
-        let explicit_states = desc.sparse || depth || desc.format.is_planar() || multisampled;
+        let explicit_states = desc.sparse || depth || desc.format.is_planar() || multisampled || shading_rate;
         let mut flags = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_NONE };
         if caps.iter().any(|c| c.storage) && !multisampled {
             flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -554,6 +572,7 @@ impl D3d12Resource {
             view: None,
             buffer_view: None,
             persistent: std::sync::OnceLock::new(),
+            shading_rate: false,
         })
     }
 
@@ -842,6 +861,10 @@ impl ResourceImpl for D3d12Resource {
         Ok(crate::NativeResource { version: crate::NATIVE_VERSION, handles: [self.resource.as_raw() as usize as u64, 0], offset: 0, state: crate::NATIVE_STATE_COMMON })
     }
 
+    fn is_shading_rate_image(&self) -> bool {
+        self.shading_rate
+    }
+
     fn can_be_target(&self) -> bool {
         let flags = unsafe { self.resource.GetDesc() }.Flags;
         self.info.texture.is_some() && (flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)) != 0
@@ -890,6 +913,7 @@ impl ResourceImpl for D3d12Resource {
             view: Some((v.clone(), this.clone())),
             buffer_view: None,
             persistent: std::sync::OnceLock::new(),
+            shading_rate: false,
         }))
     }
 
@@ -915,6 +939,7 @@ impl ResourceImpl for D3d12Resource {
             view: None,
             buffer_view: Some((*v, this.clone())),
             persistent: std::sync::OnceLock::new(),
+            shading_rate: false,
         }))
     }
 
