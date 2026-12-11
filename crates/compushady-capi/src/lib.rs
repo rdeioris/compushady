@@ -505,6 +505,9 @@ pub struct CompushadyDeviceInfo {
     pub is_hardware: u32,
     pub is_discrete: u32,
     pub shader_binary_type: u32,
+    /// 1 when `luid` holds the adapter's LUID (`DeviceInfo::luid`), 0 when it has none.
+    pub has_luid: u32,
+    pub luid: [u8; 8],
 }
 
 /// Enumerate the devices of `backend` ("vulkan", "d3d12", "metal", "wgpu").
@@ -563,6 +566,8 @@ pub unsafe extern "C" fn compushady_device_info(device: *const CompushadyDevice,
         info.is_hardware = i.is_hardware as u32;
         info.is_discrete = i.is_discrete as u32;
         info.shader_binary_type = d.0.shader_binary_type() as u32;
+        info.has_luid = i.luid.is_some() as u32;
+        info.luid = i.luid.unwrap_or_default();
         Ok(())
     })
 }

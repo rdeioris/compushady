@@ -1145,6 +1145,20 @@ unsafe fn shading_rate_support(instance: &Instance, physical: vk::PhysicalDevice
     }
 }
 
+/// `VkPhysicalDeviceIDProperties::deviceLUID` where the driver says it is valid (Vulkan 1.1).
+///
+/// # Safety
+/// `physical` is a device of `i`, whose version is `api`.
+pub(crate) unsafe fn device_luid(i: &ash::Instance, physical: vk::PhysicalDevice, api: u32) -> Option<[u8; 8]> {
+    if vk::api_version_major(api) == 1 && vk::api_version_minor(api) < 1 {
+        return None;
+    }
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    unsafe { i.get_physical_device_properties2(physical, &mut p2) };
+    (id.device_luid_valid != 0).then_some(id.device_luid)
+}
+
 pub struct VulkanDevice {
     instance: Arc<Instance>,
     physical: vk::PhysicalDevice,
@@ -1205,6 +1219,7 @@ impl VulkanDevice {
             device_id: props.device_id,
             is_hardware: props.device_type != vk::PhysicalDeviceType::CPU,
             is_discrete,
+            luid: unsafe { device_luid(i, physical, props.api_version) },
         };
         Self { instance, physical, info, logical: OnceLock::new(), no_dynamic_rendering: false, breadcrumbs, video, pipeline_cache: false, plan, adopted: false }
     }

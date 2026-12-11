@@ -80,6 +80,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
+| Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
 | [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, HIP, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
@@ -242,6 +243,11 @@ A compushady.Device object has the following fields:
 * `device_id`: an integer representing the device id code
 * `is_hardware`: True if it is a hardware device (not an emulated one)
 * `is_discrete`: True if it is a discrete adapter (a dedicated GPU)
+* `luid`: the adapter's LUID as 8 bytes (the `LUID` struct's bytes, as DXGI's `AdapterLuid` and
+  Vulkan's `deviceLUID` give it), or None. The same GPU has the same LUID in D3D11, D3D12 and
+  Vulkan, so it finds the device on the GPU another API (an OpenXR runtime, a D3D11 swapchain)
+  uses. D3D12 always; Vulkan where the driver reports one (Windows drivers do, Linux ones rarely);
+  Metal: the device's `registryID` (MoltenVK's LUID); wgpu: its D3D12 or Vulkan adapter's
 * `mesh_shader_limits`: the mesh pipeline limits, or None when the device has no mesh shaders
 * `shading_rate_limits`: what [variable rate shading](#variable-rate-shading) can do, or None without it
 * `has_shared_memory`: True if buffers and textures can be created `shared` (see [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices))

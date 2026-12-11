@@ -90,6 +90,8 @@ class _DeviceInfo(ctypes.Structure):
         ("is_hardware", ctypes.c_uint32),
         ("is_discrete", ctypes.c_uint32),
         ("shader_binary_type", ctypes.c_uint32),
+        ("has_luid", ctypes.c_uint32),
+        ("luid", ctypes.c_uint8 * 8),
     ]
 
 
@@ -1283,6 +1285,8 @@ class Device(_Handle):
         self.is_hardware = bool(info.is_hardware)
         self.is_discrete = bool(info.is_discrete)
         self.shader_binary_type = info.shader_binary_type
+        # The adapter LUID (8 bytes, as DXGI and Vulkan give it), or None.
+        self.luid = bytes(bytearray(info.luid)) if info.has_luid else None
         self.backend = _lib.compushady_device_backend(self).decode("utf8")
 
     def __repr__(self):

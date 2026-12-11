@@ -59,6 +59,22 @@ def trace(device, tlas):
     return struct.unpack("<4f", readback.readback(16))
 
 
+class DeviceLuidTests(unittest.TestCase):
+
+    def test_luid(self):
+        devices = compushady.get_discovered_devices()
+        for device in devices:
+            self.assertTrue(device.luid is None or (isinstance(device.luid, bytes) and len(device.luid) == 8))
+        if compushady.get_backend().name == "d3d12":
+            luids = [d.luid for d in devices]
+            self.assertNotIn(None, luids)
+            self.assertEqual(len(set(luids)), len(luids))
+        # Adopting a device keeps the adapter: same LUID.
+        device = compushady.get_current_device()
+        if unsupported_reason() is None:
+            self.assertEqual(Device.adopt(device.export_native()).luid, device.luid)
+
+
 class NativeAdoptTests(unittest.TestCase):
 
     def setUp(self):

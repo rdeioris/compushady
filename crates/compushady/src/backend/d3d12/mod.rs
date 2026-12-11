@@ -187,7 +187,16 @@ fn adapter_info(adapter: &IDXGIAdapter1) -> Option<DeviceInfo> {
         device_id: desc.DeviceId,
         is_hardware,
         is_discrete: is_hardware && desc.DedicatedVideoMemory > 0,
+        luid: Some(luid_bytes(desc.AdapterLuid)),
     })
+}
+
+/// The bytes of a `LUID`, as `DeviceInfo::luid` (and Vulkan's `deviceLUID`) hold them.
+pub(crate) fn luid_bytes(luid: windows::Win32::Foundation::LUID) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    b[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    b
 }
 
 pub fn discover(options: BackendOptions) -> Result<Vec<Arc<dyn DeviceImpl>>> {

@@ -79,6 +79,15 @@ pub struct DeviceInfo {
     pub device_id: u32,
     pub is_hardware: bool,
     pub is_discrete: bool,
+    /// The adapter's LUID (locally unique identifier) as D3D12, DXGI, D3D11 and Vulkan
+    /// (`VkPhysicalDeviceIDProperties::deviceLUID`) report it: the same GPU has the same LUID
+    /// in every API, so it picks the device on the GPU of another API's device (an OpenXR
+    /// runtime's, a D3D11 swapchain's). The bytes of the Windows `LUID` struct (`LowPart` then
+    /// `HighPart`, little endian). D3D12: `DXGI_ADAPTER_DESC1::AdapterLuid`; Vulkan: `deviceLUID`
+    /// where `deviceLUIDValid` (Windows drivers; Linux drivers rarely have one); Metal: the
+    /// device's `registryID`, little endian (what MoltenVK reports as the LUID); wgpu: that of
+    /// its D3D12 or Vulkan adapter. `None` where there is none.
+    pub luid: Option<[u8; 8]>,
 }
 
 /// Optional features a device may expose.

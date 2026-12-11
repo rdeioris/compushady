@@ -743,6 +743,8 @@ impl MetalDevice {
             is_hardware: true,
             // Apple silicon is integrated but compushady always preferred it: report what Metal says.
             is_discrete: !unified && !low_power || removable,
+            // MoltenVK reports the registry ID as the Vulkan device's LUID.
+            luid: Some(device.registryID().to_le_bytes()),
         };
         let queues = match queues {
             Some(q) => q.map(|q| Queue::with_queue(&device, q)),

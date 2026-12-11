@@ -462,6 +462,7 @@ impl WgpuDevice {
             device_id: a.device,
             is_hardware: a.device_type != wgpu::DeviceType::Cpu,
             is_discrete,
+            luid: adapter_luid(&adapter),
             ..Default::default()
         };
         Self { adapter, info, gpu: OnceLock::new(), _driver_release: crate::backend::DriverRelease }
@@ -484,6 +485,27 @@ impl WgpuDevice {
             .clone()
             .map_err(Error::Backend)
     }
+}
+
+/// The LUID of the D3D12 or Vulkan adapter under `adapter` (`DeviceInfo::luid`); `None` on the
+/// other backends.
+#[allow(unused_variables, unreachable_code)]
+fn adapter_luid(adapter: &wgpu::Adapter) -> Option<[u8; 8]> {
+    #[cfg(all(windows, feature = "d3d12"))]
+    // SAFETY: only the adapter's description is read.
+    if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() } {
+        let desc = unsafe { a.raw_adapter().GetDesc1() }.ok()?;
+        return Some(crate::backend::d3d12::luid_bytes(desc.AdapterLuid));
+    }
+    #[cfg(all(feature = "vulkan", any(windows, target_os = "linux", target_os = "android")))]
+    // SAFETY: only the physical device's properties are read.
+    if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
+        let i = a.shared_instance().raw_instance();
+        let physical = a.raw_physical_device();
+        let api = unsafe { i.get_physical_device_properties(physical) }.api_version;
+        return unsafe { crate::backend::vulkan::device_luid(i, physical, api) };
+    }
+    None
 }
 
 pub fn wgpu_format(f: Format) -> Option<wgpu::TextureFormat> {

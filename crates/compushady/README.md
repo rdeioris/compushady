@@ -72,6 +72,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan; not in browsers) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
+| Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
 `Device::capabilities()` lets you check before you start.
