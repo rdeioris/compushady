@@ -113,6 +113,11 @@ harness = false
 required-features = ["utils-window"]
 
 [[test]]
+name = "window_utils"
+harness = false
+required-features = ["utils-window"]
+
+[[test]]
 name = "utils_image"
 required-features = ["utils-image"]
 

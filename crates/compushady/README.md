@@ -1970,6 +1970,13 @@ with mouselook and cursor locking, is `examples/utils_windows.rs`
 Python twin `examples/utils_fractals.py` uses `App.run`, which Python and the C API
 (`compushady_utils_app_run`) have too.
 
+`App::waker()` gives a `Waker` (cloneable, `Send + Sync`) that another thread wakes the loop
+with: `wake()` makes a blocked `wait(None)` return, and `run` run a frame, with an
+`EventKind::WAKE` event (window 0; one per frame however many wakes came). A loop that only
+reacts to events and to other threads can then block instead of polling on a timeout.
+`wake()` returns false once the App is gone. Python: `app.waker().wake()`; C:
+`compushady_utils_app_waker`, `compushady_utils_waker_wake` (any thread), `compushady_utils_waker_free`.
+
 ### Image files
 
 PNG, JPEG, TIFF, OpenEXR and Radiance HDR are read and written (the codecs are pure Rust). When

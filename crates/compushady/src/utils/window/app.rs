@@ -4,11 +4,12 @@ use super::event::{Event, EventKind, TouchPhase, WindowId};
 use super::input::Input;
 use super::keys::{self, Key};
 use crate::{ColorSpace, Device, Error, Format, PresentMode, Result, Swapchain, SwapchainDesc, Texture};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
 use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
@@ -377,6 +378,32 @@ impl ApplicationHandler for State {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.create_pending(el);
     }
+
+    fn user_event(&mut self, _el: &ActiveEventLoop, _event: ()) {
+        // A `Waker`: one WAKE per frame, however many wakes came.
+        if !self.events.iter().any(|e| e.kind == EventKind::WAKE) {
+            self.emit(Event::new(EventKind::WAKE, WindowId(0)));
+        }
+    }
+}
+
+/// Wakes an [`App`]'s loop from any thread ([`App::waker`]): a blocked [`App::wait`] returns,
+/// [`App::run`] runs a frame, and either reports a [`EventKind::WAKE`] event (window 0).
+/// Cloneable, `Send` and `Sync`.
+#[derive(Clone)]
+pub struct Waker(Arc<Mutex<EventLoopProxy<()>>>);
+
+impl Waker {
+    /// Wake the loop. False once the App is gone (its event loop closed).
+    pub fn wake(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).send_event(()).is_ok()
+    }
+}
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waker")
+    }
 }
 
 /// The event loop and every window. One per process (a winit rule); `!Send`.
@@ -384,6 +411,7 @@ pub struct App {
     // Declared first: windows and swapchains drop before the event loop and display.
     pub(super) state: State,
     event_loop: Option<EventLoop<()>>,
+    waker: Waker,
 }
 
 impl App {
@@ -413,7 +441,8 @@ impl App {
             winit::error::EventLoopError::RecreationAttempt => Error::Unsupported("only one App per process (winit allows one event loop)".into()),
             e => Error::Backend(format!("event loop: {e}")),
         })?;
-        Ok(App { state: State::new(), event_loop: Some(event_loop) })
+        let waker = Waker(Arc::new(Mutex::new(event_loop.create_proxy())));
+        Ok(App { state: State::new(), event_loop: Some(event_loop), waker })
     }
 
     /// Android: the `AndroidApp` the android-activity entry point receives.
@@ -528,6 +557,12 @@ impl App {
         self.step(timeout, true)
     }
 
+    /// A handle another thread can wake this loop with (instead of `wait` polling on a
+    /// timeout): [`Waker::wake`] makes a blocked `wait` return and reports [`EventKind::WAKE`].
+    pub fn waker(&self) -> Waker {
+        self.waker.clone()
+    }
+
     /// Every event of the current frame, every window, in arrival order.
     pub fn events(&self) -> &[Event] {
         &self.state.events
@@ -634,6 +669,9 @@ impl ApplicationHandler for Runner {
     fn device_event(&mut self, el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         self.app.state.device_event(el, id, event);
     }
+    fn user_event(&mut self, el: &ActiveEventLoop, event: ()) {
+        self.app.state.user_event(el, event);
+    }
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         // `run_app` consumes the loop, which then drops before the runner: release the windows
         // and their swapchains while it is still alive.
@@ -658,6 +696,12 @@ mod tests {
 
     fn ev(code: u32) -> Event {
         Event::new(EventKind::KEY, WindowId(0)).code(code, 0)
+    }
+
+    #[test]
+    fn wakers_cross_threads() {
+        fn send_sync<T: Send + Sync + Clone>() {}
+        send_sync::<Waker>();
     }
 
     #[test]

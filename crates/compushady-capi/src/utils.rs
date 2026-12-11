@@ -339,7 +339,7 @@ pub unsafe extern "C" fn compushady_utils_mp4_destroy(writer_: *mut CompushadyMp
 #[cfg(not(target_os = "android"))]
 mod window_api {
     use super::*;
-    use cs::utils::window::{App, CursorGrab, Event, InputState, Touch, Window, WindowDesc, WindowId};
+    use cs::utils::window::{App, CursorGrab, Event, InputState, Touch, Waker, Window, WindowDesc, WindowId};
     use std::ffi::CString;
     use std::sync::OnceLock;
     use std::time::Duration;
@@ -516,6 +516,41 @@ mod window_api {
                 put(count, e.len())
             }
         })
+    }
+
+    /// A handle that wakes the app's loop from any thread (`App::waker`): free it with
+    /// `compushady_utils_waker_free`. Unlike the other calls, the waker's own calls may be made
+    /// on any thread, also after the app is destroyed.
+    pub struct CompushadyWaker(Waker);
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_app_waker(app: *mut CompushadyApp, waker: *mut *mut CompushadyWaker) -> i32 {
+        guard(|| {
+            if waker.is_null() {
+                return Err(value_error("unexpected NULL output pointer".into()));
+            }
+            let a = unsafe { obj_mut(app)? }.app()?;
+            unsafe { out(waker, CompushadyWaker(a.waker())) }
+        })
+    }
+
+    /// Wake the loop: a blocked `compushady_utils_app_wait` returns, `compushady_utils_app_run`
+    /// runs a frame, with a WAKE event (15). `*delivered` (may be NULL) is 0 once the app is gone.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_waker_wake(waker: *const CompushadyWaker, delivered: *mut u32) -> i32 {
+        guard(|| {
+            let w = unsafe { obj(waker)? };
+            let ok = w.0.wake();
+            if let Some(d) = unsafe { delivered.as_mut() } {
+                *d = ok as u32;
+            }
+            Ok(())
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_waker_free(waker: *mut CompushadyWaker) {
+        unsafe { free(waker) }
     }
 
     #[unsafe(no_mangle)]

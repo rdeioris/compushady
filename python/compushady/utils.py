@@ -385,6 +385,8 @@ class EventKind(object):
     SUSPENDED = 12
     RESUMED = 13
     MOUSE_LEFT = 14
+    # App level (window 0): a Waker woke the loop.
+    WAKE = 15
 
 
 class TouchPhase(object):
@@ -597,6 +599,24 @@ class Window(object):
         self._call("present", texture.handle, x, y)
 
 
+class _WakerHandle(_Handle):
+    _free = _lib.compushady_utils_waker_free if HAS_UTILS_WINDOW and hasattr(_lib, "compushady_utils_waker_free") else None
+
+
+class Waker(object):
+    """Wakes an App's loop from any thread (``App.waker()``): a blocked ``wait`` returns and
+    ``EventKind.WAKE`` is among the events."""
+
+    def __init__(self, handle):
+        self._handle = handle
+
+    def wake(self):
+        """Wake the loop; False once the App is gone."""
+        delivered = _u32()
+        _check(_lib.compushady_utils_waker_wake(self._handle, ctypes.byref(delivered)))
+        return bool(delivered.value)
+
+
 class _AppHandle(_Handle):
     _free = _lib.compushady_utils_app_destroy if HAS_UTILS_WINDOW else None
 
@@ -649,6 +669,13 @@ class App(object):
 
     def exit(self):
         _check(_lib.compushady_utils_app_exit(self._handle))
+
+    def waker(self):
+        """A Waker another thread can wake this loop with (instead of polling ``wait`` on a
+        timeout). Its ``wake`` may be called from any thread."""
+        if not hasattr(_lib, "compushady_utils_app_waker"):
+            raise NotImplementedError("this compushady native library has no App.waker: rebuild it")
+        return Waker(_WakerHandle(_create(_lib.compushady_utils_app_waker, self._handle)))
 
     def run(self, frame):
         """Let the app drive: ``frame(app)`` is called once per frame, where a ``poll`` loop

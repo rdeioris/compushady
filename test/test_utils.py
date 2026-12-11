@@ -508,5 +508,43 @@ except Exception as e:
         self.assertIn("again ValueError the app has already run", out)
 
 
+    _WAKER_SCRIPT = """
+import threading, time
+from compushady.utils import App, EventKind
+try:
+    app = App()
+except Exception as e:
+    print("no app", e)
+    raise SystemExit(0)
+while app.wait(0.05) and app.events:
+    pass
+waker = app.waker()
+t = threading.Thread(target=lambda: (time.sleep(0.2), waker.wake()))
+start = time.time()
+t.start()
+woke = False
+while time.time() - start < 10 and not woke:
+    app.wait()
+    woke = any(e.kind == EventKind.WAKE for e in app.events)
+t.join()
+print("woke", woke, round(time.time() - start, 2))
+del app
+import gc
+gc.collect()
+print("after", waker.wake())
+"""
+
+    def test_waker(self):
+        # One App per process, no window: run in a fresh interpreter.
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._WAKER_SCRIPT], universal_newlines=True)
+        if out.startswith("no app"):
+            self.skipTest(out.strip())
+        self.assertIn("woke True", out)
+        self.assertIn("after False", out)
+
+
 if __name__ == "__main__":
     unittest.main()

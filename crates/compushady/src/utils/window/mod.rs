@@ -5,7 +5,7 @@ mod event;
 mod input;
 mod keys;
 
-pub use app::{App, CursorGrab, Window, WindowDesc};
+pub use app::{App, CursorGrab, Waker, Window, WindowDesc};
 pub use event::{Event, EventKind, Touch, TouchPhase, WindowId};
 pub use input::{Input, InputState};
 pub use keys::{Key, MouseButton};

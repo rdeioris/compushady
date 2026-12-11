@@ -38,6 +38,9 @@ impl EventKind {
     pub const RESUMED: EventKind = EventKind(13);
     /// The cursor left the window.
     pub const MOUSE_LEFT: EventKind = EventKind(14);
+    /// App level (window 0): a [`Waker`](super::Waker) woke the loop (one per frame however
+    /// many wakes came).
+    pub const WAKE: EventKind = EventKind(15);
 }
 
 /// The stage of a touch (the `extra` of a TOUCH event, `Touch::phase`).

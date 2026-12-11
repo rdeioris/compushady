@@ -134,6 +134,10 @@ if HAS_UTILS_WINDOW:
     _sig("compushady_utils_app_wait", [_vp, ctypes.c_int64, ctypes.POINTER(_u32)])
     _sig("compushady_utils_app_events", [_vp, ctypes.POINTER(ctypes.POINTER(_Event)), ctypes.POINTER(_usize)])
     _sig("compushady_utils_app_exit", [_vp])
+    if hasattr(_lib, "compushady_utils_app_waker"):  # libraries built before the waker lack it
+        _sig("compushady_utils_app_waker", [_vp, _out])
+        _sig("compushady_utils_waker_wake", [_vp, ctypes.POINTER(_u32)])
+        _sig("compushady_utils_waker_free", [_vp], None)
     # The frame callback of compushady_utils_app_run: (app, user_data) -> 0 to continue.
     FRAME_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int32, _vp, _vp)
     if hasattr(_lib, "compushady_utils_app_run"):  # libraries built before run lack it
