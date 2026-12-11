@@ -613,11 +613,11 @@ impl SwapchainImpl for VulkanSwapchain {
             let signal_values = [0];
             let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
             let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&rendered).push_next(&mut values)];
-            let _q = self.logical.queue_lock.hold();
-            unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) }.map_err(lost_or("unable to submit to Queue"))?;
             let swapchains = [state.swapchain];
             let indices = [index];
             let present = vk::PresentInfoKHR::default().wait_semaphores(&rendered).swapchains(&swapchains).image_indices(&indices);
+            let _q = self.logical.queue_lock.hold();
+            unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) }.map_err(lost_or("unable to submit to Queue"))?;
             unsafe { self.loader.queue_present(main.queue, &present) }
         };
         match presented {
