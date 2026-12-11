@@ -830,6 +830,28 @@ mod tests {
     }
 
     #[test]
+    fn adopting_one_device_twice_gives_the_same_device() {
+        let (d, _) = fake(None);
+        let n = d.export_native().unwrap();
+        let a = unsafe { Device::adopt_native(&n) }.unwrap();
+        let b = unsafe { Device::adopt_native(&n) }.unwrap();
+        assert!(a.same(&b), "one native device, one Device");
+        assert!(!a.same(&d), "the exporter stays a device of its own");
+        // Objects of either adoption mix in one command list.
+        let src = a.create_buffer(desc(256)).unwrap();
+        let dst = b.create_buffer(desc(256)).unwrap();
+        let mut list = b.create_command_list().unwrap();
+        list.copy(&src, &dst, &CopyRegion { size: 256, ..Default::default() }).unwrap();
+        Device::finish(b.submit(list).unwrap()).unwrap();
+        // Once every handle is gone, the next adoption is a new Device (nothing kept alive).
+        let weak = Arc::downgrade(&a.state);
+        drop((a, b, src, dst));
+        assert!(weak.upgrade().is_none(), "the table does not keep an adopted device alive");
+        let c = unsafe { Device::adopt_native(&n) }.unwrap();
+        assert!(c.same(&unsafe { Device::adopt_native(&n) }.unwrap()));
+    }
+
+    #[test]
     fn adopt_resource_checks() {
         let (d, _) = fake(None);
         let mut n = NativeResource { version: NATIVE_VERSION, handles: [1, 0], offset: 0, state: 5 };

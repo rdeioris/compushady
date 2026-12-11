@@ -113,6 +113,39 @@ pub struct Device {
     pub(crate) spare_commands: Arc<Mutex<Vec<Vec<render_pass::PassCommand>>>>,
 }
 
+/// A [`Device`] that does not keep it alive.
+struct WeakDevice {
+    inner: std::sync::Weak<dyn DeviceImpl>,
+    state: std::sync::Weak<Mutex<DeviceState>>,
+    waits: std::sync::Weak<fence::QueueWaits>,
+    caps: std::sync::Weak<Mutex<std::collections::HashMap<Format, FormatCaps>>>,
+    limits: std::sync::Weak<std::sync::OnceLock<Limits>>,
+    lost: std::sync::Weak<lost::Lost>,
+    queues: std::sync::Weak<queue::Queues>,
+    spare_commands: std::sync::Weak<Mutex<Vec<Vec<render_pass::PassCommand>>>>,
+}
+
+impl WeakDevice {
+    /// The device, while any handle of it is alive.
+    fn upgrade(&self) -> Option<Device> {
+        Some(Device {
+            inner: self.inner.upgrade()?,
+            state: self.state.upgrade()?,
+            waits: self.waits.upgrade()?,
+            caps: self.caps.upgrade()?,
+            limits: self.limits.upgrade()?,
+            lost: self.lost.upgrade()?,
+            queues: self.queues.upgrade()?,
+            spare_commands: self.spare_commands.upgrade()?,
+        })
+    }
+}
+
+/// The devices [`Device::adopt_native`] made, by native device: (backend, handles, features,
+/// queue lock).
+#[allow(clippy::type_complexity)]
+static ADOPTED: Mutex<Vec<((u32, [u64; 8], u64, usize), WeakDevice)>> = Mutex::new(Vec::new());
+
 /// `COMPUSHADY_BREADCRUMBS=1` turns breadcrumbs on whatever the options say.
 pub(crate) fn breadcrumbs_from_env() -> bool {
     std::env::var("COMPUSHADY_BREADCRUMBS").is_ok_and(|v| v == "1")
@@ -197,6 +230,20 @@ impl Device {
         options.video |= std::env::var("COMPUSHADY_VIDEO").is_ok_and(|v| v == "1");
         options.pipeline_cache |= std::env::var("COMPUSHADY_PIPELINE_CACHE").is_ok_and(|v| v == "1");
         Ok(backend::discover(kind, options)?.into_iter().map(|d| Device::wrap(d, options.breadcrumbs)).collect())
+    }
+
+    /// This device without keeping it alive ([`WeakDevice::upgrade`] gives it back).
+    fn downgrade(&self) -> WeakDevice {
+        WeakDevice {
+            inner: Arc::downgrade(&self.inner),
+            state: Arc::downgrade(&self.state),
+            waits: Arc::downgrade(&self.waits),
+            caps: Arc::downgrade(&self.caps),
+            limits: Arc::downgrade(&self.limits),
+            lost: Arc::downgrade(&self.lost),
+            queues: Arc::downgrade(&self.queues),
+            spare_commands: Arc::downgrade(&self.spare_commands),
+        }
     }
 
     fn wrap(inner: Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Device {
@@ -593,7 +640,18 @@ impl Device {
         if native.version != NATIVE_VERSION {
             return Err(Error::Unsupported(format!("native device version {} (this copy has version {NATIVE_VERSION})", native.version)));
         }
-        Ok(Device::wrap(unsafe { crate::backend::adopt(native)? }, false))
+        // One Device per native device: adopting a device that is already adopted, and still
+        // alive, gives the same Device (the same tracker, queues and lost state), so its
+        // objects mix in one command list whichever adoption made them.
+        let key = (native.backend, native.handles, native.features, native.queue_lock.ctx as usize);
+        let mut adopted = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
+        adopted.retain(|(_, d)| d.upgrade().is_some());
+        if let Some(device) = adopted.iter().find(|(k, _)| *k == key).and_then(|(_, d)| d.upgrade()) {
+            return Ok(device);
+        }
+        let device = Device::wrap(unsafe { crate::backend::adopt(native)? }, false);
+        adopted.push((key, device.downgrade()));
+        Ok(device)
     }
 
     /// A buffer exported by the other copy sharing this device (spec §3.2), resting in COMMON.
