@@ -163,7 +163,7 @@ impl RecordedImpl for VulkanRecorded {
         let logical = &self.logical;
         // As `VulkanCommandList::submit`: the list's trailing host barrier does not order later
         // device work, so hazards and widenings need the prefix too.
-        let needs_prefix = full || fixups.iter().any(|b| b.hazard() || b.widens());
+        let needs_prefix = full || fixups.iter().any(emits);
         let mut prefix_result = Ok(0);
         let mut prefix = |d: &ash::Device, cmd: vk::CommandBuffer| {
             if full {
@@ -348,11 +348,23 @@ fn vk_barrier(logical: &Logical, queue: QueueIndex, b: &BarrierImpl<'_>) -> (vk:
     };
     // A widening of the same access already reaches `before.stages`: only the new stages.
     let after = if !b.hazard() && b.before.access == b.after.access { State { stages: b.after.stages.minus(b.before.stages), ..b.after } } else { b.after };
-    let (dst_stage, dst_access) = masked(supported, vk_stage_access(logical, after));
+    let (mut dst_stage, mut dst_access) = masked(supported, vk_stage_access(logical, after));
     let image = match b.resource.as_any().downcast_ref::<VulkanResource>() {
         Some(r) => r.image(),
         None => None,
     };
+    let (old_layout, new_layout) = layouts(b);
+    let (mut src_stage, mut src_access) = (src_stage, src_access);
+    if old_layout != new_layout {
+        // A transition is a write, after whatever used the image before and before whatever
+        // uses it next: the state of a new resource names neither.
+        if b.before.access == Access::Common {
+            (src_stage, src_access) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::empty());
+        }
+        if b.after.access == Access::Common {
+            (dst_stage, dst_access) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        }
+    }
     let barrier = match image {
         Some((image, format)) => {
             let info = b.resource.info();
@@ -376,8 +388,8 @@ fn vk_barrier(logical: &Logical, queue: QueueIndex, b: &BarrierImpl<'_>) -> (vk:
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(src_access)
                     .dst_access_mask(dst_access)
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
@@ -389,17 +401,37 @@ fn vk_barrier(logical: &Logical, queue: QueueIndex, b: &BarrierImpl<'_>) -> (vk:
     (src_stage, dst_stage, barrier)
 }
 
+/// The layouts of the image of `b` before and after it: GENERAL both, except a target someone
+/// else owns (`VulkanResource::layout_in`), which changes layout as it becomes a target or
+/// stops being one.
+fn layouts(b: &BarrierImpl<'_>) -> (vk::ImageLayout, vk::ImageLayout) {
+    match b.resource.as_any().downcast_ref::<VulkanResource>() {
+        Some(r) => (r.layout_in(b.before.access), r.layout_in(b.after.access)),
+        None => (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL),
+    }
+}
+
+/// Whether `b` records anything: a hazard, a widening or a layout transition (state changes
+/// alone need nothing).
+fn emits(b: &BarrierImpl<'_>) -> bool {
+    if b.hazard() || b.widens() {
+        return true;
+    }
+    let (old, new) = layouts(b);
+    old != new
+}
+
 fn range_eq(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> bool {
     a.aspect_mask == b.aspect_mask && a.base_mip_level == b.base_mip_level && a.level_count == b.level_count && a.base_array_layer == b.base_array_layer && a.layer_count == b.layer_count
 }
 
 /// Record the hazards and widenings among `barriers`, one `vkCmdPipelineBarrier` per stage
-/// pair (images stay in GENERAL; state changes alone need nothing). Returns how many barriers
-/// were emitted.
+/// pair (images stay in GENERAL, but the targets someone else owns; state changes alone need
+/// nothing). Returns how many barriers were emitted.
 /// On physical queue `queue`, whose family's stages they are masked to.
 fn record_barriers(logical: &Logical, queue: QueueIndex, cmd: vk::CommandBuffer, barriers: &[BarrierImpl<'_>]) -> Result<usize> {
     let d = &logical.device;
-    let relevant = barriers.iter().filter(|b| b.hazard() || b.widens());
+    let relevant = barriers.iter().filter(|b| emits(b));
     // The common case, one barrier (an operation after another on the same resource): no
     // grouping.
     if let (Some(b), None) = (relevant.clone().next(), relevant.clone().nth(1)) {
@@ -458,15 +490,17 @@ fn record_barriers(logical: &Logical, queue: QueueIndex, cmd: vk::CommandBuffer,
 fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
     let mut color = Vec::with_capacity(pass.color.len());
     for c in pass.color {
-        let (view, format) = resource(&**c.view)?.attachment_view()?;
+        let r = resource(&**c.view)?;
+        let (view, format) = r.attachment_view()?;
         let (load, clear) = render_pass::color_load(c.load, format);
-        color.push((view, format, load, render_pass::store_op(c.store), clear));
+        color.push((view, format, load, render_pass::store_op(c.store), clear, r.target_layout()));
     }
     let (depth, stencil) = match &pass.depth {
         Some(t) => {
-            let (view, format) = resource(&**t.view)?.attachment_view()?;
+            let r = resource(&**t.view)?;
+            let (view, format) = r.attachment_view()?;
             let (load, stencil, clear) = render_pass::depth_load(t.load, t.stencil, format);
-            (Some((view, format, load, render_pass::store_op(t.store), clear)), stencil)
+            (Some((view, format, load, render_pass::store_op(t.store), clear, r.target_layout())), stencil)
         }
         None => (None, None),
     };
@@ -477,7 +511,7 @@ fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTarg
 
 impl CommandListImpl for VulkanCommandList {
     fn barriers(&mut self, barriers: &[BarrierImpl<'_>]) -> Result<()> {
-        if barriers.iter().any(|b| b.hazard() || b.widens()) {
+        if barriers.iter().any(emits) {
             self.flush_builds()?;
         }
         let cmd = self.cmd()?;
@@ -681,7 +715,7 @@ impl CommandListImpl for VulkanCommandList {
         let list = self.list.take().ok_or_else(|| Error::Backend("command list already submitted".into()))?;
         let logical = self.logical.clone();
         let queue = self.queue;
-        let needs_prefix = full || fixups.iter().any(|b| b.hazard() || b.widens());
+        let needs_prefix = full || fixups.iter().any(emits);
         let mut prefix_result = Ok(0);
         let mut prefix = |d: &ash::Device, cmd: vk::CommandBuffer| {
             if full {
@@ -867,8 +901,17 @@ impl CommandListImpl for VulkanCommandList {
     }
 
     #[allow(private_interfaces)]
-    fn settle(&mut self, _resource: &dyn ResourceImpl, _sub: Sub, _from: State, _holder: crate::backend::QueueIndex) -> Result<()> {
+    fn settle(&mut self, resource: &dyn ResourceImpl, sub: Sub, from: State, holder: crate::backend::QueueIndex) -> Result<()> {
         // Nothing to return to (Vulkan states do not persist), but the builds come first.
-        self.flush_builds()
+        self.flush_builds()?;
+        // But a target someone else owns, left as a target: to GENERAL, where the state of a
+        // new resource has it (the present path reads it there).
+        let b = BarrierImpl { resource, sub, before: from, after: State::COMMON, holder };
+        let (old, new) = layouts(&b);
+        if old != new {
+            let cmd = self.cmd()?;
+            self.barriers_emitted += record_barriers(&self.logical, self.queue, cmd, &[b])?;
+        }
+        Ok(())
     }
 }

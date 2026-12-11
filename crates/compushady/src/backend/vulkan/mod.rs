@@ -240,7 +240,7 @@ unsafe fn create_instance(debug: bool) -> std::result::Result<Instance, String> 
 pub(crate) unsafe fn adopt(native: &crate::NativeDevice) -> Result<Arc<dyn DeviceImpl>> {
     use vk::Handle;
     unsafe {
-        let lock = QueueLock::foreign(native.queue_lock)?;
+        let lock = QueueLock::adopted(native.queue_lock)?;
         if native.handles[..4].contains(&0) || native.handles[4] == u64::MAX {
             return Err(Error::Value("the native Vulkan device has null handles or no main queue".into()));
         }
@@ -3586,5 +3586,14 @@ mod queue_lock_tests {
         assert_eq!(super::Chosen::from_bits(c.bits()), super::Chosen { extensions: Vec::new(), ..c.clone() });
         let all = (1u64 << 26) - 1;
         assert_eq!(super::Chosen::from_bits(all).bits(), all);
+    }
+
+    /// The bits someone else's device declares are a public contract: they never move.
+    #[test]
+    fn public_feature_bits_are_the_chosen_ones() {
+        let only = |bits: u64| super::Chosen::from_bits(bits);
+        assert_eq!(only(crate::NATIVE_VULKAN_TIMELINE_SEMAPHORE), super::Chosen { timeline: true, ..Default::default() });
+        assert_eq!(only(crate::NATIVE_VULKAN_DYNAMIC_RENDERING), super::Chosen { dynamic_rendering: true, ..Default::default() });
+        assert_eq!(only(crate::NATIVE_VULKAN_MULTIVIEW), super::Chosen { multiview: true, ..Default::default() });
     }
 }

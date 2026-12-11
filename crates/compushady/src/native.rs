@@ -18,15 +18,31 @@ pub const NATIVE_BACKEND_METAL: u32 = 3;
 /// [`crate::Resource::export_native`] gives, and the only one for buffers.
 pub const NATIVE_STATE_COMMON: u32 = 0;
 /// A texture someone else owns and expects back as a colour render target after every
-/// submission (D3D12 RENDER_TARGET), which is also the state it is adopted in: an image of an
-/// OpenXR swapchain between acquire and release. D3D12 and Metal; main queue lists only.
+/// submission (D3D12 RENDER_TARGET, Vulkan COLOR_ATTACHMENT_OPTIMAL), which is also the state
+/// it is adopted in: an image of an OpenXR swapchain between acquire and release. Main queue
+/// lists only.
 pub const NATIVE_STATE_RENDER_TARGET: u32 = 1;
-/// As [`NATIVE_STATE_RENDER_TARGET`], for a depth texture (D3D12 DEPTH_WRITE).
+/// As [`NATIVE_STATE_RENDER_TARGET`], for a depth texture (D3D12 DEPTH_WRITE, Vulkan
+/// DEPTH_STENCIL_ATTACHMENT_OPTIMAL: there `D32_FLOAT` only).
 pub const NATIVE_STATE_DEPTH_WRITE: u32 = 2;
+
+/// [`NativeDevice::features`] of a Vulkan device someone else created (an OpenXR runtime, or the
+/// application for it): the device has timeline semaphores (the `timelineSemaphore` feature of
+/// Vulkan 1.2). Without it every submission is waited for when it is made.
+pub const NATIVE_VULKAN_TIMELINE_SEMAPHORE: u64 = 1 << 1;
+/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: a device of Vulkan 1.2 or later with
+/// `VK_KHR_dynamic_rendering` and its `dynamicRendering` feature. Without it render passes use
+/// render pass and framebuffer objects, and there is no multiview.
+pub const NATIVE_VULKAN_DYNAMIC_RENDERING: u64 = 1 << 7;
+/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: the `multiview` feature (Vulkan 1.1), which counts
+/// only with [`NATIVE_VULKAN_DYNAMIC_RENDERING`].
+pub const NATIVE_VULKAN_MULTIVIEW: u64 = 1 << 29;
 
 /// The queue lock of a device, shared by every copy that uses the device: whoever calls a queue
 /// (submit, sparse bind, present, wait idle) holds it for the call. `lock`/`unlock` are never
-/// null in an exported struct; `Option` only lets adoption refuse a zeroed one.
+/// null in an exported struct. All three fields zero in the struct of a Vulkan device someone
+/// else created: the owner has no lock, and the adopting device makes one
+/// ([`crate::Device::export_native`] of it gives it). Refused everywhere else.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NativeLock {
@@ -52,13 +68,16 @@ pub struct NativeDevice {
     pub version: u32,
     pub backend: u32,
     pub handles: [u64; 8],
-    /// Vulkan: the features the device was created with (backend private bits); 0 elsewhere.
+    /// Vulkan: the features the device was created with; 0 elsewhere. The bits are private to
+    /// the copy that exports them (another copy of the same version reads them back), but
+    /// `NATIVE_VULKAN_*`, which someone else's device may set: 0 is a device with none of them.
     pub features: u64,
     pub queue_lock: NativeLock,
 }
 
 /// A buffer or texture as another copy adopts it ([`crate::Resource::export_native`]).
-/// `handles`: Vulkan VkBuffer or VkImage, then its VkDeviceMemory; D3D12 ID3D12Resource;
+/// `handles`: Vulkan VkBuffer or VkImage, then its VkDeviceMemory (0 allowed for a texture
+/// adopted in a render target state); D3D12 ID3D12Resource;
 /// Metal MTLBuffer or MTLTexture, then the chroma texture of an NV12 texture.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,6 +140,16 @@ pub(crate) struct QueueGuard<'a>(Option<&'a QueueLock>);
 impl QueueLock {
     pub fn new() -> Self {
         QueueLock::Own(Arc::new(RawLock { held: Mutex::new(false), free: Condvar::new() }))
+    }
+
+    /// The lock of a Vulkan device to adopt: its owner's, or a new one when the owner has none
+    /// (a device made outside compushady: all of `native` zero).
+    #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+    pub fn adopted(native: NativeLock) -> Result<Self> {
+        if native.ctx.is_null() && native.lock.is_none() && native.unlock.is_none() {
+            return Ok(QueueLock::new());
+        }
+        QueueLock::foreign(native)
     }
 
     pub fn foreign(native: NativeLock) -> Result<Self> {
@@ -274,5 +303,10 @@ mod tests {
         assert_eq!(lock.native().lock.map(|f| f as usize), Some(l as *const () as usize));
         let none = NativeLock { ctx: std::ptr::null(), lock: None, unlock: Some(u) };
         assert!(matches!(QueueLock::foreign(none), Err(crate::Error::Value(_))));
+        // Adoption: half a lock is still refused, none at all is a lock of the adopter's own.
+        assert!(matches!(QueueLock::adopted(none), Err(crate::Error::Value(_))));
+        assert!(matches!(QueueLock::adopted(lock.native()), Ok(QueueLock::Foreign(_))));
+        let own = QueueLock::adopted(NativeLock { ctx: std::ptr::null(), lock: None, unlock: None }).unwrap();
+        assert!(matches!(own, QueueLock::Own(_)) && own.native().lock.is_some());
     }
 }

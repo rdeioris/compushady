@@ -1820,8 +1820,94 @@ device.submit(list)?.wait()?;
 ```
 
 Adopt each image of the swapchain once and keep the textures. The render target states are for
-D3D12 and Metal (`Unsupported` on Vulkan), on main queue lists; a depth image may be typed
-(`D32_FLOAT`), and is then a depth target only.
+main queue lists; a depth image may be typed (`D32_FLOAT`), and is then a depth target only.
+Presenting such a texture on a swapchain of compushady's own (a desktop mirror) leaves it out of
+its resting state until the next submission that uses it: copy it to a texture of your own and
+present that.
+
+### Vulkan
+
+The two states are layouts: `NATIVE_STATE_RENDER_TARGET` is `COLOR_ATTACHMENT_OPTIMAL` and
+`NATIVE_STATE_DEPTH_WRITE` is `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`, what a runtime expects of an
+image at `xrReleaseSwapchainImage` under XR_KHR_vulkan_enable2. Every other image of compushady
+lives in `GENERAL`; these stay in their attachment layout as long as lists only render to them,
+and a list that copies from one or samples it moves it to `GENERAL` and back before it ends.
+
+```rust,no_run
+# use compushady::*;
+# fn run(device: Device, image: u64, width: u32, height: u32) -> Result<()> {
+// `image`: the VkImage of an XrSwapchainImageVulkan2KHR, of arraySize 2. No VkDeviceMemory:
+// the runtime owns it, and compushady never binds or frees anything of the image.
+let native = NativeResource { version: NATIVE_VERSION, handles: [image, 0], offset: 0, state: NATIVE_STATE_RENDER_TARGET };
+let eyes = unsafe { device.adopt_texture(&native, TextureDesc::d2(width, height, Format::R8G8B8A8_UNORM_SRGB).with_slices(2))? };
+// Both layers in one pass: a Rasterizer with `views: 2` draws each eye from `SV_ViewID`.
+let mut list = device.create_command_list()?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear([0.0; 4]), store: true }], depth: None })?;
+list.end_render()?;
+device.submit(list)?.wait()?;
+# Ok(())
+# }
+```
+
+- The image has the usage of what is done with it, which nothing checks: a target that is also
+  copied from was created with `XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT`, one that is sampled with
+  `XR_SWAPCHAIN_USAGE_SAMPLED_BIT`. `TextureDesc::mutable_format` is not for these images.
+- A depth image is `D32_FLOAT`: a format with stencil is `Unsupported` in
+  `NATIVE_STATE_DEPTH_WRITE` (one layout for both aspects, two tracked planes).
+- The submission that renders an eye must be made (not necessarily finished) before
+  `xrReleaseSwapchainImage`, and both under `NativeDevice::queue_lock` as far as they touch the
+  queue.
+
+### A Vulkan device someone else created
+
+Under XR_KHR_vulkan_enable2 the runtime creates the `VkInstance` and the `VkDevice`
+(`xrCreateVulkanInstanceKHR`, `xrCreateVulkanDeviceKHR`), and under XR_KHR_vulkan_enable the
+application does, with the extensions the runtime lists. Either way compushady did not, and
+`Device::adopt_native` takes the device in a `NativeDevice` filled by hand:
+
+```rust,no_run
+# use compushady::*;
+# fn run(instance: u64, physical: u64, vk_device: u64, get_instance_proc_addr: u64, family: u32) -> Result<()> {
+let native = NativeDevice {
+    version: NATIVE_VERSION,
+    backend: NATIVE_BACKEND_VULKAN,
+    // One queue, index 0 of `family`; no compute, copy or video queue of their own.
+    handles: [instance, physical, vk_device, get_instance_proc_addr, family as u64, u64::MAX, u64::MAX, u64::MAX],
+    // What the device was created with, of what compushady can use.
+    features: NATIVE_VULKAN_TIMELINE_SEMAPHORE | NATIVE_VULKAN_DYNAMIC_RENDERING | NATIVE_VULKAN_MULTIVIEW,
+    // No lock of the owner's: compushady makes one.
+    queue_lock: NativeLock { ctx: std::ptr::null(), lock: None, unlock: None },
+};
+let device = unsafe { Device::adopt_native(&native)? };
+// The lock to hold around the owner's own queue calls, xrEndFrame included.
+let lock = device.export_native()?.queue_lock;
+# let _ = lock;
+# Ok(())
+# }
+```
+
+What the struct promises:
+
+- A Vulkan 1.1 or later instance and device, and a queue of a family with graphics and compute.
+- The device was created with every core feature (`VkPhysicalDeviceFeatures`) its physical
+  device has: compushady reads them from the physical device and takes them as enabled.
+- `features` says what else it has. 0 is valid: render passes then use render pass and
+  framebuffer objects, every submission is waited for when it is made, and there is no
+  multiview, bindless, ray tracing or swapchain of compushady's. The public bits:
+
+| Bit | The device has |
+|---|---|
+| `NATIVE_VULKAN_TIMELINE_SEMAPHORE` | the `timelineSemaphore` feature (Vulkan 1.2) |
+| `NATIVE_VULKAN_DYNAMIC_RENDERING` | Vulkan 1.2, `VK_KHR_dynamic_rendering` and its `dynamicRendering` feature |
+| `NATIVE_VULKAN_MULTIVIEW` | the `multiview` feature (Vulkan 1.1); counts only with dynamic rendering |
+
+  The other bits are private to the copy of compushady that exports them.
+- `queue_lock` is the owner's lock, or all zero when it has none. Whoever calls the queue holds
+  the lock for the call: compushady for its submissions, the owner for its own and for the
+  OpenXR calls that use the queue (`xrBeginFrame`, `xrEndFrame`, `xrAcquireSwapchainImage`,
+  `xrReleaseSwapchainImage`).
+- The device and the instance outlive the adopted `Device` and everything made from it;
+  compushady destroys neither. Its validation messages go to the owner's messenger.
 
 ## Utilities (compushady::utils)
 

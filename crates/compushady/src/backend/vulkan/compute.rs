@@ -613,7 +613,7 @@ unsafe impl Sync for ShaderBindingTable {}
 
 /// A baked target: its image, attachment format (the view's), the subresources it covers, its
 /// view and the image's own format.
-type Target = (vk::Image, vk::Format, vk::ImageSubresourceRange, vk::ImageView, vk::Format);
+type Target = (vk::Image, vk::Format, vk::ImageSubresourceRange, vk::ImageView, vk::Format, vk::ImageLayout);
 
 struct Graphics {
     /// Size of the baked targets (0 without).
@@ -719,7 +719,7 @@ impl VulkanCompute {
             let r = as_vk(r)?;
             let (view, format) = r.attachment_view()?;
             let (image, image_format) = r.image().ok_or_else(|| Error::Value("render and depth targets must be textures".into()))?;
-            Ok((image, format, r.target_range(), view, image_format))
+            Ok((image, format, r.target_range(), view, image_format, r.target_layout()))
         };
         let rtv: Vec<_> = desc.rtv.iter().map(target).collect::<Result<_>>()?;
         let dsv = desc.dsv.map(target).transpose()?;
@@ -1467,7 +1467,7 @@ impl VulkanCompute {
         if g.rtv.is_empty() && g.dsv.is_none() {
             return Err(Error::Value("this Rasterizer has target formats only: it draws inside a render pass".into()));
         }
-        let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
+        let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default(), t.5);
         let stencil = g.dsv.as_ref().filter(|t| super::render_pass::has_stencil(t.1)).map(|_| vk::AttachmentLoadOp::LOAD);
         let targets = super::render_pass::PassTargets { views: 1, color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
         super::render_pass::begin(&self.logical, cmd, &targets)?;
@@ -1624,16 +1624,18 @@ impl VulkanCompute {
             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let images: Vec<(vk::Image, vk::ImageSubresourceRange)> = transfer.iter().copied().chain(g.dsv.as_ref()).map(|t| (t.0, t.2)).collect();
-        let barriers = |src_access, dst_access| -> Vec<vk::ImageMemoryBarrier<'static>> {
+        // Each with its layout as a target: the clears take it in GENERAL.
+        let images: Vec<(vk::Image, vk::ImageSubresourceRange, vk::ImageLayout)> = transfer.iter().copied().chain(g.dsv.as_ref()).map(|t| (t.0, t.2, t.5)).collect();
+        let barriers = |src_access, dst_access, clearing: bool| -> Vec<vk::ImageMemoryBarrier<'static>> {
             images
                 .iter()
-                .map(|(image, range)| {
+                .map(|(image, range, layout)| {
+                    let (old, new) = if clearing { (*layout, vk::ImageLayout::GENERAL) } else { (vk::ImageLayout::GENERAL, *layout) };
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(src_access)
                         .dst_access_mask(dst_access)
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::GENERAL)
+                        .old_layout(old)
+                        .new_layout(new)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(*image)
@@ -1644,7 +1646,7 @@ impl VulkanCompute {
         let empty = vk::DependencyFlags::empty();
         if !images.is_empty() {
             unsafe {
-                let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE);
+                let before = barriers(attachment_access, vk::AccessFlags::TRANSFER_WRITE, true);
                 d.cmd_pipeline_barrier(cmd, attachment_stages, vk::PipelineStageFlags::TRANSFER, empty, &[], &[], &before);
                 for (image, format, range, ..) in &transfer {
                     d.cmd_clear_color_image(cmd, *image, vk::ImageLayout::GENERAL, &super::render_pass::clear_color(*format, color), &[*range]);
@@ -1652,13 +1654,13 @@ impl VulkanCompute {
                 if let Some((image, _, range, ..)) = g.dsv {
                     d.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth, stencil: 0 }, &[range]);
                 }
-                let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access);
+                let after = barriers(vk::AccessFlags::TRANSFER_WRITE, attachment_access, false);
                 d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, attachment_stages, empty, &[], &[], &after);
             }
         }
         if !in_pass.is_empty() {
             // An attachment write, as the tracker records it: no barrier of its own.
-            let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) });
+            let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) }, t.5);
             let targets = super::render_pass::PassTargets { views: 1, color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
             super::render_pass::begin(&self.logical, cmd, &targets)?;
             super::render_pass::end(&self.logical, cmd);

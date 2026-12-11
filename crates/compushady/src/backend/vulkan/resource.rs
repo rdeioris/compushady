@@ -233,6 +233,11 @@ pub struct VulkanResource {
     /// The buffer or image of another copy of the crate (spec 2026-12-08-native-adopt, D13):
     /// this copy destroys only the views it made, never the buffer, image or memory.
     pub adopted: bool,
+    /// Set on an image someone else owns and expects back as an attachment after every
+    /// submission (`NATIVE_STATE_RENDER_TARGET`: COLOR_ATTACHMENT_OPTIMAL, `NATIVE_STATE_DEPTH_WRITE`:
+    /// DEPTH_STENCIL_ATTACHMENT_OPTIMAL), and on its views: the layout it has while the tracker
+    /// has it as a target (`layout_in`). Every other image is in GENERAL whatever its state.
+    rest_layout: Option<vk::ImageLayout>,
     /// The memory type index of a `shared` resource's allocation (`u32::MAX` otherwise).
     memory_type: u32,
     /// Windows: the driver's handle of a `shared` resource's memory, fetched once and closed
@@ -491,6 +496,7 @@ impl VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            rest_layout: None,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
@@ -669,6 +675,7 @@ impl VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            rest_layout: None,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
@@ -744,6 +751,7 @@ impl VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: true,
+            rest_layout: None,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
@@ -766,8 +774,15 @@ impl VulkanResource {
     /// A texture of another copy of the crate: its `VkImage`, in GENERAL (it rests there, D10),
     /// with views of this copy's own made as `new_texture` makes them, from the same usage.
     ///
+    /// Or, with `native.state` a render target state, an image someone else owns (an OpenXR
+    /// swapchain image), in COLOR_ATTACHMENT_OPTIMAL or DEPTH_STENCIL_ATTACHMENT_OPTIMAL: it is
+    /// in that layout whenever the tracker has it as a target and in GENERAL otherwise
+    /// (`layout_in`), so the core's barriers to and from its resting state are its layout
+    /// transitions. Its memory is the owner's business: `handles[1]` may be null.
+    ///
     /// # Safety
-    /// `native` names a live image of `desc` on this `VkDevice`, outliving the result.
+    /// `native` names a live image of `desc` on this `VkDevice`, outliving the result, in the
+    /// layout of `native.state`.
     pub unsafe fn adopt_texture(logical: Arc<Logical>, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Self> {
         use vk::Handle;
         if desc.sparse {
@@ -776,8 +791,22 @@ impl VulkanResource {
         let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let image = vk::Image::from_raw(native.handles[0]);
         let memory = vk::DeviceMemory::from_raw(native.handles[1]);
-        if image == vk::Image::null() || memory == vk::DeviceMemory::null() {
-            return Err(Error::Value("the native texture has a null VkImage or VkDeviceMemory".into()));
+        let rest_layout = match native.state {
+            crate::NATIVE_STATE_RENDER_TARGET => Some(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            // One layout for both aspects, while the tracker follows the depth and stencil
+            // planes one by one: only formats of one plane.
+            crate::NATIVE_STATE_DEPTH_WRITE if desc.format.has_stencil() => {
+                return Err(Error::Unsupported("adopting a depth texture with stencil as a depth target on Vulkan (D32_FLOAT only)".into()));
+            }
+            crate::NATIVE_STATE_DEPTH_WRITE => Some(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            _ => None,
+        };
+        if image == vk::Image::null() {
+            return Err(Error::Value("the native texture has a null VkImage".into()));
+        }
+        // Another copy's image comes with its memory (it is exported again with it).
+        if memory == vk::DeviceMemory::null() && rest_layout.is_none() {
+            return Err(Error::Value("the native texture has a null VkDeviceMemory (only a render target is adopted without its memory)".into()));
         }
         let (usage, flags) = texture_usage(&logical, desc)?;
         let req = unsafe { logical.device.get_image_memory_requirements(image) };
@@ -800,11 +829,27 @@ impl VulkanResource {
             extended_usage,
             address: std::sync::OnceLock::new(),
             adopted: true,
+            rest_layout,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
             shading_rate: false,
         })
+    }
+
+    /// The layout the image is in while the tracker has it in `access`: GENERAL, except a
+    /// target of someone else's (`rest_layout`) while it is a target.
+    pub(crate) fn layout_in(&self, access: crate::tracker::Access) -> vk::ImageLayout {
+        use crate::tracker::Access;
+        match (self.rest_layout, access) {
+            (Some(layout), Access::ColorTarget | Access::DepthTarget) => layout,
+            _ => vk::ImageLayout::GENERAL,
+        }
+    }
+
+    /// The layout the image is in as an attachment of a pass (`layout_in` a target access).
+    pub(crate) fn target_layout(&self) -> vk::ImageLayout {
+        self.rest_layout.unwrap_or(vk::ImageLayout::GENERAL)
     }
 
     /// Move a new image to GENERAL, the layout images live in between operations (as in the
@@ -1297,6 +1342,7 @@ impl ResourceImpl for VulkanResource {
             extended_usage: self.extended_usage,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            rest_layout: self.rest_layout,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
@@ -1334,6 +1380,7 @@ impl ResourceImpl for VulkanResource {
             extended_usage: None,
             address: std::sync::OnceLock::new(),
             adopted: false,
+            rest_layout: None,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,

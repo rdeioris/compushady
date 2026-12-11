@@ -11,8 +11,10 @@ use ash::vk;
 use super::{Logical, vkerr};
 use crate::{BlendFactor, BlendOp, ColorWrites, CompareOp, CullMode, IndexFormat, Load, Result, Topology, Viewport};
 
-/// One attachment of a pass: view, format, load and store ops, and the clear value.
-pub(crate) type Attachment = (vk::ImageView, vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::ClearValue);
+/// One attachment of a pass: view, format, load and store ops, the clear value, and the layout
+/// its image is in as a target (GENERAL, but for a target someone else owns:
+/// `VulkanResource::target_layout`).
+pub(crate) type Attachment = (vk::ImageView, vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::ClearValue, vk::ImageLayout);
 
 /// The targets of a pass, all `width` x `height`.
 pub(crate) struct PassTargets {
@@ -36,8 +38,8 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
     let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: t.width, height: t.height } };
     match &logical.dynamic_rendering {
         Some(dr) => {
-            let attachment = |(view, _, load, store, clear): &Attachment| {
-                vk::RenderingAttachmentInfo::default().image_view(*view).image_layout(vk::ImageLayout::GENERAL).load_op(*load).store_op(*store).clear_value(*clear)
+            let attachment = |(view, _, load, store, clear, layout): &Attachment| {
+                vk::RenderingAttachmentInfo::default().image_view(*view).image_layout(*layout).load_op(*load).store_op(*store).clear_value(*clear)
             };
             let colors: Vec<vk::RenderingAttachmentInfo> = t.color.iter().map(attachment).collect();
             let depth = t.depth.as_ref().map(attachment);
@@ -75,11 +77,11 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
 
 /// A pass's attachments as a render pass sees them: format, load and store op of each colour
 /// target, then of the depth target, then its stencil load and store ops (`DONT_CARE` for
-/// depth-only formats).
+/// depth-only formats). Each with the layout it is in from start to end.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RenderPassKey {
-    pub color: Vec<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
-    pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    pub color: Vec<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::ImageLayout)>,
+    pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::ImageLayout)>,
     /// Samples per pixel of every attachment.
     pub samples: u32,
 }
@@ -94,15 +96,15 @@ pub(crate) struct FramebufferKey {
 }
 
 impl Logical {
-    /// The render pass of `key` (cached): one subpass, every attachment in GENERAL from start
-    /// to end, no subpass dependencies (the tracker's barriers come before the pass).
+    /// The render pass of `key` (cached): one subpass, every attachment in its layout (GENERAL,
+    /// but for a target someone else owns) from start to end, no subpass dependencies (the
+    /// tracker's barriers come before the pass).
     pub(crate) fn render_pass_for(&self, key: &RenderPassKey) -> Result<vk::RenderPass> {
         let mut cache = self.render_passes.lock().unwrap();
         if let Some(p) = cache.get(key) {
             return Ok(*p);
         }
-        let general = vk::ImageLayout::GENERAL;
-        let attachment = |format, load, store, stencil_load, stencil_store| {
+        let attachment = |format, load, store, stencil_load, stencil_store, layout| {
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::from_raw(key.samples.max(1)))
@@ -110,18 +112,18 @@ impl Logical {
                 .store_op(store)
                 .stencil_load_op(stencil_load)
                 .stencil_store_op(stencil_store)
-                .initial_layout(general)
-                .final_layout(general)
+                .initial_layout(layout)
+                .final_layout(layout)
         };
         let (dont_load, dont_store) = (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE);
         let attachments: Vec<vk::AttachmentDescription> = key
             .color
             .iter()
-            .map(|&(f, l, s)| attachment(f, l, s, dont_load, dont_store))
-            .chain(key.depth.iter().map(|&(f, l, s, sl, ss)| attachment(f, l, s, sl, ss)))
+            .map(|&(f, l, s, layout)| attachment(f, l, s, dont_load, dont_store, layout))
+            .chain(key.depth.iter().map(|&(f, l, s, sl, ss, layout)| attachment(f, l, s, sl, ss, layout)))
             .collect();
-        let color_refs: Vec<vk::AttachmentReference> = (0..key.color.len() as u32).map(|i| vk::AttachmentReference { attachment: i, layout: general }).collect();
-        let depth_ref = vk::AttachmentReference { attachment: key.color.len() as u32, layout: general };
+        let color_refs: Vec<vk::AttachmentReference> = key.color.iter().enumerate().map(|(i, c)| vk::AttachmentReference { attachment: i as u32, layout: c.3 }).collect();
+        let depth_ref = vk::AttachmentReference { attachment: key.color.len() as u32, layout: key.depth.map_or(vk::ImageLayout::GENERAL, |d| d.5) };
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_refs);
         if key.depth.is_some() {
             subpass = subpass.depth_stencil_attachment(&depth_ref);
@@ -137,10 +139,12 @@ impl Logical {
     /// passes that differ only in load and store ops are compatible, so the pipeline draws in
     /// every pass on these formats).
     pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>, samples: u32) -> Result<vk::RenderPass> {
-        let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
+        // Layouts are no part of compatibility.
+        let general = vk::ImageLayout::GENERAL;
+        let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, general);
         let depth = depth.map(|f| {
             let (sl, ss) = if has_stencil(f) { (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE) } else { (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE) };
-            (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss)
+            (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss, general)
         });
         self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples })
     }
@@ -175,10 +179,10 @@ impl Logical {
 /// ops, and a cached framebuffer of their views.
 pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets, area: vk::Rect2D) -> Result<()> {
     let key = RenderPassKey {
-        color: t.color.iter().map(|(_, f, l, s, _)| (*f, *l, *s)).collect(),
-        depth: t.depth.map(|(_, f, l, s, _)| match t.stencil {
-            Some(sl) => (f, l, s, sl, vk::AttachmentStoreOp::STORE),
-            None => (f, l, s, vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE),
+        color: t.color.iter().map(|(_, f, l, s, _, layout)| (*f, *l, *s, *layout)).collect(),
+        depth: t.depth.map(|(_, f, l, s, _, layout)| match t.stencil {
+            Some(sl) => (f, l, s, sl, vk::AttachmentStoreOp::STORE, layout),
+            None => (f, l, s, vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE, layout),
         }),
         samples: t.samples,
     };

@@ -70,7 +70,10 @@ pub use fence::{Fence, GpuFuture};
 pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
-pub use native::{NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NativeDevice, NativeLock, NativeResource};
+pub use native::{
+    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_MULTIVIEW,
+    NATIVE_VULKAN_TIMELINE_SEMAPHORE, NativeDevice, NativeLock, NativeResource,
+};
 #[cfg_attr(not(any(feature = "vulkan", test)), allow(unused_imports))]
 pub(crate) use native::QueueLock;
 pub use micromap::{
@@ -571,8 +574,21 @@ impl Device {
     /// The device `native` exported by another copy (spec 2026-12-08-native-adopt §3.1). The
     /// two copies share its queues under `native.queue_lock`.
     ///
+    /// Or a Vulkan device someone else created (an OpenXR runtime under XR_KHR_vulkan_enable2,
+    /// or the application with the extensions XR_KHR_vulkan_enable asks for), in a struct filled
+    /// by hand: `handles` as [`NativeDevice`] lists them (one queue is enough: the others
+    /// `u64::MAX`), `features` 0 or any of `NATIVE_VULKAN_*`, and `queue_lock` the owner's, or
+    /// zero for one made here, which [`Device::export_native`] of the result then gives: the
+    /// owner holds it around its own queue calls, and around what OpenXR makes with the queue
+    /// (`xrBeginFrame`, `xrEndFrame`, `xrAcquireSwapchainImage`, `xrReleaseSwapchainImage`). The
+    /// result uses what the device was declared with and nothing else, and destroys neither the
+    /// device nor the instance: drop it, and everything made from it, before they go.
+    ///
     /// # Safety
-    /// `native` comes from [`Device::export_native`] (any copy) and its device is alive.
+    /// `native` comes from [`Device::export_native`] (any copy) and its device is alive. Or it
+    /// names a live Vulkan 1.1 (or later) instance and device, the main queue of a family with
+    /// graphics and compute, the device created with every core feature
+    /// (`VkPhysicalDeviceFeatures`) its physical device has and with what `features` declares.
     pub unsafe fn adopt_native(native: &NativeDevice) -> Result<Device> {
         if native.version != NATIVE_VERSION {
             return Err(Error::Unsupported(format!("native device version {} (this copy has version {NATIVE_VERSION})", native.version)));
@@ -603,8 +619,15 @@ impl Device {
     /// someone else made (handles filled by hand) may instead be a render target:
     /// [`NATIVE_STATE_RENDER_TARGET`], or [`NATIVE_STATE_DEPTH_WRITE`] for a depth format. That
     /// is an image of an OpenXR swapchain between acquire and release, which a render pass then
-    /// draws to with no copy and no extra transition. D3D12 and Metal (`Unsupported` on Vulkan),
-    /// on main queue lists, and such a texture is not exported again.
+    /// draws to with no copy and no extra transition. On main queue lists, and such a texture
+    /// is not exported again.
+    ///
+    /// On Vulkan the two states are the layouts COLOR_ATTACHMENT_OPTIMAL and
+    /// DEPTH_STENCIL_ATTACHMENT_OPTIMAL (the latter for `D32_FLOAT` only: `Unsupported` for a
+    /// depth format with stencil), and `handles[1]`, the `VkDeviceMemory`, may be 0: the image
+    /// and its memory stay the owner's. The image must have been created with the usage of
+    /// everything done with it here (a render target that is also copied from needs
+    /// TRANSFER_SRC), which is not checked.
     ///
     /// # Safety
     /// As [`Device::adopt_buffer`]; in a render target state, the texture is in that state.
@@ -620,9 +643,6 @@ impl Device {
                 let depth = native.state == NATIVE_STATE_DEPTH_WRITE;
                 if depth != desc.format.is_depth() {
                     return Err(Error::Value("NATIVE_STATE_DEPTH_WRITE is for depth formats, NATIVE_STATE_RENDER_TARGET for the others".into()));
-                }
-                if self.backend() == BackendKind::Vulkan {
-                    return Err(Error::Unsupported("adopting a texture that rests as a render target on Vulkan".into()));
                 }
                 Some(if depth { tracker::Access::DepthTarget } else { tracker::Access::ColorTarget })
             }
