@@ -352,7 +352,7 @@ fn present_after_compute_write_waits() {
     let upload = device.create_buffer(BufferDesc { size: 8192, ..Default::default() }).unwrap();
     submit_copy(&device, QueueKind::Compute, &upload, &t);
     let compute = last_value(&log);
-    let swapchain = crate::Swapchain { inner: Arc::new(FakeSwapchain), device: device.clone() };
+    let swapchain = crate::Swapchain { inner: Arc::new(FakeSwapchain), device: device.clone(), images: Default::default() };
     swapchain.present(&t, 0, 0).unwrap();
     assert_eq!(last_waits(&log), [compute]);
     let present = last_value(&log);
