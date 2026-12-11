@@ -338,8 +338,9 @@ def get_best_device():
 
 def _best_of(devices):
     """The most capable of ``devices``: hardware before software, discrete before integrated,
-    then the most video memory."""
-    return sorted(devices, key=lambda x: (x.is_hardware, x.is_discrete, x.dedicated_video_memory))[-1]
+    then the most video memory; of equals the first listed (DXGI lists a GPU again with no
+    display, where presenting to a window costs a copy to the other adapter)."""
+    return max(devices, key=lambda x: (x.is_hardware, x.is_discrete, x.dedicated_video_memory))
 
 
 class _Labelled:

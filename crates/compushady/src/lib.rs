@@ -384,12 +384,18 @@ impl Device {
     }
 
     pub fn pick_best(devices: Vec<Device>) -> Result<Device> {
+        // Of equals, the first listed: DXGI lists the adapter driving the displays first, and
+        // can list the same GPU again with no display (a virtual display driver's), where every
+        // present to a window costs a copy to the other adapter.
+        let count = devices.len();
         devices
             .into_iter()
-            .max_by_key(|d| {
+            .enumerate()
+            .max_by_key(|(n, d)| {
                 let i = d.info();
-                (i.is_hardware, i.is_discrete, i.dedicated_video_memory)
+                (i.is_hardware, i.is_discrete, i.dedicated_video_memory, count - n)
             })
+            .map(|(_, d)| d)
             .ok_or_else(|| Error::Backend("no GPU device found".into()))
     }
 
