@@ -945,7 +945,9 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
             immediates::rewrite(&mut module, true);
             let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl(&module, entry_point)?;
             let profile = naga_compile::hlsl_profile(&module, entry_point)?;
-            let code = dxc::compile(&hlsl, &entry, profile, dxc::DxcOutput::Dxil, &[])?;
+            // naga writes HLSL 2018 (a vector `?:` chooses per component, which 2021 refuses)
+            // and its doubled parentheses set off DXC's warnings: as wgpu compiles it.
+            let code = dxc::compile(&hlsl, &entry, profile, dxc::DxcOutput::Dxil, &["-HV", "2018", "-no-warnings"])?;
             Ok((ShaderBlob { binary_type, code, entry_point: Some(entry), workgroup_size }, None))
         }
         #[cfg(feature = "spirv-cross")]
