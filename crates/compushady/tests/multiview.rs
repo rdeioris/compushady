@@ -138,6 +138,56 @@ fn wgsl_views() {
     }
 }
 
+/// A two-channel float target per view (screen-space gradients, negative values included),
+/// read by view in a second multiview pass.
+const GRADIENTS: &str = r#"
+@group(0) @binding(0) var gradients: texture_2d_array<f32>;
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) view: u32 }
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(view_index) view: u32) -> Out {
+    let p = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    return Out(vec4<f32>(p, 0.0, 1.0), view);
+}
+@fragment
+fn ps_write(in: Out) -> @location(0) vec2<f32> {
+    return vec2<f32>(0.75 - 0.5 * f32(in.view), -1.0 - 2.0 * f32(in.view));
+}
+@fragment
+fn ps_read(in: Out) -> @location(0) vec4<f32> {
+    let g = textureLoad(gradients, vec2<i32>(in.pos.xy), i32(in.view), 0);
+    return vec4<f32>(g.x, -g.y / 4.0, 0.0, 1.0);
+}
+"#;
+
+#[test]
+fn float_pair_targets_by_view() {
+    const RG16F: Format = Format::R16G16_FLOAT;
+    for device in multiview() {
+        if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let b = device.backend();
+        let s = |entry| shaders::wgsl(GRADIENTS, entry);
+        let (gradients, out) = (array(&device, RG16F), array(&device, RGBA));
+        let write = device.create_rasterizer(&s("vs"), &s("ps_write"), RasterizerDesc { rtv_formats: &[RG16F], cull: CullMode::None, views: 2, ..Default::default() }).unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        let read = device.create_rasterizer(&s("vs"), &s("ps_read"), RasterizerDesc { rtv_formats: &[RGBA], srv: &[&gradients], cull: CullMode::None, views: 2, ..Default::default() }).unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        for _ in 0..2 {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &gradients, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.draw(&write, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.draw(&read, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+        }
+        assert_eq!(centre(&device, &out, 0), [191, 64, 0, 255], "{b:?}: view 0");
+        assert_eq!(centre(&device, &out, 1), [64, 191, 0, 255], "{b:?}: view 1");
+        clean(&device);
+    }
+}
+
 #[test]
 fn views_must_agree() {
     for device in devices().into_iter().filter(|d| d.capabilities().rasterizer) {

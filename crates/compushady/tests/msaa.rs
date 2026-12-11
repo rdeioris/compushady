@@ -10,6 +10,10 @@ fn devices() -> Vec<Device> {
     BackendKind::available()
         .into_iter()
         .filter(|b| only.is_none_or(|o| o == *b))
+        // wgpu runs on the same D3D12 device as the D3D12 backend, and its resolves leave
+        // debug-layer errors of their own (uninitialized destinations) in the queue the
+        // D3D12 tests read: under the debug layer, wgpu is tested alone (COMPUSHADY_TEST_BACKEND).
+        .filter(|b| !(debug && only.is_none() && *b == BackendKind::Wgpu && BackendKind::available().contains(&BackendKind::D3D12)))
         .filter_map(|b| if debug { Device::pick_best(Device::discover_with(b, BackendOptions { debug: true, ..Default::default() }).ok()?).ok() } else { Device::best(b).ok() })
         .filter(|d| d.create_command_list().is_ok() && d.capabilities().rasterizer)
         .collect()
