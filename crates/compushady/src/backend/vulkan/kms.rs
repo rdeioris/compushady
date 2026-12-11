@@ -554,7 +554,7 @@ impl KmsSwapchain {
         let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT).fd(raw_fd);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let allocate = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index).push_next(&mut import).push_next(&mut dedicated);
-        let memory = match unsafe { d.allocate_memory(&allocate, None) } {
+        let memory = match self.logical.allocate_memory(&allocate) {
             Ok(m) => {
                 std::mem::forget(dmabuf);
                 m
@@ -829,7 +829,7 @@ impl Drop for KmsSwapchain {
             let _ = self.card.destroy_framebuffer(b.fb);
             unsafe {
                 d.destroy_image(b.image, None);
-                d.free_memory(b.memory, None);
+                self.logical.free_memory(b.memory);
             }
             drop(b.bo);
         }

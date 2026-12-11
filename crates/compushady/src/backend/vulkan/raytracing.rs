@@ -16,11 +16,21 @@ use crate::types::{BufferDesc, HeapType};
 use crate::backend::BlasMicromapImpl;
 use crate::{AccelFlags, BlasDesc, MicromapFormat, MicromapUsage, BuildMode, BuildPreference, Error, GeometryDesc, GeometryFlags, IndexFormat, InstanceFlags, Result, TlasDesc, VertexFormat};
 
-/// A raw buffer with device-local or host-visible memory and a device address.
+/// Where a [`RawBuffer`]'s memory comes from.
+pub(crate) enum BufferMemory {
+    /// A range of a `Logical::buffer_blocks` block.
+    Block(super::suballoc::Allocation),
+    /// Memory of its own: the driver requires a dedicated allocation for the buffer.
+    Dedicated(vk::DeviceMemory),
+}
+
+/// A raw buffer with device-local or host-visible memory and a device address. Its memory is a
+/// range of a large block (`Logical::buffer_blocks`): a scene has a BLAS per model, and drivers
+/// cap the number of allocations (4096 on NVIDIA's Windows driver).
 pub(crate) struct RawBuffer {
     logical: Arc<Logical>,
     pub buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    memory: BufferMemory,
     pub address: u64,
     pub mapped: *mut u8,
 }
@@ -29,30 +39,75 @@ pub(crate) struct RawBuffer {
 unsafe impl Send for RawBuffer {}
 unsafe impl Sync for RawBuffer {}
 
+/// Memory for `buffer` (of requirements `req`) of type `index`: a range of a block, or its own
+/// when `dedicated`. Returns the memory, its offset and the mapping of that offset (null when
+/// not host-visible).
+fn place(logical: &Logical, buffer: vk::Buffer, req: vk::MemoryRequirements, index: u32, dedicated: bool, host_visible: bool) -> std::result::Result<(BufferMemory, vk::DeviceMemory, u64, *mut u8), vk::Result> {
+    let d = &logical.device;
+    let new_memory = |size: u64, dedicated: Option<vk::Buffer>| -> std::result::Result<super::BlockMemory, vk::Result> {
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(dedicated.unwrap_or_default());
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index).push_next(&mut flags);
+        if dedicated.is_some() {
+            info = info.push_next(&mut dedicated_info);
+        }
+        let memory = logical.allocate_memory(&info)?;
+        let mapped = if host_visible {
+            match unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+                Ok(p) => p as usize,
+                Err(e) => {
+                    unsafe { logical.free_memory(memory) };
+                    return Err(e);
+                }
+            }
+        } else {
+            0
+        };
+        Ok(super::BlockMemory { memory, mapped })
+    };
+    let ptr = |b: &super::BlockMemory, offset: u64| if b.mapped == 0 { std::ptr::null_mut() } else { (b.mapped + offset as usize) as *mut u8 };
+    if dedicated {
+        let b = new_memory(req.size, Some(buffer))?;
+        return Ok((BufferMemory::Dedicated(b.memory), b.memory, 0, ptr(&b, 0)));
+    }
+    // 256: the alignment of acceleration structure offsets and micromap inputs, whatever the
+    // buffer asks.
+    let align = req.alignment.max(256).next_power_of_two();
+    let block_size = logical.block_size(index);
+    let (a, b) = logical.buffer_blocks.lock().unwrap_or_else(|e| e.into_inner()).alloc(index, req.size, align, block_size, |size| new_memory(size, None))?;
+    Ok((BufferMemory::Block(a), b.memory, a.offset, ptr(&b, a.offset)))
+}
+
 impl RawBuffer {
     pub fn new(logical: &Arc<Logical>, size: u64, usage: vk::BufferUsageFlags, host_visible: bool) -> Result<Self> {
         let d = &logical.device;
         // Shared across the queue families in use (spec 2026-12-02-async-queues §6.2).
         let info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent()).size(size.max(256)).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
         let buffer = unsafe { d.create_buffer(&info, None) }.map_err(vkerr)?;
-        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut req2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        unsafe { d.get_buffer_memory_requirements2(&vk::BufferMemoryRequirementsInfo2::default().buffer(buffer), &mut req2) };
+        let req = req2.memory_requirements;
+        let dedicated = dedicated.requires_dedicated_allocation != 0;
         // Every type in turn: host-visible VRAM is a small heap other processes fill too, and
         // system memory follows it (`Logical::memory_types`).
         let types = logical.memory_types(req.memory_type_bits, if host_visible { HeapType::Upload } else { HeapType::Default });
-        let mut memory = Err(Error::Backend("no compatible vulkan memory type".into()));
+        let mut placed = Err(Error::Backend("no compatible vulkan memory type".into()));
         for index in types {
-            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-            memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index).push_next(&mut flags), None) }
-                .map_err(|e| Error::Backend(format!("unable to allocate acceleration structure memory: {e}")));
-            if memory.is_ok() {
+            placed = place(logical, buffer, req, index, dedicated, host_visible).map_err(|e| {
+                let live = logical.live_allocations();
+                Error::Backend(format!("unable to allocate acceleration structure memory ({} bytes, {live} of {} allocations in use): {e}", req.size, logical.max_allocations))
+            });
+            if placed.is_ok() {
                 break;
             }
         }
-        let memory = memory.inspect_err(|_| unsafe { d.destroy_buffer(buffer, None) })?;
-        unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(vkerr)?;
-        let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
-        let mapped = if host_visible { unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(vkerr)? as *mut u8 } else { std::ptr::null_mut() };
-        Ok(Self { logical: logical.clone(), buffer, memory, address, mapped })
+        let (memory, device_memory, offset, mapped) = placed.inspect_err(|_| unsafe { d.destroy_buffer(buffer, None) })?;
+        let mut out = Self { logical: logical.clone(), buffer, memory, address: 0, mapped };
+        // Dropping `out` on failure destroys the buffer and gives the memory back.
+        unsafe { d.bind_buffer_memory(buffer, device_memory, offset) }.map_err(vkerr)?;
+        out.address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        Ok(out)
     }
 
     /// Give up the buffer without destroying it (see `Logical::retire`).
@@ -60,39 +115,35 @@ impl RawBuffer {
         let me = std::mem::ManuallyDrop::new(self);
         // Release the Arc<Logical> the buffer held.
         drop(unsafe { std::ptr::read(&me.logical) });
-        RawHandles { buffer: me.buffer, memory: me.memory, mapped: !me.mapped.is_null() }
+        RawHandles { buffer: me.buffer, memory: unsafe { std::ptr::read(&me.memory) } }
     }
 }
 
 impl Drop for RawBuffer {
     fn drop(&mut self) {
-        let d = &self.logical.device;
-        unsafe {
-            if !self.mapped.is_null() {
-                d.unmap_memory(self.memory);
-            }
-            d.destroy_buffer(self.buffer, None);
-            d.free_memory(self.memory, None);
-        }
+        unsafe { self.logical.device.destroy_buffer(self.buffer, None) };
+        release(&self.logical, &self.memory);
+    }
+}
+
+/// Give a buffer's memory back (its buffer destroyed).
+fn release(logical: &Logical, memory: &BufferMemory) {
+    match memory {
+        BufferMemory::Block(a) => logical.free_block_range(a),
+        BufferMemory::Dedicated(m) => unsafe { logical.free_memory(*m) },
     }
 }
 
 /// The handles of a [`RawBuffer`] destroyed once the GPU is done with it.
 pub(crate) struct RawHandles {
     buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    mapped: bool,
+    memory: BufferMemory,
 }
 
 impl RawHandles {
-    pub unsafe fn destroy(self, d: &ash::Device) {
-        unsafe {
-            if self.mapped {
-                d.unmap_memory(self.memory);
-            }
-            d.destroy_buffer(self.buffer, None);
-            d.free_memory(self.memory, None);
-        }
+    pub unsafe fn destroy(self, logical: &Logical) {
+        unsafe { logical.device.destroy_buffer(self.buffer, None) };
+        release(logical, &self.memory);
     }
 }
 

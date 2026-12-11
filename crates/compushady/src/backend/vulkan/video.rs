@@ -140,7 +140,7 @@ fn at(what: &'static str) -> impl Fn(vk::Result) -> Error {
 
 unsafe fn allocate(logical: &Logical, req: vk::MemoryRequirements, heap_type: HeapType) -> Result<vk::DeviceMemory> {
     let index = logical.memory_type(req.memory_type_bits, heap_type)?;
-    unsafe { logical.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index), None) }.map_err(vkerr)
+    logical.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index)).map_err(vkerr)
 }
 
 impl VulkanVideoEncoder {
@@ -605,7 +605,7 @@ impl Drop for VulkanVideoEncoder {
             d.destroy_image(self.picture, None);
             d.destroy_image(self.dpb, None);
             for m in self.memory.0.drain(..) {
-                d.free_memory(m, None);
+                self.logical.free_memory(m);
             }
         }
     }

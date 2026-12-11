@@ -9,6 +9,7 @@ mod format;
 mod heap;
 mod raytracing;
 mod render_pass;
+mod suballoc;
 #[cfg(all(feature = "kms", target_os = "linux"))]
 mod kms;
 mod resource;
@@ -717,6 +718,22 @@ pub(crate) struct Logical {
     pub queue_lock: QueueLock,
     /// What the device was created with (exported as `NativeDevice::features`).
     pub chosen: Chosen,
+    /// `VkDeviceMemory` objects this copy allocated and has not freed (`allocate_memory`).
+    allocations: std::sync::atomic::AtomicU32,
+    /// `maxMemoryAllocationCount`, lowered by `COMPUSHADY_VULKAN_MAX_ALLOCATIONS` (tests):
+    /// allocations past it fail here, with a message, instead of in the driver.
+    pub max_allocations: u32,
+    /// The memory blocks of acceleration structure, micromap, scratch, TLAS instance and
+    /// shader binding table buffers (`raytracing::RawBuffer`).
+    pub(crate) buffer_blocks: Mutex<suballoc::Suballocator<BlockMemory>>,
+}
+
+/// A block of `Logical::buffer_blocks`: its memory and, for host-visible types, its mapping.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockMemory {
+    pub memory: vk::DeviceMemory,
+    /// Address of the block's first byte; 0 when not host-visible.
+    pub mapped: usize,
 }
 
 /// Marker slots of VK_AMD_buffer_marker: one per command list, round robin.
@@ -1877,6 +1894,7 @@ impl VulkanDevice {
             });
             // Not on another copy's device: that copy keeps the file.
             let (pipeline_cache, pipeline_cache_file) = if self.pipeline_cache && owned { open_pipeline_cache(i, self.physical, &device) } else { (vk::PipelineCache::null(), None) };
+            let markers_alloc = matches!(markers, Some(Markers::Amd { .. }));
             Ok(Logical {
                 video,
                 pipeline_cache,
@@ -1940,6 +1958,13 @@ impl VulkanDevice {
                 owned,
                 queue_lock: lock,
                 chosen,
+                // The AMD marker buffer's memory.
+                allocations: std::sync::atomic::AtomicU32::new(markers_alloc as u32),
+                max_allocations: {
+                    let cap = std::env::var("COMPUSHADY_VULKAN_MAX_ALLOCATIONS").ok().and_then(|v| v.parse::<u32>().ok());
+                    cap.map_or(device_limits.max_memory_allocation_count, |c| c.min(device_limits.max_memory_allocation_count))
+                },
+                buffer_blocks: Mutex::new(suballoc::Suballocator::new()),
             })
         }
     }
@@ -2170,7 +2195,7 @@ impl Logical {
         let (dead, alive): (Vec<_>, Vec<_>) = inflight.graveyard.drain(..).partition(|(v, _)| *v <= completed);
         inflight.graveyard = alive;
         for (_, h) in dead {
-            unsafe { h.destroy(&self.device) };
+            unsafe { h.destroy(self) };
         }
         let (dead, alive): (Vec<_>, Vec<_>) = inflight.pools_dead.drain(..).partition(|(v, _)| *v <= completed);
         inflight.pools_dead = alive;
@@ -2444,7 +2469,7 @@ impl Logical {
     pub(crate) fn give_back_scratch(&self, q: QueueIndex, chunks: Vec<(u64, raytracing::ScratchChunk)>, value: u64) {
         let dropped = self.queue(q).scratch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, value, |&v| self.value_done(q, v));
         for c in dropped {
-            unsafe { c.handles.destroy(&self.device) };
+            unsafe { c.handles.destroy(self) };
         }
     }
 
@@ -2555,6 +2580,51 @@ impl Logical {
             .push_next(&mut timeline_info)];
         let _q = self.queue_lock.hold();
         unsafe { self.device.queue_submit(queue.queue, &submit, vk::Fence::null()) }
+    }
+
+    /// `vkAllocateMemory`, counted: every allocation of this copy goes through here, and fails
+    /// with `ERROR_TOO_MANY_OBJECTS` past `max_allocations` (drivers may crash or misbehave
+    /// past `maxMemoryAllocationCount` instead of failing).
+    pub(crate) fn allocate_memory(&self, info: &vk::MemoryAllocateInfo<'_>) -> std::result::Result<vk::DeviceMemory, vk::Result> {
+        use std::sync::atomic::Ordering;
+        if self.allocations.fetch_add(1, Ordering::Relaxed) >= self.max_allocations {
+            self.allocations.fetch_sub(1, Ordering::Relaxed);
+            log::warn!("compushady: the device allows {} live VkDeviceMemory allocations, all in use", self.max_allocations);
+            return Err(vk::Result::ERROR_TOO_MANY_OBJECTS);
+        }
+        let memory = unsafe { self.device.allocate_memory(info, None) };
+        if memory.is_err() {
+            self.allocations.fetch_sub(1, Ordering::Relaxed);
+        }
+        memory
+    }
+
+    /// `vkFreeMemory` of memory from `allocate_memory`.
+    pub(crate) unsafe fn free_memory(&self, memory: vk::DeviceMemory) {
+        if memory != vk::DeviceMemory::null() {
+            unsafe { self.device.free_memory(memory, None) };
+            self.allocations.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `VkDeviceMemory` objects alive (`allocate_memory`).
+    pub(crate) fn live_allocations(&self) -> u32 {
+        self.allocations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The size of a new `buffer_blocks` block of memory type `index`: 64 MiB, or a sixteenth
+    /// of a smaller heap (a 256 MiB BAR gets 16 MiB blocks, other processes use it too).
+    pub(crate) fn block_size(&self, index: u32) -> u64 {
+        let heap = self.mem_props.memory_heaps[self.mem_props.memory_types[index as usize].heap_index as usize].size;
+        (heap / 16).clamp(1 << 20, 64 << 20)
+    }
+
+    /// Give a `buffer_blocks` range back, freeing its block once empty.
+    pub(crate) fn free_block_range(&self, a: &suballoc::Allocation) {
+        let empty = self.buffer_blocks.lock().unwrap_or_else(|e| e.into_inner()).free(a);
+        if let Some(b) = empty {
+            unsafe { self.free_memory(b.memory) };
+        }
     }
 
     pub fn memory_type(&self, bits: u32, heap_type: HeapType) -> Result<u32> {
@@ -2759,20 +2829,20 @@ impl Drop for Logical {
                     }
                 }
             }
+            let mut dead_buffers = Vec::new();
             for q in &mut self.queues {
                 let inflight = std::mem::take(&mut *q.inflight.lock().unwrap());
-                for (_, h) in inflight.graveyard {
-                    h.destroy(&self.device);
-                }
-                for c in q.scratch_pool.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
-                    c.handles.destroy(&self.device);
-                }
+                dead_buffers.extend(inflight.graveyard.into_iter().map(|(_, h)| h));
+                dead_buffers.extend(q.scratch_pool.get_mut().unwrap_or_else(|e| e.into_inner()).drain().into_iter().map(|c| c.handles));
                 for p in inflight.lists_free.into_iter().chain(inflight.lists_pending.into_iter().map(|(_, p)| p)) {
                     self.device.destroy_command_pool(p.pool, None);
                 }
                 for (_, pool) in inflight.pools_dead {
                     self.device.destroy_command_pool(pool, None);
                 }
+            }
+            for h in dead_buffers {
+                h.destroy(self);
             }
             for (_, f) in self.framebuffers.get_mut().unwrap().drain() {
                 self.device.destroy_framebuffer(f, None);
@@ -2790,6 +2860,10 @@ impl Drop for Logical {
             if let Some(Markers::Amd { buffer, memory, .. }) = &self.markers {
                 self.device.destroy_buffer(*buffer, None);
                 self.device.free_memory(*memory, None);
+            }
+            // The kept empty blocks (`suballoc`), and blocks of buffers still alive (leaked).
+            for b in self.buffer_blocks.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+                self.device.free_memory(b.memory, None);
             }
             if self.pipeline_cache != vk::PipelineCache::null() {
                 // Written only when a pipeline added something to what was loaded.

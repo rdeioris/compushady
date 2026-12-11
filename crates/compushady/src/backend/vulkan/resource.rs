@@ -76,7 +76,7 @@ fn allocate(logical: &Logical, bits: u32, heap_type: HeapType, size: u64) -> std
     for index in types {
         let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let info = address_flags(logical, vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index), &mut flags_info);
-        match unsafe { logical.device.allocate_memory(&info, None) } {
+        match logical.allocate_memory(&info) {
             Ok(memory) => return Ok((memory, index)),
             Err(e @ (vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)) => last = e.to_string(),
             Err(e) => return Err(e.to_string()),
@@ -150,7 +150,7 @@ fn allocate_external(
         }
         None => info = info.push_next(&mut export).push_next(&mut dedicated_info),
     }
-    let memory = unsafe { logical.device.allocate_memory(&info, None) }.map_err(|e| e.to_string())?;
+    let memory = logical.allocate_memory(&info).map_err(|e| e.to_string())?;
     Ok((memory, index, size))
 }
 
@@ -179,7 +179,7 @@ impl VulkanHeap {
 
 impl Drop for VulkanHeap {
     fn drop(&mut self) {
-        unsafe { self.logical.device.free_memory(self.memory, None) };
+        unsafe { self.logical.free_memory(self.memory) };
     }
 }
 
@@ -1163,7 +1163,7 @@ impl Drop for VulkanResource {
                 }
             }
             if self.owned_memory != vk::DeviceMemory::null() {
-                d.free_memory(self.owned_memory, None);
+                self.logical.free_memory(self.owned_memory);
             }
             #[cfg(windows)]
             if let Some(h) = self.shared_handle.get() {
