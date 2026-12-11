@@ -36,13 +36,19 @@ impl RawBuffer {
         let info = super::sharing(vk::BufferCreateInfo::default(), logical.concurrent()).size(size.max(256)).usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
         let buffer = unsafe { d.create_buffer(&info, None) }.map_err(vkerr)?;
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
-        let index = logical.memory_type(req.memory_type_bits, if host_visible { HeapType::Upload } else { HeapType::Default })?;
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index).push_next(&mut flags), None) }
-            .map_err(|e| {
-                unsafe { d.destroy_buffer(buffer, None) };
-                Error::Backend(format!("unable to allocate acceleration structure memory: {e}"))
-            })?;
+        // Every type in turn: host-visible VRAM is a small heap other processes fill too, and
+        // system memory follows it (`Logical::memory_types`).
+        let types = logical.memory_types(req.memory_type_bits, if host_visible { HeapType::Upload } else { HeapType::Default });
+        let mut memory = Err(Error::Backend("no compatible vulkan memory type".into()));
+        for index in types {
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            memory = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index).push_next(&mut flags), None) }
+                .map_err(|e| Error::Backend(format!("unable to allocate acceleration structure memory: {e}")));
+            if memory.is_ok() {
+                break;
+            }
+        }
+        let memory = memory.inspect_err(|_| unsafe { d.destroy_buffer(buffer, None) })?;
         unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(vkerr)?;
         let address = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let mapped = if host_visible { unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(vkerr)? as *mut u8 } else { std::ptr::null_mut() };
