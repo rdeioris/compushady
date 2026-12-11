@@ -605,6 +605,7 @@ impl DeviceImpl for FakeDevice {
             draw_indirect_count: self.draw_indirect_count(),
             shading_rate: log.shading_rates.is_some(),
             shading_rate_image: log.shading_rates.is_some_and(|l| l.image),
+            max_views: 0,
             ..Default::default()
         }
     }

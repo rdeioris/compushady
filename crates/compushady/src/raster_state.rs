@@ -97,6 +97,8 @@ pub(crate) struct RasterState {
     pub topology: Topology,
     /// Samples per pixel of the targets the pipeline draws into (1: no multisampling).
     pub samples: u32,
+    /// The views a draw renders to (1: no multiview).
+    pub views: u32,
 }
 
 impl RasterState {
@@ -154,7 +156,7 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
     if let Some(b) = blend.iter().find(|b| b.write_mask.0 > ColorWrites::ALL.0) {
         return Err(Error::Value(format!("write mask {:#x}: only R, G, B and A (0x1, 0x2, 0x4, 0x8) exist", b.write_mask.0)));
     }
-    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1 };
+    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1, views: 1 };
     if state.uses_dual_source() {
         if state.rtv_formats.len() != 1 {
             return Err(Error::Value("dual-source blending (Src1 factors) needs exactly one colour target".into()));

@@ -1552,10 +1552,15 @@ class Rasterizer(_NamedBind):
         topology=TOPOLOGY_TRIANGLE_LIST,
         dynamic_cbv=None,
         samples=0,
+        views=0,
     ):
         """``samples``: samples per pixel of the targets the pipeline draws into; 0 (default)
         takes those of ``rtv``/``dsv``, or 1 for a pipeline of ``rtv_formats``/``dsv_format``. A
-        render pass refuses a pipeline whose count is not that of its targets."""
+        render pass refuses a pipeline whose count is not that of its targets.
+
+        ``views``: the views each draw renders to (multiview, up to ``device.max_views``), for a
+        render pass whose targets are 2D arrays of that many slices: view ``i`` goes to slice
+        ``i`` and the shaders read it as ``SV_ViewID``. With ``rtv_formats``/``dsv_format`` only."""
         if ms and vs:
             raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
         if amplification and not ms:
@@ -1582,6 +1587,7 @@ class Rasterizer(_NamedBind):
                 depth=depth,
                 cull=cull,
                 topology=topology,
+                views=views,
             )
         self.handle = create(
             rtv=[resource.handle for resource in rtv],

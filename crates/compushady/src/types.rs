@@ -178,6 +178,11 @@ pub struct Capabilities {
     /// of the targets. D3D12 with variable rate shading tier 2, Vulkan with
     /// `attachmentFragmentShadingRate` and dynamic rendering. Never without `shading_rate`.
     pub shading_rate_image: bool,
+    /// The most views one draw renders to (multiview: a render pass on the slices of 2D array
+    /// targets, a pipeline with [`RasterizerDesc::views`](crate::RasterizerDesc::views), the
+    /// shader reading `SV_ViewID`). 0: none. D3D12 with view instancing (4), Vulkan with
+    /// `multiview` (the device's `maxMultiviewViewCount`).
+    pub max_views: u32,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline

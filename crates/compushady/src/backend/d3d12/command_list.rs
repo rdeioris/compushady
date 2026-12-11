@@ -446,7 +446,9 @@ impl D3d12CommandList {
                 if let Class::Decaying(r) = class(c.view.as_ref()) {
                     // Pass targets are single 2D subresources: one mip of one slice (slice 0 of
                     // a baked array target of a one-shot draw).
-                    out.push(transition(&r.resource, target_subresource(c.view), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    for sub in target_subresources(c.view, pass.views, 0) {
+                        out.push(transition(&r.resource, sub, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    }
                 }
             }
             self.emit(&list, &out);
@@ -456,42 +458,43 @@ impl D3d12CommandList {
         let mut rtvs = Vec::with_capacity(pass.color.len());
         for c in pass.color {
             let r = resource(c.view.as_ref())?;
-            let sub = target_subresource(c.view);
+            let subs = target_subresources(c.view, pass.views, 0);
             let handle = self.rtvs.alloc(&self.logical, &mut self.keep)?;
             // The view's mip and first slice (slice 0 of a baked array target of a one-shot
             // draw), in the view's format: the subresource the barriers name.
-            let desc = r.texture_rtv_desc(true).ok_or_else(|| Error::Value("render targets are textures".into()))?;
+            // A multiview pass draws into every slice of the view: slice `i` is view `i`.
+            let desc = r.texture_rtv_desc(pass.views <= 1).ok_or_else(|| Error::Value("render targets are textures".into()))?;
             unsafe { device.CreateRenderTargetView(&r.resource, Some(&desc), handle) };
             rtvs.push(handle);
             match c.load {
                 Load::Load => {}
                 Load::Clear(color) => unsafe { list.ClearRenderTargetView(handle, &color, None) },
-                Load::DontCare => discard(&list, &r.resource, sub),
+                Load::DontCare => subs.iter().for_each(|sub| discard(&list, &r.resource, *sub)),
             }
             if !c.store {
-                self.discards.push((r.resource.clone(), sub));
+                self.discards.extend(subs.iter().map(|sub| (r.resource.clone(), *sub)));
             }
         }
         let mut dsv = None;
         if let Some(d) = &pass.depth {
             let r = resource(d.view.as_ref())?;
-            let sub = target_subresource(d.view);
+            let subs = target_subresources(d.view, pass.views, 0);
             let handle = self.dsvs.alloc(&self.logical, &mut self.keep)?;
-            let desc = r.texture_dsv_desc(true).ok_or_else(|| Error::Value("depth targets are depth textures".into()))?;
+            let desc = r.texture_dsv_desc(pass.views <= 1).ok_or_else(|| Error::Value("depth targets are depth textures".into()))?;
             unsafe { device.CreateDepthStencilView(&r.resource, Some(&desc), handle) };
             dsv = Some(handle);
             // The stencil plane (plane 1) of a depth-stencil target, discarded on its own.
-            let stencil_sub = r.texture_format().is_some_and(|f| f.has_stencil()).then(|| stencil_subresource(d.view));
+            let stencil_subs = if r.texture_format().is_some_and(|f| f.has_stencil()) { target_subresources(d.view, pass.views, 1) } else { Vec::new() };
             let (mut flags, mut depth, mut stencil) = (D3D12_CLEAR_FLAGS(0), 0.0, 0);
             match d.load {
                 Load::Load => {}
                 Load::Clear(v) => (flags, depth) = (flags | D3D12_CLEAR_FLAG_DEPTH, v),
-                Load::DontCare => discard(&list, &r.resource, sub),
+                Load::DontCare => subs.iter().for_each(|sub| discard(&list, &r.resource, *sub)),
             }
-            match (d.stencil, stencil_sub) {
-                (Load::Clear(v), _) => (flags, stencil) = (flags | D3D12_CLEAR_FLAG_STENCIL, v),
-                (Load::DontCare, Some(s)) => discard(&list, &r.resource, s),
-                _ => {}
+            match d.stencil {
+                Load::Clear(v) => (flags, stencil) = (flags | D3D12_CLEAR_FLAG_STENCIL, v),
+                Load::DontCare => stencil_subs.iter().for_each(|s| discard(&list, &r.resource, *s)),
+                Load::Load => {}
             }
             if flags.0 != 0 {
                 unsafe { list.ClearDepthStencilView(handle, flags, depth, stencil, None) };
@@ -499,9 +502,9 @@ impl D3d12CommandList {
             // The stencil is always stored: a DontCare one was discarded at the start already
             // and nothing writes it (StencilEnable is FALSE), so it goes with the depth.
             if !d.store {
-                self.discards.push((r.resource.clone(), sub));
-                if let (Load::DontCare, Some(s)) = (d.stencil, stencil_sub) {
-                    self.discards.push((r.resource.clone(), s));
+                self.discards.extend(subs.iter().map(|sub| (r.resource.clone(), *sub)));
+                if d.stencil == Load::DontCare {
+                    self.discards.extend(stencil_subs.iter().map(|s| (r.resource.clone(), *s)));
                 }
             }
         }
@@ -1059,22 +1062,15 @@ fn transitions(out: &mut Vec<D3D12_RESOURCE_BARRIER>, resource: &ID3D12Resource,
     }
 }
 
-/// The subresource a pass target draws to: its view's mip and first slice, plane 0 (mip 0 of
-/// slice 0 for a whole texture).
-fn target_subresource(view: &Arc<dyn ResourceImpl>) -> u32 {
-    match view.view_of() {
-        Some((parent, v)) => subresource(v.mips.start, v.slices.start, 0, parent.info().mips(), parent.info().slices()),
-        None => 0,
-    }
-}
-
-/// The stencil plane's subresource of a depth-stencil pass target: plane 1 of the subresource
-/// `target_subresource` names.
-fn stencil_subresource(view: &Arc<dyn ResourceImpl>) -> u32 {
-    match view.view_of() {
-        Some((parent, v)) => subresource(v.mips.start, v.slices.start, 1, parent.info().mips(), parent.info().slices()),
-        None => subresource(0, 0, 1, view.info().mips(), view.info().slices()),
-    }
+/// The subresources of `plane` (0, or 1: the stencil of a depth-stencil target) a pass of
+/// `views` views draws into: one per view from the target's first slice, as
+/// the barriers name them.
+fn target_subresources(view: &Arc<dyn ResourceImpl>, views: u32, plane: u32) -> Vec<u32> {
+    let (mip, first, mips, slices) = match view.view_of() {
+        Some((parent, v)) => (v.mips.start, v.slices.start, parent.info().mips(), parent.info().slices()),
+        None => (0, 0, view.info().mips(), view.info().slices()),
+    };
+    (0..views.max(1)).map(|i| subresource(mip, first + i, plane, mips, slices)).collect()
 }
 
 /// A UAV barrier on `resource`, or on every UAV access (`None`).
@@ -1098,7 +1094,7 @@ fn push_unique_global_uav(out: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     }
 }
 
-/// Discard subresource `sub` (the mip and slice a pass draws into, see `target_subresource`) of
+/// Discard subresource `sub` (the mip and slice a pass draws into, see `target_subresources`) of
 /// a pass target: its contents become undefined. Inside a pass the target is in RENDER_TARGET or
 /// DEPTH_WRITE: from the pass's barriers, or for the colour targets of an untracked pass from the
 /// transitions at the top of its segment (see `begin_render`).

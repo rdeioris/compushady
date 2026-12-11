@@ -3169,7 +3169,7 @@ unsafe fn array_arg<'a, T>(p: *const T, count: u32, what: &str) -> Result<&'a [T
 }
 
 /// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `dynamic_cbv`.
-unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, (dynamic_cbv, samples): (&[u32], u32), create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
+unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, (dynamic_cbv, samples, views): (&[u32], u32, u32), create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
     // SAFETY: every field is an integer, a float or a nullable pointer: all zeros is valid.
     let zeroed: CompushadyRasterizerDesc = unsafe { std::mem::zeroed() };
     let x = x.unwrap_or(&zeroed);
@@ -3190,6 +3190,7 @@ unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, (dynamic_cbv, s
         topology: topology(x.topology)?,
         dynamic_cbv,
         samples,
+        views,
         ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
     };
     create(desc).check()
@@ -3216,7 +3217,7 @@ pub unsafe extern "C" fn compushady_device_create_rasterizer2(
         let d = unsafe { obj(device)? };
         let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
-        let r = unsafe { with_raster_desc(desc.as_ref(), (&[], 0), |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
+        let r = unsafe { with_raster_desc(desc.as_ref(), (&[], 0, 0), |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
@@ -3234,13 +3235,16 @@ pub struct CompushadyRasterizerDesc2 {
     /// for a pipeline of formats. Added after the first version of the struct: a `struct_size`
     /// that stops before it is read as 0.
     pub samples: u32,
+    /// The views each draw renders to (multiview, `compushady_device_max_views`); 0 and 1: one.
+    /// Added after `samples`: a `struct_size` that stops before it is read as 0.
+    pub views: u32,
 }
 
 /// The `CompushadyRasterizerDesc` of `desc` (NULL: all zero), with its dynamic constant buffers
 /// and sample count.
-unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, (&'a [u32], u32)), i32> {
+unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, (&'a [u32], u32, u32)), i32> {
     if desc.is_null() {
-        return Ok((None, (&[], 0)));
+        return Ok((None, (&[], 0, 0)));
     }
     // The struct as it was before `samples`: the same call, with no sample count.
     let first = std::mem::offset_of!(CompushadyRasterizerDesc2, samples);
@@ -3249,8 +3253,10 @@ unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Op
         return Err(value_error(format!("CompushadyRasterizerDesc2.struct_size is {size}, less than the {first} bytes of its first version")));
     }
     let samples = if size >= first + std::mem::size_of::<u32>() { unsafe { (&raw const (*desc).samples).read_unaligned() } } else { 0 };
+    let views_at = std::mem::offset_of!(CompushadyRasterizerDesc2, views);
+    let views = if size >= views_at + std::mem::size_of::<u32>() { unsafe { (&raw const (*desc).views).read_unaligned() } } else { 0 };
     let (inner, dynamic_cbv, count) = unsafe { (&(*desc).desc, (*desc).dynamic_cbv, (*desc).dynamic_cbv_count) };
-    Ok((Some(inner), (unsafe { dynamic_cbv_arg(dynamic_cbv, count)? }, samples)))
+    Ok((Some(inner), (unsafe { dynamic_cbv_arg(dynamic_cbv, count)? }, samples, views)))
 }
 
 /// `compushady_device_create_rasterizer2` with a size-prefixed `desc` (NULL: all zero), which
@@ -3753,6 +3759,13 @@ fn shading_rate(rate: u32) -> Result<cs::ShadingRate, i32> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_has_shading_rate(device: *const CompushadyDevice) -> u32 {
     unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().shading_rate) as u32
+}
+
+/// The most views one draw renders to (`Capabilities::max_views`: a render pass on 2D array
+/// targets, one slice per view, and a pipeline with `CompushadyRasterizerDesc2.views`); 0: none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_max_views(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.map_or(0, |d| d.0.capabilities().max_views)
 }
 
 /// 1 when render passes take a shading rate image (`Capabilities::shading_rate_image`).

@@ -312,6 +312,8 @@ pub(crate) struct Logical {
     pub mesh_shader: bool,
     /// Variable rate shading (OPTIONS6): tier 1 shades draws at a rate, tier 2 adds images.
     pub shading_rates: Option<crate::ShadingRateLimits>,
+    /// View instancing (OPTIONS3, any tier; pipeline state streams need ID3D12Device2).
+    pub view_instancing: bool,
     pub tiled_resources: bool,
     pub bindless: bool,
     /// `D3D12_FEATURE_DATA_D3D12_OPTIONS::ResourceBindingTier` (1, 2 or 3).
@@ -1236,6 +1238,7 @@ impl D3d12Device {
             {
                 (options3.WriteBufferImmediateSupportFlags, options3.CopyQueueTimestampQueriesSupported.as_bool())
             } else {
+                options3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
                 (D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT, false)
             };
             // An adopted debug device (the cast fails on others) uses the exporter's queue only to
@@ -1258,6 +1261,7 @@ impl D3d12Device {
                 draw_signatures: Mutex::default(),
                 mesh_shader,
                 shading_rates,
+                view_instancing: options3.ViewInstancingTier.0 > D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED.0 && device.cast::<ID3D12Device2>().is_ok(),
                 unrestricted_copy_offsets,
                 shader_16bit,
                 int64_ops,
@@ -1323,6 +1327,7 @@ impl DeviceImpl for D3d12Device {
             draw_indirect_count: self.draw_indirect_count(),
             shading_rate: l.as_ref().is_some_and(|l| l.shading_rates.is_some()),
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rates.is_some_and(|s| s.image)),
+            max_views: if l.as_ref().is_some_and(|l| l.view_instancing) { D3D12_MAX_VIEW_INSTANCE_COUNT } else { 0 },
         }
     }
     fn int64_ops(&self) -> bool {

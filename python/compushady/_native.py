@@ -327,7 +327,7 @@ class _RasterizerDesc(ctypes.Structure):
 
 
 class _RasterizerDesc2(ctypes.Structure):
-    _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32), ("samples", ctypes.c_uint32)]
+    _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32), ("samples", ctypes.c_uint32), ("views", ctypes.c_uint32)]
 
 
 class _ComputeDesc(ctypes.Structure):
@@ -725,6 +725,7 @@ _sig(
 _sig("compushady_device_mesh_shader_limits", [_vp, _vp])
 _sig("compushady_device_has_shading_rate", [_vp], _u32)
 _sig("compushady_device_has_shading_rate_image", [_vp], _u32)
+_sig("compushady_device_max_views", [_vp], _u32)
 _sig("compushady_device_shading_rate_limits", [_vp, _vp])
 _sig("compushady_shading_rate_image_value", [_u32], _u32)
 _sig("compushady_device_create_shading_rate_image", [_vp, _u32, _u32, _out])
@@ -1475,6 +1476,7 @@ class Device(_Handle):
         topology=0,
         dynamic_cbv=(),
         samples=0,
+        views=0,
     ):
         """``blend``: one ((src, dst, op), (src, dst, op), write_mask) per colour target (colour,
         then alpha); ``depth``: (compare, write, bias constant, bias slope, bias clamp) or None
@@ -1527,6 +1529,7 @@ class Device(_Handle):
         desc2.desc = desc
         desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
         desc2.samples = samples
+        desc2.views = views
         rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer3, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc2),))))
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         rasterizer._heap = heap
@@ -1663,6 +1666,11 @@ class Device(_Handle):
         """Draws take a shading rate (``Capabilities::shading_rate``): D3D12 and Vulkan devices
         with variable rate shading."""
         return bool(_lib.compushady_device_has_shading_rate(self))
+
+    @property
+    def max_views(self):
+        """The most views one draw renders to (multiview; 0: none)."""
+        return _lib.compushady_device_max_views(self)
 
     @property
     def has_shading_rate_image(self):

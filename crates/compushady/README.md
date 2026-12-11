@@ -402,6 +402,34 @@ and `ShadingRateImage`.
 `examples/shading_rate.rs` draws with an image that is fine in the middle and coarse at the
 edges.
 
+## Multiview
+
+One draw can render to several views at once (`Capabilities::max_views`: 4 on D3D12 with view
+instancing, the device's `maxMultiviewViewCount` on Vulkan with dynamic rendering, 0 on Metal
+and wgpu): the two eyes of a headset, the cascades of a shadow map. The targets of the render
+pass are 2D arrays (or views of several slices of one) with one slice per view, the pipeline
+has that many `RasterizerDesc::views`, and the shaders read the view as `SV_ViewID` (HLSL
+profiles 6.1 and up; `@builtin(view_index)` in WGSL). View `i` goes to slice `i`.
+
+```rust,no_run
+# use compushady::*;
+# fn run(device: Device, vs: Shader, ps: Shader, cameras: Buffer) -> Result<()> {
+let eyes = device.create_texture(TextureDesc::d2(1024, 1024, Format::R8G8B8A8_UNORM).with_slices(2))?;
+let depth = device.create_texture(TextureDesc::d2(1024, 1024, Format::D32_FLOAT).with_slices(2))?;
+let rasterizer = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], dsv_format: Some(Format::D32_FLOAT), cbv: &[&cameras], views: 2, ..Default::default() })?;
+let mut list = device.create_command_list()?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear([0.0; 4]), store: true }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) })?;
+list.draw(&rasterizer, 36, 1, 0, 0, &[])?; // both eyes
+list.end_render()?;
+device.submit(list)?.wait()?;
+# Ok(())
+# }
+```
+
+Every target of the pass has the same number of slices, and a pipeline draws only in passes
+of its number of views. A view of one slice is still an ordinary target. Not with
+multisampling, shading rate images, mesh shaders or baked targets (`rtv`/`dsv`).
+
 ## Reusable command lists
 
 A renderer that runs the same passes every frame can record them once and submit them again.

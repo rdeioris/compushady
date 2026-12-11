@@ -472,7 +472,7 @@ fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTarg
     };
     let tile = logical.shading_rate.as_ref().map_or(0, |(_, l)| l.image_tile_size);
     let shading_rate = pass.shading_rate.map(|image| resource(&**image)?.attachment_view().map(|(view, _)| (view, tile))).transpose()?;
-    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples, shading_rate })
+    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples, views: pass.views, shading_rate })
 }
 
 impl CommandListImpl for VulkanCommandList {

@@ -1569,6 +1569,12 @@ impl CommandList {
                 r.state.samples, pass.samples, pass.samples
             )));
         }
+        if r.state.views != pass.views {
+            return Err(Error::Value(format!(
+                "the pipeline draws to {} view(s), the targets of the render pass have {}: create the pipeline with views: {}",
+                r.state.views, pass.views, pass.views
+            )));
+        }
         let mut uses = self.take_uses();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.
@@ -1773,7 +1779,7 @@ impl CommandList {
     /// depth target view is `Plane::All` (spec §4.1). `arrays` lets a whole 2D array, or a view of
     /// one mip of the whole array, through (the one-shot `Rasterizer::draw_indexed` on baked
     /// targets: slice 0, like `Rasterizer::draw`).
-    fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>, samples: &mut Option<u32>) -> Result<Format> {
+    fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>, samples: &mut Option<u32>, views: &mut Option<u32>) -> Result<Format> {
         self.check_device(&t.device)?;
         let (texture, view) = match t.backend_impl().view_of() {
             Some((parent, v)) => (parent, Some(v)),
@@ -1783,14 +1789,18 @@ impl CommandList {
         if tex.dimension != TextureDimension::D2 {
             return Err(Error::Value("render pass targets must be 2D textures or views of them".into()));
         }
+        // Several slices: one view of a multiview pass each (baked targets draw into the first).
+        let slices = view.map_or(tex.slices, |v| v.slices.len() as u32).max(1);
         match view {
-            None if tex.slices > 1 && !arrays => return Err(Error::Value("an array texture is a render pass target through a view of one slice (ViewDesc::with_slices)".into())),
-            // baked targets: a mip view of the whole array draws into its first slice, as on the texture
-            Some(v) if v.mips.len() != 1 || (v.slices.len() != 1 && !(arrays && v.slices == (0..tex.slices))) => {
-                return Err(Error::Value(format!("a render pass target view shows one mip and one slice ({} mips, {} slices given)", v.mips.len(), v.slices.len())));
+            Some(v) if v.mips.len() != 1 => {
+                return Err(Error::Value(format!("a render pass target view shows one mip ({} given)", v.mips.len())));
             }
             Some(v) if v.plane != Plane::All => return Err(Error::Value("a plane view cannot be a render pass target".into())),
             _ => {}
+        }
+        let target_views = if arrays { 1 } else { slices };
+        if *views.get_or_insert(target_views) != target_views {
+            return Err(Error::Value(format!("render pass targets must have the same number of slices, one per view ({} and {} given)", views.unwrap_or(1), target_views)));
         }
         let format = view.map_or(tex.format, |v| v.format);
         if format.is_depth() != depth {
@@ -1848,9 +1858,10 @@ impl CommandList {
         }
         let mut size = None;
         let mut samples = None;
+        let mut pass_views = None;
         let mut colors = Vec::with_capacity(desc.color.len());
         for c in desc.color {
-            colors.push(self.check_target(c.view, false, arrays, &mut size, &mut samples)?);
+            colors.push(self.check_target(c.view, false, arrays, &mut size, &mut samples, &mut pass_views)?);
         }
         let depth = match &desc.depth {
             Some(d) => {
@@ -1859,7 +1870,7 @@ impl CommandList {
                         return Err(Error::Value(format!("depth clear value {value} is outside [0, 1]")));
                     }
                 }
-                let format = self.check_target(d.view, true, arrays, &mut size, &mut samples)?;
+                let format = self.check_target(d.view, true, arrays, &mut size, &mut samples, &mut pass_views)?;
                 if d.stencil != Load::DontCare && !format.has_stencil() {
                     return Err(Error::Value(format!("a stencil load needs a depth-stencil format ({format:?} has no stencil)")));
                 }
@@ -1867,6 +1878,16 @@ impl CommandList {
             }
             None => None,
         };
+        let pass_views = pass_views.unwrap_or(1);
+        if pass_views > 1 {
+            let max = self.device.capabilities().max_views;
+            if pass_views > max {
+                return Err(Error::Unsupported(format!("render pass targets of {pass_views} slices (one view each; Capabilities::max_views is {max}): use a view of one slice")));
+            }
+            if samples.unwrap_or(1) > 1 {
+                return Err(Error::Unsupported("multisampled targets of several views".into()));
+            }
+        }
         let views: Vec<(ResourceKey, Vec<Sub>)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
         for (i, a) in views.iter().enumerate() {
             if views[..i].iter().any(|b| a.0 == b.0 && a.1.iter().any(|x| b.1.iter().any(|y| overlaps(*x, *y)))) {
@@ -1889,6 +1910,7 @@ impl CommandList {
         ));
         if let Some(pass) = self.pass.as_mut() {
             pass.samples = samples.unwrap_or(1);
+            pass.views = pass_views;
             // A pass of many draws: its command Vec is megabytes, which the system allocator
             // would map and unmap at every pass.
             if let Some(spare) = self.device.spare_commands.lock().unwrap_or_else(|e| e.into_inner()).pop() {
@@ -1935,7 +1957,7 @@ impl CommandList {
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
-        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
+        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
             match c {
@@ -2041,8 +2063,8 @@ impl CommandList {
         if !image.backend_impl().is_shading_rate_image() {
             return Err(Error::Value("not a shading rate image: create it with Device::create_shading_rate_image".into()));
         }
-        if pass.samples > 1 {
-            return Err(Error::Unsupported("shading rate images in a multisampled render pass".into()));
+        if pass.samples > 1 || pass.views > 1 {
+            return Err(Error::Unsupported("shading rate images in a multisampled or multiview render pass".into()));
         }
         if pass.shading_rate_image.is_some() || pass.shading_rate_set || pass.drawn {
             return Err(Error::Value("set_shading_rate_image comes once in a render pass, before its draws and without set_shading_rate".into()));
@@ -3027,7 +3049,8 @@ mod tests {
         let array = device.create_texture(TextureDesc { slices: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
         let mut list = device.create_command_list().unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&sparse)], depth: None })), "sparse");
-        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&array)], depth: None })), "array");
+        // One view per slice, on a device with views (the fake one has none).
+        assert!(matches!(list.begin_render(&RenderPassDesc { color: &[color(&array)], depth: None }), Err(Error::Unsupported(_))), "array");
         device.submit(list).unwrap();
     }
 

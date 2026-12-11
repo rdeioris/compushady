@@ -950,6 +950,7 @@ impl D3d12Compute {
         formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
         let target_count = rtv_formats.len() as u32;
         let samples = state.samples.max(1);
+        let views = state.views;
         // What the pipeline library names a graphics pipeline by, besides its shaders and root
         // signature: everything the state structs above were made from.
         let state_name = format!("{state:?} {:?} {} {}", rtv_formats.iter().map(|f| f.0).collect::<Vec<_>>(), dsv_format.0, topology_type.0);
@@ -990,6 +991,38 @@ impl D3d12Compute {
                     return pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Mesh Pipeline State: {e}")));
                 }
             };
+            if views > 1 {
+                // View instancing exists only in pipeline state streams: view `i` goes to slice
+                // `i` of the targets, through the one viewport.
+                let device2: ID3D12Device2 = d.cast().map_err(|_| Error::Unsupported("view instancing (ID3D12Device2)".into()))?;
+                let locations: Vec<D3D12_VIEW_INSTANCE_LOCATION> = (0..views).map(|i| D3D12_VIEW_INSTANCE_LOCATION { ViewportArrayIndex: 0, RenderTargetArrayIndex: i }).collect();
+                let mut stream = PipelineStream::default();
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root_signature.as_raw());
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &bytecode(vs));
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &bytecode(ps));
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rasterizer);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &depth_stencil);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &topology_type);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: target_count });
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv_format);
+                stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &DXGI_SAMPLE_DESC { Count: samples, Quality: 0 });
+                stream.push(
+                    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+                    &D3D12_VIEW_INSTANCING_DESC { ViewInstanceCount: views, pViewInstanceLocations: locations.as_ptr(), Flags: D3D12_VIEW_INSTANCING_FLAG_NONE },
+                );
+                let words = stream.words();
+                let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: words.as_ptr() as *mut _ };
+                let pipeline = library_logical.pipeline_state(
+                    |k| {
+                        k.str("views").bytes(root_bytes).bytes(&vs.code).bytes(&ps.code).str(&state_name);
+                    },
+                    |library, name| unsafe { library.LoadPipeline::<_, ID3D12PipelineState>(name, &stream_desc) },
+                    || unsafe { device2.CreatePipelineState::<ID3D12PipelineState>(&stream_desc) },
+                );
+                return pipeline.map(Pipeline::State).map_err(|e| Error::Value(format!("Unable to create Multiview Pipeline State: {e}")));
+            }
             let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
                 VS: bytecode(vs),

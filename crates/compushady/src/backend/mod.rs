@@ -611,6 +611,10 @@ pub struct RenderPassImpl<'a> {
     pub height: u32,
     /// Samples per pixel of every target (1: no multisampling).
     pub samples: u32,
+    /// The views of the pass (above 1: multiview): every target is a 2D array, or a view of
+    /// that many slices of one, and view `i` of a draw goes to slice `i`. The core sends at
+    /// most `Capabilities::max_views`.
+    pub views: u32,
     /// The shading rate image of the whole pass (from `DeviceImpl::create_shading_rate_image`,
     /// of the size of the pass's targets in tiles): each draw is shaded at its tile's rate.
     /// The core sends none to a backend without `Capabilities::shading_rate_image`.

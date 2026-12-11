@@ -140,11 +140,23 @@ fn uses_int64_atomics(module: &Module) -> bool {
     module.types.iter().any(|(_, ty)| matches!(ty.inner, TypeInner::Atomic(naga::Scalar { width: 8, .. })))
 }
 
-/// The DXC profile of an entry point (`cs_6_0`, `vs_6_0` or `ps_6_0`; the 6.6 ones for modules
-/// with 64-bit atomics).
+/// Whether a module reads `@builtin(view_index)` (HLSL `SV_ViewID`), which exists from shader
+/// model 6.1: as an entry point argument or result, or a member of a struct (one of those).
+fn uses_view_index(module: &Module) -> bool {
+    let view = |b: &Option<naga::Binding>| matches!(b, Some(naga::Binding::BuiltIn(naga::BuiltIn::ViewIndex)));
+    module.entry_points.iter().any(|e| e.function.arguments.iter().any(|a| view(&a.binding)) || e.function.result.as_ref().is_some_and(|r| view(&r.binding)))
+        || module.types.iter().any(|(_, ty)| matches!(&ty.inner, TypeInner::Struct { members, .. } if members.iter().any(|m| view(&m.binding))))
+}
+
+/// The DXC profile of an entry point (`cs_6_0`, `vs_6_0` or `ps_6_0`; the 6.1 ones for modules
+/// that read the view index, the 6.6 ones for modules with 64-bit atomics).
 pub fn hlsl_profile(module: &Module, entry_point: &str) -> Result<&'static str> {
     let sm66 = uses_int64_atomics(module);
+    let sm61 = uses_view_index(module);
     Ok(match any_entry(module, entry_point)?.stage {
+        ShaderStage::Vertex if sm61 && !sm66 => "vs_6_1",
+        ShaderStage::Fragment if sm61 && !sm66 => "ps_6_1",
+        ShaderStage::Compute if sm61 && !sm66 => "cs_6_1",
         ShaderStage::Vertex if sm66 => "vs_6_6",
         ShaderStage::Fragment if sm66 => "ps_6_6",
         ShaderStage::Compute if sm66 => "cs_6_6",
@@ -178,7 +190,13 @@ pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u
     let options = hlsl::Options {
         // naga writes the same text for 64-bit atomics at 6.0 and 6.6; the profile is what DXC
         // checks (`hlsl_profile`).
-        shader_model: if uses_int64_atomics(module) { hlsl::ShaderModel::V6_6 } else { hlsl::ShaderModel::V6_0 },
+        shader_model: if uses_int64_atomics(module) {
+            hlsl::ShaderModel::V6_6
+        } else if uses_view_index(module) {
+            hlsl::ShaderModel::V6_1
+        } else {
+            hlsl::ShaderModel::V6_0
+        },
         binding_map,
         immediates_target: Some(hlsl::BindTarget { space: 0, register: cbv_count, ..Default::default() }),
         ..Default::default()

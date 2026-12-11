@@ -192,6 +192,8 @@ pub(crate) struct OpenPass {
     pub size: (u32, u32),
     /// Samples per pixel of the targets.
     pub samples: u32,
+    /// The views of the pass: the slices of its targets (1: no multiview).
+    pub views: u32,
     /// The index buffer bound by `set_index_buffer`: (format, offset, buffer size).
     pub index: Option<(IndexFormat, u64, u64)>,
     /// A draw reaches resources the tracker cannot see (a heap or bindless slots) without a
@@ -225,7 +227,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, depth, formats, size, samples: 1, index: None, untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
+        Self { color, depth, formats, size, samples: 1, views: 1, index: None, untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
     }
 
     /// The index of `p` among the pass's pipelines, added if it is not the last one.

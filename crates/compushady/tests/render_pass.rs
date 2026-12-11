@@ -237,7 +237,9 @@ fn pass_rules() {
             Err(e) => println!("{backend:?}: mip views skipped ({e:?})"),
         }
         let array = device.create_texture(TextureDesc { slices: 2, ..TextureDesc::d2(16, 16, RGBA) }).unwrap();
-        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&array, Load::Load)], depth: None })), "{backend:?}: an array target");
+        // An array is a multiview pass, one view per slice (tests/multiview.rs), where the device has views.
+        let views = device.create_command_list().unwrap().begin_render(&RenderPassDesc { color: &[color(&array, Load::Load)], depth: None });
+        assert!(if device.capabilities().max_views >= 2 { views.is_ok() } else { matches!(views, Err(Error::Unsupported(_))) }, "{backend:?}: an array target");
         // 3D textures are never targets, in a pass or baked (wgpu passes no depth slice).
         let volume = device.create_texture(TextureDesc::d3(16, 16, 2, RGBA)).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&volume, Load::Load)], depth: None })), "{backend:?}: a 3D target");
@@ -1063,9 +1065,15 @@ fn one_shot_draws_on_array_targets() {
         r.draw(3, 1, 0, 0, &solid(GREEN)).unwrap();
         assert_eq!(pixel(&device, &t, 13, 8), [255, 0, 0, 255], "{backend:?}: one-shot indexed draw into slice 0");
         assert_eq!(pixel(&device, &t, 2, 8), [0, 255, 0, 255], "{backend:?}: one-shot draw into slice 0");
-        // Still refused in a pass of the caller's.
+        // In a pass of the caller's the array is a multiview pass, which this pipeline (one
+        // view) does not draw in.
         let mut list = device.create_command_list().unwrap();
-        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load)], depth: None })), "{backend:?}: an array target in a pass");
+        match list.begin_render(&RenderPassDesc { color: &[color(&t, Load::Load)], depth: None }) {
+            Ok(()) => assert!(value(list.draw(&r, 3, 1, 0, 0, &solid(GREEN))), "{backend:?}: a one view pipeline in a multiview pass"),
+            Err(Error::Unsupported(_)) => assert!(device.capabilities().max_views < 2, "{backend:?}"),
+            Err(e) => panic!("{backend:?}: {e}"),
+        }
+        drop(list);
         assert_clean(&device, "array targets");
     }
 }

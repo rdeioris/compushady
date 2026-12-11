@@ -222,7 +222,9 @@ fn render_into_one_slice() {
         let both = supported!(device, m.view(&ViewDesc::new()));
         let mut list = device.create_command_list().unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &both, load: Load::DontCare, store: true }], depth: None })), "{b:?}");
-        assert!(value(list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: true }], depth: None })), "{b:?}: a whole array");
+        // A whole array is a multiview pass, one view per slice (tests/multiview.rs).
+        let whole = device.create_command_list().unwrap().begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: true }], depth: None });
+        assert!(if device.capabilities().max_views >= 4 { whole.is_ok() } else { matches!(whole, Err(Error::Unsupported(_))) }, "{b:?}: a whole array");
         clean(&device);
     }
 }

@@ -25,6 +25,8 @@ pub(crate) struct PassTargets {
     pub height: u32,
     /// Samples per pixel of every target.
     pub samples: u32,
+    /// The views of the pass (above 1: multiview over the first layers of the attachments).
+    pub views: u32,
     /// The shading rate image's view and the side of its tiles (dynamic rendering only).
     pub shading_rate: Option<(vk::ImageView, u32)>,
 }
@@ -42,6 +44,9 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             // The same view, in the same layout, with the stencil's own load op.
             let stencil = t.depth.as_ref().zip(t.stencil).map(|(d, load)| attachment(d).load_op(load).store_op(vk::AttachmentStoreOp::STORE));
             let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
+            if t.views > 1 {
+                info = info.view_mask((1 << t.views) - 1);
+            }
             if let Some(depth) = depth.as_ref() {
                 info = info.depth_attachment(depth);
             }
@@ -59,7 +64,7 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             }
             unsafe { dr.cmd_begin_rendering(cmd, &info) };
         }
-        None if t.shading_rate.is_some() => return Err(crate::Error::Unsupported("shading rate images without VK_KHR_dynamic_rendering".into())),
+        None if t.shading_rate.is_some() || t.views > 1 => return Err(crate::Error::Unsupported("shading rate images and multiview without VK_KHR_dynamic_rendering".into())),
         None => begin_fallback(logical, cmd, t, area)?,
     }
     set_defaults(&logical.device, cmd, t.width, t.height);

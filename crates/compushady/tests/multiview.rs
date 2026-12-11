@@ -1,0 +1,157 @@
+//! Multiview: one draw renders to every slice of 2D array targets, the shaders reading the
+//! view as `SV_ViewID` (`@builtin(view_index)` in WGSL).
+
+mod debug_common;
+use compushady::*;
+use debug_common::*;
+
+const SIZE: u32 = 16;
+const RGBA: Format = Format::R8G8B8A8_UNORM;
+const DEPTH: Format = Format::D32_FLOAT;
+
+/// A full target triangle per view: the view's tint, at the view's depth.
+const HLSL: &str = r#"
+cbuffer Eyes : register(b0) { float4 tint[2]; float4 depth[2]; };
+float4 vs(uint id : SV_VertexID, uint view : SV_ViewID) : SV_Position {
+    float2 p = float2((id << 1) & 2, id & 2) * 2.0 - 1.0;
+    return float4(p, depth[view].x, 1);
+}
+float4 ps(uint view : SV_ViewID) : SV_Target { return tint[view]; }
+
+// The second pass: what the first one left in the same view of its colour and depth.
+Texture2DArray<float4> colour : register(t0);
+Texture2DArray<float> depths : register(t1);
+float4 vs_read(uint id : SV_VertexID) : SV_Position {
+    return float4(float2((id << 1) & 2, id & 2) * 2.0 - 1.0, 0, 1);
+}
+float4 ps_read(float4 pos : SV_Position, uint view : SV_ViewID) : SV_Target {
+    int4 at = int4(pos.xy, view, 0);
+    return float4(colour.Load(at).r, depths.Load(at), colour.Load(at).b, 1);
+}
+"#;
+
+const WGSL: &str = r#"
+struct Eyes { tint: array<vec4<f32>, 2>, depth: array<vec4<f32>, 2> }
+@group(0) @binding(0) var<uniform> eyes: Eyes;
+@group(0) @binding(1) var colour: texture_2d_array<f32>;
+@group(0) @binding(2) var depths: texture_depth_2d_array;
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) view: u32 }
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(view_index) view: u32) -> Out {
+    let p = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    return Out(vec4<f32>(p, eyes.depth[view].x, 1.0), view);
+}
+@fragment
+fn ps(in: Out) -> @location(0) vec4<f32> { return eyes.tint[in.view]; }
+
+@vertex
+fn vs_read(@builtin(vertex_index) id: u32, @builtin(view_index) view: u32) -> Out {
+    let p = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u)) * 2.0 - 1.0;
+    return Out(vec4<f32>(p, 0.0, 1.0), view);
+}
+@fragment
+fn ps_read(in: Out) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(in.pos.xy);
+    let c = textureLoad(colour, at, i32(in.view), 0);
+    return vec4<f32>(c.r, textureLoad(depths, at, i32(in.view), 0), c.b, 1.0);
+}
+"#;
+
+fn multiview() -> Vec<Device> {
+    devices().into_iter().inspect(|d| println!("{:?}: max_views {}", d.backend(), d.capabilities().max_views)).filter(|d| d.capabilities().max_views >= 2).collect()
+}
+
+fn array(device: &Device, format: Format) -> Texture {
+    device.create_texture(TextureDesc::d2(SIZE, SIZE, format).with_slices(2)).unwrap()
+}
+
+/// The centre pixel of slice `slice`.
+fn centre(device: &Device, t: &Texture, slice: u32) -> [u8; 4] {
+    let rb = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    t.copy_to(&rb, &CopyRegion { src_slice: slice, ..Default::default() }).unwrap();
+    let all = rb.readback2d(t.row_pitch(), SIZE, SIZE, 4).unwrap();
+    all[((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize..][..4].try_into().unwrap()
+}
+
+fn eyes(device: &Device) -> Buffer {
+    let b = device.create_buffer(BufferDesc { size: 256, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+    // Red at depth 0.25 for view 0, blue at depth 0.75 for view 1.
+    let v: [f32; 16] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.0, 0.0, 0.75, 0.0, 0.0, 0.0];
+    b.upload(&v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(), 0).unwrap();
+    b
+}
+
+/// One draw fills both slices of the colour and depth arrays, each from its view; a second
+/// multiview pass then reads them by view.
+fn two_passes(device: &Device, shaders: [Shader; 4], what: &str) {
+    let [vs, ps, vs_read, ps_read] = shaders;
+    let (colour, depth, out) = (array(device, RGBA), array(device, DEPTH), array(device, RGBA));
+    let eyes = eyes(device);
+    let depth_state = DepthState { compare: CompareOp::Always, ..Default::default() };
+    let first = device
+        .create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(DEPTH), cbv: &[&eyes], cull: CullMode::None, depth: depth_state, views: 2, ..Default::default() })
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let second = device
+        .create_rasterizer(&vs_read, &ps_read, RasterizerDesc { rtv_formats: &[RGBA], srv: &[&colour, &depth], cull: CullMode::None, views: 2, ..Default::default() })
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    for _ in 0..2 {
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc {
+            color: &[ColorTarget { view: &colour, load: Load::Clear([0.0; 4]), store: true }],
+            depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)),
+        })
+        .unwrap();
+        list.draw(&first, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.draw(&second, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+    }
+    assert_eq!(centre(device, &colour, 0), [255, 0, 0, 255], "{what}: view 0");
+    assert_eq!(centre(device, &colour, 1), [0, 0, 255, 255], "{what}: view 1");
+    assert_eq!(centre(device, &out, 0), [255, 64, 0, 255], "{what}: view 0 read back");
+    assert_eq!(centre(device, &out, 1), [0, 191, 255, 255], "{what}: view 1 read back");
+    clean(device);
+}
+
+#[test]
+fn hlsl_views() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in multiview() {
+        let s = |entry, profile| shaders::hlsl(HLSL, entry, profile);
+        two_passes(&device, [s("vs", "vs_6_1"), s("ps", "ps_6_1"), s("vs_read", "vs_6_1"), s("ps_read", "ps_6_1")], &format!("{:?} HLSL", device.backend()));
+    }
+}
+
+#[test]
+fn wgsl_views() {
+    for device in multiview() {
+        if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let s = |entry| shaders::wgsl(WGSL, entry);
+        two_passes(&device, [s("vs"), s("ps"), s("vs_read"), s("ps_read")], &format!("{:?} WGSL", device.backend()));
+    }
+}
+
+#[test]
+fn views_must_agree() {
+    for device in devices().into_iter().filter(|d| d.capabilities().rasterizer) {
+        let max = device.capabilities().max_views;
+        let (colour, depth, single) = (array(&device, RGBA), array(&device, DEPTH), device.create_texture(TextureDesc::d2(SIZE, SIZE, DEPTH)).unwrap());
+        let mut list = device.create_command_list().unwrap();
+        let targets = [ColorTarget { view: &colour, load: Load::DontCare, store: true }];
+        let pass = |depth| RenderPassDesc { color: &targets, depth: Some(DepthTarget::new(depth, Load::Clear(1.0), true)) };
+        // Arrays of different slice counts are never one pass.
+        assert!(matches!(list.begin_render(&pass(&single)), Err(Error::Value(_))), "{:?}", device.backend());
+        match list.begin_render(&pass(&depth)) {
+            Ok(()) => assert!(max >= 2),
+            Err(Error::Unsupported(_)) => assert!(max < 2),
+            Err(e) => panic!("{:?}: {e}", device.backend()),
+        }
+    }
+}

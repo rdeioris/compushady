@@ -617,6 +617,8 @@ pub(crate) struct Logical {
     pub astc_hdr: bool,
     /// The sampler Y′CbCr conversion feature (Vulkan 1.1), which NV12 images need.
     pub ycbcr: bool,
+    /// The views of a multiview pass (`maxMultiviewViewCount`; 0 without the feature).
+    pub max_views: u32,
     /// Image views may change the component count or bit sizes of their image's format (false
     /// on portability devices without imageViewFormatReinterpretation).
     pub view_reinterpretation: bool,
@@ -1074,6 +1076,7 @@ chosen!(
     external_memory,
     shading_rate,
     shading_rate_image,
+    multiview,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
@@ -1462,6 +1465,13 @@ impl VulkanDevice {
                 i.get_physical_device_features2(self.physical, &mut f2);
                 y.sampler_ycbcr_conversion != 0
             };
+            // Multiview (Vulkan 1.1 core), for passes opened by dynamic rendering only.
+            let multiview = vulkan11 && dynamic_rendering && {
+                let mut m = vk::PhysicalDeviceMultiviewFeatures::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut m);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                m.multiview != 0
+            };
             // Portability devices (MoltenVK): views with other components or bit sizes than their
             // image (NV12's R8 and R8G8 plane views) need imageViewFormatReinterpretation, enabled
             // when the device has it. Without the extension there is no such restriction.
@@ -1533,6 +1543,7 @@ impl VulkanDevice {
                 dynamic_rendering,
                 astc_hdr,
                 ycbcr,
+                multiview,
                 view_reinterpretation,
                 shader_16bit,
                 push_constant16,
@@ -1662,6 +1673,10 @@ impl VulkanDevice {
             if c.ycbcr {
                 features2 = features2.push_next(&mut ycbcr_features);
             }
+            let mut multiview_features = vk::PhysicalDeviceMultiviewFeatures::default().multiview(true);
+            if c.multiview {
+                features2 = features2.push_next(&mut multiview_features);
+            }
             let reinterpretation_on = c.portability && c.view_reinterpretation;
             if reinterpretation_on {
                 features2 = features2.push_next(&mut portability_features);
@@ -1677,7 +1692,7 @@ impl VulkanDevice {
             }
             let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -1877,6 +1892,14 @@ impl VulkanDevice {
                 features,
                 astc_hdr: chosen.astc_hdr,
                 ycbcr: chosen.ycbcr,
+                max_views: if chosen.multiview {
+                    let mut m = vk::PhysicalDeviceMultiviewProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m);
+                    i.get_physical_device_properties2(self.physical, &mut p2);
+                    m.max_multiview_view_count.min(16)
+                } else {
+                    0
+                },
                 view_reinterpretation: chosen.view_reinterpretation,
                 max_anisotropy: device_limits.max_sampler_anisotropy,
                 max_storage_buffer_range: device_limits.max_storage_buffer_range as u64,
@@ -2853,6 +2876,7 @@ impl DeviceImpl for VulkanDevice {
             shared_memory: l.as_ref().is_some_and(|l| l.external_memory),
             draw_indirect_count: l.as_ref().is_some_and(|l| l.draw_indirect_count.is_some()),
             shading_rate: l.as_ref().is_some_and(|l| l.shading_rate.is_some()),
+            max_views: l.as_ref().map_or(0, |l| l.max_views),
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rate.as_ref().is_some_and(|(_, s)| s.image)),
         }
     }

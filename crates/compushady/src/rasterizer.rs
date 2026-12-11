@@ -143,6 +143,12 @@ pub struct RasterizerDesc<'a> {
     /// must agree. A pipeline draws only into targets of its sample count, baked or of a render
     /// pass. A pixel shader that reads `SV_SampleIndex` runs once per sample.
     pub samples: u32,
+    /// The views each draw renders to (multiview): 2 up to
+    /// [`Capabilities::max_views`](crate::Capabilities::max_views), for a render pass whose
+    /// targets are 2D arrays of that many slices. View `i` goes to slice `i`, and the shaders
+    /// read it as `SV_ViewID` (HLSL 6.1; WGSL `@builtin(view_index)`). 0 and 1: one view. Not
+    /// with baked targets (`rtv`/`dsv`), mesh shaders or multisampling.
+    pub views: u32,
 }
 
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
@@ -490,6 +496,16 @@ impl Device {
                 if !self.sample_counts(*f).contains(&state.samples) {
                     return Err(Error::Unsupported(format!("{} samples of {} on this device", state.samples, f.name().unwrap_or("?"))));
                 }
+            }
+        }
+        state.views = desc.views.max(1);
+        if state.views > 1 {
+            let max = self.capabilities().max_views;
+            if state.views > max {
+                return Err(Error::Unsupported(format!("{} views a draw on this device (Capabilities::max_views is {max})", state.views)));
+            }
+            if !targets.is_empty() || mesh || state.samples > 1 {
+                return Err(Error::Unsupported("views with baked targets (draw in a render pass), mesh shaders or multisampling".into()));
             }
         }
         let state = Arc::new(state);

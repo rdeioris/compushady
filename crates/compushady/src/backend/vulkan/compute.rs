@@ -785,7 +785,8 @@ impl VulkanCompute {
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(&color_formats)
                 .depth_attachment_format(depth_format.unwrap_or(vk::Format::UNDEFINED))
-                .stencil_attachment_format(depth_format.filter(|f| rp::has_stencil(*f)).unwrap_or(vk::Format::UNDEFINED));
+                .stencil_attachment_format(depth_format.filter(|f| rp::has_stencil(*f)).unwrap_or(vk::Format::UNDEFINED))
+                .view_mask(if state.views > 1 { (1 << state.views) - 1 } else { 0 });
             let mut info = vk::GraphicsPipelineCreateInfo::default().stages(stages);
             // Mesh pipelines have no vertex input or input assembly.
             if !mesh {
@@ -1468,7 +1469,7 @@ impl VulkanCompute {
         }
         let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
         let stencil = g.dsv.as_ref().filter(|t| super::render_pass::has_stencil(t.1)).map(|_| vk::AttachmentLoadOp::LOAD);
-        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
+        let targets = super::render_pass::PassTargets { views: 1, color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
         super::render_pass::begin(&self.logical, cmd, &targets)?;
         f();
         super::render_pass::end(&self.logical, cmd);
@@ -1658,7 +1659,7 @@ impl VulkanCompute {
         if !in_pass.is_empty() {
             // An attachment write, as the tracker records it: no barrier of its own.
             let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) });
-            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
+            let targets = super::render_pass::PassTargets { views: 1, color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
             super::render_pass::begin(&self.logical, cmd, &targets)?;
             super::render_pass::end(&self.logical, cmd);
         }
