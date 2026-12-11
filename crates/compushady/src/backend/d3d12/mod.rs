@@ -1592,8 +1592,10 @@ impl DeviceImpl for D3d12Device {
         Ok(Box::new(command_list::D3d12CommandList::new(self.logical()?, queue)?))
     }
 
+    /// Every D3D12 device has the three queues: answered without creating the device, or
+    /// `Device::discover` would create one on every adapter (and `Device::best` destroy all
+    /// but one, which can hang in the driver on a GPU listed twice).
     fn queue(&self, kind: crate::QueueKind) -> Option<Arc<dyn super::QueueImpl>> {
-        self.logical().ok()?;
         match kind {
             crate::QueueKind::Main => None,
             crate::QueueKind::Compute => Some(Arc::new(D3d12Queue { index: COMPUTE })),
