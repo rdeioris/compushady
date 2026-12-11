@@ -25,7 +25,8 @@ fn main() {
 /// `COMPUSHADY_SHADERS_FINGERPRINT`, a hash of `src/shaders` (the compiler arguments, the
 /// binding remaps and everything else the output depends on live there), and
 /// `COMPUSHADY_COMPILERS`, the versions of the compiler crates as the `Cargo.lock` of this
-/// build resolved them (found above the target directory; "unknown" when there is none).
+/// build resolved them (found above the target directory, or above this crate when the target
+/// directory is outside the workspace, as with `CARGO_TARGET_DIR`; "unknown" when there is none).
 fn cache_identity() {
     println!("cargo:rerun-if-changed=src/shaders");
     let mut files: Vec<_> = std::fs::read_dir("src/shaders").map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
@@ -45,7 +46,8 @@ fn cache_identity() {
 
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
     let mut versions = Vec::new();
-    if let Some(lock) = out.ancestors().map(|d| d.join("Cargo.lock")).find(|p| p.is_file()) {
+    let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    if let Some(lock) = out.ancestors().chain(manifest.ancestors()).map(|d| d.join("Cargo.lock")).find(|p| p.is_file()) {
         println!("cargo:rerun-if-changed={}", lock.display());
         let text = std::fs::read_to_string(&lock).unwrap_or_default();
         let value = |line: &str, key: &str| line.strip_prefix(key).map(|v| v.trim().trim_matches('"').to_string());
