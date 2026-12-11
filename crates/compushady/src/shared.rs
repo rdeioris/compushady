@@ -26,6 +26,11 @@ pub const SHARED_HANDLE_D3D12_RESOURCE: u32 = 0x40;
 /// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT`). Imported, never exported: D3D12 opens
 /// it as an `ID3D12Resource`, Vulkan where the driver imports D3D11 textures.
 pub const SHARED_HANDLE_D3D11_TEXTURE: u32 = 0x8;
+/// `handle` is an `IOSurfaceRef` (macOS, iOS) holding a 2D texture, in this process (another
+/// process passes IOSurfaces as Mach ports or through XPC, then makes the reference with
+/// `IOSurfaceLookupFromMachPort`). A compushady value, not a Vulkan one. Imported, never exported
+/// (Metal; [`SharedMemory::close`] releases the reference).
+pub const SHARED_HANDLE_IOSURFACE: u32 = 0x1000_0000;
 
 /// The layout version of [`SharedFence`].
 pub const SHARED_FENCE_VERSION: u32 = 1;
@@ -40,6 +45,11 @@ pub const SHARED_FENCE_OPAQUE_WIN32: u32 = 0x2;
 /// created `D3D11_FENCE_FLAG_SHARED` (`ID3D11Fence::CreateSharedHandle`): the same handle type
 /// (`..._D3D12_FENCE_BIT`, alias `..._D3D11_FENCE_BIT`).
 pub const SHARED_FENCE_D3D12_FENCE: u32 = 0x8;
+/// An `id<MTLSharedEvent>` (Metal), in this process: the object itself, one reference that
+/// [`SharedFence::close`] releases (another process gets an `MTLSharedEventHandle` through XPC
+/// and opens it with `newSharedEventWithHandle:`). MoltenVK imports it with
+/// `VK_EXT_metal_objects`. A compushady value, not a Vulkan one.
+pub const SHARED_FENCE_METAL_EVENT: u32 = 0x2000_0000;
 
 /// A 64-bit timeline fence as an OS handle, for another device or API to wait for and signal
 /// ([`crate::SharedTimeline::export_shared`], [`crate::Device::import_fence`]). The C ABI, as
@@ -170,6 +180,18 @@ fn close_handle(handle_type: u32, handle: u64) -> Result<()> {
     match handle_type {
         SHARED_HANDLE_OPAQUE_FD => {
             drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(handle as i32) });
+            Ok(())
+        }
+        // A reference of a Core Foundation or Objective-C object (CFRelease releases both).
+        #[cfg(target_vendor = "apple")]
+        SHARED_HANDLE_IOSURFACE | SHARED_FENCE_METAL_EVENT => {
+            unsafe extern "C" {
+                fn CFRelease(cf: *const std::ffi::c_void);
+            }
+            if handle == 0 {
+                return Err(Error::Value("a null shared handle".into()));
+            }
+            unsafe { CFRelease(handle as usize as *const std::ffi::c_void) };
             Ok(())
         }
         t => Err(Error::Value(format!("shared handle type {t:#x} is not a file descriptor"))),

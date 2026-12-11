@@ -82,7 +82,8 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
 | Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
 | [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, HIP, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
-| Shared fences (D3D11/D3D12 fences, timeline semaphores) | ✅ | ✅ (`VK_KHR_external_semaphore_win32` / `_fd`) | ❌ | ❌ |
+| Shared fences (D3D11/D3D12 fences, timeline semaphores) | ✅ | ✅ (`VK_KHR_external_semaphore_win32` / `_fd`; not MoltenVK) | ✅ (`MTLSharedEvent`, in the process) | ❌ |
+| Importing IOSurfaces as textures | | | ✅ (2D, one mip) | |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
 
@@ -557,7 +558,9 @@ over (Vulkan and CUDA do; HIP does not). The memory lives as long as the resourc
 **Another compushady device** imports with `Buffer.import_shared(shared, size=None, stride=0,
 format=0, device=None)` and `compushady.import_shared_texture(shared, device=None)`: a new
 resource of that device over the same bytes. Vulkan imports Vulkan and D3D12 memory, D3D12
-imports D3D12 memory and D3D11 textures (NT handles), always of the same GPU.
+imports D3D12 memory and D3D11 textures (NT handles), always of the same GPU. Metal shares no
+memory of its own but imports an `IOSurfaceRef` of the process (`SHARED_HANDLE_IOSURFACE`, what a
+macOS compositor hands over) as a 2D texture of one mip.
 
 ```python
 from compushady import Buffer
@@ -575,7 +578,7 @@ side finish its writes before using the resource here. An exported texture rests
 
 **Shared fences** order the two sides on the GPU instead. `device.has_shared_fences` says whether
 the device can (D3D12; Vulkan with timeline semaphores and `VK_KHR_external_semaphore_win32` or
-`_fd`; never Metal or wgpu). `device.create_shared_fence(initial=0)` makes a 64-bit timeline
+`_fd`; Metal with `MTLSharedEvent`s of the process, `SHARED_FENCE_METAL_EVENT`; never wgpu). `device.create_shared_fence(initial=0)` makes a 64-bit timeline
 fence (`SharedTimeline`) whose `export_shared()` gives a `SharedFence` (`handle_type`, `handle`;
 closed as `SharedMemory` is), and `device.import_fence(shared)` opens one another device or API
 exported: D3D12 opens `SHARED_FENCE_D3D12_FENCE` handles (a shared `ID3D12Fence`, or an

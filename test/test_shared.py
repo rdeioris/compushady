@@ -168,7 +168,7 @@ class SharedFenceTests(unittest.TestCase):
         self.assertEqual(timeline.value, 3)
         self.assertFalse(timeline.wait(4, timeout=0.02))
         with timeline.export_shared() as shared:
-            self.assertIn(shared.handle_type, (SHARED_FENCE_OPAQUE_FD, 0x2, 0x8))
+            self.assertIn(shared.handle_type, (SHARED_FENCE_OPAQUE_FD, 0x2, 0x8, 0x20000000))
             twin = device.import_fence(shared)
         self.assertEqual(twin.value, 3)
         queue = device.queue(QueueKind.MAIN)

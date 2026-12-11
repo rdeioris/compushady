@@ -663,8 +663,10 @@ impl CommandListImpl for MetalCommandList {
         // The waits for other queues (spec 2026-12-02-async-queues §6.3): a command buffer on
         // `sync` waits for each, then opens the gate. Made before anything is taken from the list,
         // so a failure leaves it to `Drop`.
-        let events = waits.iter().map(|&(q, value)| Ok((&self.gpu.queues.get(q).ok_or_else(|| Error::Backend(format!("no Metal queue {q}")))?.event, value))).collect::<Result<Vec<_>>>()?;
-        let head = if waits.is_empty() { None } else { Some(new_command_buffer(|| self.gpu.sync.commandBuffer())?) };
+        let mut events = waits.iter().map(|&(q, value)| Ok((self.gpu.queues.get(q).ok_or_else(|| Error::Backend(format!("no Metal queue {q}")))?.event.clone(), value))).collect::<Result<Vec<_>>>()?;
+        // And the shared fences this queue waits for (`Queue::wait_shared`).
+        events.extend(self.gpu.external_waits(self.queue));
+        let head = if events.is_empty() { None } else { Some(new_command_buffer(|| self.gpu.sync.commandBuffer())?) };
         let gate = self.gate.take().ok_or_else(|| Error::Backend("a Metal list submitted twice".into()))?;
         match &head {
             None => {
@@ -672,8 +674,8 @@ impl CommandListImpl for MetalCommandList {
                 self.gpu.give_back_gate(gate);
             }
             Some(head) => {
-                for (event, value) in events {
-                    head.encodeWaitForEvent_value(ProtocolObject::from_ref(&**event), value);
+                for (event, value) in &events {
+                    head.encodeWaitForEvent_value(ProtocolObject::from_ref(&**event), *value);
                 }
                 head.encodeSignalEvent_value(ProtocolObject::from_ref(&*gate.0), gate.1);
                 // Back once signalled; a failed wait opens the gate (the device is lost).

@@ -86,7 +86,7 @@ pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWr
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
 pub use queue::Queue;
 pub use shared::{
-    SHARED_FENCE_D3D12_FENCE, SHARED_FENCE_OPAQUE_FD, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_VERSION, SHARED_HANDLE_D3D11_TEXTURE, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD,
+    SHARED_FENCE_D3D12_FENCE, SHARED_FENCE_METAL_EVENT, SHARED_FENCE_OPAQUE_FD, SHARED_HANDLE_IOSURFACE, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_VERSION, SHARED_HANDLE_D3D11_TEXTURE, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD,
     SHARED_HANDLE_OPAQUE_WIN32, SHARED_VERSION, SharedFence, SharedMemory,
 };
 pub use shared_timeline::SharedTimeline;
@@ -780,7 +780,10 @@ impl Device {
         shared::check_shared(shared)?;
         let desc = desc.with_shared(true);
         self.check_texture_desc(&desc)?;
-        self.check_shared(desc.sparse, false)?;
+        // Metal exports nothing but imports IOSurfaces: the backend decides.
+        if shared.handle_type != SHARED_HANDLE_IOSURFACE {
+            self.check_shared(desc.sparse, false)?;
+        }
         if shared.dimension == 0 {
             return Err(Error::Value("the shared memory holds a buffer, not a texture".into()));
         }

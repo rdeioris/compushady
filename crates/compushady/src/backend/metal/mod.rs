@@ -16,6 +16,7 @@ mod rasterizer;
 mod raytracing;
 mod resource;
 mod swapchain;
+mod timeline;
 mod timestamps;
 mod video;
 
@@ -277,6 +278,9 @@ pub(crate) struct Queue {
     /// failure sweeps them (`sweep_failures`), so every failed one is kept before the loss
     /// reaches the core, also when its completed handler has not run yet (final review, I-2).
     pub recent: Mutex<std::collections::VecDeque<Committed>>,
+    /// Shared-fence waits (`Queue::wait_shared`) every command buffer starts with until the
+    /// event reaches the value (`Gpu::external_waits`).
+    pub external: Mutex<Vec<(timeline::SharedEvent, u64)>>,
 }
 
 impl Queue {
@@ -293,7 +297,7 @@ impl Queue {
     fn with_queue(device: &MtlDevice, queue: Retained<ProtocolObject<dyn MTLCommandQueue>>) -> Self {
         let event = device.newSharedEvent().expect("Metal shared event");
         let fence = device.newFence().expect("Metal fence");
-        Self { queue, lock: Mutex::new(()), submitted: AtomicU64::new(0), event, fence, recent: Mutex::default() }
+        Self { queue, lock: Mutex::new(()), submitted: AtomicU64::new(0), event, fence, recent: Mutex::default(), external: Mutex::default() }
     }
 
     /// The highest list number whose last command buffer completed, and every list before it.
@@ -511,6 +515,9 @@ impl Gpu {
         let last = main.submitted.load(Ordering::Acquire);
         if last != 0 {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*main.event), last);
+        }
+        for (e, v) in self.external_waits(crate::stamps::MAIN) {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*e), v);
         }
         f(&cb)?;
         {
@@ -849,7 +856,7 @@ impl DeviceImpl for MetalDevice {
             // No descriptor heaps; a bindless table (tier 2 argument buffer) takes a TLAS by its
             // gpuResourceID (`bindless`).
             heap_acceleration_structures: self.gpu.device.supportsRaytracing() && self.gpu.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2, shared_memory: false,
-            shared_fences: false,
+            shared_fences: true,
             // Translated from SPIR-V by `shaders::msl_int64`; no other 64-bit atomic.
             int64_atomics_min_max: self.gpu.int64_min_max && cfg!(feature = "spirv-cross"),
             // A GPU draw count would need an indirect command buffer: no native call takes one.
@@ -929,6 +936,21 @@ impl DeviceImpl for MetalDevice {
     }
     unsafe fn adopt_buffer(&self, native: &crate::NativeResource, desc: &BufferDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { resource::MetalResource::adopt_buffer(self.gpu.clone(), native, desc)? }))
+    }
+    unsafe fn import_texture(&self, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(unsafe { resource::MetalResource::import_iosurface(self.gpu.clone(), shared, desc)? }))
+    }
+    fn create_shared_fence(&self, initial: u64) -> Result<Arc<dyn super::TimelineImpl>> {
+        Ok(Arc::new(timeline::MetalTimeline::create(self.gpu.clone(), initial)?))
+    }
+    unsafe fn import_fence(&self, shared: &crate::SharedFence) -> Result<Arc<dyn super::TimelineImpl>> {
+        Ok(Arc::new(unsafe { timeline::MetalTimeline::import(self.gpu.clone(), shared)? }))
+    }
+    fn queue_wait_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
+        self.gpu.queue_wait_fence(q, fence, value)
+    }
+    fn queue_signal_fence(&self, q: QueueIndex, fence: &dyn super::TimelineImpl, value: u64) -> Result<()> {
+        self.gpu.queue_signal_fence(q, fence, value)
     }
     unsafe fn adopt_texture(&self, native: &crate::NativeResource, desc: &TextureDesc) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(unsafe { resource::MetalResource::adopt_texture(self.gpu.clone(), native, desc)? }))

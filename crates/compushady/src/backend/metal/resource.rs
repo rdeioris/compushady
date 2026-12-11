@@ -213,6 +213,61 @@ impl MetalResource {
         })
     }
 
+    /// A 2D texture over an `IOSurfaceRef` (`SHARED_HANDLE_IOSURFACE`): one mip, one slice, a
+    /// format with a single plane that is not depth.
+    ///
+    /// # Safety
+    /// `shared.handle` is a live `IOSurfaceRef`.
+    pub unsafe fn import_iosurface(gpu: Arc<Gpu>, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Self> {
+        if shared.handle_type != crate::SHARED_HANDLE_IOSURFACE {
+            return Err(Error::Unsupported(format!("importing shared memory of handle type {:#x} on Metal (only IOSurfaces)", shared.handle_type)));
+        }
+        if desc.dimension != TextureDimension::D2 || desc.slices != 1 || desc.mips > 1 || desc.samples > 1 || desc.format.is_depth() || desc.format.is_planar() {
+            return Err(Error::Unsupported("an IOSurface holds a 2D texture of one mip, one slice and one sample, not depth or planar".into()));
+        }
+        let format = mtl_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let surface = shared.handle as usize as *const objc2_io_surface::IOSurfaceRef;
+        let surface = unsafe { surface.as_ref() }.ok_or_else(|| Error::Value("a null IOSurfaceRef".into()))?;
+        if surface.width() != desc.width as usize || surface.height() != desc.height as usize {
+            return Err(Error::Value(format!("the IOSurface is {}x{}, not {}x{}", surface.width(), surface.height(), desc.width, desc.height)));
+        }
+        let tdesc = MTLTextureDescriptor::new();
+        tdesc.setTextureType(MTLTextureType::Type2D);
+        tdesc.setPixelFormat(format);
+        unsafe {
+            tdesc.setWidth(desc.width as usize);
+            tdesc.setHeight(desc.height as usize);
+        }
+        // IOSurface memory is the CPU's too: shared on unified memory, managed elsewhere.
+        tdesc.setStorageMode(if gpu.device.hasUnifiedMemory() { MTLStorageMode::Shared } else { MTLStorageMode::Managed });
+        let caps = super::format_caps(&gpu.device, desc.format);
+        let mut usage = MTLTextureUsage::ShaderRead;
+        if caps.storage {
+            usage |= MTLTextureUsage::ShaderWrite;
+        }
+        if caps.render {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
+        if desc.mutable_format {
+            usage |= MTLTextureUsage::PixelFormatView;
+        }
+        tdesc.setUsage(usage);
+        let texture = gpu.device.newTextureWithDescriptor_iosurface_plane(&tdesc, surface, 0).ok_or_else(|| Error::Value("Metal made no texture of the IOSurface (format or size)".into()))?;
+        let heap_size = surface.alloc_size() as u64;
+        let (row_pitch, size) = texture_size(desc);
+        Ok(Self {
+            gpu,
+            buffer: None,
+            texture: Some(texture),
+            uv: None,
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size, row_pitch, heap_type: HeapType::Default },
+            untracked: false,
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+        })
+    }
+
     pub fn new_buffer(gpu: Arc<Gpu>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
         if desc.sparse {
             return Err(Error::Value("sparse resources are not supported".into()));

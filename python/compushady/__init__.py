@@ -1373,7 +1373,7 @@ class Compute(_NamedBind):
 
 from compushady._native import Device  # noqa: E402,F401  (Device.adopt)
 from compushady._native import SharedMemory, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_D3D11_TEXTURE  # noqa: E402,F401
-from compushady._native import SharedFence, SharedTimeline, SHARED_FENCE_OPAQUE_FD, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_D3D12_FENCE  # noqa: E402,F401
+from compushady._native import SharedFence, SharedTimeline, SHARED_FENCE_OPAQUE_FD, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_D3D12_FENCE, SHARED_FENCE_METAL_EVENT, SHARED_HANDLE_IOSURFACE  # noqa: E402,F401
 from compushady._native import DisplayInfo  # noqa: E402,F401  (Swapchain.display_info)
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 from compushady._native import ShadingRateLimits, shading_rate_image_value  # noqa: E402,F401  (variable rate shading)

@@ -407,6 +407,56 @@ fn d3d11_depth_import() {
     println!("{done} D3D11 depth textures imported");
 }
 
+/// Metal imports an IOSurface (what a macOS compositor or OpenXR runtime hands over) as a 2D
+/// texture: it reads the pixels the CPU wrote, and the CPU sees what a shader wrote.
+#[cfg(target_os = "macos")]
+#[test]
+fn iosurface_import() {
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType};
+    use objc2_io_surface::*;
+    let Some(device) = devices().into_iter().find(|d| d.backend() == BackendKind::Metal) else {
+        println!("skipped: no Metal device");
+        return;
+    };
+    let (w, h) = (16u32, 8u32);
+    let keys: [&CFString; 4] = unsafe { [kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat] };
+    let values = [CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32), CFNumber::new_i32(4), CFNumber::new_i32(0x4247_5241)]; // 'BGRA'
+    let values: Vec<&CFType> = values.iter().map(|v| v.as_ref()).collect();
+    let props = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+    let surface = unsafe { IOSurfaceRef::new(props.as_opaque()) }.expect("IOSurface");
+    let pitch = surface.bytes_per_row();
+    unsafe { surface.lock(IOSurfaceLockOptions(0), std::ptr::null_mut()) };
+    let base = surface.base_address().as_ptr() as *mut u8;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let p = unsafe { base.add(y * pitch + x * 4) };
+            unsafe { std::ptr::copy_nonoverlapping([x as u8, y as u8, 7, 255].as_ptr(), p, 4) };
+        }
+    }
+    unsafe { surface.unlock(IOSurfaceLockOptions(0), std::ptr::null_mut()) };
+    let tdesc = TextureDesc::d2(w, h, Format::B8G8R8A8_UNORM);
+    let shared = SharedMemory { version: SHARED_VERSION, handle_type: SHARED_HANDLE_IOSURFACE, handle: objc2_core_foundation::CFRetained::as_ptr(&surface).as_ptr() as usize as u64, size: surface.alloc_size() as u64, dedicated: 1, memory_type: u32::MAX, dimension: 2, format: Format::B8G8R8A8_UNORM.0, width: w, height: h, depth: 1, slices: 1, mips: 1, ..Default::default() };
+    let texture = unsafe { device.import_texture(&shared, tdesc) }.unwrap();
+    let px = pixels(&device, &texture);
+    assert_eq!(&px[..8], &[0, 0, 7, 255, 1, 0, 7, 255]);
+    assert_eq!(&px[px.len() - 4..], &[15, 7, 7, 255]);
+    // A wrong size is refused.
+    assert!(matches!(unsafe { device.import_texture(&shared, TextureDesc::d2(w * 2, h, Format::B8G8R8A8_UNORM)) }, Err(Error::Value(_))));
+    // The shader's write reaches the IOSurface.
+    if shaders::dxc::available() && device.format_caps(Format::B8G8R8A8_UNORM).storage {
+        run(&device, PAINT, &texture, (2, 1));
+        device.wait_idle().unwrap();
+        unsafe { surface.lock(IOSurfaceLockOptions(1), std::ptr::null_mut()) }; // read only
+        let first = unsafe { std::slice::from_raw_parts(surface.base_address().as_ptr() as *const u8, 8) }.to_vec();
+        unsafe { surface.unlock(IOSurfaceLockOptions(1), std::ptr::null_mut()) };
+        // PAINT writes (x, y, 128, 255) as RGBA: BGRA in memory.
+        assert_eq!(first, [128, 0, 0, 255, 128, 0, 1, 255]);
+    }
+    println!("Metal: imported a {w}x{h} IOSurface");
+    drop(texture);
+    clean(&device);
+}
+
 /// A size mismatch is refused, not read out of bounds.
 #[test]
 fn imports_check_what_they_can() {

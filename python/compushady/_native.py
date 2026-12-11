@@ -1101,12 +1101,16 @@ SHARED_HANDLE_OPAQUE_WIN32 = 0x2
 SHARED_HANDLE_D3D12_RESOURCE = 0x40
 # An NT handle of a D3D11 texture (D3D11_RESOURCE_MISC_SHARED_NTHANDLE): imported only.
 SHARED_HANDLE_D3D11_TEXTURE = 0x8
+# An IOSurfaceRef of this process (Metal): imported only.
+SHARED_HANDLE_IOSURFACE = 0x10000000
 
 # SharedFence.handle_type (the values of VkExternalSemaphoreHandleTypeFlagBits)
 SHARED_FENCE_OPAQUE_FD = 0x1
 SHARED_FENCE_OPAQUE_WIN32 = 0x2
 # An ID3D12Fence or ID3D11Fence created shared (CreateSharedHandle).
 SHARED_FENCE_D3D12_FENCE = 0x8
+# An id<MTLSharedEvent> of this process (Metal).
+SHARED_FENCE_METAL_EVENT = 0x20000000
 
 
 class SharedMemory(object):

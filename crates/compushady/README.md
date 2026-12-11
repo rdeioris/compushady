@@ -1759,7 +1759,8 @@ can; elsewhere a `shared` description is `Error::Unsupported`.
 |---|---|---|---|
 | D3D12 | committed resource in a `D3D12_HEAP_FLAG_SHARED` heap, `CreateSharedHandle` | `SHARED_HANDLE_D3D12_RESOURCE` | D3D12 handles and D3D11 textures, `SHARED_HANDLE_D3D11_TEXTURE` (`OpenSharedHandle`) |
 | Vulkan | dedicated allocation with `VkExportMemoryAllocateInfo` | `SHARED_HANDLE_OPAQUE_WIN32` (Windows), `SHARED_HANDLE_OPAQUE_FD` | Vulkan, D3D12 and D3D11 handles |
-| Metal, wgpu | no | | no |
+| Metal | no | | `SHARED_HANDLE_IOSURFACE`: an `IOSurfaceRef` of this process, as a 2D texture of one mip and slice (`newTextureWithDescriptor:iosurface:plane:`) |
+| wgpu | no | | no |
 
 ```rust,no_run
 # use compushady::*;
@@ -1811,7 +1812,17 @@ value, [`Queue::signal_shared`] sets one once the work submitted so far is done,
 |---|---|---|
 | D3D12 | `ID3D12Fence` created `D3D12_FENCE_FLAG_SHARED`: `SHARED_FENCE_D3D12_FENCE` | `SHARED_FENCE_D3D12_FENCE`: D3D12 fences, D3D11 fences created `D3D11_FENCE_FLAG_SHARED` |
 | Vulkan | timeline semaphore: `SHARED_FENCE_D3D12_FENCE` where the driver exports it, else `SHARED_FENCE_OPAQUE_WIN32` (Windows); `SHARED_FENCE_OPAQUE_FD` | the same types, where the driver imports them (NVIDIA: D3D12/D3D11 fences and its own) |
-| Metal, wgpu | no | no |
+| Metal | `MTLSharedEvent`: `SHARED_FENCE_METAL_EVENT`, the object (one reference) | `SHARED_FENCE_METAL_EVENT` of the same GPU |
+| wgpu | no | no |
+
+On Metal both handles are objects of the process: another process gets an IOSurface as a Mach
+port or through XPC (`IOSurfaceLookupFromMachPort`) and an event as an `MTLSharedEventHandle`
+through XPC (`newSharedEventWithHandle:`), then passes the object here. What Metal cannot do:
+export a buffer's or a private texture's memory (no OS handle exists for it, and IOSurfaces back
+only 2D textures without mips, of linear layout); import buffers; share depth textures. MoltenVK
+has no external semaphores or memory (it imports Metal objects with `VK_EXT_metal_objects`
+instead, which compushady does not use). A Metal queue's wait stays on the queue until the event
+reaches the value: every list submitted meanwhile waits for it.
 
 * On Vulkan a wait is an empty batch that waits for the value and signals the queue's own
   timeline, which the next submission waits for (a semaphore wait orders only its batch); a
