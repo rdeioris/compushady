@@ -272,8 +272,7 @@ fn an_image_gives_each_half_its_rate() {
         assert!(shaded_at(&pixels(&device, &target), 0..SIZE, ShadingRate::R1x1), "{backend:?}: after the image");
 
         // written by a compute shader instead (every tile 2x2)
-        // (the format attribute makes DXC declare StorageImageExtendedFormats for the R8 image)
-        let fill = "[[vk::image_format(\"r8ui\")]] RWTexture2D<uint> image : register(u0);\n[numthreads(1, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { image[id.xy] = 5; }";
+        let fill = "RWTexture2D<uint> image : register(u0);\n[numthreads(1, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID) { image[id.xy] = 5; }";
         let (w, h) = limits.image_size(SIZE, SIZE).unwrap();
         device.create_compute(&shaders::hlsl(fill, "main", "cs_6_0"), ComputeDesc { uav: &[&image], ..Default::default() }).unwrap().dispatch(w, h, 1, &[]).unwrap();
         r.draw_shaded(Shading::Image(&image), 3, 1, 0, 0, &[]).unwrap();

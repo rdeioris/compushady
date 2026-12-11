@@ -208,9 +208,15 @@ pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, rea
     }
     let mut out = words.to_vec();
     out[image_at + 8] = wanted;
+    let has = |cap: u32| instructions().any(|(at, op, len)| op == 17 && len == 2 && words[at + 1] == cap);
+    // Only Rgba32f, Rgba16f, R32f, Rgba8, Rgba8Snorm, Rgba32i, Rgba16i, Rgba8i, R32i, Rgba32ui,
+    // Rgba16ui, Rgba8ui and R32ui are core: every other format needs OpCapability (17)
+    // StorageImageExtendedFormats (49), which the compiler declared only if the shader named one.
+    if wanted != 0 && !matches!(wanted, 1..=5 | 21..=24 | 30..=33) && !has(49) {
+        out.splice(5..5, [(2 << 16) | 17, 49]);
+    }
     if wanted == 0 {
         // OpCapability (17) StorageImageReadWithoutFormat (55) / WriteWithoutFormat (56)
-        let has = |cap: u32| instructions().any(|(at, op, len)| op == 17 && len == 2 && words[at + 1] == cap);
         let mut extra = Vec::new();
         for cap in [55u32, 56] {
             // Reading needs the device feature; without it the image is made NonReadable below.

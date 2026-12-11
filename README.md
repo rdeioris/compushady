@@ -1095,7 +1095,7 @@ its draws.
 
 A `ShadingRateImage` is an `R8_UINT` texture with one byte per tile, undefined until written.
 `upload_rates` takes one rate per tile, or one rate for all of them. It can also be the UAV
-of a compute shader (`RWTexture2D<uint>`, add `[[vk::image_format("r8ui")]]` for Vulkan) or the
+of a compute shader (`RWTexture2D<uint>`) or the
 destination of a copy: the byte of a rate is `shading_rate_image_value(rate)`,
 `log2(width) << 2 | log2(height)`, the same on D3D12 and Vulkan.
 

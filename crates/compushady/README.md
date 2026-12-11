@@ -385,8 +385,7 @@ list.end_render()?;
 
 A shading rate image is an `R8_UINT` texture (`SHADING_RATE_IMAGE_FORMAT`) with one texel per
 tile of `image_tile_size` pixels, undefined until written. `upload_shading_rates` writes it
-from the CPU; a compute shader can write it as a UAV (`RWTexture2D<uint>`, with
-`[[vk::image_format("r8ui")]]` for Vulkan), and a copy from a buffer works too: the byte of a
+from the CPU; a compute shader can write it as a UAV (`RWTexture2D<uint>`), and a copy from a buffer works too: the byte of a
 rate is `ShadingRate::image_value`, `log2(width) << 2 | log2(height)`, the same on both
 backends.
 
