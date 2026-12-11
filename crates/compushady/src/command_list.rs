@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::{Arc, MutexGuard};
 
 use crate::accel::{AccelList, Built};
-use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RasterizerImpl, RayTracerImpl, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
+use crate::backend::{BarrierImpl, ColorTargetImpl, CommandListImpl, CommandListImplDesc, ComputeImpl, CrossQueue, DepthTargetImpl, FenceImpl, GroupCmd, Op, QueueIndex, RayTracerImpl, RecordedBindings, RecordedImpl, RenderPassImpl, ResourceImpl, SamplerImpl, Wait};
 use crate::bindings::{BindingTable, Bindings, Snapshot};
 use crate::copy::ResolvedCopy;
 use crate::fence::{Fence, GpuFuture};
@@ -1553,7 +1553,7 @@ impl CommandList {
         stamp: u64,
         take: &dyn Fn() -> Snapshot,
         indirect: Option<(&Resource, Option<(&Resource, u64)>)>,
-        command: impl FnOnce(Arc<dyn RasterizerImpl>, RecordedBindings, DynamicOffsets) -> PassCommand,
+        command: impl FnOnce(u32, u32, DynamicOffsets) -> PassCommand,
     ) -> Result<()> {
         let offsets = self.op_offsets(r.pipe.dynamic_cbv)?;
         let pass = self.pass.as_ref().ok_or_else(|| Error::Value("no render pass is open".into()))?;
@@ -1584,7 +1584,8 @@ impl CommandList {
         pass.add_uses(&uses)?;
         pass.untracked |= r.pipe.untracked() && !declared;
         pass.declared |= declared;
-        pass.commands.push(command(r.pipe.inner.clone(), bindings.clone(), offsets));
+        let (pipeline, binding) = (pass.intern_pipeline(r.pipe.inner), pass.intern_bindings(&bindings));
+        pass.commands.push(command(pipeline, binding, offsets));
         pass.drawn = true;
         self.declared(declared);
         self.hold(r.pipe.inner, Some(bindings), r.pipe.samplers, r.pipe.heap);
@@ -1888,6 +1889,11 @@ impl CommandList {
         ));
         if let Some(pass) = self.pass.as_mut() {
             pass.samples = samples.unwrap_or(1);
+            // A pass of many draws: its command Vec is megabytes, which the system allocator
+            // would map and unmap at every pass.
+            if let Some(spare) = self.device.spare_commands.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                pass.commands = spare;
+            }
         }
         self.groups.enter_pass();
         Ok(())
@@ -1906,9 +1912,16 @@ impl CommandList {
         }
         // On an open group the pass stays open: the caller can still pop it.
         self.groups.leave_pass()?;
-        let pass = self.pass.take().expect("checked above");
+        let mut pass = self.pass.take().expect("checked above");
         // The tracker moves on before the backend calls: any error from here on poisons the list.
-        if let Err(e) = self.flush_pass(&pass) {
+        let flushed = self.flush_pass(&pass);
+        pass.commands.clear();
+        let mut spare = self.device.spare_commands.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < 4 {
+            spare.push(std::mem::take(&mut pass.commands));
+        }
+        drop(spare);
+        if let Err(e) = flushed {
             self.poisoned = true;
             return self.device.observe(Err(e));
         }
@@ -1927,7 +1940,7 @@ impl CommandList {
         for c in &pass.commands {
             match c {
                 PassCommand::Group { seq, event } => self.inner.debug_group(group_cmd(*seq, event))?,
-                c => self.inner.record(c.op())?,
+                c => self.inner.record(c.op(pass))?,
             }
         }
         self.inner.record(Op::EndRender)?;

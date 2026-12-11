@@ -106,6 +106,8 @@ pub struct Device {
     pub(crate) lost: Arc<lost::Lost>,
     /// The queues the backend created (spec 2026-12-02-async-queues §4.1).
     pub(crate) queues: Arc<queue::Queues>,
+    /// Emptied command Vecs of ended render passes, for the next passes (their capacity).
+    pub(crate) spare_commands: Arc<Mutex<Vec<Vec<render_pass::PassCommand>>>>,
 }
 
 /// `COMPUSHADY_BREADCRUMBS=1` turns breadcrumbs on whatever the options say.
@@ -197,7 +199,7 @@ impl Device {
     fn wrap(inner: Arc<dyn DeviceImpl>, breadcrumbs: bool) -> Device {
         let lost = lost::Lost::new(&inner, breadcrumbs);
         let queues = Arc::new(queue::Queues::new(&inner));
-        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), limits: Arc::default(), lost, queues }
+        Device { inner, state: Arc::new(Mutex::new(DeviceState::new())), waits: Arc::default(), caps: Arc::default(), limits: Arc::default(), lost, queues, spare_commands: Arc::default() }
     }
 
     /// The device was lost (spec §6.1): every later fallible call on it or its objects returns

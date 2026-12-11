@@ -113,11 +113,11 @@ impl VulkanCommandList {
     /// Bind `c` with its binding version `bindings` and the operation's dynamic offsets (unless the command buffer already has
     /// them), which the list stamps at submit.
     fn bind(&mut self, c: &VulkanCompute, cmd: vk::CommandBuffer, bindings: &RecordedBindings, offsets: &[u32]) -> Result<()> {
-        let v = bindings.clone().downcast::<VulkanBindingVersion>().map_err(|_| Error::Value("Expected vulkan bindings".into()))?;
-        c.bind_into(&self.logical.device, cmd, &v, offsets, &mut self.bound);
-        // One stamp per version is enough.
-        if !self.versions.last().is_some_and(|last| Arc::ptr_eq(last, &v)) {
-            self.versions.push(v);
+        let v = bindings.downcast_ref::<VulkanBindingVersion>().ok_or_else(|| Error::Value("Expected vulkan bindings".into()))?;
+        c.bind_into(&self.logical.device, cmd, v, offsets, &mut self.bound);
+        // One stamp per version is enough; a repeated version copies no `Arc`.
+        if !self.versions.last().is_some_and(|last| std::ptr::eq(Arc::as_ptr(last), v)) {
+            self.versions.push(bindings.clone().downcast::<VulkanBindingVersion>().map_err(|_| Error::Value("Expected vulkan bindings".into()))?);
         }
         Ok(())
     }
@@ -499,25 +499,31 @@ impl CommandListImpl for VulkanCommandList {
             self.flush_builds()?;
         }
         let cmd = self.cmd()?;
-        let logical = self.logical.clone();
-        let d = &logical.device;
         match op {
             Op::Dispatch { pipeline: p, bindings, groups, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch(d, cmd, groups, push);
             }
             Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_indirect(d, cmd, args, offset, push)?;
             }
             Op::DispatchRays { pipeline: p, bindings, size, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_rays(d, cmd, size, push)?;
             }
             Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_rays_indirect(d, cmd, args, offset, push)?;
@@ -525,26 +531,44 @@ impl CommandListImpl for VulkanCommandList {
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
-                c.record_draw(d, cmd, self.in_pass, vertices, instances, first_vertex, first_instance, push)?;
+                c.record_draw(&self.logical.device, cmd, self.in_pass, vertices, instances, first_vertex, first_instance, push)?;
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_draw_indirect(d, cmd, self.in_pass, args, offset, draw_count, stride, count, push)?;
             }
             Op::DispatchMesh { pipeline: p, bindings, groups, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_mesh(d, cmd, self.in_pass, groups, push)?;
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_dispatch_mesh_indirect(d, cmd, self.in_pass, args, offset, draw_count, stride, count, push)?;
             }
-            Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
-            Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
-            Op::Resolve { src, dst } => resource(src)?.record_resolve(d, cmd, dst)?,
+            Op::Clear { pipeline: p, color, depth } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
+                pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?;
+            }
+            Op::Copy { src, dst, copy } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
+                resource(src)?.record_copy(d, cmd, dst, copy)?;
+            }
+            Op::Resolve { src, dst } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
+                resource(src)?.record_resolve(d, cmd, dst)?;
+            }
             Op::BuildTlas { tlas, instances, mode } => {
                 let a = acceleration_structure(tlas)?;
                 let scratch = self.scratch_region(a.scratch_size(mode))?;
@@ -560,6 +584,8 @@ impl CommandListImpl for VulkanCommandList {
                 self.pending.push(a.prepare_build_tlas_from(i, scratch, mode)?);
             }
             Op::WriteTlasTransforms { instances, src, offset, first, count } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 // The core tracks the instances' buffer (spec 2026-12-03-gpu-tlas-transforms,
                 // Errata "Tracked, not fenced"): its memory barriers order the copy after earlier
                 // builds that read the buffer (SHADER_READ at the build stage), and later builds
@@ -579,6 +605,8 @@ impl CommandListImpl for VulkanCommandList {
                 self.pending.push(a.prepare_build_blas(geometry, scratch, mode)?);
             }
             Op::BuildMicromap { micromap, data, data_offset, triangles, triangles_offset } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let m = micromap.as_any().downcast_ref::<super::raytracing::VulkanMicromap>().ok_or_else(|| Error::Value("expected a vulkan Micromap".into()))?;
                 let data = resource(data)?.device_address()? + data_offset;
                 let triangles = resource(triangles)?.device_address()? + triangles_offset;
@@ -591,32 +619,55 @@ impl CommandListImpl for VulkanCommandList {
                 unsafe { super::full_barrier(d, cmd) };
                 self.barriers_emitted += 2;
             }
-            Op::InitTexture { texture } => resource(texture)?.record_init(d, cmd)?,
+            Op::InitTexture { texture } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
+                resource(texture)?.record_init(d, cmd)?;
+            }
             Op::BeginRender { pass } => {
+                let logical = self.logical.clone();
                 render_pass::begin(&logical, cmd, &pass_targets(&logical, pass)?)?;
                 self.in_pass = true;
             }
             Op::EndRender => {
+                let logical = self.logical.clone();
                 render_pass::end(&logical, cmd);
                 self.in_pass = false;
             }
-            Op::SetViewport(v) => render_pass::set_viewport(d, cmd, &v),
+            Op::SetViewport(v) => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
+                render_pass::set_viewport(d, cmd, &v);
+            }
             Op::SetScissor(r) => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let rect = vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.width, height: r.height } };
                 unsafe { d.cmd_set_scissor(cmd, 0, &[rect]) };
             }
-            Op::SetBlendConstant(c) => unsafe { d.cmd_set_blend_constants(cmd, &c) },
-            Op::SetShadingRate(rate) => render_pass::set_shading_rate(&logical, cmd, rate, false),
+            Op::SetBlendConstant(c) => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
+                unsafe { d.cmd_set_blend_constants(cmd, &c) };
+            }
+            Op::SetShadingRate(rate) => {
+                let logical = self.logical.clone();
+                render_pass::set_shading_rate(&logical, cmd, rate, false);
+            }
             Op::SetIndexBuffer { buffer, offset, format } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let b = resource(buffer)?.buffer().ok_or_else(|| Error::Value("the index buffer must be a Buffer".into()))?;
                 unsafe { d.cmd_bind_index_buffer(cmd, b, offset, render_pass::index_type(format)) };
             }
             Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
-                c.record_draw_indexed(d, cmd, indices, instances, first_index, base_vertex, first_instance, push);
+                c.record_draw_indexed(&self.logical.device, cmd, indices, instances, first_index, base_vertex, first_instance, push);
             }
             Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
+                let logical = self.logical.clone();
+                let d = &logical.device;
                 let c = pipeline(p.as_ref() as &dyn Any)?;
                 self.bind(c, cmd, bindings, offsets)?;
                 c.record_draw_indexed_indirect(d, cmd, args, offset, draw_count, stride, count, push)?;
