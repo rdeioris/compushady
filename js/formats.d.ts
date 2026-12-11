@@ -117,6 +117,7 @@ export declare const ASTC_12X10_HDR: 4402;
 export declare const ASTC_12X12_UNORM: 4404;
 export declare const ASTC_12X12_UNORM_SRGB: 4405;
 export declare const ASTC_12X12_HDR: 4406;
+export declare const D16_UNORM: 4608;
 
 /** Bytes per pixel of `format` (not for block-compressed or planar formats). */
 export declare function getPixelSize(format: number): number;

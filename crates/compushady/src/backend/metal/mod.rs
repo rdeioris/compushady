@@ -65,6 +65,7 @@ pub(crate) fn mtl_format(f: Format) -> Option<MTLPixelFormat> {
         Format::R16G16_SNORM => P::RG16Snorm,
         Format::R16G16_SINT => P::RG16Sint,
         Format::D32_FLOAT => P::Depth32Float,
+        Format::D16_UNORM => P::Depth16Unorm,
         Format::R32_FLOAT => P::R32Float,
         Format::R32_UINT => P::R32Uint,
         Format::R32_SINT => P::R32Sint,
@@ -193,6 +194,8 @@ pub(crate) fn format_caps(device: &MtlDevice, format: Format) -> FormatCaps {
         Format::R9G9B9E5_SHAREDEXP => FormatCaps { render: apple7, blend: apple7, ..sampled(true) },
         Format::R11G11B10_FLOAT => FormatCaps { render: true, blend: true, ..sampled(true) },
         Format::D32_FLOAT_S8X24_UINT => FormatCaps { depth: true, ..sampled(false) },
+        // as D32_FLOAT (legacy_caps)
+        Format::D16_UNORM => FormatCaps { depth: true, ..sampled(true) },
         Format::D24_UNORM_S8_UINT => {
             if mac2 && device.isDepth24Stencil8PixelFormatSupported() { FormatCaps { depth: true, ..sampled(false) } } else { FormatCaps::default() }
         }

@@ -4,6 +4,7 @@
 //! stored by existing programs (and the Python `compushady.formats` constants) stay valid.
 //! Formats DXGI lacks use compushady-only values: ETC2/EAC at 0x1000, ASTC at 0x1100 + 4·i
 //! (+1 sRGB, +2 HDR) for the i-th block size (spec docs/superpowers/specs/2026-11-28-formats-views-samplers-design.md §3).
+//! `D16_UNORM` is 0x1200: its DXGI value, 55, has always been compushady's `R16_UNORM`.
 
 use crate::{Error, Result};
 
@@ -184,6 +185,8 @@ formats! {
     EAC_R11_SNORM = 0x1007, 8, 4, 4;
     EAC_R11G11_UNORM = 0x1008, 16, 4, 4;
     EAC_R11G11_SNORM = 0x1009, 16, 4, 4;
+    // 16-bit depth (DXGI's 55 is R16_UNORM here).
+    D16_UNORM = 0x1200, 2, 1, 1;
     // ASTC: 0x1100 + 4·i (+1 sRGB, +2 HDR).
     ASTC_4X4_UNORM = 0x1100, 16, 4, 4;
     ASTC_4X4_UNORM_SRGB = 0x1101, 16, 4, 4;
@@ -231,7 +234,7 @@ formats! {
 
 impl Format {
     pub fn is_depth(self) -> bool {
-        matches!(self, Format::D32_FLOAT | Format::D24_UNORM_S8_UINT | Format::D32_FLOAT_S8X24_UINT)
+        matches!(self, Format::D32_FLOAT | Format::D16_UNORM | Format::D24_UNORM_S8_UINT | Format::D32_FLOAT_S8X24_UINT)
     }
 
     pub const fn has_stencil(self) -> bool {
@@ -295,7 +298,7 @@ impl Format {
         if planes.is_empty() {
             return match plane {
                 Plane::All => Ok((0, PlaneInfo { plane: Plane::All, format: self, subsampling: (1, 1) })),
-                Plane::Depth if self == Format::D32_FLOAT => Ok((0, PlaneInfo { plane: Plane::All, format: self, subsampling: (1, 1) })),
+                Plane::Depth if self == Format::D32_FLOAT || self == Format::D16_UNORM => Ok((0, PlaneInfo { plane: Plane::All, format: self, subsampling: (1, 1) })),
                 p => Err(Error::Value(format!("{name} has no {p:?} plane"))),
             };
         }
@@ -407,7 +410,7 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_values_are_unique() {
-        assert_eq!(Format::ALL.len(), 116);
+        assert_eq!(Format::ALL.len(), 117);
         for f in Format::ALL {
             let n = f.name().unwrap();
             assert_eq!(Format::ALL.iter().filter(|g| g.name() == Some(n)).count(), 1, "{n}");
@@ -433,6 +436,8 @@ mod tests {
         assert!(Format::NV12.is_planar() && !Format::D24_UNORM_S8_UINT.is_planar());
         assert!(Format::D24_UNORM_S8_UINT.is_depth() && Format::D24_UNORM_S8_UINT.has_stencil());
         assert!(Format::D32_FLOAT.is_depth() && !Format::D32_FLOAT.has_stencil());
+        assert!(Format::D16_UNORM.is_depth() && !Format::D16_UNORM.has_stencil() && Format::D16_UNORM.planes().is_empty());
+        assert_eq!((Format::D16_UNORM.pixel_size(), Format::D16_UNORM.view_family()), (Some(2), 0x1200));
         assert!(Format::BC1_UNORM.is_bc() && Format::BC7_UNORM_SRGB.is_bc() && !Format::ETC2_R8G8B8_UNORM.is_bc());
         assert!(!Format(73).is_bc());
     }
@@ -441,6 +446,7 @@ mod tests {
     fn resolve_plane() {
         assert_eq!(Format::BC1_UNORM.resolve_plane(Plane::All).unwrap(), (0, PlaneInfo { plane: Plane::All, format: Format::BC1_UNORM, subsampling: (1, 1) }));
         assert_eq!(Format::D32_FLOAT.resolve_plane(Plane::Depth).unwrap().1.plane, Plane::All);
+        assert_eq!(Format::D16_UNORM.resolve_plane(Plane::Depth).unwrap().1.plane, Plane::All);
         assert_eq!(Format::D32_FLOAT_S8X24_UINT.resolve_plane(Plane::Stencil).unwrap().0, 1);
         assert_eq!(Format::NV12.resolve_plane(Plane::Uv).unwrap().0, 1);
         assert!(Format::NV12.resolve_plane(Plane::All).is_err());

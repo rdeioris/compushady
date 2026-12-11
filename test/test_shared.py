@@ -4,7 +4,7 @@ import unittest
 
 import compushady
 from compushady import Buffer, Compute, HEAP_UPLOAD, HEAP_READBACK, Texture2D, SharedMemory
-from compushady.formats import R32_UINT, R8G8B8A8_UNORM, D32_FLOAT
+from compushady.formats import R32_UINT, R8G8B8A8_UNORM, D32_FLOAT, NV12
 from compushady.shaders import hlsl
 import compushady.config
 
@@ -66,7 +66,7 @@ class SharedTests(unittest.TestCase):
 
     def test_what_is_not_shared_is_refused(self):
         self.assertRaises(NotImplementedError, Buffer, 256, HEAP_UPLOAD, shared=True)
-        self.assertRaises(NotImplementedError, Texture2D, 16, 16, D32_FLOAT, shared=True)
+        self.assertRaises(NotImplementedError, Texture2D, 16, 16, NV12, shared=True)
         self.assertRaises(ValueError, Buffer(256).export_shared)
         shared_buffer = Buffer(512, shared=True)
         self.assertRaises(NotImplementedError, shared_buffer.view(256, 256).export_shared)
@@ -119,6 +119,37 @@ class SharedTests(unittest.TestCase):
         painted = rb.readback2d(texture.row_pitch, 16, 16, 4)
         self.assertEqual(painted[:8], bytes([0, 0, 128, 255, 1, 0, 128, 255]))
         self.assertEqual(painted[-4:], bytes([15, 15, 128, 255]))
+
+
+    def test_an_imported_depth_texture_is_sampled(self):
+        from compushady import PLANE_DEPTH
+        from compushady.formats import D16_UNORM, R32_FLOAT
+
+        shader = hlsl.compile(
+            """
+        Texture2D<float> d : register(t0);
+        RWStructuredBuffer<float> o : register(u0);
+        [numthreads(16, 16, 1)]
+        void main(uint3 i : SV_DispatchThreadID) { o[i.y * 16 + i.x] = d.Load(int3(i.xy, 0)); }
+        """
+        )
+        for format, size, pack, scale in ((D32_FLOAT, 4, "f", 1.0 / 256), (D16_UNORM, 2, "H", 256)):
+            texture = Texture2D(16, 16, format, shared=True)
+            values = [i * scale for i in range(256)] if format == D32_FLOAT else [i * 256 for i in range(256)]
+            up = Buffer(texture.size, HEAP_UPLOAD)
+            up.upload2d(struct.pack("<256" + pack, *values), texture.row_pitch, 16, 16, size)
+            up.copy_to(texture)
+            with texture.export_shared() as shared:
+                self.assertEqual(shared.format, format)
+                twin = compushady.import_shared_texture(shared)
+            out = Buffer(1024, stride=4)
+            Compute(shader, srv=[twin.view(plane=PLANE_DEPTH)], uav=[out]).dispatch(1, 1, 1)
+            rb = Buffer(1024, HEAP_READBACK)
+            out.copy_to(rb)
+            got = struct.unpack("<256f", rb.readback(1024))
+            want = values if format == D32_FLOAT else [v / 65535.0 for v in values]
+            for g, w in zip(got, want):
+                self.assertAlmostEqual(g, w, delta=1.0 / 65535)
 
 
 if __name__ == "__main__":

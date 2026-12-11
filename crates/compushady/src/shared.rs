@@ -21,6 +21,11 @@ pub const SHARED_HANDLE_OPAQUE_WIN32: u32 = 0x2;
 /// `handle` is an NT handle of a committed `ID3D12Resource` (`ID3D12Device::CreateSharedHandle`;
 /// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT`, CUDA's `D3D12Resource`).
 pub const SHARED_HANDLE_D3D12_RESOURCE: u32 = 0x40;
+/// `handle` is an NT handle of a D3D11 texture created with
+/// `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` (`IDXGIResource1::CreateSharedHandle`;
+/// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT`). Imported, never exported: D3D12 opens
+/// it as an `ID3D12Resource`, Vulkan where the driver imports D3D11 textures.
+pub const SHARED_HANDLE_D3D11_TEXTURE: u32 = 0x8;
 
 /// The memory of a buffer or texture created `shared`, as another API imports it
 /// ([`crate::Resource::export_shared`]).
@@ -82,7 +87,7 @@ pub(crate) fn close_handle(handle_type: u32, handle: u64) -> Result<()> {
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     match handle_type {
-        SHARED_HANDLE_OPAQUE_WIN32 | SHARED_HANDLE_D3D12_RESOURCE => {
+        SHARED_HANDLE_OPAQUE_WIN32 | SHARED_HANDLE_D3D12_RESOURCE | SHARED_HANDLE_D3D11_TEXTURE => {
             if unsafe { CloseHandle(handle as usize as *mut std::ffi::c_void) } == 0 {
                 return Err(Error::Backend(format!("unable to close the shared handle: {}", std::io::Error::last_os_error())));
             }

@@ -114,6 +114,8 @@ ASTC_12X10_HDR = 0x1132
 ASTC_12X12_UNORM = 0x1134
 ASTC_12X12_UNORM_SRGB = 0x1135
 ASTC_12X12_HDR = 0x1136
+# 16-bit depth: compushady-only value (DXGI's 55 is R16_UNORM here)
+D16_UNORM = 0x1200
 
 _pixel_size = {}
 _pixel_size[D32_FLOAT] = 4
@@ -166,6 +168,7 @@ _pixel_size[R11G11B10_FLOAT] = 4
 _pixel_size[R9G9B9E5_SHAREDEXP] = 4
 _pixel_size[D24_UNORM_S8_UINT] = 4
 _pixel_size[D32_FLOAT_S8X24_UINT] = 8
+_pixel_size[D16_UNORM] = 2
 
 # (bytes per block, block width, block height) of the block-compressed formats
 _blocks = {}

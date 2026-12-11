@@ -117,6 +117,7 @@ export const ASTC_12X10_HDR = 4402;
 export const ASTC_12X12_UNORM = 4404;
 export const ASTC_12X12_UNORM_SRGB = 4405;
 export const ASTC_12X12_HDR = 4406;
+export const D16_UNORM = 4608;
 
 const PIXEL_SIZE = {
   [R32G32B32A32_FLOAT]: 16,
@@ -168,6 +169,7 @@ const PIXEL_SIZE = {
   [R9G9B9E5_SHAREDEXP]: 4,
   [B8G8R8A8_UNORM]: 4,
   [B8G8R8A8_UNORM_SRGB]: 4,
+  [D16_UNORM]: 2,
 };
 
 // [bytes per block, block width, block height]

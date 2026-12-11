@@ -266,8 +266,9 @@ fn adopted_resource(native: &crate::NativeResource) -> Result<ID3D12Resource> {
 
 /// The committed resource behind a handle from `ID3D12Device::CreateSharedHandle`.
 fn open_shared(logical: &Logical, shared: &crate::SharedMemory) -> Result<ID3D12Resource> {
-    if shared.handle_type != crate::SHARED_HANDLE_D3D12_RESOURCE {
-        return Err(Error::Unsupported(format!("importing shared memory of handle type {:#x} on D3D12 (only D3D12 resources)", shared.handle_type)));
+    // A D3D11 texture's NT handle opens as an ID3D12Resource too.
+    if shared.handle_type != crate::SHARED_HANDLE_D3D12_RESOURCE && shared.handle_type != crate::SHARED_HANDLE_D3D11_TEXTURE {
+        return Err(Error::Unsupported(format!("importing shared memory of handle type {:#x} on D3D12 (only D3D12 resources and D3D11 textures)", shared.handle_type)));
     }
     let handle = windows::Win32::Foundation::HANDLE(shared.handle as usize as *mut std::ffi::c_void);
     let mut resource: Option<ID3D12Resource> = None;

@@ -525,11 +525,15 @@ device: `export_shared()` returns a `compushady.SharedMemory`, an OS handle with
 importer needs. `device.has_shared_memory` says whether the device can (D3D12; Vulkan with
 `VK_KHR_external_memory_win32` on Windows or `VK_KHR_external_memory_fd` elsewhere; never
 Metal, MoltenVK or wgpu, where `shared=True` raises `NotImplementedError`). Shared resources
-are HEAP_DEFAULT, not sparse, not placed in a `Heap`, and textures neither depth nor planar.
+are HEAP_DEFAULT, not sparse, not placed in a `Heap`, and textures not planar. Depth textures
+(`D16_UNORM`, `D32_FLOAT`, `D24_UNORM_S8_UINT`, `D32_FLOAT_S8X24_UINT`) are shared too: on D3D12
+they live in their typeless family (`R16_TYPELESS`, `R32_TYPELESS`, `R24G8_TYPELESS`,
+`R32G8X24_TYPELESS`), the importer renders into them as depth targets and samples their depth
+and stencil through plane views (`texture.view(plane=PLANE_DEPTH)`), as with its own depth textures.
 
 | `SharedMemory` | |
 |---|---|
-| `handle_type` | `SHARED_HANDLE_D3D12_RESOURCE` (a committed `ID3D12Resource`, from `CreateSharedHandle`), `SHARED_HANDLE_OPAQUE_WIN32` or `SHARED_HANDLE_OPAQUE_FD` (a Vulkan allocation). The values are those of `VkExternalMemoryHandleTypeFlagBits` |
+| `handle_type` | `SHARED_HANDLE_D3D12_RESOURCE` (a committed `ID3D12Resource`, from `CreateSharedHandle`), `SHARED_HANDLE_OPAQUE_WIN32` or `SHARED_HANDLE_OPAQUE_FD` (a Vulkan allocation); imported only, `SHARED_HANDLE_D3D11_TEXTURE` (an NT handle of a D3D11 texture made with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, which D3D12 opens, and Vulkan where the driver imports D3D11 textures). The values are those of `VkExternalMemoryHandleTypeFlagBits` |
 | `handle` | a Windows `HANDLE` or a file descriptor |
 | `size`, `offset` | bytes of the whole allocation, and where the resource starts in it (0) |
 | `dedicated` | 1: the allocation holds this resource alone (always, today): importers say so (`VkMemoryDedicatedAllocateInfo`, `CUDA_EXTERNAL_MEMORY_DEDICATED`) |
@@ -545,7 +549,7 @@ over (Vulkan and CUDA do; HIP does not). The memory lives as long as the resourc
 **Another compushady device** imports with `Buffer.import_shared(shared, size=None, stride=0,
 format=0, device=None)` and `compushady.import_shared_texture(shared, device=None)`: a new
 resource of that device over the same bytes. Vulkan imports Vulkan and D3D12 memory, D3D12
-imports D3D12 memory, always of the same GPU.
+imports D3D12 memory and D3D11 textures (NT handles), always of the same GPU.
 
 ```python
 from compushady import Buffer
@@ -641,7 +645,8 @@ the shader reads and writes.
 
 `compushady.formats` has the DXGI-numbered formats plus BC1–7, ETC2/EAC, ASTC (every block size,
 `_UNORM`, `_UNORM_SRGB` and `_HDR`), `R9G9B9E5_SHAREDEXP`, `R11G11B10_FLOAT`, the depth-stencil
-formats `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT`, and the planar `NV12`. Support varies
+formats `D24_UNORM_S8_UINT` and `D32_FLOAT_S8X24_UINT`, `D16_UNORM` (0x1200: its DXGI value, 55,
+has always been compushady's `R16_UNORM`), and the planar `NV12`. Support varies
 with the device: ask before using a format.
 
 ```py

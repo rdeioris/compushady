@@ -31,6 +31,7 @@ pub fn vk_format(f: Format) -> Option<vk::Format> {
         Format::R16G16_SNORM => vk::Format::R16G16_SNORM,
         Format::R16G16_SINT => vk::Format::R16G16_SINT,
         Format::D32_FLOAT => vk::Format::D32_SFLOAT,
+        Format::D16_UNORM => vk::Format::D16_UNORM,
         Format::R32_FLOAT => vk::Format::R32_SFLOAT,
         Format::R32_UINT => vk::Format::R32_UINT,
         Format::R32_SINT => vk::Format::R32_SINT,

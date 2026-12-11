@@ -84,7 +84,7 @@ pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchM
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
 pub use queue::Queue;
-pub use shared::{SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_VERSION, SharedMemory};
+pub use shared::{SHARED_HANDLE_D3D11_TEXTURE, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD, SHARED_HANDLE_OPAQUE_WIN32, SHARED_VERSION, SharedMemory};
 pub use recorded::RecordedList;
 pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
@@ -560,8 +560,8 @@ impl Device {
             return Err(Error::Value("invalid pixel format".into()));
         }
         layout::check_texture(desc)?;
-        if desc.shared && (desc.format.is_depth() || desc.format.is_planar()) {
-            return Err(Error::Unsupported("shared depth or planar textures".into()));
+        if desc.shared && desc.format.is_planar() {
+            return Err(Error::Unsupported("shared planar textures".into()));
         }
         if self.format_caps(desc.format) == FormatCaps::default() {
             return Err(Error::Unsupported(format!("format {} is not supported by this device", desc.format.name().unwrap_or("?"))));
@@ -747,6 +747,12 @@ impl Device {
     /// As [`Device::import_buffer`], for a texture of `desc` (the exporter's dimension, size,
     /// slices, mips, format and `mutable_format`). It rests in COMMON (Vulkan: GENERAL) between
     /// submissions, as the exporter's does.
+    ///
+    /// Depth textures too, from compushady (D3D12 or Vulkan) or from D3D11 (an NT handle of a
+    /// texture made with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, [`SHARED_HANDLE_D3D11_TEXTURE`]):
+    /// they are depth targets, and shaders read their depth (and stencil) through plane views.
+    /// On D3D12 the resource must be in the format's typeless family (`R24G8_TYPELESS` for
+    /// `D24_UNORM_S8_UINT`...) to be read by shaders; a typed one is a depth target only.
     ///
     /// # Safety
     /// As [`Device::import_buffer`]; the exporter's texture is at rest (it is, once exported).

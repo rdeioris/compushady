@@ -104,7 +104,7 @@ enum Dedicated {
 
 /// The Vulkan handle type of memory to import here.
 fn import_type(shared: &crate::SharedMemory) -> Result<vk::ExternalMemoryHandleTypeFlags> {
-    let known: &[u32] = if cfg!(windows) { &[crate::SHARED_HANDLE_OPAQUE_WIN32, crate::SHARED_HANDLE_D3D12_RESOURCE] } else { &[crate::SHARED_HANDLE_OPAQUE_FD] };
+    let known: &[u32] = if cfg!(windows) { &[crate::SHARED_HANDLE_OPAQUE_WIN32, crate::SHARED_HANDLE_D3D12_RESOURCE, crate::SHARED_HANDLE_D3D11_TEXTURE] } else { &[crate::SHARED_HANDLE_OPAQUE_FD] };
     if !known.contains(&shared.handle_type) {
         return Err(Error::Unsupported(format!("importing shared memory of handle type {:#x} on Vulkan on this platform", shared.handle_type)));
     }
@@ -1301,7 +1301,7 @@ impl ResourceImpl for VulkanResource {
         let (Kind::Image { image, format, .. }, Some(t)) = (&self.kind, self.info.texture) else { return Err(Error::Value("views are views of textures".into())) };
         let (image, format) = (*image, *format);
         // Depth and stencil plane views keep the image's format; the aspect picks the plane.
-        let view_format = if t.format.has_stencil() || t.format == crate::Format::D32_FLOAT {
+        let view_format = if t.format.is_depth() {
             format
         } else {
             vk_format(v.format).ok_or_else(|| Error::Value("invalid view format".into()))?

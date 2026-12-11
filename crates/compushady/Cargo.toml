@@ -111,6 +111,10 @@ sha2 = { version = "0.10", optional = true }
 [dev-dependencies]
 winit = "0.30"
 
+# Tests: D3D11 textures and fences shared with D3D12 and Vulkan.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D11"] }
+
 [[test]]
 name = "swapchain"
 harness = false

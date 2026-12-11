@@ -353,7 +353,7 @@ fn storage_views_of_depth_planes_are_refused() {
         let b = device.backend();
         let shader = shaders::hlsl(WRITE_FLOAT, "main", "cs_6_0");
         let mut tried = 0;
-        for format in [Format::D32_FLOAT, Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT] {
+        for format in [Format::D16_UNORM, Format::D32_FLOAT, Format::D32_FLOAT_S8X24_UINT, Format::D24_UNORM_S8_UINT] {
             let caps = device.format_caps(format);
             if !(caps.depth && caps.sampled) {
                 continue;

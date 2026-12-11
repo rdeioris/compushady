@@ -101,7 +101,7 @@ fn what_is_not_shared_is_refused() {
         unsupported(device.create_buffer(BufferDesc { size: 65536, sparse: true, shared: true, ..Default::default() }));
         let heap = device.create_heap(HeapType::Default, 1 << 20).unwrap();
         unsupported(device.create_buffer_placed(BufferDesc { size: 256, shared: true, ..Default::default() }, Some((&heap, 0))));
-        unsupported(device.create_texture(TextureDesc::d2(16, 16, Format::D32_FLOAT).with_shared(true)));
+        unsupported(device.create_texture(TextureDesc::d2(16, 16, Format::NV12).with_shared(true)));
         // Only what was created shared exports, and never a view of it.
         let plain = device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();
         assert!(matches!(plain.export_shared(), Err(Error::Value(_))), "{b:?}");
@@ -194,6 +194,217 @@ fn texture_round_trip() {
         clean(&exporter);
         clean(&importer);
     }
+}
+
+const READ_DEPTH: &str = "Texture2D<float> d : register(t0); RWStructuredBuffer<float> o : register(u0); [numthreads(16, 16, 1)] void main(uint3 i : SV_DispatchThreadID) { o[i.y * 16 + i.x] = d.Load(int3(i.xy, 0)); }";
+const READ_STENCIL: &str = "Texture2D<uint> s : register(t0); RWStructuredBuffer<float> o : register(u0); [numthreads(16, 16, 1)] void main(uint3 i : SV_DispatchThreadID) { o[i.y * 16 + i.x] = (float)s.Load(int3(i.xy, 0)); }";
+
+/// The 256 texels of a 16x16 depth (or stencil) plane, read by a shader of `device`.
+fn sample_plane(device: &Device, t: &Texture, plane: Plane) -> Vec<f32> {
+    let view = t.view(&ViewDesc::new().with_plane(plane)).unwrap();
+    let out = device.create_buffer(BufferDesc { size: 1024, stride: 4, ..Default::default() }).unwrap();
+    let src = if plane == Plane::Stencil { READ_STENCIL } else { READ_DEPTH };
+    let shader = shaders::hlsl(src, "main", "cs_6_0");
+    device.create_compute(&shader, ComputeDesc { srv: &[&view], uav: &[&out], ..Default::default() }).unwrap().dispatch(1, 1, 1, &[]).unwrap();
+    read(device, &out).into_iter().map(f32::from_bits).collect()
+}
+
+fn clear_depth(device: &Device, t: &Texture, depth: f32, stencil: u8) {
+    let mut list = device.create_command_list().unwrap();
+    let stencil = if t.info().texture.is_some_and(|d| d.format.has_stencil()) { Load::Clear(stencil) } else { Load::DontCare };
+    list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: t, load: Load::Clear(depth), store: true, stencil }) }).unwrap();
+    list.end_render().unwrap();
+    device.submit(list).unwrap().wait().unwrap();
+}
+
+/// Depth textures shared between devices and APIs: the exporter writes known depth (a
+/// render-pass clear, then an uploaded gradient where the format copies from buffers), the
+/// importer samples it, then renders into it and the exporter samples that.
+#[test]
+fn depth_round_trip() {
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    let mut done = 0;
+    for (exporter, importer) in pairs().into_iter().filter(|(e, i)| takes(e, i)) {
+        let pair = format!("{} -> {}", exporter.backend().name(), importer.backend().name());
+        for format in [Format::D16_UNORM, Format::D32_FLOAT, Format::D24_UNORM_S8_UINT, Format::D32_FLOAT_S8X24_UINT] {
+            let usable = |d: &Device| {
+                let c = d.format_caps(format);
+                c.depth && c.sampled && d.capabilities().rasterizer
+            };
+            if !usable(&exporter) || !usable(&importer) {
+                println!("{pair}: skipped {format:?}");
+                continue;
+            }
+            let tolerance = match format {
+                Format::D16_UNORM => 1.0 / 65535.0,
+                Format::D24_UNORM_S8_UINT => 1.0 / 16777215.0,
+                _ => 0.0,
+            };
+            let close = |got: &[f32], want: &dyn Fn(usize) -> f32, what: &str| {
+                for (i, g) in got.iter().enumerate() {
+                    assert!((g - want(i)).abs() <= tolerance * 1.01, "{pair} {format:?} {what}: texel {i} is {g}, not {}", want(i));
+                }
+            };
+            let desc = TextureDesc::d2(16, 16, format).with_shared(true);
+            let texture = exporter.create_texture(desc).unwrap();
+            clear_depth(&exporter, &texture, 0.25, 5);
+            // Single-plane depth: a gradient uploaded into it (exactly representable in D16).
+            let gradient = |i: usize| i as f32 / 256.0;
+            let uploaded = !format.has_stencil() && exporter.format_caps(format).copy && importer.format_caps(format).copy;
+            if uploaded {
+                let l = texture.plane_layout(0, Plane::All).unwrap();
+                let texels: Vec<u8> = (0..256)
+                    .flat_map(|i| if format == Format::D16_UNORM { ((i * 256) as u16).to_le_bytes().to_vec() } else { gradient(i).to_le_bytes().to_vec() })
+                    .collect();
+                let up = exporter.create_buffer(BufferDesc { size: l.size, heap_type: HeapType::Upload, ..Default::default() }).unwrap();
+                up.upload2d(&texels, l.row_pitch, 16, 16, l.block_size).unwrap();
+                up.copy_to(&texture, &CopyRegion::default()).unwrap();
+            }
+            let want_first: &dyn Fn(usize) -> f32 = match (uploaded, format) {
+                (true, Format::D16_UNORM) => &|i| (i * 256) as f32 / 65535.0,
+                (true, _) => &gradient,
+                _ => &|_| 0.25,
+            };
+            let shared = texture.export_shared().unwrap();
+            assert_eq!(shared.format, format.0, "{pair}");
+            let imported = unsafe { importer.import_texture(&shared, desc) }.unwrap_or_else(|e| panic!("{pair} {format:?}: {e}"));
+            if shared.handle_type != SHARED_HANDLE_OPAQUE_FD {
+                unsafe { shared.close() }.unwrap();
+            }
+            close(&sample_plane(&importer, &imported, Plane::Depth), want_first, "imported depth");
+            if format.has_stencil() {
+                assert!(sample_plane(&importer, &imported, Plane::Stencil).iter().all(|s| *s == 5.0), "{pair} {format:?}: imported stencil");
+            }
+            // And back: the importer renders, the exporter samples.
+            clear_depth(&importer, &imported, 0.75, 9);
+            close(&sample_plane(&exporter, &texture, Plane::Depth), &|_| 0.75, "depth written by the importer");
+            if format.has_stencil() {
+                assert!(sample_plane(&exporter, &texture, Plane::Stencil).iter().all(|s| *s == 9.0), "{pair} {format:?}: stencil written by the importer");
+            }
+            println!("{pair}: shared {format:?}{}", if uploaded { " (uploaded gradient)" } else { "" });
+            done += 1;
+            drop(imported);
+        }
+        clean(&exporter);
+        clean(&importer);
+    }
+    println!("{done} depth textures shared");
+}
+
+/// A D3D11 device on the GPU of `device` (by LUID), as an OpenXR runtime's hub would have.
+#[cfg(windows)]
+pub fn d3d11_on(device: &Device) -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
+    use windows::Win32::Foundation::{HMODULE, LUID};
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let l = device.info().luid?;
+    let luid = LUID { LowPart: u32::from_le_bytes(l[..4].try_into().unwrap()), HighPart: i32::from_le_bytes(l[4..].try_into().unwrap()) };
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let adapter: IDXGIAdapter = unsafe { factory.EnumAdapterByLuid(luid) }.ok()?;
+    let (mut d, mut c) = (None, None);
+    unsafe { D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_1]), D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut c)) }.ok()?;
+    Some((d?, c?))
+}
+
+/// Wait until the D3D11 context has run everything submitted so far.
+#[cfg(windows)]
+pub fn d3d11_finish(d: &windows::Win32::Graphics::Direct3D11::ID3D11Device, c: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext) {
+    use windows::Win32::Graphics::Direct3D11::*;
+    let mut q = None;
+    unsafe { d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q)) }.unwrap();
+    let q = q.unwrap();
+    unsafe { c.End(&q) };
+    let start = std::time::Instant::now();
+    let mut done = 0i32;
+    while unsafe { c.GetData(&q, Some(&mut done as *mut i32 as *mut _), 4, 0) }.is_err() || done == 0 {
+        assert!(start.elapsed().as_secs() < 10, "D3D11 did not finish");
+        std::thread::yield_now();
+    }
+}
+
+/// XRMimic's case: a D3D11 device (the hub) shares a depth texture by NT handle; compushady
+/// imports it on D3D12 (and on Vulkan where the driver takes D3D11 textures) and samples it.
+#[cfg(windows)]
+#[test]
+fn d3d11_depth_import() {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+    if !shaders::dxc::available() {
+        println!("skipped: no dxc");
+        return;
+    }
+    let mut done = 0;
+    for device in sharing().into_iter().filter(|d| matches!(d.backend(), BackendKind::D3D12 | BackendKind::Vulkan)) {
+        let b = device.backend();
+        let Some((d11, ctx)) = d3d11_on(&device) else {
+            println!("{b:?}: skipped (no D3D11 device on its GPU)");
+            continue;
+        };
+        // (format, resource format, DSV format)
+        for (format, typeless, dsv) in [(Format::D16_UNORM, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM), (Format::D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT), (Format::D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT), (Format::D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT)] {
+            let caps = device.format_caps(format);
+            if !(caps.depth && caps.sampled) {
+                continue;
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 16,
+                Height: 16,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: typeless,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED.0) as u32,
+            };
+            let mut t = None;
+            // D3D11 shares no depth-stencil formats (E_INVALIDARG on NVIDIA and WARP).
+            if let Err(e) = unsafe { d11.CreateTexture2D(&desc, None, Some(&mut t)) } {
+                assert!(format.has_stencil(), "D3D11 shared {format:?}: {e}");
+                println!("{b:?}: D3D11 cannot share {format:?} ({e})");
+                continue;
+            }
+            let t = t.unwrap();
+            let mut view = None;
+            let vdesc = D3D11_DEPTH_STENCIL_VIEW_DESC { Format: dsv, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D, ..Default::default() };
+            unsafe { d11.CreateDepthStencilView(&t, Some(&vdesc), Some(&mut view)) }.unwrap();
+            unsafe { ctx.ClearDepthStencilView(view.as_ref().unwrap(), (D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0) as u32, 0.375, 6) };
+            d3d11_finish(&d11, &ctx);
+            let handle = unsafe { t.cast::<IDXGIResource1>().unwrap().CreateSharedHandle(None, (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0, windows::core::PCWSTR::null()) }.unwrap();
+            let tdesc = TextureDesc::d2(16, 16, format);
+            // The size an importer needs: that of the same texture here.
+            let size = device.create_texture(tdesc).unwrap().heap_size();
+            let shared = SharedMemory { version: SHARED_VERSION, handle_type: SHARED_HANDLE_D3D11_TEXTURE, handle: handle.0 as usize as u64, size, dedicated: 1, memory_type: u32::MAX, dimension: 2, format: format.0, width: 16, height: 16, depth: 1, slices: 1, mips: 1, ..Default::default() };
+            let imported = unsafe { device.import_texture(&shared, tdesc) };
+            unsafe { shared.close() }.unwrap();
+            let imported = match imported {
+                Ok(t) => t,
+                Err(Error::Unsupported(e)) | Err(Error::Value(e)) if b == BackendKind::Vulkan => {
+                    println!("{b:?}: {format:?} from D3D11 not imported ({e})");
+                    continue;
+                }
+                Err(e) => panic!("{b:?} {format:?} from D3D11: {e}"),
+            };
+            let depth = sample_plane(&device, &imported, Plane::Depth);
+            let tolerance = if format == Format::D16_UNORM { 1.0 / 65535.0 } else { 1.0 / 16777215.0 };
+            assert!(depth.iter().all(|v| (v - 0.375).abs() <= tolerance), "{b:?} {format:?}: {:?}", &depth[..4]);
+            if format.has_stencil() {
+                assert!(sample_plane(&device, &imported, Plane::Stencil).iter().all(|s| *s == 6.0), "{b:?} {format:?}: stencil");
+            }
+            println!("{b:?}: imported a D3D11 {format:?} texture");
+            done += 1;
+            drop(imported);
+        }
+        clean(&device);
+    }
+    println!("{done} D3D11 depth textures imported");
 }
 
 /// A size mismatch is refused, not read out of bounds.

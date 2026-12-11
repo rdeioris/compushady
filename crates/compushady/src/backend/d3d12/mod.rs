@@ -76,20 +76,25 @@ fn specific_reason(call: String, device: Option<String>) -> String {
     }
 }
 
-/// compushady formats use DXGI numbering, except R16_UNORM (historically 55). ETC2/EAC and
-/// ASTC have no DXGI format.
+/// compushady formats use DXGI numbering, except R16_UNORM (historically 55) and D16_UNORM
+/// (0x1200). ETC2/EAC and ASTC have no DXGI format.
 pub(crate) fn dxgi_format(f: Format) -> Option<DXGI_FORMAT> {
     let v = match f {
         Format::R16_UNORM => 56,
+        Format::D16_UNORM => 55,
         f if f.pixel_size().is_some() || f.is_bc() || f.is_planar() => f.0 as i32,
         _ => return None, // ETC2/EAC, ASTC, unknown
     };
     Some(DXGI_FORMAT(v))
 }
 
-/// The typeless resource format of a mutable or depth texture (None: the format itself).
+/// The typeless resource format of a mutable or depth texture (None: the format itself). Depth
+/// textures live in their typeless family (D16: R16_TYPELESS, D24S8: R24G8_TYPELESS, D32:
+/// R32_TYPELESS, D32S8: R32G8X24_TYPELESS), so the depth-stencil view uses the D format and
+/// shaders read the planes through `plane_srv_format`.
 pub(crate) fn typeless(f: Format, mutable: bool) -> Option<DXGI_FORMAT> {
     let v = match f {
+        Format::D16_UNORM => 53,
         Format::D32_FLOAT => 39,
         Format::D24_UNORM_S8_UINT => 44,
         Format::D32_FLOAT_S8X24_UINT => 19,
@@ -108,9 +113,11 @@ pub(crate) fn typeless(f: Format, mutable: bool) -> Option<DXGI_FORMAT> {
     Some(DXGI_FORMAT(v))
 }
 
-/// The SRV format of a plane view.
+/// The SRV format of a plane view: R16_UNORM, R32_FLOAT, R24_UNORM_X8_TYPELESS and
+/// X24_TYPELESS_G8_UINT, R32_FLOAT_X8X24_TYPELESS and X32_TYPELESS_G8X24_UINT for depth.
 pub(crate) fn plane_srv_format(f: Format, plane: Plane) -> Option<DXGI_FORMAT> {
     Some(DXGI_FORMAT(match (f, plane) {
+        (Format::D16_UNORM, _) => 56,
         (Format::D32_FLOAT, _) => 41,
         (Format::D24_UNORM_S8_UINT, Plane::Depth) => 46,
         (Format::D24_UNORM_S8_UINT, Plane::Stencil) => 47,
@@ -125,6 +132,7 @@ pub(crate) fn plane_srv_format(f: Format, plane: Plane) -> Option<DXGI_FORMAT> {
 /// The DSV format of a depth texture.
 pub(crate) fn dsv_format(f: Format) -> Option<DXGI_FORMAT> {
     Some(DXGI_FORMAT(match f {
+        Format::D16_UNORM => 55,
         Format::D32_FLOAT => 40,
         Format::D24_UNORM_S8_UINT => 45,
         Format::D32_FLOAT_S8X24_UINT => 20,

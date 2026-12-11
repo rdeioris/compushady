@@ -535,6 +535,7 @@ pub fn wgpu_format(f: Format) -> Option<wgpu::TextureFormat> {
         Format::R16G16_SNORM => T::Rg16Snorm,
         Format::R16G16_SINT => T::Rg16Sint,
         Format::D32_FLOAT => T::Depth32Float,
+        Format::D16_UNORM => T::Depth16Unorm,
         Format::R32_FLOAT => T::R32Float,
         Format::R32_UINT => T::R32Uint,
         Format::R32_SINT => T::R32Sint,
