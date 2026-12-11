@@ -74,7 +74,12 @@ fn open_one_adapter() {
                 let opened = Device::open(kind, luid).unwrap_or_else(|e| panic!("{kind:?} {}: {e}", info.name));
                 assert_eq!(opened.info().luid, Some(luid));
                 assert_eq!((opened.info().vendor_id, opened.info().device_id), (info.vendor_id, info.device_id));
-                assert_eq!(Device::discover_with(kind, BackendOptions { adapter: Some(AdapterSelector::Luid(luid)), ..Default::default() }).unwrap().len(), 1);
+                // wgpu lists one adapter once per API it reaches it through (Vulkan, DX12).
+                let same = Device::discover_with(kind, BackendOptions { adapter: Some(AdapterSelector::Luid(luid)), ..Default::default() }).unwrap();
+                assert!(!same.is_empty() && same.iter().all(|d| d.info().luid == Some(luid)), "{kind:?}: {} devices", same.len());
+                if kind != BackendKind::Wgpu {
+                    assert_eq!(same.len(), 1, "{kind:?}");
+                }
             }
             // Indices are the API's enumeration order, discover's when every adapter qualifies.
             if let Ok(by_index) = Device::open_with(kind, AdapterSelector::Index(index as u32), BackendOptions::default()) {
