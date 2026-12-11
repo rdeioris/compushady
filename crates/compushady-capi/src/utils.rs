@@ -846,6 +846,42 @@ mod window_api {
             window(unsafe { obj_mut(app)? }, id)?.present(&t.0, x, y).check()
         })
     }
+
+    /// As `compushady_swapchain_acquire`, for the window's swapchain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_acquire(app: *mut CompushadyApp, id: u64, texture: *mut *mut CompushadyResource) -> i32 {
+        guard(|| {
+            let t = swapchain(unsafe { obj_mut(app)? }, id)?.acquire().check()?;
+            unsafe { crate::out(texture, CompushadyResource(t)) }
+        })
+    }
+
+    /// As `compushady_swapchain_present_acquired`, for the window's swapchain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_present_acquired(app: *mut CompushadyApp, id: u64) -> i32 {
+        guard(|| swapchain(unsafe { obj_mut(app)? }, id)?.present_acquired().check())
+    }
+
+    /// As `compushady_swapchain_out_of_date`, for the window's swapchain.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_out_of_date(app: *mut CompushadyApp, id: u64, out_of_date: *mut u32) -> i32 {
+        guard(|| {
+            let v = swapchain(unsafe { obj_mut(app)? }, id)?.out_of_date() as u32;
+            if let Some(o) = unsafe { out_of_date.as_mut() } {
+                *o = v;
+            }
+            Ok(())
+        })
+    }
+
+    /// Ask for a client area of `width` x `height` physical pixels (`Window::set_size`).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn compushady_utils_window_set_size(app: *mut CompushadyApp, id: u64, width: u32, height: u32) -> i32 {
+        guard(|| {
+            window(unsafe { obj_mut(app)? }, id)?.set_size(width, height);
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

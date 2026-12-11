@@ -413,6 +413,50 @@ print("colour spaces ok", tried)
         self.assertIn("colour spaces ok", out)
         print(out.strip())
 
+    _ACQUIRE_SCRIPT = """
+import struct
+import compushady
+from compushady import Buffer, CommandList, HEAP_READBACK, formats
+from compushady.utils import App
+
+app = App()
+window = app.create_window(title="acquire", width=128, height=96)
+assert app.poll()
+try:
+    first = window.acquire()
+except NotImplementedError as e:
+    print("acquire unsupported", e)
+    raise SystemExit(0)
+assert window.acquire() is first
+seen = []
+for i in range(8):
+    assert app.poll()
+    texture = window.acquire()
+    if texture not in seen:
+        seen.append(texture)
+    readback = Buffer(texture.row_pitch * texture.height, HEAP_READBACK)
+    colour = (float(i % 2), 0.5, 0.0, 1.0)
+    command_list = CommandList()
+    command_list.begin_render([(texture, colour)])
+    command_list.end_render()
+    command_list.copy(texture, readback)
+    fence = command_list.submit()
+    window.present_acquired()
+    fence.wait()
+    b, g, r, a = struct.unpack_from("4B", readback.readback(4))
+    assert (r, g, a) == ((i % 2) * 255, 128, 255) or (r, g, a) == ((i % 2) * 255, 127, 255), (i, b, g, r, a)
+print("acquire ok", len(seen), "textures", window.out_of_date)
+"""
+
+    @unittest.skipUnless(os.environ.get("COMPUSHADY_TEST_WINDOWS") == "1", "needs a display: COMPUSHADY_TEST_WINDOWS=1")
+    def test_window_acquire(self):
+        import subprocess
+        import sys
+
+        out = subprocess.check_output([sys.executable, "-c", self._ACQUIRE_SCRIPT], universal_newlines=True)
+        self.assertTrue("acquire ok" in out or "acquire unsupported" in out, out)
+        print(out.strip())
+
     _PRESENT_SCRIPT = """
 import time
 import compushady

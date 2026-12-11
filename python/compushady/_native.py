@@ -706,6 +706,10 @@ _sig("compushady_swapchain_display_info", [_vp, ctypes.POINTER(_DisplayInfo)])
 _sig("compushady_swapchain_set_hdr_metadata", [_vp, ctypes.POINTER(_HdrMetadata)])
 _sig("compushady_swapchain_size", [_vp, ctypes.POINTER(_u32), ctypes.POINTER(_u32)])
 _sig("compushady_swapchain_present", [_vp, _vp, _u32, _u32])
+_sig("compushady_swapchain_acquire", [_vp, _vp])
+_sig("compushady_swapchain_present_acquired", [_vp])
+_sig("compushady_swapchain_out_of_date", [_vp, _vp])
+_sig("compushady_resource_same", [_vp, _vp, _vp])
 _sig("compushady_swapchain_free", [_vp], None)
 _sig("compushady_compute_dispatch_submit", [_vp, _u32, _u32, _u32, _vp, _usize, _out])
 _sig("compushady_compute_dispatch_indirect_submit", [_vp, _vp, _u64, _vp, _usize, _out])
@@ -2078,6 +2082,12 @@ class Resource(_Labelled):
         _check(_lib.compushady_resource_samples(self, ctypes.byref(samples)))
         return samples.value
 
+    def same(self, other):
+        """The same resource object as the handle ``other`` (not merely the same memory)."""
+        v = _u32()
+        _check(_lib.compushady_resource_same(self, other, ctypes.byref(v)))
+        return bool(v.value)
+
     def resolve_to(self, destination):
         _check(_lib.compushady_resource_resolve_to(self, destination))
 
@@ -2648,6 +2658,18 @@ class Swapchain(_Handle):
 
     def present(self, resource, x=0, y=0):
         _check(_lib.compushady_swapchain_present(self, resource, x, y))
+
+    def acquire(self):
+        return Resource(_create(_lib.compushady_swapchain_acquire, self))
+
+    def present_acquired(self):
+        _check(_lib.compushady_swapchain_present_acquired(self))
+
+    @property
+    def out_of_date(self):
+        v = _u32()
+        _check(_lib.compushady_swapchain_out_of_date(self, ctypes.byref(v)))
+        return bool(v.value)
 
     def _format(self):
         format, color_space = _u32(), _u32()

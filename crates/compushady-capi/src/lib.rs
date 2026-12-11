@@ -2230,6 +2230,54 @@ pub unsafe extern "C" fn compushady_swapchain_present(swapchain: *const Compusha
     })
 }
 
+/// The swapchain image to draw the next frame into (`Swapchain::acquire`): a 2D texture of the
+/// swapchain's size and format for main queue lists, presented by
+/// `compushady_swapchain_present_acquired`. Each call gives a new handle (free it); handles of
+/// the same image are the same texture (`compushady_resource_same`). Calling it again before
+/// presenting gives the same texture. COMPUSHADY_ERROR_UNSUPPORTED where the swapchain cannot
+/// (KMS, Vulkan without timeline semaphores).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_acquire(swapchain: *const CompushadySwapchain, texture: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(swapchain)? }.0.acquire().check()?;
+        unsafe { out(texture, CompushadyResource(t)) }
+    })
+}
+
+/// Present the image `compushady_swapchain_acquire` gave, once the work submitted so far is
+/// done: no copy, no submission of its own. COMPUSHADY_ERROR_VALUE when none is acquired.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_present_acquired(swapchain: *const CompushadySwapchain) -> i32 {
+    guard(|| unsafe { obj(swapchain)? }.0.present_acquired().check())
+}
+
+/// 1 in `*out_of_date` when the images no longer have the window's size: free the handles of
+/// the acquired textures (and what was made for them) and acquire again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_swapchain_out_of_date(swapchain: *const CompushadySwapchain, out_of_date: *mut u32) -> i32 {
+    guard(|| {
+        let v = unsafe { obj(swapchain)? }.0.out_of_date() as u32;
+        if let Some(o) = unsafe { out_of_date.as_mut() } {
+            *o = v;
+        }
+        Ok(())
+    })
+}
+
+/// 1 in `*same` when `a` and `b` are handles of the same resource object (not merely of the
+/// same memory, as a view is).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_same(a: *const CompushadyResource, b: *const CompushadyResource, same: *mut u32) -> i32 {
+    guard(|| {
+        let (a, b) = unsafe { (obj(a)?, obj(b)?) };
+        let v = a.0.same(&b.0) as u32;
+        if let Some(o) = unsafe { same.as_mut() } {
+            *o = v;
+        }
+        Ok(())
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_swapchain_free(swapchain: *mut CompushadySwapchain) {
     unsafe { free(swapchain) }

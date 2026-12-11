@@ -168,6 +168,10 @@ if HAS_UTILS_WINDOW:
     _sig("compushady_utils_window_text", [_vp, _u64, ctypes.POINTER(ctypes.c_char_p)])
     _sig("compushady_utils_window_touches", [_vp, _u64, ctypes.POINTER(ctypes.POINTER(_Touch)), ctypes.POINTER(_usize)])
     _sig("compushady_utils_window_present", [_vp, _u64, _vp, _u32, _u32])
+    _sig("compushady_utils_window_acquire", [_vp, _u64, _vp])
+    _sig("compushady_utils_window_present_acquired", [_vp, _u64])
+    _sig("compushady_utils_window_out_of_date", [_vp, _u64, _vp])
+    _sig("compushady_utils_window_set_size", [_vp, _u64, _u32, _u32])
 
 if HAS_UTILS_GAMEPAD:
     _sig("compushady_utils_gamepads_create", [_out])

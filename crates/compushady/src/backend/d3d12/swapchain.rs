@@ -1,7 +1,8 @@
 //! DXGI flip-model swapchain (port of the legacy `d3d12_Swapchain`): `present` copies a texture
-//! into the current back buffer and presents it. The swapchain follows the window's client size.
+//! into the current back buffer and presents it; `acquire` gives the back buffer itself, which
+//! `present_acquired` presents. The swapchain follows the window's client size.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -13,7 +14,7 @@ use windows::core::Interface;
 
 use super::resource::{D3d12Resource, transition, weak};
 use super::{Logical, dxgi_format, hr};
-use crate::backend::{ResourceImpl, SwapchainImpl, dxgi_display, unlisted_mode, unlisted_pair};
+use crate::backend::{AcquiredImage, ResourceImpl, SwapchainImpl, dxgi_display, unlisted_mode, unlisted_pair};
 use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, PresentMode, SwapchainDesc};
 use crate::{Error, Format, Result};
 
@@ -21,6 +22,11 @@ struct State {
     backbuffers: Vec<ID3D12Resource>,
     width: u32,
     height: u32,
+    /// The textures `acquire` gave for the buffers, while someone holds them: ResizeBuffers
+    /// needs every reference to the buffers released.
+    textures: Vec<Weak<D3d12Resource>>,
+    /// Counts the rebuilds of the buffers.
+    generation: u64,
 }
 
 pub struct D3d12Swapchain {
@@ -145,7 +151,8 @@ impl D3d12Swapchain {
             Format: format,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            // Shader input too: an acquired buffer can be read by shaders (and copied, as any).
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
             BufferCount: desc.num_buffers.clamp(2, 16),
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -168,7 +175,7 @@ impl D3d12Swapchain {
         if color_space.is_hdr() {
             unsafe { swapchain.SetColorSpace1(dxgi_color_space(color_space)) }.map_err(hr("unable to set ColorSpace on Swapchain"))?;
         }
-        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, present_mode: desc.present_mode, state: Mutex::new(State { backbuffers: Vec::new(), width, height }) };
+        let sc = Self { logical, swapchain, hwnd, format, wanted: desc.format, color_space, present_mode: desc.present_mode, state: Mutex::new(State { backbuffers: Vec::new(), width, height, textures: Vec::new(), generation: 0 }) };
         {
             let mut state = sc.state.lock().unwrap();
             sc.fetch_buffers(&mut state)?;
@@ -187,13 +194,19 @@ impl D3d12Swapchain {
         Ok(())
     }
 
-    /// Follow the window's client area (the Vulkan swapchain does the same).
+    /// Follow the window's client area (the Vulkan swapchain does the same), once no texture of
+    /// `acquire` holds a buffer (until then the buffers keep their size, stretched).
     fn resize_if_needed(&self, state: &mut State) -> Result<()> {
         let Some((w, h)) = client_size(self.hwnd) else { return Ok(()) };
         if (w, h) == (state.width, state.height) {
             return Ok(());
         }
         self.logical.flush()?;
+        if state.textures.iter().any(|t| t.strong_count() > 0) {
+            return Ok(());
+        }
+        state.textures.clear();
+        state.generation += 1;
         state.backbuffers.clear();
         // The flags of the creation, or the tearing one is lost.
         let flags = if self.present_mode == PresentMode::Immediate { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
@@ -243,6 +256,38 @@ impl SwapchainImpl for D3d12Swapchain {
         (state.width, state.height)
     }
 
+    fn out_of_date(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        client_size(self.hwnd).is_some_and(|size| size != (state.width, state.height))
+    }
+
+    fn acquire(&self) -> Result<AcquiredImage> {
+        let mut state = self.state.lock().unwrap();
+        self.resize_if_needed(&mut state)?;
+        let index = unsafe { self.swapchain.GetCurrentBackBufferIndex() } as usize;
+        let desc = crate::TextureDesc::d2(state.width, state.height, self.wanted);
+        if state.textures.len() < state.backbuffers.len() {
+            let n = state.backbuffers.len();
+            state.textures.resize(n, Weak::new());
+        }
+        let image = match state.textures[index].upgrade() {
+            Some(t) => t,
+            None => {
+                let t = Arc::new(D3d12Resource::wrap_backbuffer(self.logical.clone(), state.backbuffers[index].clone(), &desc)?);
+                state.textures[index] = Arc::downgrade(&t);
+                t
+            }
+        };
+        Ok(AcquiredImage { index: index as u32, generation: state.generation, image, desc })
+    }
+
+    fn present_acquired(&self) -> Result<()> {
+        // The lists that drew the buffer left it in COMMON, which is PRESENT; Present follows
+        // the queue's earlier work.
+        let _state = self.state.lock().unwrap();
+        self.present_now()
+    }
+
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()> {
         let src = texture.as_any().downcast_ref::<D3d12Resource>().ok_or_else(|| Error::Value("Expected a d3d12 Texture object".into()))?;
         let Some(t) = src.info().texture else { return Err(Error::Value("Expected a Texture object".into())) };
@@ -289,6 +334,12 @@ impl SwapchainImpl for D3d12Swapchain {
             list.ResourceBarrier(&after);
             Ok(())
         })?;
+        self.present_now()
+    }
+}
+
+impl D3d12Swapchain {
+    fn present_now(&self) -> Result<()> {
         let (interval, flags) = match self.present_mode {
             PresentMode::Vsync => (1, DXGI_PRESENT(0)),
             PresentMode::Immediate => (0, DXGI_PRESENT_ALLOW_TEARING),

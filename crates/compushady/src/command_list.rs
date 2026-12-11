@@ -486,7 +486,7 @@ impl Device {
             let states = parts.tracker.last_states(key);
             let rest = state.rest_target(key);
             if rest.is_some() && parts.queue != crate::stamps::MAIN {
-                return Err(Error::Unsupported("a texture that rests as a render target is used by main queue lists only".into()));
+                return Err(Error::Unsupported("a swapchain image, or a texture adopted as a render target, is used by main queue lists only".into()));
             }
             for (sub, from) in &states {
                 self.observe(settle_to(list.as_mut(), r.as_ref(), *sub, *from, rest, parts.queue))?;
@@ -2765,7 +2765,7 @@ impl CommandList {
             let rest = state.rest_target(key);
             if rest.is_some() && self.queue != crate::stamps::MAIN {
                 self.poisoned = true;
-                return Err(Error::Unsupported("a texture that rests as a render target is used by main queue lists only".into()));
+                return Err(Error::Unsupported("a swapchain image, or a texture adopted as a render target, is used by main queue lists only".into()));
             }
             for (sub, from) in &states {
                 if let Err(e) = settle_to(self.inner.as_mut(), target.as_ref(), *sub, *from, rest, self.queue) {

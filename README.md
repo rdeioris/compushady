@@ -80,6 +80,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
+| Drawing into swapchain images (`acquire`) | ✅ | ✅ (timeline semaphores; not KMS) | ✅ | ✅ (a new texture each frame) |
 | Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
 | [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, HIP, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
 | Shared fences (D3D11/D3D12 fences, timeline semaphores) | ✅ | ✅ (`VK_KHR_external_semaphore_win32` / `_fd`; not MoltenVK) | ✅ (`MTLSharedEvent`, in the process) | ❌ |
@@ -1717,6 +1718,28 @@ object for presenting textures in a window. To create a swapchain you pass a win
 depends on the operating system), a format (generally B8G8R8A8_UNORM) and the number of buffers
 (generally 3). To present a texture, call `compushady.Swapchain.present(texture, x=0, y=0)`; x
 and y set where the texture is drawn. The Swapchain always waits for VSYNC.
+
+`present` copies the texture into the next image with a submission of its own. To draw into the
+image itself instead, `acquire()` gives it as a `Texture2D` (the same object each time the same
+image comes back, so what you made for it can be kept; on wgpu a new one each frame): render to
+it, copy to it or from it in your command lists, then `present_acquired()` presents it, with no
+copy and no extra submission. When `out_of_date` turns True (the window was resized), drop the
+textures `acquire` gave (and what was made for them) and acquire again: the next images have the
+new size. The contents of an acquired image are undefined, so clear or overwrite all of it. Not
+on KMS swapchains. `compushady.utils.Window` has the same `acquire`, `present_acquired` and
+`out_of_date`.
+
+```python
+swapchain = Swapchain(window_handle, B8G8R8A8_UNORM)
+while running:
+    target = swapchain.acquire()
+    command_list = CommandList()
+    command_list.begin_render([(target, (0.0, 0.0, 0.0, 1.0))])
+    # draw...
+    command_list.end_render()
+    command_list.submit()
+    swapchain.present_acquired()
+```
 
 Window handles:
 

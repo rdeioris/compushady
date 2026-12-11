@@ -117,6 +117,12 @@ impl Window {
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
+    /// Ask for a client area of `width` x `height` physical pixels: a RESIZED event follows
+    /// once the window system took it (it may give another size, or none, as tiling window
+    /// managers and phones do).
+    pub fn set_size(&self, width: u32, height: u32) {
+        let _ = self.window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+    }
     /// Physical pixels per logical pixel.
     pub fn scale_factor(&self) -> f64 {
         self.scale

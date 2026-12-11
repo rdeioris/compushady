@@ -268,6 +268,22 @@ impl MetalResource {
         })
     }
 
+    /// A drawable's texture as a texture of `desc` (`Swapchain::acquire`).
+    pub(crate) fn wrap_drawable(gpu: Arc<Gpu>, texture: Retained<ProtocolObject<dyn MTLTexture>>, desc: &TextureDesc) -> Self {
+        let (row_pitch, size) = texture_size(desc);
+        Self {
+            gpu,
+            buffer: None,
+            texture: Some(texture),
+            uv: None,
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch, heap_type: HeapType::Default },
+            untracked: false,
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+        }
+    }
+
     pub fn new_buffer(gpu: Arc<Gpu>, desc: &BufferDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>) -> Result<Self> {
         if desc.sparse {
             return Err(Error::Value("sparse resources are not supported".into()));

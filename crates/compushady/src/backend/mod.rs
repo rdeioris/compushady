@@ -975,6 +975,33 @@ pub trait SwapchainImpl: Send + Sync {
     fn set_hdr_metadata(&self, _metadata: &HdrMetadata) -> Result<()> {
         Err(crate::Error::Unsupported("HDR metadata on this swapchain".into()))
     }
+    /// The images no longer match the window (resized): the core lets go of the textures it
+    /// holds for them before the next `acquire`, which rebuilds them once nothing else holds
+    /// them either.
+    fn out_of_date(&self) -> bool {
+        false
+    }
+    /// The image to draw the next frame into, in the state `present_acquired` leaves images in
+    /// (D3D12 PRESENT, Vulkan PRESENT_SRC_KHR; the first acquire of an image puts it there).
+    /// The same `Arc` while the image lives and anyone holds it; a new `generation` when the
+    /// images were rebuilt.
+    fn acquire(&self) -> Result<AcquiredImage> {
+        Err(crate::Error::Unsupported("drawing into the swapchain images on this backend (use Swapchain::present)".into()))
+    }
+    /// Present the acquired image once the work submitted so far is done.
+    fn present_acquired(&self) -> Result<()> {
+        Err(crate::Error::Unsupported("drawing into the swapchain images on this backend (use Swapchain::present)".into()))
+    }
+}
+
+/// What `SwapchainImpl::acquire` returns.
+pub struct AcquiredImage {
+    pub index: u32,
+    /// Changes each time the images are rebuilt.
+    pub generation: u64,
+    pub image: Arc<dyn ResourceImpl>,
+    /// The texture the image is (format: the swapchain's).
+    pub desc: crate::TextureDesc,
 }
 
 /// The error of a `SwapchainDesc` asking for a pair the surface does not list.

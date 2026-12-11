@@ -25,7 +25,7 @@ use wgpu::naga;
 
 use super::{
     BackendKind, BackendOptions, BoxFuture, ComputeDescImpl, ComputeImpl, DeviceImpl, FenceImpl, HeapImpl, RasterizerDescImpl, RasterizerImpl, ResourceImpl,
-    ResourceInfo, SamplerImpl, SwapchainImpl,
+    AcquiredImage, ResourceInfo, SamplerImpl, SwapchainImpl,
 };
 use crate::copy::ResolvedCopy;
 use crate::raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, CompareOp, CullMode, Topology};
@@ -2414,6 +2414,10 @@ pub struct WgpuSwapchain {
     present_mode: crate::PresentMode,
     config: Mutex<wgpu::SurfaceConfiguration>,
     blit: Mutex<Option<Blit>>,
+    /// The surface texture `acquire` gave, until `present_acquired`.
+    frame: Mutex<Option<wgpu::SurfaceTexture>>,
+    /// The size of the last acquired texture, and a count of its changes.
+    generation: Mutex<((u32, u32), u64)>,
 }
 
 // SAFETY: the window handle is only read (GetClientRect); the caller of `create_swapchain`
@@ -2511,8 +2515,12 @@ impl WgpuSwapchain {
         if caps.color_spaces(config.format).contains(wgpu_color_space(space).to_color_spaces().unwrap()) {
             config.color_space = wgpu_color_space(space);
         }
-        if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
-            config.usage |= wgpu::TextureUsages::COPY_DST;
+        // Copies both ways and shader reads where the surface allows them: `acquire` gives the
+        // surface texture itself.
+        for usage in [wgpu::TextureUsages::COPY_DST, wgpu::TextureUsages::COPY_SRC, wgpu::TextureUsages::TEXTURE_BINDING] {
+            if caps.usages.contains(usage) {
+                config.usage |= usage;
+            }
         }
         if !present_modes(&caps.present_modes).contains(&desc.present_mode) {
             return Err(super::unlisted_mode(desc.present_mode));
@@ -2521,7 +2529,7 @@ impl WgpuSwapchain {
         config.desired_maximum_frame_latency = desc.num_buffers.saturating_sub(1).max(1);
         surface.configure(&gpu.device, &config);
         let format = if wanted == Some(config.format) { desc.format } else { formats_of(config.format).next().unwrap_or(desc.format) };
-        Ok(Self { gpu, window, surface, format, space, present_mode: desc.present_mode, config: Mutex::new(config), blit: Mutex::new(None) })
+        Ok(Self { gpu, window, surface, format, space, present_mode: desc.present_mode, config: Mutex::new(config), blit: Mutex::new(None), frame: Mutex::new(None), generation: Mutex::new(((0, 0), 0)) })
     }
 
     fn blit(&self, format: wgpu::TextureFormat) -> Blit {
@@ -2622,6 +2630,53 @@ impl SwapchainImpl for WgpuSwapchain {
             }
         }
         (c.width, c.height)
+    }
+
+    fn out_of_date(&self) -> bool {
+        let c = self.config.lock().unwrap();
+        window_size(&self.window).is_some_and(|size| size != (c.width, c.height))
+    }
+
+    /// The surface texture, a new texture object each frame (wgpu names no image).
+    fn acquire(&self) -> Result<AcquiredImage> {
+        SwapchainImpl::size(self);
+        let config = self.config.lock().unwrap().clone();
+        let frame = loop {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => break f,
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => self.surface.configure(&self.gpu.device, &config),
+                other => return Err(Error::Backend(format!("unable to acquire the next swapchain image: {other:?}"))),
+            }
+        };
+        let texture = frame.texture.clone();
+        let size = (texture.width(), texture.height());
+        let generation = {
+            let mut g = self.generation.lock().unwrap();
+            if g.0 != size {
+                *g = (size, g.1 + 1);
+            }
+            g.1
+        };
+        let desc = crate::TextureDesc::d2(size.0, size.1, self.format);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), ..Default::default() });
+        let row_pitch = (size.0 * desc.format.pixel_size().unwrap_or(4)).next_multiple_of(ROW_ALIGN);
+        let bytes = row_pitch as u64 * size.1 as u64;
+        let image = Arc::new(WgpuResource {
+            gpu: self.gpu.clone(),
+            kind: Kind::Texture { texture, view: view.clone(), single: view, format: config.format },
+            info: ResourceInfo { texture: Some(desc), buffer: None, size: bytes, heap_size: bytes, row_pitch, heap_type: HeapType::Default },
+            view_of: None,
+            buffer_view: None,
+        });
+        *self.frame.lock().unwrap() = Some(frame);
+        Ok(AcquiredImage { index: 0, generation, image, desc })
+    }
+
+    fn present_acquired(&self) -> Result<()> {
+        let frame = self.frame.lock().unwrap().take().ok_or_else(|| Error::Value("no surface texture is acquired".into()))?;
+        // After the queue's submissions.
+        self.gpu.queue.present(frame);
+        Ok(())
     }
 
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()> {

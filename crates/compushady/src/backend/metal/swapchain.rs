@@ -1,8 +1,9 @@
 //! CAMetalLayer swapchain (port of the legacy `metal_Swapchain`): `present` blits a texture
-//! into the next drawable. The window handle can be an `NSView` (a layer is attached to it) or,
+//! into the next drawable; `acquire` gives the next drawable's texture, which
+//! `present_acquired` presents. The window handle can be an `NSView` (a layer is attached to it) or,
 //! as the legacy Python module passed it, a `CAMetalLayer` itself.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -13,7 +14,7 @@ use raw_window_handle::RawWindowHandle;
 
 use super::resource::MetalResource;
 use super::{Gpu, mtl_format};
-use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_pair};
+use crate::backend::{AcquiredImage, ResourceImpl, SwapchainImpl, unlisted_pair};
 use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, PresentMode, SwapchainDesc};
 use crate::{Error, Format, Result};
 
@@ -33,6 +34,20 @@ pub struct MetalSwapchain {
     convert: Mutex<Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     /// `COMPUSHADY_METAL_SHOT`: a copy of the last presented drawable (testing aid).
     shot: Mutex<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, u32, u32)>>,
+    drawables: Mutex<Drawables>,
+}
+
+/// What `acquire` gave.
+#[derive(Default)]
+struct Drawables {
+    /// The drawable acquired, until `present_acquired`.
+    acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    /// The textures given for the layer's drawables (by their MTLTexture), while someone
+    /// holds them: the layer hands the same few textures out again.
+    textures: Vec<(usize, Weak<MetalResource>)>,
+    /// Counts the changes of the drawable size.
+    generation: u64,
+    size: (u32, u32),
 }
 
 unsafe impl Send for MetalSwapchain {}
@@ -207,7 +222,7 @@ impl MetalSwapchain {
         if desc.present_mode == PresentMode::Immediate {
             let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
         }
-        Ok(Self { gpu, layer, format, named, color_space, present_mode: desc.present_mode, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None) })
+        Ok(Self { gpu, layer, format, named, color_space, present_mode: desc.present_mode, target, appkit, lock: Mutex::new(()), convert: Mutex::new(None), shot: Mutex::new(None), drawables: Mutex::default() })
     }
 }
 
@@ -291,6 +306,42 @@ impl SwapchainImpl for MetalSwapchain {
     fn size(&self) -> (u32, u32) {
         let s = self.layer.drawableSize();
         (s.width as u32, s.height as u32)
+    }
+
+    fn acquire(&self) -> Result<AcquiredImage> {
+        let mut d = self.drawables.lock().unwrap();
+        let drawable: Retained<ProtocolObject<dyn CAMetalDrawable>> =
+            self.layer.nextDrawable().ok_or_else(|| Error::Backend("no drawable available".into()))?;
+        let texture = drawable.texture();
+        let size = (texture.width() as u32, texture.height() as u32);
+        if size != d.size {
+            d.size = size;
+            d.generation += 1;
+            d.textures.clear();
+        }
+        d.textures.retain(|(_, t)| t.strong_count() > 0);
+        let key = Retained::as_ptr(&texture) as *const _ as *const u8 as usize;
+        let desc = crate::TextureDesc::d2(size.0, size.1, self.named);
+        let image = match d.textures.iter().find(|(k, _)| *k == key).and_then(|(_, t)| t.upgrade()) {
+            Some(t) => t,
+            None => {
+                let t = Arc::new(MetalResource::wrap_drawable(self.gpu.clone(), texture, &desc));
+                d.textures.push((key, Arc::downgrade(&t)));
+                t
+            }
+        };
+        let index = d.textures.iter().position(|(k, _)| *k == key).unwrap_or(0) as u32;
+        d.acquired = Some(drawable);
+        Ok(AcquiredImage { index, generation: d.generation, image, desc })
+    }
+
+    fn present_acquired(&self) -> Result<()> {
+        let drawable = self.drawables.lock().unwrap().acquired.take().ok_or_else(|| Error::Value("no drawable is acquired".into()))?;
+        // A command buffer of its own, after the lists that drew it on the same queue.
+        self.gpu.submit(|cb| {
+            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            Ok(())
+        })
     }
 
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()> {

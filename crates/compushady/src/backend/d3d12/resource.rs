@@ -294,7 +294,7 @@ impl D3d12Resource {
     /// As `import_buffer`, for a texture, resting in COMMON.
     pub fn import_texture(logical: Arc<Logical>, shared: &crate::SharedMemory, desc: &TextureDesc) -> Result<Self> {
         let resource = open_shared(&logical, shared)?;
-        Self::wrap_texture(logical, resource, desc)
+        Self::wrap_texture(logical, resource, desc, false)
     }
 
     /// The buffer of `desc` that `resource` (another copy's, or an opened shared handle) is.
@@ -340,12 +340,19 @@ impl D3d12Resource {
         if desc.sparse {
             return Err(Error::Unsupported("adopting a sparse D3D12 texture".into()));
         }
-        Self::wrap_texture(logical, adopted_resource(native)?, desc)
+        Self::wrap_texture(logical, adopted_resource(native)?, desc, false)
     }
 
-    /// The texture of `desc` that `resource` is.
-    fn wrap_texture(logical: Arc<Logical>, resource: ID3D12Resource, desc: &TextureDesc) -> Result<Self> {
-        let typed = dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+    /// A swapchain buffer as a texture of `desc` (its format the swapchain's: an `_SRGB` one
+    /// views the UNORM buffer as sRGB, which DXGI allows for flip-model buffers).
+    pub(crate) fn wrap_backbuffer(logical: Arc<Logical>, resource: ID3D12Resource, desc: &TextureDesc) -> Result<Self> {
+        Self::wrap_texture(logical, resource, desc, true)
+    }
+
+    /// The texture of `desc` that `resource` is (`typed`: of a typed format, which is not
+    /// checked against `desc`).
+    fn wrap_texture(logical: Arc<Logical>, resource: ID3D12Resource, desc: &TextureDesc, typed: bool) -> Result<Self> {
+        let typed_format = dxgi_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
         let rdesc = unsafe { resource.GetDesc() };
         let (dimension, depth_or_array) = match desc.dimension {
             TextureDimension::D1 => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, desc.slices),
@@ -362,11 +369,11 @@ impl D3d12Resource {
         }
         // A depth texture of someone else (an OpenXR depth swapchain) may be typed: a depth
         // target then, which no shader reads.
-        let typed_depth = desc.format.is_depth() && rdesc.Format == typed;
-        if rdesc.Format != typeless(desc.format, desc.mutable_format).unwrap_or(typed) && !typed_depth {
+        let typed_depth = desc.format.is_depth() && rdesc.Format == typed_format;
+        if !typed && rdesc.Format != typeless(desc.format, desc.mutable_format).unwrap_or(typed_format) && !typed_depth {
             return Err(Error::Value(format!("the native texture's DXGI format {} is not that of {:?} (mutable_format {})", rdesc.Format.0, desc.format, desc.mutable_format)));
         }
-        let format = if desc.format.is_depth() { plane_srv_format(desc.format, Plane::Depth).unwrap_or(typed) } else { typed };
+        let format = if desc.format.is_depth() { plane_srv_format(desc.format, Plane::Depth).unwrap_or(typed_format) } else { typed_format };
         let (footprint, row_pitch, size) = texture_layout(&logical, desc, &rdesc);
         let alloc = unsafe { logical.device.GetResourceAllocationInfo(0, &[rdesc]) };
         Ok(Self {

@@ -632,6 +632,31 @@ class Window(object):
     def present(self, texture, x=0, y=0):
         self._call("present", texture.handle, x, y)
 
+    def acquire(self):
+        """The swapchain image to draw the next frame into, as ``compushady.Swapchain.acquire``."""
+        from compushady import _acquired_texture
+        from compushady._native import Resource, _create
+
+        if not hasattr(self, "_images"):
+            self._images = []
+        return _acquired_texture(self._images, self, lambda: Resource(_create(lambda *a: _lib.compushady_utils_window_acquire(self._app._handle, self.id, *a))), self._device, self.format)
+
+    def present_acquired(self):
+        """Present the image ``acquire`` gave once the work submitted so far is done."""
+        self._call("present_acquired")
+
+    @property
+    def out_of_date(self):
+        """The images no longer have the window's size (see ``compushady.Swapchain.acquire``)."""
+        v = _u32()
+        self._call("out_of_date", ctypes.byref(v))
+        return bool(v.value)
+
+    def set_size(self, width, height):
+        """Ask for a client area of ``width`` x ``height`` physical pixels; a resize event
+        follows once the window system took it."""
+        self._call("set_size", width, height)
+
 
 class _WakerHandle(_Handle):
     _free = _lib.compushady_utils_waker_free if HAS_UTILS_WINDOW and hasattr(_lib, "compushady_utils_waker_free") else None
@@ -683,6 +708,7 @@ class App(object):
         _check(_lib.compushady_utils_app_create_window2(self._handle, device, ctypes.byref(desc), _present_mode(present_mode), ctypes.byref(wid)))
         self._events = None  # the native event list is invalid after create_window
         window = Window(self, wid.value)
+        window._device = device
         self._windows.append(window)
         return window
 

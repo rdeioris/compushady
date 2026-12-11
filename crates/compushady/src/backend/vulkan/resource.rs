@@ -238,6 +238,9 @@ pub struct VulkanResource {
     /// DEPTH_STENCIL_ATTACHMENT_OPTIMAL), and on its views: the layout it has while the tracker
     /// has it as a target (`layout_in`). Every other image is in GENERAL whatever its state.
     rest_layout: Option<vk::ImageLayout>,
+    /// A swapchain image (and its views): in PRESENT_SRC_KHR where the tracker has it in
+    /// COMMON, the state it rests in between submissions (`Swapchain::acquire`).
+    present_rest: bool,
     /// The memory type index of a `shared` resource's allocation (`u32::MAX` otherwise).
     memory_type: u32,
     /// Windows: the driver's handle of a `shared` resource's memory, fetched once and closed
@@ -497,6 +500,7 @@ impl VulkanResource {
             address: std::sync::OnceLock::new(),
             adopted: false,
             rest_layout: None,
+            present_rest: false,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
@@ -676,6 +680,7 @@ impl VulkanResource {
             address: std::sync::OnceLock::new(),
             adopted: false,
             rest_layout: None,
+            present_rest: false,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
@@ -752,6 +757,7 @@ impl VulkanResource {
             address: std::sync::OnceLock::new(),
             adopted: true,
             rest_layout: None,
+            present_rest: false,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
@@ -830,6 +836,7 @@ impl VulkanResource {
             address: std::sync::OnceLock::new(),
             adopted: true,
             rest_layout,
+            present_rest: false,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
@@ -838,13 +845,48 @@ impl VulkanResource {
     }
 
     /// The layout the image is in while the tracker has it in `access`: GENERAL, except a
-    /// target of someone else's (`rest_layout`) while it is a target.
+    /// target of someone else's (`rest_layout`) while it is a target, and a swapchain image
+    /// while it rests (`present_rest`).
     pub(crate) fn layout_in(&self, access: crate::tracker::Access) -> vk::ImageLayout {
         use crate::tracker::Access;
         match (self.rest_layout, access) {
+            (_, Access::Common) if self.present_rest => vk::ImageLayout::PRESENT_SRC_KHR,
             (Some(layout), Access::ColorTarget | Access::DepthTarget) => layout,
             _ => vk::ImageLayout::GENERAL,
         }
+    }
+
+    /// Swapchain image `image` as a texture of `desc`. Neither the image nor memory is this
+    /// object's; it rests in PRESENT_SRC_KHR.
+    pub(crate) fn wrap_swapchain_image(logical: Arc<Logical>, image: vk::Image, desc: &TextureDesc) -> Result<Self> {
+        let format = vk_format(desc.format).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let (usage, flags) = texture_usage(&logical, desc)?;
+        let (row_pitch, size) = texture_size(desc);
+        let (view, level0, extended_usage) = texture_views(&logical, image, desc, usage, flags)?;
+        let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: 1 };
+        Ok(Self {
+            logical,
+            kind: Kind::Image { image, view, extent, format },
+            owned_memory: vk::DeviceMemory::null(),
+            memory: vk::DeviceMemory::null(),
+            mapping: None,
+            offset: 0,
+            info: ResourceInfo { texture: Some(*desc), buffer: None, size, heap_size: size, row_pitch, heap_type: HeapType::Default },
+            tiles: TileInfo::default(),
+            _heap: None,
+            view_of: None,
+            buffer_view: None,
+            level0,
+            extended_usage,
+            address: std::sync::OnceLock::new(),
+            adopted: true,
+            rest_layout: None,
+            present_rest: true,
+            memory_type: u32::MAX,
+            shared_handle: std::sync::OnceLock::new(),
+            imported: false,
+            shading_rate: false,
+        })
     }
 
     /// The layout the image is in as an attachment of a pass (`layout_in` a target access).
@@ -1349,6 +1391,7 @@ impl ResourceImpl for VulkanResource {
             address: std::sync::OnceLock::new(),
             adopted: false,
             rest_layout: self.rest_layout,
+            present_rest: self.present_rest,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
@@ -1387,6 +1430,7 @@ impl ResourceImpl for VulkanResource {
             address: std::sync::OnceLock::new(),
             adopted: false,
             rest_layout: None,
+            present_rest: false,
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,

@@ -72,6 +72,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan; not in browsers) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
+| [Drawing into swapchain images](#drawing-straight-into-the-swapchain-images) (`acquire`) | ✅ | ✅ (timeline semaphores; not KMS) | ✅ | ✅ (a new texture each frame) |
 | Adapter LUID (`luid`) | ✅ | ✅ (where the driver reports one: Windows; Linux drivers rarely) | ✅ (`registryID`, as MoltenVK) | ✅ over D3D12 and Vulkan |
 
 When a device lacks a feature, you get an `Error` that names the missing feature.
@@ -241,6 +242,57 @@ Complete programs that fill a window with red, on Windows, Linux (X11 and Waylan
 
 Window sizes are in physical pixels. Recreate the swapchain when the window is resized: Wayland
 surfaces and CAMetalLayers don't follow the window by themselves.
+
+### Drawing straight into the swapchain images
+
+`present` copies the texture into the image with a submission of its own. To skip both, draw into
+the image itself: `acquire` gives it as a `Texture`, the app's own lists render to it (or copy to
+it, or read it in shaders where the backend allows that), and `present_acquired` only presents.
+
+```rust,ignore
+loop {
+    if swapchain.out_of_date() {
+        targets.clear(); // drop the textures of the old images and what was made for them
+    }
+    let image = swapchain.acquire()?;
+    let target = targets.entry_for(&image); // e.g. a Vec of (Texture, Framebuffer) found with Texture::same
+    let mut list = device.create_command_list()?;
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &image, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true }], depth: None })?;
+    // draw...
+    list.end_render()?;
+    device.submit(list)?;
+    swapchain.present_acquired()?;
+}
+```
+
+- The lists that use the image return it, at their end, to the state the display reads:
+  D3D12 PRESENT, Vulkan PRESENT_SRC_KHR. Nothing else is submitted for it. Vulkan: `acquire`
+  submits an empty batch that waits for the acquire semaphore (the queue's next lists wait for
+  it through the queue's timeline semaphore), and `present_acquired` an empty batch that signals
+  the semaphore the present waits for. Metal: `present_acquired` commits a command buffer that
+  only presents the drawable. wgpu: `get_current_texture` and `present`.
+- Main queue lists only. The image's contents are undefined when it is acquired: clear it or
+  write all of it.
+- Each image is one `Texture` while the images last: `Texture::same` is true between the
+  textures of two acquires of the same image, so bindings and pipelines made for it can be kept.
+  Not on wgpu, which gives a new texture each frame.
+- Resizing: `out_of_date` turns true when the window's size changed. Drop the textures of the
+  old images (and what was made for them) and acquire again: the images are rebuilt at the new
+  size once nothing holds the old ones (on D3D12 `ResizeBuffers` needs every reference gone;
+  until then the old buffers stay, stretched). A texture of an image from before a resize must
+  not be used once a later acquire gave textures of the new size.
+- Usage: render target and copy destination everywhere; copy source and shader reads on D3D12,
+  and on Vulkan, Metal and wgpu where the surface and format allow them; UAV where the backend
+  allows storage on the format (Vulkan surfaces that list `STORAGE`; never D3D12 swapchains).
+- Not on KMS swapchains (`Unsupported`: use `present`), nor on Vulkan devices without
+  timeline semaphores.
+- `present` keeps working as before, on the same swapchain.
+
+In C: `compushady_swapchain_acquire`, `compushady_swapchain_present_acquired`,
+`compushady_swapchain_out_of_date`, `compushady_resource_same` (and
+`compushady_utils_window_acquire`, `_present_acquired`, `_out_of_date`, `_set_size` for the
+windows of `compushady_utils_app`). Python: `Swapchain.acquire()` (the same `Texture2D` object for
+the same image), `present_acquired()`, `out_of_date`, and the same on `compushady.utils.Window`.
 
 ## Async work
 

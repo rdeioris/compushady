@@ -907,7 +907,7 @@ impl Device {
         if desc.format.pixel_size().is_none() {
             return Err(Error::Value("invalid pixel format".into()));
         }
-        Ok(Swapchain { inner: self.observe(unsafe { self.inner.create_swapchain(display, window, &desc) })?, device: self.clone() })
+        Ok(Swapchain { inner: self.observe(unsafe { self.inner.create_swapchain(display, window, &desc) })?, device: self.clone(), images: Mutex::default() })
     }
 
     /// The (format, colour space) pairs a swapchain on this window can be created with now:
@@ -936,6 +936,16 @@ impl Device {
 pub struct Swapchain {
     inner: Arc<dyn SwapchainImpl>,
     device: Device,
+    images: Mutex<BackBuffers>,
+}
+
+/// The textures of the swapchain images ([`Swapchain::acquire`]).
+#[derive(Default)]
+struct BackBuffers {
+    generation: u64,
+    textures: Vec<Option<Texture>>,
+    /// The image acquired and not presented yet.
+    acquired: Option<Texture>,
 }
 
 impl Swapchain {
@@ -977,6 +987,79 @@ impl Swapchain {
         }
         self.device.lost.observe(self.inner.set_hdr_metadata(metadata))
     }
+    /// The swapchain image to draw the next frame into, for [`Swapchain::present_acquired`]:
+    /// a 2D texture of the swapchain's size and format that command lists of the main queue
+    /// render to, copy to and from, and (where the backend allows) read in shaders. No copy
+    /// and no submission of its own: the lists that use it return it, at their end, to the
+    /// state the display reads (D3D12 PRESENT, Vulkan PRESENT_SRC_KHR).
+    ///
+    /// Each image is one `Texture` while the images last ([`Resource::same`] with the one of
+    /// the image's last acquire, so bindings and pipelines made for it can be kept, keyed by
+    /// it), except on wgpu, which gives a new texture each frame. Calling it again before
+    /// presenting gives the same texture.
+    ///
+    /// When the window is resized, [`Swapchain::out_of_date`] turns true: drop the textures
+    /// of the old images (and what was made for them) and acquire again. The images are
+    /// rebuilt at the window's size once nothing holds the old ones; until then they keep
+    /// their size (the system stretches them). Their textures must not be used once a newer
+    /// acquire gave textures of another size. The contents of an acquired image are undefined
+    /// (clear or overwrite all of it). Vulkan: devices with timeline semaphores. KMS
+    /// swapchains: `Unsupported` (use `present`).
+    pub fn acquire(&self) -> Result<Texture> {
+        self.device.alive()?;
+        let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = &images.acquired {
+            return Ok(t.clone());
+        }
+        if self.inner.out_of_date() {
+            // The backend rebuilds the images only once nothing holds them: the submitted
+            // lists done, the core's own textures dropped.
+            images.textures.clear();
+            self.device.wait_idle()?;
+        }
+        let a = self.device.observe(self.inner.acquire())?;
+        if a.generation != images.generation {
+            images.textures.clear();
+            images.generation = a.generation;
+        }
+        let index = a.index as usize;
+        if images.textures.len() <= index {
+            images.textures.resize(index + 1, None);
+        }
+        let texture = match &images.textures[index] {
+            Some(t) if Arc::ptr_eq(&t.inner, &a.image) => t.clone(),
+            _ => {
+                let t = self.device.new_resource(a.image, None);
+                // Main queue lists only, returned at their end to COMMON, which is where the
+                // display reads it (the Vulkan image's layout there is PRESENT_SRC_KHR).
+                self.device.state.lock().unwrap_or_else(|e| e.into_inner()).rest_as(tracked_key(&t.inner), tracker::Access::Common);
+                images.textures[index] = Some(t.clone());
+                t
+            }
+        };
+        images.acquired = Some(texture.clone());
+        Ok(texture)
+    }
+
+    /// Present the image [`Swapchain::acquire`] gave, once the work submitted so far is done.
+    /// Submit the lists that draw it first. `Error::Value` when no image is acquired.
+    pub fn present_acquired(&self) -> Result<()> {
+        self.device.alive()?;
+        let mut images = self.images.lock().unwrap_or_else(|e| e.into_inner());
+        if images.acquired.is_none() {
+            return Err(Error::Value("Swapchain::present_acquired without an acquired image (call acquire first)".into()));
+        }
+        let presented = self.device.observe(self.inner.present_acquired());
+        images.acquired = None;
+        presented
+    }
+
+    /// The images no longer have the window's size: drop their textures and acquire again
+    /// (see [`Swapchain::acquire`]).
+    pub fn out_of_date(&self) -> bool {
+        self.inner.out_of_date()
+    }
+
     /// Copy `texture` to the next image at `(x, y)` (clipped) and present it. With an HDR
     /// colour space the texture must have the swapchain's format: nothing is converted, since
     /// that would read SDR values as HDR ones.
@@ -1214,6 +1297,12 @@ pub type Buffer = Resource;
 pub type Texture = Resource;
 
 impl Resource {
+    /// The same object: `other` is this handle or a clone of it (not merely of the same
+    /// memory, as a view is).
+    pub fn same(&self, other: &Resource) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The device the resource lives on.
     pub fn device(&self) -> &Device {
         &self.device
@@ -1237,7 +1326,7 @@ impl Resource {
             return Err(Error::Unsupported("exporting a multisampled texture".into()));
         }
         if self.device.state.lock().unwrap_or_else(|e| e.into_inner()).rest_target(tracked_key(&self.inner)).is_some() {
-            return Err(Error::Unsupported("exporting a texture adopted as a render target".into()));
+            return Err(Error::Unsupported("exporting a swapchain image or a texture adopted as a render target".into()));
         }
         let native = self.inner.export_native()?;
         self.settle_to_rest()?;

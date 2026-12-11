@@ -1023,6 +1023,7 @@ class Swapchain:
         self.handle = self.device.create_swapchain(
             window_handle, format, num_buffers, width, height, color_space, present_mode
         )
+        self._images = []
 
     @property
     def format(self):
@@ -1072,6 +1073,47 @@ class Swapchain:
 
     def present(self, resource, x=0, y=0):
         self.handle.present(resource.handle, x, y)
+
+    def acquire(self):
+        """The swapchain image to draw the next frame into, for ``present_acquired``: a
+        Texture2D of the swapchain's size and format that command lists render to, copy to and
+        from and (where the backend allows) read in shaders; no copy and no submission of its
+        own. Each image is the same Texture2D object every time it comes back (not on wgpu,
+        which gives a new texture each frame), so what was made for it can be kept. Calling it
+        again before presenting gives the same texture. Its contents are undefined: clear or
+        overwrite all of it. When ``out_of_date`` turns True (the window was resized), drop the
+        textures it gave and what was made for them: the next ``acquire`` gives images of the
+        new size once nothing holds the old ones. NotImplementedError on KMS swapchains."""
+        return _acquired_texture(self._images, self.handle, self.handle.acquire, self.device, self.format)
+
+    def present_acquired(self):
+        """Present the image ``acquire`` gave once the work submitted so far is done."""
+        self.handle.present_acquired()
+
+    @property
+    def out_of_date(self):
+        """The images no longer have the window's size (see ``acquire``)."""
+        return self.handle.out_of_date
+
+
+def _acquired_texture(cache, swapchain_handle, acquire, device, format):
+    """The Texture2D of the image ``acquire()`` gives: the one in ``cache`` for the same image,
+    else a new one added to it (``cache`` is emptied when the images are out of date)."""
+    if swapchain_handle.out_of_date:
+        del cache[:]
+    handle = acquire()
+    for texture in cache:
+        if texture.handle.same(handle):
+            return texture
+    if cache and (cache[0].width, cache[0].height) != (handle.width, handle.height):
+        del cache[:]
+    texture = Texture2D.__new__(Texture2D)
+    texture.device = device
+    texture.heap = None
+    texture.format = format
+    texture.handle = handle
+    cache.append(texture)
+    return texture
 
 
 class Sampler(_Labelled):

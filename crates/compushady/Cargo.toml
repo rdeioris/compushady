@@ -128,6 +128,11 @@ harness = false
 required-features = ["utils-window"]
 
 [[test]]
+name = "swapchain_acquire"
+harness = false
+required-features = ["utils-window"]
+
+[[test]]
 name = "window_utils"
 harness = false
 required-features = ["utils-window"]
@@ -146,6 +151,10 @@ required-features = ["utils-window"]
 
 [[example]]
 name = "utils_fractals"
+required-features = ["utils-window"]
+
+[[example]]
+name = "present_cost"
 required-features = ["utils-window"]
 
 [[example]]

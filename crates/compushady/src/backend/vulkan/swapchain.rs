@@ -1,7 +1,8 @@
 //! Vulkan swapchain (port of the legacy `vulkan_Swapchain`): `present` copies a texture into
-//! the next image (or blits it when the surface format differs) and presents it.
+//! the next image (or blits it when the surface format differs) and presents it; `acquire`
+//! gives the next image itself, which `present_acquired` presents.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
@@ -9,7 +10,7 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use super::format::vk_format;
 use super::resource::{Kind, VulkanResource, color_range};
 use super::{Instance, Logical, lost_or, vkerr};
-use crate::backend::{ResourceImpl, SwapchainImpl, unlisted_mode, unlisted_pair};
+use crate::backend::{AcquiredImage, ResourceImpl, SwapchainImpl, unlisted_mode, unlisted_pair};
 use crate::types::{ColorSpace, DisplayInfo, HdrMetadata, PresentMode, SwapchainDesc};
 use crate::{Error, Format, Result};
 
@@ -124,7 +125,28 @@ struct State {
     extent: vk::Extent2D,
     format: vk::Format,
     color_space: vk::ColorSpaceKHR,
+    /// The textures `acquire` gave for the images, while someone holds them.
+    textures: Vec<Weak<VulkanResource>>,
+    /// Counts the rebuilds of the images.
+    generation: u64,
+    /// The semaphore each image's present waits for (`present_acquired`): reused when the
+    /// image comes back, by which time that present has waited.
+    rendered: Vec<vk::Semaphore>,
+    /// Swapchains replaced while textures of their images were still held, with those
+    /// textures and their `rendered` semaphores: destroyed once nothing holds the textures.
+    retired: Vec<(vk::SwapchainKHR, Vec<Weak<VulkanResource>>, Vec<vk::Semaphore>)>,
+    /// The semaphores `acquire` hands to vkAcquireNextImageKHR, each with the main queue's
+    /// timeline value of the batch that waits for it (free again once it is reached).
+    acquire_ring: Vec<(vk::Semaphore, u64)>,
+    next_acquire: usize,
+    /// The image `acquire` gave, until `present_acquired`.
+    acquired: Option<u32>,
+    /// A present or acquire said the images no longer fit the surface.
+    stale: bool,
 }
+
+/// Semaphores of the acquire ring: more than the images that can be acquired at once.
+const ACQUIRE_RING: usize = 8;
 
 pub struct VulkanSwapchain {
     instance: Arc<Instance>,
@@ -198,6 +220,14 @@ impl VulkanSwapchain {
                 extent: vk::Extent2D::default(),
                 format: wanted,
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+                textures: Vec::new(),
+                generation: 0,
+                rendered: Vec::new(),
+                retired: Vec::new(),
+                acquire_ring: Vec::new(),
+                next_acquire: 0,
+                acquired: None,
+                stale: false,
             }),
         };
         // Drop destroys what was made so far when the first build fails.
@@ -273,7 +303,7 @@ impl VulkanSwapchain {
             .image_color_space(format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(self.image_usage(&caps, format.format))
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(transform)
             .composite_alpha(alpha)
@@ -282,13 +312,23 @@ impl VulkanSwapchain {
             .old_swapchain(state.swapchain);
         let swapchain = unsafe { self.loader.create_swapchain(&info, None) }.map_err(|e| Error::Backend(format!("unable to create Swapchain: {e}")))?;
         if state.swapchain != vk::SwapchainKHR::null() {
-            unsafe {
-                self.logical.wait_idle();
-                self.loader.destroy_swapchain(state.swapchain, None);
-            }
+            self.logical.wait_idle();
+            let textures = std::mem::take(&mut state.textures);
+            let rendered = std::mem::take(&mut state.rendered);
+            // Textures of the old images still held: the images stay until they go.
+            state.retired.push((state.swapchain, textures, rendered));
+            self.reap(state);
         }
         state.images = unsafe { self.loader.get_swapchain_images(swapchain) }.map_err(vkerr)?;
         state.initialized = vec![false; state.images.len()];
+        state.textures = vec![Weak::new(); state.images.len()];
+        state.rendered = Vec::with_capacity(state.images.len());
+        for _ in 0..state.images.len() {
+            state.rendered.push(unsafe { self.logical.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(vkerr)?);
+        }
+        state.generation += 1;
+        state.acquired = None;
+        state.stale = false;
         state.swapchain = swapchain;
         state.extent = extent;
         state.format = format.format;
@@ -297,13 +337,123 @@ impl VulkanSwapchain {
     }
 }
 
+impl VulkanSwapchain {
+    /// The wanted format when the surface has it (it may be one of several names of the
+    /// Vulkan format), else the name of what was chosen in its place.
+    fn format_name(&self, state: &State) -> Format {
+        if state.format == self.wanted { self.desc.format } else { formats_of(state.format).next().unwrap_or(self.desc.format) }
+    }
+
+    /// The usage of the images: render target and copies both ways always, sampled and
+    /// storage where the surface and the format allow them.
+    fn image_usage(&self, caps: &vk::SurfaceCapabilitiesKHR, format: vk::Format) -> vk::ImageUsageFlags {
+        let features = unsafe { self.instance.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features;
+        let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        for (u, f) in [
+            (vk::ImageUsageFlags::TRANSFER_SRC, vk::FormatFeatureFlags::TRANSFER_SRC),
+            (vk::ImageUsageFlags::SAMPLED, vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            (vk::ImageUsageFlags::STORAGE, vk::FormatFeatureFlags::STORAGE_IMAGE),
+        ] {
+            if caps.supported_usage_flags.contains(u) && features.contains(f) {
+                usage |= u;
+            }
+        }
+        usage
+    }
+
+    /// Destroy the retired swapchains whose textures are all gone (the queue is idle since they
+    /// were retired: `recreate` waited).
+    fn reap(&self, state: &mut State) {
+        let d = &self.logical.device;
+        state.retired.retain(|(swapchain, textures, rendered)| {
+            if textures.iter().any(|t| t.strong_count() > 0) {
+                return true;
+            }
+            unsafe {
+                self.loader.destroy_swapchain(*swapchain, None);
+                for s in rendered {
+                    d.destroy_semaphore(*s, None);
+                }
+            }
+            false
+        });
+    }
+
+    /// The images no longer fit the surface (a present or acquire said so, or the surface has
+    /// another size now).
+    fn stale(&self, state: &State) -> bool {
+        state.stale
+            || unsafe { self.surface_loader.get_physical_device_surface_capabilities(self.physical, self.surface) }
+                .is_ok_and(|caps| caps.current_extent.width != u32::MAX && caps.current_extent != state.extent)
+    }
+
+    /// Submit to the main queue a batch that waits for `acquired` (binary) and signals the
+    /// queue's timeline, which the next submission then waits for (a semaphore wait orders its
+    /// own batch only). With `init`, the batch moves that new image from UNDEFINED to
+    /// PRESENT_SRC_KHR, where acquired images rest, and is waited for. Returns its value.
+    fn wait_acquired(&self, acquired: vk::Semaphore, init: Option<vk::Image>) -> Result<u64> {
+        let d = &self.logical.device;
+        let main = self.logical.main();
+        let timeline = main.timeline.ok_or_else(|| Error::Unsupported("drawing into swapchain images without timeline semaphores".into()))?;
+        let cmd = main.cmd.lock().unwrap();
+        let mut inflight = main.inflight.lock().unwrap();
+        let next = inflight.value + 1;
+        let mut waits = vec![acquired];
+        let mut wait_values = vec![0];
+        if let Some(v) = inflight.sparse_wait {
+            waits.push(timeline);
+            wait_values.push(v);
+        }
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+        let mut cmds = Vec::new();
+        if let Some(image) = init {
+            unsafe {
+                d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
+                d.begin_command_buffer(*cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
+                let b = barrier(image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::PRESENT_SRC_KHR);
+                d.cmd_pipeline_barrier(*cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
+                d.end_command_buffer(*cmd).map_err(vkerr)?;
+            }
+            cmds.push(*cmd);
+        }
+        let signals = [timeline];
+        let signal_values = [next];
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+        let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals).push_next(&mut values)];
+        let fence = if init.is_some() { main.fence } else { vk::Fence::null() };
+        {
+            let _q = self.logical.queue_lock.hold();
+            unsafe { d.queue_submit(main.queue, &submit, fence) }.map_err(lost_or("unable to wait for a swapchain image"))?;
+        }
+        inflight.value = next;
+        inflight.sparse_wait = Some(next);
+        if init.is_some() {
+            unsafe {
+                d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;
+                d.reset_fences(&[main.fence]).map_err(vkerr)?;
+            }
+        }
+        Ok(next)
+    }
+}
+
 impl Drop for VulkanSwapchain {
     fn drop(&mut self) {
         let d = &self.logical.device;
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         unsafe {
             self.logical.wait_idle();
             self.loader.destroy_swapchain(state.swapchain, None);
+            for (swapchain, _, rendered) in state.retired.drain(..) {
+                self.loader.destroy_swapchain(swapchain, None);
+                for s in rendered {
+                    d.destroy_semaphore(s, None);
+                }
+            }
+            let state = &mut *state;
+            for s in state.rendered.drain(..).chain(state.acquire_ring.drain(..).map(|(s, _)| s)) {
+                d.destroy_semaphore(s, None);
+            }
             d.destroy_semaphore(self.acquired, None);
             d.destroy_semaphore(self.rendered, None);
             self.surface_loader.destroy_surface(self.surface, None);
@@ -328,9 +478,7 @@ fn barrier(image: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) -> vk::
 impl SwapchainImpl for VulkanSwapchain {
     fn format(&self) -> Format {
         let state = self.state.lock().unwrap();
-        // The wanted format when the surface has it (it may be one of several names of the
-        // Vulkan format), else the name of what was chosen in its place.
-        if state.format == self.wanted { self.desc.format } else { formats_of(state.format).next().unwrap_or(self.desc.format) }
+        self.format_name(&state)
     }
 
     fn color_space(&self) -> ColorSpace {
@@ -383,6 +531,107 @@ impl SwapchainImpl for VulkanSwapchain {
     fn size(&self) -> (u32, u32) {
         let s = self.state.lock().unwrap();
         (s.extent.width, s.extent.height)
+    }
+
+    fn out_of_date(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.stale(&state)
+    }
+
+    fn acquire(&self) -> Result<AcquiredImage> {
+        let main = self.logical.main();
+        let timeline = main.timeline.ok_or_else(|| Error::Unsupported("drawing into swapchain images without timeline semaphores (use Swapchain::present)".into()))?;
+        let d = &self.logical.device;
+        let mut state = self.state.lock().unwrap();
+        self.reap(&mut state);
+        if self.stale(&state) {
+            unsafe { self.recreate(&mut state)? };
+        }
+        if state.acquire_ring.is_empty() {
+            for _ in 0..ACQUIRE_RING {
+                let s = unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(vkerr)?;
+                state.acquire_ring.push((s, 0));
+            }
+        }
+        // A semaphore whose earlier wait is done (vkAcquireNextImageKHR wants none pending).
+        let slot = state.next_acquire;
+        state.next_acquire = (slot + 1) % ACQUIRE_RING;
+        let (semaphore, waited) = state.acquire_ring[slot];
+        if waited > 0 {
+            let semaphores = [timeline];
+            let values = [waited];
+            unsafe { d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), u64::MAX) }.map_err(lost_or("unable to wait for the queue"))?;
+        }
+        let index = loop {
+            match unsafe { self.loader.acquire_next_image(state.swapchain, u64::MAX, semaphore, vk::Fence::null()) } {
+                Ok((index, suboptimal)) => {
+                    // Still a usable image: the next acquire rebuilds when the size changed.
+                    state.stale |= suboptimal && self.stale(&state);
+                    break index as usize;
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => unsafe { self.recreate(&mut state)? },
+                Err(e) => return Err(lost_or("unable to acquire next image from Swapchain")(e)),
+            }
+        };
+        let init = (!state.initialized[index]).then_some(state.images[index]);
+        let value = self.wait_acquired(semaphore, init)?;
+        state.acquire_ring[slot].1 = value;
+        state.initialized[index] = true;
+        let format = self.format_name(&state);
+        let desc = crate::TextureDesc::d2(state.extent.width, state.extent.height, format);
+        let image = match state.textures[index].upgrade() {
+            Some(t) => t,
+            None => {
+                let t = Arc::new(VulkanResource::wrap_swapchain_image(self.logical.clone(), state.images[index], &desc)?);
+                state.textures[index] = Arc::downgrade(&t);
+                t
+            }
+        };
+        state.acquired = Some(index as u32);
+        Ok(AcquiredImage { index: index as u32, generation: state.generation, image, desc })
+    }
+
+    fn present_acquired(&self) -> Result<()> {
+        let d = &self.logical.device;
+        let main = self.logical.main();
+        let timeline = main.timeline.ok_or_else(|| Error::Unsupported("drawing into swapchain images without timeline semaphores".into()))?;
+        let mut state = self.state.lock().unwrap();
+        let index = state.acquired.take().ok_or_else(|| Error::Value("no swapchain image is acquired".into()))?;
+        let rendered = [state.rendered[index as usize]];
+        let presented = {
+            // An empty batch signals the image's semaphore once the queue's earlier work is
+            // done (a signal's first scope is every earlier submission of the queue), after a
+            // pending wait (the acquire's, when nothing drew the image) that it leaves to the
+            // next list.
+            let _cmd = main.cmd.lock().unwrap();
+            let inflight = main.inflight.lock().unwrap();
+            let (waits, wait_values) = match inflight.sparse_wait {
+                Some(v) => (vec![timeline], vec![v]),
+                None => (vec![], vec![]),
+            };
+            let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+            let signal_values = [0];
+            let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+            let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&rendered).push_next(&mut values)];
+            let _q = self.logical.queue_lock.hold();
+            unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) }.map_err(lost_or("unable to submit to Queue"))?;
+            let swapchains = [state.swapchain];
+            let indices = [index];
+            let present = vk::PresentInfoKHR::default().wait_semaphores(&rendered).swapchains(&swapchains).image_indices(&indices);
+            unsafe { self.loader.queue_present(main.queue, &present) }
+        };
+        match presented {
+            Ok(suboptimal) => {
+                state.stale |= suboptimal && self.stale(&state);
+                Ok(())
+            }
+            // The next acquire rebuilds the images.
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                state.stale = true;
+                Ok(())
+            }
+            Err(e) => Err(lost_or("unable to present Swapchain")(e)),
+        }
     }
 
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()> {
