@@ -482,8 +482,48 @@ pub struct Waker(Arc<Mutex<EventLoopProxy<()>>>);
 impl Waker {
     /// Wake the loop. False once the App is gone (its event loop closed).
     pub fn wake(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).send_event(()).is_ok()
+        let sent = self.0.lock().unwrap_or_else(|e| e.into_inner()).send_event(()).is_ok();
+        // winit's macOS proxy signals a run loop source, which a loop blocked in
+        // `nextEventMatchingMask` only notices at its next event (seen: 32 s): an
+        // application-defined event ends that wait now.
+        #[cfg(target_os = "macos")]
+        if sent {
+            post_wake_event();
+        }
+        sent
     }
+}
+
+/// Post an empty `NSEventTypeApplicationDefined` event to the application (any thread).
+#[cfg(target_os = "macos")]
+fn post_wake_event() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{Encode, Encoding, msg_send};
+    #[repr(C)]
+    struct Point(f64, f64);
+    unsafe impl Encode for Point {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let (Some(app_class), Some(event_class)) = (AnyClass::get(c"NSApplication"), AnyClass::get(c"NSEvent")) else { return };
+        let app: *mut AnyObject = msg_send![app_class, sharedApplication];
+        const APPLICATION_DEFINED: usize = 15;
+        let event: *mut AnyObject = msg_send![
+            event_class,
+            otherEventWithType: APPLICATION_DEFINED,
+            location: Point(0.0, 0.0),
+            modifierFlags: 0usize,
+            timestamp: 0.0f64,
+            windowNumber: 0isize,
+            context: std::ptr::null_mut::<AnyObject>(),
+            subtype: 0i16,
+            data1: 0isize,
+            data2: 0isize
+        ];
+        if !app.is_null() && !event.is_null() {
+            let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+        }
+    });
 }
 
 impl std::fmt::Debug for Waker {
