@@ -8,7 +8,8 @@ half, so its picture sharpens from a blur and then chases the zoom.
 The point is the memory: PyTorch and the shaders work on the same buffers.
 
 * With a CUDA build of PyTorch, on a device with ``has_shared_memory`` (D3D12 or Vulkan on an
-  NVIDIA GPU), both pictures are ``shared`` buffers in GPU memory. ``torch.from_dlpack`` wraps
+  NVIDIA GPU; or a ROCm build and Vulkan on an AMD GPU, on Linux), both pictures are ``shared``
+  buffers in GPU memory. ``torch.from_dlpack`` wraps
   them as CUDA tensors: the network trains on the very memory the shader wrote, and writes its
   prediction into the memory the window is drawn from. Nothing is read back or uploaded.
 * Otherwise (or with --cpu) the pictures go through the CPU, still without a copy on the Python
@@ -134,12 +135,12 @@ def main():
 
     if on_cuda:
         path = "shared GPU memory, CUDA tensors"
-        # The two pictures, in GPU memory that CUDA maps: the tensors below are that memory.
+        # The two pictures, in GPU memory that CUDA (or HIP) maps: the tensors below are that memory.
         shader_picture = Buffer(nbytes, stride=16, shared=True)
         network_picture = Buffer(nbytes, stride=16, shared=True)
-        truth = torch.from_dlpack(shader_picture.as_dlpack("float32", (size, size, 4)))
-        prediction = torch.from_dlpack(network_picture.as_dlpack("float32", (size, size, 4)))
-        assert truth.is_cuda and truth.data_ptr() == shader_picture.cuda().ptr
+        truth = torch.from_dlpack(shader_picture.dlpack("float32", (size, size, 4)))
+        prediction = torch.from_dlpack(network_picture.dlpack("float32", (size, size, 4)))
+        assert truth.is_cuda and truth.data_ptr() == shader_picture.device_memory().ptr
     else:
         path = "CPU tensors over mapped buffers"
         shader_picture = Buffer(nbytes, stride=16)
@@ -147,10 +148,10 @@ def main():
         # The shader's picture is copied to `readback` every frame, and `truth` is its mapped
         # memory. The export is read-only: this tensor is only ever read.
         readback = Buffer(nbytes, HEAP_READBACK)
-        truth = torch.from_dlpack(readback.as_dlpack("float32", (size, size, 4)))
+        truth = torch.from_dlpack(readback.dlpack("float32", (size, size, 4)))
         # `prediction` is the mapped memory of `upload`, copied to the GPU every frame.
         upload = Buffer(nbytes, HEAP_UPLOAD)
-        prediction = torch.from_dlpack(upload.as_dlpack("float32", (size, size, 4)))
+        prediction = torch.from_dlpack(upload.dlpack("float32", (size, size, 4)))
     print("path: " + path)
     where = truth.device
 

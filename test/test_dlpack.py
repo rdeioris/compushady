@@ -74,7 +74,7 @@ class ExportTests(unittest.TestCase):
     def test_device(self):
         up = Buffer(8, HEAP_UPLOAD)
         self.assertEqual(up.__dlpack_device__(), (1, 0))
-        self.assertEqual(up.as_dlpack("float32").__dlpack_device__(), (1, 0))
+        self.assertEqual(up.dlpack("float32").__dlpack_device__(), (1, 0))
 
     def test_capsule_names(self):
         up = Buffer(8, HEAP_UPLOAD)
@@ -104,7 +104,7 @@ class ExportTests(unittest.TestCase):
         for heap_type in (HEAP_UPLOAD, HEAP_READBACK):
             for max_version in (None, (1, 0)):
                 target = filled(b"\x07" * 16, heap_type)
-                capsule = target.as_dlpack("uint32", (2, 2)).__dlpack__(max_version=max_version)
+                capsule = target.dlpack("uint32", (2, 2)).__dlpack__(max_version=max_version)
                 del target
                 gc.collect()
                 # memory freed under the capsule would be reused by these
@@ -137,14 +137,14 @@ class ExportTests(unittest.TestCase):
     def test_dtype_and_shape(self):
         up = Buffer(64, HEAP_UPLOAD)
         for dtype, code, bits in (("uint8", 1, 8), ("int16", 0, 16), ("float32", 2, 32), ("float64", 2, 64), ("bool", 6, 8), ("complex64", 5, 64), (float, 2, 64)):
-            tensor = _dlpack.Imported(up.as_dlpack(dtype))
+            tensor = _dlpack.Imported(up.dlpack(dtype))
             self.assertEqual((tensor.code, tensor.bits, tensor.shape), (code, bits, (64 * 8 // bits,)))
             tensor.close()
-        tensor = _dlpack.Imported(up.as_dlpack("float32", (3, 5), offset=4))
+        tensor = _dlpack.Imported(up.dlpack("float32", (3, 5), offset=4))
         self.assertEqual((tensor.shape, tensor.nbytes), ((3, 5), 60))
         self.assertEqual(ctypes.addressof(tensor.memory), ctypes.addressof(ctypes.c_char.from_buffer(up.map())) + 4)
         tensor.close()
-        tensor = _dlpack.Imported(up.as_dlpack("uint16", 7))
+        tensor = _dlpack.Imported(up.dlpack("uint16", 7))
         self.assertEqual(tensor.shape, (7,))
         tensor.close()
         self.assertLive(0)
@@ -175,12 +175,12 @@ class ExportTests(unittest.TestCase):
         up = Buffer(512, HEAP_UPLOAD)
         self.assertRaises(BufferError, up.__dlpack__, stream=1)
         self.assertRaises(BufferError, up.__dlpack__, dl_device=(2, 0))
-        self.assertRaises(ValueError, up.as_dlpack, "utf8")
-        self.assertRaises(ValueError, up.as_dlpack, "float128")
-        self.assertRaises(ValueError, up.as_dlpack("float32", (129,)).__dlpack__)
-        self.assertRaises(ValueError, up.as_dlpack("float32", (2, -1)).__dlpack__)
-        self.assertRaises(ValueError, up.as_dlpack("uint8", offset=513).__dlpack__)
-        self.assertRaises(ValueError, up.view(256, 256).as_dlpack)
+        self.assertRaises(ValueError, up.dlpack, "utf8")
+        self.assertRaises(ValueError, up.dlpack, "float128")
+        self.assertRaises(ValueError, up.dlpack("float32", (129,)).__dlpack__)
+        self.assertRaises(ValueError, up.dlpack("float32", (2, -1)).__dlpack__)
+        self.assertRaises(ValueError, up.dlpack("uint8", offset=513).__dlpack__)
+        self.assertRaises(ValueError, up.view(256, 256).dlpack)
         self.assertRaises(ValueError, up.view(256, 256).__dlpack__)
         self.assertRaises(Exception, Buffer(8).__dlpack__)
         self.assertLive(0)
@@ -191,7 +191,7 @@ class ImportTests(unittest.TestCase):
         with self.assertRaises(BufferError) as raised:
             compushady.from_dlpack(OnGpu())
         self.assertIn("vulkan", str(raised.exception))
-        self.assertIn("CPU and CUDA tensors only", str(raised.exception))
+        self.assertIn("CPU, CUDA and ROCm tensors only", str(raised.exception))
         self.assertRaises(TypeError, compushady.from_dlpack, b"bytes")
 
     @unittest.skipUnless(can_map(), "the backend cannot map buffers")
@@ -199,7 +199,7 @@ class ImportTests(unittest.TestCase):
         live = _dlpack.live()
         payload = struct.pack("8f", *range(8))
         up = filled(payload)
-        for source in (up, up.as_dlpack("float32", (2, 4)), up.__dlpack__(), up.__dlpack__(max_version=(1, 0)), filled(payload, HEAP_READBACK)):
+        for source in (up, up.dlpack("float32", (2, 4)), up.__dlpack__(), up.__dlpack__(max_version=(1, 0)), filled(payload, HEAP_READBACK)):
             for heap_type in (compushady.HEAP_DEFAULT, HEAP_UPLOAD, HEAP_READBACK):
                 if type(source).__name__ == "PyCapsule" and heap_type != HEAP_UPLOAD:
                     continue  # a capsule is consumed once
@@ -209,7 +209,7 @@ class ImportTests(unittest.TestCase):
         del source
         gc.collect()
         self.assertEqual(_dlpack.live(), live)
-        self.assertRaises(ValueError, compushady.from_dlpack, up.as_dlpack("float32", (0,)))
+        self.assertRaises(ValueError, compushady.from_dlpack, up.dlpack("float32", (0,)))
 
 
 @unittest.skipIf(numpy is None, "numpy is not installed")
@@ -220,22 +220,22 @@ class NumpyTests(unittest.TestCase):
         flat = numpy.from_dlpack(up)
         self.assertEqual((flat.dtype, flat.shape), (numpy.dtype("uint8"), (64,)))
         self.assertEqual(flat.__array_interface__["data"][0], address(up))
-        array = numpy.from_dlpack(up.as_dlpack(numpy.float32, (4, 4)))
+        array = numpy.from_dlpack(up.dlpack(numpy.float32, (4, 4)))
         self.assertEqual((array.dtype, array.shape), (numpy.dtype("float32"), (4, 4)))
         self.assertTrue(numpy.shares_memory(array, up.numpy()))
         array[:] = numpy.arange(16, dtype="float32").reshape(4, 4)
         self.assertEqual(readback(up, 64), struct.pack("16f", *range(16)))
-        tail = numpy.from_dlpack(up.as_dlpack(numpy.dtype("uint32"), offset=60))
+        tail = numpy.from_dlpack(up.dlpack(numpy.dtype("uint32"), offset=60))
         self.assertEqual(tail.tolist(), [struct.unpack("I", struct.pack("f", 15.0))[0]])
 
     @unittest.skipUnless(can_map(), "the backend cannot map buffers")
     def test_numpy_readback_is_read_only(self):
         rb = filled(struct.pack("4f", 1, 2, 3, 4), HEAP_READBACK)
-        array = numpy.from_dlpack(rb.as_dlpack("float32"))
+        array = numpy.from_dlpack(rb.dlpack("float32"))
         self.assertEqual(array.tolist(), [1, 2, 3, 4])
         self.assertFalse(array.flags.writeable)
         self.assertEqual(array.__array_interface__["data"][0], address(rb))
-        copy = numpy.from_dlpack(rb.as_dlpack("float32"), copy=True)
+        copy = numpy.from_dlpack(rb.dlpack("float32"), copy=True)
         self.assertNotEqual(copy.__array_interface__["data"][0], address(rb))
         self.assertEqual(copy.tolist(), [1, 2, 3, 4])
 
@@ -290,7 +290,7 @@ class TorchTests(unittest.TestCase):
         gc.collect()
         live = _dlpack.live()
         up = Buffer(64, HEAP_UPLOAD)
-        tensor = torch.from_dlpack(up.as_dlpack(torch.float32, (4, 4)))
+        tensor = torch.from_dlpack(up.dlpack(torch.float32, (4, 4)))
         self.assertEqual((tensor.dtype, tuple(tensor.shape), tensor.device.type), (torch.float32, (4, 4), "cpu"))
         self.assertEqual(tensor.data_ptr(), ctypes.addressof(ctypes.c_char.from_buffer(up.map())))
         tensor[:] = torch.arange(16, dtype=torch.float32).reshape(4, 4)
@@ -309,7 +309,7 @@ class TorchTests(unittest.TestCase):
     @unittest.skipUnless(can_map(), "the backend cannot map buffers")
     def test_torch_reads_a_readback_buffer(self):
         rb = filled(struct.pack("4f", 1, 2, 3, 4), HEAP_READBACK)
-        tensor = torch.from_dlpack(rb.as_dlpack("float32"))
+        tensor = torch.from_dlpack(rb.dlpack("float32"))
         self.assertEqual(tensor.tolist(), [1, 2, 3, 4])
 
     def test_from_torch(self):

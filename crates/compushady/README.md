@@ -1673,8 +1673,9 @@ unsafe { shared.close()? }; // the import keeps the memory
   `compushady_shared_memory_close`, `compushady_device_import_buffer`,
   `compushady_device_import_texture`, and `compushady_resource_dlpack_device` (a DLPack tensor
   over a shared buffer that another API mapped). Python: `shared=True`, `export_shared()`,
-  `Buffer.import_shared`, `compushady.import_shared_texture`, and `Buffer.cuda()` with
-  `compushady.cuda`, which maps shared buffers into CUDA for CuPy, PyTorch and Numba.
+  `Buffer.import_shared`, `compushady.import_shared_texture`, and `Buffer.device_memory()`
+  with `compushady.cuda`, which maps shared buffers into CUDA (NVIDIA) or HIP (AMD, ROCm on
+  Linux) for CuPy, PyTorch and Numba.
 
 ## Utilities (compushady::utils)
 

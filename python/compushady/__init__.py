@@ -265,24 +265,27 @@ def from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None, sh
     """A new Buffer holding a copy of a tensor: any object with ``__dlpack__`` (numpy arrays,
     torch tensors, cupy arrays...) or a "dltensor" capsule. The buffer has the tensor's size in
     bytes and nothing of its dtype or shape. The tensor must be C-contiguous, and on the CPU
-    or on CUDA.
+    or on the GPU of a CUDA or ROCm framework.
 
-    A CUDA tensor is copied on the GPU, never through the CPU: the new buffer is a ``shared``
-    one (HEAP_DEFAULT only) that CUDA maps and copies into, on a device with
-    ``has_shared_memory`` that is the tensor's GPU. CUDA cannot hand its own memory to D3D12 or
-    Vulkan, so there is one GPU copy; to have none, create the shared buffer first and let the
-    framework write into ``buffer.cuda()``."""
+    A GPU tensor (CUDA on NVIDIA, ROCm on AMD) is copied on the GPU, never through the CPU:
+    the new buffer is a ``shared`` one (HEAP_DEFAULT only) that CUDA or HIP maps and copies
+    into, on a device with ``has_shared_memory`` that is the tensor's GPU. Neither can hand
+    its own memory to D3D12 or Vulkan, so there is one GPU copy; to have none, create the
+    shared buffer first and let the framework write into ``buffer.dlpack()``."""
     from . import _dlpack
 
-    tensor = _dlpack.Imported(obj, cuda=True)
+    tensor = _dlpack.Imported(obj, gpu=True)
     try:
         if not tensor.nbytes:
             raise ValueError("from_dlpack needs a tensor with at least one element")
-        if tensor.on_cuda:
+        if tensor.vendor:
             if heap_type != HEAP_DEFAULT:
-                raise ValueError("a CUDA tensor is copied into a HEAP_DEFAULT buffer")
+                raise ValueError("a GPU tensor is copied into a HEAP_DEFAULT buffer")
             buffer = Buffer(tensor.nbytes, heap_type, stride, format, device=device, shared=True)
-            buffer.cuda(tensor.device_id).copy_from(tensor.address, tensor.nbytes)
+            memory = buffer.device_memory(tensor.device_id)
+            if memory.vendor != tensor.vendor:
+                raise ValueError("a {0} tensor cannot be copied into a buffer of this device, which {1} maps".format(tensor.vendor.upper(), memory.vendor.upper()))
+            memory.copy_from(tensor.address, tensor.nbytes)
             return buffer
         buffer = Buffer(tensor.nbytes, heap_type, stride, format, device=device, shared=shared)
         staging = buffer if heap_type == HEAP_UPLOAD else Buffer(tensor.nbytes, HEAP_UPLOAD, device=device)
@@ -371,7 +374,7 @@ class Resource(_Labelled):
     def export_shared(self):
         """The memory of a resource created with ``shared=True`` as a ``SharedMemory``: an OS
         handle (a new one at every call, closed with the object) and what an importer needs,
-        for CUDA (``Buffer.cuda()`` does it all), another Vulkan or D3D12 device, or
+        for CUDA or HIP (``Buffer.device_memory()`` does it all), another Vulkan or D3D12 device, or
         ``import_shared`` on another compushady device. The memory lives as long as the
         resource or any import of it.
 
@@ -581,7 +584,7 @@ class Buffer(Resource):
         device=None,
         shared=False,
     ):
-        """``shared``: the buffer's memory can be exported (``export_shared``, ``cuda()``):
+        """``shared``: the buffer's memory can be exported (``export_shared``, ``device_memory()``):
         HEAP_DEFAULT only, not sparse or in a heap, on a device with ``has_shared_memory``."""
         self.device = device if device else get_current_device()
         self.heap = heap
@@ -615,29 +618,31 @@ class Buffer(Resource):
             shared.detach()
         return self
 
-    def cuda(self, cuda_device=None):
-        """The memory of a ``shared`` buffer mapped into CUDA (``compushady.cuda.CudaMemory``):
-        a device pointer, ``__cuda_array_interface__`` and DLPack on a CUDA device, with no
-        copy. Mapped once and kept; the mapping and what is made from it keep the buffer
-        alive. ``cuda_device``: the CUDA ordinal of this buffer's GPU, when it cannot be told."""
+    def device_memory(self, device_id=None):
+        """The memory of a ``shared`` buffer mapped into the compute API of its GPU's vendor,
+        CUDA on NVIDIA and HIP on AMD (``compushady.cuda.CudaMemory``, whose ``vendor`` is
+        "cuda" or "hip"): a device pointer, ``__cuda_array_interface__`` and DLPack on a CUDA
+        or ROCm device, with no copy. Mapped once and kept; the mapping and what is made from
+        it keep the buffer alive. ``device_id``: the CUDA or HIP ordinal of this buffer's GPU,
+        when it cannot be told."""
         from . import cuda
 
         if not getattr(self, "shared", False) or getattr(self, "_parent", None) is not None:
-            raise ValueError("only buffers created with shared=True are mapped into CUDA (not their views)")
-        memory = getattr(self, "_cuda", None)
+            raise ValueError("only buffers created with shared=True have their device memory mapped (not their views)")
+        memory = getattr(self, "_device_memory", None)
         if memory is None or memory.closed:
-            memory = self._cuda = cuda.CudaMemory(self.handle, cuda_device)
+            memory = self._device_memory = cuda.CudaMemory(self.handle, device_id)
         return memory
 
     @property
     def __cuda_array_interface__(self):
-        """Shared buffers only (an AttributeError otherwise, or without CUDA): flat uint8."""
+        """Shared buffers only (an AttributeError otherwise, or without CUDA or HIP): flat uint8."""
         from . import cuda
 
         if not getattr(self, "shared", False):
             raise AttributeError("__cuda_array_interface__ (the buffer was not created with shared=True)")
         try:
-            return self.cuda().__cuda_array_interface__
+            return self.device_memory().__cuda_array_interface__
         except (cuda.CudaError, ValueError) as e:
             raise AttributeError("__cuda_array_interface__ ({0})".format(e))
 
@@ -698,29 +703,33 @@ class Buffer(Resource):
             array.flags.writeable = False
         return array if shape is None else array.reshape(shape)
 
-    def as_dlpack(self, dtype="uint8", shape=None, offset=0):
-        """The mapped memory (``map()``) as an object ``from_dlpack`` of numpy, torch and other
-        DLPack consumers wraps with no copy: elements of ``dtype`` (a name such as "float32",
-        or a numpy or torch dtype) in ``shape``. ``shape`` None: one dimension, as many whole
+    def dlpack(self, dtype="uint8", shape=None, offset=0):
+        """The buffer's memory as an object ``from_dlpack`` of numpy, torch and other DLPack
+        consumers wraps with no copy: elements of ``dtype`` (a name such as "float32", or a
+        numpy or torch dtype) in ``shape``. ``shape`` None: one dimension, as many whole
         elements as fit after ``offset``. The consumer's array keeps the buffer alive. The
-        buffer itself is such an object too, of flat uint8. Read-only for readback buffers."""
+        buffer itself is such an object too, of flat uint8.
+
+        It is the mapped memory (``map()``) of upload and readback buffers, on the CPU
+        (read-only for readback buffers), and the device memory (``device_memory()``) of
+        ``shared`` buffers, on the GPU."""
         from . import _dlpack
 
         if getattr(self, "shared", False):
-            # device memory: a CUDA tensor (and __cuda_array_interface__), see cuda()
-            return self.cuda().view(dtype, shape, offset)
+            # a CUDA or ROCm tensor (and __cuda_array_interface__), see device_memory()
+            return self.device_memory().view(dtype, shape, offset)
         self.map()  # refuses what cannot be mapped
         return _dlpack.View(self, dtype, shape, offset, self.handle.heap_type == HEAP_READBACK)
 
     def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
-        """The DLPack capsule of ``as_dlpack()``. A consumer older than DLPack 1.0 (no
+        """The DLPack capsule of ``dlpack()``. A consumer older than DLPack 1.0 (no
         ``max_version``) cannot be told that readback memory is read-only: it gets a copy,
         or a BufferError with ``copy=False``."""
-        return self.as_dlpack().__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
+        return self.dlpack().__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
 
     def __dlpack_device__(self):
         if getattr(self, "shared", False):
-            return self.cuda().__dlpack_device__()  # (kDLCUDA, ordinal)
+            return self.device_memory().__dlpack_device__()  # (kDLCUDA or kDLROCM, ordinal)
         return (1, 0)  # kDLCPU: the mapping is system memory
 
     def upload_numpy(self, array, offset=0):

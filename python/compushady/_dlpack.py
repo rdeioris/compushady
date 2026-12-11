@@ -1,5 +1,5 @@
 """DLPack interop: mapped buffers out and CPU tensors in, and the device memory of shared
-buffers out as CUDA tensors (see cuda.py).
+buffers out as CUDA or ROCm tensors (see cuda.py).
 
 The exported tensors are built and deleted by the native library (see dlpack.rs): no Python
 code runs when a consumer drops one, so that can happen on any thread, at interpreter exit or
@@ -17,6 +17,11 @@ _vp = ctypes.c_void_p
 kDLCPU = 1
 kDLCUDA = 2
 kDLCUDAHost = 3
+kDLROCM = 10
+kDLROCMHost = 11
+
+# the API (the ``vendor`` of cuda.py) behind each device type of GPU tensors
+_GPU_VENDORS = {kDLCUDA: "cuda", kDLROCM: "hip"}
 
 _DEVICE_NAMES = {
     1: "cpu",
@@ -189,7 +194,7 @@ def export_device(resource, address, device, users, code, bits, shape, offset, v
 
 
 class View(object):
-    """What ``Buffer.as_dlpack`` returns: the buffer's memory with a dtype and a shape, for
+    """What ``Buffer.dlpack`` returns for mapped memory: the buffer's memory with a dtype and a shape, for
     ``from_dlpack`` of numpy, torch and the like. It keeps the buffer alive."""
 
     def __init__(self, buffer, dtype, shape, offset, readonly):
@@ -209,11 +214,11 @@ class View(object):
 
 class Imported(object):
     """The tensor of a DLPack producer (or of a "dltensor" capsule), consumed: ``memory`` is its
-    bytes in place, valid until ``close()`` calls the producer's deleter. With ``cuda``, CUDA
-    tensors are taken too: ``memory`` is None and ``address`` their device pointer, on CUDA
-    device ``device_id``."""
+    bytes in place, valid until ``close()`` calls the producer's deleter. With ``gpu``, CUDA
+    and ROCm tensors are taken too: ``memory`` is None, ``address`` their device pointer on
+    device ``device_id`` and ``vendor`` "cuda" or "hip" (None for a CPU tensor)."""
 
-    def __init__(self, obj, cuda=False):
+    def __init__(self, obj, gpu=False):
         self._managed = None
         if type(obj).__name__ == "PyCapsule":
             capsule = obj
@@ -221,7 +226,7 @@ class Imported(object):
             if not hasattr(obj, "__dlpack__"):
                 raise TypeError("from_dlpack needs an object with __dlpack__, not {0}".format(type(obj).__name__))
             if hasattr(obj, "__dlpack_device__"):
-                _check_device(int(obj.__dlpack_device__()[0]), cuda)
+                _check_device(int(obj.__dlpack_device__()[0]), gpu)
             try:
                 capsule = obj.__dlpack__(max_version=(1, 0))
             except TypeError:  # a producer older than DLPack 1.0
@@ -238,7 +243,7 @@ class Imported(object):
         else:
             raise ValueError("not a DLPack capsule, or one that was already consumed")
         tensor = managed.dl_tensor
-        _check_device(tensor.device.device_type, cuda)
+        _check_device(tensor.device.device_type, gpu)
         if tensor.dtype.lanes != 1 or tensor.dtype.bits % 8:
             raise BufferError("unsupported DLPack data type: {0} bits, {1} lanes".format(tensor.dtype.bits, tensor.dtype.lanes))
         self.code, self.bits = tensor.dtype.code, tensor.dtype.bits
@@ -254,9 +259,9 @@ class Imported(object):
                 expected *= self.shape[i]
         self.nbytes = count * (self.bits // 8)
         self.address = (tensor.data or 0) + tensor.byte_offset
-        self.on_cuda = tensor.device.device_type == kDLCUDA
+        self.vendor = _GPU_VENDORS.get(tensor.device.device_type)
         self.device_id = tensor.device.device_id
-        if self.on_cuda:
+        if self.vendor:
             self.memory = None
         else:
             self.memory = (ctypes.c_ubyte * self.nbytes).from_address(self.address) if self.nbytes else b""
@@ -271,8 +276,8 @@ class Imported(object):
             _lib.compushady_dlpack_delete(managed, self._versioned)
 
 
-def _check_device(device_type, cuda=False):
-    if device_type not in (kDLCPU, kDLCUDAHost) and not (cuda and device_type == kDLCUDA):
+def _check_device(device_type, gpu=False):
+    if device_type not in (kDLCPU, kDLCUDAHost, kDLROCMHost) and not (gpu and device_type in _GPU_VENDORS):
         raise BufferError(
-            "from_dlpack copies CPU and CUDA tensors only and this one is on {0}: move it to the CPU first".format(_device_name(device_type))
+            "from_dlpack copies CPU, CUDA and ROCm tensors only and this one is on {0}: move it to the CPU first".format(_device_name(device_type))
         )

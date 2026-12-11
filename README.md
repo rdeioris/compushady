@@ -49,8 +49,9 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
   compiler and no numpy needed; with numpy, or any DLPack library such as PyTorch, mapped
   buffers are arrays with no copy.
 * **GPU memory sharing:** shared buffers and textures export their memory as an OS handle, for
-  another device or API; on NVIDIA GPUs [CUDA frameworks](#sharing-gpu-memory-cuda-and-other-devices)
-  (CuPy, PyTorch, Numba) see a shared buffer as a CUDA array, with no copy and no CUDA toolkit.
+  another device or API; [CUDA frameworks](#sharing-gpu-memory-cuda-and-other-devices)
+  (CuPy, PyTorch, Numba) see a shared buffer as a CUDA array, with no copy and no CUDA toolkit,
+  on NVIDIA GPUs and, through ROCm on Linux, on AMD ones.
 * **Rust crate** (`compushady`) and **JavaScript/WebAssembly** package (see [js/](https://github.com/rdeioris/compushady/blob/main/js/README.md)),
   sharing the same core.
 
@@ -75,7 +76,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | [Compute and copy queues](#compute-and-copy-queues) | ✅ | ✅ (timeline semaphores and a second queue) | ✅ | ❌ (aliased to the main queue) |
 | [64-bit atomics](#64-bit-atomics) | ✅ (SM 6.6) | ✅ (`shaderBufferInt64Atomics`; not MoltenVK) | ❌ | ✅ (over D3D12 with DXC, or Vulkan) |
 | KMS presentation | ❌ | ✅ (Linux) | ❌ | ❌ |
-| [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
+| [Shared memory](#sharing-gpu-memory-cuda-and-other-devices) (CUDA, HIP, other devices) | ✅ | ✅ (`VK_KHR_external_memory_win32` / `_fd`; not MoltenVK) | ❌ | ❌ |
 
 Indirect ray dispatches (`dispatch_rays_indirect`) are available wherever ray tracing pipelines are.
 
@@ -312,7 +313,7 @@ pixels = texture.to_numpy()              # shape (32, 64, 4), uint8, row padding
   and without compushady needing any of them:
   * the buffer itself is a DLPack producer (`__dlpack__`, `__dlpack_device__`) of flat uint8
     on the CPU device: `numpy.from_dlpack(buffer)`, `torch.from_dlpack(buffer)`;
-  * `as_dlpack(dtype="uint8", shape=None, offset=0)` says what the bytes are, like `numpy()`:
+  * `dlpack(dtype="uint8", shape=None, offset=0)` says what the bytes are, like `numpy()`:
     `dtype` is a name ("float32", "int16", "bool"...) or a numpy or torch dtype;
   * the array a consumer makes keeps the buffer alive, as `map()` views do: the memory is
     released when both the `Buffer` and the last array (or unconsumed capsule) are gone;
@@ -324,12 +325,12 @@ pixels = texture.to_numpy()              # shape (32, 64, 4), uint8, row padding
 * `compushady.from_dlpack(obj, heap_type=HEAP_DEFAULT, stride=0, format=0, device=None)` goes
   the other way: a new buffer holding a copy of a CPU tensor (anything with `__dlpack__`, or a
   "dltensor" capsule). The tensor must be C-contiguous. This works on every backend. A CUDA
-  tensor is copied on the GPU into a shared buffer (see
+  or ROCm tensor is copied on the GPU into a shared buffer (see
   [Sharing GPU memory](#sharing-gpu-memory-cuda-and-other-devices)); one on any other device
   is refused with a `BufferError` (move it to the CPU first).
 * [examples/learn_mandelbrot.py](https://github.com/rdeioris/compushady/blob/main/examples/learn_mandelbrot.py)
   trains a PyTorch network on a picture a compute shader keeps drawing, through tensors over
-  these buffers (or over shared GPU memory, when PyTorch has CUDA).
+  these buffers (or over shared GPU memory, when PyTorch has CUDA or ROCm).
 
 ```python
 import torch
@@ -337,7 +338,7 @@ import compushady
 from compushady import Buffer, HEAP_UPLOAD
 
 staging = Buffer(1024, HEAP_UPLOAD)
-weights = torch.from_dlpack(staging.as_dlpack("float32", (16, 16)))  # no copy
+weights = torch.from_dlpack(staging.dlpack("float32", (16, 16)))  # no copy
 weights.normal_()                                 # written straight into the buffer
 
 on_gpu = compushady.from_dlpack(torch.ones(4, 4))  # a 64 byte HEAP_DEFAULT buffer
@@ -528,7 +529,7 @@ are HEAP_DEFAULT, not sparse, not placed in a `Heap`, and textures neither depth
 Every `export_shared()` gives a new handle, closed by `close()`, by the end of a `with` block
 or with the object. An importer keeps the memory alive by itself, so the handle can be closed
 as soon as the import is made; `detach()` gives away a file descriptor that the importer took
-over (Vulkan and CUDA do). The memory lives as long as the resource or any import of it.
+over (Vulkan and CUDA do; HIP does not). The memory lives as long as the resource or any import of it.
 
 **Another compushady device** imports with `Buffer.import_shared(shared, size=None, stride=0,
 format=0, device=None)` and `compushady.import_shared_texture(shared, device=None)`: a new
@@ -550,22 +551,25 @@ side finish its writes before using the resource here. An exported texture rests
 (Vulkan: GENERAL) between submissions, which is the state importers expect. There are no shared
 semaphores or fences yet.
 
-#### CUDA
+#### CUDA (NVIDIA) and HIP (AMD)
 
-`buffer.cuda()` maps a shared buffer into CUDA (`cuImportExternalMemory`) and returns a
-`compushady.cuda.CudaMemory`: `ptr` is a CUDA device pointer to the buffer's own memory. The
-module needs only the NVIDIA driver (its CUDA driver library, `nvcuda.dll` or `libcuda.so.1`,
-is loaded with ctypes on first use): no CUDA toolkit, and CuPy, PyTorch and Numba are neither
-required nor imported. The mapping is made in the device's primary context, which is the one
-those frameworks use. `compushady.cuda.available()` says whether CUDA is there.
+`buffer.device_memory()` maps a shared buffer into the compute API of its GPU's vendor, CUDA
+on NVIDIA (`cuImportExternalMemory`) and HIP on AMD (`hipImportExternalMemory`), and returns
+a `compushady.cuda.CudaMemory`: `ptr` is a device pointer to the buffer's own memory and
+`vendor` is "cuda" or "hip". On NVIDIA the module needs only the driver (its CUDA driver
+library, `nvcuda.dll` or `libcuda.so.1`, is loaded with ctypes on first use): no CUDA toolkit,
+and CuPy, PyTorch and Numba are neither required nor imported. The mapping is made in the
+device's primary context, which is the one those frameworks use.
+`compushady.cuda.available()` says whether CUDA or HIP is there (`available("cuda")`,
+`available("hip")` for one of them).
 
 * A shared buffer is a CUDA array: `__cuda_array_interface__` (version 3) and DLPack on
-  `(kDLCUDA, device)`, as flat uint8; `as_dlpack(dtype, shape, offset)` gives the dtype and
-  shape, as for mapped buffers. So `cupy.asarray(x)`, `cupy.from_dlpack(x)`,
-  `torch.from_dlpack(x)`, `torch.as_tensor(x, device="cuda")` and
-  `numba.cuda.as_cuda_array(x)` all wrap the buffer's memory with no copy, where `x` is the
-  buffer or `buffer.as_dlpack("float32", (h, w))`.
-* The array or tensor keeps the buffer and its CUDA mapping alive. `CudaMemory.close()` unmaps
+  `(kDLCUDA, device)`, or on `(kDLROCM, device)` with HIP, as flat uint8;
+  `dlpack(dtype, shape, offset)` gives the dtype and shape, as for mapped buffers. So
+  `cupy.asarray(x)`, `cupy.from_dlpack(x)`, `torch.from_dlpack(x)`,
+  `torch.as_tensor(x, device="cuda")` and `numba.cuda.as_cuda_array(x)` all wrap the buffer's
+  memory with no copy, where `x` is the buffer or `buffer.dlpack("float32", (h, w))`.
+* The array or tensor keeps the buffer and its mapping alive. `CudaMemory.close()` unmaps
   (so does the end of the buffer and of everything made from it); the unmapping waits for
   DLPack tensors still in use, while `__cuda_array_interface__` consumers must be gone first.
 * Handing the memory out waits for the compushady device to be idle. After writing with a
@@ -573,14 +577,31 @@ those frameworks use. `compushady.cuda.available()` says whether CUDA is there.
   `torch.cuda.synchronize()`) before a shader reads; `CudaMemory.synchronize()` waits for both
   sides.
 * `CudaMemory.read(size, offset)`, `write(data, offset)` and `copy_from(ptr, size, offset)` copy
-  with the CUDA driver itself, without any framework.
-* `compushady.from_dlpack(tensor)` takes CUDA tensors too: CUDA cannot give its own memory to
-  D3D12 or Vulkan, so the tensor is copied once, on the GPU, into a new shared buffer. To have
+  with the CUDA driver or the HIP runtime itself, without any framework.
+* `compushady.from_dlpack(tensor)` takes CUDA and ROCm tensors too: neither API can give its
+  own memory to D3D12 or Vulkan, so the tensor is copied once, on the GPU, into a new shared buffer. To have
   no copy at all, create the shared buffer first and let the framework write into it.
 * Textures have no linear CUDA address: copy them to a shared buffer (`copy_to`, on the GPU),
   or import their `SharedMemory` with `cudaExternalMemoryGetMappedMipmappedArray` yourself.
-* With several NVIDIA GPUs the CUDA device is matched by name; `buffer.cuda(cuda_device=n)`
-  names the ordinal.
+* With several GPUs of the vendor the CUDA or HIP device is matched by name;
+  `buffer.device_memory(device_id=n)` names the ordinal.
+
+**AMD** GPUs go through HIP, the CUDA-like API of [ROCm](https://rocm.docs.amd.com/): Linux
+only, on the Vulkan backend, with a ROCm build of PyTorch (`torch.cuda` is HIP there, and the
+tensors are on device "cuda") or a ROCm installation.
+
+* The HIP runtime (`libamdhip64.so`) is looked for in this order: the one the process has
+  already loaded (after `import torch`: two runtimes would not know each other's memory), the
+  system library path and `$ROCM_PATH/lib` or `/opt/rocm/lib`, then the `lib` directory of an
+  installed PyTorch, which is located and never imported. `COMPUSHADY_HIP_LIB` names a library
+  to try first (as `COMPUSHADY_CUDA_LIB` does for CUDA). When a framework brings its own
+  runtime and there is another on the system, import the framework first.
+* ROCm supports a short list of GPUs. On a card off the list HIP finds no device (and
+  `torch.cuda.is_available()` is False) unless `HSA_OVERRIDE_GFX_VERSION` names a supported
+  architecture the card is compatible with: `HSA_OVERRIDE_GFX_VERSION=10.3.0` for the RX 6000
+  series, for instance. It must be set before the runtime is loaded.
+* DLPack tensors are on `kDLROCM`, which is what the ROCm PyTorch expects (it refuses
+  `kDLCUDA`).
 
 ```python
 import cupy
@@ -590,7 +611,7 @@ from compushady.formats import R32_FLOAT
 buffer = Buffer(1024 * 4, format=R32_FLOAT, shared=True)
 Compute(shader, uav=[buffer]).dispatch(1024, 1, 1)       # a shader writes 1024 floats
 
-values = cupy.from_dlpack(buffer.as_dlpack("float32"))   # no copy: the same GPU memory
+values = cupy.from_dlpack(buffer.dlpack("float32"))      # no copy: the same GPU memory
 values *= 2                                               # CuPy writes it in place
 cupy.cuda.Stream.null.synchronize()
 Compute(other_shader, srv=[buffer]).dispatch(1024, 1, 1)  # and a shader reads the result
@@ -599,8 +620,11 @@ Compute(other_shader, srv=[buffer]).dispatch(1024, 1, 1)  # and a shader reads t
 [examples/learn_mandelbrot.py](https://github.com/rdeioris/compushady/blob/main/examples/learn_mandelbrot.py)
 is this with PyTorch, live: a compute shader draws a Mandelbrot zoom into a shared buffer, a
 small network trains on that buffer as a CUDA tensor and writes its own picture into a second
-shared buffer, and a window shows both side by side. Without CUDA it runs the same thing over
-mapped readback and upload buffers.
+shared buffer, and a window shows both side by side. Without CUDA or ROCm it runs the same
+thing over mapped readback and upload buffers.
+[examples/discover_formula.py](https://github.com/rdeioris/compushady/blob/main/examples/discover_formula.py)
+has no window: a compute shader hides a formula, and PyTorch finds it from the shared buffers
+the shader reads and writes.
 
 ### Formats and capabilities
 
