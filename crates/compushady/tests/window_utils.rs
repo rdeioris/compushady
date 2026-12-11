@@ -4,7 +4,7 @@
 //! says so and passes.
 
 use compushady::utils::window::{App, CursorIcon, EventKind, Theme, WindowDesc};
-use compushady::{BackendKind, Device};
+use compushady::{BackendKind, Device, Error};
 use std::time::{Duration, Instant};
 
 /// Another thread wakes a `wait` that has no timeout.
@@ -53,7 +53,16 @@ fn window_features(app: &mut App) {
         println!("window features: skipped (no device)");
         return;
     };
-    let id = app.create_window(&device, &WindowDesc { title: "hidden".into(), width: 64, height: 64, visible: false, theme: Some(Theme::Dark), ..Default::default() }).unwrap();
+    let id = app.create_window(&device, &WindowDesc { title: "hidden".into(), width: 64, height: 64, visible: false, theme: Some(Theme::Dark), ..Default::default() });
+    // Headless displays (Xvfb without DRI3, a headless compositor) have no presentable surface.
+    let id = match id {
+        Ok(id) => id,
+        Err(e @ (Error::Unsupported(_) | Error::Backend(_))) => {
+            println!("window features: skipped (no presentable window here: {e})");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
     let w = app.window(id).unwrap();
     for name in ["default", "pointer", "text", "move", "crosshair", "wait", "progress", "not-allowed", "grab", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "n-resize", "se-resize", "help"] {
         let icon: CursorIcon = name.parse().unwrap();
@@ -98,7 +107,16 @@ fn clipboard(app: &mut App) {
         println!("clipboard: skipped (COMPUSHADY_TEST_CLIPBOARD=1 runs it)");
         return;
     }
-    let before = app.clipboard_text().unwrap();
+    // Wayland compositors without a data-control protocol (weston) give no clipboard to a
+    // client without focus: arboard reports it unsupported.
+    let before = match app.clipboard_text() {
+        Ok(b) => b,
+        Err(compushady::Error::Unsupported(e)) => {
+            println!("clipboard: skipped ({e})");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
     let text = format!("compushady clipboard \u{e8}\u{1f600} {}", std::process::id());
     app.set_clipboard_text(&text).unwrap();
     assert_eq!(app.clipboard_text().unwrap().as_deref(), Some(text.as_str()));
