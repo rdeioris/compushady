@@ -2643,12 +2643,27 @@ impl SwapchainImpl for WgpuSwapchain {
         let config = self.config.lock().unwrap().clone();
         let frame = loop {
             match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => break f,
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => break Some(f),
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => self.surface.configure(&self.gpu.device, &config),
+                // As `present`, which skips the frame: a stand-in texture that
+                // `present_acquired` does not show.
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => break None,
                 other => return Err(Error::Backend(format!("unable to acquire the next swapchain image: {other:?}"))),
             }
         };
-        let texture = frame.texture.clone();
+        let texture = match &frame {
+            Some(f) => f.texture.clone(),
+            None => self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("compushady skipped swapchain frame"),
+                size: wgpu::Extent3d { width: config.width.max(1), height: config.height.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: config.usage,
+                view_formats: &[],
+            }),
+        };
         let size = (texture.width(), texture.height());
         let generation = {
             let mut g = self.generation.lock().unwrap();
@@ -2668,14 +2683,17 @@ impl SwapchainImpl for WgpuSwapchain {
             view_of: None,
             buffer_view: None,
         });
-        *self.frame.lock().unwrap() = Some(frame);
+        *self.frame.lock().unwrap() = frame;
         Ok(AcquiredImage { index: 0, generation, image, desc })
     }
 
     fn present_acquired(&self) -> Result<()> {
-        let frame = self.frame.lock().unwrap().take().ok_or_else(|| Error::Value("no surface texture is acquired".into()))?;
-        // After the queue's submissions.
-        self.gpu.queue.present(frame);
+        // None: the window was occluded at `acquire`, nothing to show (the core
+        // refuses a present_acquired with nothing acquired).
+        if let Some(frame) = self.frame.lock().unwrap().take() {
+            // After the queue's submissions.
+            self.gpu.queue.present(frame);
+        }
         Ok(())
     }
 
