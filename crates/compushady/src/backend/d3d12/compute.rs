@@ -289,6 +289,19 @@ pub(crate) struct D3d12BindingVersion {
     root_cbvs: Vec<AtomicU64>,
     /// Fence values (per queue) of the last submitted work using the heaps.
     last_use: Stamps,
+    /// `GetGPUDescriptorHandleForHeapStart` of `resources` (plus `offset`) and of `samplers`,
+    /// taken once rather than on every operation recorded with the version.
+    starts: [Option<u64>; 2],
+}
+
+/// A version's `starts`.
+fn heap_starts(resources: &Option<ID3D12DescriptorHeap>, offset: usize, samplers: &Option<ID3D12DescriptorHeap>) -> [Option<u64>; 2] {
+    unsafe {
+        [
+            resources.as_ref().map(|h| h.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64),
+            samplers.as_ref().map(|h| h.GetGPUDescriptorHandleForHeapStart().ptr),
+        ]
+    }
 }
 
 unsafe impl Send for D3d12BindingVersion {}
@@ -329,6 +342,8 @@ pub(crate) struct Bound {
     root: [usize; 2],
     /// The GPU addresses of the compute and graphics descriptor tables.
     tables: [Option<[u64; 2]>; 2],
+    /// The primitive topology set (0, `D3D_PRIMITIVE_TOPOLOGY_UNDEFINED`: none yet).
+    topology: i32,
 }
 
 enum Pipeline {
@@ -1340,12 +1355,14 @@ impl D3d12Compute {
 
         let version = match global_heaps {
             Some([resources, samplers]) => {
+                let (resources, samplers) = (Some(resources), Some(samplers));
                 D3d12BindingVersion {
                     logical: logical.clone(),
-                    resources: Some(resources),
+                    starts: heap_starts(&resources, 0, &samplers),
+                    resources,
                     table: None,
                     offset: 0,
-                    samplers: Some(samplers),
+                    samplers,
                     global: true,
                     root_cbvs: Vec::new(),
                     last_use: Stamps::default(),
@@ -1353,10 +1370,13 @@ impl D3d12Compute {
             }
             None => {
                 let table = first_page.as_ref().map(|page| (page.clone(), page.take().unwrap()));
+                let resources = table.as_ref().map(|(page, _)| page.heap().clone());
+                let offset = table.as_ref().map_or(0, |(page, slot)| page.offset(*slot));
                 D3d12BindingVersion {
                     logical: logical.clone(),
-                    resources: table.as_ref().map(|(page, _)| page.heap().clone()),
-                    offset: table.as_ref().map_or(0, |(page, slot)| page.offset(*slot)),
+                    starts: heap_starts(&resources, offset, &samplers_heap),
+                    resources,
+                    offset,
                     table,
                     samplers: samplers_heap,
                     global: false,
@@ -1431,9 +1451,11 @@ impl D3d12Compute {
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 )
             };
+            let resources = Some(heap);
             *current = Arc::new(D3d12BindingVersion {
                 logical: self.logical.clone(),
-                resources: Some(heap),
+                starts: heap_starts(&resources, offset, &current.samplers),
+                resources,
                 table: Some((page, slot)),
                 offset,
                 samplers: current.samplers.clone(),
@@ -1614,10 +1636,7 @@ impl D3d12Compute {
                 bound.tables[kind] = None;
             }
             // Versions of one pipeline share heaps: the tables are told apart by their address.
-            let addresses = [
-                version.resources.as_ref().map(|h| h.GetGPUDescriptorHandleForHeapStart().ptr + version.offset as u64),
-                version.samplers.as_ref().map(|h| h.GetGPUDescriptorHandleForHeapStart().ptr),
-            ];
+            let addresses = version.starts;
             let tables_key = (has_heaps && !version.global).then(|| addresses.map(|a| a.unwrap_or(0)));
             let set_tables = tables_key.is_some() && bound.tables[kind] != tables_key;
             if set_tables {
@@ -1635,7 +1654,9 @@ impl D3d12Compute {
                 })
             };
             // Each parameter with its words: the block as given, or placed for HLSL.
-            let placed: Vec<Option<Vec<u32>>> = self.push_maps.iter().map(|m| m.as_ref().map(|m| m.place(push))).collect();
+            // None at all with no constants: no allocation on the common draw.
+            let placed: Vec<Option<Vec<u32>>> =
+                if push.is_empty() { Vec::new() } else { self.push_maps.iter().map(|m| m.as_ref().map(|m| m.place(push))).collect() };
             let push_params = || {
                 self.params.iter().enumerate().filter(|(_, p)| **p == Param::Push).zip(&placed).map(|((i, _), words)| match words {
                     Some(words) => (i as u32, words.len() as u32, words.as_ptr() as *const std::ffi::c_void),
@@ -1679,7 +1700,10 @@ impl D3d12Compute {
                     // Out of a pass the blend constant is 0, as at the start of a pass.
                     list.OMSetBlendFactor(Some(&[0.0; 4]));
                 }
-                list.IASetPrimitiveTopology(g.topology);
+                if bound.topology != g.topology.0 {
+                    list.IASetPrimitiveTopology(g.topology);
+                    bound.topology = g.topology.0;
+                }
             } else {
                 if new_root {
                     list.SetComputeRootSignature(&self.root_signature);

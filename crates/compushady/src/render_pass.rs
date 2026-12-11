@@ -199,6 +199,9 @@ pub(crate) struct OpenPass {
     pub declared: bool,
     pub commands: Vec<PassCommand>,
     uses: Vec<Use>,
+    /// The last command's uses, once merged: a draw repeating them, reads only, changes
+    /// nothing in `uses` (reads merge into themselves), so it is not scanned again.
+    last: Vec<Use>,
 }
 
 impl OpenPass {
@@ -209,7 +212,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, depth, formats, size, samples: 1, index: None, untracked: false, declared: false, commands: Vec::new(), uses: target_uses }
+        Self { color, depth, formats, size, samples: 1, index: None, untracked: false, declared: false, commands: Vec::new(), uses: target_uses, last: Vec::new() }
     }
 
     /// Merge one command's uses into the pass. A use that would need a barrier against an
@@ -219,6 +222,10 @@ impl OpenPass {
     /// pass reaches the tracker as one operation. Everything is checked before anything is
     /// merged, so a refused command leaves the pass unchanged.
     pub fn add_uses(&mut self, uses: &[Use]) -> Result<()> {
+        let same = |a: &Use, b: &Use| a.key == b.key && a.sub == b.sub && a.subs == b.subs && a.state == b.state;
+        if !uses.is_empty() && uses.len() == self.last.len() && uses.iter().zip(&self.last).all(|(a, b)| same(a, b) && !a.state.access.writes()) {
+            return Ok(());
+        }
         for u in uses {
             if let Some(e) = self.uses.iter().find(|e| e.key == u.key && overlaps(e.sub, u.sub) && (e.state.access.writes() || u.state.access.writes())) {
                 return Err(Error::Value(format!(
@@ -236,6 +243,8 @@ impl OpenPass {
                 None => self.uses.push(u.clone()),
             }
         }
+        self.last.clear();
+        self.last.extend_from_slice(uses);
         Ok(())
     }
 

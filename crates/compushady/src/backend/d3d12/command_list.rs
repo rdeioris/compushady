@@ -267,11 +267,12 @@ impl D3d12CommandList {
         self.list.as_ref().map(|(_, l)| l.clone()).ok_or_else(|| Error::Backend("command list already submitted".into()))
     }
 
-    fn version(&mut self, bindings: &RecordedBindings) -> Result<Arc<D3d12BindingVersion>> {
-        let v = bindings.clone().downcast::<D3d12BindingVersion>().map_err(|_| Error::Value("Expected d3d12 bindings".into()))?;
-        // One stamp per version is enough.
-        if !self.versions.last().is_some_and(|last| Arc::ptr_eq(last, &v)) {
-            self.versions.push(v.clone());
+    fn version<'b>(&mut self, bindings: &'b RecordedBindings) -> Result<&'b D3d12BindingVersion> {
+        let v = (**bindings).downcast_ref::<D3d12BindingVersion>().ok_or_else(|| Error::Value("Expected d3d12 bindings".into()))?;
+        // One stamp per version is enough; the version is kept (an `Arc` taken) only when new,
+        // not on every operation repeating it.
+        if !self.versions.last().is_some_and(|last| std::ptr::eq(Arc::as_ptr(last), v)) {
+            self.versions.push(bindings.clone().downcast::<D3d12BindingVersion>().map_err(|_| Error::Value("Expected d3d12 bindings".into()))?);
         }
         Ok(v)
     }
@@ -393,7 +394,17 @@ impl D3d12CommandList {
     /// that the submit-time fix-ups run before it), and the list to record into. Inside a pass
     /// the pass is the segment: nothing splits (see `BeginRender`). A declared operation
     /// (`set_declared`) is tracked like any other: it stays in the current segment.
-    fn begin_op(&mut self, p: &dyn Any, bindings: &RecordedBindings) -> Result<(Arc<D3d12BindingVersion>, bool, ID3D12GraphicsCommandList)> {
+    /// `begin_op` without the list: a draw borrows it (no reference counted per draw).
+    fn begin_draw<'b>(&mut self, p: &dyn Any, bindings: &'b RecordedBindings) -> Result<(&'b D3d12BindingVersion, bool)> {
+        let v = self.version(bindings)?;
+        let untracked = !self.in_pass && !self.declared && compute(p)?.reaches_untracked(v);
+        if untracked {
+            self.start_segment()?;
+        }
+        Ok((v, untracked))
+    }
+
+    fn begin_op<'b>(&mut self, p: &dyn Any, bindings: &'b RecordedBindings) -> Result<(&'b D3d12BindingVersion, bool, ID3D12GraphicsCommandList)> {
         let v = self.version(bindings)?;
         let untracked = !self.in_pass && !self.declared && compute(p)?.reaches_untracked(&v);
         if untracked {
@@ -1102,7 +1113,6 @@ impl CommandListImpl for D3d12CommandList {
     }
 
     fn record(&mut self, op: Op<'_>) -> Result<()> {
-        let logical = self.logical.clone();
         let mut untracked = false;
         match op {
             Op::Dispatch { pipeline: p, bindings, groups: [x, y, z], push, offsets } => {
@@ -1111,6 +1121,7 @@ impl CommandListImpl for D3d12CommandList {
                 compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, false, |l| unsafe { l.Dispatch(x, y, z) })?;
             }
             Op::DispatchIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
+                let logical = self.logical.clone();
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
@@ -1125,6 +1136,7 @@ impl CommandListImpl for D3d12CommandList {
                 c.record_into(&list, &v, &mut self.bound, push, offsets, false, |_| unsafe { list4.DispatchRays(&desc) })?;
             }
             Op::DispatchRaysIndirect { pipeline: p, bindings, args, offset, push, offsets } => {
+                let logical = self.logical.clone();
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let c = compute(p.as_ref() as &dyn Any)?;
@@ -1147,11 +1159,13 @@ impl CommandListImpl for D3d12CommandList {
                 c.record_into(&list, &v, &mut self.bound, push, offsets, false, |l| unsafe { l.ExecuteIndirect(&signature, 1, &chunk, slot, None, 0) })?;
             }
             Op::Draw { pipeline: p, bindings, vertices, instances, first_vertex, first_instance, push, offsets } => {
-                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                let (v, u) = self.begin_draw(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
+                let list = &self.list.as_ref().ok_or_else(|| Error::Backend("command list already submitted".into()))?.1;
+                compute(p.as_ref() as &dyn Any)?.record_into(list, v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe { l.DrawInstanced(vertices, instances, first_vertex, first_instance) })?;
             }
             Op::DrawIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
+                let logical = self.logical.clone();
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
@@ -1172,6 +1186,7 @@ impl CommandListImpl for D3d12CommandList {
                 compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |_| unsafe { list6.DispatchMesh(x, y, z) })?;
             }
             Op::DispatchMeshIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
+                let logical = self.logical.clone();
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
@@ -1186,6 +1201,7 @@ impl CommandListImpl for D3d12CommandList {
             }
             Op::Clear { pipeline: p, color, depth } => compute(p.as_ref() as &dyn Any)?.record_clear(&self.list()?, color, depth)?,
             Op::Copy { src, dst, copy } => {
+                let logical = self.logical.clone();
                 let (src, dst) = (resource(src)?, resource(dst)?);
                 let list = self.list()?;
                 // A copy within one texture names two subresources, which the tracker moved to
@@ -1329,13 +1345,15 @@ impl CommandListImpl for D3d12CommandList {
                 unsafe { self.list()?.IASetIndexBuffer(Some(&view)) };
             }
             Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
-                let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
+                let (v, u) = self.begin_draw(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
-                compute(p.as_ref() as &dyn Any)?.record_into(&list, &v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe {
+                let list = &self.list.as_ref().ok_or_else(|| Error::Backend("command list already submitted".into()))?.1;
+                compute(p.as_ref() as &dyn Any)?.record_into(list, v, &mut self.bound, push, offsets, self.in_pass, |l| unsafe {
                     l.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance)
                 })?;
             }
             Op::DrawIndexedIndirect { pipeline: p, bindings, args, offset, draw_count, stride, count, push, offsets } => {
+                let logical = self.logical.clone();
                 let (v, u, list) = self.begin_op(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;
                 let args = buffer(args)?;
