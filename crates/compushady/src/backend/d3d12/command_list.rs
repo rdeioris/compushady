@@ -1300,16 +1300,21 @@ impl CommandListImpl for D3d12CommandList {
                 let format = super::dxgi_format(src.texture_format().ok_or_else(|| Error::Value("resolve takes textures".into()))?).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
                 // The tracker has the source in COPY_SOURCE and the destination in COPY_DEST (a
                 // main list names both explicitly on textures): to the resolve states and back.
+                // Every slice into the slice of the same index; one mip, so slice = subresource.
+                let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 let to = [
-                    transition(&src.resource, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
-                    transition(&dst.resource, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST),
+                    transition(&src.resource, all, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
+                    transition(&dst.resource, all, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST),
                 ];
                 let back = [
-                    transition(&src.resource, 0, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(&dst.resource, 0, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&src.resource, all, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&dst.resource, all, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_DEST),
                 ];
                 self.emit(&list, &to);
-                unsafe { list.ResolveSubresource(&dst.resource, 0, &src.resource, 0, format) };
+                let slices = ResourceImpl::info(src).slices().max(1);
+                for slice in 0..slices {
+                    unsafe { list.ResolveSubresource(&dst.resource, slice, &src.resource, slice, format) };
+                }
                 self.emit(&list, &back);
                 self.explicit.insert(key(dst));
             }

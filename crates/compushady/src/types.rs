@@ -454,7 +454,8 @@ pub struct TextureDesc {
     pub shared: bool,
     /// Samples per pixel: 1 (no multisampling), 2, 4 or 8, among
     /// [`Device::sample_counts`](crate::Device::sample_counts) of the format. A multisampled
-    /// texture is a 2D render or depth target with one mip and one slice (not sparse, shared,
+    /// texture is a 2D render or depth target with one mip and one slice -- several on D3D12 and
+    /// Vulkan, for a multisampled multiview pass -- (not sparse, shared,
     /// `mutable_format` or placed in a heap). It is drawn into by pipelines of the same sample
     /// count, read sample by sample as a `Texture2DMS` SRV, and resolved into an ordinary
     /// texture with [`Resource::resolve_to`](crate::Resource::resolve_to); it cannot be copied,

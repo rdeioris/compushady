@@ -147,7 +147,7 @@ pub struct RasterizerDesc<'a> {
     /// [`Capabilities::max_views`](crate::Capabilities::max_views), for a render pass whose
     /// targets are 2D arrays of that many slices. View `i` goes to slice `i`, and the shaders
     /// read it as `SV_ViewID` (HLSL 6.1; WGSL `@builtin(view_index)`). 0 and 1: one view. Not
-    /// with baked targets (`rtv`/`dsv`), mesh shaders or multisampling.
+    /// with baked targets (`rtv`/`dsv`) or mesh shaders.
     pub views: u32,
 }
 
@@ -504,8 +504,8 @@ impl Device {
             if state.views > max {
                 return Err(Error::Unsupported(format!("{} views a draw on this device (Capabilities::max_views is {max})", state.views)));
             }
-            if !targets.is_empty() || mesh || state.samples > 1 {
-                return Err(Error::Unsupported("views with baked targets (draw in a render pass), mesh shaders or multisampling".into()));
+            if !targets.is_empty() || mesh {
+                return Err(Error::Unsupported("views with baked targets (draw in a render pass) or mesh shaders".into()));
             }
         }
         let state = Arc::new(state);

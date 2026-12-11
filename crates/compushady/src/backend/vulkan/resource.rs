@@ -897,14 +897,20 @@ impl VulkanResource {
         let (Kind::Image { image: s, format: sf, extent, .. }, Kind::Image { image: t, format: tf, .. }) = (&self.kind, &dst.kind) else {
             return Err(Error::Value("resolve takes textures".into()));
         };
-        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        // Every slice into the slice of the same index (a multiview pass's targets).
+        let slices = self.info.slices().max(1);
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(slices);
         let region = vk::ImageResolve::default().src_subresource(layers).dst_subresource(layers).extent(*extent);
         unsafe {
-            transition(d, cmd, *s, *sf, 0, 0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            transition(d, cmd, *t, *tf, 0, 0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            for slice in 0..slices {
+                transition(d, cmd, *s, *sf, slice, 0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                transition(d, cmd, *t, *tf, slice, 0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            }
             d.cmd_resolve_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-            transition(d, cmd, *s, *sf, 0, 0, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
-            transition(d, cmd, *t, *tf, 0, 0, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+            for slice in 0..slices {
+                transition(d, cmd, *s, *sf, slice, 0, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+                transition(d, cmd, *t, *tf, slice, 0, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+            }
         }
         Ok(())
     }

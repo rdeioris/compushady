@@ -207,8 +207,9 @@ Render passes check the counts: the targets of a pass share one, and a draw whos
 another is refused. Colour formats resolve; depth and integer formats do not (`Unsupported`),
 but any multisampled texture binds as an SRV and is read sample by sample (`Texture2DMS<T>`,
 `Load(pixel, sample)`). A pixel shader that takes `SV_SampleIndex` runs once per sample. A
-multisampled texture has one mip and one slice, no views and no UAV, and is never sparse,
-shared or placed in a heap. wgpu and WebGPU multisample at 4 only.
+multisampled texture has one mip, no views and no UAV, and is never sparse, shared or placed
+in a heap. It has one slice, except on D3D12 and Vulkan, where it can have several: the targets
+of a multisampled multiview pass, resolved slice by slice into a texture of as many. wgpu and WebGPU multisample at 4 only.
 
 ## Presenting to a window
 
@@ -427,8 +428,9 @@ device.submit(list)?.wait()?;
 ```
 
 Every target of the pass has the same number of slices, and a pipeline draws only in passes
-of its number of views. A view of one slice is still an ordinary target. Not with
-multisampling, shading rate images, mesh shaders or baked targets (`rtv`/`dsv`).
+of its number of views. A view of one slice is still an ordinary target. Multisampled targets
+are multisampled arrays of as many slices, resolved into an array of as many. Not with shading
+rate images, mesh shaders or baked targets (`rtv`/`dsv`).
 
 ## Reusable command lists
 

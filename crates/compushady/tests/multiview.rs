@@ -205,3 +205,72 @@ fn views_must_agree() {
         }
     }
 }
+
+/// A half-target triangle per view, its hypotenuse across the pixels: red in view 0, blue in
+/// view 1.
+const HALF: &str = r#"
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) view: u32 }
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(view_index) view: u32) -> Out {
+    var corners = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0));
+    return Out(vec4<f32>(corners[id], 0.5, 1.0), view);
+}
+@fragment
+fn ps(in: Out) -> @location(0) vec4<f32> {
+    return select(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 1.0, 1.0), in.view == 1u);
+}
+"#;
+
+/// Every pixel of slice `slice`, RGBA8.
+fn pixels(device: &Device, t: &Texture, slice: u32) -> Vec<[u8; 4]> {
+    let rb = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    t.copy_to(&rb, &CopyRegion { src_slice: slice, ..Default::default() }).unwrap();
+    rb.readback2d(t.row_pitch(), SIZE, SIZE, 4).unwrap().chunks(4).map(|p| p.try_into().unwrap()).collect()
+}
+
+/// Multisampled arrays as multiview targets: one draw into both slices of a 4-sample colour and
+/// depth array, resolved into a 2-slice texture -- each slice its own view's colour, and the
+/// pixels the hypotenuse crosses a blend of it and the background.
+#[test]
+fn multisampled_views() {
+    for device in multiview() {
+        if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let b = device.backend();
+        if !device.sample_counts(RGBA).contains(&4) || !device.sample_counts(DEPTH).contains(&4) {
+            continue;
+        }
+        let ms = |format| device.create_texture(TextureDesc::d2(SIZE, SIZE, format).with_slices(2).with_samples(4)).unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        let (colour, depth, out) = (ms(RGBA), ms(DEPTH), array(&device, RGBA));
+        let s = |entry| shaders::wgsl(HALF, entry);
+        let draw = device
+            .create_rasterizer(&s("vs"), &s("ps"), RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(DEPTH), cull: CullMode::None, samples: 4, views: 2, ..Default::default() })
+            .unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        for _ in 0..2 {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc {
+                color: &[ColorTarget { view: &colour, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
+                depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)),
+            })
+            .unwrap_or_else(|e| panic!("{b:?}: {e}"));
+            list.draw(&draw, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            list.resolve(&colour, &out).unwrap_or_else(|e| panic!("{b:?}: {e}"));
+            device.submit(list).unwrap().wait().unwrap();
+        }
+        for (slice, full) in [(0, [255, 0, 0, 255]), (1, [0, 0, 255, 255])] {
+            let p = pixels(&device, &out, slice);
+            let channel = if slice == 0 { 0 } else { 2 };
+            // Bottom-left (the image's last row, first column) is inside; top-right outside.
+            assert_eq!(p[((SIZE - 1) * SIZE) as usize], full, "{b:?}: slice {slice} inside");
+            assert_eq!(p[(SIZE - 1) as usize], [0, 0, 0, 255], "{b:?}: slice {slice} outside");
+            let other = 2 - channel;
+            assert!(p.iter().all(|q| q[other] == 0 && q[1] == 0), "{b:?}: slice {slice} has the other view's colour");
+            let blended = p.iter().filter(|q| q[channel] > 0 && q[channel] < 255).count();
+            assert!(blended >= SIZE as usize / 2, "{b:?}: slice {slice}: {blended} blended pixels along the hypotenuse");
+        }
+        clean(&device);
+    }
+}

@@ -582,8 +582,12 @@ impl Device {
         if desc.dimension != TextureDimension::D2 {
             return Err(Error::Value("multisampled textures are 2D textures".into()));
         }
-        if desc.mips != 1 || desc.slices != 1 {
-            return Err(Error::Value(format!("a multisampled texture has one mip and one slice ({} mips, {} slices given): resolve it into a texture with mips or slices", desc.mips, desc.slices)));
+        if desc.mips != 1 {
+            return Err(Error::Value(format!("a multisampled texture has one mip ({} given): resolve it into a texture with mips", desc.mips)));
+        }
+        // Several slices: the targets of a multisampled multiview pass, one slice a view.
+        if desc.slices > 1 && !matches!(self.backend(), BackendKind::D3D12 | BackendKind::Vulkan) {
+            return Err(Error::Unsupported(format!("multisampled textures of several slices on {}", self.backend().name())));
         }
         if desc.sparse || desc.shared || desc.mutable_format {
             return Err(Error::Unsupported("sparse, shared or mutable_format multisampled textures".into()));
@@ -1517,7 +1521,8 @@ impl Resource {
     /// Resolve this multisampled colour texture into `dst`, an ordinary texture of the same
     /// format and size: each pixel becomes the average of its samples. Then wait.
     ///
-    /// `dst` has one sample, one mip and one slice and can be a render target (it has the
+    /// `dst` has one sample, one mip and the source's slices (each resolved into the slice of
+    /// the same index) and can be a render target (it has the
     /// source's format, so it can). Integer and depth formats have no average and are refused:
     /// read their samples in a shader instead (`Texture2DMS`).
     pub fn resolve_to(&self, dst: &Resource) -> Result<()> {
@@ -1552,8 +1557,9 @@ impl Resource {
         if s.format != d.format {
             return Err(Error::Value(format!("a resolve keeps the format: {} into {}", name(s.format), name(d.format))));
         }
-        if d.dimension != TextureDimension::D2 || d.mips != 1 || d.slices != 1 {
-            return Err(Error::Value("the destination of a resolve is a 2D texture with one mip and one slice".into()));
+        // Every slice into the slice of the same index (a multiview pass's targets).
+        if d.dimension != TextureDimension::D2 || d.mips != 1 || d.slices != s.slices {
+            return Err(Error::Value(format!("the destination of a resolve is a 2D texture with one mip and the source's slices ({} given, {} needed)", d.slices, s.slices)));
         }
         if (s.width, s.height) != (d.width, d.height) {
             return Err(Error::Value(format!("a resolve keeps the size: {}x{} into {}x{}", s.width, s.height, d.width, d.height)));

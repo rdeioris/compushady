@@ -1884,9 +1884,6 @@ impl CommandList {
             if pass_views > max {
                 return Err(Error::Unsupported(format!("render pass targets of {pass_views} slices (one view each; Capabilities::max_views is {max}): use a view of one slice")));
             }
-            if samples.unwrap_or(1) > 1 {
-                return Err(Error::Unsupported("multisampled targets of several views".into()));
-            }
         }
         let views: Vec<(ResourceKey, Vec<Sub>)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
         for (i, a) in views.iter().enumerate() {

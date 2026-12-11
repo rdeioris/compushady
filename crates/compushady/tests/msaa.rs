@@ -364,7 +364,13 @@ fn unsupported_sample_counts_are_refused() {
         }
         // Multisampled textures are plain 2D targets.
         assert!(value(device.create_texture(d2(4).with_mips(2))), "{backend:?}: mips");
-        assert!(value(device.create_texture(d2(4).with_slices(2))), "{backend:?}: slices");
+        // Several slices (a multiview pass's targets, tests/multiview.rs) on D3D12 and Vulkan.
+        let slices = device.create_texture(d2(4).with_slices(2));
+        if matches!(backend, BackendKind::D3D12 | BackendKind::Vulkan) {
+            assert!(slices.is_ok(), "{backend:?}: slices");
+        } else {
+            assert!(unsupported(slices), "{backend:?}: slices");
+        }
         assert!(value(device.create_texture(TextureDesc::d3(SIZE, SIZE, 2, RGBA).with_samples(4))), "{backend:?}: 3D");
         assert!(unsupported(device.create_texture(d2(4).with_mutable_format(true))), "{backend:?}: mutable_format");
         if device.format_caps(Format::BC1_UNORM).sampled {

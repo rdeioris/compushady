@@ -649,8 +649,13 @@ impl D3d12Resource {
         let mapping = if v.plane == Plane::Stencil { STENCIL_TO_R } else { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
         let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: self.format, Shader4ComponentMapping: mapping, ..Default::default() };
         if t.samples > 1 {
-            // `Texture2DMS`: one mip, one slice, nothing to choose.
-            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            // `Texture2DMS`, or `Texture2DMSArray` of the view's slices: one mip.
+            if Self::shader_array(&t, &v) {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { FirstArraySlice: first, ArraySize: size };
+            } else {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            }
             return Some(desc);
         }
         match (t.dimension, Self::shader_array(&t, &v)) {
@@ -721,7 +726,12 @@ impl D3d12Resource {
         let (mip, first, size) = Self::target_range(&v, one_slice);
         let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ..Default::default() };
         if t.samples > 1 {
-            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+            if t.slices > 1 {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+                desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_RTV { FirstArraySlice: first, ArraySize: size };
+            } else {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+            }
             return Some(desc);
         }
         match (t.dimension, t.slices > 1) {
@@ -756,7 +766,12 @@ impl D3d12Resource {
         let (mip, first, size) = Self::target_range(&v, one_slice);
         let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: dsv_format(t.format)?, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
         if t.samples > 1 {
-            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            if t.slices > 1 {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+                desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: first, ArraySize: size };
+            } else {
+                desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            }
             return Some(desc);
         }
         match (t.dimension, t.slices > 1) {
