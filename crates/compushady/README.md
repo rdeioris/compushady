@@ -1757,6 +1757,44 @@ unsafe { shared.close()? }; // the import keeps the memory
   with `compushady.cuda`, which maps shared buffers into CUDA (NVIDIA) or HIP (AMD, ROCm on
   Linux) for CuPy, PyTorch and Numba.
 
+## Native handles and foreign textures
+
+`Device::export_native` gives the device's own handles, for code that talks to the API directly
+or hands the device to someone else (an OpenXR graphics binding). `NativeDevice::handles` is a
+public contract:
+
+| Backend | `handles[0..]` |
+|---|---|
+| D3D12 | `ID3D12Device`, then the DIRECT, COMPUTE and COPY `ID3D12CommandQueue` |
+| Vulkan | `VkInstance`, `VkPhysicalDevice`, `VkDevice`, `vkGetInstanceProcAddr`, then the main, compute, copy and video queue as `family \| index << 32` (`u64::MAX`: none of its own) |
+| Metal | `MTLDevice`, then the main, compute and copy `MTLCommandQueue` |
+
+Whoever calls a queue directly holds `NativeDevice::queue_lock` for the call.
+
+`Device::adopt_texture` wraps a texture someone else made. `NativeResource::state` says where it
+is now, and every submission that uses it leaves it there: `NATIVE_STATE_COMMON` for a texture
+of another copy of compushady, `NATIVE_STATE_RENDER_TARGET` or `NATIVE_STATE_DEPTH_WRITE` for
+one its owner expects back as a render target. That is an OpenXR swapchain image between
+acquire and release: a render pass draws straight into it, with no copy and no transition.
+
+```rust,no_run
+# use compushady::*;
+# fn run(device: Device, image: u64, width: u32, height: u32) -> Result<()> {
+// `image`: the ID3D12Resource of an XrSwapchainImageD3D12KHR.
+let native = NativeResource { version: NATIVE_VERSION, handles: [image, 0], offset: 0, state: NATIVE_STATE_RENDER_TARGET };
+let eye = unsafe { device.adopt_texture(&native, TextureDesc::d2(width, height, Format::R8G8B8A8_UNORM_SRGB))? };
+let mut list = device.create_command_list()?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eye, load: Load::Clear([0.0; 4]), store: true }], depth: None })?;
+list.end_render()?;
+device.submit(list)?.wait()?;
+# Ok(())
+# }
+```
+
+Adopt each image of the swapchain once and keep the textures. The render target states are for
+D3D12 and Metal (`Unsupported` on Vulkan), on main queue lists; a depth image may be typed
+(`D32_FLOAT`), and is then a depth target only.
+
 ## Utilities (compushady::utils)
 
 Optional helpers for the things almost every program needs around the GPU: a window with input,

@@ -14,8 +14,15 @@ pub const NATIVE_VERSION: u32 = 1;
 pub const NATIVE_BACKEND_VULKAN: u32 = 1;
 pub const NATIVE_BACKEND_D3D12: u32 = 2;
 pub const NATIVE_BACKEND_METAL: u32 = 3;
-/// The resting state (D3D12 COMMON, Vulkan GENERAL, Metal: no state): the only one defined.
+/// The resting state (D3D12 COMMON, Vulkan GENERAL, Metal: no state): what
+/// [`crate::Resource::export_native`] gives, and the only one for buffers.
 pub const NATIVE_STATE_COMMON: u32 = 0;
+/// A texture someone else owns and expects back as a colour render target after every
+/// submission (D3D12 RENDER_TARGET), which is also the state it is adopted in: an image of an
+/// OpenXR swapchain between acquire and release. D3D12 and Metal; main queue lists only.
+pub const NATIVE_STATE_RENDER_TARGET: u32 = 1;
+/// As [`NATIVE_STATE_RENDER_TARGET`], for a depth texture (D3D12 DEPTH_WRITE).
+pub const NATIVE_STATE_DEPTH_WRITE: u32 = 2;
 
 /// The queue lock of a device, shared by every copy that uses the device: whoever calls a queue
 /// (submit, sparse bind, present, wait idle) holds it for the call. `lock`/`unlock` are never
@@ -60,7 +67,9 @@ pub struct NativeResource {
     pub handles: [u64; 2],
     /// Vulkan: the offset the resource is bound at in its memory; 0 elsewhere.
     pub offset: u64,
-    /// Always [`NATIVE_STATE_COMMON`].
+    /// Where the resource is now and rests after every submission that uses it:
+    /// [`NATIVE_STATE_COMMON`], or for a texture to adopt [`NATIVE_STATE_RENDER_TARGET`] or
+    /// [`NATIVE_STATE_DEPTH_WRITE`].
     pub state: u32,
 }
 

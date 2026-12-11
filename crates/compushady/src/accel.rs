@@ -1259,7 +1259,7 @@ impl Device {
     /// (with that geometry) as long as the result and every TLAS built from it.
     pub unsafe fn adopt_blas(&self, native: &NativeResource) -> Result<Blas> {
         self.alive()?;
-        crate::check_native_resource(native)?;
+        crate::check_native_resource(native, false)?;
         if !self.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }
@@ -1279,7 +1279,7 @@ impl Device {
     /// BLASes it references) as long as the result.
     pub unsafe fn adopt_tlas(&self, native: &NativeResource, max_instances: u32) -> Result<Tlas> {
         self.alive()?;
-        crate::check_native_resource(native)?;
+        crate::check_native_resource(native, false)?;
         if !self.capabilities().raytracing {
             return Err(Error::Unsupported("ray tracing on this device".into()));
         }

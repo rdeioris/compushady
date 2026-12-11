@@ -359,7 +359,10 @@ impl D3d12Resource {
         {
             return Err(Error::Value("the native resource is not a texture of the given dimension, size, slices and mips".into()));
         }
-        if rdesc.Format != typeless(desc.format, desc.mutable_format).unwrap_or(typed) {
+        // A depth texture of someone else (an OpenXR depth swapchain) may be typed: a depth
+        // target then, which no shader reads.
+        let typed_depth = desc.format.is_depth() && rdesc.Format == typed;
+        if rdesc.Format != typeless(desc.format, desc.mutable_format).unwrap_or(typed) && !typed_depth {
             return Err(Error::Value(format!("the native texture's DXGI format {} is not that of {:?} (mutable_format {})", rdesc.Format.0, desc.format, desc.mutable_format)));
         }
         let format = if desc.format.is_depth() { plane_srv_format(desc.format, Plane::Depth).unwrap_or(typed) } else { typed };

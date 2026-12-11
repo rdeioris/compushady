@@ -771,6 +771,8 @@ pub(crate) struct DeviceState {
     pub last_fence: [Option<Arc<dyn FenceImpl>>; QUEUES],
     /// Resources shared with another copy of the crate (spec 2026-12-08-native-adopt §4.2).
     resting: KeySet<ResourceKey>,
+    /// The resting keys that rest as a render target instead of COMMON (`rest_as`).
+    rest_targets: HashMap<ResourceKey, Access, BuildHasherDefault<KeyHasher>>,
     /// Frozen BLASes (`AccelFlags::frozen`) whose build was submitted, with its fence, until
     /// it is done (`promote_frozen`)...
     frozen_pending: Vec<(ResourceKey, Arc<dyn FenceImpl>)>,
@@ -789,6 +791,7 @@ impl DeviceState {
             tlas_blases: KeyMap::default(),
             last_fence: Default::default(),
             resting: KeySet::default(),
+            rest_targets: HashMap::default(),
             frozen_pending: Vec::new(),
             settled: KeySet::default(),
         }
@@ -1394,6 +1397,19 @@ impl DeviceState {
         self.set_common(key);
     }
 
+    /// As `rest`, for a texture its owner expects back as a render target (`access`:
+    /// `ColorTarget` or `DepthTarget`), the state it is in now: an image of an OpenXR swapchain.
+    pub fn rest_as(&mut self, key: ResourceKey, access: Access) {
+        self.resting.insert(key);
+        self.rest_targets.insert(key, access);
+        self.states.insert(key, Entry::Whole(State::new(access, Stages::GRAPHICS)));
+    }
+
+    /// The target access `key` rests in, when it is not COMMON.
+    pub fn rest_target(&self, key: ResourceKey) -> Option<Access> {
+        self.rest_targets.get(&key).copied()
+    }
+
     pub fn is_resting(&self, key: ResourceKey) -> bool {
         self.resting.contains(&key)
     }
@@ -1408,7 +1424,12 @@ impl DeviceState {
     /// 2026-12-08-native-adopt §4.2).
     pub fn commit_rest(&mut self, key: ResourceKey, subs: &[Sub], count: u32, queue: QueueIndex, value: u64) {
         self.latest[queue] = self.latest[queue].max(value);
-        self.set_common(key);
+        match self.rest_targets.get(&key) {
+            Some(access) => {
+                self.states.insert(key, Entry::Whole(State::new(*access, Stages::GRAPHICS)));
+            }
+            None => self.set_common(key),
+        }
         if subs.is_empty() {
             return;
         }
@@ -1428,6 +1449,7 @@ impl DeviceState {
 
     pub fn forget(&mut self, key: ResourceKey) {
         self.resting.remove(&key);
+        self.rest_targets.remove(&key);
         self.states.remove(&key);
         self.records.remove(&key);
         self.tlas_blases.remove(&key);

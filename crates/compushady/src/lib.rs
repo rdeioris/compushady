@@ -70,7 +70,7 @@ pub use fence::{Fence, GpuFuture};
 pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
-pub use native::{NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_VERSION, NativeDevice, NativeLock, NativeResource};
+pub use native::{NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NativeDevice, NativeLock, NativeResource};
 #[cfg_attr(not(any(feature = "vulkan", test)), allow(unused_imports))]
 pub(crate) use native::QueueLock;
 pub use micromap::{
@@ -138,14 +138,16 @@ pub(crate) fn not_a_buffer_view(r: &Resource, what: &str) -> Result<()> {
 }
 
 /// The version and state checks of a resource to adopt.
-fn check_native_resource(native: &NativeResource) -> Result<()> {
+fn check_native_resource(native: &NativeResource, texture: bool) -> Result<()> {
     if native.version != NATIVE_VERSION {
         return Err(Error::Unsupported(format!("native resource version {} (this copy has version {NATIVE_VERSION})", native.version)));
     }
-    if native.state != NATIVE_STATE_COMMON {
-        return Err(Error::Value(format!("native resource state {} (only {NATIVE_STATE_COMMON}, COMMON, is defined)", native.state)));
+    match native.state {
+        NATIVE_STATE_COMMON => Ok(()),
+        NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE if texture => Ok(()),
+        NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE => Err(Error::Value("a buffer is adopted in NATIVE_STATE_COMMON only".into())),
+        other => Err(Error::Value(format!("native resource state {other} is not defined"))),
     }
-    Ok(())
 }
 
 /// Forgets the tracked state of a resource when its backend object is freed, so that a later
@@ -583,7 +585,7 @@ impl Device {
     /// alive as long as the result.
     pub unsafe fn adopt_buffer(&self, native: &NativeResource, desc: BufferDesc) -> Result<Buffer> {
         self.alive()?;
-        check_native_resource(native)?;
+        check_native_resource(native, false)?;
         self.check_buffer_desc(&desc)?;
         if desc.sparse {
             return Err(Error::Unsupported("adopting a sparse buffer".into()));
@@ -594,18 +596,43 @@ impl Device {
 
     /// As [`Device::adopt_buffer`], for a texture of `desc`.
     ///
+    /// `native.state` says where the texture is now, and every submission that uses it leaves
+    /// it there. [`NATIVE_STATE_COMMON`] for a texture of another copy of compushady. A texture
+    /// someone else made (handles filled by hand) may instead be a render target:
+    /// [`NATIVE_STATE_RENDER_TARGET`], or [`NATIVE_STATE_DEPTH_WRITE`] for a depth format. That
+    /// is an image of an OpenXR swapchain between acquire and release, which a render pass then
+    /// draws to with no copy and no extra transition. D3D12 and Metal (`Unsupported` on Vulkan),
+    /// on main queue lists, and such a texture is not exported again.
+    ///
     /// # Safety
-    /// As [`Device::adopt_buffer`].
+    /// As [`Device::adopt_buffer`]; in a render target state, the texture is in that state.
     pub unsafe fn adopt_texture(&self, native: &NativeResource, desc: TextureDesc) -> Result<Texture> {
         self.alive()?;
-        check_native_resource(native)?;
+        check_native_resource(native, true)?;
         self.check_texture_desc(&desc)?;
         if desc.sparse || desc.samples > 1 {
             return Err(Error::Unsupported("adopting a sparse or multisampled texture".into()));
         }
+        let rest = match native.state {
+            NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE => {
+                let depth = native.state == NATIVE_STATE_DEPTH_WRITE;
+                if depth != desc.format.is_depth() {
+                    return Err(Error::Value("NATIVE_STATE_DEPTH_WRITE is for depth formats, NATIVE_STATE_RENDER_TARGET for the others".into()));
+                }
+                if self.backend() == BackendKind::Vulkan {
+                    return Err(Error::Unsupported("adopting a texture that rests as a render target on Vulkan".into()));
+                }
+                Some(if depth { tracker::Access::DepthTarget } else { tracker::Access::ColorTarget })
+            }
+            _ => None,
+        };
         // No init: the exporter initialised it.
         let inner = self.observe(unsafe { self.inner.adopt_texture(native, &desc) })?;
-        Ok(self.adopted(inner))
+        let texture = self.adopted(inner);
+        if let Some(access) = rest {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).rest_as(tracked_key(&texture.inner), access);
+        }
+        Ok(texture)
     }
 
     /// A buffer of `desc` over the memory another device or API exported
@@ -882,6 +909,9 @@ impl Swapchain {
                     let subs: Vec<tracker::Sub> = state.states_of(key).into_iter().map(|(sub, _)| sub).collect();
                     let count = subs.len() as u32;
                     state.commit_rest(key, &subs, count, stamps::MAIN, value);
+                    // The settle left it in COMMON, even one that rests as a render target
+                    // (the next submission that uses it returns it there).
+                    state.set_common(key);
                 } else {
                     state.set_common(key);
                     // The present reads the texture on the main queue, after this list.
@@ -1093,6 +1123,9 @@ impl Resource {
         }
         if self.samples() > 1 {
             return Err(Error::Unsupported("exporting a multisampled texture".into()));
+        }
+        if self.device.state.lock().unwrap_or_else(|e| e.into_inner()).rest_target(tracked_key(&self.inner)).is_some() {
+            return Err(Error::Unsupported("exporting a texture adopted as a render target".into()));
         }
         let native = self.inner.export_native()?;
         self.settle_to_rest()?;

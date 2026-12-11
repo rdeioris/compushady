@@ -484,8 +484,12 @@ impl Device {
         for key in keys {
             let r = parts.resources.get(&key).ok_or_else(|| Error::Backend("settle tail: a resource the list does not hold".into()))?;
             let states = parts.tracker.last_states(key);
+            let rest = state.rest_target(key);
+            if rest.is_some() && parts.queue != crate::stamps::MAIN {
+                return Err(Error::Unsupported("a texture that rests as a render target is used by main queue lists only".into()));
+            }
             for (sub, from) in &states {
-                self.observe(list.settle(r.as_ref(), *sub, *from, parts.queue))?;
+                self.observe(settle_to(list.as_mut(), r.as_ref(), *sub, *from, rest, parts.queue))?;
             }
             settled.push((key, states.into_iter().map(|(sub, _)| sub).collect(), parts.tracker.sub_count(key)));
         }
@@ -550,6 +554,17 @@ fn group_cmd(seq: u32, e: &GroupEvent) -> GroupCmd<'_> {
         GroupEvent::Push(name) => GroupCmd::Push { name, seq },
         GroupEvent::Pop => GroupCmd::Pop { seq },
         GroupEvent::Marker(name) => GroupCmd::Marker { name, seq },
+    }
+}
+
+/// Return `sub` of a resting `resource` from `from`, where a list on `queue` left it, to where
+/// it rests: COMMON (`CommandListImpl::settle`), or the render target state `rest` names, a
+/// barrier as any other (none when the list left it there).
+fn settle_to(list: &mut dyn CommandListImpl, resource: &dyn ResourceImpl, sub: Sub, from: State, rest: Option<Access>, queue: QueueIndex) -> Result<()> {
+    match rest {
+        None => list.settle(resource, sub, from, queue),
+        Some(access) if from.access == access => Ok(()),
+        Some(access) => list.barriers(&[BarrierImpl { resource, sub, before: from, after: State::new(access, Stages::GRAPHICS), holder: queue }]),
     }
 }
 
@@ -2716,8 +2731,13 @@ impl CommandList {
                 return Err(Error::Backend("resting resources: a resource the list does not hold".into()));
             };
             let states = self.tracker.last_states(key);
+            let rest = state.rest_target(key);
+            if rest.is_some() && self.queue != crate::stamps::MAIN {
+                self.poisoned = true;
+                return Err(Error::Unsupported("a texture that rests as a render target is used by main queue lists only".into()));
+            }
             for (sub, from) in &states {
-                if let Err(e) = self.inner.settle(target.as_ref(), *sub, *from, self.queue) {
+                if let Err(e) = settle_to(self.inner.as_mut(), target.as_ref(), *sub, *from, rest, self.queue) {
                     self.poisoned = true;
                     return self.device.observe(Err(e));
                 }
