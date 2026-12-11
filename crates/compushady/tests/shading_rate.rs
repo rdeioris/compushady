@@ -281,28 +281,88 @@ fn an_image_gives_each_half_its_rate() {
     }
 }
 
-/// Multisampled passes are shaded per pixel: which rates go with which sample counts differs
-/// per device, so none is taken.
+/// A multisampled pass takes the rates its sample count has (`ShadingRateLimits::rates_at`), and
+/// refuses the others: each coarse pixel one colour once resolved.
 #[test]
-fn multisampled_passes_take_no_rate() {
+fn multisampled_passes_take_the_rates_of_their_count() {
     for device in raster_devices() {
         let backend = device.backend();
         let Some(limits) = device.shading_rate_limits() else { continue };
-        let Some(samples) = device.sample_counts(Format::R8G8B8A8_UNORM).into_iter().find(|n| *n > 1) else { continue };
+        let Some(samples) = device.sample_counts(Format::R8G8B8A8_UNORM).into_iter().find(|n| *n == 4) else { continue };
         let ms = device.create_texture(TextureDesc::d2(SIZE, SIZE, Format::R8G8B8A8_UNORM).with_samples(samples)).unwrap();
+        let out = target(&device);
         let (vs, ps) = (shaders::hlsl(SHADER, "vs", "vs_6_0"), shaders::hlsl(SHADER, "ps", "ps_6_0"));
         let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], cull: CullMode::None, samples, ..Default::default() }).unwrap();
+        println!("{backend:?}: rates at {samples} samples {:#b} (one sample {:#b})", limits.rates_at(samples), limits.rates);
+        assert_eq!(limits.rates_at(samples) & !limits.rates, 0, "{backend:?}: more rates multisampled than not");
+        assert!(limits.supports_at(ShadingRate::R1x1, samples), "{backend:?}");
+        for rate in ShadingRate::ALL {
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            if !limits.supports_at(rate, samples) {
+                assert!(matches!(list.set_shading_rate(rate), Err(Error::Unsupported(_))), "{backend:?}: {rate:?}");
+                continue;
+            }
+            list.set_shading_rate(rate).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+            list.end_render().unwrap();
+            list.resolve(&ms, &out).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            assert!(shaded_at(&pixels(&device, &out), 0..SIZE, rate), "{backend:?}: {rate:?} at {samples} samples");
+        }
+        clean(&device);
+    }
+}
+
+/// The View's frame on a headset: a shading rate image over a 4-sample multiview pass, both
+/// views shaded at the image's rates (one image for every view).
+const VIEWS_SHADER: &str = r#"
+struct Out { float4 pos : SV_Position; };
+Out vs(uint id : SV_VertexID, uint view : SV_ViewID)
+{
+    Out o;
+    o.pos = float4(float2((id << 1) & 2, id & 2) * 2.0 - 1.0, 0, 1);
+    return o;
+}
+float4 ps(float4 pos : SV_Position, uint view : SV_ViewID) : SV_Target
+{
+    return float4(pos.xy / 64.0, 0, 1);
+}
+"#;
+
+#[test]
+fn an_image_shades_a_multisampled_multiview_pass() {
+    for device in raster_devices() {
+        let backend = device.backend();
+        let Some(limits) = device.shading_rate_limits().filter(|l| l.image) else { continue };
+        if device.capabilities().max_views < 2 || !device.sample_counts(Format::R8G8B8A8_UNORM).contains(&4) {
+            continue;
+        }
+        let coarse = if limits.supports_at(ShadingRate::R2x2, 4) { ShadingRate::R2x2 } else { ShadingRate::R1x1 };
+        let rgba = |samples| device.create_texture(TextureDesc::d2(SIZE, SIZE, Format::R8G8B8A8_UNORM).with_slices(2).with_samples(samples)).unwrap();
+        let (ms, out) = (rgba(4), rgba(1));
+        let (vs, ps) = (shaders::hlsl(VIEWS_SHADER, "vs", "vs_6_1"), shaders::hlsl(VIEWS_SHADER, "ps", "ps_6_1"));
+        let r = device
+            .create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], cull: CullMode::None, samples: 4, views: 2, ..Default::default() })
+            .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+        let image = device.create_shading_rate_image(SIZE, SIZE).unwrap();
+        device.upload_shading_rates(&image, &halves(&limits, coarse, ShadingRate::R1x1)).unwrap();
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
-        assert!(matches!(list.set_shading_rate(ShadingRate::R2x2), Err(Error::Unsupported(_))), "{backend:?}");
-        list.set_shading_rate(ShadingRate::R1x1).unwrap();
-        if limits.image {
-            let image = device.create_shading_rate_image(SIZE, SIZE).unwrap();
-            assert!(matches!(list.set_shading_rate_image(&image), Err(Error::Unsupported(_))), "{backend:?}");
-        }
+        list.set_shading_rate_image(&image).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
+        list.resolve(&ms, &out).unwrap();
         device.submit(list).unwrap().wait().unwrap();
+        let half = SIZE / 2;
+        for slice in 0..2 {
+            let rb = device.create_buffer(BufferDesc { size: out.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+            out.copy_to(&rb, &CopyRegion { src_slice: slice, ..Default::default() }).unwrap();
+            let p: Vec<[u8; 2]> = rb.readback2d(out.row_pitch(), SIZE, SIZE, 4).unwrap().chunks(4).map(|p| [p[0], p[1]]).collect();
+            assert!(shaded_at(&p, 0..half, coarse), "{backend:?}: view {slice}, coarse half");
+            assert!(shaded_at(&p, half..SIZE, ShadingRate::R1x1), "{backend:?}: view {slice}, fine half");
+        }
+        println!("{backend:?}: both views shaded {coarse:?} and R1x1 at 4 samples");
         clean(&device);
     }
 }

@@ -399,11 +399,35 @@ pub struct ShadingRateLimits {
     /// The side in pixels of the square tile of the targets one byte of a shading rate image
     /// covers (8, 16 or 32); 0 without images.
     pub image_tile_size: u32,
+    /// The rates of multisampled passes, as [`rates`](Self::rates): of 2, 4 and 8 samples a pixel
+    /// (see [`rates_at`](Self::rates_at)). On D3D12 those whose coarse pixel holds 16 samples
+    /// at most; on Vulkan those `vkGetPhysicalDeviceFragmentShadingRatesKHR` lists for the count.
+    /// `R1x1` always. A shading rate image's tile asking for more is shaded at a smaller rate
+    /// the device has.
+    pub multisampled_rates: [u32; 3],
 }
 
 impl ShadingRateLimits {
     pub fn supports(&self, rate: ShadingRate) -> bool {
         self.rates & (1 << rate.index()) != 0
+    }
+
+    /// The rates of a pass of `samples` samples a pixel: [`rates`](Self::rates) at one,
+    /// [`multisampled_rates`](Self::multisampled_rates) at 2, 4 and 8, and only `R1x1` at
+    /// another count.
+    pub fn rates_at(&self, samples: u32) -> u32 {
+        match samples {
+            0 | 1 => self.rates,
+            2 => self.multisampled_rates[0],
+            4 => self.multisampled_rates[1],
+            8 => self.multisampled_rates[2],
+            _ => 1 << ShadingRate::R1x1.index(),
+        }
+    }
+
+    /// Whether a pass of `samples` samples a pixel takes `rate`.
+    pub fn supports_at(&self, rate: ShadingRate, samples: u32) -> bool {
+        self.rates_at(samples) & (1 << rate.index()) != 0
     }
 
     /// The size of the shading rate image of `width` x `height` targets (`None` without images).

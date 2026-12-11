@@ -1170,7 +1170,15 @@ impl D3d12Device {
                         rates.extend([R::R2x4, R::R4x2, R::R4x4]);
                     }
                     let image = options6.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0 && options6.ShadingRateImageTileSize > 0;
-                    crate::ShadingRateLimits { rates: rates.iter().fold(0, |bits, r| bits | 1 << r.index()), image, image_tile_size: if image { options6.ShadingRateImageTileSize } else { 0 } }
+                    // Multisampled: a coarse pixel holds 16 samples at most (the D3D12 VRS spec's
+                    // table of rates by sample count).
+                    let at = |samples: u32| rates.iter().filter(|r| r.size().0 * r.size().1 * samples <= 16).fold(0, |bits, r| bits | 1 << r.index());
+                    crate::ShadingRateLimits {
+                        rates: at(1),
+                        image,
+                        image_tile_size: if image { options6.ShadingRateImageTileSize } else { 0 },
+                        multisampled_rates: [at(2), at(4), at(8)],
+                    }
                 });
             let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
             let raytracing = device

@@ -2032,9 +2032,11 @@ impl CommandList {
         if pass.shading_rate_image.is_some() {
             return Err(Error::Value("this render pass has a shading rate image: it replaces the rate of every draw of the pass".into()));
         }
-        if pass.samples > 1 && rate != ShadingRate::R1x1 {
-            return Err(Error::Unsupported("shading rates in a multisampled render pass".into()));
+        let samples = pass.samples;
+        if samples > 1 && !self.device.shading_rate_limits().is_some_and(|l| l.supports_at(rate, samples)) {
+            return Err(Error::Unsupported(format!("{rate:?} in a render pass of {samples} samples a pixel on this device (ShadingRateLimits::rates_at)")));
         }
+        let pass = self.pass.as_mut().unwrap();
         pass.shading_rate_set = true;
         pass.commands.push(PassCommand::SetShadingRate(rate));
         Ok(())
@@ -2059,9 +2061,6 @@ impl CommandList {
         let pass = self.open_pass("set_shading_rate_image")?;
         if !image.backend_impl().is_shading_rate_image() {
             return Err(Error::Value("not a shading rate image: create it with Device::create_shading_rate_image".into()));
-        }
-        if pass.samples > 1 || pass.views > 1 {
-            return Err(Error::Unsupported("shading rate images in a multisampled or multiview render pass".into()));
         }
         if pass.shading_rate_image.is_some() || pass.shading_rate_set || pass.drawn {
             return Err(Error::Value("set_shading_rate_image comes once in a render pass, before its draws and without set_shading_rate".into()));

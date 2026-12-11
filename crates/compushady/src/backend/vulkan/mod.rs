@@ -1119,11 +1119,16 @@ unsafe fn shading_rate_support(instance: &Instance, physical: vk::PhysicalDevice
         if get(physical, &mut count, listed.as_mut_ptr()) != vk::Result::SUCCESS {
             return None;
         }
-        let rates = listed[..count as usize]
-            .iter()
-            .filter(|r| r.sample_counts.contains(vk::SampleCountFlags::TYPE_1))
-            .filter_map(|r| crate::ShadingRate::from_size(r.fragment_size.width, r.fragment_size.height))
-            .fold(1, |bits, r| bits | 1 << r.index());
+        // The rates listed for a sample count (1x1 always: the spec requires it at every count).
+        let rates_at = |samples: vk::SampleCountFlags| {
+            listed[..count as usize]
+                .iter()
+                .filter(|r| r.sample_counts.contains(samples))
+                .filter_map(|r| crate::ShadingRate::from_size(r.fragment_size.width, r.fragment_size.height))
+                .fold(1, |bits, r| bits | 1 << r.index())
+        };
+        let rates = rates_at(vk::SampleCountFlags::TYPE_1);
+        let multisampled_rates = [vk::SampleCountFlags::TYPE_2, vk::SampleCountFlags::TYPE_4, vk::SampleCountFlags::TYPE_8].map(|c| rates_at(c) & rates);
         let mut props = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
         i.get_physical_device_properties2(physical, &mut p2);
@@ -1136,7 +1141,7 @@ unsafe fn shading_rate_support(instance: &Instance, physical: vk::PhysicalDevice
             && tile <= max.width
             && tile <= max.height
             && format.contains(vk::FormatFeatureFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR);
-        Some(crate::ShadingRateLimits { rates, image, image_tile_size: if image { tile } else { 0 } })
+        Some(crate::ShadingRateLimits { rates, image, image_tile_size: if image { tile } else { 0 }, multisampled_rates })
     }
 }
 

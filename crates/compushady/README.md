@@ -395,7 +395,10 @@ image the image alone decides: it replaces the per-draw rate (`OVERRIDE` on D3D1
 on Vulkan), the one combination every device with images has (min, max and sum are optional
 on Vulkan). Rates written per primitive (`SV_ShadingRate`) are ignored. A rate or an image the
 device lacks is `Error::Unsupported`; on Vulkan images also need dynamic rendering.
-A multisampled pass takes neither. C has `compushady_device_shading_rate_limits`,
+A multisampled pass takes the rates its sample count has
+(`ShadingRateLimits::rates_at`: on D3D12 those whose coarse pixel holds 16 samples at most, on
+Vulkan those the device lists for the count), and an image, whose tiles asking for more are
+shaded at a smaller rate. A multiview pass takes an image too, the same for every view. C has `compushady_device_shading_rate_limits`,
 `compushady_rasterizer_draw_shaded`, `compushady_command_list_set_shading_rate` and
 `..._set_shading_rate_image`; Python `Rasterizer.draw(shading_rate=..., shading_rate_image=...)`
 and `ShadingRateImage`.
@@ -429,8 +432,8 @@ device.submit(list)?.wait()?;
 
 Every target of the pass has the same number of slices, and a pipeline draws only in passes
 of its number of views. A view of one slice is still an ordinary target. Multisampled targets
-are multisampled arrays of as many slices, resolved into an array of as many. Not with shading
-rate images, mesh shaders or baked targets (`rtv`/`dsv`).
+are multisampled arrays of as many slices, resolved into an array of as many. A shading rate
+image applies to every view. Not with mesh shaders or baked targets (`rtv`/`dsv`).
 
 ## Reusable command lists
 
