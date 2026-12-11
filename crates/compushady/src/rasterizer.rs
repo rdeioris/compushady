@@ -13,9 +13,25 @@
 //! whose formats must equal the pipeline's, in order: one pipeline draws into any number of
 //! targets. Outside a pass (one-shot calls such as [`Rasterizer::draw`], and list draws outside a
 //! pass) a draw runs in a pass of its own on the baked targets, loading and storing them; a
-//! formats-only pipeline has none, so that is an `Error::Value`. Targets have one size; a pass
+//! formats-only pipeline has none, so that is an `Error::Value`. Targets have one size and one
+//! sample count ([`RasterizerDesc::samples`], see [Multisampling](#multisampling)); a pass
 //! takes 2D textures and mip views only, and 1D, 3D and sparse textures are never targets. A
 //! pipeline may bake 2D arrays: its one-shot draws (indexed or not) go to their slice 0.
+//!
+//! # Multisampling
+//!
+//! A texture created with [`TextureDesc::samples`](crate::TextureDesc::samples) above 1 (among
+//! [`Device::sample_counts`](crate::Device::sample_counts)) is a multisampled render or depth
+//! target. A pipeline draws into targets of its own sample count only: a mismatch is an
+//! `Error::Value`, at creation for baked targets and at the draw inside a render pass. Every
+//! target of a pass has the same count. [`Resource::resolve_to`](crate::Resource::resolve_to)
+//! and [`CommandList::resolve`](crate::CommandList::resolve) average the samples of a colour
+//! texture into an ordinary texture of the same format and size; depth and integer formats do
+//! not resolve. A multisampled texture binds as an SRV (`Texture2DMS<T>`, read with
+//! `Load(pixel, sample)`), not as a UAV, and cannot be copied, read back, viewed or presented:
+//! resolve it first. A pixel shader that reads `SV_SampleIndex` (or an input declared `sample`)
+//! runs once per sample; otherwise it runs once per pixel and coverage decides which samples
+//! it writes. Sample positions are each API's standard pattern.
 //!
 //! # Raster state
 //!
@@ -122,6 +138,11 @@ pub struct RasterizerDesc<'a> {
     /// Dynamic constant buffers: the window size of CBV slots `0..dynamic_cbv.len()`, which
     /// take an offset per draw (see [`ComputeDesc::dynamic_cbv`](crate::ComputeDesc::dynamic_cbv)).
     pub dynamic_cbv: &'a [u32],
+    /// Samples per pixel of the targets the pipeline draws into: 1, 2, 4 or 8. 0 (the default)
+    /// takes the count of `rtv`/`dsv`, or 1 for a pipeline with formats only; given both, they
+    /// must agree. A pipeline draws only into targets of its sample count, baked or of a render
+    /// pass. A pixel shader that reads `SV_SampleIndex` runs once per sample.
+    pub samples: u32,
 }
 
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
@@ -365,7 +386,18 @@ impl Device {
         }
         let target_colors: Vec<Format> = desc.rtv.iter().filter_map(|t| t.info().texture.map(|x| x.format)).collect();
         let target_depth = desc.dsv.and_then(|t| t.info().texture.map(|x| x.format));
-        let state = Arc::new(crate::raster_state::resolve(&desc, (&target_colors, target_depth), self.capabilities().dual_source_blending, mesh)?);
+        let mut state = crate::raster_state::resolve(&desc, (&target_colors, target_depth), self.capabilities().dual_source_blending, mesh)?;
+        let target_samples: Vec<u32> = targets.iter().map(|t| t.info().samples()).collect();
+        state.samples = crate::raster_state::resolve_samples(desc.samples, &target_samples)?;
+        if state.samples > 1 {
+            // Formats only: the device must have the count for each of them (targets were created with it).
+            for f in state.rtv_formats.iter().chain(&state.dsv_format) {
+                if !self.sample_counts(*f).contains(&state.samples) {
+                    return Err(Error::Unsupported(format!("{} samples of {} on this device", state.samples, f.name().unwrap_or("?"))));
+                }
+            }
+        }
+        let state = Arc::new(state);
         crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
         crate::heap::check_bindless_slots(desc.bindless, desc.srv)?;
         // Names are looked up in every stage.

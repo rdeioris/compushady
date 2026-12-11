@@ -984,6 +984,70 @@ pub unsafe extern "C" fn compushady_device_create_texture(
     unsafe { compushady_device_create_texture2(device, &desc, heap, heap_offset, resource) }
 }
 
+/// Create a multisampled 2D texture: a render or depth target of `samples` (2, 4 or 8, one of
+/// `compushady_device_sample_counts`) samples per pixel, with one mip and one slice, never in a
+/// heap. It is drawn into, read sample by sample (`Texture2DMS`) and resolved
+/// (`compushady_resource_resolve_to`); `samples` 1 is an ordinary texture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_texture_multisampled(
+    device: *const CompushadyDevice,
+    width: u32,
+    height: u32,
+    format: u32,
+    samples: u32,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let r = d.0.create_texture(cs::TextureDesc::d2(width, height, cs::Format(format)).with_samples(samples)).check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// The sample counts a texture of `format` can have on `device`, as a mask of the counts
+/// themselves (1 | 2 | 4 | 8): 1 alone when the format cannot be multisampled, 0 for a format
+/// the device lacks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_sample_counts(device: *const CompushadyDevice, format: u32, counts: *mut u32) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let dst = unsafe { counts.as_mut() }.ok_or_else(|| value_error("NULL counts".into()))?;
+        *dst = d.0.sample_counts(cs::Format(format)).into_iter().fold(0, |m, n| m | n);
+        Ok(())
+    })
+}
+
+/// The samples per pixel of a texture (1 unless it was created multisampled; 1 for a buffer).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_samples(resource: *const CompushadyResource, samples: *mut u32) -> i32 {
+    guard(|| {
+        let r = unsafe { obj(resource)? };
+        let dst = unsafe { samples.as_mut() }.ok_or_else(|| value_error("NULL samples".into()))?;
+        *dst = r.0.samples();
+        Ok(())
+    })
+}
+
+/// Resolve the multisampled colour texture `src` into `dst`, an ordinary 2D texture of the same
+/// format and size (one mip, one slice): each pixel becomes the average of its samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_resolve_to(src: *const CompushadyResource, dst: *const CompushadyResource) -> i32 {
+    guard(|| {
+        let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
+        s.0.resolve_to(&d.0).check()
+    })
+}
+
+/// Queue `compushady_resource_resolve_to` without waiting.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_resolve_to_submit(src: *const CompushadyResource, dst: *const CompushadyResource, fence: *mut *mut CompushadyFence) -> i32 {
+    guard(|| {
+        let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
+        let f = s.0.resolve_to_submit(&d.0).check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_resource_free(resource: *mut CompushadyResource) {
     unsafe { free(resource) }
@@ -3105,7 +3169,7 @@ unsafe fn array_arg<'a, T>(p: *const T, count: u32, what: &str) -> Result<&'a [T
 }
 
 /// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `dynamic_cbv`.
-unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, dynamic_cbv: &[u32], create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
+unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, (dynamic_cbv, samples): (&[u32], u32), create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
     // SAFETY: every field is an integer, a float or a nullable pointer: all zeros is valid.
     let zeroed: CompushadyRasterizerDesc = unsafe { std::mem::zeroed() };
     let x = x.unwrap_or(&zeroed);
@@ -3125,6 +3189,7 @@ unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, dynamic_cbv: &[
         cull: cull_mode(x.cull)?,
         topology: topology(x.topology)?,
         dynamic_cbv,
+        samples,
         ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
     };
     create(desc).check()
@@ -3151,7 +3216,7 @@ pub unsafe extern "C" fn compushady_device_create_rasterizer2(
         let d = unsafe { obj(device)? };
         let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
-        let r = unsafe { with_raster_desc(desc.as_ref(), &[], |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
+        let r = unsafe { with_raster_desc(desc.as_ref(), (&[], 0), |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
@@ -3165,14 +3230,27 @@ pub struct CompushadyRasterizerDesc2 {
     /// As in `CompushadyComputeDesc`.
     pub dynamic_cbv: *const u32,
     pub dynamic_cbv_count: u32,
+    /// Samples per pixel of the targets the pipeline draws into; 0: those of `rtv`/`dsv`, or 1
+    /// for a pipeline of formats. Added after the first version of the struct: a `struct_size`
+    /// that stops before it is read as 0.
+    pub samples: u32,
 }
 
-/// The `CompushadyRasterizerDesc` and dynamic constant buffers of `desc` (NULL: all zero).
-unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, &'a [u32]), i32> {
-    match unsafe { sized(desc, "CompushadyRasterizerDesc2")? } {
-        None => Ok((None, &[])),
-        Some(x) => Ok((Some(&x.desc), unsafe { dynamic_cbv_arg(x.dynamic_cbv, x.dynamic_cbv_count)? })),
+/// The `CompushadyRasterizerDesc` of `desc` (NULL: all zero), with its dynamic constant buffers
+/// and sample count.
+unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, (&'a [u32], u32)), i32> {
+    if desc.is_null() {
+        return Ok((None, (&[], 0)));
     }
+    // The struct as it was before `samples`: the same call, with no sample count.
+    let first = std::mem::offset_of!(CompushadyRasterizerDesc2, samples);
+    let size = unsafe { *(desc as *const usize) };
+    if size < first {
+        return Err(value_error(format!("CompushadyRasterizerDesc2.struct_size is {size}, less than the {first} bytes of its first version")));
+    }
+    let samples = if size >= first + std::mem::size_of::<u32>() { unsafe { (&raw const (*desc).samples).read_unaligned() } } else { 0 };
+    let (inner, dynamic_cbv, count) = unsafe { (&(*desc).desc, (*desc).dynamic_cbv, (*desc).dynamic_cbv_count) };
+    Ok((Some(inner), (unsafe { dynamic_cbv_arg(dynamic_cbv, count)? }, samples)))
 }
 
 /// `compushady_device_create_rasterizer2` with a size-prefixed `desc` (NULL: all zero), which
@@ -4323,6 +4401,15 @@ pub unsafe extern "C" fn compushady_command_list_clear(list: *mut CompushadyComm
         let color = if color.is_null() { [0.0; 4] } else { unsafe { *(color as *const [f32; 4]) } };
         let r = unsafe { obj(rasterizer)? };
         unsafe { with_list(list, |l| l.clear(&r.0, color).check()) }
+    })
+}
+
+/// Record a resolve (`compushady_resource_resolve_to`), outside render passes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_resolve(list: *mut CompushadyCommandList, src: *const CompushadyResource, dst: *const CompushadyResource) -> i32 {
+    guard(|| {
+        let (s, d) = unsafe { (obj(src)?, obj(dst)?) };
+        unsafe { with_list(list, |l| l.resolve(&s.0, &d.0).check()) }
     })
 }
 
@@ -6211,5 +6298,100 @@ void main(uint3 id : SV_DispatchThreadID) { b.Store(id.x * 4, id.x + 1); }
         assert_eq!(unsafe { compushady_buffer_view(&b, &later.desc, &mut view) }, COMPUSHADY_OK, "{}", last_error());
         unsafe { compushady_resource_free(view) };
         assert_eq!(later.extra, 7);
+    }
+
+    /// A triangle whose long edge crosses the target at a slant, white.
+    const MSAA_EDGE: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 p[3] = { float2(-1, -1), float2(-1, 1), float2(0.8, -0.6) };
+    return float4(p[id], 0, 1);
+}
+float4 ps() : SV_Target0 { return 1; }
+"#;
+
+    /// Multisampling through the C API: the counts, a multisampled target, a pipeline of four
+    /// samples, a recorded and a blocking resolve, and the refusals.
+    #[test]
+    fn msaa_from_c() {
+        const RGBA: u32 = cs::Format::R8G8B8A8_UNORM.0;
+        for d in c_devices() {
+            let backend = d.0.backend();
+            if !d.0.capabilities().rasterizer || d.0.create_command_list().is_err() {
+                continue;
+            }
+            let mut counts = 0;
+            assert_eq!(unsafe { compushady_device_sample_counts(&d, RGBA, &mut counts) }, COMPUSHADY_OK);
+            assert_eq!(counts & 1, 1, "{backend:?}");
+            assert_eq!(unsafe { compushady_device_sample_counts(&d, 0, &mut counts) }, COMPUSHADY_OK);
+            assert_eq!(counts, 0, "{backend:?}: a format the device lacks");
+            let mut multi = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_texture_multisampled(&d, 16, 16, RGBA, 3, &mut multi) }, COMPUSHADY_ERROR_VALUE, "{backend:?}");
+            assert_eq!(unsafe { compushady_device_create_texture_multisampled(&d, 16, 16, RGBA, 4, &mut multi) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            let mut samples = 0;
+            assert_eq!(unsafe { compushady_resource_samples(multi, &mut samples) }, COMPUSHADY_OK);
+            assert_eq!(samples, 4, "{backend:?}");
+            let plain = || CompushadyResource(d.0.create_texture(cs::TextureDesc::d2(16, 16, cs::Format::R8G8B8A8_UNORM)).unwrap());
+            let (resolved, again) = (plain(), plain());
+
+            let (vs, ps) = (CShader::new(&d, MSAA_EDGE, c"vs", c"vs_6_0"), CShader::new(&d, MSAA_EDGE, c"ps", c"ps_6_0"));
+            let formats = [RGBA];
+            let pipeline = |samples: u32, struct_size: usize| {
+                // SAFETY: integers, floats and nullable pointers.
+                let mut desc: CompushadyRasterizerDesc2 = unsafe { std::mem::zeroed() };
+                (desc.struct_size, desc.samples) = (struct_size, samples);
+                (desc.desc.rtv_formats, desc.desc.rtv_formats_count) = (formats.as_ptr(), 1);
+                let (v, p) = unsafe { (&(*vs.0).blob, &(*ps.0).blob) };
+                let entry = |b: &cs::ShaderBlob| b.entry_point.as_ref().map(|e| CString::new(e.as_str()).unwrap());
+                let (ve, pe) = (entry(v), entry(p));
+                let name = |e: &Option<CString>| e.as_ref().map_or(ptr::null(), |e| e.as_ptr());
+                let mut r = ptr::null_mut();
+                let code = unsafe {
+                    compushady_device_create_rasterizer3(&d, v.code.as_ptr(), v.code.len(), v.binary_type as u32, name(&ve), p.code.as_ptr(), p.code.len(), p.binary_type as u32, name(&pe), &desc, &mut r)
+                };
+                assert_eq!(code, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+                r
+            };
+            let full = std::mem::size_of::<CompushadyRasterizerDesc2>();
+            let four = pipeline(4, full);
+            // The struct as it was before `samples`: one sample, whatever follows it.
+            let one = pipeline(4, std::mem::offset_of!(CompushadyRasterizerDesc2, samples));
+
+            let target = CompushadyColorTarget { view: multi, load: 1, clear: [0.0, 0.0, 0.0, 1.0], store: 1 };
+            let pass = CompushadyRenderPassDesc { color: &target, color_count: 1, depth: ptr::null() };
+            let list = c_list(&d);
+            assert_eq!(unsafe { compushady_command_list_begin_render(list, &pass) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            assert_eq!(unsafe { compushady_command_list_draw(list, one, 3, 1, 0, 0, ptr::null(), 0) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: one sample in a pass of four");
+            assert!(last_error().contains("sample"), "{}", last_error());
+            assert_eq!(unsafe { compushady_command_list_draw(list, four, 3, 1, 0, 0, ptr::null(), 0) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            assert_eq!(unsafe { compushady_command_list_resolve(list, multi, &resolved) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: resolve in a pass");
+            assert_eq!(unsafe { compushady_command_list_end_render(list) }, COMPUSHADY_OK);
+            assert_eq!(unsafe { compushady_command_list_resolve(list, multi, &resolved) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            c_submit_wait(&d, list);
+            assert_eq!(unsafe { compushady_resource_resolve_to(multi, &again) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            let mut fence = ptr::null_mut();
+            assert_eq!(unsafe { compushady_resource_resolve_to_submit(multi, &again, &mut fence) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            c_wait(fence);
+
+            let reds = |t: &CompushadyResource| -> Vec<u8> {
+                let rb = d.0.create_buffer(cs::BufferDesc { size: t.0.size(), heap_type: cs::HeapType::Readback, ..Default::default() }).unwrap();
+                t.0.copy_to(&rb, &cs::CopyRegion::default()).unwrap();
+                rb.readback2d(t.0.row_pitch(), 16, 16, 4).unwrap().chunks(4).map(|p| p[0]).collect()
+            };
+            let edge = reds(&resolved);
+            assert!(edge.iter().any(|v| (1..255).contains(v)) && edge.contains(&0) && edge.contains(&255), "{backend:?}: {edge:?}");
+            assert_eq!(reds(&again), edge, "{backend:?}: both resolves");
+
+            // What a multisampled texture refuses says what to do instead.
+            assert_eq!(unsafe { compushady_resource_copy_to(multi, &resolved, ptr::null()) }, COMPUSHADY_ERROR_VALUE, "{backend:?}");
+            assert!(last_error().contains("resolve it first"), "{}", last_error());
+            assert_eq!(unsafe { compushady_resource_resolve_to(&resolved, &again) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: one sample");
+            assert_eq!(unsafe { compushady_resource_resolve_to(multi, multi) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: into a multisampled texture");
+            unsafe {
+                compushady_rasterizer_free(four);
+                compushady_rasterizer_free(one);
+                compushady_resource_free(multi);
+            }
+        }
     }
 }

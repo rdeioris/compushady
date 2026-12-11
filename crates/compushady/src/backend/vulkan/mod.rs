@@ -2862,6 +2862,13 @@ impl DeviceImpl for VulkanDevice {
     fn format_caps(&self, format: Format) -> FormatCaps {
         self.logical().map_or(FormatCaps::default(), |l| l.format_caps(format))
     }
+    fn sample_counts(&self, format: Format) -> u32 {
+        self.logical().map_or(0, |l| resource::sample_counts(&l, format))
+    }
+    /// `vkCmdResolveImage` needs a destination format that can be a colour attachment.
+    fn can_resolve(&self, format: Format) -> bool {
+        self.logical().is_ok_and(|l| l.format_caps(format).render)
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }

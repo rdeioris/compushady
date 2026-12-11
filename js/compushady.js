@@ -104,6 +104,12 @@ export function getBackend() {
 
 const CAPS = ['sampled', 'filterable', 'storage', 'storageReadWrite', 'render', 'blend', 'depth', 'copy'];
 
+/** The sample counts a `Texture2D` of `format` can have on `device` (default: the current one):
+ * 1, then those of 2, 4 and 8 it can be drawn into with (WebGPU: 4). */
+export function getSampleCounts(format, device = undefined) {
+  return Array.from((device || getCurrentDevice()).handle.sampleCounts(format));
+}
+
 /** What `format` can do on `device` (default: the current one). */
 export function getFormatCaps(format, device = undefined) {
   const bits = (device || getCurrentDevice()).handle.formatCaps(format);
@@ -330,6 +336,18 @@ export class Resource {
   async copyToAsync(destination, region_ = {}) {
     await this.copyToSubmit(destination, region_).wait();
   }
+  /** Resolve this multisampled colour texture into `destination`, an ordinary `Texture2D` of the
+   * same format and size: each pixel becomes the average of its samples. */
+  resolveTo(destination) {
+    this.handle.resolveTo(destination.handle);
+  }
+  /** Queue `resolveTo`, returning a `Fence`. */
+  resolveToSubmit(destination) {
+    return new Fence(this.handle.resolveToSubmit(destination.handle));
+  }
+  async resolveToAsync(destination) {
+    await this.resolveToSubmit(destination).wait();
+  }
 }
 
 export class Buffer extends Resource {
@@ -389,7 +407,7 @@ function texture(self, dimension, width, height, depth, format, options) {
   if (typeof mutable !== 'boolean') throw new TypeError('mutable_format must be a boolean');
   self.device = options.device || getCurrentDevice();
   self.handle = self.device.handle.createTexture(dimension, width, height, depth, format, opt(options, 'slices', 1),
-    opt(options, 'mips', 1), mutable);
+    opt(options, 'mips', 1), mutable, opt(options, 'samples', 1));
 }
 
 export class Texture1D extends Resource {
@@ -418,6 +436,10 @@ export class Texture2D extends Resource {
   }
   get slices() {
     return this.handle.slices;
+  }
+  /** Samples per pixel (1 unless created with `samples`). */
+  get samples() {
+    return this.handle.samples;
   }
 }
 
@@ -577,6 +599,7 @@ export class Rasterizer {
         !!opt(options, 'wireframe', false),
         !!opt(options, 'ccw', false),
         dynamicCbv(options),
+        opt(options, 'samples', 0),
       );
     } finally {
       bindings.free();
@@ -753,6 +776,10 @@ export class CommandList {
   /** Indexed draws from 20 byte arguments in `args` (there are no draw counts on WebGPU: `drawCount` draws are issued). */
   drawIndexedIndirect(rasterizer, args, offset = 0, drawCount = 1, stride = 20, push = undefined) {
     this.handle.drawIndexedIndirect(rasterizer.handle, args.handle, offset, drawCount, stride, bytes(push));
+  }
+  /** `Resource.resolveTo`, recorded: outside render passes. */
+  resolve(source, destination) {
+    this.handle.resolve(source.handle, destination.handle);
   }
   /** GPU copy; `region` as in `Resource.copyTo`. */
   copy(source, destination, region_ = {}) {

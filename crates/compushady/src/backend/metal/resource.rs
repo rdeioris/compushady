@@ -273,9 +273,12 @@ impl MetalResource {
         let nv12 = desc.format == Format::NV12;
         let format = if nv12 { super::mtl_plane_format(desc.format, Plane::Y) } else { mtl_format(desc.format) };
         let format = format.ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+        let multisampled = desc.samples > 1;
         let texture_type = match (desc.dimension, desc.slices > 1) {
             (TextureDimension::D1, false) => MTLTextureType::Type1D,
             (TextureDimension::D1, true) => MTLTextureType::Type1DArray,
+            // The core only lets plain 2D textures be multisampled.
+            (TextureDimension::D2, false) if multisampled => MTLTextureType::Type2DMultisample,
             (TextureDimension::D2, false) => MTLTextureType::Type2D,
             (TextureDimension::D2, true) => MTLTextureType::Type2DArray,
             (TextureDimension::D3, _) => MTLTextureType::Type3D,
@@ -285,6 +288,9 @@ impl MetalResource {
             tdesc.setTextureType(texture_type);
             tdesc.setPixelFormat(format);
             unsafe {
+                if multisampled {
+                    tdesc.setSampleCount(desc.samples as usize);
+                }
                 tdesc.setWidth(width as usize);
                 tdesc.setHeight(height as usize);
                 tdesc.setDepth(desc.depth as usize);
@@ -299,7 +305,8 @@ impl MetalResource {
         // Rasterizer render target, as before.
         let caps = super::format_caps(&gpu.device, desc.format);
         let mut usage = MTLTextureUsage::ShaderRead;
-        if caps.storage {
+        // A multisampled texture is drawn into, read sample by sample and resolved: never written.
+        if caps.storage && !multisampled {
             usage |= MTLTextureUsage::ShaderWrite;
         }
         if caps.render || caps.depth {

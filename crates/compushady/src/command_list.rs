@@ -1548,6 +1548,12 @@ impl CommandList {
                 r.state.rtv_formats, r.state.dsv_format, pass.formats.0, pass.formats.1
             )));
         }
+        if r.state.samples != pass.samples {
+            return Err(Error::Value(format!(
+                "the pipeline draws {} sample(s) per pixel, the targets of the render pass have {}: create the pipeline with samples: {}",
+                r.state.samples, pass.samples, pass.samples
+            )));
+        }
         let mut uses = self.take_uses();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.
@@ -1750,7 +1756,7 @@ impl CommandList {
     /// depth target view is `Plane::All` (spec §4.1). `arrays` lets a whole 2D array, or a view of
     /// one mip of the whole array, through (the one-shot `Rasterizer::draw_indexed` on baked
     /// targets: slice 0, like `Rasterizer::draw`).
-    fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>) -> Result<Format> {
+    fn check_target(&self, t: &Texture, depth: bool, arrays: bool, size: &mut Option<(u32, u32)>, samples: &mut Option<u32>) -> Result<Format> {
         self.check_device(&t.device)?;
         let (texture, view) = match t.backend_impl().view_of() {
             Some((parent, v)) => (parent, Some(v)),
@@ -1784,6 +1790,9 @@ impl CommandList {
         let s = (t.info().width(), t.info().height());
         if *size.get_or_insert(s) != s {
             return Err(Error::Value("render pass targets must have the same size".into()));
+        }
+        if *samples.get_or_insert(tex.samples) != tex.samples {
+            return Err(Error::Value(format!("render pass targets must have the same sample count ({} and {} given)", samples.unwrap_or(1), tex.samples)));
         }
         Ok(format)
     }
@@ -1821,9 +1830,10 @@ impl CommandList {
             return Err(Error::Value("a render pass needs a colour or a depth target (a Rasterizer with target formats only has none of its own: it draws inside a pass on yours)".into()));
         }
         let mut size = None;
+        let mut samples = None;
         let mut colors = Vec::with_capacity(desc.color.len());
         for c in desc.color {
-            colors.push(self.check_target(c.view, false, arrays, &mut size)?);
+            colors.push(self.check_target(c.view, false, arrays, &mut size, &mut samples)?);
         }
         let depth = match &desc.depth {
             Some(d) => {
@@ -1832,7 +1842,7 @@ impl CommandList {
                         return Err(Error::Value(format!("depth clear value {value} is outside [0, 1]")));
                     }
                 }
-                let format = self.check_target(d.view, true, arrays, &mut size)?;
+                let format = self.check_target(d.view, true, arrays, &mut size, &mut samples)?;
                 if d.stencil != Load::DontCare && !format.has_stencil() {
                     return Err(Error::Value(format!("a stencil load needs a depth-stencil format ({format:?} has no stencil)")));
                 }
@@ -1860,6 +1870,9 @@ impl CommandList {
             size.unwrap_or((0, 0)),
             target_uses,
         ));
+        if let Some(pass) = self.pass.as_mut() {
+            pass.samples = samples.unwrap_or(1);
+        }
         self.groups.enter_pass();
         Ok(())
     }
@@ -1893,7 +1906,7 @@ impl CommandList {
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
-        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, untracked: pass.untracked };
+        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
             match c {
@@ -2130,6 +2143,26 @@ impl CommandList {
         self.resources.entry(src_key).or_insert_with(|| src.inner.clone());
         self.resources.entry(dst_key).or_insert_with(|| dst.inner.clone());
         self.run(&uses, false, Op::Copy { src: src.inner.as_ref(), dst: dst.inner.as_ref(), copy: &resolved })
+    }
+
+    /// Resolve multisampled colour texture `src` into `dst`, an ordinary texture of the same
+    /// format and size (see [`Resource::resolve_to`]). Main lists only, outside render passes.
+    pub fn resolve(&mut self, src: &Resource, dst: &Resource) -> Result<()> {
+        let result = self.resolve_now(src, dst);
+        self.logged(result, || LoggedOp::Resolve { src: src.clone(), dst: dst.clone() })
+    }
+
+    fn resolve_now(&mut self, src: &Resource, dst: &Resource) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("resolve")?;
+        self.kind_allows("resolve", false, false)?;
+        self.check_device(&src.device)?;
+        self.check_device(&dst.device)?;
+        src.check_resolve(dst)?;
+        let mut uses = Vec::new();
+        self.resource_use(&mut uses, src, Access::CopySrc, Stages::TRANSFER)?;
+        self.resource_use(&mut uses, dst, Access::CopyDst, Stages::TRANSFER)?;
+        self.run(&uses, false, Op::Resolve { src: src.inner.as_ref(), dst: dst.inner.as_ref() })
     }
 
     /// The copy kind rules (spec 2026-12-02-async-queues §3.2): depth and stencil copies are

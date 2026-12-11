@@ -277,6 +277,18 @@ impl Gpu {
         if specific { self.adapter.get_texture_format_features(format) } else { format.guaranteed_format_features(self.device.features()) }
     }
 
+    /// `DeviceImpl::sample_counts`: the counts among 2, 4 and 8 wgpu takes for `format` (4 only
+    /// without the adapter's own format features, as in browsers).
+    fn sample_counts(&self, format: Format) -> u32 {
+        let Some(f) = wgpu_format(format) else { return 0 };
+        self.format_features(f).flags.supported_sample_counts().into_iter().filter(|n| [2, 4, 8].contains(n)).fold(0, |mask, n| mask | n)
+    }
+
+    /// `DeviceImpl::can_resolve`: the format is a resolve target of a render pass.
+    fn can_resolve(&self, format: Format) -> bool {
+        wgpu_format(format).is_some_and(|f| self.format_features(f).flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE))
+    }
+
     /// Spec §5.2: wgpu's format features, if the device enabled the format's feature.
     fn format_caps(&self, format: Format) -> FormatCaps {
         // NV12 and D24_UNORM_S8_UINT have no wgpu format.
@@ -730,6 +742,11 @@ impl WgpuResource {
         if desc.dimension == TextureDimension::D2 && allowed.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
+        if desc.samples > 1 {
+            // A target and an SRV (`texture_multisampled_2d`): WebGPU has no copies or storage
+            // for multisampled textures.
+            usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        }
         let (dimension, view_dimension, layers) = match desc.dimension {
             TextureDimension::D1 => (wgpu::TextureDimension::D1, wgpu::TextureViewDimension::D1, 1),
             TextureDimension::D2 => (
@@ -749,7 +766,7 @@ impl WgpuResource {
                     label: None,
                     size: wgpu::Extent3d { width: desc.width, height: desc.height, depth_or_array_layers: layers },
                     mip_level_count: desc.mips.max(1),
-                    sample_count: 1,
+                    sample_count: desc.samples.max(1),
                     dimension,
                     format,
                     usage,
@@ -1237,7 +1254,9 @@ fn reflect(module: &naga::Module, var: &naga::GlobalVariable, class: BindingClas
                     ),
                     _ => None,
                 })
-                .unwrap_or(true);
+                .unwrap_or(true)
+                // WebGPU: multisampled textures are loaded, never filtered.
+                && !*multi;
             let sample_type = match kind {
                 ScalarKind::Sint => wgpu::TextureSampleType::Sint,
                 ScalarKind::Uint => wgpu::TextureSampleType::Uint,
@@ -1912,7 +1931,7 @@ impl WgpuRasterizer {
                     vertex: wgpu::VertexState { module: &vsm, entry_point: vs.entry_point.as_deref(), compilation_options: Default::default(), buffers: &[] },
                     primitive: primitive(strip_index_format),
                     depth_stencil: depth_stencil.clone(),
-                    multisample: Default::default(),
+                    multisample: wgpu::MultisampleState { count: state.samples.max(1), ..Default::default() },
                     fragment: Some(wgpu::FragmentState {
                         module: &psm,
                         entry_point: ps.entry_point.as_deref(),
@@ -2196,6 +2215,12 @@ impl DeviceImpl for WgpuDevice {
     /// A device whose GPU cannot be opened reports nothing (the core does not cache it).
     fn format_caps(&self, format: Format) -> FormatCaps {
         self.gpu().map_or_else(|_| FormatCaps::default(), |gpu| gpu.format_caps(format))
+    }
+    fn sample_counts(&self, format: Format) -> u32 {
+        self.gpu().map_or(0, |gpu| gpu.sample_counts(format))
+    }
+    fn can_resolve(&self, format: Format) -> bool {
+        self.gpu().is_ok_and(|gpu| gpu.can_resolve(format))
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         let gpu = self.gpu()?;

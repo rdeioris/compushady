@@ -437,6 +437,65 @@ test('render pass: several draws in one pass', async () => {
   assertEqual(await pixel(t, 13, 8), [0, 0, 255, 255], 'second draw, second instance');
 });
 
+// Every red value of an ordinary RGBA8 texture.
+async function reds(texture) {
+  const rb = new cs.Buffer(texture.size, cs.HEAP_READBACK);
+  texture.copyTo(rb);
+  const all = await rb.readback2d(texture.rowPitch, texture.width, texture.height, 4);
+  return Array.from(all).filter((_, i) => i % 4 === 0);
+}
+
+test('msaa: a resolved edge has intermediate coverage', async () => {
+  assertEqual(cs.getSampleCounts(cs.R8G8B8A8_UNORM), [1, 4], 'WebGPU multisamples at 4');
+  // A triangle whose long edge crosses the target at a slant, white on black.
+  const slanted = verts([[-1, -1, 0, 1], [-1, 1, 0, 1], [0.8, -0.6, 0, 1]]);
+  const edge = async (samples) => {
+    const t = new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples });
+    assert(t.samples === samples, 'Texture2D.samples');
+    const r = passRaster(slanted, { samples });
+    r.bindCbv(0, uniform([1, 1, 1, 1]));
+    const list = new cs.CommandList();
+    list.beginRender({ color: [{ view: t, load: BLACK }] });
+    list.draw(r, 3);
+    list.endRender();
+    if (samples === 1) {
+      await list.submit();
+      return reds(t);
+    }
+    const resolved = target();
+    list.resolve(t, resolved);
+    await list.submit();
+    const again = target();
+    await t.resolveToAsync(again);
+    assertEqual(await reds(again), await reds(resolved), 'resolveTo and CommandList.resolve agree');
+    return reds(resolved);
+  };
+  const plain = await edge(1);
+  assert(plain.every((v) => v === 0 || v === 255), 'one sample per pixel is all or nothing');
+  const resolved = await edge(4);
+  const partial = resolved.filter((v) => v > 0 && v < 255);
+  assert(partial.length > 0, 'the resolved edge has partly covered pixels');
+  assert(partial.every((v) => [64, 128, 191].some((q) => Math.abs(v - q) <= 2)), `coverage in quarters: ${partial}`);
+  assert(resolved.includes(0) && resolved.includes(255), 'inside and outside are untouched');
+});
+
+test('msaa: refusals', async () => {
+  const multi = new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples: 4 });
+  const plain = target();
+  await assertRejects(() => new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples: 3 }), /sample/);
+  await assertRejects(() => new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples: 8 }), /sample/);
+  await assertRejects(() => new cs.Texture2D(16, 16, cs.R8G8B8A8_UNORM, { samples: 4, mips: 2 }), /one mip/);
+  await assertRejects(() => multi.copyTo(new cs.Buffer(plain.size, cs.HEAP_READBACK)), /resolve it first/);
+  await assertRejects(() => multi.copyTo(plain), /resolve it first/);
+  await assertRejects(() => plain.resolveTo(target()), /multisampled/);
+  await assertRejects(() => multi.resolveTo(new cs.Texture2D(8, 16, cs.R8G8B8A8_UNORM)), /size/);
+  // A pipeline of one sample in a pass of four.
+  const r = passRaster(verts(TRI_L));
+  const list = new cs.CommandList();
+  list.beginRender({ color: [{ view: multi, load: BLACK }] });
+  await assertRejects(() => list.draw(r, 3), /sample/);
+});
+
 test('render pass: reverse-Z', async () => {
   const greater = passRaster(verts(TRI_L), { dsvFormat: cs.D32_FLOAT, depth: { compare: 'greater-equal' } });
   // Cleared to 0: the nearer (bigger) draw wins.

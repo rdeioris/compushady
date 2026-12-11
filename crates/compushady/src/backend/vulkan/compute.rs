@@ -615,6 +615,8 @@ struct Graphics {
     height: u32,
     rtv: Vec<Target>,
     dsv: Option<Target>,
+    /// Samples per pixel of the targets.
+    samples: u32,
 }
 
 /// The set layout of a bindless pipeline: `bindless` CBV (uniform buffer), SRV and UAV (mutable)
@@ -719,8 +721,8 @@ impl VulkanCompute {
 
         let dynamic = logical.dynamic_rendering.is_some();
         // Owned by the device's cache, so nothing to destroy with the pipeline.
-        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format)? };
-        let graphics = Graphics { width, height, rtv, dsv };
+        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format, state.samples)? };
+        let graphics = Graphics { width, height, rtv, dsv, samples: state.samples };
         let (wireframe, ccw) = (desc.wireframe, desc.ccw);
         let stages: Vec<(&ShaderBlob, vk::ShaderStageFlags)> = match geometry {
             GraphicsStages::Vertex(vs) => vec![(vs, vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)],
@@ -746,7 +748,7 @@ impl VulkanCompute {
                 .depth_bias_slope_factor(bias.slope)
                 .depth_bias_clamp(if bias_enabled { bias.clamp } else { 0.0 })
                 .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(state.samples.max(1)));
             let has_depth = depth_format.is_some();
             let depth = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(has_depth)
@@ -1452,7 +1454,7 @@ impl VulkanCompute {
         }
         let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default());
         let stencil = g.dsv.as_ref().filter(|t| super::render_pass::has_stencil(t.1)).map(|_| vk::AttachmentLoadOp::LOAD);
-        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height };
+        let targets = super::render_pass::PassTargets { color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples };
         super::render_pass::begin(&self.logical, cmd, &targets)?;
         f();
         super::render_pass::end(&self.logical, cmd);
@@ -1642,7 +1644,7 @@ impl VulkanCompute {
         if !in_pass.is_empty() {
             // An attachment write, as the tracker records it: no barrier of its own.
             let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) });
-            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height };
+            let targets = super::render_pass::PassTargets { color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples };
             super::render_pass::begin(&self.logical, cmd, &targets)?;
             super::render_pass::end(&self.logical, cmd);
         }

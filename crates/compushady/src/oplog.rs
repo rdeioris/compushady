@@ -224,6 +224,7 @@ pub(crate) enum LoggedOp {
     SetIndexBuffer { buffer: Buffer, offset: u64, format: IndexFormat },
     Clear { raster: LoggedRaster, color: [f32; 4] },
     Copy { src: Resource, dst: Resource, region: CopyRegion },
+    Resolve { src: Resource, dst: Resource },
     BuildBlas { blas: Blas, geometry: Vec<LoggedGeometry>, mode: BuildMode },
     BuildMicromap { micromap: crate::Micromap, data: Buffer, data_offset: u64, triangles: Buffer, triangles_offset: u64 },
     BuildTlas { tlas: Tlas, instances: Vec<LoggedInstance>, mode: BuildMode },
@@ -343,6 +344,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
             LoggedOp::SetIndexBuffer { buffer, offset, format } => list.set_index_buffer(buffer, *offset, *format)?,
             LoggedOp::Clear { raster, color } => list.clear_with(raster.as_ref(), *color)?,
             LoggedOp::Copy { src, dst, region } => list.copy(src, dst, region)?,
+            LoggedOp::Resolve { src, dst } => list.resolve(src, dst)?,
             LoggedOp::BuildBlas { blas, geometry, mode } => {
                 let geometry: Vec<BlasGeometry<'_>> = geometry.iter().map(LoggedGeometry::as_geometry).collect();
                 list.build_blas(blas, &geometry, *mode)?

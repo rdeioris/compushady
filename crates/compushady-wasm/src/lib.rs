@@ -251,9 +251,11 @@ impl Device {
         Ok(Resource { inner: self.inner.create_buffer(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
-    /// `dimension`: 1, 2 or 3; `mips` 0 is the full chain, as in Rust and Python.
+    /// `dimension`: 1, 2 or 3; `mips` 0 is the full chain, as in Rust and Python. `samples`
+    /// (missing: 1): samples per pixel of a multisampled 2D target, one of `sampleCounts`.
     #[wasm_bindgen(js_name = createTexture)]
-    pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32, mips: u32, mutable_format: bool) -> Result<Resource, JsValue> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_texture(&self, dimension: u32, width: u32, height: u32, depth: u32, format: u32, slices: u32, mips: u32, mutable_format: bool, samples: Option<u32>) -> Result<Resource, JsValue> {
         let format = cs::Format(format);
         let desc = match dimension {
             1 => cs::TextureDesc::d1(width, format),
@@ -263,7 +265,8 @@ impl Device {
         }
         .with_slices(slices.max(1))
         .with_mutable_format(mutable_format)
-        .with_mips(mips);
+        .with_mips(mips)
+        .with_samples(samples.unwrap_or(1));
         Ok(Resource { inner: self.inner.create_texture(desc).map_err(js_err)?, device: self.inner.clone() })
     }
 
@@ -319,6 +322,13 @@ impl Device {
         [c.sampled, c.filterable, c.storage, c.storage_read_write, c.render, c.blend, c.depth, c.copy].iter().enumerate().map(|(i, &b)| (b as u32) << i).sum()
     }
 
+    /// The sample counts a 2D texture of `format` can have: 1, then those of 2, 4 and 8 the
+    /// device draws into (WebGPU: 4); empty for a format the device lacks.
+    #[wasm_bindgen(js_name = sampleCounts)]
+    pub fn sample_counts(&self, format: u32) -> Vec<u32> {
+        self.inner.sample_counts(cs::Format(format))
+    }
+
     /// `dynamic_cbv`: window sizes in bytes of the dynamic constant buffers, CBV slots
     /// `0..dynamic_cbv.length` (offsets from `CommandList.setDynamicOffsets`).
     #[wasm_bindgen(js_name = createCompute)]
@@ -333,10 +343,11 @@ impl Device {
         Ok(Compute { inner, device: self.inner.clone() })
     }
 
-    /// A graphics pipeline drawing into the `rtv`/`dsv` targets of `bindings`.
+    /// A graphics pipeline drawing into the `rtv`/`dsv` targets of `bindings`. `samples`
+    /// (missing or 0: those of the targets, or 1 for a pipeline of formats): samples per pixel.
     #[wasm_bindgen(js_name = createRasterizer)]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool, dynamic_cbv: Option<Vec<u32>>) -> Result<Rasterizer, JsValue> {
+    pub fn create_rasterizer(&self, vs: &Shader, ps: &Shader, bindings: &Bindings, push_size: u32, wireframe: bool, ccw: bool, dynamic_cbv: Option<Vec<u32>>, samples: Option<u32>) -> Result<Rasterizer, JsValue> {
         let dynamic_cbv = dynamic_cbv.unwrap_or_default();
         let rtv: Vec<_> = bindings.rtv.iter().collect();
         let cbv: Vec<_> = bindings.cbv.iter().collect();
@@ -360,6 +371,7 @@ impl Device {
             cull: bindings.cull.unwrap_or_default(),
             topology: bindings.topology.unwrap_or_default(),
             dynamic_cbv: &dynamic_cbv,
+            samples: samples.unwrap_or(0),
             ..Default::default()
         };
         let inner = self.inner.create_rasterizer(&vs.blob, &ps.blob, desc).map_err(js_err)?;
@@ -733,6 +745,25 @@ impl Resource {
         let inner = self.inner.copy_to_submit(&dst.inner, &copy_region(region)?).map_err(js_err)?;
         Ok(Fence { inner, device: self.device.clone() })
     }
+
+    /// Samples per pixel (1 unless the texture was created multisampled).
+    #[wasm_bindgen(getter)]
+    pub fn samples(&self) -> u32 {
+        self.inner.samples()
+    }
+
+    /// Resolve this multisampled colour texture into `dst`, an ordinary texture of the same
+    /// format and size.
+    #[wasm_bindgen(js_name = resolveTo)]
+    pub fn resolve_to(&self, dst: &Resource) -> Result<(), JsValue> {
+        self.inner.resolve_to(&dst.inner).map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = resolveToSubmit)]
+    pub fn resolve_to_submit(&self, dst: &Resource) -> Result<Fence, JsValue> {
+        let inner = self.inner.resolve_to_submit(&dst.inner).map_err(js_err)?;
+        Ok(Fence { inner, device: self.device.clone() })
+    }
 }
 
 /// A whole number from a JS number: NaN, infinities, fractions and negatives are errors.
@@ -1011,6 +1042,11 @@ impl CommandList {
     pub fn draw_indexed_indirect(&mut self, r: &Rasterizer, args: &Resource, offset: f64, draw_count: u32, stride: u32, push: &[u8]) -> Result<(), JsValue> {
         let indirect = cs::DrawIndirect::multi(&args.inner, offset_u64(offset)?, draw_count, stride);
         self.list()?.draw_indexed_indirect(&r.inner, indirect, push).map_err(js_err)
+    }
+
+    /// `Resource.resolveTo`, recorded: outside render passes.
+    pub fn resolve(&mut self, src: &Resource, dst: &Resource) -> Result<(), JsValue> {
+        self.list()?.resolve(&src.inner, &dst.inner).map_err(js_err)
     }
 
     /// `region` as in `Resource.copyTo`.

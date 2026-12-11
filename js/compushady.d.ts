@@ -38,6 +38,9 @@ export interface FormatCaps {
   depth: boolean;
   copy: boolean;
 }
+/** The sample counts a `Texture2D` of `format` can have on `device` (default: the current one):
+ * 1, then those of 2, 4 and 8 it can be drawn into with (WebGPU: 4). */
+export declare function getSampleCounts(format: number, device?: Device): number[];
 /** What `format` can do on `device` (default: the current one). */
 export declare function getFormatCaps(format: number, device?: Device): FormatCaps;
 
@@ -203,6 +206,11 @@ export declare abstract class Resource {
   copyTo(destination: Resource, region?: CopyRegion): void;
   copyToSubmit(destination: Resource, region?: CopyRegion): Fence;
   copyToAsync(destination: Resource, region?: CopyRegion): Promise<void>;
+  /** Resolve this multisampled colour texture into `destination`, an ordinary `Texture2D` of the
+   * same format and size. Depth and integer formats do not resolve. */
+  resolveTo(destination: Resource): void;
+  resolveToSubmit(destination: Resource): Fence;
+  resolveToAsync(destination: Resource): Promise<void>;
 }
 
 export interface BufferOptions {
@@ -243,6 +251,10 @@ export interface TextureOptions {
   mips?: number;
   mutable_format?: boolean;
   mutableFormat?: boolean;
+  /** `Texture2D` only: samples per pixel (one of `getSampleCounts(format)`) of a multisampled
+   * render or depth target, which is drawn into, read sample by sample and resolved
+   * (`resolveTo`); it has one mip and one slice and takes no upload, readback, copy or UAV. */
+  samples?: number;
   device?: Device;
 }
 
@@ -257,6 +269,7 @@ export declare class Texture2D extends Resource {
   readonly width: number;
   readonly height: number;
   readonly slices: number;
+  readonly samples: number;
 }
 
 export declare class Texture3D extends Resource {
@@ -373,6 +386,9 @@ export interface RasterizerOptions extends ComputeOptions {
   rtvFormats?: number[];
   /** Format of the depth target (default: that of `dsv`). */
   dsvFormat?: number;
+  /** Samples per pixel of the targets the pipeline draws into (default: those of `rtv`/`dsv`,
+   * or 1 for a pipeline of formats). A render pass refuses a pipeline of another count. */
+  samples?: number;
   /** One per colour target (default: no blending, all channels written). */
   blend?: BlendState[];
   depth?: DepthState;
@@ -431,6 +447,8 @@ export declare class CommandList {
   drawIndexed(rasterizer: Rasterizer, indices: number, instances?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number, push?: BytesLike): void;
   /** Indexed draws from 20 byte arguments (WebGPU has no draw counts: `drawCount` draws are issued). */
   drawIndexedIndirect(rasterizer: Rasterizer, args: Buffer, offset?: number, drawCount?: number, stride?: number, push?: BytesLike): void;
+  /** `Resource.resolveTo`, recorded: outside render passes. */
+  resolve(source: Resource, destination: Resource): void;
   copy(source: Resource, destination: Resource, region?: CopyRegion): void;
   /** Make the next use of each resource wait for everything recorded before it. */
   barrier(...resources: Resource[]): void;

@@ -31,7 +31,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
   mip chains, samplers, explicit memory heaps, and sparse (tiled) resources on D3D12 and Vulkan.
 * **Compute pipelines** (`Compute`): direct and indirect dispatches, and push constants.
 * **Graphics pipelines** (`Rasterizer`): vertex/pixel shaders, render targets, depth, wireframe,
-  indirect draws, and mesh/amplification shaders.
+  multisampling (MSAA), indirect draws, and mesh/amplification shaders.
 * **Ray tracing** (`RayTracer`, `Blas`, `Tlas`): native on D3D12 (DXR) and Vulkan, emulated
   on Metal.
 * **Bindless resources:** bindless slots per pipeline, or an application-owned `DescriptorHeap`
@@ -57,6 +57,7 @@ Linux and macOS the build also downloads DXC, the HLSL compiler (see [Shaders](#
 | Sparse (tiled) resources | ✅ | ✅ | ❌ | ❌ |
 | Push constants | ✅ | ✅ | ✅ | ✅ (if the adapter has them; not in browsers) |
 | Rasterizer, indirect draws and dispatches | ✅ | ✅ | ✅ | ✅ |
+| Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
 | GPU draw counts | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 (packed arguments); not in browsers |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
@@ -175,6 +176,38 @@ fn main() -> Result<()> {
     Ok(())
 }
 ```
+
+### Multisampling (MSAA)
+
+A 2D texture with `samples` 2, 4 or 8 is a multisampled render or depth target. The rasterizer
+keeps that many samples per pixel; `resolve_to` averages them into an ordinary texture, which is
+what gets copied, read back or presented (a multisampled texture refuses all three).
+
+```rust,no_run
+# use compushady::*;
+# fn main() -> Result<()> {
+# let device = Device::best(BackendKind::platform_default())?;
+# let (vs, ps) = (shaders::hlsl("", "vs", "vs_6_0"), shaders::hlsl("", "ps", "ps_6_0"));
+let format = Format::R8G8B8A8_UNORM;
+assert!(device.sample_counts(format).contains(&4)); // [1, 2, 4, 8] on most desktop GPUs
+let target = device.create_texture(TextureDesc::d2(256, 256, format).with_samples(4))?;
+// The pipeline takes the sample count of its targets; one made of formats sets `samples`.
+let rasterizer = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&target], ..Default::default() })?;
+rasterizer.clear([0.0, 0.0, 0.0, 1.0])?;
+rasterizer.draw(3, 1, 0, 0, &[])?;
+
+let resolved = device.create_texture(TextureDesc::d2(256, 256, format))?;
+target.resolve_to(&resolved)?; // or CommandList::resolve, resolve_to_submit, resolve_to_async
+# Ok(())
+# }
+```
+
+Render passes check the counts: the targets of a pass share one, and a draw whose pipeline has
+another is refused. Colour formats resolve; depth and integer formats do not (`Unsupported`),
+but any multisampled texture binds as an SRV and is read sample by sample (`Texture2DMS<T>`,
+`Load(pixel, sample)`). A pixel shader that takes `SV_SampleIndex` runs once per sample. A
+multisampled texture has one mip and one slice, no views and no UAV, and is never sparse,
+shared or placed in a heap. wgpu and WebGPU multisample at 4 only.
 
 ## Presenting to a window
 

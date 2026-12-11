@@ -470,6 +470,9 @@ impl Device {
         if desc.shared {
             self.check_shared(desc.sparse, heap.is_some())?;
         }
+        if desc.samples > 1 && heap.is_some() {
+            return Err(Error::Unsupported("multisampled textures placed in a heap".into()));
+        }
         let texture = self.new_resource(self.observe(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h));
         if self.inner.needs_texture_init() {
             let mut list = self.create_command_list()?;
@@ -509,7 +512,49 @@ impl Device {
         if self.format_caps(desc.format) == FormatCaps::default() {
             return Err(Error::Unsupported(format!("format {} is not supported by this device", desc.format.name().unwrap_or("?"))));
         }
+        self.check_samples(desc)
+    }
+
+    /// What a multisampled description needs: a count that exists, a plain 2D target, and a
+    /// count the device has for the format.
+    fn check_samples(&self, desc: &TextureDesc) -> Result<()> {
+        if !SAMPLE_COUNTS.contains(&desc.samples) {
+            return Err(Error::Value(format!("invalid number of samples {} (1, 2, 4 or 8)", desc.samples)));
+        }
+        if desc.samples == 1 {
+            return Ok(());
+        }
+        let name = desc.format.name().unwrap_or("?");
+        if desc.dimension != TextureDimension::D2 {
+            return Err(Error::Value("multisampled textures are 2D textures".into()));
+        }
+        if desc.mips != 1 || desc.slices != 1 {
+            return Err(Error::Value(format!("a multisampled texture has one mip and one slice ({} mips, {} slices given): resolve it into a texture with mips or slices", desc.mips, desc.slices)));
+        }
+        if desc.sparse || desc.shared || desc.mutable_format {
+            return Err(Error::Unsupported("sparse, shared or mutable_format multisampled textures".into()));
+        }
+        let caps = self.format_caps(desc.format);
+        if !(caps.render || caps.depth) {
+            return Err(Error::Unsupported(format!("multisampled {name} textures: the format is neither a render target nor a depth target on this device")));
+        }
+        let counts = self.sample_counts(desc.format);
+        if !counts.contains(&desc.samples) {
+            return Err(Error::Unsupported(format!("{} samples of {name} on this device (sample_counts: {counts:?})", desc.samples)));
+        }
         Ok(())
+    }
+
+    /// The sample counts a 2D texture of `format` can have on this device
+    /// ([`TextureDesc::samples`]), in ascending order: always 1 for a format the device has,
+    /// then those of 2, 4 and 8 the device renders into. Empty for a format the device lacks.
+    pub fn sample_counts(&self, format: Format) -> Vec<u32> {
+        let caps = self.format_caps(format);
+        if caps == FormatCaps::default() {
+            return Vec::new();
+        }
+        let mask = if (caps.render || caps.depth) && !format.is_planar() && format.block_extent() == (1, 1) { self.inner.sample_counts(format) } else { 0 };
+        SAMPLE_COUNTS.into_iter().filter(|n| *n == 1 || mask & n != 0).collect()
     }
 
     /// This device for another copy of compushady in the process ([`Device::adopt_native`]).
@@ -555,8 +600,8 @@ impl Device {
         self.alive()?;
         check_native_resource(native)?;
         self.check_texture_desc(&desc)?;
-        if desc.sparse {
-            return Err(Error::Unsupported("adopting a sparse texture".into()));
+        if desc.sparse || desc.samples > 1 {
+            return Err(Error::Unsupported("adopting a sparse or multisampled texture".into()));
         }
         // No init: the exporter initialised it.
         let inner = self.observe(unsafe { self.inner.adopt_texture(native, &desc) })?;
@@ -800,6 +845,9 @@ impl Swapchain {
         if texture.info().texture.is_none_or(|t| t.dimension != TextureDimension::D2) {
             return Err(Error::Value("Expected a Texture2D object".into()));
         }
+        if texture.samples() > 1 {
+            return Err(Error::Value("a multisampled texture cannot be presented: resolve it first (resolve_to) and present the resolved texture".into()));
+        }
         let (format, space) = (self.inner.format(), self.inner.color_space());
         if space.is_hdr() && texture.info().texture.is_some_and(|t| t.format != format) {
             return Err(Error::Value(format!(
@@ -1042,6 +1090,9 @@ impl Resource {
         let sparse = info.buffer.is_some_and(|b| b.sparse) || info.texture.is_some_and(|t| t.sparse);
         if self.inner.is_view() || self.inner.is_acceleration_structure() || sparse {
             return Err(Error::Unsupported("exporting a view, sparse resource or acceleration structure".into()));
+        }
+        if self.samples() > 1 {
+            return Err(Error::Unsupported("exporting a multisampled texture".into()));
         }
         let native = self.inner.export_native()?;
         self.settle_to_rest()?;
@@ -1311,6 +1362,15 @@ impl Resource {
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane, or the buffer with offsets".into()));
         }
+        if self.samples() > 1 {
+            return Err(Error::Value(format!(
+                "a multisampled texture ({} samples) cannot be copied or read back: resolve it first (resolve_to) and copy the resolved texture",
+                self.samples()
+            )));
+        }
+        if dst.samples() > 1 {
+            return Err(Error::Value(format!("a multisampled texture ({} samples) cannot be uploaded or copied to: draw into it", dst.samples())));
+        }
         let resolved = resolve_copy(self.info(), self.inner.row_alignment(), dst.info(), dst.inner.row_alignment(), region)?;
         let placement = self.device.inner.buffer_copy_offset_alignment();
         if let ResolvedCopy::BufferToTexture { src_offset: offset, .. } | ResolvedCopy::TextureToBuffer { dst_offset: offset, .. } = resolved {
@@ -1339,6 +1399,67 @@ impl Resource {
     /// `copy_to` as a future (works with any async runtime).
     pub fn copy_to_async(&self, dst: &Resource, region: &CopyRegion) -> GpuFuture {
         GpuFuture::from_result(self.copy_to_submit(dst, region))
+    }
+
+    /// Resolve this multisampled colour texture into `dst`, an ordinary texture of the same
+    /// format and size: each pixel becomes the average of its samples. Then wait.
+    ///
+    /// `dst` has one sample, one mip and one slice and can be a render target (it has the
+    /// source's format, so it can). Integer and depth formats have no average and are refused:
+    /// read their samples in a shader instead (`Texture2DMS`).
+    pub fn resolve_to(&self, dst: &Resource) -> Result<()> {
+        Device::finish(self.resolve_to_submit(dst)?)
+    }
+
+    /// Queue a resolve without waiting: the returned [`Fence`] completes when it is done.
+    pub fn resolve_to_submit(&self, dst: &Resource) -> Result<Fence> {
+        self.device.one_shot(|l| l.resolve(self, dst))
+    }
+
+    /// `resolve_to` as a future.
+    pub fn resolve_to_async(&self, dst: &Resource) -> GpuFuture {
+        GpuFuture::from_result(self.resolve_to_submit(dst))
+    }
+
+    /// Validate a resolve into `dst` (one-shot and command list resolves).
+    pub(crate) fn check_resolve(&self, dst: &Resource) -> Result<()> {
+        let (Some(s), Some(d)) = (self.info().texture, dst.info().texture) else {
+            return Err(Error::Value("resolve takes a multisampled texture and a destination texture".into()));
+        };
+        if self.inner.is_view() || dst.inner.is_view() {
+            return Err(Error::Value("views cannot be resolved: resolve the textures themselves".into()));
+        }
+        if s.samples <= 1 {
+            return Err(Error::Value("the source of a resolve is a multisampled texture (this one has 1 sample: copy it with copy_to)".into()));
+        }
+        if d.samples != 1 {
+            return Err(Error::Value(format!("the destination of a resolve has 1 sample ({} given)", d.samples)));
+        }
+        let name = |f: Format| f.name().unwrap_or("?");
+        if s.format != d.format {
+            return Err(Error::Value(format!("a resolve keeps the format: {} into {}", name(s.format), name(d.format))));
+        }
+        if d.dimension != TextureDimension::D2 || d.mips != 1 || d.slices != 1 {
+            return Err(Error::Value("the destination of a resolve is a 2D texture with one mip and one slice".into()));
+        }
+        if (s.width, s.height) != (d.width, d.height) {
+            return Err(Error::Value(format!("a resolve keeps the size: {}x{} into {}x{}", s.width, s.height, d.width, d.height)));
+        }
+        if s.format.is_depth() {
+            return Err(Error::Unsupported(format!("resolving {} (depth resolve): read the samples in a shader (Texture2DMS)", name(s.format))));
+        }
+        if name(s.format).ends_with("_UINT") || name(s.format).ends_with("_SINT") {
+            return Err(Error::Unsupported(format!("resolving {}: integer formats have no average, read the samples in a shader (Texture2DMS)", name(s.format))));
+        }
+        if !dst.inner.can_be_target() || !self.device.inner.can_resolve(s.format) {
+            return Err(Error::Unsupported(format!("resolving {} on this device ({} backend)", name(s.format), self.device.backend().name())));
+        }
+        Ok(())
+    }
+
+    /// Samples per pixel of a texture (1 for buffers and ordinary textures).
+    pub fn samples(&self) -> u32 {
+        self.info().samples()
     }
 
     pub fn tiles(&self) -> TileInfo {
@@ -1384,6 +1505,9 @@ impl Resource {
         let t = self.info().texture.ok_or_else(|| Error::Value("view takes views of textures: take views of buffers with buffer_view".into()))?;
         if self.inner.is_view() {
             return Err(Error::Value("a view of a view: take views from the texture".into()));
+        }
+        if t.samples > 1 {
+            return Err(Error::Value("a multisampled texture has no views (one mip, one slice): bind or draw into the texture itself, or resolve it first (resolve_to)".into()));
         }
         let v = view::resolve_view(&t, desc)?;
         // A view is tracked through its texture (`view_of`): no guard of its own.

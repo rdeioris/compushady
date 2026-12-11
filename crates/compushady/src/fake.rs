@@ -275,6 +275,7 @@ impl CommandListImpl for FakeList {
                 log.copies.push(*copy);
                 "Copy"
             }
+            Op::Resolve { .. } => "Resolve",
             Op::Dispatch { push, .. } => {
                 log.pushes.push(push.to_vec());
                 "Dispatch"
@@ -638,6 +639,13 @@ impl DeviceImpl for FakeDevice {
         // Depth-stencil textures too (kind checks refuse their copies on extra queues).
         crate::backend::legacy_caps(if format == Format::D24_UNORM_S8_UINT { Format::D32_FLOAT } else { format })
     }
+    /// 2 and 4 samples, not 8 (so the core's refusal of a count the device lacks is tested).
+    fn sample_counts(&self, _format: Format) -> u32 {
+        2 | 4
+    }
+    fn can_resolve(&self, format: Format) -> bool {
+        format != Format::R32_FLOAT
+    }
     fn create_sampler(&self, _desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         unimplemented!()
     }
@@ -946,6 +954,29 @@ mod tests {
         let tail = log.lock().unwrap().submitted.last().unwrap().value;
         let _read = compute_read(&d);
         assert_eq!(log.lock().unwrap().submitted.last().unwrap().waits, [(MAIN, tail)]);
+    }
+
+    #[test]
+    fn a_resolve_is_one_operation_between_a_copy_source_and_a_copy_destination() {
+        let (d, log) = fake(None);
+        let rgba = |samples| TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM).with_samples(samples);
+        let (ms, dst) = (d.create_texture(rgba(4)).unwrap(), d.create_texture(rgba(1)).unwrap());
+        // The fake device has 2 and 4 samples, not 8.
+        assert_eq!(d.sample_counts(Format::R8G8B8A8_UNORM), [1, 2, 4]);
+        assert!(matches!(d.create_texture(rgba(8)), Err(Error::Unsupported(_))));
+        assert!(matches!(d.create_texture(rgba(3)), Err(Error::Value(_))));
+        let mut list = d.create_command_list().unwrap();
+        list.resolve(&ms, &dst).unwrap();
+        // Refusals record nothing: no source to resolve, a format the backend does not resolve.
+        assert!(matches!(list.resolve(&dst, &dst), Err(Error::Value(_))));
+        let float = |samples| d.create_texture(TextureDesc::d2(8, 8, Format::R32_FLOAT).with_samples(samples)).unwrap();
+        assert!(matches!(list.resolve(&float(4), &float(1)), Err(Error::Unsupported(_))));
+        assert!(matches!(list.copy(&ms, &dst, &CopyRegion::default()), Err(Error::Value(_))));
+        Device::finish(d.submit(list).unwrap()).unwrap();
+        assert_eq!(log.lock().unwrap().ops.iter().filter(|o| **o == "Resolve").count(), 1);
+        let state = d.state.lock().unwrap();
+        assert_eq!(state.states_of(tracked_key(&ms.inner)), vec![(Sub::Whole, State::new(Access::CopySrc, Stages::TRANSFER))]);
+        assert_eq!(state.states_of(tracked_key(&dst.inner)), vec![(Sub::Whole, State::new(Access::CopyDst, Stages::TRANSFER))]);
     }
 
     #[test]

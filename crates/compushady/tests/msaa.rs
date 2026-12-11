@@ -1,0 +1,426 @@
+//! Multisampling: sample counts on textures and pipelines, resolves, per-sample reads and
+//! per-sample shading, and what a multisampled texture refuses.
+mod debug_common;
+use compushady::*;
+
+/// Every backend that can draw (debug devices with `COMPUSHADY_TEST_DEBUG=1`).
+fn devices() -> Vec<Device> {
+    let only = std::env::var("COMPUSHADY_TEST_BACKEND").ok().and_then(|b| BackendKind::from_name(&b));
+    let debug = std::env::var("COMPUSHADY_TEST_DEBUG").is_ok_and(|v| v == "1");
+    BackendKind::available()
+        .into_iter()
+        .filter(|b| only.is_none_or(|o| o == *b))
+        .filter_map(|b| if debug { Device::pick_best(Device::discover_with(b, BackendOptions { debug: true, ..Default::default() }).ok()?).ok() } else { Device::best(b).ok() })
+        .filter(|d| d.create_command_list().is_ok() && d.capabilities().rasterizer)
+        .collect()
+}
+
+/// `devices`, and each Vulkan device again without dynamic rendering (render pass and
+/// framebuffer objects).
+fn devices_and_fallbacks() -> Vec<Device> {
+    let devices = devices();
+    let fallbacks: Vec<Device> = devices.iter().filter_map(|d| d.debug_render_pass_fallback()).collect();
+    devices.into_iter().chain(fallbacks).collect()
+}
+
+/// `vs` draws a triangle whose long edge crosses the target at a slant (or, with `push.full`,
+/// one that covers it) at depth `push.z`; `ps` outputs `push.color`; `ps_sample` outputs the
+/// index of the sample it runs for, as `(index + 1) / 8` in red.
+const SHADER: &str = r#"
+struct Push { float4 color; float z; uint full; uint pad0; uint pad1; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 slanted[3] = { float2(-1, -1), float2(-1, 1), float2(0.8, -0.6) };
+    float2 whole[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    float2 p = push.full != 0 ? whole[id] : slanted[id];
+    return float4(p, push.z, 1);
+}
+
+float4 ps() : SV_Target0
+{
+    return push.color;
+}
+
+float4 ps_sample(uint index : SV_SampleIndex) : SV_Target0
+{
+    return float4((index + 1) / 8.0, 0, 0, 1);
+}
+"#;
+
+const RGBA: Format = Format::R8G8B8A8_UNORM;
+const D32: Format = Format::D32_FLOAT;
+const SIZE: u32 = 16;
+const WHITE: [f32; 4] = [1.0; 4];
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+fn push(color: [f32; 4], z: f32, full: bool) -> Vec<u8> {
+    let mut bytes: Vec<u8> = color.iter().chain([z].iter()).flat_map(|f| f.to_le_bytes()).collect();
+    bytes.extend([full as u32, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    bytes
+}
+
+fn texture(device: &Device, format: Format, samples: u32) -> Texture {
+    device.create_texture(TextureDesc::d2(SIZE, SIZE, format).with_samples(samples)).unwrap()
+}
+
+/// A formats-only pipeline over `SHADER` drawing `samples` samples per pixel.
+fn raster(device: &Device, ps: &str, samples: u32, depth: Option<Format>) -> Rasterizer {
+    let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+    let ps = shaders::hlsl(SHADER, ps, "ps_6_0");
+    device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: depth, cull: CullMode::None, push_size: 32, samples, ..Default::default() }).unwrap()
+}
+
+/// Every pixel of an ordinary RGBA8 texture, row by row.
+fn pixels(device: &Device, t: &Texture) -> Vec<[u8; 4]> {
+    let rb = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    t.copy_to(&rb, &CopyRegion::default()).unwrap();
+    let all = rb.readback2d(t.row_pitch(), SIZE, SIZE, 4).unwrap();
+    all.chunks_exact(4).map(|p| p.try_into().unwrap()).collect()
+}
+
+/// The white slanted triangle on black in a pass on `target`.
+fn draw_edge(device: &Device, r: &Rasterizer, target: &Texture) {
+    let mut list = device.create_command_list().unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(BLACK), store: true }], depth: None }).unwrap();
+    list.draw(r, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+    list.end_render().unwrap();
+    device.submit(list).unwrap().wait().unwrap();
+}
+
+fn partial(v: u8) -> bool {
+    v > 8 && v < 247
+}
+
+fn value<T>(r: Result<T>) -> bool {
+    matches!(r, Err(Error::Value(_)))
+}
+
+fn unsupported<T>(r: Result<T>) -> bool {
+    matches!(r, Err(Error::Unsupported(_)))
+}
+
+/// The message of a refusal.
+fn message<T>(r: Result<T>) -> String {
+    match r {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("expected an error"),
+    }
+}
+
+#[test]
+fn sample_counts_are_listed() {
+    for device in devices() {
+        let backend = device.backend();
+        let counts = device.sample_counts(RGBA);
+        assert!(counts.contains(&1) && counts.contains(&4), "{backend:?}: {counts:?}");
+        assert!(counts.windows(2).all(|w| w[0] < w[1]) && counts.iter().all(|n| SAMPLE_COUNTS.contains(n)), "{backend:?}: {counts:?}");
+        assert!(device.sample_counts(D32).contains(&1), "{backend:?}");
+        // Formats that are not targets have one sample; unknown formats have none.
+        if device.format_caps(Format::BC1_UNORM).sampled {
+            assert_eq!(device.sample_counts(Format::BC1_UNORM), [1], "{backend:?}");
+        }
+        assert!(device.sample_counts(Format(0xFFFF)).is_empty(), "{backend:?}");
+        for n in counts {
+            let t = texture(&device, RGBA, n);
+            assert_eq!((t.samples(), t.info().samples()), (n, n), "{backend:?}");
+        }
+        debug_common::clean(&device);
+    }
+}
+
+/// The edge of a triangle has intermediate coverage once resolved, and none without
+/// multisampling; inside and outside agree.
+#[test]
+fn a_resolved_edge_has_intermediate_coverage() {
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        let plain = texture(&device, RGBA, 1);
+        draw_edge(&device, &raster(&device, "ps", 1, None), &plain);
+        let aliased = pixels(&device, &plain);
+        assert!(aliased.iter().all(|p| p[0] == 0 || p[0] == 255), "{backend:?}: a pixel is partly covered without multisampling");
+        assert!(aliased.iter().any(|p| p[0] == 0) && aliased.iter().any(|p| p[0] == 255), "{backend:?}");
+
+        for samples in device.sample_counts(RGBA).into_iter().filter(|n| *n > 1) {
+            let ms = texture(&device, RGBA, samples);
+            let resolved = texture(&device, RGBA, 1);
+            draw_edge(&device, &raster(&device, "ps", samples, None), &ms);
+            ms.resolve_to(&resolved).unwrap();
+            let smooth = pixels(&device, &resolved);
+            let edge = smooth.iter().filter(|p| partial(p[0])).count();
+            assert!(edge >= 4, "{backend:?} x{samples}: {edge} partly covered pixels");
+            // Coverage only moves a pixel between its aliased value and the other one: a pixel
+            // that is fully in or out with multisampling is the same without it.
+            for (i, (a, s)) in aliased.iter().zip(&smooth).enumerate() {
+                assert!(partial(s[0]) || s[0] == a[0], "{backend:?} x{samples}: pixel {i} is {} aliased and {} resolved", a[0], s[0]);
+                assert_eq!((s[0], s[3]), (s[1], 255), "{backend:?} x{samples}: pixel {i}");
+            }
+            // The levels are multiples of 1 / samples.
+            for s in smooth.iter().filter(|p| partial(p[0])) {
+                let level = s[0] as f32 * samples as f32 / 255.0;
+                assert!((level - level.round()).abs() < 0.05, "{backend:?} x{samples}: {} is not a multiple of 1/{samples}", s[0]);
+            }
+        }
+        debug_common::clean(&device);
+    }
+}
+
+/// Baked multisampled targets: `clear` and `draw` outside a pass, and the resolve in a list.
+#[test]
+fn baked_targets_and_list_resolves() {
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        let ms = texture(&device, RGBA, 4);
+        let resolved = texture(&device, RGBA, 1);
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        // The sample count comes from the target.
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv: &[&ms], cull: CullMode::None, push_size: 32, ..Default::default() }).unwrap();
+        r.clear(BLUE).unwrap();
+        ms.resolve_to(&resolved).unwrap();
+        assert!(pixels(&device, &resolved).iter().all(|p| *p == [0, 0, 255, 255]), "{backend:?}: clear");
+
+        let mut list = device.create_command_list().unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(RED, 0.0, false)).unwrap();
+        list.resolve(&ms, &resolved).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let p = pixels(&device, &resolved);
+        assert_eq!((p[(8 * SIZE) as usize], p[(SIZE - 1) as usize]), ([255, 0, 0, 255], [0, 0, 255, 255]), "{backend:?}");
+        assert!(p.iter().any(|p| partial(p[0]) && partial(p[2])), "{backend:?}: no blended edge");
+
+        // A resolve replaces the destination, and can be recorded again after more draws.
+        let mut list = device.create_command_list().unwrap();
+        list.clear(&r, GREEN).unwrap();
+        list.resolve(&ms, &resolved).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert!(pixels(&device, &resolved).iter().all(|p| *p == [0, 255, 0, 255]), "{backend:?}: second resolve");
+        debug_common::clean(&device);
+    }
+}
+
+/// A multisampled depth target tests and writes depth per sample.
+#[test]
+fn multisampled_depth() {
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        if !device.sample_counts(D32).contains(&4) {
+            continue;
+        }
+        let (ms, depth, resolved) = (texture(&device, RGBA, 4), texture(&device, D32, 4), texture(&device, RGBA, 1));
+        let r = raster(&device, "ps", 4, Some(D32));
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc {
+            color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: true }],
+            depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), false)),
+        })
+        .unwrap();
+        // The near triangle, then a far full-screen one that must not cover it.
+        list.draw(&r, 3, 1, 0, 0, &push(RED, 0.2, false)).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(GREEN, 0.7, true)).unwrap();
+        list.end_render().unwrap();
+        list.resolve(&ms, &resolved).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let p = pixels(&device, &resolved);
+        assert_eq!((p[(8 * SIZE) as usize], p[(SIZE - 1) as usize]), ([255, 0, 0, 255], [0, 255, 0, 255]), "{backend:?}");
+        // Along the edge each sample is red or green: the two always add up.
+        let edge: Vec<_> = p.iter().filter(|p| partial(p[0])).collect();
+        assert!(edge.len() >= 4, "{backend:?}");
+        assert!(edge.iter().all(|p| (p[0] as i32 + p[1] as i32 - 255).abs() <= 2), "{backend:?}: {edge:?}");
+        debug_common::clean(&device);
+    }
+}
+
+/// A compute shader that copies the 4 samples of pixel (`x`, `y`) of `t0` into `u0`.
+fn read_samples(device: &Device, ms: &Texture, x: u32, y: u32) -> Vec<[f32; 4]> {
+    let source = format!(
+        r#"
+Texture2DMS<float4> ms : register(t0);
+RWStructuredBuffer<float4> samples : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{{
+    for (uint i = 0; i < 4; i++)
+        samples[i] = ms.Load(int2({x}, {y}), i);
+}}
+"#
+    );
+    let out = device.create_buffer(BufferDesc { size: 64, stride: 16, ..Default::default() }).unwrap();
+    let compute = device.create_compute(&shaders::hlsl(source, "main", "cs_6_0"), ComputeDesc { srv: &[ms], uav: &[&out], ..Default::default() }).unwrap();
+    compute.dispatch(1, 1, 1, &[]).unwrap();
+    let rb = device.create_buffer(BufferDesc { size: 64, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+    out.copy_to(&rb, &CopyRegion::default()).unwrap();
+    let bytes = rb.readback(64, 0).unwrap();
+    bytes.chunks_exact(16).map(|s| std::array::from_fn(|i| f32::from_le_bytes(s[i * 4..][..4].try_into().unwrap()))).collect()
+}
+
+/// `Texture2DMS` SRVs read single samples: at an edge pixel they are each in or out, and
+/// their average is what the resolve wrote.
+#[test]
+fn shaders_read_single_samples() {
+    for device in devices() {
+        let backend = device.backend();
+        let (ms, resolved) = (texture(&device, RGBA, 4), texture(&device, RGBA, 1));
+        draw_edge(&device, &raster(&device, "ps", 4, None), &ms);
+        ms.resolve_to(&resolved).unwrap();
+        let p = pixels(&device, &resolved);
+        let (i, edge) = p.iter().enumerate().find(|(_, p)| partial(p[0])).unwrap();
+        let samples = read_samples(&device, &ms, i as u32 % SIZE, i as u32 / SIZE);
+        assert!(samples.iter().all(|s| s[0] == 0.0 || s[0] == 1.0), "{backend:?}: {samples:?}");
+        let average = samples.iter().map(|s| s[0]).sum::<f32>() / 4.0;
+        assert!((average * 255.0 - edge[0] as f32).abs() <= 1.0, "{backend:?}: samples {samples:?}, resolved {}", edge[0]);
+        debug_common::clean(&device);
+    }
+}
+
+/// A pixel shader reading `SV_SampleIndex` runs once per sample.
+#[test]
+fn sample_index_shades_per_sample() {
+    for device in devices() {
+        let backend = device.backend();
+        let (ms, resolved) = (texture(&device, RGBA, 4), texture(&device, RGBA, 1));
+        let r = raster(&device, "ps_sample", 4, None);
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: true }], depth: None }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(WHITE, 0.0, true)).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let samples = read_samples(&device, &ms, 5, 9);
+        for (i, s) in samples.iter().enumerate() {
+            assert!((s[0] - (i + 1) as f32 / 8.0).abs() < 0.01, "{backend:?}: sample {i} is {s:?}");
+        }
+        ms.resolve_to(&resolved).unwrap();
+        // (1 + 2 + 3 + 4) / 8 / 4 of 255.
+        assert!(pixels(&device, &resolved).iter().all(|p| p[0].abs_diff(80) <= 1), "{backend:?}");
+        debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn mismatched_sample_counts_are_refused() {
+    for device in devices() {
+        let backend = device.backend();
+        let (ms, plain) = (texture(&device, RGBA, 4), texture(&device, RGBA, 1));
+        let (ms_depth, plain_depth) = (texture(&device, D32, 4), texture(&device, D32, 1));
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let create = |desc: RasterizerDesc<'_>| device.create_rasterizer(&vs, &ps, RasterizerDesc { push_size: 32, ..desc });
+
+        // Baked targets: the description and every target agree.
+        assert!(value(create(RasterizerDesc { rtv: &[&ms], samples: 1, ..Default::default() })), "{backend:?}: samples 1 on a x4 target");
+        assert!(value(create(RasterizerDesc { rtv: &[&plain], samples: 4, ..Default::default() })), "{backend:?}: samples 4 on a x1 target");
+        assert!(value(create(RasterizerDesc { rtv: &[&ms, &plain], ..Default::default() })), "{backend:?}: two counts");
+        assert!(value(create(RasterizerDesc { rtv: &[&ms], dsv: Some(&plain_depth), ..Default::default() })), "{backend:?}: x4 colour, x1 depth");
+        assert!(value(create(RasterizerDesc { rtv: &[&plain], dsv: Some(&ms_depth), ..Default::default() })), "{backend:?}: x1 colour, x4 depth");
+        assert!(create(RasterizerDesc { rtv: &[&ms], samples: 4, ..Default::default() }).is_ok(), "{backend:?}");
+        assert!(value(create(RasterizerDesc { rtv_formats: &[RGBA], samples: 3, ..Default::default() })), "{backend:?}: samples 3");
+
+        // A pass: every target has one count, and so do the pipelines drawn in it.
+        let color = |view| ColorTarget { view, load: Load::Load, store: true };
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&ms), color(&plain)], depth: None })), "{backend:?}: two counts in a pass");
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&ms)], depth: Some(DepthTarget::new(&plain_depth, Load::Load, true)) })), "{backend:?}: x1 depth in a x4 pass");
+        let (one, four) = (raster(&device, "ps", 1, None), raster(&device, "ps", 4, None));
+        list.begin_render(&RenderPassDesc { color: &[color(&ms)], depth: None }).unwrap();
+        let refusal = message(list.draw(&one, 3, 1, 0, 0, &push(WHITE, 0.0, false)));
+        assert!(refusal.contains("1 sample") && refusal.contains("4"), "{backend:?}: {refusal}");
+        list.draw(&four, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+        list.end_render().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[color(&plain)], depth: None }).unwrap();
+        assert!(value(list.draw(&four, 3, 1, 0, 0, &push(WHITE, 0.0, false))), "{backend:?}: a x4 pipeline in a x1 pass");
+        list.draw(&one, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn unsupported_sample_counts_are_refused() {
+    for device in devices() {
+        let backend = device.backend();
+        let d2 = |samples| TextureDesc::d2(SIZE, SIZE, RGBA).with_samples(samples);
+        for n in [0, 3, 5, 16, 32] {
+            assert!(value(device.create_texture(d2(n))), "{backend:?}: {n} samples");
+        }
+        // The counts the device lacks for a format are `Unsupported`, with the ones it has.
+        let counts = device.sample_counts(RGBA);
+        for n in SAMPLE_COUNTS.into_iter().filter(|n| !counts.contains(n)) {
+            let refusal = device.create_texture(d2(n));
+            assert!(matches!(refusal, Err(Error::Unsupported(_))), "{backend:?}: {n} samples");
+            assert!(message(refusal).contains("sample_counts"), "{backend:?}");
+            assert!(unsupported(device.create_rasterizer(
+                &shaders::hlsl(SHADER, "vs", "vs_6_0"),
+                &shaders::hlsl(SHADER, "ps", "ps_6_0"),
+                RasterizerDesc { rtv_formats: &[RGBA], samples: n, push_size: 32, ..Default::default() }
+            )));
+        }
+        // Multisampled textures are plain 2D targets.
+        assert!(value(device.create_texture(d2(4).with_mips(2))), "{backend:?}: mips");
+        assert!(value(device.create_texture(d2(4).with_slices(2))), "{backend:?}: slices");
+        assert!(value(device.create_texture(TextureDesc::d3(SIZE, SIZE, 2, RGBA).with_samples(4))), "{backend:?}: 3D");
+        assert!(unsupported(device.create_texture(d2(4).with_mutable_format(true))), "{backend:?}: mutable_format");
+        if device.format_caps(Format::BC1_UNORM).sampled {
+            assert!(unsupported(device.create_texture(TextureDesc::d2(SIZE, SIZE, Format::BC1_UNORM).with_samples(4))), "{backend:?}: BC1");
+        }
+        if device.capabilities().heaps {
+            let heap = device.create_heap(HeapType::Default, 16 << 20).unwrap();
+            assert!(unsupported(device.create_texture_placed(d2(4), Some((&heap, 0)))), "{backend:?}: placed");
+        }
+        debug_common::clean(&device);
+    }
+}
+
+#[test]
+fn multisampled_textures_refuse_what_they_cannot_do() {
+    for device in devices() {
+        let backend = device.backend();
+        let (ms, plain, other) = (texture(&device, RGBA, 4), texture(&device, RGBA, 1), texture(&device, RGBA, 4));
+        let buffer = device.create_buffer(BufferDesc { size: plain.size(), ..Default::default() }).unwrap();
+        let region = CopyRegion::default();
+
+        // Copies in every direction, with a message that says what to do instead.
+        for (what, refusal) in [("readback", ms.copy_to(&buffer, &region)), ("copy", ms.copy_to(&plain, &region)), ("copy x4 to x4", ms.copy_to(&other, &region))] {
+            let m = message(refusal);
+            assert!(m.contains("resolve it first"), "{backend:?}: {what}: {m}");
+        }
+        assert!(value(buffer.copy_to(&ms, &region)), "{backend:?}: upload");
+        assert!(value(plain.copy_to(&ms, &region)), "{backend:?}: copy into");
+        let mut list = device.create_command_list().unwrap();
+        assert!(value(list.copy(&ms, &buffer, &region)), "{backend:?}: list copy");
+
+        // No views, so no mips either; no UAVs.
+        assert!(message(ms.view(&ViewDesc::new())).contains("no views"), "{backend:?}");
+        assert!(value(ms.mip_view(0)), "{backend:?}: mip view");
+        let cs = shaders::hlsl("RWTexture2D<float4> t : register(u0); [numthreads(1, 1, 1)] void main() { t[uint2(0, 0)] = 1; }", "main", "cs_6_0");
+        assert!(message(device.create_compute(&cs, ComputeDesc { uav: &[&ms], ..Default::default() })).contains("UAV"), "{backend:?}");
+        assert!(unsupported(ms.export_native()), "{backend:?}: export_native");
+
+        // Resolves: a multisampled colour source, an ordinary destination of the same format and size.
+        assert!(value(plain.resolve_to(&other)), "{backend:?}: x1 source");
+        assert!(value(ms.resolve_to(&other)), "{backend:?}: x4 destination");
+        assert!(value(ms.resolve_to(&buffer)), "{backend:?}: buffer destination");
+        assert!(value(ms.resolve_to(&device.create_texture(TextureDesc::d2(8, 8, RGBA)).unwrap())), "{backend:?}: another size");
+        assert!(value(ms.resolve_to(&texture(&device, Format::B8G8R8A8_UNORM, 1))), "{backend:?}: another format");
+        assert!(value(ms.resolve_to(&device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_mips(2)).unwrap())), "{backend:?}: destination mips");
+        if device.sample_counts(D32).contains(&4) {
+            assert!(unsupported(texture(&device, D32, 4).resolve_to(&texture(&device, D32, 1))), "{backend:?}: depth resolve");
+        }
+        if device.sample_counts(Format::R8G8B8A8_UINT).contains(&4) {
+            assert!(unsupported(texture(&device, Format::R8G8B8A8_UINT, 4).resolve_to(&texture(&device, Format::R8G8B8A8_UINT, 1))), "{backend:?}: integer resolve");
+        }
+        // Main lists only, and not inside a pass.
+        if let Ok(mut compute) = device.create_command_list_for(QueueKind::Compute) {
+            assert!(value(compute.resolve(&ms, &plain)), "{backend:?}: resolve on a compute list");
+        }
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::Load, store: true }], depth: None }).unwrap();
+        assert!(value(list.resolve(&ms, &plain)), "{backend:?}: resolve in a pass");
+        list.end_render().unwrap();
+        list.resolve(&ms, &plain).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        debug_common::clean(&device);
+    }
+}

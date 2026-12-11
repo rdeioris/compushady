@@ -350,6 +350,10 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
         BindingClass::Srv | BindingClass::Uav if parent.format.planes().len() > 1 && view.is_none_or(|v| v.plane == Plane::All) => {
             Err(Error::Value(format!("a {name} texture binds one plane at a time: bind view(ViewDesc::new().with_plane(..))")))
         }
+        BindingClass::Uav if parent.samples > 1 => Err(Error::Value(format!(
+            "a multisampled texture ({} samples) cannot be bound as a UAV: draw into it, read it as an SRV (Texture2DMS) or resolve it first (resolve_to)",
+            parent.samples
+        ))),
         BindingClass::Uav => {
             if let Some(v) = view {
                 if v.mips.len() != 1 {

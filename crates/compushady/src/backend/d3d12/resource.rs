@@ -150,6 +150,25 @@ pub(crate) fn format_caps(logical: &Logical, format: Format) -> FormatCaps {
     }
 }
 
+/// `DeviceImpl::sample_counts`: the counts among 2, 4 and 8 with a quality level for `format`
+/// (the DSV format of a depth format).
+pub(crate) fn sample_counts(logical: &Logical, format: Format) -> u32 {
+    let Some(dxgi) = super::dsv_format(format).or_else(|| dxgi_format(format)) else { return 0 };
+    [2u32, 4, 8]
+        .into_iter()
+        .filter(|n| {
+            let mut data = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS { Format: dxgi, SampleCount: *n, ..Default::default() };
+            let ok = unsafe { logical.device.CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &mut data as *mut _ as *mut _, std::mem::size_of_val(&data) as u32) };
+            ok.is_ok() && data.NumQualityLevels > 0
+        })
+        .fold(0, |mask, n| mask | n)
+}
+
+/// `DeviceImpl::can_resolve`: `ResolveSubresource` takes the format.
+pub(crate) fn can_resolve(logical: &Logical, format: Format) -> bool {
+    dxgi_format(format).is_some_and(|f| format_support1(logical, f) & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE.0 != 0)
+}
+
 /// The caps of a single-plane format (the plane views of NV12).
 fn single_caps(logical: &Logical, format: Format) -> FormatCaps {
     format_caps(logical, format)
@@ -460,10 +479,16 @@ impl D3d12Resource {
         // D3D12 forbids simultaneous access on depth-stencil and planar resources (and sparse
         // textures keep explicit states): their state persists across lists. Block-compressed
         // textures keep simultaneous access, so bindless heaps can hold them.
-        let explicit_states = desc.sparse || depth || desc.format.is_planar();
+        // Multisampled textures are targets only: no UAVs and no simultaneous access (D3D12
+        // refuses both), so they keep explicit states too.
+        let multisampled = desc.samples > 1;
+        let explicit_states = desc.sparse || depth || desc.format.is_planar() || multisampled;
         let mut flags = if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_NONE };
-        if caps.iter().any(|c| c.storage) {
+        if caps.iter().any(|c| c.storage) && !multisampled {
             flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
+        if multisampled && !depth {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         }
         if !explicit_states {
             // Lets COMMON textures be implicitly promoted to UNORDERED_ACCESS (and back).
@@ -480,11 +505,12 @@ impl D3d12Resource {
             DepthOrArraySize: depth_or_array as u16,
             MipLevels: desc.mips.max(1) as u16,
             Format: resource_format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: desc.samples.max(1), Quality: 0 },
             Layout: if desc.sparse { D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
             Flags: flags,
         };
-        let (footprint, row_pitch, size) = texture_layout(&logical, desc, &rdesc);
+        // The layout (size, row pitch) is that of one sample: what a resolved copy of it takes.
+        let (footprint, row_pitch, size) = texture_layout(&logical, desc, &D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..rdesc });
         let alloc = unsafe { logical.device.GetResourceAllocationInfo(0, &[rdesc]) };
         if alloc.SizeInBytes == u64::MAX {
             return Err(err("invalid texture description (format/size not supported)".into()));
@@ -600,6 +626,11 @@ impl D3d12Resource {
         let (mip, levels, first, size, plane) = (v.mips.start, v.mips.len() as u32, v.slices.start, v.slices.len() as u32, v.plane_index);
         let mapping = if v.plane == Plane::Stencil { STENCIL_TO_R } else { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING };
         let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: self.format, Shader4ComponentMapping: mapping, ..Default::default() };
+        if t.samples > 1 {
+            // `Texture2DMS`: one mip, one slice, nothing to choose.
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            return Some(desc);
+        }
         match (t.dimension, Self::shader_array(&t, &v)) {
             (TextureDimension::D1, false) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
@@ -667,6 +698,10 @@ impl D3d12Resource {
         let (t, v) = self.resolved()?;
         let (mip, first, size) = Self::target_range(&v, one_slice);
         let mut desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ..Default::default() };
+        if t.samples > 1 {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+            return Some(desc);
+        }
         match (t.dimension, t.slices > 1) {
             (TextureDimension::D1, false) => {
                 desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
@@ -698,6 +733,10 @@ impl D3d12Resource {
         let (t, v) = self.resolved()?;
         let (mip, first, size) = Self::target_range(&v, one_slice);
         let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: dsv_format(t.format)?, Flags: D3D12_DSV_FLAG_NONE, ..Default::default() };
+        if t.samples > 1 {
+            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+            return Some(desc);
+        }
         match (t.dimension, t.slices > 1) {
             (TextureDimension::D1, false) => {
                 desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;

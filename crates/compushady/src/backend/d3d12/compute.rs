@@ -910,7 +910,7 @@ impl D3d12Compute {
             DepthBiasClamp: bias.clamp,
             SlopeScaledDepthBias: bias.slope,
             DepthClipEnable: true.into(),
-            MultisampleEnable: false.into(),
+            MultisampleEnable: (state.samples > 1).into(),
             AntialiasedLineEnable: false.into(),
             ForcedSampleCount: 0,
             ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
@@ -934,6 +934,7 @@ impl D3d12Compute {
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         formats[..rtv_formats.len()].copy_from_slice(&rtv_formats);
         let target_count = rtv_formats.len() as u32;
+        let samples = state.samples.max(1);
         // What the pipeline library names a graphics pipeline by, besides its shaders and root
         // signature: everything the state structs above were made from.
         let state_name = format!("{state:?} {:?} {} {}", rtv_formats.iter().map(|f| f.0).collect::<Vec<_>>(), dsv_format.0, topology_type.0);
@@ -960,7 +961,7 @@ impl D3d12Compute {
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: target_count });
                     stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv_format);
-                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &DXGI_SAMPLE_DESC { Count: samples, Quality: 0 });
                     let words = stream.words();
                     let stream_desc =
                         D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: words.as_ptr() as *mut _ };
@@ -986,7 +987,7 @@ impl D3d12Compute {
                 NumRenderTargets: target_count,
                 RTVFormats: formats,
                 DSVFormat: dsv_format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
                 ..Default::default()
             };
             let pipeline = library_logical.pipeline_state(

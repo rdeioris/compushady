@@ -317,6 +317,20 @@ impl CommandListImpl for WgpuCommandList {
             }
             Op::Clear { pipeline, color, depth } => rasterizer(pipeline.as_ref() as &dyn Any)?.record_clear(self.encoder()?, color, depth),
             Op::Copy { src, dst, copy } => as_wgpu(src)?.record_copy(self.encoder()?, as_wgpu(dst)?, copy)?,
+            // WebGPU resolves at the end of a render pass: one that loads and stores the
+            // multisampled texture, draws nothing, and has `dst` as its resolve target.
+            Op::Resolve { src, dst } => {
+                let (Kind::Texture { single: from, .. }, Kind::Texture { single: to, .. }) = (&as_wgpu(src)?.kind, &as_wgpu(dst)?.kind) else {
+                    return Err(Error::Value("resolve takes textures".into()));
+                };
+                let attachment = wgpu::RenderPassColorAttachment {
+                    view: from,
+                    depth_slice: None,
+                    resolve_target: Some(to),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                };
+                drop(self.encoder()?.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(attachment)], ..Default::default() }));
+            }
             Op::DispatchMesh { .. } | Op::DispatchMeshIndirect { .. } => return Err(Error::Unsupported("mesh shaders on wgpu".into())),
             Op::DispatchRays { .. } | Op::DispatchRaysIndirect { .. } | Op::BuildTlas { .. } | Op::BuildTlasFrom { .. } | Op::WriteTlasTransforms { .. } | Op::BuildBlas { .. } | Op::BuildMicromap { .. } => {
                 return Err(Error::Unsupported("ray tracing on wgpu".into()));

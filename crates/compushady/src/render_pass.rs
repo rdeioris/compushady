@@ -26,7 +26,8 @@ pub enum Load<T> {
 /// A colour target of a render pass (`SV_Target0..` in order).
 #[derive(Clone, Copy)]
 pub struct ColorTarget<'a> {
-    /// A 2D texture, or a view of one mip and one slice of one.
+    /// A 2D texture, or a view of one mip and one slice of one. Every target of a pass has the
+    /// same sample count ([`TextureDesc::samples`](crate::TextureDesc::samples)).
     pub view: &'a Texture,
     pub load: Load<[f32; 4]>,
     /// Keep what the pass drew (otherwise the contents are undefined after it).
@@ -186,6 +187,8 @@ pub(crate) struct OpenPass {
     /// Colour formats in order, and the depth format.
     pub formats: (Vec<Format>, Option<Format>),
     pub size: (u32, u32),
+    /// Samples per pixel of the targets.
+    pub samples: u32,
     /// The index buffer bound by `set_index_buffer`: (format, offset, buffer size).
     pub index: Option<(IndexFormat, u64, u64)>,
     /// A draw reaches resources the tracker cannot see (a heap or bindless slots) without a
@@ -206,7 +209,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, depth, formats, size, index: None, untracked: false, declared: false, commands: Vec::new(), uses: target_uses }
+        Self { color, depth, formats, size, samples: 1, index: None, untracked: false, declared: false, commands: Vec::new(), uses: target_uses }
     }
 
     /// Merge one command's uses into the pass. A use that would need a barrier against an

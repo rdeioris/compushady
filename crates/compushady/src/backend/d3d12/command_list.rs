@@ -1223,6 +1223,25 @@ impl CommandListImpl for D3d12CommandList {
                     _ => unsafe { src.record_copy(&list, dst, *copy) },
                 }
             }
+            Op::Resolve { src, dst } => {
+                let (src, dst) = (resource(src)?, resource(dst)?);
+                let list = self.list()?;
+                let format = super::dxgi_format(src.texture_format().ok_or_else(|| Error::Value("resolve takes textures".into()))?).ok_or_else(|| Error::Value("invalid pixel format".into()))?;
+                // The tracker has the source in COPY_SOURCE and the destination in COPY_DEST (a
+                // main list names both explicitly on textures): to the resolve states and back.
+                let to = [
+                    transition(&src.resource, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
+                    transition(&dst.resource, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST),
+                ];
+                let back = [
+                    transition(&src.resource, 0, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&dst.resource, 0, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ];
+                self.emit(&list, &to);
+                unsafe { list.ResolveSubresource(&dst.resource, 0, &src.resource, 0, format) };
+                self.emit(&list, &back);
+                self.explicit.insert(key(dst));
+            }
             Op::BuildTlas { tlas, instances, mode } => {
                 // Set everything again after a build (it may leave the list's state undefined).
                 self.bound = Bound::default();

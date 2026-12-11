@@ -277,6 +277,7 @@ impl MetalRasterizer {
                     }
                 }
                 unsafe { pd.setInputPrimitiveTopology(topology(state.topology).1) };
+                pd.setRasterSampleCount(state.samples.max(1) as usize);
                 let pipeline = gpu
                     .device
                     .newRenderPipelineStateWithDescriptor_error(&pd)
@@ -298,6 +299,7 @@ impl MetalRasterizer {
                     pd.setMeshFunction(Some(&mf));
                     pd.setFragmentFunction(Some(&ff));
                 }
+                unsafe { pd.setRasterSampleCount(state.samples.max(1) as usize) };
                 // Mesh pipelines are TriangleList (the core checks it): no topology class.
                 if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
                     pd.setDepthAttachmentPixelFormat(d);

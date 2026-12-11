@@ -3,8 +3,12 @@ vertex, rendered offscreen and saved as ``rasterizer_triangles.ppm``.
 
 The vertex shader reads the vertices from a structured buffer (SRV) by ``SV_VertexID``: the
 Rasterizer has no vertex input layout.
+
+``python rasterizer_triangles.py 4`` draws with 4 samples per pixel (MSAA) and resolves the
+result: compare the edges of the two images.
 """
 import struct
+import sys
 
 import compushady
 from compushady import HEAP_READBACK, HEAP_UPLOAD, Buffer, Rasterizer, Texture2D
@@ -51,8 +55,12 @@ staging.upload(data)
 vertices = Buffer(len(data), stride=24)
 staging.copy_to(vertices)
 
-target = Texture2D(512, 512, R8G8B8A8_UNORM)
-depth = Texture2D(512, 512, D32_FLOAT)
+# Multisampled targets are drawn into, then resolved into an ordinary texture to read back.
+samples = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+if samples not in compushady.get_sample_counts(R8G8B8A8_UNORM) or samples not in compushady.get_sample_counts(D32_FLOAT):
+    sys.exit("this device draws with {0} samples per pixel".format(compushady.get_sample_counts(R8G8B8A8_UNORM)))
+target = Texture2D(512, 512, R8G8B8A8_UNORM, samples=samples)
+depth = Texture2D(512, 512, D32_FLOAT, samples=samples)
 
 rasterizer = Rasterizer(
     vs=hlsl.compile(SHADER, "vs", "vs_6_0"),
@@ -63,6 +71,11 @@ rasterizer = Rasterizer(
 )
 rasterizer.clear((0.1, 0.1, 0.1, 1))
 rasterizer.draw(6)
+
+if samples > 1:
+    resolved = Texture2D(512, 512, R8G8B8A8_UNORM)
+    target.resolve_to(resolved)
+    target = resolved
 
 readback = Buffer(target.size, HEAP_READBACK)
 target.copy_to(readback)

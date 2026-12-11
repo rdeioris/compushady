@@ -178,6 +178,16 @@ pub trait DeviceImpl: Send + Sync {
     fn shader_binary_type(&self) -> ShaderBinaryType;
     /// What the device can do with `format` (spec §5).
     fn format_caps(&self, format: Format) -> FormatCaps;
+    /// The sample counts above 1 a 2D target of `format` can have, as a mask of the counts
+    /// themselves (2 | 4 | 8). Asked only for formats that are render or depth targets.
+    fn sample_counts(&self, _format: Format) -> u32 {
+        0
+    }
+    /// A multisampled texture of `format` (a colour format, not an integer one) resolves into
+    /// an ordinary one (`Op::Resolve`).
+    fn can_resolve(&self, _format: Format) -> bool {
+        false
+    }
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
     /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
     /// texture; Metal: a depth or stencil plane between textures). `into_texture`: the plane is
@@ -505,6 +515,10 @@ pub enum Op<'a> {
     },
     Clear { pipeline: &'a Arc<dyn RasterizerImpl>, color: [f32; 4], depth: f32 },
     Copy { src: &'a dyn ResourceImpl, dst: &'a dyn ResourceImpl, copy: &'a ResolvedCopy },
+    /// Resolve multisampled colour texture `src` into `dst`: same format and size, one sample,
+    /// one mip, one slice, a format `DeviceImpl::can_resolve` accepts (validated by the core).
+    /// Main lists only. The tracker has `src` as a copy source and `dst` as a copy destination.
+    Resolve { src: &'a dyn ResourceImpl, dst: &'a dyn ResourceImpl },
     /// `mode` Update refits in place: the structure is the source and the destination.
     BuildTlas { tlas: &'a dyn ResourceImpl, instances: &'a [TlasInstanceImpl<'a>], mode: crate::BuildMode },
     /// A build of all of `instances`' room (the unused entries are inactive) from its native
@@ -582,6 +596,8 @@ pub struct RenderPassImpl<'a> {
     pub depth: Option<DepthTargetImpl<'a>>,
     pub width: u32,
     pub height: u32,
+    /// Samples per pixel of every target (1: no multisampling).
+    pub samples: u32,
     /// A draw of the pass reaches resources the tracker cannot see (a heap or bindless slots):
     /// the core put a full barrier before the pass and treats everything as unknown after it.
     /// Backends that split their work around such operations split around the whole pass
@@ -946,6 +962,10 @@ impl ResourceInfo {
     }
     pub fn slices(&self) -> u32 {
         self.texture.map_or(1, |t| t.slices)
+    }
+    /// Samples per pixel (1 for buffers and ordinary textures).
+    pub fn samples(&self) -> u32 {
+        self.texture.map_or(1, |t| t.samples.max(1))
     }
     /// Mip levels (1 for buffers).
     pub fn mips(&self) -> u32 {

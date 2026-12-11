@@ -23,6 +23,8 @@ pub(crate) struct PassTargets {
     pub stencil: Option<vk::AttachmentLoadOp>,
     pub width: u32,
     pub height: u32,
+    /// Samples per pixel of every target.
+    pub samples: u32,
 }
 
 /// Open a pass on `t` and reset the dynamic state.
@@ -59,6 +61,8 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
 pub(crate) struct RenderPassKey {
     pub color: Vec<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
     pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    /// Samples per pixel of every attachment.
+    pub samples: u32,
 }
 
 /// A framebuffer: its render pass, the views it attaches (colour targets, then depth) and size.
@@ -82,7 +86,7 @@ impl Logical {
         let attachment = |format, load, store, stencil_load, stencil_store| {
             vk::AttachmentDescription::default()
                 .format(format)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(vk::SampleCountFlags::from_raw(key.samples.max(1)))
                 .load_op(load)
                 .store_op(store)
                 .stencil_load_op(stencil_load)
@@ -113,13 +117,13 @@ impl Logical {
     /// For pipeline creation: a render pass of these formats that loads and stores (render
     /// passes that differ only in load and store ops are compatible, so the pipeline draws in
     /// every pass on these formats).
-    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>) -> Result<vk::RenderPass> {
+    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>, samples: u32) -> Result<vk::RenderPass> {
         let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
         let depth = depth.map(|f| {
             let (sl, ss) = if has_stencil(f) { (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE) } else { (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE) };
             (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss)
         });
-        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth })
+        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples })
     }
 
     /// The framebuffer of `key` (cached), one layer.
@@ -157,6 +161,7 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
             Some(sl) => (f, l, s, sl, vk::AttachmentStoreOp::STORE),
             None => (f, l, s, vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE),
         }),
+        samples: t.samples,
     };
     let render_pass = logical.render_pass_for(&key)?;
     let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).collect();

@@ -940,6 +940,40 @@ impl MetalCommandList {
                 let Encoder::Blit(e) = &open.encoder else { unreachable!() };
                 s.record_copy(e, dst, copy)
             }
+            // A render pass with no draw: it loads the samples, keeps them and resolves them into
+            // `dst` when it ends.
+            Op::Resolve { src, dst } => {
+                let s = resource(src)?.texture.clone().ok_or_else(|| Error::Value("resolve reads a texture".into()))?;
+                let d = resource(dst)?.texture.clone().ok_or_else(|| Error::Value("resolve writes a texture".into()))?;
+                let touches = is_untracked(src) || is_untracked(dst) || self.samples.seen;
+                let rpd = MTLRenderPassDescriptor::new();
+                let a = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+                a.setTexture(Some(&s));
+                a.setResolveTexture(Some(&d));
+                a.setLoadAction(MTLLoadAction::Load);
+                a.setStoreAction(MTLStoreAction::StoreAndMultisampleResolve);
+                if self.open.is_some() && self.hazard {
+                    self.barriers_emitted += 1;
+                }
+                self.close();
+                let planned = self.samples.plan(&self.gpu);
+                if let Some(p) = &planned {
+                    sample_render(&rpd, &p.attachment);
+                }
+                let enc = self.cb.renderCommandEncoderWithDescriptor(&rpd).ok_or_else(|| Error::Backend("unable to create a Metal render encoder".into()))?;
+                self.note_encoder();
+                if let Some(p) = &planned {
+                    self.samples.opened(p);
+                }
+                if touches {
+                    enc.waitForFence_beforeStages(&self.gpu.queues[self.queue].fence, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+                    enc.updateFence_afterStages(&self.gpu.queues[self.queue].fence, MTLRenderStages::Fragment);
+                }
+                enc.setLabel(self.encoder_label().as_deref());
+                enc.endEncoding();
+                self.last_end = planned.and_then(|p| p.end);
+                Ok(())
+            }
             Op::BuildTlas { tlas, instances, mode } => {
                 let a = accel(tlas)?;
                 let (chunk, offset) = self.scratch_region(a.scratch_size(mode))?;

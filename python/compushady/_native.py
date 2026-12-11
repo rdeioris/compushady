@@ -327,7 +327,7 @@ class _RasterizerDesc(ctypes.Structure):
 
 
 class _RasterizerDesc2(ctypes.Structure):
-    _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32)]
+    _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32), ("samples", ctypes.c_uint32)]
 
 
 class _ComputeDesc(ctypes.Structure):
@@ -613,6 +613,12 @@ _sig("compushady_device_import_texture", [_vp, ctypes.POINTER(_SharedMemory), ct
 _sig("compushady_device_create_sampler2", [_vp, ctypes.POINTER(_SamplerDesc), _out])
 _sig("compushady_texture_view", [_vp, ctypes.POINTER(_ViewDesc), _out])
 _sig("compushady_device_format_caps", [_vp, _u32, ctypes.POINTER(_FormatCaps)])
+_sig("compushady_device_create_texture_multisampled", [_vp, _u32, _u32, _u32, _u32, _out])
+_sig("compushady_device_sample_counts", [_vp, _u32, ctypes.POINTER(_u32)])
+_sig("compushady_resource_samples", [_vp, ctypes.POINTER(_u32)])
+_sig("compushady_resource_resolve_to", [_vp, _vp])
+_sig("compushady_resource_resolve_to_submit", [_vp, _vp, _out])
+_sig("compushady_command_list_resolve", [_vp, _vp, _vp])
 _sig("compushady_texture_plane_layout", [_vp, _u32, _u32, ctypes.POINTER(_SubresourceLayout)])
 _sig(
     "compushady_resource_bind_tiles",
@@ -1344,7 +1350,11 @@ class Device(_Handle):
     def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False):
         return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared)
 
-    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False):
+    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False, samples=1):
+        if samples != 1:
+            if heap is not None or slices != 1 or sparse or mips != 1 or mutable_format or shared:
+                raise ValueError("a multisampled texture has one mip and one slice, and is not sparse, shared, of a mutable format or in a heap")
+            return Resource(_create(_lib.compushady_device_create_texture_multisampled, self, width, height, format, samples))
         return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared)
 
     def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1, mutable_format=False, shared=False):
@@ -1384,6 +1394,11 @@ class Device(_Handle):
             border,
         )
         return Sampler(_create(_lib.compushady_device_create_sampler2, self, ctypes.byref(desc)))
+
+    def sample_counts(self, format):
+        mask = _u32()
+        _check(_lib.compushady_device_sample_counts(self, format, ctypes.byref(mask)))
+        return [n for n in (1, 2, 4, 8) if mask.value & n]
 
     def format_caps(self, format):
         caps = _FormatCaps()
@@ -1450,6 +1465,7 @@ class Device(_Handle):
         cull=0,
         topology=0,
         dynamic_cbv=(),
+        samples=0,
     ):
         """``blend``: one ((src, dst, op), (src, dst, op), write_mask) per colour target (colour,
         then alpha); ``depth``: (compare, write, bias constant, bias slope, bias clamp) or None
@@ -1501,13 +1517,14 @@ class Device(_Handle):
         desc2 = _sized(_RasterizerDesc2)
         desc2.desc = desc
         desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
+        desc2.samples = samples
         rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer3, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc2),))))
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         rasterizer._heap = heap
         return rasterizer
 
     def create_mesh_rasterizer(
-        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None, dynamic_cbv=()
+        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None, dynamic_cbv=(), samples=0
     ):
         """A mesh pipeline: ``amplification`` (may be None), ``ms`` and ``ps`` shader blobs."""
 
@@ -1550,6 +1567,7 @@ class Device(_Handle):
         desc.bindless = bindless
         desc.heap = heap._as_parameter_ if heap is not None else None
         desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
+        desc2.samples = samples
         handle = _create(_lib.compushady_device_create_mesh_rasterizer2, self, *(tuple(as_args + ms_args + ps_args) + (ctypes.byref(desc2),)))
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
@@ -1864,6 +1882,18 @@ class Resource(_Labelled):
         """What ``set_label`` stored, or None."""
         pointer = _lib.compushady_resource_label(self)
         return _take_string(pointer) if pointer else None
+
+    @property
+    def samples(self):
+        samples = _u32()
+        _check(_lib.compushady_resource_samples(self, ctypes.byref(samples)))
+        return samples.value
+
+    def resolve_to(self, destination):
+        _check(_lib.compushady_resource_resolve_to(self, destination))
+
+    def resolve_to_submit(self, destination):
+        return Fence(_create(_lib.compushady_resource_resolve_to_submit, self, destination))
 
     def export_native(self):
         """This resource as the 40 bytes of a NativeResource, for the adopt methods of another copy
@@ -2492,6 +2522,9 @@ class CommandList(_Handle):
 
     def clear(self, rasterizer, color=(0.0, 0.0, 0.0, 0.0)):
         _check(_lib.compushady_command_list_clear(self, rasterizer, (ctypes.c_float * 4)(*color)))
+
+    def resolve(self, source, destination):
+        _check(_lib.compushady_command_list_resolve(self, source, destination))
 
     def copy(
         self,

@@ -327,10 +327,23 @@ fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsag
         usage_of(features)
     };
     usage |= attachment_usage(desc, features);
+    if desc.samples > 1 {
+        // A target, an SRV and a resolve or clear: never storage.
+        usage &= !vk::ImageUsageFlags::STORAGE;
+    }
     if desc.sparse {
         flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED;
     }
     Ok((usage, flags))
+}
+
+/// `DeviceImpl::sample_counts`: the counts among 2, 4 and 8 an image of `format` created as
+/// `new_texture` creates a multisampled one can have.
+pub(crate) fn sample_counts(logical: &Logical, format: crate::Format) -> u32 {
+    let desc = TextureDesc::d2(1, 1, format).with_samples(2);
+    let (Some(vk), Ok((usage, flags))) = (vk_format(format), texture_usage(logical, &desc)) else { return 0 };
+    let props = unsafe { logical.instance.instance.get_physical_device_image_format_properties(logical.physical, vk, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags) };
+    props.map_or(0, |p| p.sample_counts.as_raw() & (2 | 4 | 8))
 }
 
 /// The views `new_texture` makes of `image` (also those of an adopted texture): the default
@@ -590,8 +603,10 @@ impl VulkanResource {
         let extent = vk::Extent3D { width: desc.width, height: desc.height, depth: desc.depth };
         let (usage, flags) = texture_usage(&logical, desc)?;
         // A format (or a usage of it) the device lacks is refused here, not by the validation layers.
+        let samples = vk::SampleCountFlags::from_raw(desc.samples.max(1));
         let supported = !usage.is_empty()
-            && unsafe { logical.instance.instance.get_physical_device_image_format_properties(logical.physical, format, image_type, vk::ImageTiling::OPTIMAL, usage, flags) }.is_ok();
+            && unsafe { logical.instance.instance.get_physical_device_image_format_properties(logical.physical, format, image_type, vk::ImageTiling::OPTIMAL, usage, flags) }
+                .is_ok_and(|p| p.sample_counts.contains(samples));
         if !supported {
             return Err(Error::Unsupported(format!("{} textures ({image_type:?}, {usage:?}) on this device", desc.format.name().unwrap_or("?"))));
         }
@@ -613,7 +628,7 @@ impl VulkanResource {
             .extent(extent)
             .mip_levels(desc.mips.max(1))
             .array_layers(desc.slices)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED)
@@ -812,6 +827,25 @@ impl VulkanResource {
             Kind::Image { image, format, .. } => Some((image, format)),
             Kind::Buffer { .. } => None,
         }
+    }
+
+    /// Record a validated resolve of this multisampled colour texture into `dst` (`Op::Resolve`):
+    /// both in GENERAL around it, as for copies.
+    pub(crate) fn record_resolve(&self, d: &ash::Device, cmd: vk::CommandBuffer, dst: &dyn ResourceImpl) -> Result<()> {
+        let dst = dst.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Resource object".into()))?;
+        let (Kind::Image { image: s, format: sf, extent, .. }, Kind::Image { image: t, format: tf, .. }) = (&self.kind, &dst.kind) else {
+            return Err(Error::Value("resolve takes textures".into()));
+        };
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let region = vk::ImageResolve::default().src_subresource(layers).dst_subresource(layers).extent(*extent);
+        unsafe {
+            transition(d, cmd, *s, *sf, 0, 0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            transition(d, cmd, *t, *tf, 0, 0, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            d.cmd_resolve_image(cmd, *s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, *t, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+            transition(d, cmd, *s, *sf, 0, 0, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
+            transition(d, cmd, *t, *tf, 0, 0, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        }
+        Ok(())
     }
 
     /// Record a validated copy to `dst`.

@@ -79,6 +79,14 @@ level and as `compushady.formats` (`getPixelSize(format)` included).
 - A render pass depth target takes `stencil: 'load' | 'dont-care' | 0..255` (default
   `'dont-care'`).
 
+## Multisampling
+
+`new Texture2D(w, h, format, { samples: 4 })` is a multisampled render or depth target (WebGPU
+has 4 samples per pixel only: `getSampleCounts(format)` is `[1, 4]`). A `Rasterizer` takes the
+count of its `rtv`/`dsv`, or `samples: 4` with `rtvFormats`; `multi.resolveTo(texture)`
+(`resolveToSubmit`, `resolveToAsync`, `CommandList.resolve`) averages the samples into an
+ordinary texture, which is the one to read back or present.
+
 ## Buffer views and dynamic constant buffers
 
 - `buffer.view({ offset, size, stride, format })` binds a range of a buffer (as CBV, SRV or UAV)

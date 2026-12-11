@@ -926,6 +926,20 @@ impl DeviceImpl for MetalDevice {
     fn format_caps(&self, format: Format) -> FormatCaps {
         self::format_caps(&self.gpu.device, format)
     }
+    /// Metal has one answer per device, not per format: every format that can be a target takes
+    /// the counts the device supports.
+    fn sample_counts(&self, format: Format) -> u32 {
+        let caps = self::format_caps(&self.gpu.device, format);
+        if !(caps.render || caps.depth) || format == Format::NV12 {
+            return 0;
+        }
+        [2u32, 4, 8].into_iter().filter(|&n| self.gpu.device.supportsTextureSampleCount(n as usize)).fold(0, |m, n| m | n)
+    }
+    /// Apple's tables: the colour formats the core lets through (no integers, no depth) resolve
+    /// on every family this backend runs on.
+    fn can_resolve(&self, format: Format) -> bool {
+        self::format_caps(&self.gpu.device, format).render
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
     }

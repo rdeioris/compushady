@@ -24,7 +24,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 * **Sparse (tiled) resources** for virtual texturing and megatextures (D3D12 and Vulkan).
 * **Compute pipelines** with direct and indirect dispatches and push constants.
 * **Graphics pipelines** (`Rasterizer`): vertex/pixel shaders, render targets, depth, wireframe,
-  and indirect draws with GPU-side draw counts.
+  multisampling (MSAA) and indirect draws with GPU-side draw counts.
 * **Mesh shaders**, with optional amplification shaders, and indirect mesh dispatches (D3D12,
   Vulkan, Metal 3).
 * **Ray tracing** (`RayTracer`, `BLAS`, `TLAS`): raygen, miss, closest hit, any hit,
@@ -66,6 +66,7 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Push constants | ✅ | ✅ | ✅ | ✅ (if the adapter has them; not in browsers) |
 | Rasterizer | ✅ | ✅ | ✅ | ✅ |
 | Indirect draws / dispatches | ✅ | ✅ | ✅ | ✅ |
+| Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
 | GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
@@ -1090,6 +1091,49 @@ start as the whole target. A draw that needs a barrier against an earlier draw o
 (a UAV written by one and read by the next) is an error: split the pass. The same API exists in
 Rust (`CommandList::begin_render`, see the [Rust](#rust) section), C
 (`compushady_command_list_begin_render`, ...) and JavaScript (`beginRender`).
+
+#### Multisampling (MSAA)
+
+A `Texture2D` created with `samples=2`, `4` or `8` is a multisampled render or depth target: the
+rasterizer keeps that many samples per pixel, so the edges of triangles are covered in steps
+instead of all or nothing. It cannot be uploaded to, read back, copied, given mips or
+presented: `resolve_to` averages its samples into an ordinary texture of the same format and
+size, and that one is copied or presented.
+
+```py
+from compushady import get_sample_counts
+
+assert 4 in get_sample_counts(R8G8B8A8_UNORM)   # [1, 2, 4, 8] on most desktop GPUs, [1, 4] on wgpu
+target = Texture2D(512, 512, R8G8B8A8_UNORM, samples=4)
+depth = Texture2D(512, 512, D32_FLOAT, samples=4)
+rasterizer = Rasterizer(vs, ps, rtv=[target], dsv=depth, srv=[vertices])
+rasterizer.clear((0.1, 0.1, 0.1, 1.0))
+rasterizer.draw(36)
+
+resolved = Texture2D(512, 512, R8G8B8A8_UNORM)
+target.resolve_to(resolved)          # also resolve_to_submit / resolve_to_async
+swapchain.present(resolved)
+```
+
+* A rasterizer takes the sample count of its `rtv`/`dsv` (they must agree). One made of formats
+  for render passes takes `samples=4`; a pass refuses a pipeline whose count is not the one of
+  its targets, and the targets of a pass share one count.
+* `CommandList.resolve(source, destination)` records a resolve, outside render passes.
+* Colour formats resolve. Depth and integer formats do not (`NotImplementedError`): bind the
+  texture as an SRV and read its samples in a shader, `Texture2DMS<float4> t;
+  t.Load(pixel, sample)`. That works for any multisampled texture, on every backend.
+* A pixel shader that takes `SV_SampleIndex` runs once per sample instead of once per pixel.
+* A multisampled texture has one mip and one slice, is never sparse, shared or placed in a
+  heap, and cannot be a UAV. Asking for a count that `get_sample_counts(format)` does not list
+  is a `NotImplementedError`; one that is not 1, 2, 4 or 8 a `ValueError`.
+
+The same API exists in Rust (`TextureDesc::with_samples`, `Device::sample_counts`,
+`RasterizerDesc::samples`, `Resource::resolve_to`, `CommandList::resolve`), C
+(`compushady_device_create_texture_multisampled`, `compushady_device_sample_counts`,
+`compushady_resource_resolve_to`, `compushady_command_list_resolve`, `samples` in
+`CompushadyRasterizerDesc2`) and JavaScript (`new Texture2D(w, h, format, { samples: 4 })`,
+`getSampleCounts`, `resolveTo`, `CommandList.resolve`; WebGPU multisamples at 4 only).
+`python examples/rasterizer_triangles.py 4` draws its triangles with 4 samples per pixel.
 
 See [examples/rasterizer.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer.py), [examples/rasterizer_gltf.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer_gltf.py) and [examples/rasterizer_indirect.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer_indirect.py).
 

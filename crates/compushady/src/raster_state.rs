@@ -95,6 +95,8 @@ pub(crate) struct RasterState {
     pub depth: DepthState,
     pub cull: CullMode,
     pub topology: Topology,
+    /// Samples per pixel of the targets the pipeline draws into (1: no multisampling).
+    pub samples: u32,
 }
 
 impl RasterState {
@@ -152,7 +154,7 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
     if let Some(b) = blend.iter().find(|b| b.write_mask.0 > ColorWrites::ALL.0) {
         return Err(Error::Value(format!("write mask {:#x}: only R, G, B and A (0x1, 0x2, 0x4, 0x8) exist", b.write_mask.0)));
     }
-    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology };
+    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1 };
     if state.uses_dual_source() {
         if state.rtv_formats.len() != 1 {
             return Err(Error::Value("dual-source blending (Src1 factors) needs exactly one colour target".into()));
@@ -165,6 +167,22 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
         return Err(Error::Value("mesh pipelines draw what the mesh shader outputs: topology must be TriangleList".into()));
     }
     Ok(state)
+}
+
+/// The sample count of a pipeline: `desc.samples` (0: unset) and the counts of its baked
+/// targets must agree; a pipeline with neither draws one sample per pixel.
+pub(crate) fn resolve_samples(desc_samples: u32, targets: &[u32]) -> Result<u32> {
+    if desc_samples != 0 && !crate::SAMPLE_COUNTS.contains(&desc_samples) {
+        return Err(Error::Value(format!("invalid number of samples {desc_samples} (1, 2, 4 or 8; 0 takes it from the targets)")));
+    }
+    let Some(first) = targets.first().copied() else { return Ok(desc_samples.max(1)) };
+    if targets.iter().any(|s| *s != first) {
+        return Err(Error::Value(format!("render and depth targets must have the same sample count ({targets:?} given)")));
+    }
+    if desc_samples != 0 && desc_samples != first {
+        return Err(Error::Value(format!("samples ({desc_samples}) does not match the sample count of the targets ({first})")));
+    }
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -204,6 +222,18 @@ mod tests {
         assert!(value_err(resolve(&d, (&[RGBA], None), true, false)));
         let d = RasterizerDesc { dsv_format: Some(D32), ..Default::default() };
         assert!(resolve(&d, (&[RGBA], Some(D32)), true, false).is_ok());
+    }
+
+    #[test]
+    fn samples_come_from_the_targets_or_the_description() {
+        assert_eq!(resolve_samples(0, &[]).unwrap(), 1);
+        assert_eq!(resolve_samples(4, &[]).unwrap(), 4);
+        assert_eq!(resolve_samples(0, &[4, 4]).unwrap(), 4);
+        assert_eq!(resolve_samples(4, &[4]).unwrap(), 4);
+        assert_eq!(resolve_samples(1, &[1]).unwrap(), 1);
+        for (desc, targets) in [(4, &[1][..]), (1, &[4]), (0, &[4, 1]), (3, &[]), (16, &[])] {
+            assert!(matches!(resolve_samples(desc, targets), Err(Error::Value(_))), "{desc} {targets:?}");
+        }
     }
 
     #[test]

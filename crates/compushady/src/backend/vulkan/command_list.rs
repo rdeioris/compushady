@@ -465,7 +465,7 @@ fn pass_targets(pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
         }
         None => (None, None),
     };
-    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height })
+    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples })
 }
 
 impl CommandListImpl for VulkanCommandList {
@@ -537,6 +537,7 @@ impl CommandListImpl for VulkanCommandList {
             }
             Op::Clear { pipeline: p, color, depth } => pipeline(p.as_ref() as &dyn Any)?.record_clear(d, cmd, color, depth)?,
             Op::Copy { src, dst, copy } => resource(src)?.record_copy(d, cmd, dst, copy)?,
+            Op::Resolve { src, dst } => resource(src)?.record_resolve(d, cmd, dst)?,
             Op::BuildTlas { tlas, instances, mode } => {
                 let a = acceleration_structure(tlas)?;
                 let scratch = self.scratch_region(a.scratch_size(mode))?;

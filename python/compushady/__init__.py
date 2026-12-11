@@ -225,6 +225,14 @@ SubresourceLayout = collections.namedtuple(
 )
 
 
+def get_sample_counts(format, device=None):
+    """The sample counts a ``Texture2D`` of ``format`` can have on ``device`` (default: the
+    current one): 1 and those of 2, 4 and 8 it can be drawn into with (``[1]`` when it cannot be
+    multisampled, empty for a format the device lacks)."""
+    device = device if device else get_current_device()
+    return device.sample_counts(format)
+
+
 def get_format_caps(format, device=None):
     """What ``format`` can do on ``device`` (default: the current one); every field False for
     unknown or unsupported formats."""
@@ -384,6 +392,20 @@ class Resource(_Labelled):
         side finish its writes before using the resource here. An exported texture rests in
         COMMON (Vulkan: GENERAL) between submissions."""
         return self.handle.export_shared()
+
+    def resolve_to(self, destination):
+        """Resolve this multisampled colour texture into ``destination``, an ordinary Texture2D
+        of the same format and size: each pixel becomes the average of its samples. Depth and
+        integer formats do not resolve (read their samples in a shader, ``Texture2DMS``)."""
+        self.handle.resolve_to(destination.handle)
+
+    def resolve_to_submit(self, destination):
+        """Queue ``resolve_to`` without waiting; returns a ``Fence``."""
+        return self.handle.resolve_to_submit(destination.handle)
+
+    async def resolve_to_async(self, destination):
+        """``resolve_to`` as an asyncio coroutine."""
+        await self.resolve_to_submit(destination)
 
     def copy_to_submit(self, destination, **kwargs):
         """Queue ``copy_to`` without waiting; returns a ``Fence``."""
@@ -814,10 +836,14 @@ class Texture2D(Resource):
         mips=1,
         mutable_format=False,
         shared=False,
+        samples=1,
     ):
         """``mips``: mip levels (0 for the whole chain down to 1x1). ``shared``: the texture's
         memory can be exported (``export_shared``): not sparse, in a heap, depth or planar, on
-        a device with ``has_shared_memory``."""
+        a device with ``has_shared_memory``. ``samples``: samples per pixel (2, 4 or 8, one of
+        ``get_sample_counts(format)``) of a multisampled render or depth target, which is drawn
+        into, read sample by sample (``Texture2DMS``) and resolved (``resolve_to``): it has one
+        mip and one slice and takes no upload, readback, copy or UAV."""
         self.device = device if device else get_current_device()
         self.heap = heap
         if mips == 0:
@@ -834,6 +860,7 @@ class Texture2D(Resource):
             mips,
             mutable_format,
             shared,
+            samples,
         )
 
     @classmethod
@@ -863,6 +890,11 @@ class Texture2D(Resource):
     @property
     def slices(self):
         return self.handle.slices
+
+    @property
+    def samples(self):
+        """Samples per pixel (1 unless the texture was created with ``samples``)."""
+        return self.handle.samples
 
     @property
     def row_pitch(self):
@@ -1475,7 +1507,11 @@ class Rasterizer(_NamedBind):
         cull=CULL_BACK,
         topology=TOPOLOGY_TRIANGLE_LIST,
         dynamic_cbv=None,
+        samples=0,
     ):
+        """``samples``: samples per pixel of the targets the pipeline draws into; 0 (default)
+        takes those of ``rtv``/``dsv``, or 1 for a pipeline of ``rtv_formats``/``dsv_format``. A
+        render pass refuses a pipeline whose count is not that of its targets."""
         if ms and vs:
             raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
         if amplification and not ms:
@@ -1516,6 +1552,7 @@ class Rasterizer(_NamedBind):
             bindless=max_bindless if bindless else 0,
             heap=heap.handle if heap is not None else None,
             dynamic_cbv=list(dynamic_cbv or []),
+            samples=samples,
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None):
@@ -2126,6 +2163,10 @@ class CommandList:
 
     def clear(self, rasterizer, color=(0.0, 0.0, 0.0, 0.0)):
         self.handle.clear(rasterizer.handle, color)
+
+    def resolve(self, source, destination):
+        """Record ``Resource.resolve_to``: outside render passes."""
+        self.handle.resolve(source.handle, destination.handle)
 
     def copy(
         self,

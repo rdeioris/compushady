@@ -349,17 +349,33 @@ pub struct TextureDesc {
     pub mutable_format: bool,
     /// As [`BufferDesc::shared`]. Not with depth or planar formats.
     pub shared: bool,
+    /// Samples per pixel: 1 (no multisampling), 2, 4 or 8, among
+    /// [`Device::sample_counts`](crate::Device::sample_counts) of the format. A multisampled
+    /// texture is a 2D render or depth target with one mip and one slice (not sparse, shared,
+    /// `mutable_format` or placed in a heap). It is drawn into by pipelines of the same sample
+    /// count, read sample by sample as a `Texture2DMS` SRV, and resolved into an ordinary
+    /// texture with [`Resource::resolve_to`](crate::Resource::resolve_to); it cannot be copied,
+    /// viewed, presented or bound as a UAV.
+    pub samples: u32,
 }
+
+/// The sample counts a texture can have ([`TextureDesc::samples`]).
+pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1 }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1 }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1 }
+    }
+    /// `samples` samples per pixel (see [`samples`](Self::samples)).
+    pub fn with_samples(mut self, samples: u32) -> Self {
+        self.samples = samples;
+        self
     }
     pub fn with_mutable_format(mut self, mutable_format: bool) -> Self {
         self.mutable_format = mutable_format;

@@ -1383,6 +1383,12 @@ impl DeviceImpl for D3d12Device {
     fn format_caps(&self, format: Format) -> FormatCaps {
         self.logical().map_or_else(|_| FormatCaps::default(), |logical| resource::format_caps(&logical, format))
     }
+    fn sample_counts(&self, format: Format) -> u32 {
+        self.logical().map_or(0, |logical| resource::sample_counts(&logical, format))
+    }
+    fn can_resolve(&self, format: Format) -> bool {
+        self.logical().is_ok_and(|logical| resource::can_resolve(&logical, format))
+    }
     fn buffer_copy_offset_alignment(&self) -> u64 {
         // CopyTextureRegion's placed footprints start at multiples of 512, unless the device has
         // unrestricted buffer-texture copies (OPTIONS13). Row pitches stay 256-aligned either way.
