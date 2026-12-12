@@ -67,6 +67,9 @@ pub struct Window {
     input: Input,
     /// The theme last asked for (winit doesn't report it back on Windows).
     theme: std::cell::Cell<Option<Theme>>,
+    /// A size `set_size` got at once (Wayland applies it without a resize event): reported as
+    /// RESIZED at the next frame's start.
+    granted: std::cell::Cell<Option<(u32, u32)>>,
 }
 
 /// The apps theme of the Windows settings (Personalization > Colors).
@@ -93,7 +96,7 @@ fn handle_err(e: HandleError) -> Error {
 impl Window {
     fn new(id: WindowId, window: winit::window::Window, device: Device, desc: WindowDesc) -> Result<Window> {
         let s = window.inner_size();
-        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default(), theme: std::cell::Cell::new(None) };
+        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default(), theme: std::cell::Cell::new(None), granted: std::cell::Cell::new(None) };
         w.rebuild_swapchain()?;
         Ok(w)
     }
@@ -121,7 +124,9 @@ impl Window {
     /// once the window system took it (it may give another size, or none, as tiling window
     /// managers and phones do).
     pub fn set_size(&self, width: u32, height: u32) {
-        let _ = self.window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+        if let Some(s) = self.window.request_inner_size(winit::dpi::PhysicalSize::new(width, height)) {
+            self.granted.set(Some((s.width, s.height)));
+        }
     }
     /// Physical pixels per logical pixel.
     pub fn scale_factor(&self) -> f64 {
@@ -304,6 +309,16 @@ impl State {
             }
         }
         self.delivered = 0;
+        let granted: Vec<(WindowId, (u32, u32))> = self.windows.iter().filter_map(|w| w.granted.take().map(|s| (w.id, s))).collect();
+        for (id, (width, height)) in granted {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.size = (width, height);
+                if let Some(sc) = &w.swapchain {
+                    sc.set_size(width, height);
+                }
+            }
+            self.emit(Event::new(EventKind::RESIZED, id).at(width as f32, height as f32));
+        }
     }
 
     /// False once exit() was called, or once windows were created and none is open.
