@@ -399,6 +399,9 @@ impl ApplicationHandler for State {
         match event {
             WindowEvent::Resized(s) => {
                 self.windows[i].size = (s.width, s.height);
+                if let Some(sc) = &self.windows[i].swapchain {
+                    sc.set_size(s.width, s.height);
+                }
                 self.emit(ev(EventKind::RESIZED).at(s.width as f32, s.height as f32));
             }
             WindowEvent::CloseRequested => {

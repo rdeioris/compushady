@@ -123,6 +123,9 @@ struct State {
     /// Images already transitioned out of UNDEFINED.
     initialized: Vec<bool>,
     extent: vk::Extent2D,
+    /// The size asked for (the description's, then `set_size`'s): the images' size where the
+    /// surface takes the swapchain's (Wayland), which reports no size of its own.
+    requested: vk::Extent2D,
     format: vk::Format,
     color_space: vk::ColorSpaceKHR,
     /// The textures `acquire` gave for the images, while someone holds them.
@@ -218,6 +221,7 @@ impl VulkanSwapchain {
                 images: Vec::new(),
                 initialized: Vec::new(),
                 extent: vk::Extent2D::default(),
+                requested: vk::Extent2D { width: desc.width.max(1), height: desc.height.max(1) },
                 format: wanted,
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
                 textures: Vec::new(),
@@ -276,7 +280,7 @@ impl VulkanSwapchain {
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
-            vk::Extent2D { width: self.desc.width.max(1), height: self.desc.height.max(1) }
+            state.requested
         };
         let mut count = self.desc.num_buffers.max(caps.min_image_count);
         if caps.max_image_count > 0 {
@@ -384,7 +388,10 @@ impl VulkanSwapchain {
     fn stale(&self, state: &State) -> bool {
         state.stale
             || unsafe { self.surface_loader.get_physical_device_surface_capabilities(self.physical, self.surface) }
-                .is_ok_and(|caps| caps.current_extent.width != u32::MAX && caps.current_extent != state.extent)
+                .is_ok_and(|caps| {
+                    let size = if caps.current_extent.width != u32::MAX { caps.current_extent } else { state.requested };
+                    size != state.extent
+                })
     }
 
     /// Submit to the main queue a batch that waits for `acquired` (binary) and signals the
@@ -538,6 +545,10 @@ impl SwapchainImpl for VulkanSwapchain {
         self.stale(&state)
     }
 
+    fn set_size(&self, width: u32, height: u32) {
+        self.state.lock().unwrap().requested = vk::Extent2D { width: width.max(1), height: height.max(1) };
+    }
+
     fn acquire(&self) -> Result<AcquiredImage> {
         let main = self.logical.main();
         let timeline = main.timeline.ok_or_else(|| Error::Unsupported("drawing into swapchain images without timeline semaphores (use Swapchain::present)".into()))?;
@@ -641,6 +652,9 @@ impl SwapchainImpl for VulkanSwapchain {
         };
         let mut state = self.state.lock().unwrap();
         let d = &self.logical.device;
+        if self.stale(&state) {
+            unsafe { self.recreate(&mut state)? };
+        }
         let index = loop {
             match unsafe { self.loader.acquire_next_image(state.swapchain, u64::MAX, self.acquired, vk::Fence::null()) } {
                 Ok((index, _suboptimal)) => break index,

@@ -1067,6 +1067,14 @@ impl Swapchain {
         self.inner.out_of_date()
     }
 
+    /// Tell the swapchain its window now has `width` x `height` pixels. Needed where the surface
+    /// has no size of its own and takes the swapchain's (Vulkan on Wayland): the images are rebuilt
+    /// at this size ([`Swapchain::out_of_date`] turns true). Elsewhere the images follow the
+    /// window by themselves and this does nothing. `utils::window` windows call it on resize.
+    pub fn set_size(&self, width: u32, height: u32) {
+        self.inner.set_size(width, height)
+    }
+
     /// Copy `texture` to the next image at `(x, y)` (clipped) and present it. With an HDR
     /// colour space the texture must have the swapchain's format: nothing is converted, since
     /// that would read SDR values as HDR ones.
