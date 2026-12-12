@@ -589,13 +589,15 @@ class CudaMemory(object):
     def copy_from(self, ptr, size, offset=0):
         """Copy ``size`` bytes from the device pointer ``ptr`` (same API and device) to the
         buffer at ``offset``, on the GPU (``cuMemcpyDtoD``, ``hipMemcpyDtoD``), after the
-        device's pending work."""
+        device's pending work. It returns once the copy is done: a device-to-device copy is
+        asynchronous to the host, and the buffer is read next by D3D12 or Vulkan."""
         self._range(size, offset)
         mapping = self._live()
         self._wait_idle()
         with _Current(mapping.driver, mapping.device_id) as driver:
             driver.synchronize()
             driver.copy(self.ptr + offset, ptr, size)
+            driver.synchronize()
 
     def view(self, dtype="uint8", shape=None, offset=0):
         """The memory as elements of ``dtype`` (a name such as "float32", or a numpy, cupy or
