@@ -1551,6 +1551,22 @@ itself is missing or broken. Code that matched `Error::Compiler(_)` for bad shad
 `CompileOptions::enable_16bit_types` needs `Capabilities::shader_16bit`; without it, creating the
 pipeline gives `Error::Unsupported`.
 
+`shaders::wgsl_with` takes a `WgslOptions`. Its one field, `loop_bounding`, is naga's loop guard:
+naga gives every loop a counter and an exit test, so a loop that never ends stops instead of
+hanging the GPU. The guard is on by default, as in naga and wgpu, and `wgsl` keeps it. Turn it off
+only for shaders whose every loop ends on its own: on a Mali-G57 it cost a large wireframe's line
+pass about 40% of its vertex and fragment time. It applies to the SPIR-V, DXIL, MSL and GLSL
+compushady compiles; the wgpu backend builds its modules with wgpu's own checks.
+
+```rust,no_run
+use compushady::shaders::{self, WgslOptions};
+
+let shader = shaders::wgsl_with(
+    "@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+     @compute @workgroup_size(1) fn main() { for (var i = 0u; i < 4u; i++) { o[i] = i; } }",
+    "main", WgslOptions { loop_bounding: false });
+```
+
 ### Shader cache
 
 Compiling is the slow part of starting up: DXC takes milliseconds for a small shader and
@@ -1575,7 +1591,8 @@ its diagnostics come from the compiler every time.
 
 **The key.** An entry is named by a SHA-256 over everything its output depends on: the source,
 the entry point, the profile, every field of `CompileOptions` (defines, name, HLSL version,
-16-bit types, optimisation, debug info, warnings as errors, row-major, SPIR-V target), the output
+16-bit types, optimisation, debug info, warnings as errors, row-major, SPIR-V target), a WGSL
+shader's `loop_bounding` when it is off, the output
 kind, and the compilers: compushady's version, a fingerprint of its shader sources (taken at
 build time, so a patched compushady never reads another build's entries), the naga and SPIRV-Cross
 versions its `Cargo.lock` resolved, and the DXC that is loaded (version, commit, library size).

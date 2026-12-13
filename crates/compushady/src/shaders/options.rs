@@ -8,6 +8,25 @@ use std::sync::Arc;
 
 use super::diagnostics::normalize_include_path;
 
+/// How naga compiles a WGSL shader ([`super::wgsl_with`]). The default is compushady's compile
+/// without options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgslOptions {
+    /// naga's loop guard (`force_loop_bounding`): every loop gets a counter and an exit test, so
+    /// a loop that never ends stops instead of hanging the GPU. On by default, as in naga and
+    /// wgpu. Turn it off only for a shader whose every loop ends on its own: on a Mali-G57 the
+    /// guard cost a large wireframe's line pass about 40% of its vertex and fragment time.
+    /// Applies to the SPIR-V, DXIL, MSL and GLSL compushady compiles; the wgpu backend builds
+    /// its modules with wgpu's own checks.
+    pub loop_bounding: bool,
+}
+
+impl Default for WgslOptions {
+    fn default() -> Self {
+        Self { loop_bounding: true }
+    }
+}
+
 /// How DXC compiles an HLSL shader. The default reproduces compushady's compile without options:
 /// DXC gets no extra argument.
 #[derive(Clone, Default)]

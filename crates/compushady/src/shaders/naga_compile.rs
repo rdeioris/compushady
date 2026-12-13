@@ -113,6 +113,12 @@ pub(crate) fn any_entry<'m>(module: &'m Module, entry_point: &str) -> Result<&'m
 /// SPIR-V for a single entry point (compute, or vertex/fragment for a Rasterizer). Returns
 /// `(spirv, entry name, workgroup size)`.
 pub fn to_spirv(module: &Module, entry_point: &str) -> Result<(Vec<u8>, String, [u32; 3])> {
+    to_spirv_with(module, entry_point, crate::shaders::WgslOptions::default())
+}
+
+/// [`to_spirv`] with `options` (naga's loop guard).
+pub fn to_spirv_with(module: &Module, entry_point: &str, options: crate::shaders::WgslOptions) -> Result<(Vec<u8>, String, [u32; 3])> {
+    let loop_bounding = options.loop_bounding;
     let info = validate(module)?;
     let ep = any_entry(module, entry_point)?;
     let options = spv::Options {
@@ -120,6 +126,7 @@ pub fn to_spirv(module: &Module, entry_point: &str) -> Result<(Vec<u8>, String, 
         // No ADJUST_COORDINATE_SPACE: compushady's SPIR-V keeps D3D's (and WGSL's) y-up clip
         // space, the Vulkan backend flips the viewport instead.
         flags: spv::WriterFlags::empty(),
+        force_loop_bounding: loop_bounding,
         ..Default::default()
     };
     let pipeline = spv::PipelineOptions { shader_stage: ep.stage, entry_point: ep.name.clone() };
@@ -170,7 +177,13 @@ pub fn hlsl_profile(module: &Module, entry_point: &str) -> Result<&'static str> 
 /// HLSL for an entry point (compute, vertex or fragment), resources at `register(b#/t#/u#/s#)` in space 0 following
 /// compushady's slots. Returns `(hlsl, entry name in the HLSL, workgroup size)`.
 pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u32; 3])> {
+    to_hlsl_with(module, entry_point, crate::shaders::WgslOptions::default())
+}
+
+/// [`to_hlsl`] with `options` (naga's loop guard).
+pub fn to_hlsl_with(module: &Module, entry_point: &str, options: crate::shaders::WgslOptions) -> Result<(String, String, [u32; 3])> {
     use naga::back::hlsl;
+    let loop_bounding = options.loop_bounding;
     let info = validate(module)?;
     let ep = any_entry(module, entry_point)?;
     let mut binding_map = hlsl::BindingMap::default();
@@ -199,6 +212,7 @@ pub fn to_hlsl(module: &Module, entry_point: &str) -> Result<(String, String, [u
         },
         binding_map,
         immediates_target: Some(hlsl::BindTarget { space: 0, register: cbv_count, ..Default::default() }),
+        force_loop_bounding: loop_bounding,
         ..Default::default()
     };
     let pipeline = hlsl::PipelineOptions { entry_point: Some((ep.stage, ep.name.clone())) };

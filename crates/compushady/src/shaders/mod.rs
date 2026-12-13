@@ -45,7 +45,7 @@ pub(crate) use diagnostics::shader_error;
 #[cfg(feature = "naga")]
 pub(crate) use diagnostics::naga_diagnostic;
 mod options;
-pub use options::{CompileOptions, IncludeDir, IncludeMap, IncludeResolver, Optimization, SpirvEnv};
+pub use options::{CompileOptions, IncludeDir, IncludeMap, IncludeResolver, Optimization, SpirvEnv, WgslOptions};
 pub use reflect::{MslKind, MslSlot, Reflection, ResolvedBindings, ShaderBinding, reflect_spirv, reflect_spirv_used};
 pub(crate) use reflect::{unbound_error, unbound_item};
 #[cfg(feature = "dxc")]
@@ -75,7 +75,7 @@ fn unsupported(lang: &str, target: ShaderBinaryType) -> Error {
 #[derive(Debug, Clone)]
 enum Source {
     Hlsl { source: String, entry_point: String, profile: String, options: CompileOptions },
-    Wgsl { source: String, entry_point: String },
+    Wgsl { source: String, entry_point: String, options: WgslOptions },
     Glsl { source: String, entry_point: String },
     /// Already compiled (or MSL source): used as is, for its own binary format only.
     Blob(ShaderBlob),
@@ -136,7 +136,7 @@ impl Shader {
                 Err(Error::Unsupported(m)) if m.starts_with(BYTE_ADDRESS_REFUSAL) => reflect_hlsl_unchecked(source, entry_point, profile, options, true)?,
                 blob => reflect_spirv_used(&blob?.code)?,
             },
-            Source::Wgsl { source, entry_point } => reflect_wgsl_used(source, entry_point)?,
+            Source::Wgsl { source, entry_point, .. } => reflect_wgsl_used(source, entry_point)?,
             Source::Glsl { source, entry_point } => reflect_glsl_used(source, entry_point)?,
             Source::Blob(b) => b.reflect_used()?,
         });
@@ -196,7 +196,7 @@ impl Shader {
                     }
                 }
             }
-            Source::Wgsl { source, entry_point } => reflect_naga_source(source, entry_point, false)?,
+            Source::Wgsl { source, entry_point, .. } => reflect_naga_source(source, entry_point, false)?,
             Source::Glsl { source, entry_point } => reflect_naga_source(source, entry_point, true)?,
             Source::Blob(b) => b.shader_reflection()?,
         });
@@ -220,8 +220,13 @@ impl Shader {
                 self.keep_msl_numbered(target, spirv.as_deref());
                 blob
             }
-            Source::Wgsl { source, entry_point } | Source::Glsl { source, entry_point } => {
-                let (blob, spirv) = compile_naga(source, entry_point, target, matches!(*self.source, Source::Glsl { .. }))?;
+            Source::Wgsl { source, entry_point, options } => {
+                let (blob, spirv) = compile_naga(source, entry_point, target, false, *options)?;
+                self.keep_msl_numbered(target, spirv.as_deref());
+                blob
+            }
+            Source::Glsl { source, entry_point } => {
+                let (blob, spirv) = compile_naga(source, entry_point, target, true, WgslOptions::default())?;
                 self.keep_msl_numbered(target, spirv.as_deref());
                 blob
             }
@@ -799,7 +804,13 @@ pub fn hlsl_with(source: impl Into<String>, entry_point: &str, profile: &str, op
 
 /// WGSL source.
 pub fn wgsl(source: impl Into<String>, entry_point: &str) -> Shader {
-    Shader::new(Source::Wgsl { source: source.into(), entry_point: entry_point.into() })
+    wgsl_with(source, entry_point, WgslOptions::default())
+}
+
+/// WGSL source compiled with `options` (naga's loop guard). The options belong to the shader:
+/// its per-target cache uses them.
+pub fn wgsl_with(source: impl Into<String>, entry_point: &str, options: WgslOptions) -> Shader {
+    Shader::new(Source::Wgsl { source: source.into(), entry_point: entry_point.into(), options })
 }
 
 /// GLSL compute shader source.
@@ -905,12 +916,12 @@ fn calls(text: &str, name: &str) -> bool {
 
 /// Compile WGSL for `binary_type` now.
 pub fn compile_wgsl(source: &str, entry_point: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
-    compile_naga(source, entry_point, binary_type, false).map(|(b, _)| b)
+    compile_naga(source, entry_point, binary_type, false, WgslOptions::default()).map(|(b, _)| b)
 }
 
 /// Compile a GLSL compute shader for `binary_type` now.
 pub fn compile_glsl(source: &str, entry_point: &str, binary_type: ShaderBinaryType) -> Result<ShaderBlob> {
-    compile_naga(source, entry_point, binary_type, true).map(|(b, _)| b)
+    compile_naga(source, entry_point, binary_type, true, WgslOptions::default()).map(|(b, _)| b)
 }
 
 /// SPIR-V in compushady's binding model to MSL (with entry point and threadgroup size) or GLSL.
@@ -931,11 +942,11 @@ fn from_spirv(spirv: Vec<u8>, binary_type: ShaderBinaryType, lang: &str) -> Resu
 
 /// The blob, with the SPIR-V MSL and GLSL are made from.
 #[cfg(feature = "naga")]
-fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderBinaryType, lang: &str) -> Result<(ShaderBlob, Option<Vec<u8>>)> {
+fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderBinaryType, lang: &str, options: WgslOptions) -> Result<(ShaderBlob, Option<Vec<u8>>)> {
     naga_compile::remap_to_compushady(&mut module);
     match binary_type {
         ShaderBinaryType::Spirv => {
-            let (code, entry, workgroup_size) = naga_compile::to_spirv(&module, entry_point)?;
+            let (code, entry, workgroup_size) = naga_compile::to_spirv_with(&module, entry_point, options)?;
             Ok((ShaderBlob { binary_type, code, entry_point: Some(entry), workgroup_size }, None))
         }
         #[cfg(feature = "dxc")]
@@ -943,7 +954,7 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
             // The push constants as scalars at the module's offsets: HLSL then has them where
             // the SPIR-V of the same source does, and the D3D12 backend has nothing to move.
             immediates::rewrite(&mut module, true);
-            let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl(&module, entry_point)?;
+            let (hlsl, entry, workgroup_size) = naga_compile::to_hlsl_with(&module, entry_point, options)?;
             let profile = naga_compile::hlsl_profile(&module, entry_point)?;
             // naga writes HLSL 2018 (a vector `?:` chooses per component, which 2021 refuses)
             // and its doubled parentheses set off DXC's warnings: as wgpu compiles it.
@@ -952,7 +963,7 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
         }
         #[cfg(feature = "spirv-cross")]
         ShaderBinaryType::Msl | ShaderBinaryType::Glsl => {
-            let (spirv, _, _) = naga_compile::to_spirv(&module, entry_point)?;
+            let (spirv, _, _) = naga_compile::to_spirv_with(&module, entry_point, options)?;
             Ok((from_spirv(spirv.clone(), binary_type, lang)?, Some(spirv)))
         }
         other => Err(unsupported(lang, other)),
@@ -961,11 +972,15 @@ fn from_module(mut module: naga::Module, entry_point: &str, binary_type: ShaderB
 
 /// WGSL (or, `glsl`, GLSL) compiled for `binary_type`, with the SPIR-V MSL and GLSL are made
 /// from. Answered from the shader cache ([`cache`]) when it has this compile.
-fn compile_naga(source: &str, entry_point: &str, binary_type: ShaderBinaryType, glsl: bool) -> Result<(ShaderBlob, Option<Vec<u8>>)> {
+fn compile_naga(source: &str, entry_point: &str, binary_type: ShaderBinaryType, glsl: bool, options: WgslOptions) -> Result<(ShaderBlob, Option<Vec<u8>>)> {
     #[cfg(feature = "naga")]
     {
         let key = cache::key(if glsl { "naga glsl" } else { "naga wgsl" }, |k| {
             k.str(&format!("{binary_type:?}")).str(source).str(entry_point);
+            // Only a compile with options is keyed by them: the default's key is unchanged.
+            if !options.loop_bounding {
+                k.str("no loop bounding");
+            }
             // DXIL is naga's HLSL compiled by the DXC that is loaded.
             #[cfg(feature = "dxc")]
             if binary_type == ShaderBinaryType::Dxil {
@@ -991,7 +1006,7 @@ fn compile_naga(source: &str, entry_point: &str, binary_type: ShaderBinaryType, 
             return Ok(hit);
         }
         let module = if glsl { naga_compile::parse_glsl(source)? } else { naga_compile::parse_wgsl(source)? };
-        let (blob, spirv) = from_module(module, entry_point, binary_type, if glsl { "GLSL" } else { "WGSL" })?;
+        let (blob, spirv) = from_module(module, entry_point, binary_type, if glsl { "GLSL" } else { "WGSL" }, options)?;
         if key.is_some() {
             let mut entry = cache::Writer::default().bytes(&blob.code).u32(blob.entry_point.is_some() as u32);
             if let Some(name) = &blob.entry_point {
@@ -1007,7 +1022,7 @@ fn compile_naga(source: &str, entry_point: &str, binary_type: ShaderBinaryType, 
     }
     #[cfg(not(feature = "naga"))]
     {
-        let _ = (source, entry_point);
+        let _ = (source, entry_point, options);
         Err(unsupported(if glsl { "GLSL" } else { "WGSL" }, binary_type))
     }
 }
