@@ -30,7 +30,7 @@ fn frame(device: &Device, swapchain: &Swapchain, t: &Texture, i: usize) {
     let layout = t.plane_layout(0, Plane::All).unwrap();
     let readback = device.create_buffer(BufferDesc { size: layout.size, heap_type: HeapType::Readback, ..Default::default() }).unwrap();
     let mut list = device.create_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: t, load: Load::Clear(clear), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: t, load: Load::Clear(clear), store: true, resolve: None }], depth: None }).unwrap();
     list.end_render().unwrap();
     list.copy(t, &readback, &CopyRegion::default()).unwrap();
     let fence = device.submit(list).unwrap();

@@ -42,7 +42,7 @@ fn timestamps_measure_a_long_dispatch_and_an_empty_pass() {
         if device.capabilities().rasterizer {
             let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
             list.write_timestamp(&q, 2).unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             assert!(matches!(list.write_timestamp(&q, 4), Err(Error::Value(_))), "inside a pass");
             assert!(matches!(list.resolve_timestamps(&q, 0..2, &rb, 0), Err(Error::Value(_))), "inside a pass");
             list.end_render().unwrap();
@@ -167,7 +167,7 @@ fn a_resolve_destination_is_refused_later_in_its_list_on_metal() {
                 let ps = shaders::hlsl(DRAW, "ps", "ps_6_0");
                 let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], srv: &[&gpu], ..Default::default() }).unwrap();
                 let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
-                list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+                list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
                 assert!(matches!(list.draw(&r, 3, 1, 0, 0, &[]), Err(Error::Value(_))), "a draw binding the destination");
                 assert!(matches!(list.set_index_buffer(&gpu, 0, IndexFormat::U32), Err(Error::Value(_))), "the destination as index buffer");
                 list.end_render().unwrap();

@@ -158,7 +158,7 @@ fn dynamic_offsets_per_draw() {
             .create_rasterizer(&shaders::hlsl(DRAW, "vs", "vs_6_0"), &shaders::hlsl(DRAW, "ps", "ps_6_0"), RasterizerDesc { rtv: &[&target], cbv: &[&cb], dynamic_cbv: &[16], ..Default::default() })
             .unwrap();
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         for i in 0..4u32 {
             list.set_scissor(Rect { x: (i % 2) * 2, y: (i / 2) * 2, width: 2, height: 2 }).unwrap();
             list.set_dynamic_offsets(&[i * 256]).unwrap();

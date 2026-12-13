@@ -302,7 +302,7 @@ fn finish_errors() {
         if device.capabilities().rasterizer {
             let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
             let mut pass = device.create_reusable_command_list().unwrap();
-            pass.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            pass.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             assert!(value(pass.finish()), "{:?}: an open render pass", device.backend());
         }
         let recorded = device.create_reusable_command_list().unwrap().finish().unwrap();
@@ -360,7 +360,7 @@ fn render_pass_in_a_recorded_list() {
         let fetch = device.create_compute(&shaders::hlsl(FETCH, "main", "cs_6_0"), ComputeDesc { srv: &[&target], uav: &[&out], ..Default::default() }).unwrap();
         let mut list = device.create_reusable_command_list().unwrap();
         list.copy(&upload, &color, &CopyRegion::default()).unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         list.set_viewport(Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }).unwrap();
         list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();

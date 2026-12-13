@@ -521,7 +521,7 @@ fn draw_read_then_compute_write() {
         let r = device.create_rasterizer(&shaders::hlsl(PULL, "vs", "vs_6_0"), &shaders::hlsl(PULL, "ps", "ps_6_0"), RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], srv: &[&verts], ..Default::default() }).unwrap();
         let w = device.create_compute(&shaders::hlsl(OVERWRITE, "main", "cs_6_0"), ComputeDesc { uav: &[&verts], ..Default::default() }).unwrap();
         let mut draw = device.create_command_list().unwrap();
-        draw.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        draw.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         draw.draw(&r, 3, 1, 0, 0, &[]).unwrap();
         draw.end_render().unwrap();
         device.submit(draw).unwrap();

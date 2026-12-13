@@ -4916,7 +4916,7 @@ pub unsafe extern "C" fn compushady_command_list_begin_render(list: *mut Compush
         let desc = unsafe { obj(desc)? };
         let color = unsafe { array_arg(desc.color, desc.color_count, "color targets")? }
             .iter()
-            .map(|c| Ok(cs::ColorTarget { view: &unsafe { obj(c.view)? }.0, load: load(c.load, c.clear)?, store: c.store != 0 }))
+            .map(|c| Ok(cs::ColorTarget { view: &unsafe { obj(c.view)? }.0, load: load(c.load, c.clear)?, store: c.store != 0, resolve: None }))
             .collect::<Result<Vec<_>, i32>>()?;
         let depth = match unsafe { desc.depth.as_ref() } {
             None => None,

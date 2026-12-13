@@ -348,15 +348,16 @@ impl VulkanSwapchain {
         if state.format == self.wanted { self.desc.format } else { formats_of(state.format).next().unwrap_or(self.desc.format) }
     }
 
-    /// The usage of the images: render target and copies both ways always, sampled and
-    /// storage where the surface and the format allow them.
+    /// The usage of the images: render target and copies both ways always, sampled where the
+    /// surface and the format allow it. Never storage: Mali (and other tilers) would make
+    /// them uncompressed, for the drawing and for the compositor that reads them; `acquire`
+    /// describes them as `no_storage`.
     fn image_usage(&self, caps: &vk::SurfaceCapabilitiesKHR, format: vk::Format) -> vk::ImageUsageFlags {
         let features = unsafe { self.instance.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features;
         let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
         for (u, f) in [
             (vk::ImageUsageFlags::TRANSFER_SRC, vk::FormatFeatureFlags::TRANSFER_SRC),
             (vk::ImageUsageFlags::SAMPLED, vk::FormatFeatureFlags::SAMPLED_IMAGE),
-            (vk::ImageUsageFlags::STORAGE, vk::FormatFeatureFlags::STORAGE_IMAGE),
         ] {
             if caps.supported_usage_flags.contains(u) && features.contains(f) {
                 usage |= u;
@@ -589,7 +590,7 @@ impl SwapchainImpl for VulkanSwapchain {
         state.acquire_ring[slot].1 = value;
         state.initialized[index] = true;
         let format = self.format_name(&state);
-        let desc = crate::TextureDesc::d2(state.extent.width, state.extent.height, format);
+        let desc = crate::TextureDesc::d2(state.extent.width, state.extent.height, format).with_no_storage(true);
         let image = match state.textures[index].upgrade() {
             Some(t) => t,
             None => {
@@ -645,6 +646,13 @@ impl SwapchainImpl for VulkanSwapchain {
         }
     }
 
+    /// Copy (or blit) `texture` into the next image and present it. With timeline semaphores
+    /// nothing is waited for: the copy is a main queue submission of its own on the queue's
+    /// timeline (its command buffer recycled once the timeline passes it), which waits for the
+    /// image's acquire and signals the image's `rendered` semaphore for the present. The
+    /// texture outlives the copy: a resource waits for the queues before it is destroyed, and
+    /// the copy's last barrier orders later work on the queue after its read. Without timeline
+    /// semaphores the copy is waited for.
     fn present(&self, texture: &dyn ResourceImpl, x: u32, y: u32) -> Result<()> {
         let src = texture.as_any().downcast_ref::<VulkanResource>().ok_or_else(|| Error::Value("Expected a vulkan Texture object".into()))?;
         let Kind::Image { image: src_image, extent: src_extent, format: src_format, .. } = src.kind else {
@@ -655,8 +663,29 @@ impl SwapchainImpl for VulkanSwapchain {
         if self.stale(&state) {
             unsafe { self.recreate(&mut state)? };
         }
+        let main = self.logical.main();
+        // An acquire semaphore whose earlier wait is done (asynchronous path).
+        let slot = main.timeline.map(|timeline| -> Result<usize> {
+            if state.acquire_ring.is_empty() {
+                for _ in 0..ACQUIRE_RING {
+                    let s = unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(vkerr)?;
+                    state.acquire_ring.push((s, 0));
+                }
+            }
+            let slot = state.next_acquire;
+            state.next_acquire = (slot + 1) % ACQUIRE_RING;
+            let waited = state.acquire_ring[slot].1;
+            if waited > 0 {
+                let semaphores = [timeline];
+                let values = [waited];
+                unsafe { d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), u64::MAX) }.map_err(lost_or("unable to wait for the queue"))?;
+            }
+            Ok(slot)
+        });
+        let slot = slot.transpose()?;
+        let acquire_semaphore = slot.map_or(self.acquired, |s| state.acquire_ring[s].0);
         let index = loop {
-            match unsafe { self.loader.acquire_next_image(state.swapchain, u64::MAX, self.acquired, vk::Fence::null()) } {
+            match unsafe { self.loader.acquire_next_image(state.swapchain, u64::MAX, acquire_semaphore, vk::Fence::null()) } {
                 Ok((index, _suboptimal)) => break index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => unsafe { self.recreate(&mut state)? },
                 Err(e) => return Err(lost_or("unable to acquire next image from Swapchain")(e)),
@@ -671,93 +700,155 @@ impl SwapchainImpl for VulkanSwapchain {
         let width = src_extent.width.min(extent.width - x);
         let height = src_extent.height.min(extent.height - y);
         let same_format = src_format == state.format;
-
-        // The main queue's mutex: swapchains present from it.
-        let cmd = self.logical.main().cmd.lock().unwrap();
-        unsafe {
-            d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()).map_err(vkerr)?;
-            d.begin_command_buffer(*cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
-            super::full_barrier(d, *cmd);
-            let from = if first_use { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::PRESENT_SRC_KHR };
-            let pre = [
-                barrier(dst, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
-                barrier(src_image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
-            ];
-            d.cmd_pipeline_barrier(*cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &pre);
-            if first_use {
-                d.cmd_clear_color_image(*cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[color_range(0, 1)]);
-                // The copy writes after the clear.
-                let cleared = [barrier(dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL)];
-                d.cmd_pipeline_barrier(*cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &cleared);
-            }
-            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-            if same_format {
-                let region = vk::ImageCopy::default()
-                    .src_subresource(layers)
-                    .dst_subresource(layers)
-                    .dst_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
-                    .extent(vk::Extent3D { width, height, depth: 1 });
-                d.cmd_copy_image(*cmd, src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-            } else {
-                let region = vk::ImageBlit::default()
-                    .src_subresource(layers)
-                    .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }])
-                    .dst_subresource(layers)
-                    .dst_offsets([
-                        vk::Offset3D { x: x as i32, y: y as i32, z: 0 },
-                        vk::Offset3D { x: (x + width) as i32, y: (y + height) as i32, z: 1 },
-                    ]);
-                d.cmd_blit_image(*cmd, src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
-            }
-            let post = [
-                barrier(dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR),
-                barrier(src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL),
-            ];
-            d.cmd_pipeline_barrier(*cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &post);
-            d.end_command_buffer(*cmd).map_err(vkerr)?;
-
-            let waits = [self.acquired];
-            let stages = [vk::PipelineStageFlags::TRANSFER];
-            let cmds = [*cmd];
-            let signals = [self.rendered];
-            let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
-            let submitted = {
-                let _q = self.logical.queue_lock.hold();
-                d.queue_submit(self.logical.main().queue, &submit, self.logical.main().fence)
-            };
-            submitted.map_err(lost_or("unable to copy image to Swapchain"))?;
-
-            let swapchains = [state.swapchain];
-            let indices = [index];
-            let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices);
-            let presented = {
-                let _q = self.logical.queue_lock.hold();
-                self.loader.queue_present(self.logical.main().queue, &present)
-            };
-            d.wait_for_fences(&[self.logical.main().fence], true, u64::MAX).map_err(vkerr)?;
-            d.reset_fences(&[self.logical.main().fence]).map_err(vkerr)?;
-            // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
-            {
-                let _q = self.logical.queue_lock.hold();
-                let _ = d.queue_wait_idle(self.logical.main().queue);
-            }
-            drop(cmd);
-            match presented {
-                // SUBOPTIMAL is only a hint: Android reports it on every present when the
-                // compositor rotates for us (identity pre-transform on a rotated display).
-                // Rebuild only when the surface size really changed.
-                Ok(suboptimal) => {
-                    if suboptimal {
-                        let caps = self.surface_loader.get_physical_device_surface_capabilities(self.physical, self.surface).map_err(vkerr)?;
-                        if caps.current_extent.width != u32::MAX && caps.current_extent != state.extent {
-                            self.recreate(&mut state)?;
-                        }
-                    }
-                    Ok(())
+        let record = |cmd: vk::CommandBuffer| -> Result<()> {
+            unsafe {
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vkerr)?;
+                super::full_barrier(d, cmd);
+                let from = if first_use { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::PRESENT_SRC_KHR };
+                let pre = [
+                    barrier(dst, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+                    barrier(src_image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                ];
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &pre);
+                if first_use {
+                    d.cmd_clear_color_image(cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[color_range(0, 1)]);
+                    // The copy writes after the clear.
+                    let cleared = [barrier(dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL)];
+                    d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &cleared);
                 }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.recreate(&mut state),
-                Err(e) => Err(lost_or("unable to present Swapchain")(e)),
+                let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                if same_format {
+                    let region = vk::ImageCopy::default()
+                        .src_subresource(layers)
+                        .dst_subresource(layers)
+                        .dst_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+                        .extent(vk::Extent3D { width, height, depth: 1 });
+                    d.cmd_copy_image(cmd, src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+                } else {
+                    let region = vk::ImageBlit::default()
+                        .src_subresource(layers)
+                        .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }])
+                        .dst_subresource(layers)
+                        .dst_offsets([
+                            vk::Offset3D { x: x as i32, y: y as i32, z: 0 },
+                            vk::Offset3D { x: (x + width) as i32, y: (y + height) as i32, z: 1 },
+                        ]);
+                    d.cmd_blit_image(cmd, src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::NEAREST);
+                }
+                let post = [
+                    barrier(dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR),
+                    barrier(src_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL),
+                ];
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &post);
+                d.end_command_buffer(cmd).map_err(vkerr)
             }
+        };
+
+        let presented = match (main.timeline, slot) {
+            (Some(timeline), Some(slot)) => {
+                let rendered = state.rendered[index as usize];
+                // The main queue's mutex guards its pool and the queue.
+                let _pool = main.cmd.lock().unwrap();
+                let completed = unsafe { d.get_semaphore_counter_value(timeline) }.map_err(vkerr)?;
+                let mut inflight = main.inflight.lock().unwrap();
+                let (done, still): (Vec<_>, Vec<_>) = inflight.pending.drain(..).partition(|(v, _)| *v <= completed);
+                inflight.pending = still;
+                inflight.free.extend(done.into_iter().map(|(_, c)| c));
+                let cmd = match inflight.free.pop() {
+                    Some(c) => {
+                        unsafe { d.reset_command_buffer(c, vk::CommandBufferResetFlags::empty()) }.map_err(vkerr)?;
+                        c
+                    }
+                    None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(main.pool).command_buffer_count(1)) }.map_err(vkerr)?[0],
+                };
+                if let Err(e) = record(cmd) {
+                    inflight.free.push(cmd);
+                    return Err(e);
+                }
+                let value = inflight.value + 1;
+                let mut waits = vec![acquire_semaphore];
+                let mut wait_values = vec![0];
+                if let Some(v) = inflight.sparse_wait {
+                    waits.push(timeline);
+                    wait_values.push(v);
+                }
+                let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+                let signals = [timeline, rendered];
+                let signal_values = [value, 0];
+                let cmds = [cmd];
+                let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+                let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals).push_next(&mut values)];
+                let swapchains = [state.swapchain];
+                let indices = [index];
+                let present_waits = [rendered];
+                let present = vk::PresentInfoKHR::default().wait_semaphores(&present_waits).swapchains(&swapchains).image_indices(&indices);
+                let _q = self.logical.queue_lock.hold();
+                let submitted = unsafe { d.queue_submit(main.queue, &submit, vk::Fence::null()) };
+                // Presented right after its copy, under the same lock.
+                let presented = submitted.map(|()| unsafe { self.loader.queue_present(main.queue, &present) });
+                drop(_q);
+                let presented = match presented {
+                    Ok(p) => p,
+                    Err(e) => {
+                        inflight.free.push(cmd);
+                        return Err(lost_or("unable to copy image to Swapchain")(e));
+                    }
+                };
+                inflight.value = value;
+                inflight.sparse_wait = None;
+                inflight.pending.push((value, cmd));
+                state.acquire_ring[slot].1 = value;
+                presented
+            }
+            _ => {
+                // The main queue's mutex: swapchains present from it.
+                let cmd = main.cmd.lock().unwrap();
+                unsafe { d.reset_command_buffer(*cmd, vk::CommandBufferResetFlags::empty()) }.map_err(vkerr)?;
+                record(*cmd)?;
+                let waits = [self.acquired];
+                let stages = [vk::PipelineStageFlags::TRANSFER];
+                let cmds = [*cmd];
+                let signals = [self.rendered];
+                let submit = [vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)];
+                let submitted = {
+                    let _q = self.logical.queue_lock.hold();
+                    unsafe { d.queue_submit(main.queue, &submit, main.fence) }
+                };
+                submitted.map_err(lost_or("unable to copy image to Swapchain"))?;
+                let swapchains = [state.swapchain];
+                let indices = [index];
+                let present = vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices);
+                let presented = {
+                    let _q = self.logical.queue_lock.hold();
+                    unsafe { self.loader.queue_present(main.queue, &present) }
+                };
+                unsafe {
+                    d.wait_for_fences(&[main.fence], true, u64::MAX).map_err(vkerr)?;
+                    d.reset_fences(&[main.fence]).map_err(vkerr)?;
+                }
+                // `cmd` already guards the queue: `Logical::wait_idle` would lock it again (deadlock).
+                {
+                    let _q = self.logical.queue_lock.hold();
+                    let _ = unsafe { d.queue_wait_idle(main.queue) };
+                }
+                presented
+            }
+        };
+        match presented {
+            // SUBOPTIMAL is only a hint: Android reports it on every present when the
+            // compositor rotates for us (identity pre-transform on a rotated display).
+            // Rebuild only when the surface size really changed.
+            Ok(suboptimal) => {
+                if suboptimal {
+                    let caps = unsafe { self.surface_loader.get_physical_device_surface_capabilities(self.physical, self.surface) }.map_err(vkerr)?;
+                    if caps.current_extent.width != u32::MAX && caps.current_extent != state.extent {
+                        unsafe { self.recreate(&mut state)? };
+                    }
+                }
+                Ok(())
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => unsafe { self.recreate(&mut state) },
+            Err(e) => Err(lost_or("unable to present Swapchain")(e)),
         }
     }
 }

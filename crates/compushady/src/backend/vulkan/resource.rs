@@ -337,8 +337,9 @@ fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsag
         usage_of(features)
     };
     usage |= attachment_usage(desc, features);
-    if desc.samples > 1 {
-        // A target, an SRV and a resolve or clear: never storage.
+    if desc.samples > 1 || desc.no_storage {
+        // A target, an SRV and a resolve or clear: never storage (Mali keeps such an image
+        // AFBC-compressed).
         usage &= !vk::ImageUsageFlags::STORAGE;
     }
     if desc.sparse {

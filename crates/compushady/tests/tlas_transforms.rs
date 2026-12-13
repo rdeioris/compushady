@@ -567,7 +567,7 @@ fn transform_write_errors() {
         assert!(value(list.write_tlas_transforms(&s.instances, &foreign, 0, 0, 1)), "{backend:?}: another device's buffer");
         assert!(value(list.write_tlas_transforms(&foreign_instances, &src, 0, 0, 1)), "{backend:?}: another device's instances");
         if device.capabilities().rasterizer {
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &texture, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &texture, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             assert!(value(list.write_tlas_transforms(&s.instances, &src, 0, 0, 1)), "{backend:?}: in a pass");
             list.end_render().unwrap();
         }

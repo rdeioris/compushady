@@ -119,7 +119,7 @@ fn without_the_capability_everything_is_refused() {
         assert!(matches!(r.draw_shaded(Shading::Rate(ShadingRate::R1x1), 3, 1, 0, 0, &[]), Err(Error::Unsupported(_))), "{backend:?}");
         assert!(matches!(r.draw_shaded(Shading::Image(&target), 3, 1, 0, 0, &[]), Err(Error::Unsupported(_))), "{backend:?}");
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         assert!(matches!(list.set_shading_rate(ShadingRate::R2x2), Err(Error::Unsupported(_))), "{backend:?}");
         assert!(matches!(list.set_shading_rate_image(&target), Err(Error::Unsupported(_))), "{backend:?}");
         // the refusals leave the list usable
@@ -213,7 +213,7 @@ fn a_pass_changes_rate_between_draws() {
 /// next quarter at 2x1, the right half at 2x2.
 fn pass(list: &mut CommandList, target: &Texture, r: &Rasterizer) {
     let half = SIZE / 2;
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
     list.set_scissor(Rect { x: 0, y: 0, width: half / 2, height: SIZE }).unwrap();
     list.draw(r, 3, 1, 0, 0, &[]).unwrap();
     list.set_shading_rate(ShadingRate::R2x1).unwrap();
@@ -259,7 +259,7 @@ fn an_image_gives_each_half_its_rate() {
 
         // in a pass, for every draw of it, and not after it
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         list.set_shading_rate_image(&image).unwrap();
         list.set_scissor(Rect { x: 0, y: 0, width: SIZE, height: half }).unwrap();
         list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
@@ -298,7 +298,7 @@ fn multisampled_passes_take_the_rates_of_their_count() {
         assert!(limits.supports_at(ShadingRate::R1x1, samples), "{backend:?}");
         for rate in ShadingRate::ALL {
             let mut list = device.create_command_list().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             if !limits.supports_at(rate, samples) {
                 assert!(matches!(list.set_shading_rate(rate), Err(Error::Unsupported(_))), "{backend:?}: {rate:?}");
                 continue;
@@ -348,7 +348,7 @@ fn an_image_shades_a_multisampled_multiview_pass() {
         let image = device.create_shading_rate_image(SIZE, SIZE).unwrap();
         device.upload_shading_rates(&image, &halves(&limits, coarse, ShadingRate::R1x1)).unwrap();
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         list.set_shading_rate_image(&image).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
@@ -374,7 +374,7 @@ fn misuse_is_refused() {
         let backend = device.backend();
         let target = target(&device);
         let r = pipeline(&device, &target);
-        let colors = [ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }];
+        let colors = [ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }];
         let desc = RenderPassDesc { color: &colors, depth: None };
         let value = |r: Result<()>| matches!(r, Err(Error::Value(_)));
 

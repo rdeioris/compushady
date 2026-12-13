@@ -757,7 +757,7 @@ impl Rasterizer {
 
     /// A one-operation list: `record` in a pass over the baked targets (loaded and stored).
     fn baked_one_shot(&self, record: impl FnOnce(&mut crate::CommandList) -> Result<()>) -> Result<Fence> {
-        let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true }).collect();
+        let color: Vec<ColorTarget<'_>> = self.targets.iter().map(|t| ColorTarget { view: t, load: Load::Load, store: true, resolve: None }).collect();
         // A baked depth-stencil target keeps its stencil as well.
         let depth = self.depth_target.as_ref().map(|t| {
             let stencil = if t.info().texture.is_some_and(|d| d.format.has_stencil()) { Load::Load } else { Load::DontCare };

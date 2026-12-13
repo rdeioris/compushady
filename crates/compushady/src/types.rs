@@ -501,6 +501,11 @@ pub struct TextureDesc {
     /// texture with [`Resource::resolve_to`](crate::Resource::resolve_to); it cannot be copied,
     /// viewed, presented or bound as a UAV.
     pub samples: u32,
+    /// Never bound as a UAV (binding it as one is refused). A render target a tiler can then
+    /// keep compressed: Mali turns AFBC off for an image that may be a storage image, and a
+    /// frame drawn into one costs its full size in memory traffic at every pass. Vulkan makes
+    /// the image without STORAGE usage; the other backends make it as they would otherwise.
+    pub no_storage: bool,
 }
 
 /// The sample counts a texture can have ([`TextureDesc::samples`]).
@@ -508,17 +513,22 @@ pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1 }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1 }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1 }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false }
     }
     /// `samples` samples per pixel (see [`samples`](Self::samples)).
     pub fn with_samples(mut self, samples: u32) -> Self {
         self.samples = samples;
+        self
+    }
+    /// Never a UAV (see [`no_storage`](Self::no_storage)).
+    pub fn with_no_storage(mut self, no_storage: bool) -> Self {
+        self.no_storage = no_storage;
         self
     }
     pub fn with_mutable_format(mut self, mutable_format: bool) -> Self {

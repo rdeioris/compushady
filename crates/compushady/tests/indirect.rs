@@ -262,7 +262,7 @@ fn multi_draw_gpu_count() {
                 list.dispatch(&w, 1, 1, 1, &[]).unwrap();
                 list.clear(&r, [0.0, 0.0, 0.0, 1.0]).unwrap();
                 if is_indexed {
-                    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Load, store: true }], depth: None }).unwrap();
+                    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Load, store: true, resolve: None }], depth: None }).unwrap();
                     list.set_index_buffer(&indices, 0, IndexFormat::U32).unwrap();
                     list.draw_indexed_indirect(&r, counted_indexed, &[]).unwrap();
                     list.end_render().unwrap();

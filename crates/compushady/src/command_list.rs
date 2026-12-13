@@ -1885,7 +1885,15 @@ impl CommandList {
                 return Err(Error::Unsupported(format!("render pass targets of {pass_views} slices (one view each; Capabilities::max_views is {max}): use a view of one slice")));
             }
         }
-        let views: Vec<(ResourceKey, Vec<Sub>)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).map(|t| Self::tracked(t.backend_impl())).collect();
+        for c in desc.color {
+            if let Some(r) = c.resolve {
+                self.check_device(&r.device)?;
+                c.view.check_resolve(r)?;
+            }
+        }
+        let in_pass = self.device.inner.resolves_in_pass();
+        let resolves = desc.color.iter().filter_map(|c| c.resolve);
+        let views: Vec<(ResourceKey, Vec<Sub>)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).chain(resolves).map(|t| Self::tracked(t.backend_impl())).collect();
         for (i, a) in views.iter().enumerate() {
             if views[..i].iter().any(|b| a.0 == b.0 && a.1.iter().any(|x| b.1.iter().any(|y| overlaps(*x, *y)))) {
                 return Err(Error::Value("a texture is a target of this render pass twice".into()));
@@ -1894,18 +1902,33 @@ impl CommandList {
         let mut target_uses = Vec::new();
         for c in desc.color {
             self.touch(&mut target_uses, c.view.backend_impl(), Access::ColorTarget, Stages::GRAPHICS);
+            // Written as the pass ends, as a target is.
+            if let Some(r) = c.resolve.filter(|_| in_pass) {
+                self.touch(&mut target_uses, r.backend_impl(), Access::ColorTarget, Stages::GRAPHICS);
+            }
         }
         if let Some(d) = &desc.depth {
             self.touch(&mut target_uses, d.view.backend_impl(), Access::DepthTarget, Stages::GRAPHICS);
         }
         self.pass = Some(OpenPass::new(
-            desc.color.iter().map(|c| (c.view.backend_impl().clone(), c.load, c.store)).collect(),
+            desc.color
+                .iter()
+                .map(|c| match c.resolve {
+                    Some(r) if in_pass => (c.view.backend_impl().clone(), c.load, c.store, Some(r.backend_impl().clone())),
+                    // Resolved after the pass: the samples are kept until then.
+                    Some(_) => (c.view.backend_impl().clone(), c.load, true, None),
+                    None => (c.view.backend_impl().clone(), c.load, c.store, None),
+                })
+                .collect(),
             desc.depth.map(|d| (d.view.backend_impl().clone(), d.load, d.store, d.stencil)),
             (colors, depth),
             size.unwrap_or((0, 0)),
             target_uses,
         ));
         if let Some(pass) = self.pass.as_mut() {
+            if !in_pass {
+                pass.resolves_after = desc.color.iter().filter_map(|c| c.resolve.map(|r| (c.view.clone(), r.clone()))).collect();
+            }
             pass.samples = samples.unwrap_or(1);
             pass.views = pass_views;
             // A pass of many draws: its command Vec is megabytes, which the system allocator
@@ -1944,6 +1967,12 @@ impl CommandList {
             self.poisoned = true;
             return self.device.observe(Err(e));
         }
+        for (src, dst) in std::mem::take(&mut pass.resolves_after) {
+            if let Err(e) = self.resolve_now(&src, &dst) {
+                self.poisoned = true;
+                return self.device.observe(Err(e));
+            }
+        }
         Ok(())
     }
 
@@ -1952,7 +1981,7 @@ impl CommandList {
     fn flush_pass(&mut self, pass: &OpenPass) -> Result<()> {
         self.inner.set_declared(pass.declared && !pass.untracked);
         self.barriers_before(pass.uses(), pass.untracked)?;
-        let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store)| ColorTargetImpl { view, load: *load, store: *store }).collect();
+        let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store, resolve)| ColorTargetImpl { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
@@ -2883,7 +2912,7 @@ mod tests {
     }
 
     fn color(view: &Texture) -> ColorTarget<'_> {
-        ColorTarget { view, load: Load::Clear([0.0; 4]), store: true }
+        ColorTarget { view, load: Load::Clear([0.0; 4]), store: true, resolve: None }
     }
 
     fn begin(list: &mut CommandList, t: &Texture) {
@@ -3300,7 +3329,7 @@ mod tests {
         assert!(value(list.dispatch_rays_indirect(&rt, &sparse, 0, &[])), "sparse");
         assert!(value(list.dispatch_rays_indirect(&rt, &foreign, 0, &[])), "another device");
         assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[0; 8])), "push");
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[])), "in a pass");
         list.end_render().unwrap();
         log.lock().unwrap().no_rt_pipeline = true;

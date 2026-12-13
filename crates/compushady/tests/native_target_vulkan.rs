@@ -168,7 +168,7 @@ fn centre(device: &Device, t: &Texture, slice: u32) -> [u8; 4] {
 
 fn clear(device: &Device, target: &Texture, colour: [f32; 4]) {
     let mut list = device.create_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(colour), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(colour), store: true, resolve: None }], depth: None }).unwrap();
     list.end_render().unwrap();
     device.submit(list).unwrap().wait().unwrap();
 }
@@ -252,12 +252,12 @@ fn drawn_to_where_it_rests(device: Device) {
     let fill = device.create_rasterizer(&vs, &blue, formats).unwrap();
     for _ in 0..2 {
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear(GREEN), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear(GREEN), store: true, resolve: None }], depth: None }).unwrap();
         list.end_render().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::DontCare, store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::DontCare, store: true, resolve: None }], depth: None }).unwrap();
         list.draw(&sample, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Load, store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Load, store: true, resolve: None }], depth: None }).unwrap();
         list.draw(&fill, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
@@ -268,7 +268,7 @@ fn drawn_to_where_it_rests(device: Device) {
     }
     // A list that ends sampling it: the list's own tail returns it.
     let mut list = device.create_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::DontCare, store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::DontCare, store: true, resolve: None }], depth: None }).unwrap();
     list.draw(&sample, 3, 1, 0, 0, &[]).unwrap();
     list.end_render().unwrap();
     device.submit(list).unwrap().wait().unwrap();
@@ -277,7 +277,7 @@ fn drawn_to_where_it_rests(device: Device) {
     // the body's copy.
     let rb = device.create_buffer(BufferDesc { size: t.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
     let mut list = device.create_reusable_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear(RED), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::Clear(RED), store: true, resolve: None }], depth: None }).unwrap();
     list.draw(&fill, 3, 1, 0, 0, &[]).unwrap();
     list.end_render().unwrap();
     let drawn = list.finish().unwrap();
@@ -361,7 +361,7 @@ fn a_depth_target_rests_in_its_attachment_layout() {
     for _ in 0..2 {
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc {
-            color: &[ColorTarget { view: &colour, load: Load::Clear(RED), store: true }],
+            color: &[ColorTarget { view: &colour, load: Load::Clear(RED), store: true, resolve: None }],
             depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare }),
         })
         .unwrap();
@@ -400,14 +400,14 @@ fn two_layers_are_drawn_with_multiview() {
     let (vs, ps) = (shaders::wgsl(WGSL, "vs_eyes"), shaders::wgsl(WGSL, "eyes"));
     let both = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], dsv_format: Some(Format::D32_FLOAT), cull: CullMode::None, views: 2, ..Default::default() }).unwrap();
     let mut list = device.create_reusable_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &colour, load: Load::Clear(GREEN), store: true }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &colour, load: Load::Clear(GREEN), store: true, resolve: None }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) }).unwrap();
     list.draw(&both, 3, 1, 0, 0, &[]).unwrap();
     list.end_render().unwrap();
     let recorded = list.finish().unwrap();
     for frame in 0..4 {
         if frame % 2 == 0 {
             let mut list = device.create_command_list().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &colour, load: Load::Clear(GREEN), store: true }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &colour, load: Load::Clear(GREEN), store: true, resolve: None }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) }).unwrap();
             list.draw(&both, 3, 1, 0, 0, &[]).unwrap();
             list.end_render().unwrap();
             device.submit(list).unwrap().wait().unwrap();
@@ -566,7 +566,7 @@ fn a_frame_on(device: &Device) {
     for colour in [GREEN, RED] {
         clear(device, &own, colour);
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eye, load: Load::DontCare, store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eye, load: Load::DontCare, store: true, resolve: None }], depth: None }).unwrap();
         list.draw(&sample, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
@@ -618,7 +618,7 @@ fn a_stereo_device_of_someone_else_is_adopted() {
     let both = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], cull: CullMode::None, views: 2, ..Default::default() }).unwrap();
     for _ in 0..2 {
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear(GREEN), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear(GREEN), store: true, resolve: None }], depth: None }).unwrap();
         list.draw(&both, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
         // Not waited for: the fence, then the owner's next use of the queue under the lock.

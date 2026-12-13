@@ -78,7 +78,7 @@ fn kind_table() {
         let name = format!("{} command list", kind.name());
         let mut list = device.create_command_list_for(kind).unwrap();
         assert_eq!(list.kind(), kind);
-        let pass = RenderPassDesc { color: &[crate::ColorTarget { view: &target, load: Load::Load, store: true }], depth: None };
+        let pass = RenderPassDesc { color: &[crate::ColorTarget { view: &target, load: Load::Load, store: true, resolve: None }], depth: None };
         assert!(value_error(list.begin_render(&pass), &name), "{kind:?} begin_render");
         assert!(value_error(list.draw(&raster, 3, 1, 0, 0, &[]), &name), "{kind:?} draw");
         let indirect = crate::DrawIndirect::new(&a, 0);

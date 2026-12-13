@@ -993,7 +993,7 @@ impl CommandList {
     /// Open a render pass on `targets`.
     #[wasm_bindgen(js_name = beginRender)]
     pub fn begin_render(&mut self, targets: &RenderTargets) -> Result<(), JsValue> {
-        let color: Vec<cs::ColorTarget<'_>> = targets.colors.iter().map(|(view, load, store)| cs::ColorTarget { view, load: *load, store: *store }).collect();
+        let color: Vec<cs::ColorTarget<'_>> = targets.colors.iter().map(|(view, load, store)| cs::ColorTarget { view, load: *load, store: *store, resolve: None }).collect();
         let depth = targets.depth_target.as_ref().map(|(view, load, store, stencil)| cs::DepthTarget { view, load: *load, store: *store, stencil: *stencil });
         self.list()?.begin_render(&cs::RenderPassDesc { color: &color, depth }).map_err(js_err)
     }

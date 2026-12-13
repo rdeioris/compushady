@@ -489,11 +489,19 @@ fn record_barriers(logical: &Logical, queue: QueueIndex, cmd: vk::CommandBuffer,
 /// The attachments of a pass the core validated.
 fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTargets> {
     let mut color = Vec::with_capacity(pass.color.len());
+    let mut resolve = Vec::with_capacity(pass.color.len());
     for c in pass.color {
         let r = resource(&**c.view)?;
         let (view, format) = r.attachment_view()?;
         let (load, clear) = render_pass::color_load(c.load, format);
         color.push((view, format, load, render_pass::store_op(c.store), clear, r.target_layout()));
+        resolve.push(match c.resolve {
+            Some(t) => {
+                let t = resource(&**t)?;
+                Some((t.attachment_view()?.0, t.target_layout()))
+            }
+            None => None,
+        });
     }
     let (depth, stencil) = match &pass.depth {
         Some(t) => {
@@ -506,7 +514,7 @@ fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTarg
     };
     let tile = logical.shading_rate.as_ref().map_or(0, |(_, l)| l.image_tile_size);
     let shading_rate = pass.shading_rate.map(|image| resource(&**image)?.attachment_view().map(|(view, _)| (view, tile))).transpose()?;
-    Ok(PassTargets { color, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples, views: pass.views, shading_rate })
+    Ok(PassTargets { color, resolve, depth, stencil, width: pass.width, height: pass.height, samples: pass.samples, views: pass.views, shading_rate })
 }
 
 impl CommandListImpl for VulkanCommandList {

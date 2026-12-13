@@ -98,13 +98,13 @@ fn groups_inside_a_render_pass_close_inside_it() {
         let target = device.create_texture(TextureDesc::d2(8, 8, Format::R8G8B8A8_UNORM)).unwrap();
         let mut list = device.create_command_list().unwrap();
         list.push_group("frame");
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         list.push_group("opaque");
         list.marker("first draw");
         assert!(list.end_render().is_err(), "opaque is still open");
         let mut list = device.create_command_list().unwrap();
         list.push_group("frame");
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &target, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         assert!(list.pop_group().is_err(), "frame was opened outside the pass");
         list.push_group("opaque");
         list.pop_group().unwrap();

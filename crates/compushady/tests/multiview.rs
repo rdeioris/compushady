@@ -98,13 +98,13 @@ fn two_passes(device: &Device, shaders: [Shader; 4], what: &str) {
     for _ in 0..2 {
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc {
-            color: &[ColorTarget { view: &colour, load: Load::Clear([0.0; 4]), store: true }],
+            color: &[ColorTarget { view: &colour, load: Load::Clear([0.0; 4]), store: true, resolve: None }],
             depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)),
         })
         .unwrap();
         list.draw(&first, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
         list.draw(&second, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
@@ -174,10 +174,10 @@ fn float_pair_targets_by_view() {
         let read = device.create_rasterizer(&s("vs"), &s("ps_read"), RasterizerDesc { rtv_formats: &[RGBA], srv: &[&gradients], cull: CullMode::None, views: 2, ..Default::default() }).unwrap_or_else(|e| panic!("{b:?}: {e}"));
         for _ in 0..2 {
             let mut list = device.create_command_list().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &gradients, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &gradients, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             list.draw(&write, 3, 1, 0, 0, &[]).unwrap();
             list.end_render().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             list.draw(&read, 3, 1, 0, 0, &[]).unwrap();
             list.end_render().unwrap();
             device.submit(list).unwrap().wait().unwrap();
@@ -194,7 +194,7 @@ fn views_must_agree() {
         let max = device.capabilities().max_views;
         let (colour, depth, single) = (array(&device, RGBA), array(&device, DEPTH), device.create_texture(TextureDesc::d2(SIZE, SIZE, DEPTH)).unwrap());
         let mut list = device.create_command_list().unwrap();
-        let targets = [ColorTarget { view: &colour, load: Load::DontCare, store: true }];
+        let targets = [ColorTarget { view: &colour, load: Load::DontCare, store: true, resolve: None }];
         let pass = |depth| RenderPassDesc { color: &targets, depth: Some(DepthTarget::new(depth, Load::Clear(1.0), true)) };
         // Arrays of different slice counts are never one pass.
         assert!(matches!(list.begin_render(&pass(&single)), Err(Error::Value(_))), "{:?}", device.backend());
@@ -251,7 +251,7 @@ fn multisampled_views() {
         for _ in 0..2 {
             let mut list = device.create_command_list().unwrap();
             list.begin_render(&RenderPassDesc {
-                color: &[ColorTarget { view: &colour, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true }],
+                color: &[ColorTarget { view: &colour, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true, resolve: None }],
                 depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)),
             })
             .unwrap_or_else(|e| panic!("{b:?}: {e}"));

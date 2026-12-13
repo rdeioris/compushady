@@ -190,7 +190,7 @@ fn command_list_devices() -> Vec<Device> {
 }
 
 fn clear_slice(list: &mut CommandList, view: &Texture, color: [f32; 4]) {
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view, load: Load::Clear(color), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view, load: Load::Clear(color), store: true, resolve: None }], depth: None }).unwrap();
     list.end_render().unwrap();
 }
 
@@ -221,9 +221,9 @@ fn render_into_one_slice() {
         let m = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_mips(2)).unwrap();
         let both = supported!(device, m.view(&ViewDesc::new()));
         let mut list = device.create_command_list().unwrap();
-        assert!(value(list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &both, load: Load::DontCare, store: true }], depth: None })), "{b:?}");
+        assert!(value(list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &both, load: Load::DontCare, store: true, resolve: None }], depth: None })), "{b:?}");
         // A whole array is a multiview pass, one view per slice (tests/multiview.rs).
-        let whole = device.create_command_list().unwrap().begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: true }], depth: None });
+        let whole = device.create_command_list().unwrap().begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: true, resolve: None }], depth: None });
         assert!(if device.capabilities().max_views >= 4 { whole.is_ok() } else { matches!(whole, Err(Error::Unsupported(_))) }, "{b:?}: a whole array");
         clean(&device);
     }
@@ -387,7 +387,7 @@ fn srgb_view_of_a_unorm_texture() {
             continue;
         }
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &srgb, load: Load::Clear([0.5, 0.5, 0.5, 1.0]), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &srgb, load: Load::Clear([0.5, 0.5, 0.5, 1.0]), store: true, resolve: None }], depth: None }).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
         // linear 0.5 is sRGB 188 (0.7354 · 255)

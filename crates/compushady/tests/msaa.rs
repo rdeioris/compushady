@@ -90,7 +90,7 @@ fn pixels(device: &Device, t: &Texture) -> Vec<[u8; 4]> {
 /// The white slanted triangle on black in a pass on `target`.
 fn draw_edge(device: &Device, r: &Rasterizer, target: &Texture) {
     let mut list = device.create_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(BLACK), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(BLACK), store: true, resolve: None }], depth: None }).unwrap();
     list.draw(r, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
     list.end_render().unwrap();
     device.submit(list).unwrap().wait().unwrap();
@@ -206,6 +206,100 @@ fn baked_targets_and_list_resolves() {
     }
 }
 
+/// A pass resolves its samples as it ends (`ColorTarget::resolve`), with or without storing
+/// them: the same pixels as a resolve after the pass, and the samples kept when stored.
+#[test]
+fn a_pass_resolves_its_samples() {
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        let r = raster(&device, "ps", 4, None);
+        // The reference: the samples stored, then resolved by a list.
+        let ms = texture(&device, RGBA, 4);
+        let reference = texture(&device, RGBA, 1);
+        draw_edge(&device, &r, &ms);
+        ms.resolve_to(&reference).unwrap();
+        let expected = pixels(&device, &reference);
+        assert!(expected.iter().any(|p| partial(p[0])), "{backend:?}: no blended edge");
+        for store in [false, true] {
+            let ms = texture(&device, RGBA, 4);
+            let resolved = texture(&device, RGBA, 1);
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store, resolve: Some(&resolved) }], depth: None }).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            assert_eq!(pixels(&device, &resolved), expected, "{backend:?} store {store}");
+            if store {
+                // The stored samples resolve again to the same.
+                let again = texture(&device, RGBA, 1);
+                ms.resolve_to(&again).unwrap();
+                assert_eq!(pixels(&device, &again), expected, "{backend:?}: stored samples");
+            }
+        }
+        // A resolve in a reusable list, submitted twice over a cleared destination.
+        let ms = texture(&device, RGBA, 4);
+        let resolved = texture(&device, RGBA, 1);
+        let mut list = device.create_reusable_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: false, resolve: Some(&resolved) }], depth: None }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+        list.end_render().unwrap();
+        let list = list.finish().unwrap();
+        for round in 0..2 {
+            device.submit_recorded(&list).unwrap().wait().unwrap();
+            assert_eq!(pixels(&device, &resolved), expected, "{backend:?}: reusable, round {round}");
+        }
+        debug_common::clean(&device);
+    }
+}
+
+/// A texture made with `no_storage` is drawn into, resolved into, copied and sampled as any
+/// other, and refused as a UAV.
+#[test]
+fn no_storage_textures_are_everything_but_uavs() {
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        let target = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA).with_no_storage(true)).unwrap();
+        assert!(target.info().texture.is_some_and(|t| t.no_storage), "{backend:?}");
+        draw_edge(&device, &raster(&device, "ps", 1, None), &target);
+        let p = pixels(&device, &target);
+        assert!(p.iter().any(|p| p[0] == 255) && p.iter().any(|p| p[0] == 0), "{backend:?}: drawn");
+        // The destination of a pass's resolve.
+        let ms = texture(&device, RGBA, 4);
+        let r = raster(&device, "ps", 4, None);
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: false, resolve: Some(&target) }], depth: None }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &push(WHITE, 0.0, false)).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert!(pixels(&device, &target).iter().any(|p| partial(p[0])), "{backend:?}: resolved");
+        let cs = shaders::hlsl("RWTexture2D<float4> t : register(u0); [numthreads(1, 1, 1)] void main() { t[uint2(0, 0)] = 1; }", "main", "cs_6_0");
+        let m = message(device.create_compute(&cs, ComputeDesc { uav: &[&target], ..Default::default() }));
+        assert!(m.contains("no_storage"), "{backend:?}: {m}");
+        debug_common::clean(&device);
+    }
+}
+
+/// What a pass's resolve refuses: a target of one sample, another format, a destination that
+/// is a target of the pass.
+#[test]
+fn pass_resolves_refuse_what_resolves_refuse() {
+    for device in devices() {
+        let backend = device.backend();
+        let ms = texture(&device, RGBA, 4);
+        let plain = texture(&device, RGBA, 1);
+        let other = device.create_texture(TextureDesc::d2(SIZE, SIZE, Format::R16G16B16A16_FLOAT)).unwrap();
+        let resolved = texture(&device, RGBA, 1);
+        let mut list = device.create_command_list().unwrap();
+        let one = [ColorTarget { view: &plain, load: Load::Clear(BLACK), store: true, resolve: Some(&resolved) }];
+        assert!(value(list.begin_render(&RenderPassDesc { color: &one, depth: None })), "{backend:?}: one sample");
+        let format = [ColorTarget { view: &ms, load: Load::Clear(BLACK), store: false, resolve: Some(&other) }];
+        assert!(value(list.begin_render(&RenderPassDesc { color: &format, depth: None })), "{backend:?}: format");
+        let twice = [ColorTarget { view: &ms, load: Load::Clear(BLACK), store: false, resolve: Some(&ms) }];
+        assert!(list.begin_render(&RenderPassDesc { color: &twice, depth: None }).is_err(), "{backend:?}: itself");
+        debug_common::clean(&device);
+    }
+}
+
 /// A multisampled depth target tests and writes depth per sample.
 #[test]
 fn multisampled_depth() {
@@ -218,7 +312,7 @@ fn multisampled_depth() {
         let r = raster(&device, "ps", 4, Some(D32));
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc {
-            color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: true }],
+            color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: true, resolve: None }],
             depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), false)),
         })
         .unwrap();
@@ -288,7 +382,7 @@ fn sample_index_shades_per_sample() {
         let (ms, resolved) = (texture(&device, RGBA, 4), texture(&device, RGBA, 1));
         let r = raster(&device, "ps_sample", 4, None);
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear(BLACK), store: true, resolve: None }], depth: None }).unwrap();
         list.draw(&r, 3, 1, 0, 0, &push(WHITE, 0.0, true)).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();
@@ -323,7 +417,7 @@ fn mismatched_sample_counts_are_refused() {
         assert!(value(create(RasterizerDesc { rtv_formats: &[RGBA], samples: 3, ..Default::default() })), "{backend:?}: samples 3");
 
         // A pass: every target has one count, and so do the pipelines drawn in it.
-        let color = |view| ColorTarget { view, load: Load::Load, store: true };
+        let color = |view| ColorTarget { view, load: Load::Load, store: true, resolve: None };
         let mut list = device.create_command_list().unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&ms), color(&plain)], depth: None })), "{backend:?}: two counts in a pass");
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&ms)], depth: Some(DepthTarget::new(&plain_depth, Load::Load, true)) })), "{backend:?}: x1 depth in a x4 pass");
@@ -426,7 +520,7 @@ fn multisampled_textures_refuse_what_they_cannot_do() {
         if let Ok(mut compute) = device.create_command_list_for(QueueKind::Compute) {
             assert!(value(compute.resolve(&ms, &plain)), "{backend:?}: resolve on a compute list");
         }
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::Load, store: true }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &other, load: Load::Load, store: true, resolve: None }], depth: None }).unwrap();
         assert!(value(list.resolve(&ms, &plain)), "{backend:?}: resolve in a pass");
         list.end_render().unwrap();
         list.resolve(&ms, &plain).unwrap();

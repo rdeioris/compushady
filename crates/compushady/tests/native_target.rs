@@ -54,7 +54,7 @@ fn pixels(device: &Device, t: &Texture) -> Vec<u8> {
 
 fn clear(device: &Device, target: &Texture, colour: [f32; 4]) {
     let mut list = device.create_command_list().unwrap();
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(colour), store: true }], depth: None }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: target, load: Load::Clear(colour), store: true, resolve: None }], depth: None }).unwrap();
     list.end_render().unwrap();
     device.submit(list).unwrap().wait().unwrap();
 }
@@ -96,7 +96,7 @@ fn a_depth_target_rests_in_depth_write() {
     for _ in 0..2 {
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc {
-            color: &[ColorTarget { view: &colour, load: Load::Clear(RED), store: true }],
+            color: &[ColorTarget { view: &colour, load: Load::Clear(RED), store: true, resolve: None }],
             depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare }),
         })
         .unwrap();
@@ -138,7 +138,7 @@ float4 ps_swapped(uint view : SV_ViewID) : SV_Target { return view == 0 ? float4
     };
     for (rasterizer, expected) in [(&first, [[255, 0, 0, 255], [0, 0, 255, 255]]), (&second, [[0, 255, 0, 255], [255, 255, 0, 255]]), (&first, [[255, 0, 0, 255], [0, 0, 255, 255]])] {
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &c, load: Load::Clear([0.0; 4]), store: true }], depth: Some(DepthTarget::new(&d, Load::Clear(1.0), true)) }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &c, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: Some(DepthTarget::new(&d, Load::Clear(1.0), true)) }).unwrap();
         list.draw(rasterizer, 3, 1, 0, 0, &[]).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap().wait().unwrap();

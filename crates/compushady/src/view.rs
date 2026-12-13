@@ -354,6 +354,7 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
             "a multisampled texture ({} samples) cannot be bound as a UAV: draw into it, read it as an SRV (Texture2DMS) or resolve it first (resolve_to)",
             parent.samples
         ))),
+        BindingClass::Uav if parent.no_storage => Err(Error::Value(format!("a {name} texture made with no_storage cannot be bound as a UAV"))),
         BindingClass::Uav => {
             if let Some(v) = view {
                 if v.mips.len() != 1 {

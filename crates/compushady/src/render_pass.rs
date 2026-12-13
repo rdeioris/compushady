@@ -32,6 +32,19 @@ pub struct ColorTarget<'a> {
     pub load: Load<[f32; 4]>,
     /// Keep what the pass drew (otherwise the contents are undefined after it).
     pub store: bool,
+    /// Resolve the pass's samples into this texture as the pass ends: a texture of one sample
+    /// with the target's format, size and slices (the rules of
+    /// [`Resource::resolve_to`](crate::Resource::resolve_to)). With `store: false` a tiler
+    /// (Mali, Adreno, Apple) never writes the samples to memory: it averages them in tile
+    /// memory. Backends that cannot resolve in the pass store the target and resolve after it.
+    pub resolve: Option<&'a Texture>,
+}
+
+impl<'a> ColorTarget<'a> {
+    /// A colour target with no resolve.
+    pub fn new(view: &'a Texture, load: Load<[f32; 4]>, store: bool) -> Self {
+        Self { view, load, store, resolve: None }
+    }
 }
 
 /// The depth target of a render pass.
@@ -184,8 +197,11 @@ fn count(c: &Option<(Arc<dyn ResourceImpl>, u64)>) -> Option<(&dyn ResourceImpl,
 /// A pass between `begin_render` and `end_render`: its targets, the commands recorded so far
 /// and the merged uses of all of them (spec §4: their barriers all go before the pass).
 pub(crate) struct OpenPass {
-    /// (view, load, store) of each colour target.
-    pub color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool)>,
+    /// (view, load, store, resolve in the pass) of each colour target.
+    pub color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool, Option<Arc<dyn ResourceImpl>>)>,
+    /// The resolves a backend does not do in the pass: (target, destination), recorded as
+    /// resolves after it ends (their targets stored).
+    pub resolves_after: Vec<(Texture, Texture)>,
     pub depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>)>,
     /// Colour formats in order, and the depth format.
     pub formats: (Vec<Format>, Option<Format>),
@@ -221,13 +237,13 @@ pub(crate) struct OpenPass {
 
 impl OpenPass {
     pub fn new(
-        color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool)>,
+        color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool, Option<Arc<dyn ResourceImpl>>)>,
         depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>)>,
         formats: (Vec<Format>, Option<Format>),
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, depth, formats, size, samples: 1, views: 1, index: None, untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
+        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
     }
 
     /// The index of `p` among the pass's pipelines, added if it is not the last one.

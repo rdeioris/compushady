@@ -175,7 +175,7 @@ fn raster(device: &Device, verts: &Buffer, s: St<'_>) -> Option<Rasterizer> {
 }
 
 fn color(view: &Texture, load: Load<[f32; 4]>) -> ColorTarget<'_> {
-    ColorTarget { view, load, store: true }
+    ColorTarget { view, load, store: true, resolve: None }
 }
 
 /// Open a pass on one colour target.
@@ -419,7 +419,7 @@ fn load_and_store() {
         assert_eq!(pixel(&device, &t, 2, 8), [0, 0, 255, 255], "{backend:?}: Clear replaced the contents");
         // store: false then a readback is undefined: only check it runs.
         let mut list = device.create_command_list().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: false }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: Load::DontCare, store: false, resolve: None }], depth: None }).unwrap();
         list.draw(&r, 3, 1, 0, 0, &solid(RED)).unwrap();
         list.end_render().unwrap();
         submit(&device, list);
@@ -863,7 +863,7 @@ fn heap_draws_in_a_pass() {
         list.end_render().unwrap();
         // DontCare and store: false in a pass with a heap draw (both discard the target).
         let (u, d) = (target(&device), depth(&device));
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &u, load: Load::DontCare, store: false }], depth: Some(DepthTarget { view: &d, load: Load::DontCare, store: false, stencil: Load::DontCare }) }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &u, load: Load::DontCare, store: false, resolve: None }], depth: Some(DepthTarget { view: &d, load: Load::DontCare, store: false, stencil: Load::DontCare }) }).unwrap();
         let hd = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), heap: Some(&heap), push_size: 4, depth: DepthState { compare: CompareOp::Always, ..Default::default() }, ..Default::default() }).unwrap();
         list.draw(&hd, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
@@ -874,7 +874,7 @@ fn heap_draws_in_a_pass() {
         let w = target(&device);
         begin(&mut list, &w, Load::Clear(RED));
         list.end_render().unwrap();
-        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &w, load: Load::Load, store: false }], depth: None }).unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &w, load: Load::Load, store: false, resolve: None }], depth: None }).unwrap();
         list.draw(&h, 3, 1, 0, 0, &index.to_le_bytes()).unwrap();
         list.end_render().unwrap();
         begin(&mut list, &w, Load::Load);

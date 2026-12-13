@@ -584,7 +584,7 @@ fn rays_indirect_refusals_leave_the_list_usable() {
             assert!(value(list.dispatch_rays_indirect(&rt, &sparse, 0, &[])), "{backend:?}: sparse");
         }
         if device.capabilities().rasterizer {
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &texture, load: Load::Clear([0.0; 4]), store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &texture, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None }).unwrap();
             assert!(value(list.dispatch_rays_indirect(&rt, &args, 0, &[])), "{backend:?}: in a pass");
             list.end_render().unwrap();
         }

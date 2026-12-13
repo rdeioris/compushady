@@ -33,7 +33,7 @@ fn main() {
                 texture = Some(device.create_texture(TextureDesc::d2(w.max(1), h.max(1), Format::B8G8R8A8_UNORM)).unwrap());
             }
             let t = texture.as_ref().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: t, load: colour, store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: t, load: colour, store: true, resolve: None }], depth: None }).unwrap();
             list.end_render().unwrap();
             device.submit(list).unwrap();
             window.present(t, 0, 0).unwrap();
@@ -46,7 +46,7 @@ fn main() {
                 texture = None;
             }
             let t = swapchain.acquire().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: colour, store: true }], depth: None }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &t, load: colour, store: true, resolve: None }], depth: None }).unwrap();
             list.end_render().unwrap();
             device.submit(list).unwrap();
             swapchain.present_acquired().unwrap();

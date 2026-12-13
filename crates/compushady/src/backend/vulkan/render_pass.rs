@@ -19,6 +19,9 @@ pub(crate) type Attachment = (vk::ImageView, vk::Format, vk::AttachmentLoadOp, v
 /// The targets of a pass, all `width` x `height`.
 pub(crate) struct PassTargets {
     pub color: Vec<Attachment>,
+    /// Where each colour target's samples are resolved as the pass ends (view, layout); may be
+    /// shorter than `color` (the rest are not resolved).
+    pub resolve: Vec<Option<(vk::ImageView, vk::ImageLayout)>>,
     pub depth: Option<Attachment>,
     /// The stencil plane's load op when the depth target's format has one (always stored; the
     /// depth attachment's clear value carries the stencil clear).
@@ -41,7 +44,15 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             let attachment = |(view, _, load, store, clear, layout): &Attachment| {
                 vk::RenderingAttachmentInfo::default().image_view(*view).image_layout(*layout).load_op(*load).store_op(*store).clear_value(*clear)
             };
-            let colors: Vec<vk::RenderingAttachmentInfo> = t.color.iter().map(attachment).collect();
+            let colors: Vec<vk::RenderingAttachmentInfo> = t
+                .color
+                .iter()
+                .enumerate()
+                .map(|(i, c)| match t.resolve.get(i).copied().flatten() {
+                    Some((view, layout)) => attachment(c).resolve_mode(vk::ResolveModeFlags::AVERAGE).resolve_image_view(view).resolve_image_layout(layout),
+                    None => attachment(c),
+                })
+                .collect();
             let depth = t.depth.as_ref().map(attachment);
             // The same view, in the same layout, with the stencil's own load op.
             let stencil = t.depth.as_ref().zip(t.stencil).map(|(d, load)| attachment(d).load_op(load).store_op(vk::AttachmentStoreOp::STORE));
@@ -84,6 +95,9 @@ pub(crate) struct RenderPassKey {
     pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::AttachmentLoadOp, vk::AttachmentStoreOp, vk::ImageLayout)>,
     /// Samples per pixel of every attachment.
     pub samples: u32,
+    /// The layout of each colour target's resolve attachment (one sample, the target's
+    /// format), attached after the depth target in the order of the colour targets.
+    pub resolve: Vec<Option<vk::ImageLayout>>,
 }
 
 /// A framebuffer: its render pass, the views it attaches (colour targets, then depth) and size.
@@ -116,15 +130,34 @@ impl Logical {
                 .final_layout(layout)
         };
         let (dont_load, dont_store) = (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE);
+        let resolves = key.color.iter().zip(&key.resolve).filter_map(|(c, r)| {
+            r.map(|layout| attachment(c.0, dont_load, vk::AttachmentStoreOp::STORE, dont_load, dont_store, layout).samples(vk::SampleCountFlags::TYPE_1))
+        });
         let attachments: Vec<vk::AttachmentDescription> = key
             .color
             .iter()
             .map(|&(f, l, s, layout)| attachment(f, l, s, dont_load, dont_store, layout))
             .chain(key.depth.iter().map(|&(f, l, s, sl, ss, layout)| attachment(f, l, s, sl, ss, layout)))
+            .chain(resolves)
             .collect();
         let color_refs: Vec<vk::AttachmentReference> = key.color.iter().enumerate().map(|(i, c)| vk::AttachmentReference { attachment: i as u32, layout: c.3 }).collect();
         let depth_ref = vk::AttachmentReference { attachment: key.color.len() as u32, layout: key.depth.map_or(vk::ImageLayout::GENERAL, |d| d.5) };
+        let mut next = (key.color.len() + usize::from(key.depth.is_some())) as u32;
+        let resolve_refs: Vec<vk::AttachmentReference> = key
+            .resolve
+            .iter()
+            .map(|r| match r {
+                Some(layout) => {
+                    next += 1;
+                    vk::AttachmentReference { attachment: next - 1, layout: *layout }
+                }
+                None => vk::AttachmentReference { attachment: vk::ATTACHMENT_UNUSED, layout: vk::ImageLayout::UNDEFINED },
+            })
+            .collect();
         let mut subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_refs);
+        if key.resolve.iter().any(Option::is_some) {
+            subpass = subpass.resolve_attachments(&resolve_refs);
+        }
         if key.depth.is_some() {
             subpass = subpass.depth_stencil_attachment(&depth_ref);
         }
@@ -146,7 +179,8 @@ impl Logical {
             let (sl, ss) = if has_stencil(f) { (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE) } else { (vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE) };
             (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss, general)
         });
-        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples })
+        // A one-subpass render pass is compatible with one that adds resolve attachments.
+        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples, resolve: Vec::new() })
     }
 
     /// The framebuffer of `key` (cached), one layer.
@@ -185,9 +219,10 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
             None => (f, l, s, vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE, layout),
         }),
         samples: t.samples,
+        resolve: t.resolve.iter().map(|r| r.map(|(_, layout)| layout)).collect(),
     };
     let render_pass = logical.render_pass_for(&key)?;
-    let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).collect();
+    let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).chain(t.resolve.iter().flatten().map(|r| r.0)).collect();
     let framebuffer = logical.framebuffer_for(&FramebufferKey { render_pass, views, width: t.width, height: t.height })?;
     let clears: Vec<vk::ClearValue> = t.color.iter().map(|c| c.4).chain(t.depth.map(|d| d.4)).collect();
     let info = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(area).clear_values(&clears);

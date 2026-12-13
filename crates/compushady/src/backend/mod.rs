@@ -205,6 +205,11 @@ pub trait DeviceImpl: Send + Sync {
     fn can_resolve(&self, _format: Format) -> bool {
         false
     }
+    /// A pass resolves its colour targets' samples itself (`ColorTargetImpl::resolve`).
+    /// Otherwise the core stores those targets and records `Op::Resolve` after the pass.
+    fn resolves_in_pass(&self) -> bool {
+        false
+    }
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
     /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
     /// texture; Metal: a depth or stencil plane between textures). `into_texture`: the plane is
@@ -633,6 +638,9 @@ pub struct ColorTargetImpl<'a> {
     pub view: &'a Arc<dyn ResourceImpl>,
     pub load: Load<[f32; 4]>,
     pub store: bool,
+    /// Resolve the samples into this texture as the pass ends (only on a backend whose
+    /// `resolves_in_pass` is true; the core validated it as a resolve destination).
+    pub resolve: Option<&'a Arc<dyn ResourceImpl>>,
 }
 
 /// The depth target of a render pass.

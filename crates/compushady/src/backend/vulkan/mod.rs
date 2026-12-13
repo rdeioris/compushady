@@ -3099,6 +3099,10 @@ impl DeviceImpl for VulkanDevice {
     fn can_resolve(&self, format: Format) -> bool {
         self.logical().is_ok_and(|l| l.format_caps(format).render)
     }
+    /// Resolve attachments: on a tiler the samples are averaged in tile memory.
+    fn resolves_in_pass(&self) -> bool {
+        true
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }
