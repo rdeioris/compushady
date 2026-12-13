@@ -257,7 +257,7 @@ loop {
     let image = swapchain.acquire()?;
     let target = targets.entry_for(&image); // e.g. a Vec of (Texture, Framebuffer) found with Texture::same
     let mut list = device.create_command_list()?;
-    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &image, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true }], depth: None })?;
+    list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &image, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true, resolve: None }], depth: None })?;
     // draw...
     list.end_render()?;
     device.submit(list)?;
@@ -480,7 +480,7 @@ let eyes = device.create_texture(TextureDesc::d2(1024, 1024, Format::R8G8B8A8_UN
 let depth = device.create_texture(TextureDesc::d2(1024, 1024, Format::D32_FLOAT).with_slices(2))?;
 let rasterizer = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[Format::R8G8B8A8_UNORM], dsv_format: Some(Format::D32_FLOAT), cbv: &[&cameras], views: 2, ..Default::default() })?;
 let mut list = device.create_command_list()?;
-list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear([0.0; 4]), store: true }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) })?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: Some(DepthTarget::new(&depth, Load::Clear(1.0), true)) })?;
 list.draw(&rasterizer, 36, 1, 0, 0, &[])?; // both eyes
 list.end_render()?;
 device.submit(list)?.wait()?;
@@ -1917,7 +1917,7 @@ acquire and release: a render pass draws straight into it, with no copy and no t
 let native = NativeResource { version: NATIVE_VERSION, handles: [image, 0], offset: 0, state: NATIVE_STATE_RENDER_TARGET };
 let eye = unsafe { device.adopt_texture(&native, TextureDesc::d2(width, height, Format::R8G8B8A8_UNORM_SRGB))? };
 let mut list = device.create_command_list()?;
-list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eye, load: Load::Clear([0.0; 4]), store: true }], depth: None })?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eye, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None })?;
 list.end_render()?;
 device.submit(list)?.wait()?;
 # Ok(())
@@ -1947,7 +1947,7 @@ let native = NativeResource { version: NATIVE_VERSION, handles: [image, 0], offs
 let eyes = unsafe { device.adopt_texture(&native, TextureDesc::d2(width, height, Format::R8G8B8A8_UNORM_SRGB).with_slices(2))? };
 // Both layers in one pass: a Rasterizer with `views: 2` draws each eye from `SV_ViewID`.
 let mut list = device.create_command_list()?;
-list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear([0.0; 4]), store: true }], depth: None })?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &eyes, load: Load::Clear([0.0; 4]), store: true, resolve: None }], depth: None })?;
 list.end_render()?;
 device.submit(list)?.wait()?;
 # Ok(())
