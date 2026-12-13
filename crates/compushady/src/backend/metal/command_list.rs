@@ -931,6 +931,7 @@ impl MetalCommandList {
                 self.index = Some(IndexBinding { buffer: b, offset: offset as usize, format: index_type(format), size: format.size() as usize, untracked: r.is_untracked() });
                 Ok(())
             }
+            Op::SetVertexBuffer { .. } => Err(Error::Unsupported("vertex buffers on the Metal backend".into())),
             Op::Clear { pipeline: p, color, depth } => {
                 let r = rasterizer(p.as_ref() as &dyn Any)?;
                 self.render_op(r, None, &[], RenderOp::Clear { color, depth }, &[], &[])

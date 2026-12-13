@@ -307,6 +307,7 @@ impl CommandListImpl for WgpuCommandList {
             Op::SetScissor(s) => self.render()?.set_scissor_rect(s.x, s.y, s.width, s.height),
             // The core refuses it: no wgpu device has `Capabilities::shading_rate`.
             Op::SetShadingRate(_) => return Err(Error::Unsupported("variable rate shading on the wgpu backend".into())),
+            Op::SetVertexBuffer { .. } => return Err(Error::Unsupported("vertex buffers on the wgpu backend".into())),
             Op::SetBlendConstant([r, g, b, a]) => self.render()?.set_blend_constant(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let b = as_wgpu(buffer)?.buffer().ok_or_else(|| Error::Value("index buffers must be Buffers".into()))?;

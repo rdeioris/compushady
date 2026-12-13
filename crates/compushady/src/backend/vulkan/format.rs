@@ -130,3 +130,31 @@ pub fn vk_format(f: Format) -> Option<vk::Format> {
 pub fn vk_family(f: Format) -> Vec<vk::Format> {
     Format::ALL.iter().filter(|g| g.view_family() == f.view_family()).filter_map(|g| vk_format(*g)).collect()
 }
+
+/// The Vulkan format of a vertex attribute.
+pub fn attribute_format(f: crate::AttributeFormat) -> vk::Format {
+    use crate::AttributeFormat as A;
+    match f {
+        A::Float32 => vk::Format::R32_SFLOAT,
+        A::Float32x2 => vk::Format::R32G32_SFLOAT,
+        A::Float32x3 => vk::Format::R32G32B32_SFLOAT,
+        A::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
+        A::Float16x2 => vk::Format::R16G16_SFLOAT,
+        A::Float16x4 => vk::Format::R16G16B16A16_SFLOAT,
+        A::Snorm16x2 => vk::Format::R16G16_SNORM,
+        A::Snorm16x4 => vk::Format::R16G16B16A16_SNORM,
+        A::Unorm16x2 => vk::Format::R16G16_UNORM,
+        A::Unorm16x4 => vk::Format::R16G16B16A16_UNORM,
+        A::Snorm8x4 => vk::Format::R8G8B8A8_SNORM,
+        A::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
+        A::Uint8x4 => vk::Format::R8G8B8A8_UINT,
+        A::Uint32 => vk::Format::R32_UINT,
+        A::Uint32x2 => vk::Format::R32G32_UINT,
+        A::Uint32x3 => vk::Format::R32G32B32_UINT,
+        A::Uint32x4 => vk::Format::R32G32B32A32_UINT,
+        A::Sint32 => vk::Format::R32_SINT,
+        A::Sint32x2 => vk::Format::R32G32_SINT,
+        A::Sint32x3 => vk::Format::R32G32B32_SINT,
+        A::Sint32x4 => vk::Format::R32G32B32A32_SINT,
+    }
+}

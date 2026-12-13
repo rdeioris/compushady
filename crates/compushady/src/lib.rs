@@ -91,7 +91,7 @@ pub use shared::{
 };
 pub use shared_timeline::SharedTimeline;
 pub use recorded::RecordedList;
-pub use render_pass::{ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, Viewport};
+pub use render_pass::{AttributeFormat, ColorTarget, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DepthTarget, IndexFormat, Load, Rect, RenderPassDesc, VertexAttribute, VertexBufferLayout, Viewport};
 pub use shaders::{Diagnostic, Severity, Shader, ShaderSource};
 pub use timestamps::TimestampQueries;
 pub use types::*;

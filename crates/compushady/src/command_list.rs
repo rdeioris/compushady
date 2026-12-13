@@ -1609,6 +1609,7 @@ impl CommandList {
         self.check_device(&r.device)?;
         r.check_vertex()?;
         r.check_push(push)?;
+        self.check_vertex_buffers(r, Some((vertices, first_vertex)), Some((instances, first_instance)))?;
         self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_with(r.raster_ref(), stamp, take, vertices, instances, first_vertex, first_instance, push))?;
         self.log_snapped(snap, |s| LoggedOp::draw(r, s, vertices, instances, first_vertex, first_instance, push));
@@ -1639,6 +1640,7 @@ impl CommandList {
         self.kind_allows("draw_indirect", false, false)?;
         self.check_device(&r.device)?;
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDIRECT_ARGS_SIZE)?;
+        self.check_vertex_buffers(r, None, None)?;
         self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
         self.log_snapped(snap, |s| LoggedOp::draw_indirect(r, s, &indirect, push));
@@ -2144,6 +2146,79 @@ impl CommandList {
         Ok(())
     }
 
+    /// Bind vertex buffer `slot` of the following draws of the open render pass: `buffer` from
+    /// `offset` (a multiple of 4), read as the drawing [`Rasterizer`]'s
+    /// [`vertex_buffers`](crate::RasterizerDesc::vertex_buffers) layout `slot` says. Only with
+    /// [`Capabilities::vertex_buffers`](crate::Capabilities::vertex_buffers).
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Buffer, offset: u64) -> Result<()> {
+        let result = self.set_vertex_buffer_now(slot, buffer, offset);
+        self.logged(result, || LoggedOp::SetVertexBuffer { slot, buffer: buffer.clone(), offset })
+    }
+
+    fn set_vertex_buffer_now(&mut self, slot: u32, buffer: &Buffer, offset: u64) -> Result<()> {
+        self.usable()?;
+        self.open_pass("set_vertex_buffer")?;
+        if !self.device.capabilities().vertex_buffers {
+            return Err(Error::Unsupported(format!("vertex buffers on the {} backend (Capabilities::vertex_buffers)", self.device.backend().name())));
+        }
+        self.check_device(&buffer.device)?;
+        if !buffer.info().is_buffer() {
+            return Err(Error::Value("a vertex buffer must be a Buffer".into()));
+        }
+        crate::not_a_buffer_view(buffer, "set_vertex_buffer")?;
+        if buffer.info().heap_type == HeapType::Readback {
+            return Err(Error::Value("a READBACK buffer cannot be a vertex buffer".into()));
+        }
+        if slot as usize >= crate::raster_state::MAX_VERTEX_BUFFERS {
+            return Err(Error::Value(format!("vertex buffer slot {slot} (below {})", crate::raster_state::MAX_VERTEX_BUFFERS)));
+        }
+        if offset % 4 != 0 || offset >= buffer.size() {
+            return Err(Error::Value(format!("invalid vertex buffer offset {offset}: a multiple of 4 below the {} bytes of the buffer", buffer.size())));
+        }
+        let mut uses = Vec::new();
+        self.touch(&mut uses, &buffer.inner, Access::Vertex, Stages::INDEX);
+        self.not_resolved_late(&uses)?;
+        let pass = self.pass.as_mut().unwrap();
+        pass.add_uses(&uses)?;
+        if pass.vertex.len() <= slot as usize {
+            pass.vertex.resize(slot as usize + 1, None);
+        }
+        pass.vertex[slot as usize] = Some((offset, buffer.size()));
+        pass.commands.push(PassCommand::SetVertexBuffer { slot, buffer: buffer.inner.clone(), offset });
+        Ok(())
+    }
+
+    /// The vertex buffers a draw of `r` reads: every slot of its layout with attributes bound in this pass, and,
+    /// where the draw says which vertices (`vertices`: count and first) and instances it reads,
+    /// those inside the buffers. Indexed and indirect draws are not range checked.
+    fn check_vertex_buffers(&self, r: &Rasterizer, vertices: Option<(u32, u32)>, instances: Option<(u32, u32)>) -> Result<()> {
+        let slots = &r.state.vertex;
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let Some(pass) = self.pass.as_ref() else {
+            return Err(Error::Value("a Rasterizer with vertex buffers draws in a render pass".into()));
+        };
+        for (i, s) in slots.iter().enumerate() {
+            // A slot with no attributes is never read, and needs no buffer.
+            let Some(end) = s.attributes.iter().map(|a| (a.offset + a.format.size()) as u64).max() else { continue };
+            let Some((offset, size)) = pass.vertex.get(i).copied().flatten() else {
+                return Err(Error::Value(format!("vertex buffer {i} is not bound: set_vertex_buffer first (in this pass)")));
+            };
+            if let Some((count, first)) = if s.per_instance { instances } else { vertices } {
+                if count == 0 {
+                    continue;
+                }
+                let need = offset + (first as u64 + count as u64 - 1) * s.stride as u64 + end;
+                if need > size {
+                    let what = if s.per_instance { "instances" } else { "vertices" };
+                    return Err(Error::Value(format!("{count} {what} from {first} need {need} bytes of vertex buffer {i}, it has {size}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Draw `indices` indices of the pass's index buffer from `first_index`, `instances` times,
     /// each index plus `base_vertex` giving `SV_VertexID` (see [`Rasterizer`] for D3D12's
     /// `first_instance`).
@@ -2160,6 +2235,7 @@ impl CommandList {
         if end > size {
             return Err(Error::Value(format!("{indices} indices from index {first_index} at offset {offset} need {end} bytes, the index buffer has {size}")));
         }
+        self.check_vertex_buffers(r, None, Some((instances, first_instance)))?;
         self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| {
             l.draw_indexed_with(r.raster_ref(), stamp, take, indices, instances, first_index, base_vertex, first_instance, push)
@@ -2197,6 +2273,7 @@ impl CommandList {
             return Err(Error::Value("draw_indexed_indirect needs set_index_buffer first (in this pass)".into()));
         }
         r.check_draw_indirect(&indirect, push, crate::DRAW_INDEXED_INDIRECT_ARGS_SIZE)?;
+        self.check_vertex_buffers(r, None, None)?;
         self.check_offsets(&r.dynamic_cbv, &r.bindings)?;
         let snap = self.snapped(r.bindings.stamp(), &|| r.snapshot(), |l, stamp, take| l.draw_indexed_indirect_with(r.raster_ref(), stamp, take, indirect, push))?;
         self.log_snapped(snap, |s| LoggedOp::draw_indexed_indirect(r, s, &indirect, push));

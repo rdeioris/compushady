@@ -281,6 +281,7 @@ impl CommandListImpl for FakeList {
             Op::Draw { .. } => "Draw",
             Op::DrawIndexed { .. } => "DrawIndexed",
             Op::SetIndexBuffer { .. } => "SetIndexBuffer",
+            Op::SetVertexBuffer { .. } => "SetVertexBuffer",
             Op::SetViewport(_) => "SetViewport",
             Op::Copy { copy, .. } => {
                 log.copies.push(*copy);
@@ -604,6 +605,7 @@ impl DeviceImpl for FakeDevice {
             shared_memory: false,
             shared_fences: false,
             draw_indirect_count: self.draw_indirect_count(),
+            vertex_buffers: true,
             shading_rate: log.shading_rates.is_some(),
             shading_rate_image: log.shading_rates.is_some_and(|l| l.image),
             max_views: 0,

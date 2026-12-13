@@ -97,7 +97,7 @@ impl Stages {
     pub const INDIRECT: Stages = Stages(32);
     #[cfg_attr(not(all(feature = "vulkan", not(target_arch = "wasm32"))), allow(dead_code))] // Vulkan barriers only.
     pub const HOST: Stages = Stages(64);
-    /// Index buffer reads (Vulkan VERTEX_INPUT).
+    /// Index and vertex buffer reads (Vulkan VERTEX_INPUT).
     pub const INDEX: Stages = Stages(128);
     pub const ALL: Stages = Stages(255);
     pub fn union(self, o: Stages) -> Stages {
@@ -127,6 +127,8 @@ pub(crate) enum Access {
     Common,
     /// An index buffer of a render pass (a read).
     Index,
+    /// A vertex buffer of a render pass (a read).
+    Vertex,
     /// The shading rate image of a render pass (a read).
     ShadingRate,
     /// Reads of more than one kind by one operation (an indirect arguments buffer the pipeline
@@ -136,7 +138,7 @@ pub(crate) enum Access {
 }
 
 /// The accesses that only read, in `Access::read_bit` order.
-const READ_KINDS: [Access; 7] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc, Access::Index, Access::ShadingRate];
+const READ_KINDS: [Access; 8] = [Access::ShaderRead, Access::Constant, Access::AccelRead, Access::Indirect, Access::CopySrc, Access::Index, Access::ShadingRate, Access::Vertex];
 
 impl Access {
     pub fn writes(self) -> bool {

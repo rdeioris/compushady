@@ -182,6 +182,11 @@ pub struct Capabilities {
     /// `Error::Unsupported`. Indirect dispatches, draws and multi-draws without a count work on
     /// every backend.
     pub draw_indirect_count: bool,
+    /// Pipelines read vertex buffers through the GPU's vertex fetch
+    /// ([`RasterizerDesc::vertex_buffers`](crate::RasterizerDesc::vertex_buffers),
+    /// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer)). Vulkan only for
+    /// now; elsewhere a vertex shader reads its vertices from buffers it binds.
+    pub vertex_buffers: bool,
     /// Draws take a shading rate ([`CommandList::set_shading_rate`](crate::CommandList::set_shading_rate),
     /// [`Rasterizer::draw_shaded`](crate::Rasterizer::draw_shaded)): one pixel shader invocation
     /// for a block of pixels. D3D12 with variable rate shading tier 1, Vulkan with

@@ -1021,6 +1021,7 @@ fn single_direct(access: Access, buffer: bool) -> D3D12_RESOURCE_STATES {
         Access::Storage | Access::AccelWrite => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         Access::Indirect => D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         Access::Index => D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        Access::Vertex => D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
         Access::ShadingRate => D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
         Access::CopySrc => D3D12_RESOURCE_STATE_COPY_SOURCE,
         Access::CopyDst => D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1406,6 +1407,7 @@ impl CommandListImpl for D3d12CommandList {
                 let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: unsafe { r.resource.GetGPUVirtualAddress() } + offset, SizeInBytes: size, Format: super::compute::index_format(format) };
                 unsafe { self.list()?.IASetIndexBuffer(Some(&view)) };
             }
+            Op::SetVertexBuffer { .. } => return Err(Error::Unsupported("vertex buffers on the D3D12 backend".into())),
             Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let (v, u) = self.begin_draw(p.as_ref() as &dyn Any, bindings)?;
                 untracked = u;

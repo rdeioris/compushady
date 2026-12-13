@@ -99,6 +99,8 @@ pub(crate) struct RasterState {
     pub samples: u32,
     /// The views a draw renders to (1: no multiview).
     pub views: u32,
+    /// The vertex buffer slots (`RasterizerDesc::vertex_buffers`); empty: none.
+    pub vertex: Vec<crate::render_pass::VertexSlot>,
 }
 
 impl RasterState {
@@ -156,7 +158,11 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
     if let Some(b) = blend.iter().find(|b| b.write_mask.0 > ColorWrites::ALL.0) {
         return Err(Error::Value(format!("write mask {:#x}: only R, G, B and A (0x1, 0x2, 0x4, 0x8) exist", b.write_mask.0)));
     }
-    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1, views: 1 };
+    let vertex = vertex_slots(desc.vertex_buffers)?;
+    if mesh && !vertex.is_empty() {
+        return Err(Error::Value("mesh pipelines have no vertex buffers".into()));
+    }
+    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1, views: 1, vertex };
     if state.uses_dual_source() {
         if state.rtv_formats.len() != 1 {
             return Err(Error::Value("dual-source blending (Src1 factors) needs exactly one colour target".into()));
@@ -169,6 +175,47 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
         return Err(Error::Value("mesh pipelines draw what the mesh shader outputs: topology must be TriangleList".into()));
     }
     Ok(state)
+}
+
+/// The most vertex buffers, and attributes over all of them, a pipeline has: the least every
+/// Vulkan device takes (`maxVertexInputBindings`, `maxVertexInputAttributes`), D3D12's are larger.
+pub const MAX_VERTEX_BUFFERS: usize = 16;
+/// The longest vertex stride (`maxVertexInputBindingStride`'s least).
+pub const MAX_VERTEX_STRIDE: u32 = 2048;
+/// The largest attribute offset (`maxVertexInputAttributeOffset`'s least).
+pub const MAX_ATTRIBUTE_OFFSET: u32 = 2047;
+
+/// Checked vertex buffer layouts.
+fn vertex_slots(layouts: &[crate::VertexBufferLayout<'_>]) -> Result<Vec<crate::render_pass::VertexSlot>> {
+    if layouts.len() > MAX_VERTEX_BUFFERS {
+        return Err(Error::Value(format!("{} vertex buffers (at most {MAX_VERTEX_BUFFERS})", layouts.len())));
+    }
+    let attributes: usize = layouts.iter().map(|l| l.attributes.len()).sum();
+    if attributes > MAX_VERTEX_BUFFERS {
+        return Err(Error::Value(format!("{attributes} vertex attributes (at most {MAX_VERTEX_BUFFERS})")));
+    }
+    let mut seen = 0u32;
+    for (slot, l) in layouts.iter().enumerate() {
+        if l.stride % 4 != 0 || l.stride > MAX_VERTEX_STRIDE {
+            return Err(Error::Value(format!("vertex buffer {slot}: stride {} (a multiple of 4, at most {MAX_VERTEX_STRIDE})", l.stride)));
+        }
+        for a in l.attributes {
+            if a.location >= 32 || seen & (1 << a.location) != 0 {
+                return Err(Error::Value(format!("vertex buffer {slot}: location {} (below 32, once per pipeline)", a.location)));
+            }
+            seen |= 1 << a.location;
+            if a.offset % 4 != 0 || a.offset > MAX_ATTRIBUTE_OFFSET || (l.stride > 0 && a.offset + a.format.size() > l.stride) {
+                return Err(Error::Value(format!(
+                    "vertex buffer {slot}: location {} at offset {} (a multiple of 4, at most {MAX_ATTRIBUTE_OFFSET}, its {} bytes inside the stride of {})",
+                    a.location,
+                    a.offset,
+                    a.format.size(),
+                    l.stride
+                )));
+            }
+        }
+    }
+    Ok(layouts.iter().map(|l| crate::render_pass::VertexSlot { stride: l.stride, per_instance: l.per_instance, attributes: l.attributes.to_vec() }).collect())
 }
 
 /// The sample count of a pipeline: `desc.samples` (0: unset) and the counts of its baked

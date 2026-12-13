@@ -2190,6 +2190,7 @@ impl DeviceImpl for WgpuDevice {
             shared_memory: false,
             shared_fences: false,
             draw_indirect_count: self.draw_indirect_count(),
+            vertex_buffers: false,
             ..Default::default()
         }
     }

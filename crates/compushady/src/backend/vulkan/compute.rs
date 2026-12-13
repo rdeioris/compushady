@@ -741,7 +741,21 @@ impl VulkanCompute {
         let mesh = matches!(geometry, GraphicsStages::Mesh(..));
         Self::build(logical.clone(), &stages, &desc.bindings, Some(graphics), |d, layout, stages| {
             use super::render_pass as rp;
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let vertex_bindings: Vec<vk::VertexInputBindingDescription> = state
+                .vertex
+                .iter()
+                .enumerate()
+                .map(|(i, s)| vk::VertexInputBindingDescription::default().binding(i as u32).stride(s.stride).input_rate(if s.per_instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX }))
+                .collect();
+            let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = state
+                .vertex
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| {
+                    s.attributes.iter().map(move |a| vk::VertexInputAttributeDescription::default().location(a.location).binding(i as u32).format(super::format::attribute_format(a.format)).offset(a.offset))
+                })
+                .collect();
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vertex_bindings).vertex_attribute_descriptions(&vertex_attributes);
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(rp::topology(state.topology));
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let bias = state.depth.bias;

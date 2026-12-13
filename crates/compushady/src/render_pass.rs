@@ -95,6 +95,77 @@ pub struct Rect {
     pub height: u32,
 }
 
+/// The format of a vertex attribute ([`VertexAttribute`]): what the shader's input reads from
+/// the vertex buffer. Floats, normalized and float16 formats arrive as `f32` vectors (a missing
+/// `y`, `z` is 0 and `w` is 1); the integer formats as `u32`/`i32` vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttributeFormat {
+    Float32,
+    Float32x2,
+    Float32x3,
+    Float32x4,
+    Float16x2,
+    Float16x4,
+    Snorm16x2,
+    Snorm16x4,
+    Unorm16x2,
+    Unorm16x4,
+    Snorm8x4,
+    Unorm8x4,
+    Uint8x4,
+    Uint32,
+    Uint32x2,
+    Uint32x3,
+    Uint32x4,
+    Sint32,
+    Sint32x2,
+    Sint32x3,
+    Sint32x4,
+}
+
+impl AttributeFormat {
+    /// Bytes of one attribute.
+    pub fn size(self) -> u32 {
+        use AttributeFormat as F;
+        match self {
+            F::Float16x2 | F::Snorm16x2 | F::Unorm16x2 | F::Snorm8x4 | F::Unorm8x4 | F::Uint8x4 | F::Float32 | F::Uint32 | F::Sint32 => 4,
+            F::Float32x2 | F::Float16x4 | F::Snorm16x4 | F::Unorm16x4 | F::Uint32x2 | F::Sint32x2 => 8,
+            F::Float32x3 | F::Uint32x3 | F::Sint32x3 => 12,
+            F::Float32x4 | F::Uint32x4 | F::Sint32x4 => 16,
+        }
+    }
+}
+
+/// One input of a vertex shader (`@location(location)` in WGSL, `layout(location = ...)` in
+/// SPIR-V), read at `offset` bytes into each vertex (or instance) of its buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexAttribute {
+    pub location: u32,
+    pub format: AttributeFormat,
+    pub offset: u32,
+}
+
+/// A vertex buffer slot of a [`RasterizerDesc`](crate::RasterizerDesc): `stride` bytes from one
+/// vertex to the next (or one instance to the next, `per_instance`), and the attributes read from
+/// it. The buffer itself is bound in a render pass with
+/// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer). Fed by the GPU's
+/// own vertex fetch, which on tilers (Mali, Adreno, PowerVR) is much cheaper than reading the
+/// vertices from a storage buffer in the shader.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VertexBufferLayout<'a> {
+    pub stride: u32,
+    pub per_instance: bool,
+    pub attributes: &'a [VertexAttribute],
+}
+
+/// A [`VertexBufferLayout`] the pipeline keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct VertexSlot {
+    pub stride: u32,
+    pub per_instance: bool,
+    pub attributes: Vec<VertexAttribute>,
+}
+
 /// The type of the indices of an index buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndexFormat {
@@ -141,6 +212,7 @@ pub(crate) enum PassCommand {
     SetBlendConstant([f32; 4]),
     SetShadingRate(crate::ShadingRate),
     SetIndexBuffer { buffer: Arc<dyn ResourceImpl>, offset: u64, format: IndexFormat },
+    SetVertexBuffer { slot: u32, buffer: Arc<dyn ResourceImpl>, offset: u64 },
     Draw { pipeline: u32, bindings: u32, offsets: DynamicOffsets, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32, push: Vec<u8> },
     DrawIndirect { pipeline: u32, bindings: u32, offsets: DynamicOffsets, args: Arc<dyn ResourceImpl>, offset: u64, draw_count: u32, stride: u32, count: Option<(Arc<dyn ResourceImpl>, u64)>, push: Vec<u8> },
     DrawIndexed { pipeline: u32, bindings: u32, offsets: DynamicOffsets, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32, push: Vec<u8> },
@@ -161,6 +233,7 @@ impl PassCommand {
             Self::SetBlendConstant(c) => Op::SetBlendConstant(*c),
             Self::SetShadingRate(r) => Op::SetShadingRate(*r),
             Self::SetIndexBuffer { buffer, offset, format } => Op::SetIndexBuffer { buffer: &**buffer, offset: *offset, format: *format },
+            Self::SetVertexBuffer { slot, buffer, offset } => Op::SetVertexBuffer { slot: *slot, buffer: &**buffer, offset: *offset },
             Self::Draw { pipeline, bindings, offsets, vertices, instances, first_vertex, first_instance, push } => {
                 Op::Draw { pipeline: pass.pipeline(*pipeline), bindings: pass.bindings(*bindings), offsets: offsets.as_slice(), vertices: *vertices, instances: *instances, first_vertex: *first_vertex, first_instance: *first_instance, push }
             }
@@ -212,6 +285,8 @@ pub(crate) struct OpenPass {
     pub views: u32,
     /// The index buffer bound by `set_index_buffer`: (format, offset, buffer size).
     pub index: Option<(IndexFormat, u64, u64)>,
+    /// The vertex buffers bound by `set_vertex_buffer`, by slot: (offset, buffer size).
+    pub vertex: Vec<Option<(u64, u64)>>,
     /// A draw reaches resources the tracker cannot see (a heap or bindless slots) without a
     /// declaration (`CommandList::heap_accesses`).
     pub untracked: bool,
@@ -243,7 +318,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
+        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
     }
 
     /// The index of `p` among the pass's pipelines, added if it is not the last one.

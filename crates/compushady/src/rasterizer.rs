@@ -149,6 +149,13 @@ pub struct RasterizerDesc<'a> {
     /// read it as `SV_ViewID` (HLSL 6.1; WGSL `@builtin(view_index)`). 0 and 1: one view. Not
     /// with baked targets (`rtv`/`dsv`) or mesh shaders.
     pub views: u32,
+    /// The vertex buffers the vertex shader's `@location` inputs read, by slot (empty: none, the
+    /// shader reads its vertices itself). Only with
+    /// [`Capabilities::vertex_buffers`](crate::Capabilities::vertex_buffers) (`Error::Unsupported`
+    /// without) and not with mesh shaders. Every location the shader reads must be among the
+    /// attributes. Such a pipeline draws in a render pass, with every slot bound by
+    /// [`CommandList::set_vertex_buffer`](crate::CommandList::set_vertex_buffer).
+    pub vertex_buffers: &'a [crate::VertexBufferLayout<'a>],
 }
 
 /// Size of the arguments of one indirect draw: 4 x u32 (vertex count, instance count, first
@@ -463,6 +470,14 @@ impl Device {
         }
         if desc.push_size % 4 != 0 {
             return Err(Error::Value(format!("Invalid push size ({}) must be a multiple of 4", desc.push_size)));
+        }
+        if !desc.vertex_buffers.is_empty() {
+            if !self.capabilities().vertex_buffers {
+                return Err(Error::Unsupported(format!("vertex buffers on the {} backend (Capabilities::vertex_buffers)", self.backend().name())));
+            }
+            if !desc.rtv.is_empty() || desc.dsv.is_some() {
+                return Err(Error::Value("a Rasterizer with vertex buffers draws in a render pass: give formats, not baked targets".into()));
+            }
         }
         let size = |t: &Texture| (t.info().width(), t.info().height());
         let mut targets: Vec<&Texture> = desc.rtv.to_vec();

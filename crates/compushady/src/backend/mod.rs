@@ -609,6 +609,8 @@ pub enum Op<'a> {
     SetShadingRate(crate::ShadingRate),
     /// The index buffer of the following indexed draws of this pass.
     SetIndexBuffer { buffer: &'a dyn ResourceImpl, offset: u64, format: IndexFormat },
+    /// Only on backends with `Capabilities::vertex_buffers`.
+    SetVertexBuffer { slot: u32, buffer: &'a dyn ResourceImpl, offset: u64 },
     DrawIndexed {
         pipeline: &'a Arc<dyn RasterizerImpl>,
         bindings: &'a RecordedBindings,

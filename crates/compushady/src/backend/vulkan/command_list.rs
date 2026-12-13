@@ -285,6 +285,7 @@ fn vk_access(access: Access) -> vk::AccessFlags {
         Access::CopyDst => vk::AccessFlags::TRANSFER_WRITE,
         Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
         Access::Index => vk::AccessFlags::INDEX_READ,
+        Access::Vertex => vk::AccessFlags::VERTEX_ATTRIBUTE_READ,
         Access::ShadingRate => vk::AccessFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR,
         Access::ColorTarget | Access::DepthTarget | Access::Common | Access::Reads(_) => unreachable!("handled by vk_stage_access"),
     }
@@ -701,6 +702,11 @@ impl CommandListImpl for VulkanCommandList {
                 let d = &logical.device;
                 let b = resource(buffer)?.buffer().ok_or_else(|| Error::Value("the index buffer must be a Buffer".into()))?;
                 unsafe { d.cmd_bind_index_buffer(cmd, b, offset, render_pass::index_type(format)) };
+            }
+            Op::SetVertexBuffer { slot, buffer, offset } => {
+                let logical = self.logical.clone();
+                let b = resource(buffer)?.buffer().ok_or_else(|| Error::Value("a vertex buffer must be a Buffer".into()))?;
+                unsafe { logical.device.cmd_bind_vertex_buffers(cmd, slot, &[b], &[offset]) };
             }
             Op::DrawIndexed { pipeline: p, bindings, indices, instances, first_index, base_vertex, first_instance, push, offsets } => {
                 let c = pipeline(p.as_ref() as &dyn Any)?;
