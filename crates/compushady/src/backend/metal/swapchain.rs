@@ -185,6 +185,16 @@ impl MetalSwapchain {
         let layer: Retained<CAMetalLayer> = if is_layer {
             // The legacy flow: a CAMetalLayer made by the host.
             unsafe { Retained::retain(ptr as *mut CAMetalLayer) }.ok_or_else(|| Error::Value("invalid CAMetalLayer".into()))?
+        } else if !appkit {
+            // A UIView: its own layer, which its class makes a CAMetalLayer (`layerClass`). A
+            // UIView has no `setWantsLayer:`/`setLayer:` (AppKit's), and its layer is the view's
+            // to size and scale: the host sets `contentsScale` from its screen.
+            let layer: *mut AnyObject = unsafe { msg_send![object, layer] };
+            let is_metal: bool = !layer.is_null() && unsafe { msg_send![&*layer, isKindOfClass: CAMetalLayer::class()] };
+            if !is_metal {
+                return Err(Error::Value("a UIView's layer must be a CAMetalLayer (override layerClass)".into()));
+            }
+            unsafe { Retained::retain(layer as *mut CAMetalLayer) }.ok_or_else(|| Error::Value("invalid CAMetalLayer".into()))?
         } else {
             // An NSView/UIView: back it with a new CAMetalLayer.
             let layer = CAMetalLayer::new();
@@ -306,6 +316,14 @@ impl SwapchainImpl for MetalSwapchain {
     fn size(&self) -> (u32, u32) {
         let s = self.layer.drawableSize();
         (s.width as u32, s.height as u32)
+    }
+
+    /// A CAMetalLayer's drawables keep the size they were given (only an MTKView's layer
+    /// follows its view): the next drawable has the window's new size.
+    fn set_size(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 && self.size() != (width, height) {
+            self.layer.setDrawableSize(objc2_foundation::NSSize { width: width as f64, height: height as f64 });
+        }
     }
 
     fn acquire(&self) -> Result<AcquiredImage> {
