@@ -1354,7 +1354,8 @@ class Compute(_NamedBind):
     ):
         """``bindings``: resources and samplers by name ({"name": resource}), instead of
         ``cbv``/``srv``/``uav``/``samplers`` by slot. ``heap``: a ``DescriptorHeap`` the shader
-        reads every resource from (then no slots, names or bindless). ``dynamic_cbv``: window
+        reads every resource from (then no slots, names or bindless, but TLASes in ``srv``, read at
+        ``t<slot>``: for devices whose heaps cannot hold them). ``dynamic_cbv``: window
         sizes in bytes (multiples of 16) of dynamic constant buffers, CBV slots
         ``0..len(dynamic_cbv)``, read at the offsets ``CommandList.set_dynamic_offsets`` sets
         (``device.has_dynamic_constant_buffers``; not with ``heap``)."""

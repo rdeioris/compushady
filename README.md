@@ -1395,6 +1395,21 @@ It is True on D3D12 with ray tracing and on Vulkan where the driver allows accel
 structures among its mutable descriptors (NVIDIA yes, RADV no), and False on Metal and wgpu.
 Elsewhere `add_srv(tlas)` raises `NotImplementedError`.
 
+**TLASes in the slots of a heap pipeline.** On every device with heaps and ray tracing (RADV
+included), a heap pipeline also takes TLASes in its SRV slots, read at `t<slot>`:
+
+```py
+compute = Compute(shader, heap=heap, srv=[tlas], push_size=8)   # srv: TLASes only
+compute.bind_srv(0, other_tlas)
+```
+
+```hlsl
+RaytracingAccelerationStructure scene : register(t0);
+```
+
+The other resources still come from the heap; any other slot is a `ValueError`. D3D12 reads
+them as root SRVs, and Vulkan from a descriptor set of their own, set 1.
+
 ### Asynchronous work: Fence and asyncio
 
 Every blocking operation has two non-blocking variants:

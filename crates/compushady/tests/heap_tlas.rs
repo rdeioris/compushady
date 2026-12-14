@@ -278,3 +278,84 @@ fn tlas_in_heap_after_gpu_rebuild() {
         clean(&device);
     }
 }
+
+/// A heap pipeline reading its TLAS from SRV slot 0 (`t0`) and its output from the heap.
+const HEAP_SLOT: &str = r#"
+RaytracingAccelerationStructure scene : register(t0);
+struct Push { uint out_index; };
+[[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    RWStructuredBuffer<float> o = ResourceDescriptorHeap[push.out_index];
+    trace(scene, o);
+}
+"#;
+
+/// Devices with ray tracing and descriptor heaps (TLASes in heaps or not), when DXC is there.
+fn heap_slot_devices() -> Vec<(Device, DescriptorHeap)> {
+    if !shaders::dxc::available() {
+        println!("skipped: DXC not available");
+        return Vec::new();
+    }
+    devices()
+        .into_iter()
+        .filter(|d| d.capabilities().raytracing)
+        .filter_map(|d| match d.create_descriptor_heap(DescriptorHeapDesc { resources: 4, samplers: 0 }) {
+            Ok(h) => Some((d, h)),
+            Err(Error::Unsupported(_)) => {
+                println!("skipped: {:?} has no descriptor heaps", d.backend());
+                None
+            }
+            Err(e) => panic!("{:?}: {e}", d.backend()),
+        })
+        .collect()
+}
+
+/// A heap pipeline takes TLASes in SRV slots, on devices whose heaps cannot hold them too
+/// (D3D12: a root SRV, Vulkan: set 1). Rebinding the slot while a recorded list holds the
+/// first TLAS leaves that list's trace alone.
+#[test]
+fn tlas_in_slot_of_heap_pipeline() {
+    for (device, heap) in heap_slot_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let (near, far) = (scene(&device, &blas, 3.0), scene(&device, &blas, 6.0));
+        let out = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
+        let io = heap.add_uav(&out).unwrap();
+        let c = device
+            .create_compute(&shaders::hlsl(format!("{TRACE}{HEAP_SLOT}"), "main", "cs_6_6"), ComputeDesc { heap: Some(&heap), srv: &[near.resource()], push_size: 4, ..Default::default() })
+            .unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.heap_accesses(&[(&out, HeapAccess::Write)]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &bytes(&[io])).unwrap();
+        // Rebound after recording: the list keeps the near box.
+        c.bind_srv(0, far.resource()).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_hit(backend, hit(&device, &out), 2.5, "heap pipeline slot, recorded before the rebind");
+        let mut list = device.create_command_list().unwrap();
+        list.heap_accesses(&[(&out, HeapAccess::Write)]).unwrap();
+        list.dispatch(&c, 1, 1, 1, &bytes(&[io])).unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        assert_hit(backend, hit(&device, &out), 5.5, "heap pipeline slot, rebound");
+        clean(&device);
+    }
+}
+
+/// A heap pipeline's slots are TLAS SRVs only: a buffer there, or bound there, is refused.
+#[test]
+fn heap_pipeline_slots_are_tlases_only() {
+    for (device, heap) in heap_slot_devices() {
+        let backend = device.backend();
+        let blas = box_blas(&device);
+        let tlas = scene(&device, &blas, 3.0);
+        let buffer = gpu_buffer(&device, &bytes(&[0f32; 2]), 4);
+        let source = shaders::hlsl(format!("{TRACE}{HEAP_SLOT}"), "main", "cs_6_6");
+        let mixed = device.create_compute(&source, ComputeDesc { heap: Some(&heap), srv: &[&buffer], push_size: 4, ..Default::default() });
+        assert!(matches!(mixed, Err(Error::Value(_))), "{backend:?}: a buffer SRV: {:?}", mixed.err());
+        let c = device.create_compute(&source, ComputeDesc { heap: Some(&heap), srv: &[tlas.resource()], push_size: 4, ..Default::default() }).unwrap();
+        assert!(matches!(c.bind_srv(0, &buffer), Err(Error::Value(_))), "{backend:?}: a buffer bound");
+        assert!(matches!(c.bind_uav(0, &buffer), Err(Error::Value(_))), "{backend:?}: a UAV bound");
+        clean(&device);
+    }
+}

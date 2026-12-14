@@ -846,7 +846,7 @@ impl Device {
     /// precompiled [`ShaderBlob`].
     pub fn create_compute(&self, shader: &impl ShaderSource, desc: ComputeDesc<'_>) -> Result<Compute> {
         self.alive()?;
-        heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
+        heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.srv, desc.bindless, desc.dynamic_cbv.len())?;
         heap::check_bindless_slots(desc.bindless, desc.srv)?;
         let lists = binding_lists(|| shader.reflection(), || shader.declared_reflection(), desc.cbv, desc.srv, desc.uav, desc.samplers, desc.named, desc.named_samplers)?;
         check_dynamic_cbv(self, desc.dynamic_cbv, &lists.cbv, &[shader as &dyn ShaderSource], desc.bindless > 0)?;
@@ -1950,7 +1950,9 @@ impl Sampler {
 pub struct ComputeDesc<'a> {
     /// Read every resource and sampler from this heap (`ResourceDescriptorHeap[i]`,
     /// `SamplerDescriptorHeap[i]`, Shader Model 6.6) instead of slots: the slot lists, `named`
-    /// and `bindless` stay empty. Push constants are at `b0`.
+    /// and `bindless` stay empty, but `srv` may hold TLASes (read at `t<slot>`), for devices
+    /// whose heaps cannot hold them (`Capabilities::heap_acceleration_structures` false, RADV).
+    /// Push constants are at `b0`.
     pub heap: Option<&'a DescriptorHeap>,
     pub cbv: &'a [&'a Resource],
     pub srv: &'a [&'a Resource],
@@ -2386,8 +2388,9 @@ impl Compute {
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
         self.device.alive()?;
         crate::view::check_bindable(class, r)?;
-        if self.heap.is_some() {
-            return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
+        // A heap pipeline's slots are its TLAS SRVs (`ComputeDesc::heap`).
+        if self.heap.is_some() && !(class == BindingClass::Srv && r.inner.is_acceleration_structure()) {
+            return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind but TLAS SRVs: put the resource in the heap".into()));
         }
         self.bindings.bind(class, index, &r.inner, || self.inner.bind(class, index, &r.inner))
     }

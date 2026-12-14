@@ -266,15 +266,17 @@ pub(crate) fn check_bindless_slots(bindless: u32, srv: &[&Resource]) -> Result<(
     }
 }
 
-/// Pipelines reading a heap get nothing from slots, and have no dynamic constant buffers
-/// (`dynamic_cbv`: they are slots; plan 2026-12-04-bindless-gaps Q2).
-pub(crate) fn check_heap_pipeline(heap: Option<&DescriptorHeap>, slot_items: usize, bindless: u32, dynamic_cbv: usize) -> Result<()> {
+/// Pipelines reading a heap get nothing from slots but TLASes in SRV slots (for devices whose
+/// heaps cannot hold acceleration structures, `Capabilities::heap_acceleration_structures`
+/// false), and have no dynamic constant buffers (`dynamic_cbv`: they are slots; plan
+/// 2026-12-04-bindless-gaps Q2). `slot_items` counts every slot item but `srv`'s.
+pub(crate) fn check_heap_pipeline(heap: Option<&DescriptorHeap>, slot_items: usize, srv: &[&Resource], bindless: u32, dynamic_cbv: usize) -> Result<()> {
     if heap.is_some() && dynamic_cbv > 0 {
         return Err(Error::Unsupported("dynamic constant buffers on heap pipelines".into()));
     }
-    if heap.is_some() && (slot_items > 0 || bindless > 0) {
+    if heap.is_some() && (slot_items > 0 || bindless > 0 || srv.iter().any(|r| !r.inner.is_acceleration_structure())) {
         return Err(Error::Value(
-            "a pipeline using a DescriptorHeap reads every resource from it: leave cbv/srv/uav/samplers, named and bindless empty (pass indices in push constants or buffers)".into(),
+            "a pipeline using a DescriptorHeap reads every resource from it but TLASes in srv: leave cbv/uav/samplers, named and bindless empty, and srv to acceleration structures (pass indices in push constants or buffers)".into(),
         ));
     }
     Ok(())

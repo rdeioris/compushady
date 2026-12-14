@@ -287,6 +287,8 @@ pub(crate) struct D3d12BindingVersion {
     /// The GPU address each dynamic constant buffer slot shows at offset 0 (its root CBV's,
     /// before the operation's offset): the bound buffer's, plus a buffer view's offset.
     root_cbvs: Vec<AtomicU64>,
+    /// The GPU address of the TLAS each SRV slot shows (heap pipelines: their root SRVs).
+    root_srvs: Vec<AtomicU64>,
     /// Fence values (per queue) of the last submitted work using the heaps.
     last_use: Stamps,
     /// `GetGPUDescriptorHandleForHeapStart` of `resources` (plus `offset`) and of `samplers`,
@@ -562,6 +564,16 @@ fn root_cbv(register: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PA
     }
 }
 
+/// A root SRV at `t<register>`: a TLAS a heap pipeline reads from a slot. Its address is set on
+/// every operation, as the root CBVs'.
+fn root_srv(register: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } },
+        ShaderVisibility: visibility,
+    }
+}
+
 /// The DWORDs of a root signature of `params` (at most `MAX_ROOT_DWORDS`): a table costs one,
 /// root constants one per value, a root descriptor two.
 fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
@@ -599,6 +611,8 @@ enum Param {
     Push,
     /// A root CBV showing dynamic constant buffer slot `n` (`ComputeDescImpl::dynamic_cbv`).
     RootCbv(u32),
+    /// A root SRV showing the TLAS of SRV slot `n` (heap pipelines, `t<n>`).
+    RootSrv(u32),
 }
 
 /// What a set of stages (`visibility`) reads, by register: one table of resources, one of
@@ -1225,7 +1239,16 @@ impl D3d12Compute {
             .map(|s| s.as_ref().map(|s| s.as_any().downcast_ref::<D3d12Sampler>().ok_or_else(|| Error::Value("Expected a d3d12 Sampler object".into()))).transpose())
             .collect::<Result<_>>()?;
 
-        let counts = if desc.bindless > 0 { [desc.bindless; 3] } else { [cbv.len() as u32, desc.srv.len() as u32, uav.len() as u32] };
+        // A heap pipeline has no resource table: its SRV slots (TLASes only, the core checked)
+        // are root SRVs.
+        let counts = if desc.bindless > 0 {
+            [desc.bindless; 3]
+        } else if global_heaps.is_some() {
+            [0; 3]
+        } else {
+            [cbv.len() as u32, desc.srv.len() as u32, uav.len() as u32]
+        };
+        let root_srv_slots: Vec<u32> = if global_heaps.is_some() { desc.srv.iter().enumerate().filter(|(_, r)| r.is_some()).map(|(i, _)| i as u32).collect() } else { Vec::new() };
         let segments = segments(shaders.len(), visibility, desc, counts)?;
         let volatile = if desc.bindless > 0 { D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE } else { D3D12_DESCRIPTOR_RANGE_FLAG_NONE };
         let shader_bindings: Vec<_> = shaders.iter().map(|s| dxil_bindings(&s.code)).collect();
@@ -1318,6 +1341,10 @@ impl D3d12Compute {
             params.push(root_cbv(register, visibility));
             param_kinds.push(Param::RootCbv(slot));
         }
+        for &slot in &root_srv_slots {
+            params.push(root_srv(slot, D3D12_SHADER_VISIBILITY_ALL));
+            param_kinds.push(Param::RootSrv(slot));
+        }
         let dwords = root_dwords(&params);
         if dwords > MAX_ROOT_DWORDS {
             return Err(Error::Unsupported(format!(
@@ -1398,6 +1425,7 @@ impl D3d12Compute {
                     samplers,
                     global: true,
                     root_cbvs: Vec::new(),
+                    root_srvs: (0..desc.srv.len()).map(|_| AtomicU64::new(0)).collect(),
                     last_use: Stamps::default(),
                 }
             }
@@ -1414,6 +1442,7 @@ impl D3d12Compute {
                     samplers: samplers_heap,
                     global: false,
                     root_cbvs: (0..dynamic).map(|_| AtomicU64::new(0)).collect(),
+                    root_srvs: Vec::new(),
                     last_use: Stamps::default(),
                 }
             }
@@ -1470,7 +1499,24 @@ impl D3d12Compute {
         // `strong_count` is a relaxed load: order it before reading `last_use`, which the last
         // holder stamped before letting go of its `Arc`.
         std::sync::atomic::fence(Ordering::Acquire);
-        if held || current.busy() {
+        if (held || current.busy()) && current.global {
+            // A heap pipeline's version: the application's heaps, and the root SRVs' addresses.
+            if current.root_srvs.is_empty() {
+                return Err(Error::Value("this pipeline has no bindings to change".into()));
+            }
+            *current = Arc::new(D3d12BindingVersion {
+                logical: self.logical.clone(),
+                starts: current.starts,
+                resources: current.resources.clone(),
+                table: None,
+                offset: 0,
+                samplers: current.samplers.clone(),
+                global: true,
+                root_cbvs: Vec::new(),
+                root_srvs: current.root_srvs.iter().map(|a| AtomicU64::new(a.load(Ordering::Relaxed))).collect(),
+                last_use: Stamps::default(),
+            });
+        } else if held || current.busy() {
             let Some(staging) = &self.staging else { return Err(Error::Value("this pipeline has no bindings to change".into())) };
             let total = self.positions.len() as u32;
             let (page, slot) = self.free_table(total)?;
@@ -1494,6 +1540,7 @@ impl D3d12Compute {
                 samplers: current.samplers.clone(),
                 global: false,
                 root_cbvs: current.root_cbvs.iter().map(|a| AtomicU64::new(a.load(Ordering::Relaxed))).collect(),
+                root_srvs: Vec::new(),
                 last_use: Stamps::default(),
             });
         }
@@ -1561,6 +1608,14 @@ impl D3d12Compute {
         };
         if class != BindingClass::Srv {
             return Err(Error::Value("acceleration structures can only be bound as SRVs".into()));
+        }
+        // A heap pipeline: the slot's root SRV.
+        if self.params.contains(&Param::RootSrv(index)) {
+            let current = self.writable()?;
+            if let Some(address) = current.root_srvs.get(index as usize) {
+                address.store(accel.gpu_address(), Ordering::Relaxed);
+            }
+            return Ok(());
         }
         for position in self.positions_of(class, index)? {
             self.write_slot(position, |handle| {
@@ -1681,7 +1736,7 @@ impl D3d12Compute {
                     let (heap, first) = match *p {
                         Param::Resources(first) => (0, first),
                         Param::Samplers(first) => (1, first),
-                        Param::Push | Param::RootCbv(_) => return None,
+                        Param::Push | Param::RootCbv(_) | Param::RootSrv(_) => return None,
                     };
                     addresses[heap].map(|base| (i as u32, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base + first as u64 * increments[heap] }))
                 })
@@ -1707,6 +1762,13 @@ impl D3d12Compute {
                     _ => None,
                 })
             };
+            // Heap pipelines' TLAS slots, set on every operation too.
+            let root_srvs = || {
+                self.params.iter().enumerate().filter_map(|(i, p)| match *p {
+                    Param::RootSrv(slot) => Some((i as u32, version.root_srvs.get(slot as usize).map_or(0, |a| a.load(Ordering::Relaxed)))),
+                    _ => None,
+                })
+            };
             if let Some(g) = &self.graphics {
                 if new_root {
                     list.SetGraphicsRootSignature(&self.root_signature);
@@ -1723,6 +1785,9 @@ impl D3d12Compute {
                 }
                 for (param, address) in root_cbvs() {
                     list.SetGraphicsRootConstantBufferView(param, address);
+                }
+                for (param, address) in root_srvs() {
+                    list.SetGraphicsRootShaderResourceView(param, address);
                 }
                 if !in_pass {
                     let rtvs = g.rtv_handles(&self.logical);
@@ -1753,6 +1818,9 @@ impl D3d12Compute {
                 }
                 for (param, address) in root_cbvs() {
                     list.SetComputeRootConstantBufferView(param, address);
+                }
+                for (param, address) in root_srvs() {
+                    list.SetComputeRootShaderResourceView(param, address);
                 }
             }
         }

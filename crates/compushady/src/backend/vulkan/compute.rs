@@ -535,7 +535,8 @@ pub(crate) struct VulkanBindingVersion {
     pub set: vk::DescriptorSet,
     /// `None` for pipelines reading an application descriptor heap (its set is the heap's).
     pool: Option<Arc<SetPool>>,
-    /// Set 1 of a pipeline with dynamic constant buffers (null and `None` without).
+    /// Set 1 of a pipeline with dynamic constant buffers, or of a heap pipeline with TLAS slots
+    /// (null and `None` without).
     dynamic: vk::DescriptorSet,
     dynamic_pool: Option<Arc<SetPool>>,
     /// Timeline values (per queue) of the last submitted work using the set.
@@ -566,7 +567,7 @@ impl Drop for VulkanBindingVersion {
 struct Bindings {
     current: Arc<VulkanBindingVersion>,
     written: BTreeSet<(u32, u32)>,
-    /// The bindings written in set 1 (dynamic constant buffers).
+    /// The bindings written in set 1 (dynamic constant buffers, or a heap pipeline's TLASes).
     dynamic_written: BTreeSet<u32>,
 }
 
@@ -582,7 +583,7 @@ pub struct VulkanCompute {
     bindless: u32,
     /// The window of each dynamic constant buffer (CBV slots `0..len`, in set 1).
     dynamic_cbv: Vec<u32>,
-    /// Set 1's pool (`None` without dynamic constant buffers).
+    /// Set 1's pool (`None` without dynamic constant buffers or a heap pipeline's TLAS slots).
     dynamic_sets: Option<Arc<SetPool>>,
     /// Descriptor type per binding (non-bindless pipelines must keep types stable).
     types: Mutex<HashMap<u32, vk::DescriptorType>>,
@@ -1071,10 +1072,20 @@ impl VulkanCompute {
 
         // Storage images take the format of the texture bound to them, whatever the compiler
         // inferred (old DXC: Rgba32f for RWTexture2D<float4>); drivers do not convert.
+        // A heap pipeline's set 0 is the heap's: its TLAS slots (the core let only those through)
+        // are in set 1, as dynamic constant buffers are elsewhere (a heap pipeline has none).
+        let heap_tlas = desc.heap.is_some() && !accels.is_empty();
         for (words, _, _) in sources.iter_mut() {
             for i in 0..dynamic {
                 if let Some(patched) = patch_descriptor_set(words, BindingClass::Cbv.spirv_base() + i, 1) {
                     *words = patched;
+                }
+            }
+            if heap_tlas {
+                for (i, _) in &accels {
+                    if let Some(patched) = patch_descriptor_set(words, BindingClass::Srv.spirv_base() + i, 1) {
+                        *words = patched;
+                    }
                 }
             }
             if desc.bindless == 0 {
@@ -1168,6 +1179,8 @@ impl VulkanCompute {
         } else {
             None
         };
+        // A heap pipeline's TLAS slots: set 1 is the pipeline's own set (its layout holds them only).
+        let dynamic_sets = if heap_tlas { Some(Arc::new(SetPool::new(logical.clone(), set_layout, pool_sizes.clone(), false))) } else { dynamic_sets };
         let dynamic_set = match &dynamic_sets {
             Some(pool) => pool.acquire()?,
             None => vk::DescriptorSet::null(),
@@ -1177,9 +1190,11 @@ impl VulkanCompute {
         // of its own (empty) one.
         let (sets, current, mut set_layouts) = match desc.heap {
             Some(h) => {
-                unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+                if !heap_tlas {
+                    unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+                }
                 let h = h.as_any().downcast_ref::<super::heap::VulkanDescriptorHeap>().ok_or_else(|| Error::Value("Expected a vulkan DescriptorHeap".into()))?;
-                (None, VulkanBindingVersion { set: h.set, pool: None, dynamic: vk::DescriptorSet::null(), dynamic_pool: None, last_use: Stamps::default() }, vec![h.layout])
+                (None, VulkanBindingVersion { set: h.set, pool: None, dynamic: dynamic_set, dynamic_pool: dynamic_sets.clone(), last_use: Stamps::default() }, vec![h.layout])
             }
             None => {
                 let pool = Arc::new(SetPool::new(logical.clone(), set_layout, pool_sizes, desc.bindless > 0));
@@ -1260,7 +1275,20 @@ impl VulkanCompute {
     fn writable(&self) -> Result<MutexGuard<'_, Bindings>> {
         let mut b = self.bindings.lock().unwrap();
         let busy = Arc::strong_count(&b.current) > 1 || !b.current.last_use.done(|q| self.logical.completed(q));
-        if busy {
+        if busy && self.sets.is_none() {
+            // A heap pipeline: set 0 is the heap's, set 1 its TLAS slots.
+            let dynamic_pool = self.dynamic_sets.as_ref().ok_or_else(|| Error::Value("a pipeline reading a descriptor heap has no bindings to change".into()))?;
+            let dynamic = dynamic_pool.acquire()?;
+            let copies: Vec<_> = b
+                .dynamic_written
+                .iter()
+                .map(|&binding| vk::CopyDescriptorSet::default().src_set(b.current.dynamic).src_binding(binding).dst_set(dynamic).dst_binding(binding).descriptor_count(1))
+                .collect();
+            if !copies.is_empty() {
+                unsafe { self.logical.device.update_descriptor_sets(&[], &copies) };
+            }
+            b.current = Arc::new(VulkanBindingVersion { set: b.current.set, pool: None, dynamic, dynamic_pool: Some(dynamic_pool.clone()), last_use: Stamps::default() });
+        } else if busy {
             let pool = self.sets.as_ref().ok_or_else(|| Error::Value("a pipeline reading a descriptor heap has no bindings to change".into()))?;
             let set = pool.acquire()?;
             let copies: Vec<_> = b
@@ -1317,14 +1345,20 @@ impl VulkanCompute {
         }
         let handles = [a.handle];
         let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);
+        // A heap pipeline's TLAS slots are in set 1.
+        let heap = self.sets.is_none();
         let mut write = vk::WriteDescriptorSet::default()
-            .dst_set(b.current.set)
+            .dst_set(if heap { b.current.dynamic } else { b.current.set })
             .dst_binding(binding)
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .push_next(&mut accel);
         write.descriptor_count = 1;
         unsafe { self.logical.device.update_descriptor_sets(&[write], &[]) };
-        b.written.insert((binding, 0));
+        if heap {
+            b.dynamic_written.insert(binding);
+        } else {
+            b.written.insert((binding, 0));
+        }
         if self.bindless > 0 {
             let element = self.bindless + index;
             let mut accel = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&handles);

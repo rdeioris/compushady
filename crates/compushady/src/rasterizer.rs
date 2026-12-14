@@ -524,7 +524,7 @@ impl Device {
             }
         }
         let state = Arc::new(state);
-        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.srv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.bindless, desc.dynamic_cbv.len())?;
+        crate::heap::check_heap_pipeline(desc.heap, desc.cbv.len() + desc.uav.len() + desc.samplers.len() + desc.named.len() + desc.named_samplers.len(), desc.srv, desc.bindless, desc.dynamic_cbv.len())?;
         crate::heap::check_bindless_slots(desc.bindless, desc.srv)?;
         // Names are looked up in every stage.
         let lists = crate::binding_lists(
@@ -853,8 +853,9 @@ impl Rasterizer {
     fn bind(&self, class: BindingClass, index: u32, r: &Resource) -> Result<()> {
         self.device.alive()?;
         crate::view::check_bindable(class, r)?;
-        if self.heap.is_some() {
-            return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind: put the resource in the heap".into()));
+        // A heap pipeline's slots are its TLAS SRVs (`ComputeDesc::heap`).
+        if self.heap.is_some() && !(class == BindingClass::Srv && r.inner.is_acceleration_structure()) {
+            return Err(Error::Value("a pipeline using a DescriptorHeap has no slots to bind but TLAS SRVs: put the resource in the heap".into()));
         }
         self.bindings.bind(class, index, r.backend_impl(), || self.inner.bind(class, index, r.backend_impl()))
     }

@@ -1299,7 +1299,8 @@ pub struct ComputeDescImpl<'a> {
     /// Number of bindless slots per class (0 = classic binding).
     pub bindless: u32,
     /// An application descriptor heap: the pipeline reads every resource and sampler from it
-    /// (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`); the lists above are then empty.
+    /// (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`); the lists above are then empty,
+    /// but `srv` may hold TLASes (acceleration structures only: D3D12 root SRVs, Vulkan set 1).
     pub heap: Option<&'a Arc<dyn DescriptorHeapImpl>>,
     /// Dynamic constant buffers: CBV slots `0..dynamic_cbv.len()` are read at a byte offset
     /// given per operation (the `offsets` of the pipeline `Op`s), and `dynamic_cbv[i]` is the
