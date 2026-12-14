@@ -1890,7 +1890,7 @@ impl CommandList {
         for c in desc.color {
             if let Some(r) = c.resolve {
                 self.check_device(&r.device)?;
-                c.view.check_resolve(r)?;
+                c.view.check_resolve_of(r, self.device.inner.resolves_integer_in_pass())?;
             }
         }
         let in_pass = self.device.inner.resolves_in_pass();

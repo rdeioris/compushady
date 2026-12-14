@@ -1217,6 +1217,10 @@ swapchain.present(resolved)
 * Colour formats resolve. Depth and integer formats do not (`NotImplementedError`): bind the
   texture as an SRV and read its samples in a shader, `Texture2DMS<float4> t;
   t.Load(pixel, sample)`. That works for any multisampled texture, on every backend.
+  In Rust, a render pass can resolve an integer colour target (`ColorTarget::resolve`) where
+  `Device::resolves_integer_in_pass()` (Vulkan with dynamic rendering): each pixel takes its
+  sample zero, the value of the one fragment that covered it. Use it to keep per-pixel data
+  (a depth, an id) beside an anti-aliased colour in one pass.
 * A pixel shader that takes `SV_SampleIndex` runs once per sample instead of once per pixel.
 * A multisampled texture has one mip and one slice, is never sparse, shared or placed in a
   heap, and cannot be a UAV. Asking for a count that `get_sample_counts(format)` does not list

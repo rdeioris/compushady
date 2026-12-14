@@ -3104,6 +3104,10 @@ impl DeviceImpl for VulkanDevice {
     fn resolves_in_pass(&self) -> bool {
         true
     }
+    /// `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`, which dynamic rendering resolves integer formats by.
+    fn resolves_integer_in_pass(&self) -> bool {
+        self.logical().is_ok_and(|l| l.dynamic_rendering.is_some())
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }

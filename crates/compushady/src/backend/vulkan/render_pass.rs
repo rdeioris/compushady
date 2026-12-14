@@ -19,9 +19,10 @@ pub(crate) type Attachment = (vk::ImageView, vk::Format, vk::AttachmentLoadOp, v
 /// The targets of a pass, all `width` x `height`.
 pub(crate) struct PassTargets {
     pub color: Vec<Attachment>,
-    /// Where each colour target's samples are resolved as the pass ends (view, layout); may be
-    /// shorter than `color` (the rest are not resolved).
-    pub resolve: Vec<Option<(vk::ImageView, vk::ImageLayout)>>,
+    /// Where each colour target's samples are resolved as the pass ends (view, layout, and
+    /// whether the format is an integer one: sample zero, not the average); may be shorter
+    /// than `color` (the rest are not resolved).
+    pub resolve: Vec<Option<(vk::ImageView, vk::ImageLayout, bool)>>,
     pub depth: Option<Attachment>,
     /// The stencil plane's load op when the depth target's format has one (always stored; the
     /// depth attachment's clear value carries the stencil clear).
@@ -49,7 +50,11 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
                 .iter()
                 .enumerate()
                 .map(|(i, c)| match t.resolve.get(i).copied().flatten() {
-                    Some((view, layout)) => attachment(c).resolve_mode(vk::ResolveModeFlags::AVERAGE).resolve_image_view(view).resolve_image_layout(layout),
+                    Some((view, layout, integer)) => {
+                        // Integer formats have no average: dynamic rendering takes sample zero.
+                        let mode = if integer { vk::ResolveModeFlags::SAMPLE_ZERO } else { vk::ResolveModeFlags::AVERAGE };
+                        attachment(c).resolve_mode(mode).resolve_image_view(view).resolve_image_layout(layout)
+                    }
                     None => attachment(c),
                 })
                 .collect();
@@ -219,9 +224,12 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
             None => (f, l, s, vk::AttachmentLoadOp::DONT_CARE, vk::AttachmentStoreOp::DONT_CARE, layout),
         }),
         samples: t.samples,
-        resolve: t.resolve.iter().map(|r| r.map(|(_, layout)| layout)).collect(),
+        resolve: t.resolve.iter().map(|r| r.map(|(_, layout, _)| layout)).collect(),
     };
     let render_pass = logical.render_pass_for(&key)?;
+    if t.resolve.iter().flatten().any(|r| r.2) {
+        return Err(crate::Error::Unsupported("an integer target's resolve without VK_KHR_dynamic_rendering".into()));
+    }
     let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).chain(t.resolve.iter().flatten().map(|r| r.0)).collect();
     let framebuffer = logical.framebuffer_for(&FramebufferKey { render_pass, views, width: t.width, height: t.height })?;
     let clears: Vec<vk::ClearValue> = t.color.iter().map(|c| c.4).chain(t.depth.map(|d| d.4)).collect();

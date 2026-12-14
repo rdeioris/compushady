@@ -629,6 +629,15 @@ impl Device {
         Ok(())
     }
 
+    /// A render pass can resolve a multisampled integer colour target (`*_UINT`, `*_SINT`):
+    /// its [`ColorTarget::resolve`] then takes each pixel's sample zero, the value of the one
+    /// fragment that covered that sample. A resolve outside a pass
+    /// ([`Resource::resolve_to`], [`CommandList::resolve`]) still refuses integer formats.
+    /// Vulkan with dynamic rendering; false elsewhere.
+    pub fn resolves_integer_in_pass(&self) -> bool {
+        self.inner.resolves_integer_in_pass()
+    }
+
     /// The sample counts a 2D texture of `format` can have on this device
     /// ([`TextureDesc::samples`]), in ascending order: always 1 for a format the device has,
     /// then those of 2, 4 and 8 the device renders into. Empty for a format the device lacks.
@@ -1673,6 +1682,12 @@ impl Resource {
 
     /// Validate a resolve into `dst` (one-shot and command list resolves).
     pub(crate) fn check_resolve(&self, dst: &Resource) -> Result<()> {
+        self.check_resolve_of(dst, false)
+    }
+
+    /// `check_resolve`; with `integer_in_pass`, an integer format is accepted (a pass's resolve
+    /// of an integer target takes sample zero).
+    pub(crate) fn check_resolve_of(&self, dst: &Resource, integer_in_pass: bool) -> Result<()> {
         let (Some(s), Some(d)) = (self.info().texture, dst.info().texture) else {
             return Err(Error::Value("resolve takes a multisampled texture and a destination texture".into()));
         };
@@ -1699,8 +1714,11 @@ impl Resource {
         if s.format.is_depth() {
             return Err(Error::Unsupported(format!("resolving {} (depth resolve): read the samples in a shader (Texture2DMS)", name(s.format))));
         }
-        if name(s.format).ends_with("_UINT") || name(s.format).ends_with("_SINT") {
-            return Err(Error::Unsupported(format!("resolving {}: integer formats have no average, read the samples in a shader (Texture2DMS)", name(s.format))));
+        if s.format.is_integer() && !integer_in_pass {
+            return Err(Error::Unsupported(format!(
+                "resolving {}: integer formats have no average; a render pass resolves one to sample zero where Device::resolves_integer_in_pass, otherwise read the samples in a shader (Texture2DMS)",
+                name(s.format)
+            )));
         }
         if !dst.inner.can_be_target() || !self.device.inner.can_resolve(s.format) {
             return Err(Error::Unsupported(format!("resolving {} on this device ({} backend)", name(s.format), self.device.backend().name())));

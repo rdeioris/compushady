@@ -37,6 +37,8 @@ pub struct ColorTarget<'a> {
     /// [`Resource::resolve_to`](crate::Resource::resolve_to)). With `store: false` a tiler
     /// (Mali, Adreno, Apple) never writes the samples to memory: it averages them in tile
     /// memory. Backends that cannot resolve in the pass store the target and resolve after it.
+    /// An integer target resolves to each pixel's sample zero, where
+    /// [`Device::resolves_integer_in_pass`](crate::Device::resolves_integer_in_pass).
     pub resolve: Option<&'a Texture>,
 }
 

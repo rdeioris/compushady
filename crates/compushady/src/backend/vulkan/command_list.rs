@@ -496,10 +496,11 @@ fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTarg
         let (view, format) = r.attachment_view()?;
         let (load, clear) = render_pass::color_load(c.load, format);
         color.push((view, format, load, render_pass::store_op(c.store), clear, r.target_layout()));
+        let integer = c.view.info().texture.is_some_and(|t| t.format.is_integer());
         resolve.push(match c.resolve {
             Some(t) => {
                 let t = resource(&**t)?;
-                Some((t.attachment_view()?.0, t.target_layout()))
+                Some((t.attachment_view()?.0, t.target_layout(), integer))
             }
             None => None,
         });

@@ -210,6 +210,11 @@ pub trait DeviceImpl: Send + Sync {
     fn resolves_in_pass(&self) -> bool {
         false
     }
+    /// A pass resolves an integer colour target by taking each pixel's sample zero
+    /// (`ColorTargetImpl::resolve` on a `*_UINT`/`*_SINT` target).
+    fn resolves_integer_in_pass(&self) -> bool {
+        false
+    }
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
     /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
     /// texture; Metal: a depth or stencil plane between textures). `into_texture`: the plane is

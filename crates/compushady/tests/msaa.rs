@@ -528,3 +528,55 @@ fn multisampled_textures_refuse_what_they_cannot_do() {
         debug_common::clean(&device);
     }
 }
+
+/// A pass resolves an integer target to each pixel's sample zero where
+/// `Device::resolves_integer_in_pass` (Vulkan with dynamic rendering): every resolved pixel is
+/// the clear or the triangle's value, never a blend of the two, and the edge pixels the
+/// triangle half covers come out as one or the other. Elsewhere the pass is refused; a resolve
+/// outside a pass always is.
+#[test]
+fn a_pass_resolves_an_integer_target_by_sample_zero() {
+    const INT_SHADER: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 slanted[3] = { float2(-1, -1), float2(-1, 1), float2(0.8, -0.6) };
+    return float4(slanted[id], 0, 1);
+}
+uint2 ps() : SV_Target0
+{
+    return uint2(7, 0xDEADBEEF);
+}
+"#;
+    const RG32U: Format = Format::R32G32_UINT;
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        if !device.sample_counts(RG32U).contains(&4) {
+            continue;
+        }
+        let vs = shaders::hlsl(INT_SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(INT_SHADER, "ps", "ps_6_0");
+        let r = device.create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RG32U], cull: CullMode::None, samples: 4, ..Default::default() }).unwrap();
+        let ms = texture(&device, RG32U, 4);
+        let resolved = texture(&device, RG32U, 1);
+        assert!(unsupported(ms.resolve_to(&resolved)), "{backend:?}: an integer resolve outside a pass");
+        let mut list = device.create_command_list().unwrap();
+        let begun = list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &ms, load: Load::Clear([0.0; 4]), store: false, resolve: Some(&resolved) }], depth: None });
+        if !device.resolves_integer_in_pass() {
+            assert!(unsupported(begun), "{backend:?}: refused where the device cannot");
+            continue;
+        }
+        begun.unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let rb = device.create_buffer(BufferDesc { size: resolved.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        resolved.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let all = rb.readback2d(resolved.row_pitch(), SIZE, SIZE, 8).unwrap();
+        let px: Vec<[u32; 2]> = all.chunks_exact(8).map(|p| [u32::from_le_bytes(p[..4].try_into().unwrap()), u32::from_le_bytes(p[4..].try_into().unwrap())]).collect();
+        for (i, p) in px.iter().enumerate() {
+            assert!(*p == [0, 0] || *p == [7, 0xDEADBEEF], "{backend:?}: pixel {i} is {p:x?}, a blend");
+        }
+        assert!(px.contains(&[0, 0]) && px.contains(&[7, 0xDEADBEEF]), "{backend:?}: the triangle and the clear");
+        debug_common::clean(&device);
+    }
+}

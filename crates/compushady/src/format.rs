@@ -233,6 +233,11 @@ formats! {
 }
 
 impl Format {
+    /// An unsigned or signed integer colour format (`*_UINT`, `*_SINT`; not a depth format).
+    pub fn is_integer(self) -> bool {
+        !self.is_depth() && self.name().is_some_and(|n| n.ends_with("_UINT") || n.ends_with("_SINT"))
+    }
+
     pub fn is_depth(self) -> bool {
         matches!(self, Format::D32_FLOAT | Format::D16_UNORM | Format::D24_UNORM_S8_UINT | Format::D32_FLOAT_S8X24_UINT)
     }
