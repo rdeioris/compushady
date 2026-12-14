@@ -60,12 +60,18 @@ pub struct DepthTarget<'a> {
     /// leaves it undefined. Any value other than `DontCare` needs a depth-stencil format (spec
     /// §10.1). Stencil is always stored.
     pub stencil: Load<u8>,
+    /// Resolve the depth into this texture as the pass ends: each pixel's sample zero (the
+    /// depth there, not an average), into a one-sample texture of the target's format, size
+    /// and slices. Only where [`Device::resolves_depth_in_pass`](crate::Device::resolves_depth_in_pass);
+    /// the stencil is not resolved. With `store: false` a tiler never writes the samples.
+    pub resolve: Option<&'a Texture>,
 }
 
 impl<'a> DepthTarget<'a> {
-    /// A depth target that leaves the stencil plane undefined (`stencil: Load::DontCare`).
+    /// A depth target that leaves the stencil plane undefined (`stencil: Load::DontCare`) and
+    /// resolves nothing.
     pub fn new(view: &'a Texture, load: Load<f32>, store: bool) -> Self {
-        Self { view, load, store, stencil: Load::DontCare }
+        Self { view, load, store, stencil: Load::DontCare, resolve: None }
     }
 }
 
@@ -277,7 +283,8 @@ pub(crate) struct OpenPass {
     /// The resolves a backend does not do in the pass: (target, destination), recorded as
     /// resolves after it ends (their targets stored).
     pub resolves_after: Vec<(Texture, Texture)>,
-    pub depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>)>,
+    /// (view, load, store, stencil load, resolve in the pass) of the depth target.
+    pub depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>, Option<Arc<dyn ResourceImpl>>)>,
     /// Colour formats in order, and the depth format.
     pub formats: (Vec<Format>, Option<Format>),
     pub size: (u32, u32),
@@ -315,7 +322,7 @@ pub(crate) struct OpenPass {
 impl OpenPass {
     pub fn new(
         color: Vec<(Arc<dyn ResourceImpl>, Load<[f32; 4]>, bool, Option<Arc<dyn ResourceImpl>>)>,
-        depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>)>,
+        depth: Option<(Arc<dyn ResourceImpl>, Load<f32>, bool, Load<u8>, Option<Arc<dyn ResourceImpl>>)>,
         formats: (Vec<Format>, Option<Format>),
         size: (u32, u32),
         target_uses: Vec<Use>,

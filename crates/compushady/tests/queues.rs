@@ -560,7 +560,7 @@ fn depth_to_compute() {
         let out = device.create_buffer(BufferDesc { size: 4, stride: 4, ..Default::default() }).unwrap();
         let c = device.create_compute(&shaders::hlsl(SAMPLE_DEPTH, "main", "cs_6_0"), ComputeDesc { srv: &[&d], uav: &[&out], ..Default::default() }).unwrap();
         let mut render = device.create_command_list().unwrap();
-        render.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::DontCare }) }).unwrap();
+        render.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::DontCare, resolve: None }) }).unwrap();
         render.end_render().unwrap();
         device.submit(render).unwrap();
         let before = device.transition_list_count();

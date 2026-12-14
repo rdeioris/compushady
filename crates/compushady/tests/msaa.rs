@@ -580,3 +580,68 @@ uint2 ps() : SV_Target0
         debug_common::clean(&device);
     }
 }
+
+/// A pass resolves its depth target to each pixel's sample zero where
+/// `Device::resolves_depth_in_pass`: a slanted plane's depth, read at sample zero's place --
+/// (0.375, 0.125) in the pixel where `Device::standard_sample_locations` -- not at the centre
+/// and not an average. Elsewhere the pass is refused.
+#[test]
+fn a_pass_resolves_its_depth_to_sample_zero() {
+    const PLANE: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position
+{
+    float2 whole[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+    float2 p = whole[id];
+    return float4(p, 0.5 + 0.25 * p.x + 0.125 * p.y, 1);
+}
+float4 ps() : SV_Target0
+{
+    return float4(1, 1, 1, 1);
+}
+"#;
+    for device in devices_and_fallbacks() {
+        let backend = device.backend();
+        if !device.sample_counts(D32).contains(&4) {
+            continue;
+        }
+        let vs = shaders::hlsl(PLANE, "vs", "vs_6_0");
+        let ps = shaders::hlsl(PLANE, "ps", "ps_6_0");
+        let r = device
+            .create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], dsv_format: Some(D32), depth: DepthState { compare: CompareOp::Always, write: true, ..Default::default() }, cull: CullMode::None, samples: 4, ..Default::default() })
+            .unwrap();
+        let colour = texture(&device, RGBA, 4);
+        let ms = texture(&device, D32, 4);
+        let resolved = texture(&device, D32, 1);
+        let mut list = device.create_command_list().unwrap();
+        let begun = list.begin_render(&RenderPassDesc {
+            color: &[ColorTarget::new(&colour, Load::Clear(BLACK), false)],
+            depth: Some(DepthTarget { resolve: Some(&resolved), ..DepthTarget::new(&ms, Load::Clear(0.0), false) }),
+        });
+        if !device.resolves_depth_in_pass() {
+            assert!(unsupported(begun), "{backend:?}: refused where the device cannot");
+            continue;
+        }
+        begun.unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let rb = device.create_buffer(BufferDesc { size: resolved.size(), heap_type: HeapType::Readback, ..Default::default() }).unwrap();
+        resolved.copy_to(&rb, &CopyRegion::default()).unwrap();
+        let all = rb.readback2d(resolved.row_pitch(), SIZE, SIZE, 4).unwrap();
+        let depth: Vec<f32> = all.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        // The plane at a point of the target, x right and y down in pixels.
+        let plane = |fx: f32, fy: f32| 0.5 + 0.25 * (2.0 * fx / SIZE as f32 - 1.0) + 0.125 * (1.0 - 2.0 * fy / SIZE as f32);
+        let (ox, oy) = if device.standard_sample_locations() { (0.375, 0.125) } else { (0.5, 0.5) };
+        for (i, d) in depth.iter().enumerate() {
+            let (x, y) = ((i as u32 % SIZE) as f32, (i as u32 / SIZE) as f32);
+            if device.standard_sample_locations() {
+                assert!((d - plane(x + ox, y + oy)).abs() < 1e-5, "{backend:?}: pixel ({x}, {y}) is {d}, sample zero's plane {}", plane(x + ox, y + oy));
+            } else {
+                assert!((d - plane(x + 0.5, y + 0.5)).abs() < 0.02, "{backend:?}: pixel ({x}, {y}) is {d}");
+            }
+        }
+        // Sample zero is not the centre: the two differ by more than the tolerance above.
+        assert!((plane(0.375, 0.125) - plane(0.5, 0.5)).abs() > 1e-3);
+        debug_common::clean(&device);
+    }
+}

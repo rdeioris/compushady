@@ -4925,6 +4925,7 @@ pub unsafe extern "C" fn compushady_command_list_begin_render(list: *mut Compush
                 load: load(d.load, d.clear)?,
                 store: d.store != 0,
                 stencil: load(d.stencil_load, u8::try_from(d.stencil_clear).map_err(|_| value_error(format!("invalid stencil clear {} (0..255)", d.stencil_clear)))?)?,
+                resolve: None,
             }),
         };
         unsafe { with_list(list, |l| l.begin_render(&cs::RenderPassDesc { color: &color, depth }).check()) }

@@ -638,6 +638,20 @@ impl Device {
         self.inner.resolves_integer_in_pass()
     }
 
+    /// A render pass can resolve its multisampled depth target ([`DepthTarget::resolve`]): each
+    /// pixel takes its sample zero's depth. Vulkan with dynamic rendering (Vulkan 1.2's
+    /// `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`); false elsewhere.
+    pub fn resolves_depth_in_pass(&self) -> bool {
+        self.inner.resolves_depth_in_pass()
+    }
+
+    /// The device puts a pixel's samples at the standard locations: of 4, sample zero at
+    /// (0.375, 0.125) in the pixel, x right and y down (Vulkan's `standardSampleLocations`, the
+    /// D3D12 and Metal patterns). A resolve to sample zero then reads the depth there.
+    pub fn standard_sample_locations(&self) -> bool {
+        self.inner.standard_sample_locations()
+    }
+
     /// The sample counts a 2D texture of `format` can have on this device
     /// ([`TextureDesc::samples`]), in ascending order: always 1 for a format the device has,
     /// then those of 2, 4 and 8 the device renders into. Empty for a format the device lacks.
@@ -1683,6 +1697,27 @@ impl Resource {
     /// Validate a resolve into `dst` (one-shot and command list resolves).
     pub(crate) fn check_resolve(&self, dst: &Resource) -> Result<()> {
         self.check_resolve_of(dst, false)
+    }
+
+    /// A depth target's resolve into `dst` (`DepthTarget::resolve`): a multisampled depth
+    /// texture into a one-sample one of its format, size and slices, neither a view.
+    pub(crate) fn check_depth_resolve(&self, dst: &Resource) -> Result<()> {
+        let (Some(s), Some(d)) = (self.info().texture, dst.info().texture) else {
+            return Err(Error::Value("a depth resolve takes a multisampled depth texture and a destination texture".into()));
+        };
+        if self.inner.is_view() || dst.inner.is_view() {
+            return Err(Error::Value("views cannot be resolved: resolve the textures themselves".into()));
+        }
+        if s.samples <= 1 || d.samples != 1 {
+            return Err(Error::Value(format!("a depth resolve goes from a multisampled texture into one of 1 sample ({} into {})", s.samples, d.samples)));
+        }
+        if s.format != d.format || !s.format.is_depth() {
+            return Err(Error::Value("a depth resolve keeps the depth format".into()));
+        }
+        if d.dimension != TextureDimension::D2 || d.mips != 1 || d.slices != s.slices || (s.width, s.height) != (d.width, d.height) {
+            return Err(Error::Value("the destination of a depth resolve is a 2D texture of the source's size and slices, one mip".into()));
+        }
+        Ok(())
     }
 
     /// `check_resolve`; with `integer_in_pass`, an integer format is accepted (a pass's resolve

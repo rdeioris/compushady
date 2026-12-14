@@ -212,7 +212,7 @@ fn sample_plane(device: &Device, t: &Texture, plane: Plane) -> Vec<f32> {
 fn clear_depth(device: &Device, t: &Texture, depth: f32, stencil: u8) {
     let mut list = device.create_command_list().unwrap();
     let stencil = if t.info().texture.is_some_and(|d| d.format.has_stencil()) { Load::Clear(stencil) } else { Load::DontCare };
-    list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: t, load: Load::Clear(depth), store: true, stencil }) }).unwrap();
+    list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: t, load: Load::Clear(depth), store: true, stencil, resolve: None }) }).unwrap();
     list.end_render().unwrap();
     device.submit(list).unwrap().wait().unwrap();
 }

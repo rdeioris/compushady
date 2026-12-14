@@ -1893,8 +1893,15 @@ impl CommandList {
                 c.view.check_resolve_of(r, self.device.inner.resolves_integer_in_pass())?;
             }
         }
+        if let Some((d, r)) = desc.depth.and_then(|d| d.resolve.map(|r| (d, r))) {
+            self.check_device(&r.device)?;
+            if !self.device.inner.resolves_depth_in_pass() {
+                return Err(Error::Unsupported("a depth target's resolve on this device (Device::resolves_depth_in_pass)".into()));
+            }
+            d.view.check_depth_resolve(r)?;
+        }
         let in_pass = self.device.inner.resolves_in_pass();
-        let resolves = desc.color.iter().filter_map(|c| c.resolve);
+        let resolves = desc.color.iter().filter_map(|c| c.resolve).chain(desc.depth.and_then(|d| d.resolve));
         let views: Vec<(ResourceKey, Vec<Sub>)> = desc.color.iter().map(|c| c.view).chain(desc.depth.map(|d| d.view)).chain(resolves).map(|t| Self::tracked(t.backend_impl())).collect();
         for (i, a) in views.iter().enumerate() {
             if views[..i].iter().any(|b| a.0 == b.0 && a.1.iter().any(|x| b.1.iter().any(|y| overlaps(*x, *y)))) {
@@ -1911,6 +1918,9 @@ impl CommandList {
         }
         if let Some(d) = &desc.depth {
             self.touch(&mut target_uses, d.view.backend_impl(), Access::DepthTarget, Stages::GRAPHICS);
+            if let Some(r) = d.resolve {
+                self.touch(&mut target_uses, r.backend_impl(), Access::DepthTarget, Stages::GRAPHICS);
+            }
         }
         self.pass = Some(OpenPass::new(
             desc.color
@@ -1922,7 +1932,7 @@ impl CommandList {
                     None => (c.view.backend_impl().clone(), c.load, c.store, None),
                 })
                 .collect(),
-            desc.depth.map(|d| (d.view.backend_impl().clone(), d.load, d.store, d.stencil)),
+            desc.depth.map(|d| (d.view.backend_impl().clone(), d.load, d.store, d.stencil, d.resolve.map(|r| r.backend_impl().clone()))),
             (colors, depth),
             size.unwrap_or((0, 0)),
             target_uses,
@@ -1984,7 +1994,7 @@ impl CommandList {
         self.inner.set_declared(pass.declared && !pass.untracked);
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store, resolve)| ColorTargetImpl { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
-        let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil });
+        let depth = pass.depth.as_ref().map(|(view, load, store, stencil, resolve)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil, resolve: resolve.as_ref() });
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
@@ -3138,8 +3148,8 @@ mod tests {
         assert!(refused(&[color(&buf)], None), "a buffer");
         assert!(refused(&[color(&volume)], None), "a 3D texture");
         assert!(refused(&[color(&t), color(&t)], None), "one texture twice");
-        assert!(refused(&[], Some(DepthTarget { view: &t, load: Load::Load, store: true, stencil: Load::DontCare })), "colour as depth");
-        list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false, stencil: Load::DontCare }) }).unwrap();
+        assert!(refused(&[], Some(DepthTarget { view: &t, load: Load::Load, store: true, stencil: Load::DontCare, resolve: None })), "colour as depth");
+        list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: false, stencil: Load::DontCare, resolve: None }) }).unwrap();
         assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: None })), "nested");
         list.end_render().unwrap();
     }
@@ -3163,13 +3173,13 @@ mod tests {
         let depth = device.create_texture(TextureDesc::d2(16, 16, crate::Format::D32_FLOAT)).unwrap();
         let mut list = device.create_command_list().unwrap();
         for bad in [1.5, -0.25, f32::NAN, f32::INFINITY] {
-            let d = DepthTarget { view: &depth, load: Load::Clear(bad), store: true, stencil: Load::DontCare };
+            let d = DepthTarget { view: &depth, load: Load::Clear(bad), store: true, stencil: Load::DontCare, resolve: None };
             assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) })), "{bad}");
         }
         // Refused before the pass opened, without poisoning the list.
         assert!(list.pass.is_none());
         for good in [0.0, 1.0] {
-            list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(good), store: true, stencil: Load::DontCare }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(DepthTarget { view: &depth, load: Load::Clear(good), store: true, stencil: Load::DontCare, resolve: None }) }).unwrap();
             list.end_render().unwrap();
         }
         device.submit(list).unwrap();
@@ -3184,11 +3194,11 @@ mod tests {
         let depth = device.create_texture(TextureDesc::d2(16, 16, crate::Format::D32_FLOAT)).unwrap();
         let mut list = device.create_command_list().unwrap();
         for bad in [Load::Load, Load::Clear(1)] {
-            let d = DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: bad };
+            let d = DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: bad, resolve: None };
             assert!(value(list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) })), "{bad:?}");
         }
         assert!(list.pass.is_none());
-        let d = DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare };
+        let d = DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare, resolve: None };
         list.begin_render(&RenderPassDesc { color: &[color(&t)], depth: Some(d) }).unwrap();
         list.end_render().unwrap();
         device.submit(list).unwrap();

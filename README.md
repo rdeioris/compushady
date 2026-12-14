@@ -1220,7 +1220,11 @@ swapchain.present(resolved)
   In Rust, a render pass can resolve an integer colour target (`ColorTarget::resolve`) where
   `Device::resolves_integer_in_pass()` (Vulkan with dynamic rendering): each pixel takes its
   sample zero, the value of the one fragment that covered it. Use it to keep per-pixel data
-  (a depth, an id) beside an anti-aliased colour in one pass.
+  (a depth, an id) beside an anti-aliased colour in one pass. Its depth target resolves the
+  same way (`DepthTarget::resolve`) where `Device::resolves_depth_in_pass()`: each pixel takes
+  sample zero's depth, which sits at (0.375, 0.125) in the pixel at four samples where
+  `Device::standard_sample_locations()`. With the samples not stored, a tiler never writes
+  them to memory.
 * A pixel shader that takes `SV_SampleIndex` runs once per sample instead of once per pixel.
 * A multisampled texture has one mip and one slice, is never sparse, shared or placed in a
   heap, and cannot be a UAV. Asking for a count that `get_sample_counts(format)` does not list

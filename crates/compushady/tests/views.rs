@@ -299,7 +299,7 @@ fn depth_stencil() {
             }
             let t = device.create_texture(TextureDesc::d2(4, 4, format)).unwrap();
             let mut list = device.create_command_list().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7) }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7), resolve: None }) }).unwrap();
             list.end_render().unwrap();
             device.submit(list).unwrap().wait().unwrap();
             let (d, s) = (t.view(&ViewDesc::new().with_plane(Plane::Depth)).unwrap(), t.view(&ViewDesc::new().with_plane(Plane::Stencil)).unwrap());
@@ -329,7 +329,7 @@ fn depth_stencil() {
             // a stencil load on a depth-only target is an error
             let d32 = device.create_texture(TextureDesc::d2(4, 4, Format::D32_FLOAT)).unwrap();
             let mut list = device.create_command_list().unwrap();
-            assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d32, load: Load::Clear(1.0), store: true, stencil: Load::Clear(1) }) })), "{b:?}");
+            assert!(value(list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &d32, load: Load::Clear(1.0), store: true, stencil: Load::Clear(1), resolve: None }) })), "{b:?}");
         }
         clean(&device);
     }
@@ -546,9 +546,9 @@ fn stencil_load_and_baked_clear() {
             }
             let t = device.create_texture(TextureDesc::d2(4, 4, format)).unwrap();
             let mut list = device.create_command_list().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::Clear(3) }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.5), store: true, stencil: Load::Clear(3), resolve: None }) }).unwrap();
             list.end_render().unwrap();
-            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.25), store: true, stencil: Load::Load }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: &t, load: Load::Clear(0.25), store: true, stencil: Load::Load, resolve: None }) }).unwrap();
             list.end_render().unwrap();
             device.submit(list).unwrap().wait().unwrap();
             assert_eq!(stencil_texel(&device, &t), 3, "{b:?} {format:?}: stencil Load after Clear(3)");
@@ -601,7 +601,7 @@ fn validation_is_clean() {
             println!("skipped: {b:?}: no depth-stencil format");
         }
         if let Some(ds) = &ds {
-            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: ds, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7) }) }).unwrap();
+            list.begin_render(&RenderPassDesc { color: &[], depth: Some(DepthTarget { view: ds, load: Load::Clear(0.5), store: true, stencil: Load::Clear(7), resolve: None }) }).unwrap();
             list.end_render().unwrap();
         }
         device.submit(list).unwrap().wait().unwrap();

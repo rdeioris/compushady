@@ -97,7 +97,7 @@ fn a_depth_target_rests_in_depth_write() {
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc {
             color: &[ColorTarget { view: &colour, load: Load::Clear(RED), store: true, resolve: None }],
-            depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare }),
+            depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare, resolve: None }),
         })
         .unwrap();
         list.end_render().unwrap();

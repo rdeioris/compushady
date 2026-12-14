@@ -3108,6 +3108,20 @@ impl DeviceImpl for VulkanDevice {
     fn resolves_integer_in_pass(&self) -> bool {
         self.logical().is_ok_and(|l| l.dynamic_rendering.is_some())
     }
+    /// Dynamic rendering's depth resolve (Vulkan 1.2 core, which dynamic rendering needs here)
+    /// in `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`, which every device with depth resolves has.
+    fn resolves_depth_in_pass(&self) -> bool {
+        if !self.logical().is_ok_and(|l| l.dynamic_rendering.is_some()) {
+            return false;
+        }
+        let mut props = vk::PhysicalDeviceDepthStencilResolveProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+        unsafe { self.instance.instance.get_physical_device_properties2(self.physical, &mut p2) };
+        props.supported_depth_resolve_modes.contains(vk::ResolveModeFlags::SAMPLE_ZERO)
+    }
+    fn standard_sample_locations(&self) -> bool {
+        unsafe { self.instance.instance.get_physical_device_properties(self.physical) }.limits.standard_sample_locations != 0
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::VulkanSampler::new(self.logical()?, desc)?))
     }

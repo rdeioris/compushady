@@ -776,7 +776,7 @@ impl Rasterizer {
         // A baked depth-stencil target keeps its stencil as well.
         let depth = self.depth_target.as_ref().map(|t| {
             let stencil = if t.info().texture.is_some_and(|d| d.format.has_stencil()) { Load::Load } else { Load::DontCare };
-            DepthTarget { view: t, load: Load::Load, store: true, stencil }
+            DepthTarget { view: t, load: Load::Load, store: true, stencil, resolve: None }
         });
         self.device.one_shot(|l| {
             l.begin_render_baked(&RenderPassDesc { color: &color, depth })?;

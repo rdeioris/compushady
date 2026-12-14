@@ -362,7 +362,7 @@ fn a_depth_target_rests_in_its_attachment_layout() {
         let mut list = device.create_command_list().unwrap();
         list.begin_render(&RenderPassDesc {
             color: &[ColorTarget { view: &colour, load: Load::Clear(RED), store: true, resolve: None }],
-            depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare }),
+            depth: Some(DepthTarget { view: &depth, load: Load::Clear(1.0), store: true, stencil: Load::DontCare, resolve: None }),
         })
         .unwrap();
         list.draw(&fill, 3, 1, 0, 0, &[]).unwrap();

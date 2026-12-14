@@ -24,6 +24,9 @@ pub(crate) struct PassTargets {
     /// than `color` (the rest are not resolved).
     pub resolve: Vec<Option<(vk::ImageView, vk::ImageLayout, bool)>>,
     pub depth: Option<Attachment>,
+    /// Where the depth target's sample zero is resolved as the pass ends (view, layout):
+    /// dynamic rendering only.
+    pub depth_resolve: Option<(vk::ImageView, vk::ImageLayout)>,
     /// The stencil plane's load op when the depth target's format has one (always stored; the
     /// depth attachment's clear value carries the stencil clear).
     pub stencil: Option<vk::AttachmentLoadOp>,
@@ -58,7 +61,10 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
                     None => attachment(c),
                 })
                 .collect();
-            let depth = t.depth.as_ref().map(attachment);
+            let depth = t.depth.as_ref().map(|d| match t.depth_resolve {
+                Some((view, layout)) => attachment(d).resolve_mode(vk::ResolveModeFlags::SAMPLE_ZERO).resolve_image_view(view).resolve_image_layout(layout),
+                None => attachment(d),
+            });
             // The same view, in the same layout, with the stencil's own load op.
             let stencil = t.depth.as_ref().zip(t.stencil).map(|(d, load)| attachment(d).load_op(load).store_op(vk::AttachmentStoreOp::STORE));
             let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
@@ -227,6 +233,9 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
         resolve: t.resolve.iter().map(|r| r.map(|(_, layout, _)| layout)).collect(),
     };
     let render_pass = logical.render_pass_for(&key)?;
+    if t.depth_resolve.is_some() {
+        return Err(crate::Error::Unsupported("a depth target's resolve without VK_KHR_dynamic_rendering".into()));
+    }
     if t.resolve.iter().flatten().any(|r| r.2) {
         return Err(crate::Error::Unsupported("an integer target's resolve without VK_KHR_dynamic_rendering".into()));
     }

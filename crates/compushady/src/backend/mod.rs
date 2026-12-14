@@ -215,6 +215,15 @@ pub trait DeviceImpl: Send + Sync {
     fn resolves_integer_in_pass(&self) -> bool {
         false
     }
+    /// A pass resolves its depth target to each pixel's sample zero (`DepthTargetImpl::resolve`).
+    fn resolves_depth_in_pass(&self) -> bool {
+        false
+    }
+    /// The device places its samples at the standard locations (Vulkan's
+    /// `standardSampleLocations`; D3D12's and Metal's standard patterns).
+    fn standard_sample_locations(&self) -> bool {
+        false
+    }
     fn create_heap(&self, heap_type: HeapType, size: u64) -> Result<Arc<dyn HeapImpl>>;
     /// Refuse a plane copy the backend cannot do (wgpu: the depth plane of D32S8 into a
     /// texture; Metal: a depth or stencil plane between textures). `into_texture`: the plane is
@@ -657,6 +666,9 @@ pub struct DepthTargetImpl<'a> {
     pub store: bool,
     /// The stencil plane's load (always stored); `DontCare` for depth-only formats.
     pub stencil: Load<u8>,
+    /// Resolve the depth's sample zero into this texture as the pass ends (only on a backend
+    /// whose `resolves_depth_in_pass` is true; the core validated it).
+    pub resolve: Option<&'a Arc<dyn ResourceImpl>>,
 }
 
 /// A render pass as `Op::BeginRender` opens it (validated by the core: same-size 2D targets,

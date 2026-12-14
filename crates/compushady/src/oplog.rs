@@ -190,14 +190,14 @@ pub(crate) struct LoggedInstance {
 /// A render pass description, owned.
 pub(crate) struct LoggedPass {
     color: Vec<(Texture, Load<[f32; 4]>, bool, Option<Texture>)>,
-    depth: Option<(Texture, Load<f32>, bool, Load<u8>)>,
+    depth: Option<(Texture, Load<f32>, bool, Load<u8>, Option<Texture>)>,
 }
 
 impl LoggedPass {
     pub fn of(desc: &RenderPassDesc<'_>) -> Self {
         Self {
             color: desc.color.iter().map(|c| (c.view.clone(), c.load, c.store, c.resolve.cloned())).collect(),
-            depth: desc.depth.map(|d| (d.view.clone(), d.load, d.store, d.stencil)),
+            depth: desc.depth.map(|d| (d.view.clone(), d.load, d.store, d.stencil, d.resolve.cloned())),
         }
     }
 }
@@ -337,7 +337,7 @@ pub(crate) fn replay(list: &mut CommandList, log: &[LoggedOp]) -> Result<()> {
             LoggedOp::DispatchMeshIndirect { raster, snap, indirect, push } => list.dispatch_mesh_indirect_with(raster.as_ref(), snap.stamp, &given(snap), indirect.as_mesh(), push)?,
             LoggedOp::BeginRender { pass, arrays } => {
                 let color: Vec<crate::ColorTarget<'_>> = pass.color.iter().map(|(view, load, store, resolve)| crate::ColorTarget { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
-                let depth = pass.depth.as_ref().map(|(view, load, store, stencil)| DepthTarget { view, load: *load, store: *store, stencil: *stencil });
+                let depth = pass.depth.as_ref().map(|(view, load, store, stencil, resolve)| DepthTarget { view, load: *load, store: *store, stencil: *stencil, resolve: resolve.as_ref() });
                 list.begin_render_on(&RenderPassDesc { color: &color, depth }, *arrays)?
             }
             LoggedOp::EndRender => list.end_render()?,
