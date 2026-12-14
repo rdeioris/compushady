@@ -139,7 +139,7 @@ fn msl_uncached(spirv: &[u8], raw_user_ids: bool) -> Result<(String, String, [u3
     // Heap shaders run in bindless pipelines, whose slots are not sequential: they take the
     // fixed slots of graphics shaders, which the backend binds the same way.
     if bindless
-        && found.iter().any(|(b, _)| *b == crate::shaders::rt_emulation::DISPATCH_BINDING)
+        && found.iter().any(|(b, _)| *b == crate::shaders::RT_DISPATCH_BINDING)
         && found.iter().any(|(b, _)| *b == crate::backend::MSL_HEAP_RT_DISPATCH)
     {
         return Err(crate::shaders::shader_error(
@@ -288,7 +288,7 @@ fn graphics_msl(
 /// compute shaders reading the resource heap. `what` names them in errors.
 fn fixed_target(binding: u32, kind: Kind, what: &str) -> Result<BindTarget> {
     use crate::backend::msl_graphics as slots;
-    if binding == crate::shaders::rt_emulation::DISPATCH_BINDING && matches!(kind, Kind::Buffer) {
+    if binding == crate::shaders::RT_DISPATCH_BINDING && matches!(kind, Kind::Buffer) {
         return Ok(BindTarget { buffer: crate::backend::MSL_HEAP_RT_DISPATCH, texture: 0, sampler: 0, count: None });
     }
     let (class, slot) = match binding {

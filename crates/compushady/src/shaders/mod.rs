@@ -61,6 +61,12 @@ pub mod spirv_cross_compile;
 #[cfg(all(feature = "dxc", feature = "spirv-cross"))]
 pub(crate) mod rt_emulation;
 
+/// The SPIR-V binding of the Metal ray tracing emulation's dispatch constants (`b1023`, CBVs at
+/// bindings 0..1024): outside `rt_emulation`, which needs DXC, so SPIRV-Cross builds without it
+/// (iOS: naga + SPIRV-Cross) still keep that slot apart.
+#[cfg(feature = "spirv-cross")]
+pub(crate) const RT_DISPATCH_BINDING: u32 = 1023;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
