@@ -172,7 +172,8 @@ fn spirv_image_format(f: vk::Format) -> Option<u32> {
 
 /// Retype the storage image at `binding` (set 0) to the format of the bound view. Images whose
 /// format has no SPIR-V name (BGRA) become Unknown, with the "without format" capabilities.
-/// `None` when nothing changes (format already right, not a storage image, shared type).
+/// `None` when nothing changes (format already right, not a storage image, an image type other
+/// variables use too: those keep the compiler's format, Unknown with `-fspv-use-unknown-image-format`).
 pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, read_without_format: bool) -> Option<Vec<u32>> {
     let wanted = spirv_image_format(format).unwrap_or(0);
     let instructions = || {
@@ -196,8 +197,12 @@ pub fn patch_storage_format(words: &[u32], binding: u32, format: vk::Format, rea
     let ptr_type = instructions().find(|&(at, op, len)| op == 59 && len >= 4 && words[at + 2] == var).map(|(at, _, _)| words[at + 1])?;
     // OpTypePointer %ptr storage %image (32)
     let image_type = instructions().find(|&(at, op, len)| op == 32 && len >= 4 && words[at + 1] == ptr_type).map(|(at, _, _)| words[at + 3])?;
-    // The image type must not be shared with another variable bound elsewhere.
-    let users = instructions().filter(|&(at, op, len)| op == 32 && len >= 4 && words[at + 3] == image_type).count();
+    // The image type must not be shared with another variable bound elsewhere. Count the
+    // variables (OpVariable, 59), not the pointer types: one pointer type serves every variable
+    // of the type, and RWTexture2D<float> and RWTexture2D<float4> share one image type (its
+    // sampled type is the scalar), so retyping it for one binding would retype the others.
+    let pointers: Vec<u32> = instructions().filter(|&(at, op, len)| op == 32 && len >= 4 && words[at + 3] == image_type).map(|(at, _, _)| words[at + 1]).collect();
+    let users = instructions().filter(|&(at, op, len)| op == 59 && len >= 4 && pointers.contains(&words[at + 1])).count();
     if users != 1 {
         return None;
     }
@@ -1792,6 +1797,76 @@ mod tests {
         let name = u32::from_le_bytes(*b"main");
         words.extend_from_slice(&[(5 << 16) | 15, 5, 1, name, 0]);
         assert_eq!(spirv_entry_point_of(&words, 5).as_deref(), Some("main"));
+    }
+
+    /// A storage image module: %ids 20.. are variables at bindings 0.., all of one image type
+    /// (%2, Unknown format) through one pointer type (%3) when `shared`, else each its own.
+    fn storage_images(count: u32, shared: bool) -> Vec<u32> {
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 100, 0];
+        // OpTypeFloat %1 32
+        words.extend([(3 << 16) | 22, 1, 32]);
+        let types = if shared { 1 } else { count };
+        for t in 0..types {
+            let (image, pointer) = (2 + 10 * t, 3 + 10 * t);
+            // OpTypeImage %image %1 2D depth 0 arrayed 0 ms 0 sampled 2 (storage) format Unknown
+            words.extend([(9 << 16) | 25, image, 1, 1, 0, 0, 0, 2, 0]);
+            // OpTypePointer %pointer UniformConstant %image
+            words.extend([(4 << 16) | 32, pointer, 0, image]);
+        }
+        for v in 0..count {
+            let pointer = if shared { 3 } else { 3 + 10 * v };
+            // OpDecorate %v Binding v; OpVariable %pointer %v UniformConstant
+            words.extend([(4 << 16) | 71, 20 + v, 33, v]);
+            words.extend([(4 << 16) | 59, pointer, 20 + v, 0]);
+        }
+        words
+    }
+
+    /// The format of the image type of variable %`var`.
+    fn image_format_of(words: &[u32], var: u32) -> u32 {
+        let mut at = 5;
+        let mut found = (None, None);
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            if words[at] & 0xffff == 59 && words[at + 2] == var {
+                found.0 = Some(words[at + 1]);
+            }
+            at += len;
+        }
+        at = 5;
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            if words[at] & 0xffff == 32 && Some(words[at + 1]) == found.0 {
+                found.1 = Some(words[at + 3]);
+            }
+            at += len;
+        }
+        at = 5;
+        while at < words.len() {
+            let len = (words[at] >> 16) as usize;
+            if words[at] & 0xffff == 25 && Some(words[at + 1]) == found.1 {
+                return words[at + 8];
+            }
+            at += len;
+        }
+        panic!("no image type for %{var}");
+    }
+
+    /// RWTexture2D<float> and RWTexture2D<float4> share one image type (and DXC one pointer
+    /// type): retyping it for one binding would declare the other R16f too (RADV then writes
+    /// only red). A shared type keeps its format; an image of its own takes the view's.
+    #[test]
+    fn storage_format_patch_leaves_shared_image_types() {
+        let shared = storage_images(2, true);
+        assert!(patch_storage_format(&shared, 0, vk::Format::R16_SFLOAT, true).is_none());
+        assert_eq!(image_format_of(&shared, 21), 0);
+        let own = storage_images(2, false);
+        let patched = patch_storage_format(&own, 0, vk::Format::R16_SFLOAT, true).unwrap();
+        assert_eq!((image_format_of(&patched, 20), image_format_of(&patched, 21)), (9, 0));
+        let patched = patch_storage_format(&patched, 1, vk::Format::R16G16B16A16_SFLOAT, true).unwrap();
+        assert_eq!((image_format_of(&patched, 20), image_format_of(&patched, 21)), (9, 2));
+        let single = storage_images(1, true);
+        assert_eq!(image_format_of(&patch_storage_format(&single, 0, vk::Format::R8G8B8A8_UNORM, true).unwrap(), 20), 4);
     }
 
     /// Dynamic constant buffers move to set 1: only set 0's variables at that binding.
