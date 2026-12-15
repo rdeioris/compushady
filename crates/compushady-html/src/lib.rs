@@ -5,6 +5,7 @@
 
 mod dom;
 mod page;
+mod resources;
 
 pub use dom::NodeHandle;
 pub use page::{Page, PageDesc};

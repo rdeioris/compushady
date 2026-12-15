@@ -6,6 +6,8 @@ use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use blitz_traits::time::Timestamp;
 
+use crate::resources::{LocalNet, font_context};
+
 /// Size of a page in pixels and how many pixels one CSS pixel covers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageDesc {
@@ -29,17 +31,22 @@ pub struct Page {
     /// Something we did may have changed what the page looks like.
     pub(crate) dirty: bool,
     pub(crate) now: Timestamp,
+    pub(crate) net: Arc<LocalNet>,
+    pub(crate) fonts: Vec<Vec<u8>>,
 }
 
 pub(crate) fn viewport(desc: &PageDesc) -> Viewport {
     Viewport::new(desc.width, desc.height, desc.scale, ColorScheme::Light)
 }
 
-pub(crate) fn make_doc(html: &str, desc: &PageDesc) -> HtmlDocument {
+pub(crate) fn make_doc(html: &str, desc: &PageDesc, net: &Arc<LocalNet>, fonts: &[Vec<u8>]) -> HtmlDocument {
     HtmlDocument::from_html(
         html,
         DocumentConfig {
             viewport: Some(viewport(desc)),
+            base_url: Some(net.base_url()),
+            net_provider: Some(net.clone() as _),
+            font_ctx: font_context(fonts),
             // Needed by `set_inner_html`.
             html_parser_provider: Some(Arc::new(HtmlProvider)),
             ..Default::default()
@@ -50,7 +57,8 @@ pub(crate) fn make_doc(html: &str, desc: &PageDesc) -> HtmlDocument {
 impl Page {
     /// An empty page.
     pub fn new(desc: PageDesc) -> Self {
-        Self { doc: make_doc("", &desc), desc, generation: 0, dirty: true, now: Timestamp::ZERO }
+        let net = LocalNet::new();
+        Self { doc: make_doc("", &desc, &net, &[]), desc, generation: 0, dirty: true, now: Timestamp::ZERO, net, fonts: Vec::new() }
     }
 
     pub fn desc(&self) -> PageDesc {
@@ -59,7 +67,7 @@ impl Page {
 
     /// Replace the document. Node handles of the previous one become stale.
     pub fn load_html(&mut self, html: &str) {
-        self.doc = make_doc(html, &self.desc);
+        self.doc = make_doc(html, &self.desc, &self.net, &self.fonts);
         self.generation += 1;
         self.dirty = true;
     }
