@@ -83,6 +83,12 @@ impl HtmlView {
 
     /// Paints the page again; makes the atlas empty or larger when the masks do not fit.
     fn repaint(&mut self) -> Result<()> {
+        // A repaint whose segments never reached a command list (its `draw` failed): its masks
+        // are in the cache but not in the atlas, so make every mask again.
+        if self.staged.is_some() {
+            let size = self.masks.size();
+            self.masks.reset(size);
+        }
         let mut just_reset = false;
         loop {
             self.masks.begin_frame();
