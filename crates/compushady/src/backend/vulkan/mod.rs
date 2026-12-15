@@ -3066,6 +3066,7 @@ impl DeviceImpl for VulkanDevice {
             vertex_buffers: l.is_some(),
             depth_clamp: l.as_ref().is_some_and(|l| l.features.depth_clamp != 0),
             depth_bounds: l.as_ref().is_some_and(|l| l.features.depth_bounds != 0),
+            tessellation: l.as_ref().is_some_and(|l| l.features.tessellation_shader != 0),
             occlusion_queries: l.is_some(),
             pipeline_statistics: l.as_ref().is_some_and(|l| l.features.pipeline_statistics_query != 0),
         }
@@ -3422,6 +3423,9 @@ impl DeviceImpl for VulkanDevice {
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
         Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
+    }
+    fn create_tessellation_rasterizer(&self, vs: &ShaderBlob, hull: &ShaderBlob, domain: &ShaderBlob, ps: &ShaderBlob, desc: &crate::backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn crate::backend::RasterizerImpl>> {
+        Ok(Arc::new(compute::VulkanCompute::new_graphics(self.logical()?, compute::GraphicsStages::Tessellated(vs, hull, domain), ps, desc)?))
     }
     fn limits(&self) -> crate::Limits {
         let i = &self.instance.instance;

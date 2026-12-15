@@ -784,6 +784,8 @@ pub enum GraphicsStages<'a> {
     Vertex(&'a ShaderBlob),
     /// Optional amplification shader and mesh shader.
     Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
+    /// Vertex, hull and domain shaders.
+    Tessellated(&'a ShaderBlob, &'a ShaderBlob, &'a ShaderBlob),
 }
 
 /// A pipeline state stream: subobjects (type, then the value at its natural alignment), each
@@ -890,7 +892,11 @@ impl D3d12Compute {
             .map_err(hr("Unable to create Heap Descriptor for DSV"))?;
             Some(heap)
         };
-        let (topology_type, ia_topology) = topology(state.topology);
+        let (topology_type, ia_topology) = match state.patch_control_points {
+            0 => topology(state.topology),
+            // D3D_PRIMITIVE_TOPOLOGY_n_CONTROL_POINT_PATCHLIST is 32 + n.
+            n => (D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, D3D_PRIMITIVE_TOPOLOGY(32 + n as i32)),
+        };
         let graphics = Graphics {
             rtv_heap,
             dsv_heap,
@@ -918,10 +924,12 @@ impl D3d12Compute {
         let ccw = desc.ccw;
         let shaders: Vec<&ShaderBlob> = match stages {
             GraphicsStages::Vertex(vs) => vec![vs, ps],
+            GraphicsStages::Tessellated(vs, hull, domain) => vec![vs, hull, domain, ps],
             GraphicsStages::Mesh(amplification, ms) => amplification.into_iter().chain([ms, ps]).collect(),
         };
         let visibility: Vec<D3D12_SHADER_VISIBILITY> = match stages {
             GraphicsStages::Vertex(_) => vec![D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL],
+            GraphicsStages::Tessellated(..) => vec![D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_SHADER_VISIBILITY_PIXEL],
             GraphicsStages::Mesh(amplification, _) => {
                 amplification.map(|_| D3D12_SHADER_VISIBILITY_AMPLIFICATION).into_iter().chain([D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL]).collect()
             }
@@ -985,8 +993,12 @@ impl D3d12Compute {
         let library_logical = logical.clone();
         Self::build(logical.clone(), &shaders, &visibility, &desc.bindings, Some(graphics), move |d, root_signature, root_bytes| {
             let bytecode = |b: &ShaderBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.code.as_ptr() as *const _, BytecodeLength: b.code.len() };
+            let tessellation = match stages {
+                GraphicsStages::Tessellated(_, hull, domain) => Some((hull, domain)),
+                _ => None,
+            };
             let vs = match stages {
-                GraphicsStages::Vertex(vs) => vs,
+                GraphicsStages::Vertex(vs) | GraphicsStages::Tessellated(vs, ..) => vs,
                 GraphicsStages::Mesh(amplification, ms) => {
                     // Mesh pipelines exist only as pipeline state streams (ID3D12Device2). The
                     // core keeps them on TriangleList (the mesh shader decides what it emits).
@@ -1027,6 +1039,10 @@ impl D3d12Compute {
                 let mut stream = PipelineStream::default();
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root_signature.as_raw());
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &bytecode(vs));
+                if let Some((hull, domain)) = tessellation {
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, &bytecode(hull));
+                    stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, &bytecode(domain));
+                }
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &bytecode(ps));
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
                 stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
@@ -1046,7 +1062,7 @@ impl D3d12Compute {
                 let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: words.as_ptr() as *mut _ };
                 let pipeline = library_logical.pipeline_state(
                     |k| {
-                        k.str("views").bytes(root_bytes).bytes(&vs.code).bytes(&ps.code).str(&state_name);
+                        k.str("views").bytes(root_bytes).bytes(&vs.code).bytes(tessellation.map_or(&[][..], |(h, _)| &h.code)).bytes(tessellation.map_or(&[][..], |(_, d)| &d.code)).bytes(&ps.code).str(&state_name);
                     },
                     |library, name| unsafe { library.LoadPipeline::<_, ID3D12PipelineState>(name, &stream_desc) },
                     || unsafe { device2.CreatePipelineState::<ID3D12PipelineState>(&stream_desc) },
@@ -1056,6 +1072,8 @@ impl D3d12Compute {
             let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: unsafe { std::mem::transmute_copy(root_signature) },
                 VS: bytecode(vs),
+                HS: tessellation.map(|(hull, _)| bytecode(hull)).unwrap_or_default(),
+                DS: tessellation.map(|(_, domain)| bytecode(domain)).unwrap_or_default(),
                 PS: bytecode(ps),
                 BlendState: blend,
                 SampleMask: u32::MAX,
@@ -1070,7 +1088,7 @@ impl D3d12Compute {
             };
             let pipeline = library_logical.pipeline_state(
                 |k| {
-                    k.str("graphics").bytes(root_bytes).bytes(&vs.code).bytes(&ps.code).str(&state_name);
+                    k.str("graphics").bytes(root_bytes).bytes(&vs.code).bytes(tessellation.map_or(&[][..], |(h, _)| &h.code)).bytes(tessellation.map_or(&[][..], |(_, d)| &d.code)).bytes(&ps.code).str(&state_name);
                 },
                 |library, name| unsafe { library.LoadGraphicsPipeline::<_, ID3D12PipelineState>(name, &pso_desc) },
                 || unsafe { d.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pso_desc) },

@@ -267,6 +267,11 @@ pub trait DeviceImpl: Send + Sync {
     ) -> Result<Arc<dyn RasterizerImpl>> {
         Err(crate::Error::Unsupported(format!("mesh shaders on the {} backend", self.backend().name())))
     }
+    /// A tessellation pipeline (the core checked the capability; `desc.state` has the control
+    /// points of a patch).
+    fn create_tessellation_rasterizer(&self, _vs: &ShaderBlob, _hull: &ShaderBlob, _domain: &ShaderBlob, _ps: &ShaderBlob, _desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        Err(crate::Error::Unsupported(format!("tessellation on the {} backend", self.backend().name())))
+    }
     fn debug_messages(&self) -> Vec<String> {
         Vec::new()
     }

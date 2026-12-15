@@ -894,7 +894,7 @@ impl DeviceImpl for MetalDevice {
             draw_indirect_count: false, vertex_buffers: false,
             // Rasterization rate maps scale regions of the target and need a resolve pass: not
             // the same thing as a shading rate, so neither is mapped.
-            shading_rate: false, shading_rate_image: false, max_views: 0, depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false }
+            shading_rate: false, shading_rate_image: false, max_views: 0, depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false, tessellation: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

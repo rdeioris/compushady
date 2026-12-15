@@ -219,6 +219,10 @@ pub struct Capabilities {
     /// ([`QueryKind::PipelineStatistics`](crate::QueryKind::PipelineStatistics)): D3D12, and
     /// Vulkan with `pipelineStatisticsQuery`.
     pub pipeline_statistics: bool,
+    /// Tessellation pipelines
+    /// ([`Device::create_tessellation_rasterizer`](crate::Device::create_tessellation_rasterizer)):
+    /// D3D12, and Vulkan with `tessellationShader`.
+    pub tessellation: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline

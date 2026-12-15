@@ -738,6 +738,12 @@ impl VulkanCompute {
         let (wireframe, ccw) = (desc.wireframe, desc.ccw);
         let stages: Vec<(&ShaderBlob, vk::ShaderStageFlags)> = match geometry {
             GraphicsStages::Vertex(vs) => vec![(vs, vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)],
+            GraphicsStages::Tessellated(vs, hull, domain) => vec![
+                (vs, vk::ShaderStageFlags::VERTEX),
+                (hull, vk::ShaderStageFlags::TESSELLATION_CONTROL),
+                (domain, vk::ShaderStageFlags::TESSELLATION_EVALUATION),
+                (ps, vk::ShaderStageFlags::FRAGMENT),
+            ],
             GraphicsStages::Mesh(amplification, ms) => amplification
                 .map(|a| (a, vk::ShaderStageFlags::TASK_EXT))
                 .into_iter()
@@ -762,7 +768,9 @@ impl VulkanCompute {
                 })
                 .collect();
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vertex_bindings).vertex_attribute_descriptions(&vertex_attributes);
-            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(rp::topology(state.topology));
+            let patches = state.patch_control_points;
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if patches > 0 { vk::PrimitiveTopology::PATCH_LIST } else { rp::topology(state.topology) });
+            let tessellation = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(patches);
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let bias = state.depth.bias;
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
@@ -817,6 +825,9 @@ impl VulkanCompute {
             // Mesh pipelines have no vertex input or input assembly.
             if !mesh {
                 info = info.vertex_input_state(&vertex_input).input_assembly_state(&input_assembly);
+            }
+            if patches > 0 {
+                info = info.tessellation_state(&tessellation);
             }
             info = info
                 .viewport_state(&viewport)
@@ -1812,6 +1823,8 @@ pub enum GraphicsStages<'a> {
     Vertex(&'a ShaderBlob),
     /// Optional task (amplification) shader and mesh shader.
     Mesh(Option<&'a ShaderBlob>, &'a ShaderBlob),
+    /// Vertex, hull (tessellation control) and domain (tessellation evaluation) shaders.
+    Tessellated(&'a ShaderBlob, &'a ShaderBlob, &'a ShaderBlob),
 }
 
 impl RasterizerImpl for VulkanCompute {

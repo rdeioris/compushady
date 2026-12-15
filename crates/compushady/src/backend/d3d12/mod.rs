@@ -1414,6 +1414,7 @@ impl DeviceImpl for D3d12Device {
             depth_bounds: l.as_ref().is_some_and(|l| l.depth_bounds),
             occlusion_queries: true,
             pipeline_statistics: true,
+            tessellation: true,
         }
     }
     fn int64_ops(&self) -> bool {
@@ -1522,6 +1523,9 @@ impl DeviceImpl for D3d12Device {
     }
     fn create_rasterizer(&self, vs: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
         Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, compute::GraphicsStages::Vertex(vs), ps, desc)?))
+    }
+    fn create_tessellation_rasterizer(&self, vs: &ShaderBlob, hull: &ShaderBlob, domain: &ShaderBlob, ps: &ShaderBlob, desc: &RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>> {
+        Ok(Arc::new(compute::D3d12Compute::new_graphics(self.logical()?, compute::GraphicsStages::Tessellated(vs, hull, domain), ps, desc)?))
     }
     /// ExecuteIndirect always takes a count buffer.
     fn draw_indirect_count(&self) -> bool {

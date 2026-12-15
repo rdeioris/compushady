@@ -344,7 +344,41 @@ impl Device {
         if !self.capabilities().rasterizer {
             return Err(Error::Unsupported(format!("graphics pipelines (Rasterizer) on the {} backend", self.backend().name())));
         }
-        self.build_rasterizer(&[vs, ps], desc, false, |blobs, d| self.inner.create_rasterizer(&blobs[0], &blobs[1], d))
+        self.build_rasterizer(&[vs, ps], desc, false, 0, |blobs, d| self.inner.create_rasterizer(&blobs[0], &blobs[1], d))
+    }
+
+    /// A tessellation pipeline: a vertex shader that outputs control points, a hull
+    /// (tessellation control) shader, a domain (tessellation evaluation) shader and a pixel
+    /// shader (HLSL `vs_6_x`, `hs_6_x`, `ds_6_x`, `ps_6_x`). Every draw's vertices are patches of
+    /// `control_points` vertices each (1 to 32, the hull shader's input count); what the
+    /// tessellator makes of a patch (triangles, lines, their winding) is the hull shader's
+    /// to say, and [`RasterizerDesc::topology`] must stay `TriangleList`. Targets, bindings
+    /// and state are those of [`create_rasterizer`](Self::create_rasterizer), and so are the
+    /// draws. Not with multiview. D3D12 and Vulkan only
+    /// ([`Capabilities::tessellation`](crate::Capabilities::tessellation)).
+    pub fn create_tessellation_rasterizer(
+        &self,
+        vs: &dyn ShaderSource,
+        hull: &dyn ShaderSource,
+        domain: &dyn ShaderSource,
+        ps: &dyn ShaderSource,
+        control_points: u32,
+        desc: RasterizerDesc<'_>,
+    ) -> Result<Rasterizer> {
+        self.alive()?;
+        if !self.capabilities().tessellation {
+            return Err(Error::Unsupported(format!("tessellation on the {} backend (or this device)", self.backend().name())));
+        }
+        if !(1..=32).contains(&control_points) {
+            return Err(Error::Value(format!("{control_points} control points a patch: 1 to 32")));
+        }
+        if desc.topology != crate::Topology::TriangleList {
+            return Err(Error::Value("tessellation pipelines draw patches: topology must be TriangleList (the hull shader says what the tessellator outputs)".into()));
+        }
+        if desc.views > 1 {
+            return Err(Error::Unsupported("tessellation with multiview".into()));
+        }
+        self.build_rasterizer(&[vs, hull, domain, ps], desc, false, control_points, |blobs, d| self.inner.create_tessellation_rasterizer(&blobs[0], &blobs[1], &blobs[2], &blobs[3], d))
     }
 
     /// A mesh pipeline: an optional amplification (task) shader, a mesh shader and a pixel shader
@@ -367,7 +401,7 @@ impl Device {
         stages.push(ms);
         stages.push(ps);
         let has_amplification = amplification.is_some();
-        self.build_rasterizer(&stages, desc, true, |blobs, d| {
+        self.build_rasterizer(&stages, desc, true, 0, |blobs, d| {
             if has_amplification {
                 self.inner.create_mesh_rasterizer(Some(&blobs[0]), &blobs[1], &blobs[2], d)
             } else {
@@ -470,6 +504,7 @@ impl Device {
         stages: &[&dyn ShaderSource],
         desc: RasterizerDesc<'_>,
         mesh: bool,
+        patch_control_points: u32,
         create: impl FnOnce(&[Arc<crate::ShaderBlob>], &backend::RasterizerDescImpl<'_>) -> Result<Arc<dyn RasterizerImpl>>,
     ) -> Result<Rasterizer> {
         if desc.bindless > 0 {
@@ -528,6 +563,7 @@ impl Device {
             }
         }
         state.views = desc.views.max(1);
+        state.patch_control_points = patch_control_points;
         if desc.depth_bounds {
             if !self.capabilities().depth_bounds {
                 return Err(Error::Unsupported(format!("the depth bounds test on this {} device", self.backend().name())));
