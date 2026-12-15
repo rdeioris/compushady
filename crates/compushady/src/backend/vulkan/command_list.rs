@@ -354,7 +354,7 @@ fn vk_barrier(logical: &Logical, queue: QueueIndex, b: &BarrierImpl<'_>) -> (vk:
     // query read the structure as it was before the build when the barrier names only the
     // reading stage and acceleration structure access, and the command buffer has another
     // compute dispatch (tests/reusable_tlas.rs, write_while_in_flight_is_refused).
-    if b.holder == queue && !b.before.dirty && matches!(b.before.access, Access::AccelWrite) {
+    if b.holder == queue && matches!(b.before.access, Access::AccelWrite) {
         dst_stage = vk::PipelineStageFlags::ALL_COMMANDS;
         dst_access |= vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
     }
