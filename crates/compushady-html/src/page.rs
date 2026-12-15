@@ -61,6 +61,9 @@ pub(crate) fn make_doc(html: &str, desc: &PageDesc, net: &Arc<LocalNet>, fonts: 
     )
 }
 
+/// How many times `update` steps again when the last step asked for a redraw.
+const MAX_EXTRA_STEPS: u32 = 3;
+
 impl Page {
     /// An empty page.
     pub fn new(desc: PageDesc) -> Self {
@@ -102,13 +105,52 @@ impl Page {
     /// Returns whether the page may look different from the last call.
     pub fn update(&mut self, now: Duration) -> bool {
         self.now = Timestamp::from_duration(now);
-        // Resources that finished loading (stylesheets, images, fonts).
-        self.doc.handle_messages();
-        let changed = self.dirty || self.doc.has_changes() || self.doc.is_animating();
-        self.doc.resolve_frame(self.now);
-        self.flush_events();
-        self.doc.clear_changes();
+        // Blitz asks for a redraw when something it did changes what the page looks like:
+        // a mutation, hover, focus, typing, scrolling, a resource that arrived.
+        let mut changed = self.queue.take_redraw();
+        self.step();
+        // A step can itself ask for a redraw: a background image fetched while resolving
+        // styles only lands with the next `handle_messages`, an event flushed above may have
+        // changed the document. Resources here are available at once, so a few more steps
+        // put them on this frame. Past the bound the request stays for the next call.
+        let mut rounds = 0;
+        while self.queue.redraw_requested() {
+            changed = true;
+            if rounds == MAX_EXTRA_STEPS {
+                break;
+            }
+            self.queue.take_redraw();
+            self.step();
+            rounds += 1;
+        }
+        let changed = changed || self.dirty || self.doc.is_animating();
         self.dirty = false;
         changed
+    }
+
+    /// Apply the resources that finished loading (stylesheets, images, fonts), resolve style
+    /// and layout, and dispatch the events the document queued for itself.
+    fn step(&mut self) {
+        self.doc.handle_messages();
+        self.doc.resolve_frame(self.now);
+        self.flush_events();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blitz_traits::shell::ShellProvider;
+
+    use super::*;
+
+    #[test]
+    fn a_redraw_request_from_blitz_is_a_change() {
+        let mut page = Page::new(PageDesc::default());
+        page.load_html("<p>x</p>");
+        assert!(page.update(Duration::ZERO));
+        assert!(!page.update(Duration::from_millis(16)));
+        page.queue.request_redraw();
+        assert!(page.update(Duration::from_millis(32)), "Blitz asked for a redraw");
+        assert!(!page.update(Duration::from_millis(48)), "the request was consumed");
     }
 }

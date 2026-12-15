@@ -54,3 +54,31 @@ fn the_hud_renders() {
     assert!((0.15..0.35).contains(&covered), "panels cover about a quarter of the view, got {covered:.2}");
     assert_eq!(pixel(&buffer, 1920, 960, 300), [0, 0, 0, 0], "the middle of the view is clear");
 }
+
+const RED_SVG: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='#ff0000'/></svg>";
+
+/// A CSS background image is fetched while the first `update` resolves styles. It must be
+/// drawn as of that same `update`, and the next one has nothing new to report.
+fn background_image_lands_in_the_first_update(page: &mut Page, url: &str) {
+    page.load_html(&format!("<html><body style='margin:0;background:transparent'>\
+<div style='position:absolute;left:0;top:0;width:50px;height:50px;background-image:url(\"{url}\")'></div></body></html>"));
+    assert!(page.update(Duration::ZERO));
+    let buffer = page.render_reference();
+    assert_eq!(pixel(&buffer, 100, 5, 5), [255, 0, 0, 255], "the image is drawn after the first update");
+    assert!(!page.update(Duration::from_millis(16)), "nothing changed since");
+    assert!(!page.update(Duration::from_millis(32)));
+}
+
+#[test]
+fn a_registered_background_image_is_drawn_by_the_first_update() {
+    let mut page = Page::new(PageDesc { width: 100, height: 100, scale: 1.0 });
+    page.add_resource("red.svg", RED_SVG.to_vec());
+    background_image_lands_in_the_first_update(&mut page, "red.svg");
+}
+
+#[test]
+fn a_data_url_background_image_is_drawn_by_the_first_update() {
+    let mut page = Page::new(PageDesc { width: 100, height: 100, scale: 1.0 });
+    let svg = std::str::from_utf8(RED_SVG).unwrap().replace('#', "%23").replace('<', "%3C").replace('>', "%3E").replace('\'', "%27").replace(' ', "%20");
+    background_image_lands_in_the_first_update(&mut page, &format!("data:image/svg+xml,{svg}"));
+}

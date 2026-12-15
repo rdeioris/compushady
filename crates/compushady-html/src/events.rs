@@ -1,6 +1,7 @@
 //! Input goes in as pointer, wheel and key calls; what the page did with it comes out of
 //! `Page::poll_events`. Blitz does the hit testing, hover, focus and default actions.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use blitz_dom::{Document, EventDriver, EventHandler, LocalName, NodeId};
@@ -29,15 +30,18 @@ pub enum HtmlEvent {
     Cursor(Option<CursorIcon>),
 }
 
-/// The events not polled yet. Also what Blitz calls for navigation and cursor changes.
+/// The events not polled yet. Also what Blitz calls for navigation, cursor changes and
+/// redraw requests.
 pub(crate) struct EventQueue {
     events: Mutex<Vec<HtmlEvent>>,
     cursor: Mutex<Option<CursorIcon>>,
+    /// Blitz asked for a redraw: something it did changed what the page looks like.
+    redraw: AtomicBool,
 }
 
 impl EventQueue {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self { events: Mutex::new(Vec::new()), cursor: Mutex::new(Some(CursorIcon::Default)) })
+        Arc::new(Self { events: Mutex::new(Vec::new()), cursor: Mutex::new(Some(CursorIcon::Default)), redraw: AtomicBool::new(false) })
     }
 
     fn push(&self, event: HtmlEvent) {
@@ -46,6 +50,16 @@ impl EventQueue {
 
     fn drain(&self) -> Vec<HtmlEvent> {
         std::mem::take(&mut *self.events.lock().unwrap())
+    }
+
+    /// Whether a redraw was requested since the last `take_redraw`.
+    pub(crate) fn redraw_requested(&self) -> bool {
+        self.redraw.load(Ordering::Acquire)
+    }
+
+    /// Whether a redraw was requested, clearing the request.
+    pub(crate) fn take_redraw(&self) -> bool {
+        self.redraw.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -56,6 +70,10 @@ impl NavigationProvider for EventQueue {
 }
 
 impl ShellProvider for EventQueue {
+    fn request_redraw(&self) {
+        self.redraw.store(true, Ordering::Release);
+    }
+
     fn set_cursor(&self, icon: Option<CursorIcon>) {
         let mut last = self.cursor.lock().unwrap();
         if *last != icon {
