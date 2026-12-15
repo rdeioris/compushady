@@ -56,6 +56,10 @@ impl LocalNet {
                 Ok(Bytes::from(body))
             }
             "file" => {
+                // A host makes Windows open `\\host\share` over the network, even just to canonicalize.
+                if url.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
+                    return Err("file URLs with a host are not loaded".to_string());
+                }
                 let dir = self.dir.lock().unwrap().clone().ok_or("no base directory is set")?;
                 let path = url.to_file_path().map_err(|_| "not a file path".to_string())?;
                 let path = path.canonicalize().map_err(|e| e.to_string())?;
@@ -111,5 +115,25 @@ impl Page {
     /// system fonts. Applies to documents loaded afterwards.
     pub fn add_font(&mut self, bytes: Vec<u8>) {
         self.fonts.push(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFUSED: &str = "file URLs with a host are not loaded";
+
+    #[test]
+    fn file_urls_with_a_host_are_refused_before_the_filesystem() {
+        let net = LocalNet::new();
+        net.set_base_dir(&std::env::temp_dir()).unwrap();
+
+        let url = Url::parse("file://compushady-html-no-such-host.invalid/share/x.css").unwrap();
+        assert_eq!(net.load(&url).unwrap_err(), REFUSED);
+
+        let base = net.base.lock().unwrap().clone();
+        let relative = base.join("//compushady-html-no-such-host.invalid/share/x.css").unwrap();
+        assert_eq!(net.load(&relative).unwrap_err(), REFUSED);
     }
 }
