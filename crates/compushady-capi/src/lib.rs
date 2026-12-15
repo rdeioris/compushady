@@ -2719,6 +2719,121 @@ pub unsafe extern "C" fn compushady_command_list_build_blas(list: *mut Compushad
     })
 }
 
+pub struct CompushadyMicromap(cs::Micromap);
+
+/// One part of a micromap's usage: `count` triangles subdivided `subdivision_level` times, in
+/// `format` (1 two-state, 2 four-state).
+#[repr(C)]
+pub struct CompushadyMicromapUsage {
+    pub count: u32,
+    pub subdivision_level: u32,
+    pub format: u32,
+}
+
+/// The micromap of one BLAS geometry (`micromap` NULL: none): triangle `t` uses micromap
+/// triangle `indices[t] + base_triangle` or a special index (`MICROMAP_FULLY_*`).
+#[repr(C)]
+pub struct CompushadyBlasMicromap {
+    pub micromap: *const CompushadyMicromap,
+    pub indices: *const CompushadyResource,
+    pub index_offset: u64,
+    pub index_format: u32,
+    pub base_triangle: u32,
+}
+
+/// 1 when the device has opacity micromaps (`Capabilities::opacity_micromap`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_opacity_micromap(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().opacity_micromap) as u32
+}
+
+/// An unbuilt opacity micromap with room for `count` usage parts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_micromap(device: *const CompushadyDevice, usage: *const CompushadyMicromapUsage, count: usize, micromap: *mut *mut CompushadyMicromap) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        if count > 0 && usage.is_null() {
+            return Err(bad("unexpected NULL usage"));
+        }
+        let raw = if count > 0 { unsafe { slice::from_raw_parts(usage, count) } } else { &[] };
+        let usage = raw
+            .iter()
+            .map(|u| {
+                Ok(cs::MicromapUsage {
+                    count: u.count,
+                    subdivision_level: u.subdivision_level,
+                    format: match u.format {
+                        1 => cs::MicromapFormat::TwoState,
+                        2 => cs::MicromapFormat::FourState,
+                        _ => return Err(bad("unknown micromap format")),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, i32>>()?;
+        let m = d.0.create_micromap(&usage).check()?;
+        unsafe { out(micromap, CompushadyMicromap(m)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_micromap_free(micromap: *mut CompushadyMicromap) {
+    unsafe { free(micromap) }
+}
+
+/// Bytes of GPU memory the built micromap takes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_micromap_size(micromap: *const CompushadyMicromap) -> u64 {
+    unsafe { micromap.as_ref() }.map_or(0, |m| m.0.size())
+}
+
+/// Build `micromap` from the packed opacity bits in `data` and its 8-byte triangle records in
+/// `triangles` (both at 256-byte aligned offsets).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_build_micromap(list: *mut CompushadyCommandList, micromap: *const CompushadyMicromap, data: *const CompushadyResource, data_offset: u64, triangles: *const CompushadyResource, triangles_offset: u64) -> i32 {
+    guard(|| {
+        let m = unsafe { obj(micromap)? };
+        let data = unsafe { obj(data)? };
+        let triangles = unsafe { obj(triangles)? };
+        unsafe { with_list(list, |l| l.build_micromap(&m.0, &data.0, data_offset, &triangles.0, triangles_offset).check()) }
+    })
+}
+
+/// As `compushady_device_create_blas_with`, with one micromap per geometry (`micromaps`: as
+/// many entries as `desc->count`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_blas_with_micromaps(device: *const CompushadyDevice, desc: *const CompushadyBlasDesc, micromaps: *const CompushadyBlasMicromap, blas: *mut *mut CompushadyBlas) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let desc = unsafe { obj(desc)? };
+        if desc.count > 0 && (desc.geometry.is_null() || micromaps.is_null()) {
+            return Err(bad("unexpected NULL geometry or micromaps"));
+        }
+        let raw = if desc.count > 0 { unsafe { slice::from_raw_parts(desc.geometry, desc.count as usize) } } else { &[] };
+        let geometry = raw.iter().map(geometry_desc).collect::<Result<Vec<_>, i32>>()?;
+        let raw_maps = if desc.count > 0 { unsafe { slice::from_raw_parts(micromaps, desc.count as usize) } } else { &[] };
+        let mut maps = Vec::with_capacity(raw_maps.len());
+        for m in raw_maps {
+            if m.micromap.is_null() {
+                maps.push(None);
+                continue;
+            }
+            maps.push(Some(cs::BlasMicromap {
+                micromap: &unsafe { obj(m.micromap)? }.0,
+                indices: &unsafe { obj(m.indices)? }.0,
+                index_offset: m.index_offset,
+                index_format: match m.index_format {
+                    COMPUSHADY_INDEX_U32 => cs::IndexFormat::U32,
+                    COMPUSHADY_INDEX_U16 => cs::IndexFormat::U16,
+                    _ => return Err(bad("unknown micromap index format")),
+                },
+                base_triangle: m.base_triangle,
+            }));
+        }
+        let b = d.0.create_blas_with_micromaps(&cs::BlasDesc { geometry: &geometry, flags: accel_flags(desc.prefer, desc.allow_update)? }, &maps).check()?;
+        unsafe { out(blas, CompushadyBlas(b)) }
+    })
+}
+
 /// The instances of a TLAS build from the C arrays (`masks`, `hit_groups` and `flags` may be NULL).
 unsafe fn tlas_instances<'a>(blases: &[&'a CompushadyBlas], transforms: *const f32, ids: *const u32, masks: *const u8, hit_groups: *const u32, flags: *const u32) -> Result<Vec<cs::TlasInstance<'a>>, i32> {
     let n = blases.len();

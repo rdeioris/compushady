@@ -528,6 +528,21 @@ class _BlasDesc(ctypes.Structure):
     _fields_ = [("geometry", ctypes.POINTER(_GeometryDesc)), ("count", _u32), ("prefer", _u32), ("allow_update", _u32)]
 
 
+class _MicromapUsage(ctypes.Structure):
+    _fields_ = [("count", _u32), ("subdivision_level", _u32), ("format", _u32)]
+
+
+class _BlasMicromap(ctypes.Structure):
+    _fields_ = [("micromap", _vp), ("indices", _vp), ("index_offset", _u64), ("index_format", _u32), ("base_triangle", _u32)]
+
+
+MICROMAP_TWO_STATE, MICROMAP_FOUR_STATE = 1, 2
+MICROMAP_TRIANGLE_SIZE, MICROMAP_BUILD_ALIGNMENT = 8, 256
+# Special micromap indices of a triangle (as uint32; the low 16 bits for 16-bit indices).
+MICROMAP_FULLY_TRANSPARENT, MICROMAP_FULLY_OPAQUE = 0xFFFFFFFF, 0xFFFFFFFE
+MICROMAP_FULLY_UNKNOWN_TRANSPARENT, MICROMAP_FULLY_UNKNOWN_OPAQUE = 0xFFFFFFFD, 0xFFFFFFFC
+
+
 class _TlasDesc(ctypes.Structure):
     _fields_ = [("max_instances", _u32), ("prefer", _u32), ("allow_update", _u32)]
 
@@ -786,6 +801,12 @@ _sig("compushady_device_create_blas_aabbs", [_vp, _vp, _u64, _u32, _u32, _out])
 _sig("compushady_blas_free", [_vp], None)
 _sig("compushady_device_create_tlas", [_vp, _u32, _out])
 _sig("compushady_device_create_blas_with", [_vp, ctypes.POINTER(_BlasDesc), _out])
+_sig("compushady_device_has_opacity_micromap", [_vp], _u32)
+_sig("compushady_device_create_micromap", [_vp, ctypes.POINTER(_MicromapUsage), _usize, _out])
+_sig("compushady_micromap_free", [_vp], None)
+_sig("compushady_micromap_size", [_vp], _u64)
+_sig("compushady_command_list_build_micromap", [_vp, _vp, _vp, _u64, _vp, _u64])
+_sig("compushady_device_create_blas_with_micromaps", [_vp, ctypes.POINTER(_BlasDesc), ctypes.POINTER(_BlasMicromap), _out])
 _sig("compushady_device_create_tlas_with", [_vp, ctypes.POINTER(_TlasDesc), _out])
 _sig(
     "compushady_tlas_build",
@@ -1783,6 +1804,31 @@ class Device(_Handle):
         return bool(_lib.compushady_device_has_int64_atomics_shared(self))
 
     @property
+    def has_opacity_micromap(self):
+        """Opacity micromaps (``Capabilities::opacity_micromap``: VK_EXT_opacity_micromap, or
+        D3D12 ray tracing tier 1.2)."""
+        return bool(_lib.compushady_device_has_opacity_micromap(self))
+
+    def create_micromap(self, usage):
+        """An unbuilt opacity micromap: ``usage`` is (count, subdivision_level, format) tuples,
+        format ``MICROMAP_TWO_STATE`` or ``MICROMAP_FOUR_STATE``."""
+        items = (_MicromapUsage * max(len(usage), 1))(*[_MicromapUsage(c, l, f) for (c, l, f) in usage])
+        return Micromap(_create(_lib.compushady_device_create_micromap, self, ctypes.cast(items, ctypes.POINTER(_MicromapUsage)), len(usage)))
+
+    def create_blas_with_micromaps(self, geometry, micromaps, prefer=PREFER_FAST_TRACE, allow_update=False):
+        """As ``create_blas_with``, with one entry per geometry in ``micromaps``: None, or
+        (micromap, indices buffer, index_offset, index_format (INDEX_U16 / INDEX_U32),
+        base_triangle). The BLAS keeps them alive."""
+        if len(micromaps) != len(geometry):
+            raise ValueError("one micromap entry per geometry")
+        descs = (_GeometryDesc * max(len(geometry), 1))(*[g._native() for g in geometry])
+        maps = (_BlasMicromap * max(len(micromaps), 1))(
+            *[_BlasMicromap() if m is None else _BlasMicromap(m[0]._as_parameter_, m[1]._as_parameter_, m[2], _INDEX_CODE[m[3]], m[4]) for m in micromaps]
+        )
+        desc = _BlasDesc(ctypes.cast(descs, ctypes.POINTER(_GeometryDesc)), len(geometry), prefer, 1 if allow_update else 0)
+        return Blas(_create(_lib.compushady_device_create_blas_with_micromaps, self, ctypes.byref(desc), ctypes.cast(maps, ctypes.POINTER(_BlasMicromap))))
+
+    @property
     def has_int64_atomics_min_max(self):
         """Unsigned 64-bit atomic min and max on storage buffers, their original value unread
         (``Capabilities::int64_atomics_min_max``: also on Metal from M2 GPUs)."""
@@ -2451,6 +2497,17 @@ class Rasterizer(_Labelled):
         self._bind(2, index, resource)
 
 
+class Micromap(_Handle):
+    """An opacity micromap (``Device.create_micromap``), built by ``CommandList.build_micromap``."""
+
+    _free = _lib.compushady_micromap_free
+
+    @property
+    def size(self):
+        """Bytes of GPU memory the built micromap takes."""
+        return _lib.compushady_micromap_size(self)
+
+
 class Blas(_Labelled):
     _free = _lib.compushady_blas_free
     _label_kind = "blas"
@@ -2806,6 +2863,12 @@ class CommandList(_Handle):
             *[_BlasGeometry(k, b._as_parameter_, o, s, c, i._as_parameter_ if i is not None else None, io, ic) for (k, b, o, s, c, i, io, ic) in geometry]
         )
         _check(_lib.compushady_command_list_build_blas(self, blas, ctypes.cast(items, ctypes.POINTER(_BlasGeometry)), len(geometry), mode))
+
+    def build_micromap(self, micromap, data, data_offset, triangles, triangles_offset):
+        """Build ``micromap`` from packed opacity bits in ``data`` and 8-byte triangle records
+        (uint32 data byte offset, uint16 subdivision level, uint16 format) in ``triangles``;
+        both offsets multiples of 256."""
+        _check(_lib.compushady_command_list_build_micromap(self, micromap, data, data_offset, triangles, triangles_offset))
 
     def build_tlas(self, tlas, instances, mode=BUILD):
         """``instances``: (blas, transform (12 floats, row-major 3x4), id, mask, hit_group[, flags]) tuples."""

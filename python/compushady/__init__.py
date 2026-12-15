@@ -1440,6 +1440,14 @@ from compushady._native import (  # noqa: E402,F401
     VERTEX_F32X3,
     VERTEX_SNORM16X4,
     GeometryDesc,
+    MICROMAP_BUILD_ALIGNMENT,
+    MICROMAP_FOUR_STATE,
+    MICROMAP_FULLY_OPAQUE,
+    MICROMAP_FULLY_TRANSPARENT,
+    MICROMAP_FULLY_UNKNOWN_OPAQUE,
+    MICROMAP_FULLY_UNKNOWN_TRANSPARENT,
+    MICROMAP_TRIANGLE_SIZE,
+    MICROMAP_TWO_STATE,
 )
 
 
@@ -1913,6 +1921,24 @@ class AabbGeometry:
         return (GEOMETRY_AABBS, self.aabbs.handle, self.offset, self.stride, self.count, None, 0, 0)
 
 
+class Micromap:
+    """An opacity micromap (VK_EXT_opacity_micromap, D3D12 ray tracing tier 1.2: see
+    ``Device.has_opacity_micromap``): per-triangle opacity masks that let traversal skip the
+    alpha test over the fully opaque and fully transparent parts of alpha-tested triangles.
+    ``usage`` is (count, subdivision_level, format) tuples; build it with
+    ``CommandList.build_micromap``, link it to a BLAS geometry with ``BLAS(descs=...,
+    micromaps=...)``."""
+
+    def __init__(self, usage, device=None):
+        self.device = device if device else get_current_device()
+        self.handle = self.device.create_micromap(usage)
+
+    @property
+    def size(self):
+        """Bytes of GPU memory the built micromap takes."""
+        return self.handle.size
+
+
 class BLAS(_Labelled):
     """Bottom level acceleration structure: triangles from a vertex buffer (3 floats at the
     start of every ``vertex_stride`` bytes) and an optional uint32 index buffer, or, with
@@ -1933,9 +1959,18 @@ class BLAS(_Labelled):
         descs=None,
         prefer=PREFER_FAST_TRACE,
         allow_update=False,
+        micromaps=None,
     ):
+        """``micromaps`` (with ``descs``): one entry per geometry, None or (Micromap, index
+        buffer, index_offset, index_format (INDEX_U16 / INDEX_U32), base_triangle): triangle
+        ``t`` uses micromap triangle ``indices[t] + base_triangle`` or a ``MICROMAP_FULLY_*``
+        index. The BLAS keeps them alive."""
         self.device = device if device else get_current_device()
         if descs is not None:
+            if micromaps is not None:
+                native = [None if m is None else (m[0].handle, m[1].handle) + tuple(m[2:]) for m in micromaps]
+                self.handle = self.device.create_blas_with_micromaps(descs, native, prefer, allow_update)
+                return
             self.handle = self.device.create_blas_with(descs, prefer, allow_update)
             return
         if aabbs is not None:
@@ -2347,6 +2382,12 @@ class CommandList:
     def build_blas(self, blas, geometry, mode=BUILD):
         """Build (or update) ``blas`` from ``TriangleGeometry`` / ``AabbGeometry``."""
         self.handle.build_blas(blas.handle, [g._native() for g in geometry], mode)
+
+    def build_micromap(self, micromap, data, triangles, data_offset=0, triangles_offset=0):
+        """Build ``micromap`` from the packed opacity bits in ``data`` and one 8-byte record per
+        micromap triangle in ``triangles`` (uint32 byte offset into the data, uint16
+        subdivision level, uint16 format); offsets are multiples of 256."""
+        self.handle.build_micromap(micromap.handle, data.handle, data_offset, triangles.handle, triangles_offset)
 
     def build_tlas(self, tlas, instances, mode=BUILD):
         """Build (or update, ``mode=UPDATE``) ``tlas`` with ``instances`` (as ``TLAS.build``)."""
