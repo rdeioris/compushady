@@ -89,6 +89,71 @@ fn rect_of(rect: Rect) -> [f32; 4] {
     [r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32]
 }
 
+/// Where a glyph's origin lands: its whole pixel, its sub-pixel position as a bin (`bin / n`
+/// of a pixel, `n` positions along x and four along y) and that position as a fraction.
+/// `x` and `y` are the origin in page pixels; `upright` is the reference's condition for
+/// snapping (no rotation or skew, positive x scale); `snap_baseline` is `GlyphPixelSnap`'s.
+type Placed = (f32, f32, [u8; 2], [f32; 2]);
+
+fn place(x: f32, y: f32, positions_x: f32) -> Placed {
+    let (pen_x, pen_y) = (x.floor(), y.floor());
+    // The small bias keeps a position that sits exactly on the grid from falling to the bin below.
+    let bin = |fraction: f32, n: f32| (fraction * n + 0.01).floor().clamp(0.0, n - 1.0);
+    let (bx, by) = (bin(x - pen_x, positions_x), bin(y - pen_y, 4.0));
+    (
+        pen_x,
+        pen_y,
+        [bx as u8, by as u8],
+        [bx / positions_x, by / 4.0],
+    )
+}
+
+/// Skia style, as `GlyphOriginSnap::skia` of `anyrender_vello_cpu`: x to the nearest quarter of
+/// a pixel, the baseline to the nearest pixel.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn snap(x: f32, y: f32, _ppem: f32, upright: bool, snap_baseline: bool) -> Placed {
+    let x = if upright {
+        (x * 4.0 + 0.5).floor() / 4.0
+    } else {
+        x
+    };
+    let y = if upright && snap_baseline {
+        (y + 0.5).floor()
+    } else {
+        y
+    };
+    place(x, y, 4.0)
+}
+
+/// CoreGraphics style, as `GlyphOriginSnap::core_graphics`: x floored to a grid of
+/// `ceil(100 / (3 ppem))` (at most 5) positions per pixel, the baseline moved down to the next
+/// pixel (with a tolerance of 1/1024). The reference also raises emboldened glyphs; embolden is
+/// not drawn here, so nothing is lifted.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn snap(x: f32, y: f32, ppem: f32, upright: bool, snap_baseline: bool) -> Placed {
+    if !(upright && ppem.is_finite() && ppem > 0.0) {
+        return place(x, y, 4.0);
+    }
+    let n = (100.0 / (3.0 * ppem)).ceil().min(5.0);
+    let x = (x * n).floor() / n;
+    let y = if snap_baseline {
+        (y - 1.0 / 1024.0).ceil()
+    } else {
+        y
+    };
+    place(x, y, n)
+}
+
+/// Flattening tolerance in the shape's own space, for `transform`: 0.1 device pixels.
+fn tolerance(transform: Affine) -> f64 {
+    let scale = transform.determinant().abs().sqrt();
+    if scale.is_finite() && scale > 1e-6 {
+        0.1 / scale
+    } else {
+        0.1
+    }
+}
+
 impl SceneBuilder<'_> {
     fn clip(&self) -> Clip {
         *self.clips.last().expect("the page clip is never popped")
@@ -115,6 +180,28 @@ impl SceneBuilder<'_> {
     fn push(&mut self, mut instance: Instance) {
         let clip = self.clip();
         if clip.rect[0] >= clip.rect[2] || clip.rect[1] >= clip.rect[3] {
+            return;
+        }
+        // Nothing of it can show inside the clip: leave it out.
+        let t = instance.transform;
+        let reach = instance.stroke * t.iter().take(4).fold(0.0f32, |m, c| m.max(c.abs()));
+        let corners = [
+            [instance.rect[0], instance.rect[1]],
+            [instance.rect[2], instance.rect[1]],
+            [instance.rect[0], instance.rect[3]],
+            [instance.rect[2], instance.rect[3]],
+        ];
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for c in corners {
+            let x = c[0] * t[0] + c[1] * t[2] + t[4];
+            let y = c[0] * t[1] + c[1] * t[3] + t[5];
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        if x1 + reach <= clip.rect[0]
+            || x0 - reach >= clip.rect[2]
+            || y1 + reach <= clip.rect[1]
+            || y0 - reach >= clip.rect[3]
+        {
             return;
         }
         instance.clip = clip.rect;
@@ -332,7 +419,8 @@ impl PaintScene for SceneBuilder<'_> {
                 return;
             }
         }
-        let outline = kurbo::stroke(shape.path_elements(0.1), style, &StrokeOpts::default(), 0.1);
+        let tol = tolerance(transform);
+        let outline = kurbo::stroke(shape.path_elements(tol), style, &StrokeOpts::default(), tol);
         self.path(&(transform * outline), Fill::NonZero, color);
     }
 
@@ -359,7 +447,11 @@ impl PaintScene for SceneBuilder<'_> {
                 None,
             );
         } else {
-            self.path(&(transform * shape.to_path(0.1)), style, color);
+            self.path(
+                &(transform * shape.to_path(tolerance(transform))),
+                style,
+                color,
+            );
         }
     }
 
@@ -385,10 +477,11 @@ impl PaintScene for SceneBuilder<'_> {
             return;
         };
         let t = coeffs(transform);
-        let upright = axis_aligned(&t);
+        let upright = t[1] == 0.0 && t[2] == 0.0 && t[0] > 0.0 && t[3] != 0.0 && t[3].is_finite();
         // The CPU reference hints only under a uniform positive scale, and then at the scaled size.
         let hint = pixel_snap.hints() && upright && t[0] == t[3];
-        let snap_y = upright && pixel_snap.snaps_baseline();
+        let snap_baseline = pixel_snap.snaps_baseline();
+        let ppem = font_size * t[3].abs();
         let glyph_coeffs = glyph_transform
             .map(coeffs)
             .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -405,18 +498,10 @@ impl PaintScene for SceneBuilder<'_> {
         let linear = Affine::new([t[0] as f64, t[1] as f64, t[2] as f64, t[3] as f64, 0.0, 0.0]);
 
         for glyph in glyphs {
-            // The pen position in page pixels, snapped like the CPU reference: quarters of a
-            // pixel along the line, whole pixels across it.
+            // The pen position in page pixels, snapped like the CPU reference.
             let x = t[0] * glyph.x + t[2] * glyph.y + t[4];
             let y = t[1] * glyph.x + t[3] * glyph.y + t[5];
-            let x = if upright {
-                (x * 4.0 + 0.5).floor() / 4.0
-            } else {
-                x
-            };
-            let y = if snap_y { (y + 0.5).floor() } else { y };
-            let (pen_x, pen_y) = (x.floor(), y.floor());
-            let bin = [((x - pen_x) * 4.0) as u8, ((y - pen_y) * 4.0) as u8];
+            let (pen_x, pen_y, bin, offset) = snap(x, y, ppem, upright, snap_baseline);
             let key = Key::Glyph {
                 font: font.data.id(),
                 index: font.index,
@@ -435,13 +520,20 @@ impl PaintScene for SceneBuilder<'_> {
                     } else {
                         (font_size, linear)
                     };
-                    let fraction = Affine::translate((bin[0] as f64 * 0.25, bin[1] as f64 * 0.25));
+                    let fraction = Affine::translate((offset[0] as f64, offset[1] as f64));
                     let path = masks::glyph_path(font, glyph.id, size, normalized_coords, hint)
                         .map(|p| {
                             fraction * outline_transform * glyph_transform.unwrap_or_default() * p
                         });
                     let polygons = path.as_ref().map(masks::polygons).unwrap_or_default();
                     match masks::bounds(&polygons) {
+                        Some(bounds)
+                            if bounds[2] - bounds[0] > MAX_MASK
+                                || bounds[3] - bounds[1] > MAX_MASK =>
+                        {
+                            self.warned.once(Unsupported::HugeMask);
+                            None
+                        }
                         Some(bounds) => {
                             self.masks
                                 .insert(key, &polygons, bounds, [bounds[0], bounds[1]])
@@ -607,16 +699,196 @@ mod tests {
 
     #[test]
     fn what_is_outside_the_clip_is_not_emitted() {
-        let (instances, _) = paint(&format!(
+        let (instances, masks) = paint(&format!(
             "{BASE}<div style='left:0;top:0;width:50px;height:50px;overflow:hidden'>\
-             <div style='left:0;top:0;width:10px;height:10px;background:#0f0'></div></div>"
+             <div style='left:10px;top:10px;width:10px;height:10px;background:#0f0'></div>\
+             <div style='left:100px;top:100px;width:30px;height:30px;background:#f00'></div>\
+             <div style='left:100px;top:0;width:60px;height:40px;background:#00f;border-radius:50% / 30%'></div>\
+             </div>"
         ));
         assert!(instances.iter().any(|i| i.color == [0.0, 1.0, 0.0, 1.0]));
+        let outside = |color: [f32; 4]| instances.iter().filter(|i| i.color == color).count();
+        assert_eq!(outside([1.0, 0.0, 0.0, 1.0]), 0, "the rectangle is culled");
+        assert_eq!(outside([0.0, 0.0, 1.0, 1.0]), 0, "the ellipse is culled");
+        assert!(masks.segments.is_empty(), "no mask for the culled ellipse");
         assert!(
             instances
                 .iter()
                 .all(|i| i.clip[0] < i.clip[2] && i.clip[1] < i.clip[3])
         );
+    }
+
+    /// Blitz leaves out what is outside an `overflow` box itself, so the builder's own culling
+    /// is tested with commands sent straight to it.
+    #[test]
+    fn the_builder_culls_what_is_entirely_outside_the_clip() {
+        let mut masks = MaskCache::new(1024);
+        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        masks.begin_frame();
+        let mut builder = SceneBuilder {
+            masks: &mut masks,
+            warned: &mut warned,
+            out: &mut out,
+            count: 0,
+            clips: vec![Clip {
+                rect: [0.0, 0.0, 400.0, 300.0],
+                rounded: None,
+            }],
+        };
+        builder.push_clip_layer(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 50.0, 50.0),
+        );
+        let red = Color::new([1.0, 0.0, 0.0, 1.0]);
+        let ellipse = kurbo::Ellipse::new((130.0, 20.0), (30.0, 12.0), 0.0);
+        let aa = AntiAliasing::Enabled;
+        builder.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            red,
+            None,
+            &Rect::new(100.0, 100.0, 130.0, 130.0),
+            aa,
+        );
+        builder.stroke(
+            &Stroke::new(4.0).with_join(Join::Miter),
+            Affine::IDENTITY,
+            red,
+            None,
+            &Rect::new(100.0, 100.0, 130.0, 130.0),
+            aa,
+        );
+        builder.fill(Fill::NonZero, Affine::IDENTITY, red, None, &ellipse, aa);
+        assert_eq!(builder.count, 0);
+        // Inside it, and a stroke whose outer half reaches in, are kept.
+        builder.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            red,
+            None,
+            &Rect::new(10.0, 10.0, 20.0, 20.0),
+            aa,
+        );
+        builder.stroke(
+            &Stroke::new(4.0).with_join(Join::Miter),
+            Affine::IDENTITY,
+            red,
+            None,
+            &Rect::new(51.0, 10.0, 80.0, 20.0),
+            aa,
+        );
+        assert_eq!(builder.count, 2);
+        assert!(masks.segments.is_empty(), "the ellipse made no mask");
+    }
+
+    #[test]
+    fn a_glyph_that_can_never_fit_is_dropped_without_overflow() {
+        let (instances, masks) = paint(&format!(
+            "{BASE}<div style='left:0;top:0;color:#fff;font-size:7000px'>H</div>"
+        ));
+        assert!(instances.iter().all(|i| i.kind != KIND_MASK));
+        assert!(!masks.overflow);
+    }
+
+    #[test]
+    fn text_at_scale_two_is_twice_as_far_and_as_tall() {
+        let glyphs_at = |scale: f32| {
+            let mut page = Page::new(PageDesc {
+                width: 400,
+                height: 300,
+                scale,
+            });
+            page.load_html(&format!(
+                "{BASE}<div style='left:10px;top:10px;color:#fff;font-size:20px'>Hi Hi</div>"
+            ));
+            page.update(Duration::ZERO);
+            let mut masks = MaskCache::new(1024);
+            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            masks.begin_frame();
+            let count = build(&mut page, &mut masks, &mut warned, &mut out);
+            (0..count as usize)
+                .map(|i| Instance::read(&out, i))
+                .filter(|i| i.kind == KIND_MASK)
+                .collect::<Vec<_>>()
+        };
+        let (one, two) = (glyphs_at(1.0), glyphs_at(2.0));
+        assert_eq!(one.len(), two.len());
+        for (a, b) in one.iter().zip(&two) {
+            // The one-pixel padding does not scale, so allow a few pixels.
+            assert!(
+                (b.rect[0] - 2.0 * a.rect[0]).abs() <= 3.0,
+                "{:?} {:?}",
+                a.rect,
+                b.rect
+            );
+            assert!(
+                (b.rect[1] - 2.0 * a.rect[1]).abs() <= 4.0,
+                "{:?} {:?}",
+                a.rect,
+                b.rect
+            );
+            let (ha, hb) = (a.rect[3] - a.rect[1], b.rect[3] - b.rect[1]);
+            assert!((hb - 2.0 * ha).abs() <= 3.0, "{ha} {hb}");
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn skia_style_snapping_rounds_to_quarters_and_whole_baselines() {
+        // x to the nearest quarter, y to the nearest pixel, bins in 0..4.
+        assert_eq!(
+            snap(10.0, 20.4, 20.0, true, true),
+            (10.0, 20.0, [0, 0], [0.0, 0.0])
+        );
+        assert_eq!(
+            snap(10.13, 20.6, 20.0, true, true),
+            (10.0, 21.0, [1, 0], [0.25, 0.0])
+        );
+        assert_eq!(
+            snap(10.9, 20.0, 20.0, true, true),
+            (11.0, 20.0, [0, 0], [0.0, 0.0])
+        );
+        assert_eq!(
+            snap(10.62, 20.0, 20.0, true, true),
+            (10.0, 20.0, [2, 0], [0.5, 0.0])
+        );
+        assert_eq!(
+            snap(10.7, 20.0, 20.0, true, true),
+            (10.0, 20.0, [3, 0], [0.75, 0.0])
+        );
+        // Without baseline snapping y keeps its quarter (truncated); not upright: nothing snapped.
+        assert_eq!(
+            snap(10.0, 20.6, 20.0, true, false),
+            (10.0, 20.0, [0, 2], [0.0, 0.5])
+        );
+        assert_eq!(
+            snap(10.4, 20.4, 20.0, false, true),
+            (10.0, 20.0, [1, 1], [0.25, 0.25])
+        );
+        for i in 0..400 {
+            let x = 5.0 + i as f32 * 0.0371;
+            let (_, _, bin, _) = snap(x, x * 1.3, 20.0, i % 2 == 0, i % 3 == 0);
+            assert!(bin[0] < 4 && bin[1] < 4);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn core_graphics_style_snapping_floors_to_a_grid_that_depends_on_ppem() {
+        // ppem 20: ceil(100 / 60) = 2 positions per pixel; the baseline moves down.
+        assert_eq!(
+            snap(10.7, 20.2, 20.0, true, true),
+            (10.0, 21.0, [1, 0], [0.5, 0.0])
+        );
+        assert_eq!(
+            snap(10.4, 20.0, 20.0, true, true),
+            (10.0, 20.0, [0, 0], [0.0, 0.0])
+        );
+        // ppem 8: ceil(4.17) = 5 positions.
+        assert_eq!(snap(10.45, 20.0, 8.0, true, true).2, [2, 0]);
+        // ppem 40: one position: whole pixels.
+        assert_eq!(snap(10.9, 20.0, 40.0, true, true).2, [0, 0]);
     }
 
     #[test]
@@ -654,6 +926,38 @@ mod tests {
                 .iter()
                 .all(|g| g.rect.iter().all(|v| v.fract() == 0.0)),
             "masks sit on whole pixels"
+        );
+        // The text sits in its box: left 10px, top 10px, 20px font, a line of about 23px, and
+        // "Hi Hi" about 46px wide. (A mask is one pixel larger on every side.)
+        for g in &glyphs {
+            assert!(
+                g.rect[0] >= 8.0 && g.rect[2] <= 60.0 && g.rect[1] >= 10.0 && g.rect[3] <= 33.0,
+                "glyph outside the text box: {:?}",
+                g.rect
+            );
+        }
+        // Left to right; neighbours overlap by the two padding pixels at most.
+        for pair in glyphs.windows(2) {
+            assert!(pair[1].rect[0] > pair[0].rect[0], "{:?}", pair);
+            assert!(
+                pair[0].rect[2] - pair[1].rect[0] <= 2.0,
+                "glyphs overlap: {:?}",
+                pair
+            );
+        }
+        // The two "H" and the two "i": same size; with the same mask in the atlas they sit a
+        // whole number of pixels apart (the pen advance was a whole number of pixels).
+        for (a, b) in [(&glyphs[0], &glyphs[2]), (&glyphs[1], &glyphs[3])] {
+            assert_eq!(a.rect[2] - a.rect[0], b.rect[2] - b.rect[0]);
+            assert_eq!(a.rect[3] - a.rect[1], b.rect[3] - b.rect[1]);
+            if a.mask == b.mask {
+                assert_eq!((b.rect[0] - a.rect[0]).fract(), 0.0);
+                assert_eq!(b.rect[1], a.rect[1]);
+            }
+        }
+        assert!(
+            glyphs[0].rect[3] - glyphs[0].rect[1] >= 10.0,
+            "an H of 20px is tall"
         );
 
         // A second paint of the same page makes no new mask.
