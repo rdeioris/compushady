@@ -93,21 +93,18 @@ impl Page {
             }
         }
         drop(m);
-        self.dirty = true;
         Ok(())
     }
 
     pub fn set_attribute(&mut self, node: NodeHandle, name: &str, value: &str) -> Result<()> {
         let id = self.element(node)?;
         self.doc.mutate().set_attribute(id, attr_name(name), value);
-        self.dirty = true;
         Ok(())
     }
 
     pub fn remove_attribute(&mut self, node: NodeHandle, name: &str) -> Result<()> {
         let id = self.element(node)?;
         self.doc.mutate().clear_attribute(id, attr_name(name));
-        self.dirty = true;
         Ok(())
     }
 
@@ -115,7 +112,6 @@ impl Page {
     pub fn set_style(&mut self, node: NodeHandle, property: &str, value: &str) -> Result<()> {
         let id = self.element(node)?;
         self.doc.mutate().set_style_property(id, property, value);
-        self.dirty = true;
         Ok(())
     }
 
@@ -123,7 +119,6 @@ impl Page {
     pub fn set_inner_html(&mut self, node: NodeHandle, html: &str) -> Result<()> {
         let id = self.element(node)?;
         self.doc.mutate().set_inner_html(id, html);
-        self.dirty = true;
         Ok(())
     }
 }

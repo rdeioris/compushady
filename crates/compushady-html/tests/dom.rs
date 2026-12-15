@@ -128,3 +128,68 @@ fn resize_relayouts() {
     page.update(Duration::from_millis(32));
     assert_eq!(page.bounds(half).unwrap().unwrap()[2], 500.0, "half of 1000 view pixels at any scale");
 }
+
+/// `page()` with nothing left to report.
+fn settled() -> Page {
+    let mut page = page(1.0);
+    assert!(!page.update(Duration::from_millis(1)), "nothing changed since the load");
+    page
+}
+
+#[test]
+fn set_text_with_a_different_text_is_a_change() {
+    let mut page = settled();
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_text(a, "two").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn set_text_replacing_children_is_a_change() {
+    let mut page = settled();
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_inner_html(a, "<b>x</b><i>y</i>").unwrap();
+    page.update(Duration::from_millis(16));
+    page.set_text(a, "plain").unwrap();
+    assert!(page.update(Duration::from_millis(32)));
+}
+
+#[test]
+fn set_text_with_the_same_text_is_no_change() {
+    let mut page = settled();
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_text(a, "one").unwrap();
+    assert!(!page.update(Duration::from_millis(16)), "the text is what it was");
+}
+
+#[test]
+fn set_attribute_with_a_different_value_is_a_change() {
+    let mut page = settled();
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_attribute(a, "class", "warn").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn set_style_with_a_different_value_is_a_change() {
+    let mut page = settled();
+    let b = page.query("#b").unwrap().unwrap();
+    page.set_style(b, "width", "250px").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn set_inner_html_is_a_change() {
+    let mut page = settled();
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_inner_html(a, "<b>bold</b>").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn remove_attribute_is_a_change() {
+    let mut page = settled();
+    let a = page.query("#a").unwrap().unwrap();
+    page.remove_attribute(a, "class").unwrap();
+    assert!(page.update(Duration::from_millis(16)));
+}

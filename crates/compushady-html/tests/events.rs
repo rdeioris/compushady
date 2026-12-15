@@ -124,3 +124,97 @@ fn the_wheel_moves_the_pointer_to_its_own_position() {
     let after = page.bounds(inner).unwrap().unwrap()[1];
     assert_ne!(before, after, "the wheel scrolls what is at its own position, not what was hovered");
 }
+
+const STATES: &str = "<html><head><style>\
+#hover:hover { background: red } #press:active { background: blue } input:focus { outline: 2px solid green }\
+</style></head><body style='margin:0'>\
+<div id='hover' style='position:absolute;left:0;top:0;width:100px;height:50px'></div>\
+<button id='press' style='position:absolute;left:0;top:100px;width:100px;height:50px'></button>\
+<input id='field' type='text' style='position:absolute;left:0;top:200px;width:200px;height:30px'>\
+<div style='position:absolute;left:0;top:300px;width:200px;height:100px;overflow:auto'><div style='height:1000px'></div></div>\
+</body></html>";
+
+/// A page with the pointer at `(x, y)` and nothing left to report.
+fn settled_at(x: f32, y: f32) -> Page {
+    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    page.load_html(STATES);
+    page.update(Duration::ZERO);
+    page.pointer_move(x, y);
+    page.update(Duration::from_millis(1));
+    page.update(Duration::from_millis(2));
+    assert!(!page.update(Duration::from_millis(3)), "nothing changed since");
+    page
+}
+
+#[test]
+fn hovering_a_hover_styled_element_is_a_change() {
+    let mut page = settled_at(500.0, 500.0);
+    page.pointer_move(50.0, 25.0);
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn a_pointer_move_that_changes_no_hover_is_no_change() {
+    let mut page = settled_at(50.0, 25.0);
+    page.pointer_move(60.0, 30.0);
+    assert!(!page.update(Duration::from_millis(16)), "still over the same element");
+}
+
+#[test]
+fn pressing_an_active_styled_button_is_a_change() {
+    let mut page = settled_at(50.0, 125.0);
+    page.pointer_down(50.0, 125.0, PointerButton::Main);
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn pressing_an_active_styled_button_again_is_a_change() {
+    let mut page = settled_at(50.0, 125.0);
+    page.pointer_down(50.0, 125.0, PointerButton::Main);
+    page.pointer_up(50.0, 125.0, PointerButton::Main);
+    page.update(Duration::from_millis(16));
+    page.update(Duration::from_millis(17));
+    page.poll_events();
+    assert!(!page.update(Duration::from_millis(18)), "the button has the focus already");
+    page.pointer_down(50.0, 125.0, PointerButton::Main);
+    assert!(page.update(Duration::from_millis(32)));
+}
+
+#[test]
+fn releasing_an_active_styled_button_is_a_change() {
+    let mut page = settled_at(50.0, 125.0);
+    page.pointer_down(50.0, 125.0, PointerButton::Main);
+    page.update(Duration::from_millis(16));
+    page.update(Duration::from_millis(17));
+    page.poll_events();
+    assert!(!page.update(Duration::from_millis(18)));
+    page.pointer_up(50.0, 125.0, PointerButton::Main);
+    assert!(page.update(Duration::from_millis(32)));
+}
+
+#[test]
+fn focusing_a_field_by_click_is_a_change() {
+    let mut page = settled_at(50.0, 215.0);
+    page.pointer_down(50.0, 215.0, PointerButton::Main);
+    page.pointer_up(50.0, 215.0, PointerButton::Main);
+    assert!(page.update(Duration::from_millis(16)));
+}
+
+#[test]
+fn typing_into_a_focused_field_is_a_change() {
+    let mut page = settled_at(50.0, 215.0);
+    page.pointer_down(50.0, 215.0, PointerButton::Main);
+    page.pointer_up(50.0, 215.0, PointerButton::Main);
+    page.update(Duration::from_millis(16));
+    page.update(Duration::from_millis(17));
+    assert!(!page.update(Duration::from_millis(18)));
+    page.text_input("a");
+    assert!(page.update(Duration::from_millis(32)));
+}
+
+#[test]
+fn wheel_scrolling_is_a_change() {
+    let mut page = settled_at(50.0, 350.0);
+    page.wheel(50.0, 350.0, 0.0, -120.0);
+    assert!(page.update(Duration::from_millis(16)));
+}

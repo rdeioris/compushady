@@ -137,15 +137,13 @@ impl Page {
     }
 
     /// Run one input event through Blitz, and then the events it queued for itself (a click
-    /// is queued by the pointer release).
+    /// is queued by the pointer release). Blitz asks for a redraw when hover, focus, scrolling
+    /// or a text field change what the page looks like; `update` reports that.
     pub(crate) fn dispatch(&mut self, data: UiEventData) {
         let handler = Collector { queue: &self.queue, generation: self.generation };
         let mut driver = EventDriver::new(&mut self.doc, handler);
         driver.handle_ui_event(UiEvent::new(data, self.now));
         driver.flush_pending_events();
-        // Hover, focus and pressed states change how things look; Blitz does not say whether
-        // they did, so every input counts as a change.
-        self.dirty = true;
     }
 
     /// Dispatch the events the document queued for itself.
@@ -163,12 +161,16 @@ impl Page {
         self.buttons |= button_flag(button);
         let event = self.pointer(x, y, button);
         self.dispatch(UiEventData::PointerDown(event));
+        // Blitz sets `:active` without asking for a redraw.
+        self.dirty = true;
     }
 
     pub fn pointer_up(&mut self, x: f32, y: f32, button: MouseEventButton) {
         self.buttons &= !button_flag(button);
         let event = self.pointer(x, y, button);
         self.dispatch(UiEventData::PointerUp(event));
+        // Blitz clears `:active` without asking for a redraw.
+        self.dirty = true;
     }
 
     /// What happened since the last call, oldest first.
@@ -219,6 +221,8 @@ impl Page {
     pub fn key(&mut self, key: Key, code: Code, pressed: bool, modifiers: Modifiers) {
         let event = Self::key_event(key, code, pressed, modifiers, None);
         self.dispatch(if pressed { UiEventData::KeyDown(event) } else { UiEventData::KeyUp(event) });
+        // Not shown to ask for a redraw for everything a key can do, so always a change.
+        self.dirty = true;
     }
 
     /// Typed text, for the focused element.
