@@ -4319,7 +4319,8 @@ pub unsafe extern "C" fn compushady_resource_mip_layout(resource: *const Compush
 /// A view: mips `mip_start..mip_start + mip_count` and slices `slice_start..slice_start +
 /// slice_count` (a count of 0 reaches the last one), in `format` (0: the texture's or the
 /// plane's), of `plane` (0 All, 1 Depth, 2 Stencil, 3 Y, 4 Uv). `array`: 0 = an array view iff
-/// more than one slice, 1 = always an array view, 2 = never.
+/// more than one slice, 1 = always an array view, 2 = never; plus `COMPUSHADY_VIEW_CUBE` (0x10)
+/// for a cube view (`TextureCube`, a cube array when it shows several cubes).
 #[repr(C)]
 pub struct CompushadyViewDesc {
     pub mip_start: u32,
@@ -4330,6 +4331,9 @@ pub struct CompushadyViewDesc {
     pub plane: u32,
     pub array: u32,
 }
+
+/// `CompushadyViewDesc::array` flag of a cube view.
+pub const COMPUSHADY_VIEW_CUBE: u32 = 0x10;
 
 fn plane(v: u32) -> Result<cs::Plane, i32> {
     cs::Plane::from_u32(v).ok_or_else(|| value_error(format!("invalid plane {v} (0 All, 1 Depth, 2 Stencil, 3 Y, 4 Uv)")))
@@ -4350,12 +4354,13 @@ pub unsafe extern "C" fn compushady_texture_view(resource: *const CompushadyReso
             if d.format != 0 {
                 v = v.with_format(cs::Format(d.format));
             }
-            match d.array {
+            match d.array & !COMPUSHADY_VIEW_CUBE {
                 0 => {}
                 1 => v = v.with_array(true),
                 2 => v = v.with_array(false),
-                a => return Err(value_error(format!("invalid array {a} (0 auto, 1 array, 2 not an array)"))),
+                a => return Err(value_error(format!("invalid array {a} (0 auto, 1 array, 2 not an array, plus 0x10 for a cube view)"))),
             }
+            v = v.with_cube(d.array & COMPUSHADY_VIEW_CUBE != 0);
         }
         let t = r.0.view(&v).check()?;
         unsafe { out(view, CompushadyResource(t)) }

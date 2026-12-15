@@ -633,3 +633,52 @@ fn validation_is_clean() {
         assert!(reports.is_empty(), "{b:?} validation reports:\n{reports:#?}");
     }
 }
+
+/// `out[i]` = the cube texel seen along each axis direction (+X, -X, +Y, -Y, +Z, -Z), from a
+/// cube view and from cube 1 of a cube array view.
+const CUBE_SAMPLE: &str = r#"
+TextureCube<float4> cube : register(t0);
+TextureCubeArray<float4> cubes : register(t1);
+SamplerState s : register(s0);
+RWStructuredBuffer<float4> out_ : register(u0);
+[numthreads(1, 1, 1)]
+void main()
+{
+    const float3 dirs[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };
+    for (uint i = 0; i < 6; i++)
+    {
+        out_[i] = cube.SampleLevel(s, dirs[i], 0);
+        out_[6 + i] = cubes.SampleLevel(s, float4(dirs[i], 1), 0);
+    }
+}
+"#;
+
+#[test]
+fn cube_views() {
+    if !shaders::dxc::available() {
+        return;
+    }
+    for device in devices() {
+        let b = device.backend();
+        let t = device.create_texture(TextureDesc::d2(4, 4, RGBA).with_slices(12)).unwrap();
+        for slice in 0..12 {
+            fill(&device, &t, 0, slice, [10 * slice as u8 + 5, 0, 0, 255]);
+        }
+        let cube = supported!(device, t.view(&ViewDesc::new().with_slices(0..6).with_cube(true)));
+        let cubes = supported!(device, t.view(&ViewDesc::new().with_cube(true)));
+        let s = device.create_sampler(SamplerDesc::default()).unwrap();
+        let out = device.create_buffer(BufferDesc { size: 16 * 12, stride: 16, ..Default::default() }).unwrap();
+        let c = device.create_compute(&shaders::hlsl(CUBE_SAMPLE, "main", "cs_6_0"), ComputeDesc { srv: &[&cube, &cubes], uav: &[&out], samplers: &[&s], ..Default::default() }).unwrap();
+        c.dispatch(1, 1, 1, &[]).unwrap();
+        let got: Vec<u8> = floats(&device, &out, 48).chunks(4).map(|c| (c[0] * 255.0).round() as u8).collect();
+        let expected: Vec<u8> = (0..12).map(|s| 10 * s as u8 + 5).collect();
+        assert_eq!(got, expected, "{b:?}: faces of cube 0, then of cube 1");
+        // Refused: not square, not a multiple of 6 slices, a storage view.
+        let wide = device.create_texture(TextureDesc::d2(8, 4, RGBA).with_slices(6)).unwrap();
+        assert!(value(wide.view(&ViewDesc::new().with_cube(true))), "{b:?}: non-square cube");
+        assert!(value(t.view(&ViewDesc::new().with_slices(0..5).with_cube(true))), "{b:?}: 5 slices");
+        let c = device.create_compute(&shaders::hlsl(WRITE_SLICE, "main", "cs_6_0"), ComputeDesc { uav: &[&cube], ..Default::default() });
+        assert!(c.is_err(), "{b:?}: cube storage view");
+        clean(&device);
+    }
+}

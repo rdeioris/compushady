@@ -22,9 +22,14 @@ pub struct ViewDesc {
     pub format: Option<Format>,
     /// One plane of a multi-plane format (depth-stencil, NV12).
     pub plane: Plane,
-    /// `None`: an array view when it shows more than one slice. `Some(true)` forces a 2D array
-    /// view of one slice (to bind a `Texture2DArray`).
+    /// `None`: an array view when it shows more than one slice (more than one cube for cube
+    /// views). `Some(true)` forces a 2D array view of one slice (to bind a `Texture2DArray`),
+    /// or a cube array view of one cube (`TextureCubeArray`).
     pub array: Option<bool>,
+    /// A cube view (`TextureCube`, or `TextureCubeArray` when it shows several cubes): six
+    /// slices per cube, in the order +X, -X, +Y, -Y, +Z, -Z, of a square 2D texture. Bound as
+    /// an SRV only (not as a UAV or a render target).
+    pub cube: bool,
 }
 
 impl Default for ViewDesc {
@@ -35,7 +40,7 @@ impl Default for ViewDesc {
 
 impl ViewDesc {
     pub fn new() -> Self {
-        Self { mips: 0..ALL, slices: 0..ALL, format: None, plane: Plane::All, array: None }
+        Self { mips: 0..ALL, slices: 0..ALL, format: None, plane: Plane::All, array: None, cube: false }
     }
     pub fn with_mips(mut self, mips: Range<u32>) -> Self {
         self.mips = mips;
@@ -57,6 +62,10 @@ impl ViewDesc {
         self.array = Some(array);
         self
     }
+    pub fn with_cube(mut self, cube: bool) -> Self {
+        self.cube = cube;
+        self
+    }
 }
 
 /// A validated view: what backends build their view objects from.
@@ -70,7 +79,10 @@ pub struct ResolvedView {
     pub plane_index: u32,
     /// The view's format: the plane's format for plane views.
     pub format: Format,
+    /// For cube views: a cube array view.
     pub array: bool,
+    /// A cube view: `slices` is a multiple of 6.
+    pub cube: bool,
     /// The view covers every subresource of its texture (the tracker uses `Sub::Whole`).
     pub whole: bool,
 }
@@ -85,6 +97,7 @@ impl ResolvedView {
             plane_index: 0,
             format: desc.format,
             array: desc.slices > 1,
+            cube: false,
             whole: desc.mips.max(1) == 1,
         }
     }
@@ -125,6 +138,24 @@ pub(crate) fn resolve_view(desc: &TextureDesc, v: &ViewDesc) -> Result<ResolvedV
             f
         }
     };
+    if v.cube {
+        if desc.dimension != TextureDimension::D2 || desc.width != desc.height {
+            return Err(Error::Value(format!("cube views are views of square 2D textures ({}x{} given)", desc.width, desc.height)));
+        }
+        if slices.len() % 6 != 0 {
+            return Err(Error::Value(format!("a cube view shows 6 slices per cube ({} given)", slices.len())));
+        }
+        if !desc.format.planes().is_empty() && !desc.format.is_depth() {
+            return Err(Error::Value(format!("{name} textures have no cube views")));
+        }
+        let array = match v.array {
+            None => slices.len() > 6,
+            Some(false) if slices.len() > 6 => return Err(Error::Value("a cube view of several cubes is a cube array view".into())),
+            Some(a) => a,
+        };
+        let whole = mips.len() as u32 == desc.mips.max(1) && slices.len() as u32 == desc.slices.max(1) && info.plane == Plane::All;
+        return Ok(ResolvedView { mips, slices, plane: info.plane, plane_index, format, array, cube: true, whole });
+    }
     let array = match v.array {
         None => slices.len() > 1,
         Some(true) if desc.dimension == TextureDimension::D3 => return Err(Error::Value("3D textures have no array views".into())),
@@ -132,7 +163,7 @@ pub(crate) fn resolve_view(desc: &TextureDesc, v: &ViewDesc) -> Result<ResolvedV
         Some(a) => a,
     };
     let whole = mips.len() as u32 == desc.mips.max(1) && slices.len() as u32 == desc.slices.max(1) && info.plane == Plane::All;
-    Ok(ResolvedView { mips, slices, plane: info.plane, plane_index, format, array, whole })
+    Ok(ResolvedView { mips, slices, plane: info.plane, plane_index, format, array, cube: false, whole })
 }
 
 /// The `ResourceInfo` of a view: the size of its first mip (and plane), its mip and slice
@@ -355,6 +386,7 @@ pub(crate) fn check_bindable(class: BindingClass, r: &Resource) -> Result<()> {
             parent.samples
         ))),
         BindingClass::Uav if parent.no_storage => Err(Error::Value(format!("a {name} texture made with no_storage cannot be bound as a UAV"))),
+        BindingClass::Uav | BindingClass::Cbv if view.is_some_and(|v| v.cube) => Err(Error::Value("a cube view binds as an SRV only (TextureCube)".into())),
         BindingClass::Uav => {
             if let Some(v) = view {
                 if v.mips.len() != 1 {
@@ -476,6 +508,20 @@ mod tests {
         assert_eq!((v.mips, v.slices, v.plane, v.format, v.array, v.whole), (0..4, 0..4, Plane::All, Format::R8G8B8A8_UNORM, true, true));
         let one = resolve_view(&TextureDesc::d2(4, 4, Format::R8G8B8A8_UNORM), &ViewDesc::new()).unwrap();
         assert!(!one.array && one.whole);
+    }
+
+    #[test]
+    fn cubes() {
+        let cube = TextureDesc::d2(8, 8, Format::R16G16B16A16_FLOAT).with_slices(12);
+        let v = resolve_view(&cube, &ViewDesc::new().with_cube(true)).unwrap();
+        assert!(v.cube && v.array && v.whole, "two cubes: a cube array");
+        let v = resolve_view(&cube, &ViewDesc::new().with_slices(6..12).with_cube(true)).unwrap();
+        assert!(v.cube && !v.array && !v.whole);
+        assert!(resolve_view(&cube, &ViewDesc::new().with_slices(0..6).with_cube(true).with_array(true)).unwrap().array);
+        assert!(resolve_view(&cube, &ViewDesc::new().with_cube(true).with_array(false)).is_err(), "several cubes");
+        assert!(resolve_view(&cube, &ViewDesc::new().with_slices(0..4).with_cube(true)).is_err(), "6 per cube");
+        assert!(resolve_view(&TextureDesc::d2(8, 4, Format::R8G8B8A8_UNORM).with_slices(6), &ViewDesc::new().with_cube(true)).is_err(), "square");
+        assert!(resolve_view(&TextureDesc::d3(8, 8, 6, Format::R8G8B8A8_UNORM), &ViewDesc::new().with_cube(true)).is_err(), "2D");
     }
 
     #[test]

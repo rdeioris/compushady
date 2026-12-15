@@ -345,7 +345,17 @@ fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsag
     if desc.sparse {
         flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY | vk::ImageCreateFlags::SPARSE_ALIASED;
     }
+    if cube_compatible(desc) {
+        // Cube views (ViewDesc::cube) need it at creation; it costs nothing otherwise.
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
     Ok((usage, flags))
+}
+
+/// The images `texture_usage` creates CUBE_COMPATIBLE: square 2D textures of at least 6 slices,
+/// single-sampled, not sparse.
+fn cube_compatible(desc: &TextureDesc) -> bool {
+    desc.dimension == TextureDimension::D2 && desc.width == desc.height && desc.slices >= 6 && desc.samples <= 1 && !desc.sparse
 }
 
 /// `DeviceImpl::sample_counts`: the counts among 2, 4 and 8 an image of `format` created as
@@ -403,6 +413,11 @@ fn texture_views(logical: &Logical, image: vk::Image, desc: &TextureDesc, usage:
 }
 
 impl VulkanResource {
+    /// The image was created CUBE_COMPATIBLE (`texture_usage`); adopted images may not be.
+    fn cube_compatible(&self) -> bool {
+        !self.adopted && self.info.texture.is_some_and(|t| cube_compatible(&t))
+    }
+
     /// The `range` of a buffer descriptor of type `t`: the whole buffer, or the first
     /// `maxUniformBufferRange` bytes of a CBV (a uniform block cannot address more) and the
     /// first `maxStorageBufferRange` bytes of a storage buffer (the core refused the views whose
@@ -1350,7 +1365,12 @@ impl ResourceImpl for VulkanResource {
         } else {
             vk_format(v.format).ok_or_else(|| Error::Value("invalid view format".into()))?
         };
+        if v.cube && !self.cube_compatible() {
+            return Err(Error::Unsupported("a cube view of a Vulkan image not created CUBE_COMPATIBLE (adopted, sparse or multisampled)".into()));
+        }
         let view_type = match (t.dimension, v.array) {
+            _ if v.cube && v.array => vk::ImageViewType::CUBE_ARRAY,
+            _ if v.cube => vk::ImageViewType::CUBE,
             (TextureDimension::D1, false) => vk::ImageViewType::TYPE_1D,
             (TextureDimension::D1, true) => vk::ImageViewType::TYPE_1D_ARRAY,
             (TextureDimension::D2, false) => vk::ImageViewType::TYPE_2D,

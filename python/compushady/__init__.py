@@ -474,18 +474,21 @@ class Resource(_Labelled):
         """Bytes of mip level ``mip`` (of one slice) in a buffer."""
         return self.handle.mip_layout(mip)[1]
 
-    def view(self, mips=None, slices=None, format=None, plane=PLANE_ALL, array=None):
+    def view(self, mips=None, slices=None, format=None, plane=PLANE_ALL, array=None, cube=False):
         """A view of some mips (``range`` or ``(start, stop)``), slices, a plane, or the texture in
         another format of its family (the texture needs ``mutable_format``), to bind as SRV, UAV
         or render target. Views cannot be copied, and a view of a view is an error. ``array``:
-        None for an array view iff more than one slice, True or False to force it."""
+        None for an array view iff more than one slice, True or False to force it. ``cube``: a
+        cube view of a square 2D texture, 6 slices per cube (+X, -X, +Y, -Y, +Z, -Z), bound as
+        an SRV only (``TextureCube``; ``TextureCubeArray`` when it shows several cubes, or with
+        ``array=True``)."""
         mip_start, mip_count = _span(mips)
         slice_start, slice_count = _span(slices)
         view = self.__class__.__new__(self.__class__)
         view.device = getattr(self, "device", None)
         view.heap = None
         view.handle = self.handle.view(
-            mip_start, mip_count, slice_start, slice_count, format or 0, plane, 0 if array is None else (1 if array else 2)
+            mip_start, mip_count, slice_start, slice_count, format or 0, plane, (0 if array is None else (1 if array else 2)) | (0x10 if cube else 0)
         )
         view.format = format or getattr(self, "format", None)
         view._parent = self

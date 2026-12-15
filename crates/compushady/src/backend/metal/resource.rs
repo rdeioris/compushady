@@ -610,6 +610,8 @@ impl ResourceImpl for MetalResource {
         let source = self.plane_texture(v.plane).ok_or_else(|| Error::Value("views are views of textures".into()))?;
         let format = super::mtl_plane_format(t.format, v.plane).or_else(|| mtl_format(v.format)).ok_or_else(|| Error::Value("invalid view format".into()))?;
         let texture_type = match (t.dimension, v.array) {
+            _ if v.cube && v.array => MTLTextureType::TypeCubeArray,
+            _ if v.cube => MTLTextureType::TypeCube,
             (TextureDimension::D1, false) => MTLTextureType::Type1D,
             (TextureDimension::D1, true) => MTLTextureType::Type1DArray,
             (TextureDimension::D2, false) => MTLTextureType::Type2D,

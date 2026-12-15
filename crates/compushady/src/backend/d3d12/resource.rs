@@ -666,6 +666,18 @@ impl D3d12Resource {
             }
             return Some(desc);
         }
+        if v.cube {
+            // `TextureCube` (the first cube of the texture, `view` checked) or `TextureCubeArray`
+            if v.array {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                desc.Anonymous.TextureCubeArray =
+                    D3D12_TEXCUBE_ARRAY_SRV { MostDetailedMip: mip, MipLevels: levels, First2DArrayFace: first, NumCubes: size / 6, ResourceMinLODClamp: 0.0 };
+            } else {
+                desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                desc.Anonymous.TextureCube = D3D12_TEXCUBE_SRV { MostDetailedMip: mip, MipLevels: levels, ResourceMinLODClamp: 0.0 };
+            }
+            return Some(desc);
+        }
         match (t.dimension, Self::shader_array(&t, &v)) {
             (TextureDimension::D1, false) => {
                 desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
@@ -917,6 +929,10 @@ impl ResourceImpl for D3d12Resource {
 
     fn view(&self, this: &Arc<dyn ResourceImpl>, v: &ResolvedView) -> Result<Arc<dyn ResourceImpl>> {
         let t = self.info.texture.ok_or_else(|| Error::Value("views are views of textures".into()))?;
+        if v.cube && !v.array && v.slices.start > 0 {
+            // D3D12's TEXTURECUBE descriptors show the texture's first cube only.
+            return Err(Error::Unsupported("a D3D12 TextureCube view of a later cube: view it as a cube array of one cube (with_array(true), TextureCubeArray)".into()));
+        }
         let info = crate::view::view_info(&self.info, v, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
         let footprint = self.subresource_footprint(self.subresource(v.mips.start, v.slices.start, v.plane_index));
         // The format its descriptors use: the plane's SRV format for plane (and depth) views.

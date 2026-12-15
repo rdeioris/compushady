@@ -999,6 +999,8 @@ impl ResourceImpl for WgpuResource {
             }
         };
         let dimension = match (t.dimension, v.array) {
+            _ if v.cube && v.array => wgpu::TextureViewDimension::CubeArray,
+            _ if v.cube => wgpu::TextureViewDimension::Cube,
             (TextureDimension::D1, _) => wgpu::TextureViewDimension::D1,
             (TextureDimension::D2, true) => wgpu::TextureViewDimension::D2Array,
             (TextureDimension::D2, false) => wgpu::TextureViewDimension::D2,

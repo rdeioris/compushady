@@ -694,7 +694,7 @@ impl Resource {
 
     /// `desc`: mip start, mip count (0: to the end), slice start, slice count (0: to the end),
     /// format (0: the texture's), plane (0 all, 1 depth, 2 stencil, 3 y, 4 uv), array (0 auto,
-    /// 1 array, 2 not an array).
+    /// 1 array, 2 not an array), cube (0 or 1: a cube view).
     pub fn view(&self, desc: &[f64]) -> Result<Resource, JsValue> {
         let v = |i: usize, what: &str| uint(desc.get(i).copied().unwrap_or(0.0), what);
         let (mip_start, mip_count) = (v(0, "view mip start")?, v(1, "view mip count")?);
@@ -711,6 +711,7 @@ impl Resource {
             2 => d = d.with_array(false),
             _ => return Err(js_error("invalid view array (0 auto, 1 array, 2 not an array)")),
         }
+        d = d.with_cube(v(7, "view cube")? != 0);
         Ok(Resource { inner: self.inner.view(&d).map_err(js_err)?, device: self.device.clone() })
     }
 

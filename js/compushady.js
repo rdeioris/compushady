@@ -301,7 +301,8 @@ export class Resource {
   }
   /**
    * A view to bind: `{mips: [start, stop], slices: [start, stop], format, plane, array}` (all
-   * optional; `array` true or false forces an array view or not). Views cannot be copied.
+   * optional; `array` true or false forces an array view or not), `cube: true` for a cube view
+   * (6 slices per cube, sampled as a cube texture). Views cannot be copied.
    */
   view(options = {}) {
     const span = (r, what) => {
@@ -316,7 +317,7 @@ export class Resource {
     const array = options.array === undefined ? 0 : options.array ? 1 : 2;
     const view = Object.create(Object.getPrototypeOf(this));
     view.device = this.device;
-    view.handle = this.handle.view(Float64Array.of(mipStart, mipCount, sliceStart, sliceCount, options.format ?? 0, options.plane ?? PLANE_ALL, array));
+    view.handle = this.handle.view(Float64Array.of(mipStart, mipCount, sliceStart, sliceCount, options.format ?? 0, options.plane ?? PLANE_ALL, array, options.cube ? 1 : 0));
     view.parent = this;
     return view;
   }

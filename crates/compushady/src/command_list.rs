@@ -1798,6 +1798,7 @@ impl CommandList {
                 return Err(Error::Value(format!("a render pass target view shows one mip ({} given)", v.mips.len())));
             }
             Some(v) if v.plane != Plane::All => return Err(Error::Value("a plane view cannot be a render pass target".into())),
+            Some(v) if v.cube => return Err(Error::Value("a cube view cannot be a render pass target: draw into a 2D array view of its slices".into())),
             _ => {}
         }
         let target_views = if arrays { 1 } else { slices };
