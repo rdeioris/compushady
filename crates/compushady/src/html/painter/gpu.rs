@@ -205,7 +205,6 @@ pub(crate) struct Gpu {
     segment_staging: Vec<Buffer>,
     segment_capacity: usize,
     ring: usize,
-    white_scale: f32,
 }
 
 fn buffers(
@@ -286,11 +285,7 @@ fn wants_linear(format: Format) -> Option<bool> {
 
 impl Gpu {
     /// `atlas_size` is clamped to what the device takes.
-    pub(crate) fn new(
-        device: &Device,
-        atlas_size: u32,
-        white_scale: f32,
-    ) -> crate::Result<Self> {
+    pub(crate) fn new(device: &Device, atlas_size: u32) -> crate::Result<Self> {
         let capabilities = device.capabilities();
         if !capabilities.rasterizer || !capabilities.push_constants {
             return Err(crate::Error::Unsupported(
@@ -333,7 +328,6 @@ impl Gpu {
             segment_staging,
             segment_capacity: 4096,
             ring: 0,
-            white_scale,
         })
     }
 
@@ -350,38 +344,53 @@ impl Gpu {
         self.max_atlas_size
     }
 
-    /// A new, empty atlas of another size.
+    /// A new, empty atlas of another size. On an error nothing changes: the old atlas, its
+    /// size and the pipelines that bind it stay.
     pub(crate) fn resize_atlas(&mut self, size: u32) -> crate::Result<()> {
-        self.atlas = self
+        let atlas = self
             .device
             .create_texture(TextureDesc::d2(size, size, self.mask_format))?;
+        self.atlas = atlas;
         self.atlas_size = size;
         self.page_pipelines.clear();
         Ok(())
     }
 
-    /// Stages the instances and the new segments of a repaint.
+    /// Stages the instances and the new segments of a repaint. Larger buffers (and the mask
+    /// pipeline that binds the segments) are made first and replace the old ones only once all
+    /// of them exist: on an error the old buffers, capacities and pipelines stay as they were.
     pub(crate) fn upload(&mut self, instances: &[f32], segments: &[f32]) -> crate::Result<()> {
-        self.ring = (self.ring + 1) % RING;
         let needed = instances.len() / INSTANCE_FLOATS;
-        if needed > self.instance_capacity {
-            self.instance_capacity = needed.next_power_of_two();
-            (self.instances, self.instance_staging) =
-                buffers(&self.device, INSTANCE_FLOATS, self.instance_capacity)?;
+        let grown_instances = if needed > self.instance_capacity {
+            let capacity = needed.next_power_of_two();
+            let (gpu, staging) = buffers(&self.device, INSTANCE_FLOATS, capacity)?;
+            Some((capacity, gpu, staging))
+        } else {
+            None
+        };
+        let needed = segments.len() / SEGMENT_FLOATS;
+        let grown_segments = if needed > self.segment_capacity {
+            let capacity = needed.next_power_of_two();
+            let (gpu, staging) = buffers(&self.device, SEGMENT_FLOATS, capacity)?;
+            let pipeline = mask_pipeline(&self.device, &self.shaders, self.mask_format, &gpu)?;
+            Some((capacity, gpu, staging, pipeline))
+        } else {
+            None
+        };
+        if let Some((capacity, gpu, staging)) = grown_instances {
+            self.instance_capacity = capacity;
+            self.instances = gpu;
+            self.instance_staging = staging;
+            // They bind the old instance buffer.
             self.page_pipelines.clear();
         }
-        let needed = segments.len() / SEGMENT_FLOATS;
-        if needed > self.segment_capacity {
-            self.segment_capacity = needed.next_power_of_two();
-            (self.segments, self.segment_staging) =
-                buffers(&self.device, SEGMENT_FLOATS, self.segment_capacity)?;
-            self.mask_pipeline = mask_pipeline(
-                &self.device,
-                &self.shaders,
-                self.mask_format,
-                &self.segments,
-            )?;
+        if let Some((capacity, gpu, staging, pipeline)) = grown_segments {
+            self.segment_capacity = capacity;
+            self.segments = gpu;
+            self.segment_staging = staging;
+            self.mask_pipeline = pipeline;
         }
+        self.ring = (self.ring + 1) % RING;
         if !instances.is_empty() {
             self.instance_staging[self.ring].upload(bytemuck::cast_slice(instances), 0)?;
         }
@@ -421,7 +430,8 @@ impl Gpu {
     }
 
     /// Records one frame. `staged` is what `upload` staged and has not been copied yet:
-    /// `(instance floats, segment floats)`; `clear_atlas` empties the atlas before its pass.
+    /// `(instance floats, segment floats)`; `clear_atlas` empties the atlas before its pass;
+    /// `white_scale` multiplies the linear colour (sRGB and float targets).
     /// Nothing is recorded when the target is refused.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
@@ -430,6 +440,7 @@ impl Gpu {
         target: &Texture,
         origin: [i32; 2],
         clear: Option<[f32; 4]>,
+        white_scale: f32,
         instance_count: u32,
         staged: Option<(usize, usize)>,
         clear_atlas: bool,
@@ -512,7 +523,7 @@ impl Gpu {
                 origin[0] as f32,
                 origin[1] as f32,
                 if linear { 1.0 } else { 0.0 },
-                self.white_scale,
+                white_scale,
                 0.0,
                 0.0,
             ];

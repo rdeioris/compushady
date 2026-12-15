@@ -176,6 +176,12 @@ impl Page {
         self.revision
     }
 
+    /// Whether the page was changed since its last `update` in a way that `update` has not
+    /// laid out yet: `load_html`, `resize`, input, or a DOM mutation (Blitz asks for a redraw).
+    pub(crate) fn has_pending_changes(&self) -> bool {
+        self.dirty || self.queue.redraw_requested()
+    }
+
     /// Paints the page as of the last `update` into `scene`, in view pixels.
     pub(crate) fn paint(&mut self, scene: &mut impl anyrender::PaintScene) {
         let (width, height, scale) = (self.desc.width, self.desc.height, self.desc.scale as f64);
@@ -212,5 +218,24 @@ mod tests {
             !page.update(Duration::from_millis(48)),
             "the request was consumed"
         );
+    }
+
+    #[test]
+    fn changes_not_laid_out_are_pending_until_update() {
+        let mut page = Page::new(PageDesc::default());
+        assert!(page.has_pending_changes(), "a new page is not laid out");
+        page.load_html("<p id=p>x</p>");
+        assert!(page.has_pending_changes());
+        assert!(page.update(Duration::ZERO));
+        assert!(!page.has_pending_changes());
+        let p = page.query("#p").unwrap().unwrap();
+        page.set_text(p, "y").unwrap();
+        assert!(page.has_pending_changes(), "a mutation asks for a redraw");
+        assert!(page.update(Duration::from_millis(16)));
+        assert!(!page.has_pending_changes());
+        page.resize(640, 480, 1.0);
+        assert!(page.has_pending_changes());
+        assert!(page.update(Duration::from_millis(32)));
+        assert!(!page.has_pending_changes());
     }
 }

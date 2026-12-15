@@ -1,4 +1,4 @@
-//! Additive blending on single-channel float targets: what the compushady-html mask atlas needs.
+//! Additive blending on single-channel float targets: what the compushady::html mask atlas needs.
 use compushady::shaders;
 use compushady::{
     BackendKind, BlendComponent, BlendFactor, BlendOp, BlendState, BufferDesc, ColorTarget,

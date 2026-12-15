@@ -17,8 +17,6 @@ pub struct HtmlDesc {
     pub height: u32,
     /// View pixels per CSS pixel.
     pub scale: f32,
-    /// Multiplier of the linear colour on `R16G16B16A16_FLOAT` and sRGB targets (HDR white).
-    pub white_scale: f32,
     /// First side of the square mask atlas, in pixels (at most what the device takes). It
     /// grows when one frame needs more.
     pub atlas_size: u32,
@@ -30,20 +28,43 @@ impl Default for HtmlDesc {
             width: 1280,
             height: 720,
             scale: 1.0,
-            white_scale: 1.0,
             atlas_size: 1024,
         }
     }
 }
 
 /// Where and how one `draw` puts the page on its target.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawDesc {
     /// Where the page's top left corner goes on the target, in pixels.
     pub x: i32,
     pub y: i32,
     /// Clear the target to this colour first; `None` draws over what is there.
     pub clear: Option<[f32; 4]>,
+    /// Multiplier of the linear colour on `R16G16B16A16_FLOAT` and sRGB targets: the paper
+    /// white of an HDR target (2.0 puts CSS white at twice the target's 1.0). Plain UNORM
+    /// targets ignore it. A value that is not finite, or is negative, is taken as 1.0.
+    pub white_scale: f32,
+}
+
+impl Default for DrawDesc {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            clear: None,
+            white_scale: 1.0,
+        }
+    }
+}
+
+/// `white_scale`, or 1.0 when it is not finite or is negative.
+fn sane_white_scale(white_scale: f32) -> f32 {
+    if white_scale.is_finite() && white_scale >= 0.0 {
+        white_scale
+    } else {
+        1.0
+    }
 }
 
 /// The mask cache, and how much of the last repaint has reached a command list. Kept apart
@@ -55,6 +76,10 @@ struct Pending {
     /// Masks were added to the cache since the last repaint that was recorded: they may never
     /// reach the atlas (the repaint failed, or its `draw` or submission did).
     uncommitted: bool,
+    /// The page revision the instances were built from.
+    painted: Option<u64>,
+    /// How many instances the next `record` draws.
+    count: u32,
 }
 
 impl Pending {
@@ -63,7 +88,24 @@ impl Pending {
             masks: MaskCache::new(atlas_size),
             staged: None,
             uncommitted: false,
+            painted: None,
+            count: 0,
         }
+    }
+
+    /// Whether a `draw` paints the page again: it changed since the last repaint, as of an
+    /// `update` (`revision`), and has no change that is not laid out yet (`laid_out`). A page
+    /// that was changed since its last `update` is not painted (its layout is out of date):
+    /// the draw records what was last painted, as if `update` had returned false.
+    fn needs_repaint(&self, revision: u64, laid_out: bool) -> bool {
+        // Nothing is laid out before the first update that reported a change.
+        revision != 0 && laid_out && self.painted != Some(revision)
+    }
+
+    /// A repaint of `revision` staged `count` instances.
+    fn repainted(&mut self, revision: u64, count: u32) {
+        self.painted = Some(revision);
+        self.count = count;
     }
 
     /// Forgets every mask; the atlas is cleared at the next mask pass.
@@ -82,10 +124,12 @@ impl Pending {
         self.staged = None;
     }
 
-    /// A repaint stopped with an error: the masks it added will not be drawn.
+    /// A repaint stopped with an error: the masks it added will not be drawn, and neither is
+    /// anything else until a repaint succeeds.
     fn repaint_failed(&mut self) {
         self.forget_masks();
         self.staged = None;
+        self.count = 0;
     }
 
     /// What the next `record` copies, and whether it clears the atlas.
@@ -108,6 +152,15 @@ impl Pending {
         self.staged = None;
         self.uncommitted = false;
     }
+
+    /// `HtmlView::invalidate`: a list may have been lost. Every mask is forgotten and the page
+    /// is painted again at the next draw that may paint it; until then nothing is drawn (the
+    /// instance buffer may not hold what the lost list was to copy into it).
+    fn invalidate(&mut self) {
+        self.list_lost();
+        self.painted = None;
+        self.count = 0;
+    }
 }
 
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
@@ -117,9 +170,6 @@ pub struct HtmlView {
     pending: Pending,
     warned: Warned,
     instances: Vec<f32>,
-    count: u32,
-    /// The page revision the instances were built from.
-    painted: Option<u64>,
 }
 
 impl HtmlView {
@@ -130,15 +180,13 @@ impl HtmlView {
             height: desc.height,
             scale: desc.scale,
         });
-        let gpu = Gpu::new(device, desc.atlas_size, desc.white_scale)?;
+        let gpu = Gpu::new(device, desc.atlas_size)?;
         Ok(Self {
             page,
             pending: Pending::new(gpu.atlas_size()),
             gpu,
             warned: Warned::default(),
             instances: Vec::new(),
-            count: 0,
-            painted: None,
         })
     }
 
@@ -150,7 +198,6 @@ impl HtmlView {
             // Nothing staged: draw nothing until a repaint succeeds.
             self.pending.repaint_failed();
             self.instances.clear();
-            self.count = 0;
         }
         result
     }
@@ -158,10 +205,11 @@ impl HtmlView {
     fn paint_and_upload(&mut self) -> Result<()> {
         let masks = &mut self.pending.masks;
         let mut just_reset = false;
+        let mut count;
         loop {
             masks.begin_frame();
             self.instances.clear();
-            self.count = scene::build(&mut self.page, masks, &mut self.warned, &mut self.instances);
+            count = scene::build(&mut self.page, masks, &mut self.warned, &mut self.instances);
             if !masks.overflow {
                 break;
             }
@@ -185,7 +233,7 @@ impl HtmlView {
         }
         self.gpu.upload(&self.instances, &masks.segments)?;
         self.pending.staged = Some((self.instances.len(), masks.segments.len()));
-        self.painted = Some(self.page.revision());
+        self.pending.repainted(self.page.revision(), count);
         Ok(())
     }
 
@@ -193,8 +241,18 @@ impl HtmlView {
     /// inside a render pass. With nothing changed since the last call this records the same
     /// draws again: no painting on the CPU, no buffer writes.
     ///
+    /// A `draw` after an `update` that returned true paints the page again. A page changed
+    /// since its last `update` (`load_html`, `resize`, a DOM mutation, input) is not painted,
+    /// since its layout is out of date: the draw records what was last painted (nothing before
+    /// the first paint), as if `update` had returned false.
+    ///
     /// `target` is a 2D render target in `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, one of their sRGB
     /// variants, or `R16G16B16A16_FLOAT`. The page is blended over it with premultiplied alpha.
+    /// On plain UNORM targets colours are blended as they are encoded (sRGB), as a browser
+    /// does; on sRGB and float targets the shader writes linear colours (times
+    /// [`DrawDesc::white_scale`]) and the blending is linear, so translucent colours and
+    /// anti-aliased edges come out differently from a browser's. Some CSS is not drawn by this
+    /// version: see the [module documentation](crate::html).
     ///
     /// Submit `list`, and the lists of earlier draws, in the order they were drawn. A draw that
     /// repaints (the page changed since the last draw) writes one of three staging buffers
@@ -202,9 +260,14 @@ impl HtmlView {
     /// before a draw that repaints, the list of the draw that repainted three repaints earlier
     /// must have finished on the GPU (wait for its submission). Draws without a change write
     /// nothing and do not count. [`render_to`](Self::render_to) waits, so it needs no care.
+    ///
+    /// When `draw` returns an error, discard `list`: it may hold part of the frame. The next
+    /// draw records the whole frame again. When a list that `draw` recorded into is dropped
+    /// without being submitted, or its submission fails, call [`invalidate`](Self::invalidate)
+    /// before the next draw: the list carried the masks and buffer copies of its repaint.
     pub fn draw(&mut self, list: &mut CommandList, target: &Texture, desc: DrawDesc) -> Result<()> {
-        // Nothing is laid out before the first update that reported a change.
-        if self.page.revision() != 0 && self.painted != Some(self.page.revision()) {
+        let laid_out = !self.page.has_pending_changes();
+        if self.pending.needs_repaint(self.page.revision(), laid_out) {
             self.repaint()?;
         }
         let (staged, clear_atlas) = self.pending.to_record();
@@ -213,7 +276,8 @@ impl HtmlView {
             target,
             [desc.x, desc.y],
             desc.clear,
-            self.count,
+            sane_white_scale(desc.white_scale),
+            self.pending.count,
             staged,
             clear_atlas,
         )?;
@@ -221,7 +285,19 @@ impl HtmlView {
         Ok(())
     }
 
-    /// Draws into `target` now: its own command list, submitted and waited for.
+    /// Forgets every glyph and path mask and paints the page again at the next draw. For a
+    /// caller whose command list recorded by [`draw`](Self::draw) was dropped or failed to
+    /// submit (or to finish): what that list was to put in the mask atlas and the instance
+    /// buffer may be missing. If the page has changes not laid out yet, draws record nothing
+    /// until the `update` that lays them out.
+    pub fn invalidate(&mut self) {
+        self.pending.invalidate();
+        self.instances.clear();
+    }
+
+    /// Draws into `target` now: its own command list, submitted and waited for. When the
+    /// submission or the wait fails, the view is invalidated (see
+    /// [`invalidate`](Self::invalidate)).
     pub fn render_to(&mut self, target: &Texture, desc: DrawDesc) -> Result<()> {
         let device = self.gpu.device().clone();
         let mut list = device.create_command_list()?;
@@ -232,8 +308,7 @@ impl HtmlView {
         };
         if done.is_err() {
             // The next draw paints the page and its masks again.
-            self.pending.list_lost();
-            self.painted = None;
+            self.invalidate();
         }
         Ok(done?)
     }
@@ -341,5 +416,59 @@ mod tests {
         // The repaint that follows does not throw away what it makes itself.
         let key = paint_one_mask(&mut pending);
         assert!(pending.masks.get(&key).is_some());
+    }
+
+    #[test]
+    fn invalidate_forgets_the_masks_and_paints_again() {
+        let mut pending = Pending::new(64);
+        let key = paint_one_mask(&mut pending);
+        pending.repainted(1, 3);
+        pending.recorded();
+        assert!(!pending.needs_repaint(1, true));
+        // The caller dropped the list `draw` recorded into.
+        pending.invalidate();
+        assert!(pending.masks.get(&key).is_none());
+        assert_eq!(pending.to_record(), (None, true), "the atlas is cleared");
+        assert_eq!(pending.count, 0, "the instance buffer may be stale: draw nothing");
+        assert!(pending.needs_repaint(1, true), "the same revision is painted again");
+        assert!(
+            !pending.needs_repaint(1, false),
+            "but not while the page has changes not laid out"
+        );
+    }
+
+    #[test]
+    fn a_page_with_changes_not_laid_out_is_not_repainted() {
+        let mut pending = Pending::new(64);
+        assert!(!pending.needs_repaint(0, true), "nothing laid out yet");
+        assert!(pending.needs_repaint(1, true));
+        assert!(!pending.needs_repaint(1, false));
+        pending.repainted(1, 5);
+        assert!(!pending.needs_repaint(1, true));
+        // `update` returned true, then the page was changed again before the draw.
+        assert!(!pending.needs_repaint(2, false));
+        assert_eq!(pending.count, 5, "what was last painted is drawn");
+        assert!(pending.needs_repaint(2, true));
+    }
+
+    #[test]
+    fn a_failed_repaint_draws_nothing() {
+        let mut pending = Pending::new(64);
+        pending.repainted(1, 5);
+        pending.recorded();
+        pending.begin_repaint();
+        pending.repaint_failed();
+        assert_eq!(pending.count, 0);
+        assert!(pending.needs_repaint(2, true));
+    }
+
+    #[test]
+    fn white_scale_falls_back_to_one() {
+        assert_eq!(DrawDesc::default().white_scale, 1.0);
+        assert_eq!(sane_white_scale(2.5), 2.5);
+        assert_eq!(sane_white_scale(0.0), 0.0);
+        for bad in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sane_white_scale(bad), 1.0, "{bad}");
+        }
     }
 }

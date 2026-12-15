@@ -72,7 +72,7 @@ impl Instance {
 }
 
 /// What this version draws without its effect.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsupported {
     Layer,
     Gradient,
@@ -85,6 +85,26 @@ pub(crate) enum Unsupported {
     PathClip,
     GlyphStroke,
     HugeMask,
+    /// Synthetic bold: the glyphs are drawn regular.
+    Embolden,
+}
+
+impl Unsupported {
+    #[cfg(test)]
+    pub(crate) const ALL: [Unsupported; 12] = [
+        Unsupported::Layer,
+        Unsupported::Gradient,
+        Unsupported::Image,
+        Unsupported::Shadow,
+        Unsupported::Filter,
+        Unsupported::MaskLayer,
+        Unsupported::NestedRoundedClip,
+        Unsupported::TransformedClip,
+        Unsupported::PathClip,
+        Unsupported::GlyphStroke,
+        Unsupported::HugeMask,
+        Unsupported::Embolden,
+    ];
 }
 
 /// Remembers which unsupported kinds were already logged.
@@ -100,5 +120,14 @@ impl Warned {
                 "compushady::html: {kind:?} is not drawn by this version (drawn without the effect)"
             );
         }
+    }
+
+    /// The kinds logged so far, in declaration order (tests).
+    #[cfg(test)]
+    pub(crate) fn kinds(&self) -> Vec<Unsupported> {
+        Unsupported::ALL
+            .into_iter()
+            .filter(|kind| self.0 & (1u32 << *kind as u32) != 0)
+            .collect()
     }
 }

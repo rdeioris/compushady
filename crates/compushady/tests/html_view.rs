@@ -141,6 +141,7 @@ fn the_offset_moves_the_page_on_the_target() {
                 x: 40,
                 y: 8,
                 clear: Some([0.0; 4]),
+                ..Default::default()
             },
         )
         .unwrap();

@@ -255,7 +255,6 @@ pub(crate) fn contribution(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2]) -> f32 
     (yb - ya) * share * (y1 - y0).signum()
 }
 
-/// The accumulation buffer the GPU produces for `lines` (`x0, y0, x1, y1` each), row by row.
 /// The atlas the GPU produces from segments (`SEGMENT_FLOATS` each: `x0, y0, x1, y1`, the right
 /// edge of the mask, padding): each segment adds its `contribution` to the pixels of its rows
 /// from its left end to the right edge. `size * size` values, row by row.
@@ -278,6 +277,8 @@ pub(crate) fn accumulate_segments(segments: &[f32], size: u32) -> Vec<f32> {
     out
 }
 
+/// The accumulation buffer the GPU produces for `lines` (`x0, y0, x1, y1` each) in a mask of
+/// `width x height` pixels, row by row.
 #[cfg(test)]
 pub(crate) fn accumulate(lines: &[[f32; 4]], width: u32, height: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; (width * height) as usize];
@@ -410,6 +411,17 @@ impl MaskCache {
 
     pub(crate) fn get(&self, key: &Key) -> Option<Entry> {
         self.map.get(key).copied()
+    }
+
+    /// How many glyph masks and path masks the cache holds (tests).
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let glyphs = self
+            .map
+            .keys()
+            .filter(|key| matches!(key, Key::Glyph { .. }))
+            .count();
+        (glyphs, self.map.len() - glyphs)
     }
 
     /// Adds the mask of `polygons`, whose integer `bounds` (from `bounds()`) become the mask's

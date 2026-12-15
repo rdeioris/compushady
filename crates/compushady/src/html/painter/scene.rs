@@ -483,7 +483,7 @@ impl PaintScene for SceneBuilder<'_> {
         font_size: f32,
         pixel_snap: GlyphPixelSnap,
         normalized_coords: &'a [NormalizedCoord],
-        _embolden: Vec2,
+        embolden: Vec2,
         style: impl Into<StyleRef<'a>>,
         brush: impl Into<PaintRef<'a>>,
         brush_alpha: f32,
@@ -494,6 +494,9 @@ impl PaintScene for SceneBuilder<'_> {
     ) {
         if matches!(style.into(), StyleRef::Stroke(_)) {
             self.warned.once(Unsupported::GlyphStroke);
+        }
+        if embolden != Vec2::ZERO {
+            self.warned.once(Unsupported::Embolden);
         }
         let Some(color) = self.color(brush.into(), brush_alpha) else {
             return;
@@ -1050,6 +1053,67 @@ mod tests {
             .find(|i| i.color == [1.0, 0.0, 0.0, 1.0])
             .unwrap();
         assert_eq!(page_rect(&red), [20.0, 40.0, 220.0, 140.0]);
+    }
+
+    /// The HUD fixture, filled as `tests/html_reference.rs` fills it (24 telemetry rows, a
+    /// speed), painted at 1920 x 1080: the document this painter exists for.
+    #[test]
+    fn the_hud_paints() {
+        let mut page = Page::new(PageDesc {
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+        });
+        page.load_html(include_str!("../../../tests/fixtures/html/hud.html"));
+        page.update(Duration::ZERO);
+        let rows = page.query("#rows").unwrap().unwrap();
+        let html: String = (0..24)
+            .map(|i| {
+                format!("<div class='row'><span>SENSOR {i:02}</span><span id='t{i}'>0.000</span></div>")
+            })
+            .collect();
+        page.set_inner_html(rows, &html).unwrap();
+        let speed = page.query("#speed").unwrap().unwrap();
+        page.set_text(speed, "312").unwrap();
+        assert!(page.update(Duration::from_millis(16)));
+        assert!(!page.has_pending_changes());
+
+        let mut masks = MaskCache::new(2048);
+        let (mut warned, mut out) = (Warned::default(), Vec::new());
+        masks.begin_frame();
+        let count = build(&mut page, &mut masks, &mut warned, &mut out);
+        assert!(!masks.overflow);
+        let instances: Vec<_> = (0..count as usize)
+            .map(|i| Instance::read(&out, i))
+            .collect();
+        let mask_instances = instances.iter().filter(|i| i.kind == KIND_MASK).count();
+        let (glyph_masks, path_masks) = masks.counts();
+        println!(
+            "hud: {count} instances, {mask_instances} mask instances, {glyph_masks} glyph masks, \
+             {path_masks} path masks, unsupported {:?}",
+            warned.kinds()
+        );
+        // Measured on Windows: 454 instances, 413 mask instances, 91 glyph masks, no path mask.
+        assert!(count > 300 && mask_instances > 250, "the HUD is mostly text");
+        assert_eq!(out.len(), count as usize * INSTANCE_FLOATS);
+        assert_eq!(path_masks, 0, "no path masks other than glyphs");
+        // What this stage knowingly leaves out: the opacity of `.label` and `.unit` (layers),
+        // the bars' linear gradients (their first stop), and the rounded clip a gradient
+        // background is painted under, inside the bar's own rounded `overflow: hidden` clip
+        // (only the outer applies; both have the same radius). Synthetic bold depends on the
+        // machine's fonts: `.big` and `.warn` are bold.
+        let skipped = [
+            Unsupported::Layer,
+            Unsupported::Gradient,
+            Unsupported::NestedRoundedClip,
+            Unsupported::Embolden,
+        ];
+        let kinds = warned.kinds();
+        assert!(
+            kinds.iter().all(|kind| skipped.contains(kind)),
+            "unexpected: {kinds:?}"
+        );
+        assert!(kinds.contains(&Unsupported::Layer) && kinds.contains(&Unsupported::Gradient));
     }
 
     #[cfg(feature = "html-reference")]
