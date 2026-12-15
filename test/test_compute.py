@@ -8,6 +8,7 @@ from compushady.formats import (
     R32G32_FLOAT,
     R32G32B32A32_UINT,
     R16G16B16A16_FLOAT,
+    R16_FLOAT,
     R32_UINT,
 )
 import compushady.config
@@ -558,3 +559,28 @@ class ComputeTests(unittest.TestCase):
         self.assertEqual(
             struct.unpack("<64I", b_readback.readback(4 * 64)), tuple(range(0, 64))
         )
+
+    def test_uav_formats_mixed(self):
+        # one-channel and four-channel UAVs of one shader (one SPIR-V image type, retyped per
+        # binding on Vulkan): the four-channel ones keep all their channels whichever comes last
+        a = Texture2D(4, 4, R16G16B16A16_FLOAT)
+        b = Texture2D(4, 4, R16G16B16A16_FLOAT)
+        c = Texture2D(4, 4, R16_FLOAT)
+        shader = hlsl.compile(
+            """
+RWTexture2D<float4> a : register(u0);
+RWTexture2D<float4> b : register(u1);
+RWTexture2D<float> c : register(u2);
+[numthreads(4, 4, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    a[tid.xy] = float4(1, -2, 3, 4);
+    b[tid.xy] = float4(5, 6, 7, 8);
+    c[tid.xy] = 9;
+}
+"""
+        )
+        Compute(shader, uav=[a, b, c]).dispatch(1, 1, 1)
+        self.assertEqual(a.to_numpy()[3, 3].tolist(), [1, -2, 3, 4])
+        self.assertEqual(b.to_numpy()[3, 3].tolist(), [5, 6, 7, 8])
+        self.assertEqual(c.to_numpy()[3, 3].tolist(), [9])
