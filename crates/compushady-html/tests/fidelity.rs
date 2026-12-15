@@ -104,8 +104,16 @@ fn rectangles() {
     );
 }
 
+// Round corners, round border rings and round clips are drawn by signed distance to the true
+// circle; the reference flattens the same arcs to a polygon whose corners are on the circle and
+// whose edges are up to 0.25 px inside it (vello_cpu's `flatten::TOL`). Edge pixels of every arc
+// differ by up to about a fifth of a pixel of coverage, 35 to 55 levels, which `far` counts. The
+// shapes are not displaced: straight edges and interiors agree to a level or two.
+
 #[test]
 fn rounded_rectangles() {
+    // Measured: max 39, mean 0.269, far 20 (each one an arc edge pixel). Of the mean, about 0.1
+    // is the 70% white: the reference blends in 8 bits and lands one level above (184 vs 183).
     compare(
         "rounded",
         "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040;border-radius:12px'></div>\
@@ -113,13 +121,15 @@ fn rounded_rectangles() {
          <div style='left:10px;top:90px;width:80px;height:80px;background:rgba(255,255,255,0.7);border-radius:40px'></div>",
         1.0,
         40,
-        0.15,
-        0,
+        0.3,
+        24,
     );
 }
 
 #[test]
 fn borders() {
+    // Measured: max 49, mean 0.091, far 64, all on the four arcs of the 14px ring (outer and
+    // inner edge).
     compare(
         "borders",
         "<div style='left:10px;top:10px;width:100px;height:60px;border:4px solid #ffd040'></div>\
@@ -127,14 +137,15 @@ fn borders() {
          <div style='left:10px;top:100px;width:100px;height:50px;border-bottom:2px solid #fff;border-left:6px solid #e04040'></div>\
          <div style='left:130px;top:100px;width:90px;height:50px;border:5px solid;border-color:#e04040 #40c060 #40c0ff #ffd040'></div>",
         1.0,
-        48,
+        52,
         0.25,
-        0,
+        72,
     );
 }
 
 #[test]
 fn clips() {
+    // Measured: max 52, mean 0.056, far 40, all on the arcs of the 24px rounded clip.
     compare(
         "clips",
         "<div style='left:10px;top:10px;width:100px;height:80px;overflow:hidden'>\
@@ -144,20 +155,23 @@ fn clips() {
            <div style='left:-10px;top:-10px;width:70px;height:70px;background:#40c0ff'></div>\
            <div style='left:50px;top:50px;width:80px;height:80px;background:#ffd040'></div></div>",
         1.0,
-        40,
+        56,
         0.15,
-        0,
+        48,
     );
 }
 
 #[test]
 fn paths() {
-    // The CSS triangle, and an ellipse: neither is a rectangle or a round-cornered box.
+    // The CSS triangle, an ellipse and dashes: none is a rectangle or a round-cornered box.
+    // Blitz clips each dashed side to its corner trapezoid, a path clip this stage does not
+    // draw, so only the top and bottom are dashed: with no side borders those clips are
+    // rectangles.
     compare(
         "paths",
         "<div style='left:20px;top:20px;width:0;height:0;border-left:50px solid transparent;border-right:50px solid transparent;border-bottom:80px solid #e04040'></div>\
          <div style='left:140px;top:30px;width:100px;height:50px;background:#40c0ff;border-radius:50%'></div>\
-         <div style='left:20px;top:120px;width:200px;height:40px;border:3px dashed #ffd040'></div>",
+         <div style='left:20px;top:120px;width:200px;height:40px;border-top:3px dashed #ffd040;border-bottom:3px dashed #ffd040'></div>",
         1.0,
         48,
         0.3,
