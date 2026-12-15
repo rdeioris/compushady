@@ -16,14 +16,52 @@ use super::atlas::Shelves;
 /// Floats per segment in the segment buffer (two `vec4<f32>` in the shader).
 pub(crate) const SEGMENT_FLOATS: usize = 8;
 
-/// Curves are flattened to within this many pixels, like the CPU reference.
-const TOLERANCE: f64 = 0.1;
+/// Curves are flattened to within this many pixels, like the CPU reference (vello_cpu's
+/// `flatten::TOL`): the polygon's corners are on the curve, so a convex edge lies up to this
+/// far inside it, and both painters agree on where.
+const TOLERANCE: f64 = 0.25;
+
+/// `path` with its shallow curves made straight, as the reference's flattener does before it
+/// subdivides anything (`vello_common::flatten_simd`): a quadratic whose control point is
+/// within twice the tolerance of its chord, or a cubic whose control points are within 4/3 of
+/// it, is one line. Such a curve is within the tolerance of its chord; subdividing it anyway
+/// would put the edge elsewhere than the reference does by up to the tolerance.
+fn straighten_shallow_curves(path: &BezPath) -> Vec<PathEl> {
+    use kurbo::{Line, ParamCurveNearest, Point};
+    let near = |chord: Line, p: Point, limit: f64| chord.nearest(p, 0.0).distance_sq <= limit;
+    let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+    path.elements()
+        .iter()
+        .map(|&el| {
+            let out = match el {
+                PathEl::QuadTo(p1, p2)
+                    if near(Line::new(last, p2), p1, 4.0 * TOLERANCE * TOLERANCE) =>
+                {
+                    PathEl::LineTo(p2)
+                }
+                PathEl::CurveTo(p1, p2, p3)
+                    if near(Line::new(last, p3), p1, 16.0 / 9.0 * TOLERANCE * TOLERANCE)
+                        && near(Line::new(last, p3), p2, 16.0 / 9.0 * TOLERANCE * TOLERANCE) =>
+                {
+                    PathEl::LineTo(p3)
+                }
+                other => other,
+            };
+            match el {
+                PathEl::MoveTo(p) => (start, last) = (p, p),
+                PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => last = p,
+                PathEl::ClosePath => last = start,
+            }
+            out
+        })
+        .collect()
+}
 
 /// The closed, flattened sub-paths of `path`. Sub-paths without area are dropped.
 pub(crate) fn polygons(path: &BezPath) -> Vec<Vec<[f32; 2]>> {
     let mut all: Vec<Vec<[f32; 2]>> = Vec::new();
     let mut current: Vec<[f32; 2]> = Vec::new();
-    kurbo::flatten(path.elements().iter().copied(), TOLERANCE, |el| match el {
+    kurbo::flatten(straighten_shallow_curves(path), TOLERANCE, |el| match el {
         PathEl::MoveTo(p) => {
             if current.len() > 2 {
                 all.push(std::mem::take(&mut current));
@@ -470,10 +508,14 @@ mod tests {
 
         let circle = kurbo::Circle::new((32.0, 32.0), 20.0).to_path(0.01);
         let acc = accumulate(&lines(&polygons(&circle), 0.0, 0.0), 64, 64);
-        let expected = std::f32::consts::PI * 400.0;
+        // The polygon is inside the circle, by at most the flattening tolerance.
+        let (outer, inner) = (
+            std::f32::consts::PI * 400.0,
+            std::f32::consts::PI * (20.0 - TOLERANCE as f32).powi(2),
+        );
         assert!(
-            (total(&acc) - expected).abs() / expected < 0.01,
-            "{} vs {expected}",
+            total(&acc) <= outer + 0.01 && total(&acc) >= inner,
+            "{} not between {inner} and {outer}",
             total(&acc)
         );
     }
@@ -486,6 +528,28 @@ mod tests {
         assert!(coverage(acc[4 * 8 + 4], true).abs() < 1e-5);
         assert!((coverage(acc[4 * 8 + 4], false) - 1.0).abs() < 1e-5);
         assert!((coverage(acc[2 * 8 + 2], true) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shallow_curves_are_one_line_like_the_reference() {
+        let triangle_with = |bulge: f64, cubic: bool| {
+            let mut path = BezPath::new();
+            path.move_to((0.0, 0.0));
+            if cubic {
+                path.curve_to((3.0, -bulge), (7.0, -bulge), (10.0, 0.0));
+            } else {
+                path.quad_to((5.0, -bulge), (10.0, 0.0));
+            }
+            path.line_to((5.0, 8.0));
+            path.close_path();
+            polygons(&path)[0].len()
+        };
+        // The three corners only: the curve stayed one segment.
+        assert_eq!(triangle_with(0.49, false), 3);
+        assert_eq!(triangle_with(0.33, true), 3);
+        // Beyond the limit the curve is subdivided.
+        assert!(triangle_with(0.6, false) > 3);
+        assert!(triangle_with(0.4, true) > 3);
     }
 
     #[test]

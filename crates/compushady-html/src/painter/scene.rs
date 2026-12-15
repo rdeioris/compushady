@@ -153,6 +153,18 @@ fn tolerance(transform: Affine) -> f64 {
     }
 }
 
+/// Tolerance of the stroke expansion in the shape's own space, as the CPU reference has it
+/// (vello_cpu's `flatten::stroke`): 0.25 over the larger axis scale, never more than 0.25.
+fn stroke_tolerance(transform: Affine) -> f64 {
+    let c = transform.as_coeffs();
+    let scale = c[0].abs().max(c[3].abs()).max(1.0);
+    if scale.is_finite() {
+        0.25 / scale
+    } else {
+        0.25
+    }
+}
+
 impl SceneBuilder<'_> {
     fn clip(&self) -> Clip {
         *self.clips.last().expect("the page clip is never popped")
@@ -418,8 +430,12 @@ impl PaintScene for SceneBuilder<'_> {
                 return;
             }
         }
-        let tol = tolerance(transform);
-        let outline = kurbo::stroke(shape.path_elements(tol), style, &StrokeOpts::default(), tol);
+        let outline = kurbo::stroke(
+            shape.path_elements(tolerance(transform)),
+            style,
+            &StrokeOpts::default(),
+            stroke_tolerance(transform),
+        );
         self.path(&(transform * outline), Fill::NonZero, color);
     }
 
