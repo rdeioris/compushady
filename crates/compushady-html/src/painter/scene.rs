@@ -143,7 +143,9 @@ fn snap(x: f32, y: f32, ppem: f32, upright: bool, snap_baseline: bool) -> Placed
     place(x, y, n)
 }
 
-/// Flattening tolerance in the shape's own space, for `transform`: 0.1 device pixels.
+/// Accuracy, in the shape's own space, of turning a shape into Bézier segments (`to_path`,
+/// `path_elements`) for `transform`: 0.1 device pixels, as the reference's 0.1. Flattening the
+/// segments into lines is `masks::TOLERANCE`, in page pixels.
 fn tolerance(transform: Affine) -> f64 {
     let scale = transform.determinant().abs().sqrt();
     if scale.is_finite() && scale > 1e-6 {
@@ -348,7 +350,7 @@ impl SceneBuilder<'_> {
         } else {
             // A path may still be a rectangle (the clip of a dashed border side whose
             // neighbours have no width); anything else is clipped by its bounding box.
-            let path = shape.to_path(tolerance(transform));
+            let path = transform * shape.to_path(tolerance(transform));
             if masks::as_rect(&masks::polygons(&path)).is_none() {
                 self.warned.once(Unsupported::PathClip);
             }
