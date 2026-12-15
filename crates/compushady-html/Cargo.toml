@@ -16,7 +16,7 @@ publish = false
 reference = ["dep:anyrender_vello_cpu"]
 
 [dependencies]
-compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "naga", "dxc", "dxc-download"] }
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "naga", "spirv-cross", "dxc", "dxc-download"] }
 blitz-dom = "=0.3.0-beta.7"
 blitz-html = "=0.3.0-beta.7"
 blitz-traits = "=0.3.0-beta.7"

@@ -535,23 +535,15 @@ mod tests {
     use super::*;
     use compushady::ShaderBinaryType;
 
-    /// Both shaders go through naga for the backend languages this build has (no device
-    /// needed). SPIR-V is in every build.
+    /// Both shaders compile for SPIR-V (Vulkan) and MSL (Metal, through SPIRV-Cross), with no
+    /// device: a compiler feature missing from Cargo.toml shows here. wgpu takes the WGSL as is.
     #[test]
     fn the_shaders_compile() {
         for (source, name) in [(MASK_WGSL, "mask"), (PAGE_WGSL, "page")] {
             for entry in ["vs", "ps"] {
-                for target in [
-                    ShaderBinaryType::Spirv,
-                    ShaderBinaryType::Msl,
-                    ShaderBinaryType::Wgsl,
-                ] {
-                    match shaders::compile_wgsl(source, entry, target) {
-                        Ok(_) => {}
-                        Err(compushady::Error::Unsupported(_))
-                            if target != ShaderBinaryType::Spirv => {}
-                        Err(e) => panic!("{name} {entry} {target:?}: {e}"),
-                    }
+                for target in [ShaderBinaryType::Spirv, ShaderBinaryType::Msl] {
+                    shaders::compile_wgsl(source, entry, target)
+                        .unwrap_or_else(|e| panic!("{name} {entry} {target:?}: {e}"));
                 }
             }
         }
