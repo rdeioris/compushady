@@ -204,6 +204,10 @@ pub struct Capabilities {
     /// shader reading `SV_ViewID`). 0: none. D3D12 with view instancing (4), Vulkan with
     /// `multiview` (the device's `maxMultiviewViewCount`).
     pub max_views: u32,
+    /// Pipelines can clamp depth instead of clipping at the near and far planes
+    /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, and Vulkan
+    /// with `depthClamp`.
+    pub depth_clamp: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline

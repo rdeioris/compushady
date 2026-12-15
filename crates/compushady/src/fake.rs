@@ -609,6 +609,7 @@ impl DeviceImpl for FakeDevice {
             shading_rate: log.shading_rates.is_some(),
             shading_rate_image: log.shading_rates.is_some_and(|l| l.image),
             max_views: 0,
+            depth_clamp: true,
             ..Default::default()
         }
     }

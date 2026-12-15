@@ -149,6 +149,14 @@ pub struct RasterizerDesc<'a> {
     /// read it as `SV_ViewID` (HLSL 6.1; WGSL `@builtin(view_index)`). 0 and 1: one view. Not
     /// with baked targets (`rtv`/`dsv`) or mesh shaders.
     pub views: u32,
+    /// The alpha the pixel shader writes to target 0 becomes a coverage mask over the samples
+    /// of a multisampled target: cut-out edges (foliage, grilles) get the pass's antialiasing
+    /// with no blending and no sorting. No effect on targets of one sample.
+    pub alpha_to_coverage: bool,
+    /// Fragments nearer than the near plane or farther than the far plane are drawn, at depth 0
+    /// or 1, instead of clipped (shadow maps: casters behind the light's near plane still cast).
+    /// Only with [`Capabilities::depth_clamp`](crate::Capabilities::depth_clamp).
+    pub depth_clamp: bool,
     /// The vertex buffers the vertex shader's `@location` inputs read, by slot (empty: none, the
     /// shader reads its vertices itself). Only with
     /// [`Capabilities::vertex_buffers`](crate::Capabilities::vertex_buffers) (`Error::Unsupported`
@@ -514,6 +522,9 @@ impl Device {
             }
         }
         state.views = desc.views.max(1);
+        if desc.depth_clamp && !self.capabilities().depth_clamp {
+            return Err(Error::Unsupported(format!("depth clamp on this {} device", self.backend().name())));
+        }
         if state.views > 1 {
             let max = self.capabilities().max_views;
             if state.views > max {

@@ -773,8 +773,9 @@ impl VulkanCompute {
                 .depth_bias_constant_factor(bias.constant as f32)
                 .depth_bias_slope_factor(bias.slope)
                 .depth_bias_clamp(if bias_enabled { bias.clamp } else { 0.0 })
+                .depth_clamp_enable(state.depth_clamp)
                 .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(state.samples.max(1)));
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(state.samples.max(1))).alpha_to_coverage_enable(state.alpha_to_coverage);
             let has_depth = depth_format.is_some();
             let depth = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(has_depth)

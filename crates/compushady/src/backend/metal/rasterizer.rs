@@ -278,6 +278,7 @@ impl MetalRasterizer {
                 }
                 unsafe { pd.setInputPrimitiveTopology(topology(state.topology).1) };
                 pd.setRasterSampleCount(state.samples.max(1) as usize);
+                pd.setAlphaToCoverageEnabled(state.alpha_to_coverage);
                 let pipeline = gpu
                     .device
                     .newRenderPipelineStateWithDescriptor_error(&pd)

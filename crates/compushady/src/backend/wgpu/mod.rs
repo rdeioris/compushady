@@ -1962,7 +1962,7 @@ impl WgpuRasterizer {
                     vertex: wgpu::VertexState { module: &vsm, entry_point: vs.entry_point.as_deref(), compilation_options: Default::default(), buffers: &[] },
                     primitive: primitive(strip_index_format),
                     depth_stencil: depth_stencil.clone(),
-                    multisample: wgpu::MultisampleState { count: state.samples.max(1), ..Default::default() },
+                    multisample: wgpu::MultisampleState { count: state.samples.max(1), alpha_to_coverage_enabled: state.alpha_to_coverage, ..Default::default() },
                     fragment: Some(wgpu::FragmentState {
                         module: &psm,
                         entry_point: ps.entry_point.as_deref(),

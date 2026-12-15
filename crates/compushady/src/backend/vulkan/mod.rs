@@ -3039,6 +3039,7 @@ impl DeviceImpl for VulkanDevice {
             max_views: l.as_ref().map_or(0, |l| l.max_views),
             shading_rate_image: l.as_ref().is_some_and(|l| l.shading_rate.as_ref().is_some_and(|(_, s)| s.image)),
             vertex_buffers: l.is_some(),
+            depth_clamp: l.as_ref().is_some_and(|l| l.features.depth_clamp != 0),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {

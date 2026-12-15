@@ -645,3 +645,59 @@ float4 ps() : SV_Target0
         debug_common::clean(&device);
     }
 }
+
+/// Alpha-to-coverage: a half-transparent triangle over the whole target covers about half of
+/// each pixel's samples, with no blending; without it, every sample.
+#[test]
+fn alpha_becomes_coverage() {
+    for device in devices() {
+        let backend = device.backend();
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let (ms, resolved) = (texture(&device, RGBA, 4), texture(&device, RGBA, 1));
+        let reds = |alpha_to_coverage: bool, alpha: f32| {
+            let r = device
+                .create_rasterizer(&vs, &ps, RasterizerDesc { rtv_formats: &[RGBA], cull: CullMode::None, push_size: 32, samples: 4, alpha_to_coverage, ..Default::default() })
+                .unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&ms, Load::Clear(BLACK), true)], depth: None }).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &push([1.0, 0.0, 0.0, alpha], 0.0, true)).unwrap();
+            list.end_render().unwrap();
+            list.resolve(&ms, &resolved).unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            pixels(&device, &resolved).iter().map(|p| p[0] as u32).sum::<u32>() / (SIZE * SIZE)
+        };
+        assert_eq!(reds(false, 0.5), 255, "{backend:?}: without");
+        let half = reds(true, 0.5);
+        assert!((64..=191).contains(&half), "{backend:?}: half coverage gave {half}");
+        assert_eq!(reds(true, 1.0), 255, "{backend:?}: opaque");
+        assert_eq!(reds(true, 0.0), 0, "{backend:?}: transparent");
+        debug_common::clean(&device);
+    }
+}
+
+/// Depth clamp: a triangle beyond the far plane is clipped away, or drawn at depth 1 with it.
+#[test]
+fn depth_clamp_draws_what_clipping_drops() {
+    for device in devices() {
+        let backend = device.backend();
+        let vs = shaders::hlsl(SHADER, "vs", "vs_6_0");
+        let ps = shaders::hlsl(SHADER, "ps", "ps_6_0");
+        let desc = |depth_clamp| RasterizerDesc { rtv_formats: &[RGBA], cull: CullMode::None, push_size: 32, depth_clamp, ..Default::default() };
+        if !device.capabilities().depth_clamp {
+            assert!(unsupported(device.create_rasterizer(&vs, &ps, desc(true))), "{backend:?}");
+            continue;
+        }
+        let target = texture(&device, RGBA, 1);
+        for (depth_clamp, expected) in [(false, [0, 0, 0, 255]), (true, [0, 255, 0, 255])] {
+            let r = device.create_rasterizer(&vs, &ps, desc(depth_clamp)).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Clear(BLACK), true)], depth: None }).unwrap();
+            list.draw(&r, 3, 1, 0, 0, &push(GREEN, 1.5, true)).unwrap();
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            assert!(pixels(&device, &target).iter().all(|p| *p == expected), "{backend:?}: clamp {depth_clamp}");
+        }
+        debug_common::clean(&device);
+    }
+}

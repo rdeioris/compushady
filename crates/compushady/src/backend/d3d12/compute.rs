@@ -926,7 +926,7 @@ impl D3d12Compute {
                 amplification.map(|_| D3D12_SHADER_VISIBILITY_AMPLIFICATION).into_iter().chain([D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL]).collect()
             }
         };
-        let mut blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: true.into(), RenderTarget: [Self::blend_target(&default_blend); 8] };
+        let mut blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: state.alpha_to_coverage.into(), IndependentBlendEnable: true.into(), RenderTarget: [Self::blend_target(&default_blend); 8] };
         for (target, b) in blend.RenderTarget.iter_mut().zip(&state.blend) {
             *target = Self::blend_target(b);
         }
@@ -938,7 +938,7 @@ impl D3d12Compute {
             DepthBias: bias.constant,
             DepthBiasClamp: bias.clamp,
             SlopeScaledDepthBias: bias.slope,
-            DepthClipEnable: true.into(),
+            DepthClipEnable: (!state.depth_clamp).into(),
             MultisampleEnable: (state.samples > 1).into(),
             AntialiasedLineEnable: false.into(),
             ForcedSampleCount: 0,
