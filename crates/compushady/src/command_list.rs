@@ -2399,6 +2399,18 @@ impl CommandList {
         self.run(&uses, false, Op::Copy { src: src.inner.as_ref(), dst: dst.inner.as_ref(), copy: &resolved })
     }
 
+    /// Fill mips `1..` of `texture` from its first mip (see [`Resource::generate_mips`]): one
+    /// render pass a mip and slice, recorded here, so that a texture drawn earlier in this list
+    /// gets its mips in the same submit. Outside render passes; not on reusable lists.
+    pub fn generate_mips(&mut self, texture: &Resource) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("generate_mips")?;
+        if self.reusable {
+            return Err(Error::Value("generate_mips on a reusable command list: record it on a one-shot list".into()));
+        }
+        crate::mips::record(self, texture)
+    }
+
     /// Resolve multisampled colour texture `src` into `dst`, an ordinary texture of the same
     /// format and size (see [`Resource::resolve_to`]). Main lists only, outside render passes.
     pub fn resolve(&mut self, src: &Resource, dst: &Resource) -> Result<()> {
