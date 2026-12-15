@@ -19,16 +19,24 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 * **Shaders in HLSL, WGSL or GLSL**, compiled for the current backend: DXIL, SPIR-V, MSL or WGSL.
   HLSL goes through Microsoft's DXC, which ships inside the wheels. WGSL and GLSL go through naga,
   and MSL comes from SPIRV-Cross. You can also hand in precompiled SPIR-V, DXIL or MSL.
+  HLSL takes defines, WGSL values for its `override` constants.
 * **Resources:** buffers (raw, structured and typed), 1D/2D/3D textures with array slices and
   mip chains, samplers, and explicit memory heaps.
+* **Mip generation and block compression on the GPU**: `generate_mips()` fills a mip chain,
+  `compress(format)` encodes a texture to BC1/3/4/5/7 or ASTC 4x4.
 * **Sparse (tiled) resources** for virtual texturing and megatextures (D3D12 and Vulkan).
 * **Compute pipelines** with direct and indirect dispatches and push constants.
 * **Graphics pipelines** (`Rasterizer`): vertex/pixel shaders, render targets, depth, wireframe,
-  multisampling (MSAA) and indirect draws with GPU-side draw counts.
+  multisampling (MSAA) with alpha-to-coverage, depth clamp, the depth bounds test, multiview
+  and indirect draws with GPU-side draw counts.
+* **Tessellation**: hull and domain shaders (D3D12 and Vulkan).
 * **Mesh shaders**, with optional amplification shaders, and indirect mesh dispatches (D3D12,
   Vulkan, Metal 3).
 * **Variable rate shading**: a shading rate per draw, or per tile of the target from a shading
   rate image (D3D12 and Vulkan).
+* **Foveated rendering with fragment density maps** on tile-based GPUs (Vulkan with
+  `VK_EXT_fragment_density_map`: Quest headsets, most Adreno and Mali devices).
+* **Occlusion and pipeline statistics queries** (D3D12 and Vulkan).
 * **Ray tracing** (`RayTracer`, `BLAS`, `TLAS`): raygen, miss, closest hit, any hit,
   intersection (procedural AABBs) and callable shaders.
   * Native on D3D12 (DXR) and Vulkan (`VK_KHR_ray_tracing_pipeline`).
@@ -70,8 +78,16 @@ Consider sponsoring the project by becoming a patron: https://www.patreon.com/rd
 | Indirect draws / dispatches | ✅ | ✅ | ✅ | ✅ |
 | Multisampling (MSAA) with resolve | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (up to 8 samples) | ✅ (4 samples) |
 | GPU draw counts (`count_buffer`, `device.has_draw_indirect_count`) | ✅ | ✅ (`VK_KHR_draw_indirect_count`) | ❌ | ✅ over Vulkan and DX12 |
+| Alpha-to-coverage | ✅ | ✅ | ✅ | ✅ |
+| Depth clamp (`device.has_depth_clamp`) | ✅ | ✅ (`depthClamp`) | ❌ | ✅ (`DEPTH_CLIP_CONTROL`) |
+| [Depth bounds test](#depth-bounds) (`device.has_depth_bounds`) | ✅ (where `DepthBoundsTestSupported`) | ✅ (`depthBounds`) | ❌ | ❌ |
+| [Multiview](#multiview) (`device.max_views`) | ✅ (view instancing, 4 views) | ✅ (`multiview`) | ✅ (vertex amplification, up to 8) | ✅ (`MULTIVIEW`; over Vulkan the view index is read in the vertex shader only) |
+| [Tessellation](#tessellation) (`device.has_tessellation`) | ✅ | ✅ (`tessellationShader`) | ❌ | ❌ |
+| [Occlusion queries](#occlusion-and-pipeline-statistics-queries) (`device.has_occlusion_queries`) | ✅ | ✅ | ❌ | ❌ |
+| [Pipeline statistics queries](#occlusion-and-pipeline-statistics-queries) (`device.has_pipeline_statistics`) | ✅ | ✅ (`pipelineStatisticsQuery`) | ❌ | ❌ |
 | Mesh and amplification shaders | ✅ (tier 1) | ✅ (`VK_EXT_mesh_shader`) | ✅ (Metal 3) | ❌ |
 | [Variable rate shading](#variable-rate-shading) | ✅ (tier 1; images on tier 2) | ✅ (`VK_KHR_fragment_shading_rate`) | ❌ | ❌ |
+| [Fragment density maps](#foveated-rendering-density-maps) (`device.has_density_map`) | ❌ | ✅ (`VK_EXT_fragment_density_map`) | ❌ | ❌ |
 | Ray tracing pipelines | ✅ (DXR 1.1) | ✅ | ✅ (emulated) | ❌ |
 | Per-pipeline bindless | ✅ | ✅ | ✅ | ❌ |
 | `DescriptorHeap` (SM 6.6) | ✅ (binding tier 3) | ✅ (`VK_EXT_mutable_descriptor_type`) | ✅ (tier 2 argument buffers) | ❌ |
@@ -481,9 +497,54 @@ staging = Buffer(texture.get_mip_size(1), HEAP_UPLOAD)
 staging.copy_to(texture, dst_mip=1)
 ```
 
-`get_mip_row_pitch(mip)` and `get_mip_size(mip)` give each level's layout in a buffer. You can
-generate a mip chain with a compute shader that reads `texture.mip_view(i)` and writes
-`texture.mip_view(i + 1)`. Both raise `ValueError` for a mip the texture doesn't have.
+`get_mip_row_pitch(mip)` and `get_mip_size(mip)` give each level's layout in a buffer. Both
+raise `ValueError` for a mip the texture doesn't have.
+
+`texture.generate_mips()` fills every mip below the first from the one above it: each texel is
+the linear average of the texels it covers (sRGB formats are averaged in linear light).
+
+```py
+texture = Texture2D(512, 512, R8G8B8A8_UNORM, mips=0)
+staging.copy_to(texture)             # the first mip
+texture.generate_mips()              # also generate_mips_submit / generate_mips_async
+commands.generate_mips(texture)      # or in a CommandList, after the draws that fill the texture
+```
+
+It takes 2D textures of one sample, arrays and cubes slice by slice (the faces of a cube are
+not filtered across their edges), in a format the device can draw into and filter: depth,
+integer and compressed formats raise `ValueError`, and a view is not the texture. In a command
+list it is recorded outside render passes, and not on reusable lists. For any other filter,
+write a compute shader that reads `texture.mip_view(i)` and writes `texture.mip_view(i + 1)`.
+In Rust: `Resource::generate_mips` (`_submit`, `_async`) and `CommandList::generate_mips`; in C:
+`compushady_resource_generate_mips` and `compushady_command_list_generate_mips`.
+
+#### Block compression on the GPU
+
+`texture.compress(format)` returns a block-compressed copy of a `Texture2D`, encoded by a
+compute shader: a new texture of `format` with the same size, mips and slices.
+
+```py
+from compushady.formats import BC7_UNORM, ASTC_4X4_UNORM
+
+texture.generate_mips()
+format = BC7_UNORM if compushady.get_format_caps(BC7_UNORM).sampled else ASTC_4X4_UNORM
+compressed = texture.compress(format)     # a quarter of the memory of RGBA8 (BC1 and BC4: an eighth)
+```
+
+* `format` is `BC1_UNORM`, `BC3_UNORM`, `BC7_UNORM` or `ASTC_4X4_UNORM` (each also as `_SRGB`),
+  `BC4_UNORM` (the red channel) or `BC5_UNORM` (red and green). A format the device lacks is a
+  `NotImplementedError`: desktop GPUs have the BC formats, phones and Apple GPUs ASTC.
+* The source is a 2D texture, array or cube of one sample, in a format shaders read as floats.
+  Its values are clamped to 0..1, and BC1 drops the alpha.
+* Every mip is encoded from the same mip of the source, so fill them first.
+* The encoders are the fast kind, for textures made while the program runs (procedural ones,
+  captures, lightmaps, anything downloaded as PNG or JPEG): each block gets the two ends of its
+  bounding box, BC7 uses its mode 6 only and ASTC one partition. An offline encoder gets better
+  pictures out of the same bits, at seconds a texture instead of milliseconds.
+* The encoders are WGSL: a library built without the `naga` feature (it is on by default)
+  raises `NotImplementedError`.
+
+In Rust: `Device::compress_texture(&source, format)`; in C: `compushady_device_compress_texture`.
 
 `texture.view(...)` binds part of a texture: a mip range, a slice range, one plane of a
 depth-stencil or NV12 texture, or the texture in another format of its family (create it with
@@ -837,7 +898,21 @@ Every compiler returns a `ShaderBlob` (a `bytes` subclass) for the current backe
   A compile error raises `compushady.ShaderError`, a `ValueError` with `.diagnostics`: a list of
   `Diagnostic(file, line, column, severity, message)`, where severity is `"error"`, `"warning"`
   or `"note"`.
-* `compushady.shaders.wgsl.compile(source, entry_point="main")`: naga
+* `compushady.shaders.wgsl.compile(source, entry_point="main", overrides=None)`: naga.
+  `overrides` gives the `override` declarations of the source their values, `{name: value}`
+  (an override with an `@id` is named by its number); the others take their defaults. They are
+  WGSL's pipeline constants, but resolved when the shader is made, not when a pipeline is: one
+  source gives one shader per set of values, each compiled and cached like any other, as with
+  the `defines` of HLSL. An override left without a value, a name the shader does not declare
+  or a value its type cannot hold raises `ShaderError`.
+
+  ```py
+  source = "override scale: f32 = 2.0; @id(7) override fast: bool = false; ..."
+  shader = wgsl.compile(source, "main", overrides={"scale": 0.5, 7: True})
+  ```
+
+  In Rust: `shaders::wgsl_overrides(source, "main", WgslOptions::default(), &[("scale", 0.5), ("7", 1.0)])`;
+  in C: `compushady_compile_wgsl_overrides`.
 * `compushady.shaders.glsl.compile(source, entry_point="main")`: naga, compute shaders only
 * `compushady.shaders.msl.compile(source, grid, entry_point="main")`: Metal Shading Language
   source for the metal backend (`grid` is the threadgroup size)
@@ -1112,6 +1187,60 @@ rasterizer.draw(num_vertices=36, num_instances=10)
   bias)`, `cull=CULL_NONE|CULL_FRONT|CULL_BACK` and `topology=TOPOLOGY_*` (triangle, line and
   point lists, triangle and line strips). The defaults are the ones above. Mesh pipelines take no
   raster state from Python.
+* `alpha_to_coverage=True`: the alpha the pixel shader writes to target 0 becomes a coverage
+  mask over the samples of a [multisampled](#multisampling-msaa) target. Cut-out edges
+  (foliage, grilles) get the antialiasing of the pass with no blending and no sorting. It does
+  nothing on targets of one sample. Every backend has it.
+* `depth_clamp=True`: fragments nearer than the near plane or farther than the far plane are
+  drawn, at depth 0 or 1, instead of clipped (shadow maps: casters behind the light's near plane
+  still cast). `NotImplementedError` without `device.has_depth_clamp` (Metal).
+* `depth_bounds=True`: the [depth bounds test](#depth-bounds).
+* `hs=` and `ds=` beside `vs` and `ps` make a [tessellation](#tessellation) pipeline.
+* `views=N`: [multiview](#multiview).
+
+#### Depth bounds
+
+A pipeline created with `depth_bounds=True` drops a fragment when the depth already in the
+depth target at its pixel (not the fragment's own) is outside a range. Light volumes use it to
+skip the pixels they cannot reach.
+
+```py
+light = Rasterizer(vs, ps, rtv_formats=[R8G8B8A8_UNORM], dsv_format=D32_FLOAT,
+                   depth=DepthState(COMPARE_ALWAYS, write=False), depth_bounds=True)
+commands.begin_render(color=[(target, LOAD)], depth=(depth, LOAD))
+commands.set_depth_bounds(0.90, 0.95)    # the depths the light reaches
+commands.draw(light, 36)
+commands.end_render()
+```
+
+`set_depth_bounds(min, max)` sets the range for the draws that follow in the open pass, with
+`0 <= min <= max <= 1`; every pass opens at 0..1. The pipeline needs a depth target. D3D12 and
+Vulkan only, on devices that have the test (`device.has_depth_bounds`; `NotImplementedError`
+otherwise). In Rust: `RasterizerDesc::depth_bounds`, `CommandList::set_depth_bounds` (and
+`alpha_to_coverage`, `depth_clamp` beside it); in C: the fields of the same names in
+`CompushadyRasterizerDesc2`, `compushady_command_list_set_depth_bounds`,
+`compushady_device_has_depth_bounds` and `compushady_device_has_depth_clamp`.
+
+#### Tessellation
+
+With a hull shader (`hs`) and a domain shader (`ds`) between the vertex and the pixel shader, a
+`Rasterizer` is a tessellation pipeline. The vertex shader outputs control points, and the
+vertices of every draw are patches of `control_points` vertices each (1 to 32, the input count
+of the hull shader):
+
+```py
+stages = {s: hlsl.compile(source, s, s + "_6_0") for s in ("vs", "hs", "ds", "ps")}
+terrain = Rasterizer(rtv_formats=[R8G8B8A8_UNORM], control_points=4, **stages)
+commands.draw(terrain, 4 * patches)
+```
+
+What the tessellator makes of a patch (triangles or lines, their winding) is the hull shader's
+to say (`[outputtopology("triangle_cw")]`), so `topology` stays `TOPOLOGY_TRIANGLE_LIST`.
+Targets, bindings, raster state and draws are those of any rasterizer. Tessellation does not
+combine with multiview. D3D12 and Vulkan only (`device.has_tessellation`;
+`NotImplementedError` otherwise: Metal and wgpu have none here). In Rust:
+`Device::create_tessellation_rasterizer(&vs, &hull, &domain, &ps, control_points, desc)`; in C:
+`compushady_device_create_tessellation_rasterizer`.
 
 #### Variable rate shading
 
@@ -1155,6 +1284,128 @@ ignored. A rate or an image the device lacks is a `NotImplementedError`; on Vulk
 need dynamic rendering. A multisampled pass takes neither (`NotImplementedError`).
 
 See [examples/rasterizer_shading_rate.py](https://github.com/rdeioris/compushady/blob/main/examples/rasterizer_shading_rate.py).
+
+#### Multiview
+
+One draw can render to several views at once: stereo for a headset, the cascades of a shadow
+map. The targets of the render pass are 2D arrays, one slice per view, the pipeline is created
+with `views=N` (at most `device.max_views`; 0 means the device has no multiview) and the shaders
+read the view they run for as `SV_ViewID` (`@builtin(view_index)` in WGSL):
+
+```py
+eyes = Texture2D(1024, 1024, R8G8B8A8_UNORM, slices=2)
+pipeline = Rasterizer(vs, ps, rtv_formats=[R8G8B8A8_UNORM], cbv=[cameras], views=2)
+commands.begin_render(color=[(eyes, (0, 0, 0, 1))])
+commands.draw(pipeline, 36)          # view 0 goes to slice 0, view 1 to slice 1
+commands.end_render()
+```
+
+D3D12 (view instancing), Vulkan (`multiview`), Metal (vertex amplification) and wgpu have it.
+wgpu over Vulkan refuses a pixel shader that reads the view index itself
+(`NotImplementedError`): read it in the vertex shader and pass it on as a flat
+(`nointerpolation`) output, which works everywhere. A pass on array targets needs a pipeline
+of as many views, and queries are refused in multiview passes. In Rust: `RasterizerDesc::views`
+and `Capabilities::max_views`; in C: `views` in `CompushadyRasterizerDesc2` and
+`compushady_device_max_views`.
+
+#### Foveated rendering: density maps
+
+A density map is a small texture laid over the targets of a render pass. Each texel says at
+what fraction of the resolution its region is shaded: red across, green down, 1.0 every pixel,
+0.25 a quarter of them. Tile-based GPUs then render the region's tiles smaller and stretch
+them, which saves the pixel shader's work and the tile's memory. It is the fixed foveated
+rendering of standalone headsets, whose lenses blur the edges of each eye anyway.
+
+```py
+from compushady import DensityMap, Sampler, SAMPLER_ADDRESS_MODE_CLAMP, SAMPLER_FILTER_LINEAR
+
+limits = device.density_map_limits              # None without density maps
+width, height = limits.max_size(target_width, target_height)
+foveation = DensityMap(width, height)
+foveation.upload_densities([(1.0, 1.0) if in_the_centre(x, y) else (0.25, 0.25)
+                            for y in range(height) for x in range(width)])
+
+eye = Texture2D(target_width, target_height, R8G8B8A8_UNORM, subsampled=not limits.plain_targets)
+scene = Rasterizer(vs, ps, rtv_formats=[R8G8B8A8_UNORM], density_map=True)
+commands.begin_render(color=[(eye, (0, 0, 0, 1))])
+commands.set_density_map(foveation)             # once, before the draws of the pass
+commands.draw(scene, 36)
+commands.end_render()
+```
+
+* It needs Vulkan with `VK_EXT_fragment_density_map` (`device.has_density_map`): Quest
+  headsets, most Adreno and Mali devices. It was verified on a Quest 2. Desktop GPUs have
+  [variable rate shading](#variable-rate-shading) instead. Without it everything here raises
+  `NotImplementedError`.
+* A `DensityMap` is an `R8G8_UNORM` texture (`DENSITY_MAP_FORMAT`), undefined until written:
+  `upload_densities` takes one `(across, down)` pair per texel, or one pair for all of them, and
+  a copy from a buffer works too. For targets of a given size it has between
+  `limits.min_size(w, h)` and `limits.max_size(w, h)` texels (`limits.min_texel_size` and
+  `max_texel_size` are the regions of the targets a texel may cover).
+* The device reads the map when the pass is recorded (`end_render`), not when it runs: its
+  contents must be there by then, written and waited for, and a map is not written again while
+  lists that use it wait to be submitted.
+* Every pipeline of the pass is created with `density_map=True`, and such a pipeline draws only
+  in passes with a map. It names target formats, not baked targets.
+* Where `limits.plain_targets` is False (most mobile GPUs) the targets of the pass are textures
+  created with `subsampled=True`: the device keeps them at the densities they were drawn with.
+  Such a texture has one mip and one sample; it is drawn into and then read as an SRV through a
+  `Sampler(..., subsampled=True)` (both filters alike, a point mip filter, clamp or border
+  addressing, no anisotropy, no comparison), which puts the regions back where they belong. It
+  cannot be copied, read back, presented or bound as a UAV.
+* Densities are a hint: a device rounds them to what it can do.
+
+In Rust: `Device::density_map_limits`, `create_density_map`, `upload_densities`,
+`CommandList::set_density_map`, `RasterizerDesc::density_map`, `TextureDesc::subsampled` and
+`SamplerDesc::subsampled`; a device adopted from another Vulkan application says it enabled the
+extension with `NATIVE_VULKAN_FRAGMENT_DENSITY_MAP` (and `..._PLAIN_TARGETS`). In C:
+`compushady_device_density_map_limits`, `compushady_device_create_density_map`,
+`compushady_device_upload_densities`, `compushady_command_list_set_density_map`, `density_map`
+in `CompushadyRasterizerDesc2`, `COMPUSHADY_RESOURCE_SUBSAMPLED` and
+`compushady_device_create_sampler3` with `COMPUSHADY_SAMPLER_SUBSAMPLED`.
+
+#### Occlusion and pipeline statistics queries
+
+Queries count what the draws between `begin_query` and `end_query` did, and resolve into a
+buffer like [timestamps](#profiling-and-debugging):
+
+```py
+from compushady import QUERY_OCCLUSION, QUERY_PIPELINE_STATISTICS, PipelineStatistics
+
+visible = device.create_queries(QUERY_OCCLUSION, 2)
+results = Buffer(16, HEAP_READBACK)
+commands.begin_render(color=[(target, LOAD)], depth=(depth, LOAD))
+commands.begin_query(visible, 0)
+commands.draw(bounding_box, 36)
+commands.end_query(visible, 0)
+commands.end_render()
+commands.resolve_queries(visible, range(0, 1), results)
+commands.submit().wait()
+samples = struct.unpack("<Q", results.readback(8))[0]    # 0: nothing of the box was visible
+```
+
+* `QUERY_OCCLUSION`: the samples of the draws that passed the depth and stencil tests, one
+  uint64 a query. Where the device does not count precisely (Vulkan without
+  `occlusionQueryPrecise`) any value other than 0 means "some".
+* `QUERY_PIPELINE_STATISTICS`: 88 bytes a query, read with `PipelineStatistics.from_bytes(data,
+  offset)`: `input_vertices`, `input_primitives`, `vertex_invocations`,
+  `geometry_invocations`, `geometry_primitives`, `clip_invocations`, `clip_primitives`,
+  `pixel_invocations`, `hull_invocations`, `domain_invocations` and `compute_invocations`. The
+  counts are the device's own: implementations differ in how many times they run a shader for
+  the same draw.
+* A query counts the draws of one render pass. One query of a kind is open at a time, a query
+  is begun once in a pass, and a pass does not end with a query open.
+* `resolve_queries(queries, range, buffer, offset=0)` goes outside render passes, on a main
+  list, with `offset` a multiple of 8 and `queries.result_size` bytes a query. Every query of
+  the range was ended in the same list or in one already submitted (`ValueError` otherwise).
+* D3D12 and Vulkan only (`device.has_occlusion_queries`, `device.has_pipeline_statistics`;
+  `NotImplementedError` otherwise), and not in [multiview](#multiview) passes
+  (`NotImplementedError`).
+
+In Rust: `Device::create_queries(QueryKind::Occlusion, count)`, `CommandList::begin_query`,
+`end_query` and `resolve_queries`, and `PipelineStatistics::from_bytes`; in C:
+`compushady_device_create_queries`, `compushady_command_list_begin_query`, `_end_query` and
+`_resolve_queries`, `compushady_query_result_size`.
 
 #### Render passes
 
@@ -2027,6 +2278,37 @@ match device.submit(list)?.wait() {
 `Error::DeviceLost` is a new variant: exhaustive matches need an arm for it, and losses that came
 back as `Error::Backend` now come back as `DeviceLost`. `BackendOptions` has a new `breadcrumbs`
 field, so full literals such as `BackendOptions { debug: true }` need `..Default::default()`.
+
+Queries, the depth bounds test and a tessellation pipeline in Rust:
+
+```rust
+let terrain = device.create_tessellation_rasterizer(&vs, &hull, &domain, &ps, 4, RasterizerDesc {
+    rtv_formats: &[Format::R8G8B8A8_UNORM],
+    dsv_format: Some(Format::D32_FLOAT),
+    depth_bounds: device.capabilities().depth_bounds,
+    ..Default::default()
+})?;
+let statistics = device.create_queries(QueryKind::PipelineStatistics, 1)?;
+let mut list = device.create_command_list()?;
+list.begin_render(&RenderPassDesc { color: &[ColorTarget::new(&target, Load::Load, true)], depth: Some(DepthTarget::new(&depth, Load::Load, true)) })?;
+list.set_depth_bounds(0.0, 0.5)?;
+list.begin_query(&statistics, 0)?;
+list.draw(&terrain, 4, 1, 0, 0, &[])?;
+list.end_query(&statistics, 0)?;
+list.end_render()?;
+list.resolve_queries(&statistics, 0..1, &readback, 0)?;
+device.submit(list)?.wait()?;
+let drawn = PipelineStatistics::from_bytes(&readback.readback(0, 0)?);
+
+texture.generate_mips()?;
+let compressed = device.compress_texture(&texture, Format::BC7_UNORM)?;
+let shader = shaders::wgsl_overrides(source, "main", shaders::WgslOptions::default(), &[("scale", 0.5)])?;
+```
+
+`RasterizerDesc` (`alpha_to_coverage`, `depth_clamp`, `depth_bounds`, `density_map`),
+`TextureDesc` and `SamplerDesc` (`subsampled`) and `Capabilities` gained fields for these: full
+struct literals need `..Default::default()`. In the C API the new pipeline fields are at the end
+of `CompushadyRasterizerDesc2`, read only when `struct_size` covers them.
 
 Heap access declarations (`CommandList::heap_accesses`), dynamic constant buffers
 (`dynamic_cbv`, `CommandList::set_dynamic_offsets`), buffer views (`Resource::buffer_view`) and
