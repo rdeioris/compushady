@@ -146,6 +146,11 @@ atlas.
   the elements, scale and rotation part of the transform, fill rule, stroke style).
 - CPU: extract the outline, flatten curves to line segments at the device scale (`kurbo`),
   expand strokes to fills, append the segments to a segment buffer.
+- Flattening follows the CPU reference: masks (glyphs, path fills, and strokes that fall back to
+  path expansion) are flattened at 0.25 px with the reference's rule that a shallow curve is one
+  line, so they match it, which puts mask edges up to 0.25 px inside true curves. Rounded
+  rectangles, borders and clips drawn by signed distance are exact circles and differ from the
+  reference at arc edges.
 - GPU: a second pipeline draws one quad per segment into the entry's rectangle with additive
   blending; each pixel accumulates the signed area the segment covers (the font-rs / Pathfinder
   accumulation method). The instance that uses the mask reads `abs` (non-zero) or the even-odd
@@ -153,8 +158,8 @@ atlas.
 - A cache hit costs nothing. A miss costs segment generation and its quads. A path that changes
   every frame is redrawn into its slot every frame.
 - The atlas only fills up: when a repaint does not fit, every mask is forgotten and the page is
-  painted again into the empty atlas; if it still does not fit, the atlas doubles (up to 4096,
-  then an error). Per-entry eviction and a separate area for paths that change every frame are
+  painted again into the empty atlas; if it still does not fit, the atlas doubles (up to the
+  device's 2D texture limit, at most 8192, then an error (`Error::Gpu`)). Per-entry eviction and a separate area for paths that change every frame are
   later work.
 - Masks are generated in a render pass before the page's pass, in the same command list.
 
@@ -165,6 +170,10 @@ atlas.
 - An opacity group, a second nested rounded clip, or a clip by an arbitrary path opens a layer:
   an intermediate texture from a pool owned by the view, drawn in its own pass and composited as
   one instance. This is the only case where drawing to the target is not direct.
+- Stage 2 has no layers: a clip by a path that is not a rectangle is not drawn, its bounding box
+  is used instead (logged once). This is visible on dashed borders whose box has borders on the
+  adjacent sides (each dashed side is clipped to its corner trapezoid), and on nested rounded
+  clips, where only the outer rounded clip applies.
 - Not in the first version: CSS filters, backdrop filters, mask layers, blend modes other than
   normal. They are drawn without the effect and logged once per kind.
 
