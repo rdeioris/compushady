@@ -2,23 +2,20 @@
 
 pub(crate) mod atlas;
 pub(crate) mod masks;
+pub(crate) mod scene;
 
 /// Floats per instance in the instance buffer (nine `vec4<f32>` in the shader).
 #[allow(dead_code)] // used from Task 5
 pub(crate) const INSTANCE_FLOATS: usize = 36;
 
 /// A filled rounded rectangle.
-#[allow(dead_code)] // used from Task 5
 pub(crate) const KIND_FILL: f32 = 0.0;
 /// The stroke of a rounded rectangle, centred on its edge.
-#[allow(dead_code)] // used from Task 5
 pub(crate) const KIND_STROKE: f32 = 1.0;
 /// Coverage read from the mask atlas.
-#[allow(dead_code)] // used from Task 5
 pub(crate) const KIND_MASK: f32 = 2.0;
 
 /// One drawn primitive. The layout is the `Instance` struct of the page shader.
-#[allow(dead_code)] // used from Task 5
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Instance {
     /// `x0, y0, x1, y1` in the instance's own space (page pixels for masks).
@@ -42,7 +39,6 @@ pub(crate) struct Instance {
 }
 
 impl Instance {
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fn write(&self, out: &mut Vec<f32>) {
         out.extend_from_slice(&self.rect);
         out.extend_from_slice(&self.radii);
@@ -55,7 +51,6 @@ impl Instance {
         out.extend_from_slice(&[self.mask[0], self.mask[1], self.mask[2], 0.0]);
     }
 
-    #[allow(dead_code)] // used from Task 5
     /// The instance stored at `index` of a buffer written by `write` (tests).
     #[cfg(test)]
     pub(crate) fn read(floats: &[f32], index: usize) -> Instance {
@@ -77,7 +72,6 @@ impl Instance {
 }
 
 /// What this version draws without its effect.
-#[allow(dead_code)] // used from Task 5
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Unsupported {
     Layer,
@@ -94,12 +88,10 @@ pub(crate) enum Unsupported {
 }
 
 /// Remembers which unsupported kinds were already logged.
-#[allow(dead_code)] // used from Task 5
 #[derive(Default)]
 pub(crate) struct Warned(u32);
 
 impl Warned {
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fn once(&mut self, kind: Unsupported) {
         let bit = 1u32 << kind as u32;
         if self.0 & bit == 0 {

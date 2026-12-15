@@ -14,15 +14,13 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use super::atlas::Shelves;
 
 /// Floats per segment in the segment buffer (two `vec4<f32>` in the shader).
-#[allow(dead_code)] // used from Task 4
+#[allow(dead_code)] // used from Task 5
 pub(crate) const SEGMENT_FLOATS: usize = 8;
 
 /// Curves are flattened to within this many pixels, like the CPU reference.
-#[allow(dead_code)] // used from Task 4
 const TOLERANCE: f64 = 0.1;
 
 /// The closed, flattened sub-paths of `path`. Sub-paths without area are dropped.
-#[allow(dead_code)] // used from Task 4
 pub(crate) fn polygons(path: &BezPath) -> Vec<Vec<[f32; 2]>> {
     let mut all: Vec<Vec<[f32; 2]>> = Vec::new();
     let mut current: Vec<[f32; 2]> = Vec::new();
@@ -51,19 +49,21 @@ pub(crate) fn polygons(path: &BezPath) -> Vec<Vec<[f32; 2]>> {
     all
 }
 
-/// The signed area of a closed polygon.
-#[allow(dead_code)] // used from Task 4
+/// The signed area of a closed polygon. Measured from the first point: with absolute
+/// coordinates far from the origin, rounding would leave a sliver of area on a flat polygon.
 fn area(polygon: &[[f32; 2]]) -> f32 {
+    let origin = polygon[0];
     let mut sum = 0.0;
     for i in 0..polygon.len() {
         let (a, b) = (polygon[i], polygon[(i + 1) % polygon.len()]);
-        sum += a[0] * b[1] - b[0] * a[1];
+        let (ax, ay) = (a[0] - origin[0], a[1] - origin[1]);
+        let (bx, by) = (b[0] - origin[0], b[1] - origin[1]);
+        sum += ax * by - bx * ay;
     }
     sum * 0.5
 }
 
 /// `x0, y0, x1, y1` when the polygons are exactly one axis-aligned rectangle.
-#[allow(dead_code)] // used from Task 4
 pub(crate) fn as_rect(polygons: &[Vec<[f32; 2]>]) -> Option<[f32; 4]> {
     let [polygon] = polygons else { return None };
     let mut points = polygon.clone();
@@ -88,11 +88,18 @@ pub(crate) fn as_rect(polygons: &[Vec<[f32; 2]>]) -> Option<[f32; 4]> {
     (points.iter().all(on_corner) && sides_axis_aligned).then_some([x0, y0, x1, y1])
 }
 
-/// Integer bounds of the polygons, one pixel wider on every side.
-#[allow(dead_code)] // used from Task 4
+/// Coordinates beyond this (in magnitude) are not drawn: they cannot be on a page, and would
+/// overflow the integer bounds.
+const MAX_COORDINATE: f32 = 1e7;
+
+/// Integer bounds of the polygons, one pixel wider on every side. `None` when there are no
+/// points, or one is not finite or beyond `MAX_COORDINATE`.
 pub(crate) fn bounds(polygons: &[Vec<[f32; 2]>]) -> Option<[i32; 4]> {
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in polygons.iter().flatten() {
+        if !(p[0].abs() <= MAX_COORDINATE && p[1].abs() <= MAX_COORDINATE) {
+            return None;
+        }
         x0 = x0.min(p[0]);
         y0 = y0.min(p[1]);
         x1 = x1.max(p[0]);
@@ -108,7 +115,6 @@ pub(crate) fn bounds(polygons: &[Vec<[f32; 2]>]) -> Option<[i32; 4]> {
     })
 }
 
-#[allow(dead_code)] // used from Task 4
 struct PathPen(BezPath);
 
 impl OutlinePen for PathPen {
@@ -136,7 +142,6 @@ impl OutlinePen for PathPen {
 }
 
 /// The hinting the CPU reference (glifo) uses, so glyph shapes match it.
-#[allow(dead_code)] // used from Task 4
 const HINTING: HintingOptions = HintingOptions {
     engine: Engine::AutoFallback,
     target: Target::Smooth {
@@ -147,7 +152,6 @@ const HINTING: HintingOptions = HintingOptions {
 };
 
 /// A glyph's outline at `size` pixels per em: y down, origin at the pen position.
-#[allow(dead_code)] // used from Task 4
 pub(crate) fn glyph_path(
     font: &peniko::FontData,
     glyph: u32,
@@ -182,7 +186,7 @@ pub(crate) fn glyph_path(
 /// of the part of the segment inside the pixel's row, times the share of the pixel to the right
 /// of it, signed by the segment's direction. Summed over a closed outline this is the winding
 /// number weighted by coverage. The mask shader computes exactly this.
-#[allow(dead_code)] // used from Task 4
+#[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
 pub(crate) fn contribution(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2]) -> f32 {
     let (y0, y1) = (p0[1], p1[1]);
     if y0 == y1 {
@@ -215,7 +219,7 @@ pub(crate) fn contribution(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2]) -> f32 
 }
 
 /// The accumulation buffer the GPU produces for `lines` (`x0, y0, x1, y1` each), row by row.
-#[allow(dead_code)] // used from Task 4
+#[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
 pub(crate) fn accumulate(lines: &[[f32; 4]], width: u32, height: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; (width * height) as usize];
     for line in lines {
@@ -230,7 +234,7 @@ pub(crate) fn accumulate(lines: &[[f32; 4]], width: u32, height: u32) -> Vec<f32
 }
 
 /// Coverage from an accumulated value.
-#[allow(dead_code)] // used from Task 4
+#[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
 pub(crate) fn coverage(acc: f32, even_odd: bool) -> f32 {
     if even_odd {
         (acc - 2.0 * (acc * 0.5).round()).abs()
@@ -240,7 +244,6 @@ pub(crate) fn coverage(acc: f32, even_odd: bool) -> f32 {
 }
 
 /// The lines of closed polygons, moved by `(dx, dy)`.
-#[allow(dead_code)] // used from Task 4
 pub(crate) fn lines(polygons: &[Vec<[f32; 2]>], dx: f32, dy: f32) -> Vec<[f32; 4]> {
     let mut out = Vec::new();
     for polygon in polygons {
@@ -256,9 +259,7 @@ pub(crate) fn lines(polygons: &[Vec<[f32; 2]>], dx: f32, dy: f32) -> Vec<[f32; 4
 
 /// What a cached mask was made from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[allow(dead_code)] // used from Task 4
 pub(crate) enum Key {
-    #[allow(dead_code)] // used from Task 4
     Glyph {
         font: u64,
         index: u32,
@@ -282,7 +283,6 @@ pub(crate) enum Key {
 }
 
 /// The hash of polygons placed relative to `origin`, for `Key::Path`.
-#[allow(dead_code)] // used from Task 4
 pub(crate) fn path_hash(polygons: &[Vec<[f32; 2]>], origin: [i32; 2]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for polygon in polygons {
@@ -298,7 +298,6 @@ pub(crate) fn path_hash(polygons: &[Vec<[f32; 2]>], origin: [i32; 2]) -> u64 {
 /// Where a mask is in the atlas, and where its top left corner is relative to what it was made
 /// for (the pen position of a glyph; unused for paths).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // used from Task 4
 pub(crate) struct Entry {
     pub x: u32,
     pub y: u32,
@@ -309,7 +308,6 @@ pub(crate) struct Entry {
 }
 
 /// The CPU side of the mask atlas: which masks exist, and the segments of the new ones.
-#[allow(dead_code)] // used from Task 4
 pub(crate) struct MaskCache {
     shelves: Shelves,
     map: HashMap<Key, Entry>,
@@ -318,11 +316,12 @@ pub(crate) struct MaskCache {
     /// A mask did not fit since `begin_frame`.
     pub(crate) overflow: bool,
     /// The atlas texture must be cleared before the next mask pass.
+    #[allow(dead_code)] // used from Task 5
     pub(crate) fresh: bool,
 }
 
 impl MaskCache {
-    #[allow(dead_code)] // used from Task 4
+    #[allow(dead_code)] // used from Task 5
     pub(crate) fn new(size: u32) -> Self {
         Self {
             shelves: Shelves::new(size),
@@ -333,20 +332,20 @@ impl MaskCache {
         }
     }
 
-    #[allow(dead_code)] // used from Task 4
+    #[allow(dead_code)] // used from Task 5
     pub(crate) fn size(&self) -> u32 {
         self.shelves.size()
     }
 
     /// Starts collecting the segments of one repaint.
-    #[allow(dead_code)] // used from Task 4
+    #[allow(dead_code)] // used from Task 5
     pub(crate) fn begin_frame(&mut self) {
         self.segments.clear();
         self.overflow = false;
     }
 
     /// Forgets every mask; the atlas is cleared at the next mask pass.
-    #[allow(dead_code)] // used from Task 4
+    #[allow(dead_code)] // used from Task 5
     pub(crate) fn reset(&mut self, size: u32) {
         self.shelves.reset(size);
         self.map.clear();
@@ -355,14 +354,12 @@ impl MaskCache {
         self.fresh = true;
     }
 
-    #[allow(dead_code)] // used from Task 4
     pub(crate) fn get(&self, key: &Key) -> Option<Entry> {
         self.map.get(key).copied()
     }
 
     /// Adds the mask of `polygons`, whose integer `bounds` (from `bounds()`) become the mask's
     /// rectangle. `off` is stored in the entry. `None` (and `overflow`) when it does not fit.
-    #[allow(dead_code)] // used from Task 4
     pub(crate) fn insert(
         &mut self,
         key: Key,
@@ -494,6 +491,32 @@ mod tests {
         triangle.line_to((0.0, 4.0));
         triangle.close_path();
         assert_eq!(as_rect(&super::polygons(&triangle)), None);
+    }
+
+    #[test]
+    fn a_degenerate_sub_path_far_from_the_origin_is_still_dropped() {
+        let mut path = kurbo::Rect::new(3000.0, 2000.0, 3010.0, 2005.0).to_path(0.1);
+        // Three points on a line. Measured from the origin, f32 rounding leaves an area of
+        // -0.25 here (past the 1e-4 filter); measured from the first point it is -6e-5.
+        path.move_to((3000.432861328125, 2000.7623291015625));
+        path.line_to((3001.432861328125, 2029.7623291015625));
+        path.line_to((3002.432861328125, 2058.76220703125));
+        path.close_path();
+        let polygons = polygons(&path);
+        assert_eq!(polygons.len(), 1);
+        assert_eq!(as_rect(&polygons), Some([3000.0, 2000.0, 3010.0, 2005.0]));
+    }
+
+    #[test]
+    fn bounds_refuse_what_is_not_finite_or_absurd() {
+        let square = |x: f32| vec![vec![[0.0, 0.0], [x, 0.0], [x, 1.0]]];
+        assert!(bounds(&square(5.0)).is_some());
+        assert!(bounds(&square(1e7)).is_some());
+        assert_eq!(bounds(&square(f32::NAN)), None);
+        assert_eq!(bounds(&square(f32::INFINITY)), None);
+        assert_eq!(bounds(&square(f32::NEG_INFINITY)), None);
+        assert_eq!(bounds(&square(1e8)), None);
+        assert_eq!(bounds(&square(-3e38)), None);
     }
 
     #[test]

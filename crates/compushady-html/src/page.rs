@@ -176,7 +176,6 @@ impl Page {
         self.revision
     }
 
-    #[allow(dead_code)] // used from Task 5 (and by `render_reference`)
     /// Paints the page as of the last `update` into `scene`, in view pixels.
     pub(crate) fn paint(&mut self, scene: &mut impl anyrender::PaintScene) {
         let (width, height, scale) = (self.desc.width, self.desc.height, self.desc.scale as f64);
