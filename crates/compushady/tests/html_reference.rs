@@ -1,8 +1,8 @@
-#![cfg(feature = "reference")]
+#![cfg(feature = "html-reference")]
 
 use std::time::Duration;
 
-use compushady_html::{Page, PageDesc};
+use compushady::html::{Page, PageDesc};
 
 fn pixel(buffer: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let i = ((y * width + x) * 4) as usize;
@@ -69,7 +69,7 @@ fn the_hud_renders() {
         height: 1080,
         scale: 1.0,
     });
-    page.load_html(include_str!("fixtures/hud.html"));
+    page.load_html(include_str!("fixtures/html/hud.html"));
     page.update(Duration::ZERO);
     let rows = page.query("#rows").unwrap().unwrap();
     let html: String = (0..24)

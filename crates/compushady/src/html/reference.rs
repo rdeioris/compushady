@@ -3,7 +3,7 @@
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 
-use crate::Page;
+use crate::html::Page;
 
 impl Page {
     /// The page as of the last `update`: `width * height * 4` bytes of RGBA8 with

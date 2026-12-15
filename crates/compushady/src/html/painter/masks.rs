@@ -259,7 +259,7 @@ pub(crate) fn contribution(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2]) -> f32 
 /// The atlas the GPU produces from segments (`SEGMENT_FLOATS` each: `x0, y0, x1, y1`, the right
 /// edge of the mask, padding): each segment adds its `contribution` to the pixels of its rows
 /// from its left end to the right edge. `size * size` values, row by row.
-#[cfg(all(test, feature = "reference"))]
+#[cfg(all(test, feature = "html-reference"))]
 pub(crate) fn accumulate_segments(segments: &[f32], size: u32) -> Vec<f32> {
     let n = size as i32;
     let mut out = vec![0.0f32; (size * size) as usize];

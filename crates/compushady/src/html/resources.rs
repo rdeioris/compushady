@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use blitz_dom::FontContext;
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
 
-use crate::{Error, Page, Result};
+use crate::html::{Error, Page, Result};
 
 /// Relative URLs resolve against this until a base directory is set. No such directory is read.
 const VIRTUAL_BASE: &str = "file:///compushady-html/";

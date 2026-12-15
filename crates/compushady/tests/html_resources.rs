@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use compushady_html::{Page, PageDesc};
+use compushady::html::{Page, PageDesc};
 
 fn width_of_a(page: &mut Page) -> f32 {
     page.update(Duration::ZERO);

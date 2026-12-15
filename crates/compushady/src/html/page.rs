@@ -7,8 +7,8 @@ use blitz_traits::events::MouseEventButtons;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use blitz_traits::time::Timestamp;
 
-use crate::events::EventQueue;
-use crate::resources::{LocalNet, font_context};
+use crate::html::events::EventQueue;
+use crate::html::resources::{LocalNet, font_context};
 
 /// Size of a page in pixels and how many pixels one CSS pixel covers.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use compushady_html::{HtmlEvent, Page, PageDesc, PointerButton};
+use compushady::html::{HtmlEvent, Page, PageDesc, PointerButton};
 
 const HTML: &str = "<html><body style='margin:0'>\
 <button id='go' style='position:absolute;left:10px;top:10px;width:100px;height:40px'><span>Go</span></button>\
@@ -317,7 +317,7 @@ fn loading_a_document_keeps_a_cursor_change_not_polled_yet() {
     assert_eq!(
         events,
         [HtmlEvent::Cursor(Some(
-            compushady_html::CursorIcon::Pointer
+            compushady::html::CursorIcon::Pointer
         ))],
         "over the link"
     );

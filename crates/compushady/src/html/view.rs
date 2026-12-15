@@ -2,12 +2,12 @@
 
 use std::ops::{Deref, DerefMut};
 
-use compushady::{CommandList, Device, Texture};
+use crate::{CommandList, Device, Texture};
 
-use crate::painter::gpu::Gpu;
-use crate::painter::masks::MaskCache;
-use crate::painter::{Warned, scene};
-use crate::{Page, PageDesc, Result};
+use crate::html::painter::gpu::Gpu;
+use crate::html::painter::masks::MaskCache;
+use crate::html::painter::{Warned, scene};
+use crate::html::{Page, PageDesc, Result};
 
 /// What an `HtmlView` is made with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,7 +171,7 @@ impl HtmlView {
             if just_reset {
                 let max = self.gpu.max_atlas_size();
                 if size >= max {
-                    return Err(compushady::Error::Value(
+                    return Err(crate::Error::Value(
                         "the page needs more glyph and path masks than the largest atlas holds"
                             .into(),
                     )
@@ -258,7 +258,7 @@ mod tests {
     use kurbo::Shape;
 
     use super::*;
-    use crate::painter::masks::{self, Key};
+    use crate::html::painter::masks::{self, Key};
 
     /// What a repaint does to the cache: adds one mask, and stages it.
     fn paint_one_mask(pending: &mut Pending) -> Key {

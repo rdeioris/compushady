@@ -1,12 +1,12 @@
 //! The GPU painter against the CPU reference renderer, document by document.
-#![cfg(feature = "reference")]
+#![cfg(feature = "html-reference")]
 
-mod gpu_common;
+mod html_common;
 
 use std::time::Duration;
 
-use compushady_html::{DrawDesc, HtmlDesc, HtmlView};
-use gpu_common::{clean, devices, read, target};
+use compushady::html::{DrawDesc, HtmlDesc, HtmlView};
+use html_common::{clean, devices, read, target};
 
 const BASE: &str = "<style>html,body{margin:0;background:#101820}div{position:absolute}</style>";
 const SIZE: (u32, u32) = (256, 192);

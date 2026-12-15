@@ -97,7 +97,7 @@ impl Warned {
         if self.0 & bit == 0 {
             self.0 |= bit;
             log::warn!(
-                "compushady-html: {kind:?} is not drawn by this version (drawn without the effect)"
+                "compushady::html: {kind:?} is not drawn by this version (drawn without the effect)"
             );
         }
     }

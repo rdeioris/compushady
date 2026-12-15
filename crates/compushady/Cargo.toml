@@ -43,6 +43,11 @@ utils-video = []
 utils-gamepad = ["dep:gilrs"]
 # Windows, macOS and Linux (no libudev needed).
 utils-hid = ["dep:hidapi"]
+# compushady::html: HTML and CSS pages (Blitz) drawn into textures. Needs Rust 1.96 (Blitz); not on wasm32.
+# The painter's WGSL goes through naga on every backend, DXC on D3D12 and SPIRV-Cross on Metal.
+html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-traits", "dep:blitz-paint", "dep:anyrender", "dep:peniko", "dep:kurbo", "dep:skrifa", "dep:bytemuck", "dep:parley", "dep:keyboard-types", "dep:cursor-icon", "dep:url", "dep:bytes", "dep:data-url", "naga", "dxc", "spirv-cross"]
+# The CPU renderer (vello_cpu) that the html tests compare the GPU painter against. Not for run time.
+html-reference = ["html", "dep:anyrender_vello_cpu"]
 
 [dependencies]
 thiserror.workspace = true
@@ -68,6 +73,23 @@ flate2 = { workspace = true, optional = true }
 weezl = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 gilrs = { workspace = true, optional = true }
+# compushady::html (Blitz pins exact betas: they move together).
+blitz-dom = { version = "=0.3.0-beta.7", optional = true }
+blitz-html = { version = "=0.3.0-beta.7", optional = true }
+blitz-traits = { version = "=0.3.0-beta.7", optional = true }
+blitz-paint = { version = "=0.3.0-beta.7", optional = true }
+anyrender = { version = "0.16.0", optional = true }
+anyrender_vello_cpu = { version = "0.20.0", optional = true }
+peniko = { version = "0.6", optional = true }
+kurbo = { version = "0.13", optional = true }
+skrifa = { version = "0.50", optional = true }
+bytemuck = { version = "1", optional = true }
+parley = { version = "0.14", optional = true }
+keyboard-types = { version = "0.8", optional = true }
+cursor-icon = { version = "1", optional = true }
+url = { version = "2", optional = true }
+bytes = { version = "1", optional = true }
+data-url = { version = "0.3", optional = true }
 
 # The clipboard of utils-window (text only; Wayland through data-control, else Xwayland).
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd"))'.dependencies]
@@ -149,6 +171,30 @@ required-features = ["utils-image"]
 [[test]]
 name = "utils_video"
 required-features = ["utils-video"]
+
+[[test]]
+name = "html_dom"
+required-features = ["html"]
+
+[[test]]
+name = "html_events"
+required-features = ["html"]
+
+[[test]]
+name = "html_resources"
+required-features = ["html"]
+
+[[test]]
+name = "html_reference"
+required-features = ["html-reference"]
+
+[[test]]
+name = "html_view"
+required-features = ["html"]
+
+[[test]]
+name = "html_fidelity"
+required-features = ["html-reference"]
 
 [[example]]
 name = "utils_windows"

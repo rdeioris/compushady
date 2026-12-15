@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use compushady::shaders;
-use compushady::{
+use crate::shaders;
+use crate::{
     BlendComponent, BlendFactor, BlendOp, BlendState, Buffer, BufferDesc, ColorTarget, ColorWrites,
     CommandList, CopyRegion, CullMode, Device, Format, HeapType, Load, Rasterizer, RasterizerDesc,
     RenderPassDesc, Shader, Texture, TextureDesc,
@@ -212,7 +212,7 @@ fn buffers(
     device: &Device,
     floats: usize,
     count: usize,
-) -> compushady::Result<(Buffer, Vec<Buffer>)> {
+) -> crate::Result<(Buffer, Vec<Buffer>)> {
     let size = (floats * count * 4) as u64;
     let gpu = device.create_buffer(BufferDesc {
         size,
@@ -245,7 +245,7 @@ fn mask_pipeline(
     shaders: &[Shader; 4],
     format: Format,
     segments: &Buffer,
-) -> compushady::Result<Rasterizer> {
+) -> crate::Result<Rasterizer> {
     let add = BlendComponent {
         src: BlendFactor::One,
         dst: BlendFactor::One,
@@ -290,11 +290,11 @@ impl Gpu {
         device: &Device,
         atlas_size: u32,
         white_scale: f32,
-    ) -> compushady::Result<Self> {
+    ) -> crate::Result<Self> {
         let capabilities = device.capabilities();
         if !capabilities.rasterizer || !capabilities.push_constants {
-            return Err(compushady::Error::Unsupported(
-                "compushady-html needs a rasterizer with push constants".into(),
+            return Err(crate::Error::Unsupported(
+                "compushady::html needs a rasterizer with push constants".into(),
             ));
         }
         let blendable = |format| {
@@ -306,7 +306,7 @@ impl Gpu {
         } else if blendable(Format::R32_FLOAT) {
             Format::R32_FLOAT
         } else {
-            return Err(compushady::Error::Unsupported(
+            return Err(crate::Error::Unsupported(
                 "no float render target that blends, for the mask atlas".into(),
             ));
         };
@@ -351,7 +351,7 @@ impl Gpu {
     }
 
     /// A new, empty atlas of another size.
-    pub(crate) fn resize_atlas(&mut self, size: u32) -> compushady::Result<()> {
+    pub(crate) fn resize_atlas(&mut self, size: u32) -> crate::Result<()> {
         self.atlas = self
             .device
             .create_texture(TextureDesc::d2(size, size, self.mask_format))?;
@@ -361,7 +361,7 @@ impl Gpu {
     }
 
     /// Stages the instances and the new segments of a repaint.
-    pub(crate) fn upload(&mut self, instances: &[f32], segments: &[f32]) -> compushady::Result<()> {
+    pub(crate) fn upload(&mut self, instances: &[f32], segments: &[f32]) -> crate::Result<()> {
         self.ring = (self.ring + 1) % RING;
         let needed = instances.len() / INSTANCE_FLOATS;
         if needed > self.instance_capacity {
@@ -392,7 +392,7 @@ impl Gpu {
     }
 
     /// Makes the page pipeline for targets of `format`, once.
-    fn ensure_page_pipeline(&mut self, format: Format) -> compushady::Result<()> {
+    fn ensure_page_pipeline(&mut self, format: Format) -> crate::Result<()> {
         if !self.page_pipelines.contains_key(&format) {
             let over = BlendComponent {
                 src: BlendFactor::One,
@@ -433,15 +433,15 @@ impl Gpu {
         instance_count: u32,
         staged: Option<(usize, usize)>,
         clear_atlas: bool,
-    ) -> compushady::Result<()> {
+    ) -> crate::Result<()> {
         let info = target.info();
         let format = info
             .texture
             .as_ref()
             .map(|t| t.format)
-            .ok_or_else(|| compushady::Error::Value("the target is not a texture".into()))?;
+            .ok_or_else(|| crate::Error::Value("the target is not a texture".into()))?;
         let linear = wants_linear(format).ok_or_else(|| {
-            compushady::Error::Value(format!("compushady-html does not draw to {format:?}"))
+            crate::Error::Value(format!("compushady::html does not draw to {format:?}"))
         })?;
         let (width, height) = (info.width() as f32, info.height() as f32);
         self.ensure_page_pipeline(format)?;
@@ -533,7 +533,7 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use compushady::ShaderBinaryType;
+    use crate::ShaderBinaryType;
 
     /// Both shaders compile, with no device, for SPIR-V (Vulkan), MSL on Apple platforms (Metal,
     /// through SPIRV-Cross) and DXIL (D3D12, through naga's HLSL and DXC) when a DXC library is

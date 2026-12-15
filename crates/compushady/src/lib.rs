@@ -54,6 +54,8 @@ mod stamps;
 pub mod shaders;
 #[cfg(all(any(feature = "utils-window", feature = "utils-image", feature = "utils-video", feature = "utils-gamepad", feature = "utils-hid"), not(target_arch = "wasm32")))]
 pub mod utils;
+#[cfg(all(feature = "html", not(target_arch = "wasm32")))]
+pub mod html;
 mod timestamps;
 mod tracker;
 mod types;

@@ -1,10 +1,10 @@
-mod gpu_common;
+mod html_common;
 
 use std::time::Duration;
 
 use compushady::{ColorTarget, Load, RenderPassDesc};
-use compushady_html::{DrawDesc, HtmlDesc, HtmlView};
-use gpu_common::{clean, devices, near, pixel, read, target};
+use compushady::html::{DrawDesc, HtmlDesc, HtmlView};
+use html_common::{clean, devices, near, pixel, read, target};
 
 const BASE: &str = "<style>html,body{margin:0}div{position:absolute}</style>";
 

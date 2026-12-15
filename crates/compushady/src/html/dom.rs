@@ -1,6 +1,6 @@
 use blitz_dom::{LocalName, Namespace, NodeData, NodeId, QualName};
 
-use crate::{Error, Page, Result};
+use crate::html::{Error, Page, Result};
 
 /// A node of the page's current document. Stale once `Page::load_html` replaces the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

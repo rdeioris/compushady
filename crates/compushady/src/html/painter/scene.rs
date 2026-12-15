@@ -13,7 +13,7 @@ use peniko::{BlendMode, Color, Fill, FontData, StyleRef};
 
 use super::masks::{self, Entry, Key, MaskCache};
 use super::{Instance, KIND_FILL, KIND_MASK, KIND_STROKE, Unsupported, Warned};
-use crate::Page;
+use crate::html::Page;
 
 /// Masks wider or taller than this are not made (they would not fit any atlas).
 const MAX_MASK: i32 = 4096;
@@ -596,8 +596,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::PageDesc;
-    use crate::painter::INSTANCE_FLOATS;
+    use crate::html::PageDesc;
+    use crate::html::painter::INSTANCE_FLOATS;
 
     fn paint(html: &str) -> (Vec<Instance>, MaskCache) {
         let mut page = Page::new(PageDesc {
@@ -1052,10 +1052,10 @@ mod tests {
         assert_eq!(page_rect(&red), [20.0, 40.0, 220.0, 140.0]);
     }
 
-    #[cfg(feature = "reference")]
+    #[cfg(feature = "html-reference")]
     mod against_the_reference {
         use super::*;
-        use crate::painter::masks::{accumulate_segments, coverage};
+        use crate::html::painter::masks::{accumulate_segments, coverage};
 
         const W: usize = 256;
         const H: usize = 96;

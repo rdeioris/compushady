@@ -617,15 +617,27 @@ dependencies = [
 name = "compushady"
 version = "1.0.0-alpha.3"
 dependencies = [
+ "anyrender",
+ "anyrender_vello_cpu",
  "arboard",
  "ash",
  "ash-window",
+ "blitz-dom",
+ "blitz-html",
+ "blitz-paint",
+ "blitz-traits",
  "block2 0.6.2",
+ "bytemuck",
+ "bytes",
+ "cursor-icon",
+ "data-url",
  "drm",
  "flate2",
  "gilrs",
  "hidapi",
  "jpeg-encoder",
+ "keyboard-types",
+ "kurbo",
  "libc",
  "libloading 0.9.1",
  "log",
@@ -640,13 +652,17 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-video-toolbox",
+ "parley",
+ "peniko",
  "png 0.17.16",
  "pollster",
  "raw-window-handle",
  "ruzstd",
  "sha2",
+ "skrifa",
  "spirv-cross2",
  "thiserror 2.0.21",
+ "url",
  "weezl",
  "wgpu",
  "windows",
@@ -677,31 +693,6 @@ name = "compushady-capi"
 version = "1.0.0-alpha.3"
 dependencies = [
  "compushady",
-]
-
-[[package]]
-name = "compushady-html"
-version = "1.0.0-alpha.3"
-dependencies = [
- "anyrender",
- "anyrender_vello_cpu",
- "blitz-dom",
- "blitz-html",
- "blitz-paint",
- "blitz-traits",
- "bytemuck",
- "bytes",
- "compushady",
- "cursor-icon",
- "data-url",
- "keyboard-types",
- "kurbo",
- "log",
- "parley",
- "peniko",
- "skrifa",
- "thiserror 2.0.21",
- "url",
 ]
 
 [[package]]

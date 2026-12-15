@@ -15,7 +15,7 @@ use blitz_traits::shell::ShellProvider;
 use cursor_icon::CursorIcon;
 use keyboard_types::{Code, Key, Location, Modifiers};
 
-use crate::{NodeHandle, Page};
+use crate::html::{NodeHandle, Page};
 
 /// Something the page did in response to input.
 #[derive(Clone, Debug, PartialEq)]

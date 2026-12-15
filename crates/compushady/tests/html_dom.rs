@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use compushady_html::{Error, Page, PageDesc};
+use compushady::html::{Error, Page, PageDesc};
 
 const HTML: &str = "<html><body style='margin:0'>\
 <div id='a' class='x'>one</div>\
