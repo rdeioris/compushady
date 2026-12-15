@@ -44,6 +44,8 @@ pub struct Page {
     pub(crate) queue: Arc<EventQueue>,
     /// The pointer buttons held down.
     pub(crate) buttons: MouseEventButtons,
+    /// How many times `update` reported a change.
+    pub(crate) revision: u64,
 }
 
 /// `scale`, or 1.0 when it is not finite and greater than zero (Blitz panics on those).
@@ -104,6 +106,7 @@ impl Page {
             fonts: Vec::new(),
             queue,
             buttons: MouseEventButtons::None,
+            revision: 0,
         }
     }
 
@@ -162,7 +165,22 @@ impl Page {
         }
         let changed = changed || self.dirty || was_animating || self.doc.is_animating();
         self.dirty = false;
+        if changed {
+            self.revision += 1;
+        }
         changed
+    }
+
+    /// How many times `update` reported a change. A painter repaints when this moves.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[allow(dead_code)] // used from Task 5 (and by `render_reference`)
+    /// Paints the page as of the last `update` into `scene`, in view pixels.
+    pub(crate) fn paint(&mut self, scene: &mut impl anyrender::PaintScene) {
+        let (width, height, scale) = (self.desc.width, self.desc.height, self.desc.scale as f64);
+        blitz_paint::paint_scene(scene, &mut *self.doc, scale, width, height, 0, 0);
     }
 
     /// Apply the resources that finished loading (stylesheets, images, fonts), resolve style

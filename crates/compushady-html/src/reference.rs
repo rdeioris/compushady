@@ -9,14 +9,10 @@ impl Page {
     /// The page as of the last `update`: `width * height * 4` bytes of RGBA8 with
     /// premultiplied alpha, rows top to bottom.
     pub fn render_reference(&mut self) -> Vec<u8> {
-        let (width, height, scale) = (self.desc.width, self.desc.height, self.desc.scale as f64);
+        let (width, height) = (self.desc.width, self.desc.height);
         let mut buffer = vec![0u8; width as usize * height as usize * 4];
         let mut renderer = VelloCpuImageRenderer::new(width, height);
-        let doc = &mut *self.doc;
-        renderer.render(
-            |scene| blitz_paint::paint_scene(scene, doc, scale, width, height, 0, 0),
-            &mut buffer,
-        );
+        renderer.render(|scene| self.paint(scene), &mut buffer);
         buffer
     }
 }

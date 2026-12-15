@@ -13,15 +13,20 @@ publish = false
 
 [features]
 # The CPU renderer (vello_cpu) that tests compare the GPU painter against. Not for run time.
-reference = ["dep:blitz-paint", "dep:anyrender", "dep:anyrender_vello_cpu"]
+reference = ["dep:anyrender_vello_cpu"]
 
 [dependencies]
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "naga", "dxc", "dxc-download"] }
 blitz-dom = "=0.3.0-beta.7"
 blitz-html = "=0.3.0-beta.7"
 blitz-traits = "=0.3.0-beta.7"
-blitz-paint = { version = "=0.3.0-beta.7", optional = true }
-anyrender = { version = "0.16.0", optional = true }
+blitz-paint = "=0.3.0-beta.7"
+anyrender = "0.16.0"
 anyrender_vello_cpu = { version = "0.20.0", optional = true }
+peniko = "0.6"
+kurbo = "0.13"
+skrifa = "0.50"
+bytemuck = "1"
 parley = "0.14"
 keyboard-types = "0.8"
 cursor-icon = "1"
@@ -29,3 +34,4 @@ url = "2"
 bytes = "1"
 data-url = "0.3"
 thiserror.workspace = true
+log.workspace = true

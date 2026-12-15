@@ -340,3 +340,22 @@ fn the_frame_a_transition_ends_on_is_a_change() {
         "nothing changed since"
     );
 }
+
+#[test]
+fn revision_counts_the_updates_that_changed_something() {
+    let mut page = Page::new(PageDesc {
+        width: 200,
+        height: 100,
+        scale: 1.0,
+    });
+    assert_eq!(page.revision(), 0);
+    page.load_html("<p id=a>one</p>");
+    assert!(page.update(Duration::ZERO));
+    assert_eq!(page.revision(), 1);
+    assert!(!page.update(Duration::from_millis(16)));
+    assert_eq!(page.revision(), 1);
+    let a = page.query("#a").unwrap().unwrap();
+    page.set_text(a, "two").unwrap();
+    assert!(page.update(Duration::from_millis(32)));
+    assert_eq!(page.revision(), 2);
+}

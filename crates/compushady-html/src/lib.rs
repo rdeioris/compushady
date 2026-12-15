@@ -6,6 +6,7 @@
 mod dom;
 mod events;
 mod page;
+mod painter;
 #[cfg(feature = "reference")]
 mod reference;
 mod resources;
@@ -28,6 +29,9 @@ pub enum Error {
     NotElement,
     #[error("resource: {0}")]
     Resource(String),
+    /// A compushady error (device, pipeline, target format).
+    #[error(transparent)]
+    Gpu(#[from] compushady::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
