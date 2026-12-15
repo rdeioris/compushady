@@ -2,9 +2,9 @@ mod html_common;
 
 use std::time::Duration;
 
-use compushady::{ColorTarget, Load, RenderPassDesc};
+use compushady::{ColorTarget, Format, Load, RenderPassDesc};
 use compushady::html::{DrawDesc, HtmlDesc, HtmlView};
-use html_common::{clean, devices, near, pixel, read, target};
+use html_common::{clean, devices, half, near, pixel, read, read_bytes, target, target_format};
 
 const BASE: &str = "<style>html,body{margin:0}div{position:absolute}</style>";
 
@@ -251,6 +251,175 @@ fn many_glyphs_grow_the_atlas() {
             lit > 3000,
             "{backend:?}: all the text is there after the atlas grew ({lit})"
         );
+        clean(&device);
+    }
+}
+
+/// The linear-output tests draw this: a 16 x 16 box of `rgba(255,128,0,0.5)` on the left half
+/// of a 32 x 16 page, over a target cleared to `CLEAR`.
+const TRANSLUCENT: &str = "<style>html,body{margin:0}div{position:absolute}</style>\
+    <div style='left:0;top:0;width:16px;height:16px;background:rgba(255,128,0,0.5)'></div>";
+/// Linear values for sRGB and float targets, raw values for UNORM ones.
+const CLEAR: [f32; 4] = [0.0, 0.0, 0.25, 1.0];
+
+/// sRGB encoded to linear, as IEC 61966-2-1 defines it.
+fn to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear to sRGB encoded.
+fn to_srgb(l: f64) -> f64 {
+    if l <= 0.0031308 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// What a linear target holds inside the box, from first principles: the CSS colour made
+/// linear, times the white scale, composited source over with alpha 0.5 on `CLEAR`, in
+/// linear space.
+fn first_principles(white: f64) -> [f64; 4] {
+    let (a, clear) = (0.5, CLEAR.map(|c| c as f64));
+    let colour = [to_linear(1.0), to_linear(128.0 / 255.0), to_linear(0.0)].map(|c| c * white);
+    [
+        a * colour[0] + (1.0 - a) * clear[0],
+        a * colour[1] + (1.0 - a) * clear[1],
+        a * colour[2] + (1.0 - a) * clear[2],
+        a + (1.0 - a) * clear[3],
+    ]
+}
+
+/// The same by the page shader's own steps: the instance colour is premultiplied sRGB; the
+/// shader divides by alpha, makes it linear, multiplies by the white scale and alpha again;
+/// the blend state is `One, OneMinusSrcAlpha` on colour and alpha.
+fn shader_formula(white: f64) -> [f64; 4] {
+    let a = 0.5;
+    let premultiplied = [a * 1.0, a * 128.0 / 255.0, 0.0, a];
+    let mut out = [0.0; 4];
+    for c in 0..3 {
+        let source = to_linear(premultiplied[c] / a) * white * a;
+        out[c] = source + CLEAR[c] as f64 * (1.0 - a);
+    }
+    out[3] = a + CLEAR[3] as f64 * (1.0 - a);
+    out
+}
+
+fn linear_view(device: &compushady::Device) -> HtmlView {
+    view(device, 32, 16, TRANSLUCENT)
+}
+
+fn linear_draw(white_scale: f32) -> DrawDesc {
+    DrawDesc {
+        clear: Some(CLEAR),
+        white_scale,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_linear_expectations_agree() {
+    // By hand: 128/255 is 0.21586 linear; the clear's blue is 0.25.
+    let by_hand = [[0.5, 0.10793, 0.125, 1.0], [1.0, 0.21586, 0.125, 1.0]];
+    for (white, hand) in [(1.0, by_hand[0]), (2.0, by_hand[1])] {
+        let (a, b) = (first_principles(white), shader_formula(white));
+        for c in 0..4 {
+            assert!((a[c] - b[c]).abs() < 1e-9, "white {white}: {a:?} {b:?}");
+            assert!((a[c] - hand[c]).abs() < 1e-4, "white {white}: {a:?} {hand:?}");
+        }
+    }
+    // Encoded for an 8-bit sRGB target: 187.5, 92.4, 99.1 and 255 (white 1); 255, 128.0,
+    // 99.1 and 255 (white 2); the clear alone is 137.0 blue.
+    assert_eq!((to_srgb(0.5) * 255.0).round(), 188.0);
+    assert_eq!((to_srgb(first_principles(2.0)[1]) * 255.0).round(), 128.0);
+    assert_eq!((to_srgb(0.25) * 255.0).round(), 137.0);
+}
+
+#[test]
+fn srgb_targets_blend_in_linear_space() {
+    for device in devices() {
+        let backend = device.backend();
+        let mut view = linear_view(&device);
+        let Some(texture) = target_format(&device, 32, 16, Format::R8G8B8A8_UNORM_SRGB) else {
+            continue;
+        };
+        for white in [1.0, 2.0] {
+            view.render_to(&texture, linear_draw(white)).unwrap();
+            let data = read(&device, &texture);
+            let expected = first_principles(white as f64)
+                .map(|v| (to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8);
+            let inside = pixel(&data, 32, 8, 8);
+            println!(
+                "{backend:?} R8G8B8A8_UNORM_SRGB white {white}: {inside:?}, expected {expected:?}"
+            );
+            assert!(
+                near(inside, expected, 2),
+                "{backend:?} white {white}: {inside:?} expected {expected:?}"
+            );
+            assert!(
+                near(pixel(&data, 32, 24, 8), [0, 0, 137, 255], 1),
+                "{backend:?} white {white}: the clear outside the box: {:?}",
+                pixel(&data, 32, 24, 8)
+            );
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn float_targets_take_linear_values_times_the_white_scale() {
+    for device in devices() {
+        let backend = device.backend();
+        let mut view = linear_view(&device);
+        let Some(texture) = target_format(&device, 32, 16, Format::R16G16B16A16_FLOAT) else {
+            continue;
+        };
+        let at = |data: &[u8], x: usize, y: usize| {
+            let i = (y * 32 + x) * 8;
+            [0, 1, 2, 3].map(|c| half([data[i + 2 * c], data[i + 2 * c + 1]]))
+        };
+        for white in [1.0, 2.0] {
+            view.render_to(&texture, linear_draw(white)).unwrap();
+            let data = read_bytes(&device, &texture, 8);
+            let expected = first_principles(white as f64).map(|v| v as f32);
+            let inside = at(&data, 8, 8);
+            println!(
+                "{backend:?} R16G16B16A16_FLOAT white {white}: {inside:?}, expected {expected:?}"
+            );
+            // Half floats keep 11 significant bits: 0.05% of the value, plus the blend's rounding.
+            assert!(
+                inside
+                    .iter()
+                    .zip(expected)
+                    .all(|(v, e)| (v - e).abs() <= 0.002 + e.abs() * 0.002),
+                "{backend:?} white {white}: {inside:?} expected {expected:?}"
+            );
+            assert_eq!(at(&data, 24, 8), CLEAR, "{backend:?} white {white}: outside");
+        }
+        clean(&device);
+    }
+}
+
+#[test]
+fn bgra_targets_get_their_channel_order() {
+    for device in devices() {
+        let backend = device.backend();
+        let mut view = linear_view(&device);
+        let Some(texture) = target_format(&device, 32, 16, Format::B8G8R8A8_UNORM) else {
+            continue;
+        };
+        // A UNORM target blends the encoded values: red 0.5, green 0.251, blue 0.25 x 0.5,
+        // alpha 1; in memory blue, green, red, alpha. The white scale is ignored.
+        view.render_to(&texture, linear_draw(2.0)).unwrap();
+        let data = read(&device, &texture);
+        let inside = pixel(&data, 32, 8, 8);
+        println!("{backend:?} B8G8R8A8_UNORM: {inside:?}");
+        assert!(near(inside, [32, 64, 128, 255], 1), "{backend:?}: {inside:?}");
+        assert_eq!(pixel(&data, 32, 24, 8), [64, 0, 0, 255], "{backend:?}: outside");
         clean(&device);
     }
 }

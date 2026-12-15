@@ -1116,6 +1116,51 @@ mod tests {
         assert!(kinds.contains(&Unsupported::Layer) && kinds.contains(&Unsupported::Gradient));
     }
 
+    /// The document of `repaints_into_caller_lists_and_growth` (tests/html_fidelity.rs), with
+    /// its `boxes` mirrored here: 200 boxes and four glyphs, then 150 boxes more.
+    #[test]
+    fn the_growth_document_crosses_256_instances() {
+        let boxes = |first: usize, count: usize| -> String {
+            (first..first + count)
+                .map(|i| {
+                    let (x, y) = (4 + (i % 25) * 10, 4 + (i / 25) * 10);
+                    let (r, g, b) = ((i * 37) % 256, (i * 91) % 256, (i * 53 + 64) % 256);
+                    format!(
+                        "<div style='left:{x}px;top:{y}px;width:8px;height:8px;background:rgb({r},{g},{b})'></div>"
+                    )
+                })
+                .collect()
+        };
+        let mut page = Page::new(PageDesc {
+            width: 256,
+            height: 192,
+            scale: 1.0,
+        });
+        page.load_html(&format!(
+            "<style>html,body{{margin:0;background:#101820}}div{{position:absolute}}</style>\
+             <div style='left:0;top:0;width:256px;height:150px'>{}</div>\
+             <div id=more style='left:0;top:0;width:256px;height:150px'></div>\
+             <div id=v style='left:8px;top:150px;color:#fff;font-size:24px'>0000</div>",
+            boxes(0, 200)
+        ));
+        page.update(Duration::ZERO);
+        fn count(page: &mut Page) -> u32 {
+            let mut masks = MaskCache::new(1024);
+            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            masks.begin_frame();
+            let count = build(page, &mut masks, &mut warned, &mut out);
+            assert!(warned.kinds().is_empty(), "{:?}", warned.kinds());
+            count
+        }
+        let before = count(&mut page);
+        let more = page.query("#more").unwrap().unwrap();
+        page.set_inner_html(more, &boxes(200, 150)).unwrap();
+        assert!(page.update(Duration::from_millis(16)));
+        let after = count(&mut page);
+        println!("growth document: {before} instances, then {after}");
+        assert!(before < 256 && after > 256, "{before} {after}");
+    }
+
     #[cfg(feature = "html-reference")]
     mod against_the_reference {
         use super::*;

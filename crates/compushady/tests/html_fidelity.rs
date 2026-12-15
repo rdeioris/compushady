@@ -224,3 +224,99 @@ fn scale_two() {
         24,
     );
 }
+
+/// `count` opaque 8 x 8 boxes from `first` on, 25 to a row, each its own colour: one fill
+/// instance each. Mirrored by the headless `the_growth_document_crosses_256_instances`.
+fn boxes(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|i| {
+            let (x, y) = (4 + (i % 25) * 10, 4 + (i / 25) * 10);
+            let (r, g, b) = ((i * 37) % 256, (i * 91) % 256, (i * 53 + 64) % 256);
+            format!(
+                "<div style='left:{x}px;top:{y}px;width:8px;height:8px;background:rgb({r},{g},{b})'></div>"
+            )
+        })
+        .collect()
+}
+
+/// Four frames drawn into the caller's own command lists, each submitted and waited for and
+/// compared with the reference. The first has 200 boxes and four glyphs, under the 256
+/// instances the view starts with; the third adds 150 boxes, so the instance buffer grows
+/// while the staging ring is in use; every frame changes the text, so every draw repaints
+/// and the ring wraps. Before the last `update`, a draw of the changed but not laid out page
+/// draws the previous frame again.
+#[test]
+fn repaints_into_caller_lists_and_growth() {
+    for device in devices() {
+        let backend = device.backend();
+        let mut view = HtmlView::new(
+            &device,
+            HtmlDesc {
+                width: SIZE.0,
+                height: SIZE.1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        view.load_html(&format!(
+            "{BASE}<div style='left:0;top:0;width:256px;height:150px'>{}</div>\
+             <div id=more style='left:0;top:0;width:256px;height:150px'></div>\
+             <div id=v style='left:8px;top:150px;color:#fff;font-size:24px'>0000</div>",
+            boxes(0, 200)
+        ));
+        let texture = target(&device, SIZE.0, SIZE.1);
+        let value = view.query("#v").unwrap().unwrap();
+        let more = view.query("#more").unwrap().unwrap();
+        let draw = |view: &mut HtmlView| {
+            let mut list = device.create_command_list().unwrap();
+            view.draw(
+                &mut list,
+                &texture,
+                DrawDesc {
+                    clear: Some([0.0; 4]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            read(&device, &texture)
+        };
+        let mut previous = Vec::new();
+        for (frame, text) in ["0000", "1234", "5678", "9012"].into_iter().enumerate() {
+            if frame > 0 {
+                view.set_text(value, text).unwrap();
+            }
+            if frame == 2 {
+                view.set_inner_html(more, &boxes(200, 150)).unwrap();
+            }
+            if frame == 3 {
+                let stale = draw(&mut view);
+                let d = difference(&stale, &previous, SIZE.0);
+                assert_eq!(
+                    (d.max, d.far),
+                    (0, 0),
+                    "{backend:?}: a page not laid out is not painted again"
+                );
+            }
+            assert!(view.update(Duration::from_millis(16 * frame as u64)));
+            let gpu = draw(&mut view);
+            let reference = view.render_reference();
+            let d = difference(&gpu, &reference, SIZE.0);
+            println!(
+                "fidelity: {backend:?} frame {frame} ({text}): max {} mean {:.3} far {} worst at {:?}",
+                d.max, d.mean, d.far, d.worst
+            );
+            // Opaque boxes on whole pixels and text, as the `text` document: rounding only.
+            assert!(
+                d.max <= 8 && d.mean <= 0.1 && d.far == 0,
+                "{backend:?} frame {frame}: max {}, mean {:.3}, far {}, worst at {:?}",
+                d.max,
+                d.mean,
+                d.far,
+                d.worst
+            );
+            previous = gpu;
+        }
+        clean(&device);
+    }
+}

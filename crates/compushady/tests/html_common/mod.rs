@@ -75,8 +75,33 @@ pub fn target(device: &Device, width: u32, height: u32) -> Texture {
         .unwrap()
 }
 
+/// A render target of another format, or `None` (and a line printed) when the device cannot
+/// render to it with blending.
+pub fn target_format(device: &Device, width: u32, height: u32, format: Format) -> Option<Texture> {
+    let caps = device.format_caps(format);
+    if !(caps.render && caps.blend) {
+        eprintln!(
+            "{:?}: {format:?} skipped (render {}, blend {})",
+            device.backend(),
+            caps.render,
+            caps.blend
+        );
+        return None;
+    }
+    Some(
+        device
+            .create_texture(TextureDesc::d2(width, height, format))
+            .unwrap(),
+    )
+}
+
 /// The texture as tight RGBA8 rows, top to bottom.
 pub fn read(device: &Device, texture: &Texture) -> Vec<u8> {
+    read_bytes(device, texture, 4)
+}
+
+/// The texture as tight rows of `bytes_per_pixel`, top to bottom.
+pub fn read_bytes(device: &Device, texture: &Texture, bytes_per_pixel: u32) -> Vec<u8> {
     let readback = device
         .create_buffer(BufferDesc {
             size: texture.size(),
@@ -90,9 +115,23 @@ pub fn read(device: &Device, texture: &Texture) -> Vec<u8> {
             texture.row_pitch(),
             texture.info().width(),
             texture.info().height(),
-            4,
+            bytes_per_pixel,
         )
         .unwrap()
+}
+
+/// An IEEE half float, little endian, as f32.
+pub fn half(bytes: [u8; 2]) -> f32 {
+    let bits = u16::from_le_bytes(bytes) as u32;
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = (bits & 0x3ff) as f32;
+    sign * match exponent {
+        0 => mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + mantissa / 1024.0) * 2f32.powi(e as i32 - 15),
+    }
 }
 
 pub fn pixel(data: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
