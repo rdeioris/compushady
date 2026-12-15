@@ -939,8 +939,9 @@ mod tests {
 
     #[test]
     fn text_becomes_mask_instances_and_is_cached() {
-        let html =
-            format!("{BASE}<div style='left:10px;top:10px;color:#fff;font-size:20px'>Hi Hi</div>");
+        let html = format!(
+            "{BASE}<div id=t style='left:10px;top:10px;color:#fff;font-size:20px'>Hi Hi</div>"
+        );
         let mut page = Page::new(PageDesc {
             width: 400,
             height: 300,
@@ -973,12 +974,22 @@ mod tests {
                 .all(|g| g.rect.iter().all(|v| v.fract() == 0.0)),
             "masks sit on whole pixels"
         );
-        // The text sits in its box: left 10px, top 10px, 20px font, a line of about 23px, and
-        // "Hi Hi" about 46px wide. (A mask is one pixel larger on every side.)
+        // The text sits in its box, as layout made it with this machine's fonts (the box shrinks
+        // to the text). A mask is one pixel larger on every side than the outline's whole
+        // pixels, and the pen is snapped by less than a pixel: two pixels of slack.
+        let [x, y, w, h] = page
+            .bounds(page.query("#t").unwrap().unwrap())
+            .unwrap()
+            .unwrap();
+        let text_box = [x - 2.0, y - 2.0, (x + w).ceil() + 2.0, (y + h).ceil() + 2.0];
+        assert!(w > 20.0 && h > 15.0, "the box holds the text: {w} x {h}");
         for g in &glyphs {
             assert!(
-                g.rect[0] >= 8.0 && g.rect[2] <= 60.0 && g.rect[1] >= 10.0 && g.rect[3] <= 33.0,
-                "glyph outside the text box: {:?}",
+                g.rect[0] >= text_box[0]
+                    && g.rect[1] >= text_box[1]
+                    && g.rect[2] <= text_box[2]
+                    && g.rect[3] <= text_box[3],
+                "glyph {:?} outside the text box {text_box:?}",
                 g.rect
             );
         }
@@ -991,13 +1002,17 @@ mod tests {
                 pair
             );
         }
-        // The two "H" and the two "i": same size; with the same mask in the atlas they sit a
-        // whole number of pixels apart (the pen advance was a whole number of pixels).
+        // The two "H" and the two "i": with the same mask in the atlas they have the same size
+        // and sit a whole number of pixels apart (the pen advance was a whole number of
+        // pixels). At different sub-pixel positions the ink may reach one more pixel column.
         for (a, b) in [(&glyphs[0], &glyphs[2]), (&glyphs[1], &glyphs[3])] {
-            assert_eq!(a.rect[2] - a.rect[0], b.rect[2] - b.rect[0]);
+            let (wa, wb) = (a.rect[2] - a.rect[0], b.rect[2] - b.rect[0]);
             assert_eq!(a.rect[3] - a.rect[1], b.rect[3] - b.rect[1]);
             if a.mask == b.mask {
+                assert_eq!(wa, wb);
                 assert_eq!(b.rect[1], a.rect[1]);
+            } else {
+                assert!((wa - wb).abs() <= 1.0, "{a:?} {b:?}");
             }
         }
         assert!(
@@ -1163,8 +1178,14 @@ mod tests {
             assert!(far <= FAR_BOUND, "far {far}");
         }
 
-        const MEAN_BOUND: f64 = 0.4;
-        const WORST_BOUND: u8 = 76;
-        const FAR_BOUND: usize = 5;
+        // The fonts are the machine's, so the numbers depend on them. While masks were
+        // flattened more finely than the reference flattens, the mean was 0.268 (Windows),
+        // 0.318 (macOS) and 0.405 (Linux, Noto), with a max up to 76. Flattened as the
+        // reference does, all three measure max 1, mean below 0.0002, nothing over 64: what is
+        // left is rounding. The bounds leave room for other fonts and hinting, not for curves
+        // flattened differently.
+        const MEAN_BOUND: f64 = 0.02;
+        const WORST_BOUND: u8 = 8;
+        const FAR_BOUND: usize = 0;
     }
 }
