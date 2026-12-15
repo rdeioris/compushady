@@ -108,7 +108,7 @@ impl Drop for VulkanTimeline {
     fn drop(&mut self) {
         // A pending submission may still wait for or signal it.
         if self.queued.load(Ordering::Relaxed) {
-            self.logical.wait_idle_all();
+            self.logical.wait_idle_all_for(self.semaphore);
         }
         unsafe { self.logical.device.destroy_semaphore(self.semaphore, None) };
     }
@@ -185,6 +185,7 @@ impl Logical {
         }
         inflight.value = next;
         inflight.sparse_wait = Some(next);
+        inflight.external.push((next, semaphore, value));
         Ok(())
     }
 

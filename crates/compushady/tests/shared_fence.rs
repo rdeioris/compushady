@@ -71,6 +71,34 @@ fn cpu_values() {
     }
 }
 
+/// An object dropped while a queue waits on the GPU for a value the CPU signals only later:
+/// its destructor must not wait for that queue's work behind the wait (Vulkan waited for the
+/// queue to go idle, a deadlock: the Python suite hung, or crashed in the validation layer,
+/// when a submit freed earlier work's buffers between `wait_shared` and the signal).
+#[test]
+fn drop_while_a_queue_waits_for_the_cpu() {
+    for device in sharing() {
+        let backend = device.backend();
+        let f = device.create_shared_fence(0).unwrap();
+        let buffer = device.create_buffer(BufferDesc { size: 256, ..Default::default() }).unwrap();
+        device.queue(QueueKind::Main).wait_shared(&f, 1).unwrap();
+        let (fence, rb) = queued_copy(&device, 0x5678);
+        let (dropped, done) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(buffer);
+            dropped.send(()).unwrap();
+        });
+        let returned = done.recv_timeout(Duration::from_secs(10)).is_ok();
+        f.signal(1).unwrap();
+        dropper.join().unwrap();
+        assert!(returned, "{backend:?}: a buffer's drop waited for the work behind a shared-fence wait");
+        finish(&fence, backend.name());
+        assert_eq!(rb.readback(4, 0).unwrap(), 0x5678u32.to_le_bytes(), "{backend:?}");
+        drop(f);
+        clean(&device);
+    }
+}
+
 /// Every exporter with every importer: the importer's queue waits on the GPU for the
 /// exporter's value, then signals one the exporter waits for.
 #[test]

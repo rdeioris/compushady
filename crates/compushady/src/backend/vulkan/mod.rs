@@ -318,6 +318,10 @@ struct Inflight {
     /// Command pools of dropped recorded lists: destroyed once their last submission's
     /// timeline value is reached (the graveyard holds buffers only).
     pools_dead: Vec<(u64, vk::CommandPool)>,
+    /// Shared-fence waits not known to be satisfied: (timeline value of the waiting batch, the
+    /// fence's semaphore, the value it waits for). Work from that batch on may wait for a CPU
+    /// signal that comes only after a destructor returns: `wait_idle_all` stops before it.
+    external: Vec<(u64, vk::Semaphore, u64)>,
 }
 
 /// The command pool of one command list, with its command buffer and the one of the barriers
@@ -2572,13 +2576,49 @@ impl Logical {
     /// 2026-12-02-async-queues §4.4: what destructors wait for, as an object last used on any
     /// queue may go with its fence). Never under the core's device state lock. The queues'
     /// mutexes are taken one at a time, in index order (spec §4.9).
+    ///
+    /// A queue waiting for a shared fence that has not reached its value is waited for only up
+    /// to the work submitted before that wait: what follows cannot start before the fence is
+    /// signaled, maybe by this thread once the destructor returns (vkQueueWaitIdle there was a
+    /// deadlock), and the objects that work uses are kept alive by its own fence.
     pub fn wait_idle_all(&self) {
         for q in &self.queues {
             let _queue = q.cmd.lock().unwrap();
-            let _q = self.queue_lock.hold();
-            unsafe {
-                let _ = self.device.queue_wait_idle(q.queue);
+            let before = {
+                let mut inflight = q.inflight.lock().unwrap();
+                inflight.external.retain(|&(_, fence, value)| unsafe { self.device.get_semaphore_counter_value(fence) }.is_ok_and(|v| v < value));
+                inflight.external.first().map(|&(batch, _, _)| batch - 1)
+            };
+            match (before, q.timeline) {
+                (Some(value), Some(timeline)) => {
+                    let semaphores = [timeline];
+                    let values = [value];
+                    let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+                    let _ = unsafe { self.device.wait_semaphores(&info, u64::MAX) };
+                }
+                _ => {
+                    let _q = self.queue_lock.hold();
+                    unsafe {
+                        let _ = self.device.queue_wait_idle(q.queue);
+                    }
+                }
             }
+        }
+    }
+
+    /// vkQueueWaitIdle on every queue, shared-fence waits or not, then `fence` is forgotten by
+    /// the queues: what a shared fence's destructor waits for before destroying the semaphore
+    /// pending batches may still wait for or signal.
+    pub(crate) fn wait_idle_all_for(&self, fence: vk::Semaphore) {
+        for q in &self.queues {
+            let _queue = q.cmd.lock().unwrap();
+            {
+                let _q = self.queue_lock.hold();
+                unsafe {
+                    let _ = self.device.queue_wait_idle(q.queue);
+                }
+            }
+            q.inflight.lock().unwrap().external.retain(|&(_, f, _)| f != fence);
         }
     }
 
