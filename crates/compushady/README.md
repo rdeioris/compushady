@@ -2310,6 +2310,8 @@ window part on Android) and in Python as `compushady.utils`. File and device err
 | `utils` | | the three above |
 | `utils-gamepad` | | `compushady::utils::gamepad`: gamepads (gilrs; libudev on Linux) |
 | `utils-hid` | | `compushady::utils::hid`: raw HID on Windows, macOS and Linux (hidapi) |
+| `html` | | `compushady::html`: HTML and CSS pages drawn into textures (Blitz; needs Rust 1.96; turns on `naga`, `dxc` and `spirv-cross`) |
+| `html-reference` | | `html` plus the CPU reference renderer its tests compare against (vello_cpu); not for run time |
 
 To keep only what you need, turn off the defaults:
 
