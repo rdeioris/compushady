@@ -103,6 +103,8 @@ struct Open {
     touched: bool,
     /// Its speculative end sample (buffer index, sample), once the list has seen a timestamp.
     end_sample: Option<(usize, u32)>,
+    /// A tile function resolved an integer target (`MetalCommandList::resolve_sample_zero`).
+    tiled: bool,
 }
 
 impl Open {
@@ -147,7 +149,9 @@ impl Open {
             }
             Encoder::Render(e) => {
                 if self.touched {
-                    e.updateFence_afterStages(fence, MTLRenderStages::Fragment);
+                    // A pass that resolved an integer target in a tile function wrote it there.
+                    let stages = if self.tiled { MTLRenderStages::Fragment | MTLRenderStages::Tile } else { MTLRenderStages::Fragment };
+                    e.updateFence_afterStages(fence, stages);
                 }
                 e.endEncoding();
             }
@@ -190,6 +194,11 @@ pub(crate) struct MetalCommandList {
     barriers_emitted: usize,
     /// Between `BeginRender` and `EndRender`: draws go to the pass's encoder.
     in_pass: bool,
+    /// The open pass's integer colour targets resolved to sample zero by a tile function as
+    /// it ends (Metal resolves no integer format itself): see `resolve_sample_zero`.
+    tile_resolves: Vec<TileResolve>,
+    /// The open pass's colour formats, which a tile pipeline names.
+    pass_formats: Vec<MTLPixelFormat>,
     /// The index buffer of the open pass.
     index: Option<IndexBinding>,
     /// The open debug groups, outermost first: encoders are labelled with the innermost.
@@ -251,6 +260,8 @@ impl MetalCommandList {
             patches: PatchSlots::new(256),
             barriers_emitted: 0,
             in_pass: false,
+            tile_resolves: Vec::new(),
+            pass_formats: Vec::new(),
             index: None,
             groups: Vec::new(),
             samples: ListSamples::default(),
@@ -356,7 +367,7 @@ impl MetalCommandList {
         if let Some(p) = &planned {
             self.samples.opened(p);
         }
-        let open = Open { encoder, waited: touches, touched: chained, end_sample: planned.and_then(|p| p.end) };
+        let open = Open { encoder, waited: touches, touched: chained, end_sample: planned.and_then(|p| p.end), tiled: false };
         open.encoder().setLabel(self.encoder_label().as_deref());
         self.open = Some(open);
         Ok(())
@@ -902,6 +913,7 @@ impl MetalCommandList {
                 if !self.in_pass {
                     return Err(Error::Value("end_render without a render pass".into()));
                 }
+                self.resolve_sample_zero()?;
                 // Ends the pass's encoder (updating the fence if the pass touched untracked resources).
                 self.close();
                 self.in_pass = false;
@@ -1082,6 +1094,9 @@ impl MetalCommandList {
         // Everything that can fail runs before the encoder exists.
         let rpd = MTLRenderPassDescriptor::new();
         let mut touches = false;
+        let mut tile_resolves = Vec::new();
+        let formats: Vec<MTLPixelFormat> =
+            pass.color.iter().map(|c| resource(c.view.as_ref()).ok().and_then(|r| r.texture.as_ref()).map_or(MTLPixelFormat::Invalid, |t| t.pixelFormat())).collect();
         for (i, c) in pass.color.iter().enumerate() {
             let r = resource(c.view.as_ref())?;
             // A mip view is a texture view of its one level.
@@ -1097,7 +1112,21 @@ impl MetalCommandList {
                 }
                 Load::DontCare => a.setLoadAction(MTLLoadAction::DontCare),
             }
+            let integer = c.view.info().texture.is_some_and(|t| t.format.is_integer());
             match c.resolve {
+                // An integer target: Metal averages no integer format, so a tile function
+                // copies each pixel's sample zero out of tile memory as the pass ends.
+                Some(dst) if integer => {
+                    let d = resource(dst.as_ref())?;
+                    let dt = d.texture.clone().ok_or_else(|| Error::Value("a resolve target must be a texture".into()))?;
+                    if !dt.usage().contains(MTLTextureUsage::ShaderWrite) {
+                        return Err(Error::Unsupported("resolving an integer target into a texture shaders cannot write".into()));
+                    }
+                    touches |= d.is_untracked();
+                    let format = c.view.info().texture.map(|t| t.format).expect("checked above");
+                    tile_resolves.push(TileResolve { index: i, dst: dt, format, samples: t.sampleCount() });
+                    a.setStoreAction(if c.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+                }
                 // Resolved as the pass ends: on Apple's GPUs the samples are averaged in tile
                 // memory, and never written out unless the pass keeps them.
                 Some(dst) => {
@@ -1124,7 +1153,18 @@ impl MetalCommandList {
                 }
                 Load::DontCare => a.setLoadAction(MTLLoadAction::DontCare),
             }
-            a.setStoreAction(if d.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+            match d.resolve {
+                // Each pixel's sample zero, as the pass ends (`resolves_depth_in_pass`).
+                Some(dst) => {
+                    let r = resource(dst.as_ref())?;
+                    let rt = r.texture.as_ref().ok_or_else(|| Error::Value("a depth resolve target must be a texture".into()))?;
+                    touches |= r.is_untracked();
+                    a.setResolveTexture(Some(rt));
+                    a.setDepthResolveFilter(MTLMultisampleDepthResolveFilter::Sample0);
+                    a.setStoreAction(if d.store { MTLStoreAction::StoreAndMultisampleResolve } else { MTLStoreAction::MultisampleResolve });
+                }
+                None => a.setStoreAction(if d.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare }),
+            }
             // A depth-stencil target (or a depth view of one, which keeps its format) always has a
             // stencil attachment on the same texture, as its pipelines declare one; it is stored.
             if super::has_stencil(t.pixelFormat()) {
@@ -1168,10 +1208,35 @@ impl MetalCommandList {
         enc.setViewport(MTLViewport { originX: 0.0, originY: 0.0, width: w as f64, height: h as f64, znear: 0.0, zfar: 1.0 });
         enc.setScissorRect(MTLScissorRect { x: 0, y: 0, width: w as usize, height: h as usize });
         enc.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, 0.0);
-        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches, end_sample: planned.and_then(|p| p.end) });
+        let tiled = !tile_resolves.is_empty();
+        self.open = Some(Open { encoder: Encoder::Render(enc), waited: true, touched: touches, end_sample: planned.and_then(|p| p.end), tiled });
         self.in_pass = true;
+        self.tile_resolves = tile_resolves;
+        self.pass_formats = formats;
         self.pass_untracked = pass.untracked;
         self.index = None;
+        Ok(())
+    }
+
+    /// The open pass's integer resolves (`tile_resolves`): for each, a tile function over every
+    /// tile writes each pixel's sample zero into the destination. The samples never leave tile
+    /// memory, as an averaged resolve's do not.
+    fn resolve_sample_zero(&mut self) -> Result<()> {
+        let resolves = std::mem::take(&mut self.tile_resolves);
+        if resolves.is_empty() {
+            return Ok(());
+        }
+        let formats = std::mem::take(&mut self.pass_formats);
+        let Some(Open { encoder: Encoder::Render(enc), .. }) = self.open.as_ref() else {
+            return Err(Error::Value("end_render without a render pass".into()));
+        };
+        let tile = MTLSize { width: enc.tileWidth(), height: enc.tileHeight(), depth: 1 };
+        for r in &resolves {
+            let pipeline = self.gpu.sample_zero_pipeline(r.index, r.format, &formats, r.samples)?;
+            enc.setRenderPipelineState(&pipeline);
+            unsafe { enc.setTileTexture_atIndex(Some(&r.dst), 0) };
+            enc.dispatchThreadsPerTile(tile);
+        }
         Ok(())
     }
 
@@ -1299,4 +1364,12 @@ void main(uint3 id : SV_DispatchThreadID) { b[id.x] = id.x; }
             device.submit(list).unwrap().wait().unwrap();
         }
     }
+}
+
+/// An integer colour target the open pass resolves to sample zero in a tile function.
+struct TileResolve {
+    index: usize,
+    dst: Retained<ProtocolObject<dyn MTLTexture>>,
+    format: crate::Format,
+    samples: usize,
 }

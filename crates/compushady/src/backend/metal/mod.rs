@@ -361,6 +361,9 @@ pub(crate) struct Gpu {
     rays_patch: Mutex<HashMap<[usize; 3], Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
     /// `write_tlas_transforms`' kernel (compiled on first use).
     tlas_transforms: Mutex<Option<Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+    /// The tile pipelines that resolve an integer target to sample zero, by the target's index
+    /// and format, the pass's colour formats and its sample count.
+    sample_zero: Mutex<HashMap<(usize, Format, Vec<usize>, usize), Retained<ProtocolObject<dyn MTLRenderPipelineState>>>>,
     /// The first command buffer failure, also of command buffers nobody waits on (review M-6).
     pub lost: Mutex<Option<String>>,
     /// The timestamp counter set, when the device samples at stage boundaries.
@@ -457,6 +460,33 @@ impl Gpu {
     /// A list's patch chunks, free once its command buffer `cb` completes (`None`: never committed).
     pub(crate) fn give_back_patches(&self, chunks: Vec<(u64, raytracing::Buffer)>, cb: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>) {
         drop(self.patch_pool.lock().unwrap_or_else(|e| e.into_inner()).give_back(chunks, cb, cb_done));
+    }
+
+    /// The tile pipeline that writes colour target `index` (of `format`, an integer format)
+    /// sample zero into tile texture 0, in a pass of `formats` at `samples` samples (compiled on
+    /// first use).
+    pub(crate) fn sample_zero_pipeline(&self, index: usize, format: Format, formats: &[MTLPixelFormat], samples: usize) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+        let key = (index, format, formats.iter().map(|f| f.0 as usize).collect::<Vec<_>>(), samples);
+        let mut cache = self.sample_zero.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = cache.get(&key) {
+            return Ok(p.clone());
+        }
+        let source = objc2_foundation::NSString::from_str(&sample_zero_source(index, format)?);
+        let fail = |e: Retained<objc2_foundation::NSError>| Error::Backend(format!("integer resolve tile function: {}", e.localizedDescription()));
+        let library = self.device.newLibraryWithSource_options_error(&source, None).map_err(fail)?;
+        let function = library.newFunctionWithName(&objc2_foundation::NSString::from_str("cs_sample_zero")).ok_or_else(|| Error::Backend("integer resolve tile function: no cs_sample_zero".into()))?;
+        let desc = MTLTileRenderPipelineDescriptor::new();
+        unsafe {
+            desc.setTileFunction(&function);
+            desc.setRasterSampleCount(samples);
+        }
+        desc.setThreadgroupSizeMatchesTileSize(true);
+        for (i, f) in formats.iter().enumerate() {
+            unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) }.setPixelFormat(*f);
+        }
+        let pipeline = self.device.newRenderPipelineStateWithTileDescriptor_options_reflection_error(&desc, MTLPipelineOption::None, None).map_err(fail)?;
+        cache.insert(key, pipeline.clone());
+        Ok(pipeline)
     }
 
     /// The patch kernel for `threads` per threadgroup (compiled on first use).
@@ -787,6 +817,7 @@ impl MetalDevice {
             patch_pool: Mutex::new(crate::scratch::Pool::new()),
             rays_patch: Mutex::new(HashMap::new()),
             tlas_transforms: Mutex::new(None),
+            sample_zero: Mutex::default(),
             lost: Mutex::new(None),
             timestamp_set,
             correlation,
@@ -986,6 +1017,16 @@ impl DeviceImpl for MetalDevice {
     /// GPUs the samples are averaged in tile memory.
     fn resolves_in_pass(&self) -> bool {
         true
+    }
+    /// Metal averages no integer format: a tile function copies sample zero out of tile memory
+    /// as the pass ends, which needs tile shading (Apple GPUs from the A11 and M1).
+    fn resolves_integer_in_pass(&self) -> bool {
+        self.gpu.device.supportsFamily(MTLGPUFamily::Apple4)
+    }
+    /// `MTLMultisampleDepthResolveFilterSample0` (Apple GPUs from the A9, and Macs' Mac2 family).
+    fn resolves_depth_in_pass(&self) -> bool {
+        let d = &self.gpu.device;
+        d.supportsFamily(MTLGPUFamily::Apple3) || d.supportsFamily(MTLGPUFamily::Mac2)
     }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
@@ -1233,4 +1274,35 @@ mod queue_lock_tests {
             }
         }
     }
+}
+
+/// `Gpu::sample_zero_pipeline`'s tile function: colour target `index` (an integer `format`),
+/// sample zero of each pixel into tile texture 0. A tile's threads are its pixels, at the
+/// pass's own coordinates; those past the texture's edge write nothing.
+fn sample_zero_source(index: usize, format: Format) -> Result<String> {
+    let name = format.name().unwrap_or("?");
+    let scalar = if name.ends_with("_UINT") { "uint" } else if name.ends_with("_SINT") { "int" } else {
+        return Err(Error::Value(format!("an integer resolve of {name}")));
+    };
+    let channels = name.split('_').next().unwrap_or("").chars().filter(|c| matches!(c, 'R' | 'G' | 'B' | 'A')).count().clamp(1, 4);
+    let (member, widen) = match channels {
+        1 => (scalar.to_string(), format!("{scalar}4(b.v, 0, 0, 0)")),
+        2 => (format!("{scalar}2"), format!("{scalar}4(b.v, 0, 0)")),
+        3 => (format!("{scalar}3"), format!("{scalar}4(b.v, 0)")),
+        _ => (format!("{scalar}4"), "b.v".to_string()),
+    };
+    Ok(format!(
+        r#"#include <metal_stdlib>
+using namespace metal;
+struct Block {{ {member} v [[color({index})]]; }};
+kernel void cs_sample_zero(imageblock<Block, imageblock_layout_implicit> block,
+                           texture2d<{scalar}, access::write> dst [[texture(0)]],
+                           ushort2 local [[thread_position_in_threadgroup]],
+                           uint2 pixel [[thread_position_in_grid]]) {{
+    if (pixel.x >= dst.get_width() || pixel.y >= dst.get_height()) return;
+    Block b = block.read(local, 0, imageblock_data_rate::sample);
+    dst.write({widen}, pixel);
+}}
+"#
+    ))
 }
