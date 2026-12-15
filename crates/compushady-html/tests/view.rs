@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use compushady::{ColorTarget, Load, RenderPassDesc};
 use compushady_html::{DrawDesc, HtmlDesc, HtmlView};
-use gpu_common::{devices, near, pixel, read, target};
+use gpu_common::{clean, devices, near, pixel, read, target};
 
 const BASE: &str = "<style>html,body{margin:0}div{position:absolute}</style>";
 
@@ -75,6 +75,7 @@ fn a_box_is_drawn_where_css_puts_it() {
             [0, 0, 0, 0],
             "{backend:?} below it"
         );
+        clean(&device);
     }
 }
 
@@ -117,6 +118,7 @@ fn the_page_is_blended_over_what_the_target_holds() {
             [0, 0, 255, 255],
             "{backend:?} untouched"
         );
+        clean(&device);
     }
 }
 
@@ -151,6 +153,7 @@ fn the_offset_moves_the_page_on_the_target() {
             [0, 0, 0, 0],
             "{backend:?} clipped to the page"
         );
+        clean(&device);
     }
 }
 
@@ -208,6 +211,7 @@ fn text_is_drawn_and_a_change_repaints() {
             second > 20 && second < first,
             "{backend:?}: \"1\" covers less than \"88\" ({second} vs {first})"
         );
+        clean(&device);
     }
 }
 
@@ -246,5 +250,6 @@ fn many_glyphs_grow_the_atlas() {
             lit > 3000,
             "{backend:?}: all the text is there after the atlas grew ({lit})"
         );
+        clean(&device);
     }
 }
