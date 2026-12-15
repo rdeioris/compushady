@@ -171,7 +171,9 @@ async fn open(adapter: &wgpu::Adapter) -> std::result::Result<Arc<Gpu>, String> 
         | wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
         | wgpu::Features::TIMESTAMP_QUERY
-        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        | wgpu::Features::MULTIVIEW
+        | wgpu::Features::DEPTH_CLIP_CONTROL;
     let desc = wgpu::DeviceDescriptor {
         label: Some("compushady"),
         required_features: adapter.features() & wanted,
@@ -452,6 +454,11 @@ impl WgpuDevice {
     /// device is opened to answer; if it can't be, the adapter's.
     fn features(&self) -> wgpu::Features {
         self.gpu().map(|g| g.device.features()).unwrap_or_else(|_| self.adapter.features())
+    }
+
+    /// `max_multiview_view_count` (the device is created with the adapter's limits).
+    fn max_views(&self) -> u32 {
+        self.gpu().map(|g| g.device.limits().max_multiview_view_count).unwrap_or_else(|_| self.adapter.limits().max_multiview_view_count)
     }
 
     fn new(adapter: wgpu::Adapter) -> Self {
@@ -1504,6 +1511,24 @@ fn pair_blend_src(module: &mut naga::Module) {
 /// as 32-bit: a literal beyond 32 bits silently loses its high word. compushady's own HLSL is
 /// fixed (`naga_compile::to_hlsl`), but wgpu over DX12 writes its own, so such modules are refused
 /// there.
+/// wgpu over Vulkan loses the device (NVIDIA 621.47, wgpu 30.0.2) when a fragment shader of a
+/// multiview pipeline reads the view index itself: refused, as the vertex shader can pass it on.
+fn refuse_fragment_view_index(gpu: &Gpu, module: &naga::Module, entry_point: Option<&str>, views: u32) -> Result<()> {
+    if views <= 1 || gpu.adapter.get_info().backend != wgpu::Backend::Vulkan {
+        return Ok(());
+    }
+    let is_view = |b: &Option<naga::Binding>| matches!(b, Some(naga::Binding::BuiltIn(naga::BuiltIn::ViewIndex)));
+    let reads = module.entry_points.iter().filter(|e| e.stage == naga::ShaderStage::Fragment && entry_point.is_none_or(|n| n == e.name)).any(|e| {
+        e.function.arguments.iter().any(|a| {
+            is_view(&a.binding) || matches!(&module.types[a.ty].inner, naga::TypeInner::Struct { members, .. } if members.iter().any(|m| is_view(&m.binding)))
+        })
+    });
+    if reads {
+        return Err(Error::Unsupported("the view index read by a fragment shader on wgpu over Vulkan: pass it from the vertex shader (a flat interpolated output)".into()));
+    }
+    Ok(())
+}
+
 fn refuse_wide_literals(gpu: &Gpu, module: &naga::Module) -> Result<()> {
     if gpu.adapter.get_info().backend != wgpu::Backend::Dx12 {
         return Ok(());
@@ -1940,7 +1965,7 @@ impl WgpuRasterizer {
                 CullMode::Front => Some(wgpu::Face::Front),
                 CullMode::Back => Some(wgpu::Face::Back),
             },
-            unclipped_depth: false,
+            unclipped_depth: state.depth_clamp,
             polygon_mode: if desc.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
             conservative: false,
         };
@@ -1949,6 +1974,7 @@ impl WgpuRasterizer {
         let mut pm = module_for(&gpu, ps, &desc.bindings)?;
         refuse_wide_literals(&gpu, &vm)?;
         refuse_wide_literals(&gpu, &pm)?;
+        refuse_fragment_view_index(&gpu, &pm, ps.entry_point.as_deref(), state.views)?;
         pair_blend_src(&mut pm);
         let (bindings, layout) =
             Bindings::new(gpu.clone(), &mut [(&mut vm, wgpu::ShaderStages::VERTEX), (&mut pm, wgpu::ShaderStages::FRAGMENT)], &desc.bindings)?;
@@ -1969,7 +1995,8 @@ impl WgpuRasterizer {
                         compilation_options: Default::default(),
                         targets: &colors,
                     }),
-                    multiview_mask: None,
+                    // View `i` goes to layer `i` of the pass's array targets.
+                    multiview_mask: if state.views > 1 { std::num::NonZeroU32::new((1 << state.views) - 1) } else { None },
                     cache: None,
                 })
             };
@@ -2193,6 +2220,9 @@ impl DeviceImpl for WgpuDevice {
             shared_fences: false,
             draw_indirect_count: self.draw_indirect_count(),
             vertex_buffers: false,
+            // Both requested whenever the adapter has them (`wanted`).
+            max_views: if features.contains(wgpu::Features::MULTIVIEW) { self.max_views() } else { 0 },
+            depth_clamp: features.contains(wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         }
     }

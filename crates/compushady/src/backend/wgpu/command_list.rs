@@ -69,9 +69,21 @@ impl WgpuCommandList {
         // A texture's first level, or a mip view's level, as a one-level view; the view's first
         // slice of an array target (one-shot draws only: the core refuses arrays in a user's pass).
         // The render pass keeps its views alive itself.
+        let views = pass.views;
         let view = |r: &Arc<dyn ResourceImpl>| -> Result<wgpu::TextureView> {
             let w = as_wgpu(r.as_ref())?;
             match &w.kind {
+                // Multiview: every slice, one per view.
+                Kind::Texture { texture, format, .. } if views > 1 => Ok(texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(*format),
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                    base_mip_level: w.view_of.as_ref().map_or(0, |(v, _)| v.mips.start),
+                    mip_level_count: Some(1),
+                    base_array_layer: w.view_of.as_ref().map_or(0, |(v, _)| v.slices.start),
+                    array_layer_count: Some(views),
+                    ..Default::default()
+                })),
                 Kind::Texture { texture, format, .. } if w.info.slices() > 1 => Ok(texture.create_view(&wgpu::TextureViewDescriptor {
                     format: Some(*format),
                     dimension: Some(wgpu::TextureViewDimension::D2),
@@ -125,7 +137,12 @@ impl WgpuCommandList {
         });
         let enc = self.encoder()?;
         let mut render = enc
-            .begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &attachments, depth_stencil_attachment: depth_attachment, ..Default::default() })
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &attachments,
+                depth_stencil_attachment: depth_attachment,
+                multiview_mask: if views > 1 { std::num::NonZeroU32::new((1 << views) - 1) } else { None },
+                ..Default::default()
+            })
             .forget_lifetime();
         render.set_viewport(0.0, 0.0, pass.width as f32, pass.height as f32, 0.0, 1.0);
         render.set_scissor_rect(0, 0, pass.width, pass.height);
