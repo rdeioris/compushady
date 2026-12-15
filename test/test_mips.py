@@ -1,8 +1,9 @@
 import struct
 import unittest
 
-from compushady import HEAP_DEFAULT, HEAP_READBACK, HEAP_UPLOAD, Buffer, Compute, Heap, Texture2D
-from compushady.formats import R8G8B8A8_UNORM
+from unsupported import skip_unsupported
+from compushady import HEAP_DEFAULT, HEAP_READBACK, HEAP_UPLOAD, Buffer, CommandList, Compute, Heap, Texture2D
+from compushady.formats import R8G8B8A8_UNORM, R32_UINT
 from compushady.shaders import hlsl
 
 DOWNSAMPLE = """
@@ -83,3 +84,68 @@ class TilesTests(unittest.TestCase):
         self.assertTrue(fence.done)
         self.assertEqual(readback.readback(), b"compushady tile!")
         sparse.bind_tiles([(3, 0, 0, None)])
+
+
+def checker(texture):
+    """Red and black texels in turn in the first mip of a 32 x 32 texture."""
+    upload = Buffer(texture.get_mip_size(0), HEAP_UPLOAD)
+    upload.upload2d(
+        b"".join(bytes([255 if (i % 32 + i // 32) % 2 == 0 else 0, 0, 0, 255]) for i in range(32 * 32)),
+        texture.get_mip_row_pitch(0),
+        32,
+        32,
+        4,
+    )
+    upload.copy_to(texture)
+
+
+@skip_unsupported
+class GenerateMipsTests(unittest.TestCase):
+    def check(self, texture):
+        for mip in range(1, texture.mips):
+            level = read_level(texture, mip)
+            self.assertLessEqual(abs(level[0] - 128), 1, "level {0}".format(mip))
+            self.assertEqual(level[3], 255, "level {0}".format(mip))
+
+    def test_generate_mips(self):
+        t = Texture2D(32, 32, R8G8B8A8_UNORM, mips=0)
+        checker(t)
+        t.generate_mips()
+        self.check(t)
+
+    def test_generate_mips_submit(self):
+        t = Texture2D(32, 32, R8G8B8A8_UNORM, mips=0)
+        checker(t)
+        t.generate_mips_submit().wait()
+        self.check(t)
+
+    def test_generate_mips_async(self):
+        import asyncio
+
+        t = Texture2D(32, 32, R8G8B8A8_UNORM, mips=0)
+        checker(t)
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(t.generate_mips_async())
+        finally:
+            loop.close()
+        self.check(t)
+
+    def test_generate_mips_in_a_command_list(self):
+        t = Texture2D(32, 32, R8G8B8A8_UNORM, mips=0)
+        checker(t)
+        cl = CommandList()
+        cl.generate_mips(t)
+        cl.submit().wait()
+        self.check(t)
+
+    def test_what_generate_mips_refuses(self):
+        one = Texture2D(8, 8, R8G8B8A8_UNORM)
+        one.generate_mips()  # one mip: nothing to do
+        with self.assertRaises(ValueError):
+            Texture2D(8, 8, R32_UINT, mips=0).generate_mips()  # integers have no filtered mips
+        t = Texture2D(8, 8, R8G8B8A8_UNORM, mips=0)
+        with self.assertRaises(ValueError):
+            t.mip_view(0).generate_mips()  # the texture, not a view of it
+        with self.assertRaises(ValueError):
+            Buffer(64).generate_mips()

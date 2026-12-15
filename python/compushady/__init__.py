@@ -433,6 +433,22 @@ class Resource(_Labelled):
         """``resolve_to`` as an asyncio coroutine."""
         await self.resolve_to_submit(destination)
 
+    def generate_mips(self):
+        """Fill every mip of this texture below the first from the one above it, then wait:
+        each texel the linear average of the texels it covers (sRGB formats are averaged in
+        linear light). For 2D textures of one sample, arrays and cubes slice by slice, in a
+        format the device draws into and filters: depth, integer and compressed formats raise
+        ValueError. A texture of one mip is left as it is."""
+        self.handle.generate_mips()
+
+    def generate_mips_submit(self):
+        """Queue ``generate_mips`` without waiting; returns a ``Fence``."""
+        return self.handle.generate_mips(True)
+
+    async def generate_mips_async(self):
+        """``generate_mips`` as an asyncio coroutine."""
+        await self.generate_mips_submit()
+
     def copy_to_submit(self, destination, **kwargs):
         """Queue ``copy_to`` without waiting; returns a ``Fence``."""
         return self.handle.copy_to_submit(destination.handle, **kwargs)
@@ -866,13 +882,19 @@ class Texture2D(Resource):
         mutable_format=False,
         shared=False,
         samples=1,
+        subsampled=False,
     ):
         """``mips``: mip levels (0 for the whole chain down to 1x1). ``shared``: the texture's
         memory can be exported (``export_shared``): not sparse, in a heap, depth or planar, on
         a device with ``has_shared_memory``. ``samples``: samples per pixel (2, 4 or 8, one of
         ``get_sample_counts(format)``) of a multisampled render or depth target, which is drawn
         into, read sample by sample (``Texture2DMS``) and resolved (``resolve_to``): it has one
-        mip and one slice and takes no upload, readback, copy or UAV."""
+        mip and one slice and takes no upload, readback, copy or UAV. ``subsampled``: a target
+        of render passes with a density map (``DensityMap``) that the device keeps at the
+        densities it was drawn with, where ``device.density_map_limits.plain_targets`` is
+        False: one mip and one sample, drawn into and read as an SRV through a
+        ``Sampler(subsampled=True)``, never copied, read back, presented or bound as a UAV
+        (NotImplementedError without ``device.has_density_map``)."""
         self.device = device if device else get_current_device()
         self.heap = heap
         if mips == 0:
@@ -890,7 +912,26 @@ class Texture2D(Resource):
             mutable_format,
             shared,
             samples,
+            subsampled,
         )
+
+    def compress(self, format):
+        """A block-compressed copy of this texture, encoded on the GPU: a new ``Texture2D`` of
+        ``format`` with the same size, mips and slices. ``format`` is ``BC1_UNORM``,
+        ``BC3_UNORM``, ``BC7_UNORM`` or ``ASTC_4X4_UNORM`` (each also ``_SRGB``), ``BC4_UNORM``
+        (the red channel) or ``BC5_UNORM`` (red and green), and one the device has
+        (``get_format_caps``; NotImplementedError otherwise). This texture has one sample and
+        a format shaders read as floats; its values are clamped to 0..1 and BC1 drops alpha.
+
+        The encoders are the fast kind, for textures made at run time: BC7 uses its mode 6
+        only and ASTC one partition. Every mip is encoded from the same mip of this texture
+        (``generate_mips`` fills them first if they are empty). Waits for the result."""
+        texture = Texture2D.__new__(Texture2D)
+        texture.device = self.device
+        texture.heap = None
+        texture.format = format
+        texture.handle = self.device.compress_texture(self.handle, format)
+        return texture
 
     @classmethod
     def adopt(cls, device, native, width, height, format, owner=None, slices=1, mips=1, mutable_format=False):
@@ -1135,10 +1176,14 @@ class Sampler(_Labelled):
         lod_min=0.0,
         lod_max=None,
         border=SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK,
+        subsampled=False,
     ):
         """``anisotropy`` 2..16 needs every filter linear; ``compare`` (COMPARE_*) makes a
         comparison sampler (``SamplerComparisonState``); ``lod_max`` None is no clamp;
-        ``border`` is the colour of ``SAMPLER_ADDRESS_MODE_BORDER``."""
+        ``border`` is the colour of ``SAMPLER_ADDRESS_MODE_BORDER``. ``subsampled``: the
+        sampler reads textures created with ``subsampled=True`` and only those: both filters
+        alike, ``filter_mip`` point, clamp or border addressing, no anisotropy, no comparison
+        (NotImplementedError without ``device.has_density_map``)."""
         self.device = device if device else get_current_device()
         self.handle = self.device.create_sampler2(
             address_mode_u,
@@ -1152,6 +1197,7 @@ class Sampler(_Labelled):
             lod_min,
             3.4028234663852886e38 if lod_max is None else lod_max,
             border,
+            subsampled,
         )
 
 
@@ -1425,6 +1471,9 @@ from compushady._native import DisplayInfo  # noqa: E402,F401  (Swapchain.displa
 from compushady._native import Fence  # noqa: E402,F401  (completion of *_submit work)
 from compushady._native import ShadingRateLimits, shading_rate_image_value  # noqa: E402,F401  (variable rate shading)
 from compushady._native import Queue, QueueKind  # noqa: E402,F401  (Device.queue, CommandList kinds)
+from compushady._native import QUERY_OCCLUSION, QUERY_PIPELINE_STATISTICS, PipelineStatistics, Queries  # noqa: E402,F401  (Device.create_queries)
+from compushady._native import DensityMapLimits  # noqa: E402,F401  (Device.density_map_limits)
+from compushady.formats import R8G8_UNORM as DENSITY_MAP_FORMAT  # noqa: E402,F401  (the format of a DensityMap)
 from compushady._native import (  # noqa: E402,F401
     BUILD,
     GEOMETRY_AABBS,
@@ -1574,6 +1623,36 @@ class ShadingRateImage(Texture2D):
         self.device.upload_shading_rates(self.handle, [_shading_rate(r) for r in rates])
 
 
+class DensityMap(Texture2D):
+    """A fragment density map of ``width`` x ``height`` texels (``device.has_density_map``;
+    NotImplementedError otherwise): foveated rendering on tile-based GPUs. It is a
+    ``DENSITY_MAP_FORMAT`` (``R8G8_UNORM``) 2D texture laid over the targets of a render pass:
+    each texel says at what fraction of the resolution its region is shaded (red across, green
+    down; 255 is every pixel, 64 a quarter of them). For targets of a given size it has between
+    ``device.density_map_limits.min_size(w, h)`` and ``max_size(w, h)`` texels.
+
+    It starts undefined: write every texel (``upload_densities``, or a copy from a buffer),
+    create the pipelines of the pass with ``Rasterizer(density_map=True)`` and give the map to
+    the pass with ``CommandList.set_density_map``. The device reads the map when the pass is
+    recorded: its contents must be there by then, and it is not written again while lists that
+    use it wait to be submitted. Densities are a hint: a device rounds them to what it can do."""
+
+    def __init__(self, width, height, device=None):
+        self.device = device if device else get_current_device()
+        self.heap = None
+        self.format = DENSITY_MAP_FORMAT
+        self.handle = self.device.create_density_map(width, height)
+
+    def upload_densities(self, densities):
+        """Write one ``(across, down)`` pair per texel, row by row from the top left
+        (``width * height`` of them), or a single pair for every texel: each from just above 0
+        (coarsest) to 1 (every pixel). Waits."""
+        densities = list(densities)
+        if len(densities) == 2 and all(_number(d) for d in densities):
+            densities = [densities] * (self.width * self.height)
+        self.device.upload_densities(self.handle, densities)
+
+
 class Rasterizer(_NamedBind):
     """A graphics pipeline (the ``rasterizer2`` API): a vertex and a pixel shader drawing
     into ``rtv`` (2D textures of the same size) and an optional ``dsv`` (a ``D32_FLOAT``
@@ -1592,7 +1671,14 @@ class Rasterizer(_NamedBind):
     (``as_6_5``), it is a mesh pipeline: draw it with ``dispatch_mesh``. Mesh pipelines need
     D3D12 (mesh shader tier 1), Vulkan (VK_EXT_mesh_shader) or Metal 3, otherwise they raise
     NotImplementedError; ``device.mesh_shader_limits`` is None then. Mesh pipelines take no
-    raster state here (NotImplementedError)."""
+    raster state here (NotImplementedError).
+
+    With ``hs`` (a hull shader, ``hs_6_0``) and ``ds`` (a domain shader, ``ds_6_0``) beside
+    ``vs`` and ``ps`` it is a tessellation pipeline: the vertex shader outputs control points
+    and every draw's vertices are patches of ``control_points`` (1 to 32) each. What the
+    tessellator makes of a patch is the hull shader's to say: ``topology`` stays
+    TOPOLOGY_TRIANGLE_LIST. Not with ``views``. D3D12 and Vulkan only
+    (``device.has_tessellation``; NotImplementedError otherwise)."""
 
     def __init__(
         self,
@@ -1623,6 +1709,13 @@ class Rasterizer(_NamedBind):
         dynamic_cbv=None,
         samples=0,
         views=0,
+        alpha_to_coverage=False,
+        depth_clamp=False,
+        depth_bounds=False,
+        density_map=False,
+        hs=b"",
+        ds=b"",
+        control_points=0,
     ):
         """``samples``: samples per pixel of the targets the pipeline draws into; 0 (default)
         takes those of ``rtv``/``dsv``, or 1 for a pipeline of ``rtv_formats``/``dsv_format``. A
@@ -1630,13 +1723,36 @@ class Rasterizer(_NamedBind):
 
         ``views``: the views each draw renders to (multiview, up to ``device.max_views``), for a
         render pass whose targets are 2D arrays of that many slices: view ``i`` goes to slice
-        ``i`` and the shaders read it as ``SV_ViewID``. With ``rtv_formats``/``dsv_format`` only."""
+        ``i`` and the shaders read it as ``SV_ViewID``. With ``rtv_formats``/``dsv_format`` only.
+
+        ``alpha_to_coverage``: the alpha the pixel shader writes to target 0 becomes a coverage
+        mask over the samples of a multisampled target (cut-out edges antialiased with no
+        blending and no sorting); no effect on targets of one sample.
+
+        ``depth_clamp``: fragments nearer than the near plane or farther than the far plane are
+        drawn, at depth 0 or 1, instead of clipped (``device.has_depth_clamp``).
+
+        ``depth_bounds``: the depth bounds test: a fragment is dropped when the depth already
+        in the depth target at its pixel is outside the range of
+        ``CommandList.set_depth_bounds`` (the whole 0..1 when a pass opens). Needs a depth
+        target and ``device.has_depth_bounds`` (D3D12 and Vulkan).
+
+        ``density_map``: the pipeline draws in render passes with a density map
+        (``CommandList.set_density_map``), and only in those; with ``rtv_formats`` /
+        ``dsv_format`` only (``device.has_density_map``).
+
+        What a device lacks raises NotImplementedError."""
         if ms and vs:
             raise ValueError("a Rasterizer takes a vertex shader (vs) or a mesh shader (ms), not both")
         if amplification and not ms:
             raise ValueError("an amplification shader needs a mesh shader (ms)")
+        if bool(hs) != bool(ds):
+            raise ValueError("a tessellation pipeline takes a hull shader (hs) and a domain shader (ds)")
+        if hs and ms:
+            raise ValueError("a mesh pipeline takes no hull and domain shaders")
         self.is_mesh = bool(ms)
-        stages = [amplification, ms, ps] if ms else [vs, ps]
+        self.is_tessellation = bool(hs)
+        stages = [amplification, ms, ps] if ms else ([vs, hs, ds, ps] if hs else [vs, ps])
         cbv, srv, uav, samplers, self._names = _resolve_bindings([s for s in stages if s], bindings, cbv, srv, uav, samplers)
         self.device = device if device else get_current_device()
         if ms:
@@ -1658,6 +1774,9 @@ class Rasterizer(_NamedBind):
                 cull=cull,
                 topology=topology,
                 views=views,
+                hs=hs or None,
+                ds=ds or None,
+                control_points=control_points,
             )
         self.handle = create(
             rtv=[resource.handle for resource in rtv],
@@ -1673,6 +1792,10 @@ class Rasterizer(_NamedBind):
             heap=heap.handle if heap is not None else None,
             dynamic_cbv=list(dynamic_cbv or []),
             samples=samples,
+            alpha_to_coverage=alpha_to_coverage,
+            depth_clamp=depth_clamp,
+            depth_bounds=depth_bounds,
+            density_map=density_map,
         )
 
     def draw(self, num_vertices, num_instances=1, start_vertex=0, start_instance=0, push=None, shading_rate=None, shading_rate_image=None):
@@ -2282,6 +2405,52 @@ class CommandList:
             raise ValueError("resolve offset {0} is negative".format(offset))
         self.handle.resolve_timestamps(queries, start, stop, buffer.handle, offset)
 
+    def begin_query(self, queries, index):
+        """Count the following draws of the open render pass into query ``index`` of
+        ``queries`` (``Device.create_queries``), until ``end_query``. One query of a kind is
+        open at a time, and a query is begun once in a pass. Not in multiview passes
+        (NotImplementedError)."""
+        self.handle.begin_query(queries, index)
+
+    def end_query(self, queries, index):
+        """Stop counting into query ``index`` of ``queries`` (open in this render pass)."""
+        self.handle.end_query(queries, index)
+
+    def resolve_queries(self, queries, range, buffer, offset=0):
+        """Write the results of the queries in ``range`` (a ``range`` or ``(start, stop)``)
+        into ``buffer`` at ``offset`` (a multiple of 8), ``queries.result_size`` bytes each: a
+        little-endian uint64 for QUERY_OCCLUSION (the samples that passed the depth and stencil
+        tests; where the device does not count precisely, any value other than 0 means "some"),
+        a ``PipelineStatistics`` (``PipelineStatistics.from_bytes``) for
+        QUERY_PIPELINE_STATISTICS. Outside render passes, on a main list; every query of the
+        range was ended in this list or in a submitted one (ValueError otherwise)."""
+        import builtins
+
+        if isinstance(range, builtins.range):
+            if range.step != 1:
+                raise ValueError("a query range must have a step of 1")
+            start, stop = range.start, range.stop
+        else:
+            try:
+                start, stop = range
+            except TypeError:
+                raise TypeError("a query range is a range or a (start, stop) pair, not {0}".format(type(range).__name__)) from None
+            except ValueError:
+                raise ValueError("a query range is a range or a (start, stop) pair, not {0!r}".format(range)) from None
+        # ctypes would wrap a negative number to a huge unsigned one.
+        if start < 0 or stop < 0:
+            raise ValueError("query range {0}..{1} is negative".format(start, stop))
+        if offset < 0:
+            raise ValueError("resolve offset {0} is negative".format(offset))
+        self.handle.resolve_queries(queries, start, stop, buffer.handle, offset)
+
+    def generate_mips(self, texture):
+        """Fill the mips of ``texture`` below the first from its first mip (see
+        ``Resource.generate_mips``): one render pass a mip and slice, recorded here, so that a
+        texture drawn earlier in this list gets its mips in the same submit. Outside render
+        passes; not on reusable lists."""
+        self.handle.generate_mips(texture.handle)
+
     def dispatch(self, compute, x, y, z, push=None):
         self.handle.dispatch(compute.handle, x, y, z, push if push is not None else b"")
 
@@ -2493,6 +2662,21 @@ class CommandList:
         made for targets of the pass's size): once per pass, before its draws, and instead of
         ``set_shading_rate``. NotImplementedError without ``device.has_shading_rate_image``."""
         self.handle.set_shading_rate_image(image.handle)
+
+    def set_depth_bounds(self, min_depth, max_depth):
+        """The range of the depth bounds test for the following draws of the open pass
+        (pipelines with ``depth_bounds``): ``0 <= min_depth <= max_depth <= 1``. Every pass
+        opens at 0..1. NotImplementedError without ``device.has_depth_bounds``."""
+        if not (_number(min_depth) and _number(max_depth)):
+            raise ValueError("depth bounds are two floats, not {0!r} and {1!r}".format(min_depth, max_depth))
+        self.handle.set_depth_bounds(float(min_depth), float(max_depth))
+
+    def set_density_map(self, map):
+        """Shade the open render pass by ``map`` (a ``DensityMap``): once in a pass, before
+        its draws, whose pipelines all have ``density_map=True``. The map covers the whole of
+        the targets, and its contents are read as the pass is recorded (``end_render``): they
+        are there by then. NotImplementedError without ``device.has_density_map``."""
+        self.handle.set_density_map(map.handle)
 
     def set_index_buffer(self, buffer, offset=0, format=INDEX_U32):
         """Index buffer of the open pass, from byte ``offset`` (INDEX_U16 or INDEX_U32)."""

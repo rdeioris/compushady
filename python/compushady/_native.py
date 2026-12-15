@@ -330,6 +330,7 @@ class _RasterizerDesc(ctypes.Structure):
 
 class _RasterizerDesc2(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_size_t), ("desc", _RasterizerDesc), ("dynamic_cbv", ctypes.POINTER(ctypes.c_uint32)), ("dynamic_cbv_count", ctypes.c_uint32), ("samples", ctypes.c_uint32), ("views", ctypes.c_uint32)]
+    _fields_ += [(name, ctypes.c_uint32) for name in ("reserved", "alpha_to_coverage", "depth_clamp", "depth_bounds", "density_map")]
 
 
 class _ComputeDesc(ctypes.Structure):
@@ -772,6 +773,29 @@ _sig("compushady_device_upload_shading_rates", [_vp, _vp, _vp, _usize])
 _sig("compushady_rasterizer_draw_shaded", [_vp, _u32, _vp, _u32, _u32, _u32, _u32, _vp, _usize, _vp])
 _sig("compushady_command_list_set_shading_rate", [_vp, _u32])
 _sig("compushady_command_list_set_shading_rate_image", [_vp, _vp])
+_sig("compushady_device_has_depth_clamp", [_vp], _u32)
+_sig("compushady_device_has_depth_bounds", [_vp], _u32)
+_sig("compushady_command_list_set_depth_bounds", [_vp, ctypes.c_float, ctypes.c_float])
+_sig("compushady_resource_generate_mips", [_vp, _vp])
+_sig("compushady_command_list_generate_mips", [_vp, _vp])
+_sig("compushady_device_compress_texture", [_vp, _vp, _u32, _out])
+_sig("compushady_device_has_occlusion_queries", [_vp], _u32)
+_sig("compushady_device_has_pipeline_statistics", [_vp], _u32)
+_sig("compushady_device_create_queries", [_vp, _u32, _u32, _out])
+_sig("compushady_queries_free", [_vp], None)
+_sig("compushady_query_result_size", [_u32], _u64)
+_sig("compushady_command_list_begin_query", [_vp, _vp, _u32])
+_sig("compushady_command_list_end_query", [_vp, _vp, _u32])
+_sig("compushady_command_list_resolve_queries", [_vp, _vp, _u32, _u32, _vp, _u64])
+_sig("compushady_device_has_density_map", [_vp], _u32)
+_sig("compushady_device_density_map_limits", [_vp, _vp])
+_sig("compushady_device_create_density_map", [_vp, _u32, _u32, _out])
+_sig("compushady_device_upload_densities", [_vp, _vp, ctypes.POINTER(ctypes.c_float), _usize])
+_sig("compushady_command_list_set_density_map", [_vp, _vp])
+_sig("compushady_device_has_tessellation", [_vp], _u32)
+_sig("compushady_device_create_tessellation_rasterizer", [_vp] + [_vp, _usize, _u32, _cstr] * 4 + [_u32, ctypes.POINTER(_RasterizerDesc2), _out])
+_sig("compushady_device_create_sampler3", [_vp, ctypes.POINTER(_SamplerDesc), _u32, _out])
+_sig("compushady_compile_wgsl_overrides", [_cstr, _cstr, _u32, ctypes.POINTER(_cstr), ctypes.POINTER(ctypes.c_double), _u32, _out])
 _sig("compushady_rasterizer_dispatch_mesh", [_vp, _u32, _u32, _u32, _vp, _usize, _vp])
 _sig("compushady_rasterizer_dispatch_mesh_indirect", [_vp, _vp, _u64, _u32, _u32, _vp, _u64, _vp, _usize, _vp])
 _sig("compushady_device_create_descriptor_heap", [_vp, _u32, _u32, _out])
@@ -906,7 +930,7 @@ _sig("compushady_command_list_pop_group", [_vp])
 _sig("compushady_command_list_marker", [_vp, _cstr])
 _sig("compushady_command_list_write_timestamp", [_vp, _vp, _u32])
 _sig("compushady_command_list_resolve_timestamps", [_vp, _vp, _u32, _u32, _vp, _u64])
-for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas", "recorded_list", "queue", "timestamps"):
+for _kind in ("resource", "compute", "rasterizer", "raytracer", "sampler", "heap", "descriptor_heap", "blas", "recorded_list", "queue", "timestamps", "queries"):
     _sig("compushady_{0}_set_label".format(_kind), [_vp, _cstr])
 _sig("compushady_resource_label", [_vp], _vp)
 _sig("compushady_queue_label", [_vp], _vp)
@@ -1118,7 +1142,8 @@ class _Handle(object):
 
 
 # The `sparse` argument and field of the create functions: bits.
-_RESOURCE_SPARSE, _RESOURCE_SHARED = 1, 2
+_RESOURCE_SPARSE, _RESOURCE_SHARED, _RESOURCE_SUBSAMPLED = 1, 2, 4
+_SAMPLER_SUBSAMPLED = 1
 
 # SharedMemory.handle_type (the values of VkExternalMemoryHandleTypeFlagBits)
 SHARED_HANDLE_OPAQUE_FD = 0x1
@@ -1292,6 +1317,75 @@ class Timestamps(_Labelled):
 
     _free = _lib.compushady_timestamps_free
     _label_kind = "timestamps"
+
+
+QUERY_OCCLUSION, QUERY_PIPELINE_STATISTICS = 0, 1
+
+
+class PipelineStatistics(
+    collections.namedtuple(
+        "PipelineStatistics",
+        [
+            "input_vertices",
+            "input_primitives",
+            "vertex_invocations",
+            "geometry_invocations",
+            "geometry_primitives",
+            "clip_invocations",
+            "clip_primitives",
+            "pixel_invocations",
+            "hull_invocations",
+            "domain_invocations",
+            "compute_invocations",
+        ],
+    )
+):
+    """The result of one ``QUERY_PIPELINE_STATISTICS`` query: eleven counters, ``SIZE`` (88)
+    bytes as resolved. Counts are the device's own: implementations differ in how many times
+    they run a shader for the same draw."""
+
+    __slots__ = ()
+    SIZE = 88
+
+    @classmethod
+    def from_bytes(cls, data, offset=0):
+        """The statistics in the ``SIZE`` bytes of ``data`` at ``offset``."""
+        return cls(*_struct.unpack_from("<11Q", data, offset))
+
+
+class Queries(_Labelled):
+    """Occlusion or pipeline statistics queries (``Device.create_queries``): ``kind`` (a
+    ``QUERY_*``), ``count`` of them, each resolving to ``result_size`` bytes."""
+
+    _free = _lib.compushady_queries_free
+    _label_kind = "queries"
+    kind = None
+    count = 0
+
+    @property
+    def result_size(self):
+        return _lib.compushady_query_result_size(self.kind)
+
+
+class _DensityMapLimitsC(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("min_texel_width", "min_texel_height", "max_texel_width", "max_texel_height", "plain_targets")]
+
+
+class DensityMapLimits(collections.namedtuple("DensityMapLimits", ["min_texel_size", "max_texel_size", "plain_targets"])):
+    """What fragment density maps can do (``Device.density_map_limits``): the smallest and the
+    largest region of the targets a texel of a map may cover, in pixels (width, height), and
+    ``plain_targets``: any texture can be a target of a pass with a density map (without it
+    the targets are textures created with ``subsampled=True``)."""
+
+    __slots__ = ()
+
+    def min_size(self, width, height):
+        """The smallest map (width, height in texels) for targets of ``width`` x ``height`` pixels."""
+        return max(-(-width // max(self.max_texel_size[0], 1)), 1), max(-(-height // max(self.max_texel_size[1], 1)), 1)
+
+    def max_size(self, width, height):
+        """The largest map for targets of ``width`` x ``height`` pixels."""
+        return max(-(-width // max(self.min_texel_size[0], 1)), 1), max(-(-height // max(self.min_texel_size[1], 1)), 1)
 
 
 def _create(fn, *args):
@@ -1501,8 +1595,8 @@ class Device(_Handle):
         handle = _create(_lib.compushady_device_create_buffer, self, heap_type, size, stride, format, heap, heap_offset, flags)
         return Resource(handle, heap)
 
-    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1, mutable_format=False, shared=False):
-        flags = (_RESOURCE_SPARSE if sparse else 0) | (_RESOURCE_SHARED if shared else 0)
+    def _texture(self, dimension, width, height, depth, slices, format, heap, heap_offset, sparse, mips=1, mutable_format=False, shared=False, subsampled=False):
+        flags = (_RESOURCE_SPARSE if sparse else 0) | (_RESOURCE_SHARED if shared else 0) | (_RESOURCE_SUBSAMPLED if subsampled else 0)
         desc = _TextureDesc(dimension, width, height, depth, slices, mips, format, flags, 1 if mutable_format else 0)
         handle = _create(_lib.compushady_device_create_texture2, self, ctypes.byref(desc), heap, heap_offset)
         return Resource(handle, heap)
@@ -1510,12 +1604,12 @@ class Device(_Handle):
     def create_texture1d(self, width, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False):
         return self._texture(1, width, 1, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared)
 
-    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False, samples=1):
+    def create_texture2d(self, width, height, format, heap=None, heap_offset=0, slices=1, sparse=False, mips=1, mutable_format=False, shared=False, samples=1, subsampled=False):
         if samples != 1:
-            if heap is not None or slices != 1 or sparse or mips != 1 or mutable_format or shared:
-                raise ValueError("a multisampled texture has one mip and one slice, and is not sparse, shared, of a mutable format or in a heap")
+            if heap is not None or slices != 1 or sparse or mips != 1 or mutable_format or shared or subsampled:
+                raise ValueError("a multisampled texture has one mip and one slice, and is not sparse, shared, subsampled, of a mutable format or in a heap")
             return Resource(_create(_lib.compushady_device_create_texture_multisampled, self, width, height, format, samples))
-        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared)
+        return self._texture(2, width, height, 1, slices, format, heap, heap_offset, sparse, mips, mutable_format, shared, subsampled)
 
     def create_texture3d(self, width, height, depth, format, heap=None, heap_offset=0, sparse=False, mips=1, mutable_format=False, shared=False):
         return self._texture(3, width, height, depth, 1, format, heap, heap_offset, sparse, mips, mutable_format, shared)
@@ -1552,7 +1646,7 @@ class Device(_Handle):
             _create(_lib.compushady_device_create_sampler, self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag)
         )
 
-    def create_sampler2(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag, filter_mip, anisotropy, compare, lod_min, lod_max, border):
+    def create_sampler2(self, address_mode_u, address_mode_v, address_mode_w, filter_min, filter_mag, filter_mip, anisotropy, compare, lod_min, lod_max, border, subsampled=False):
         desc = _SamplerDesc(
             address_mode_u,
             address_mode_v,
@@ -1567,6 +1661,8 @@ class Device(_Handle):
             lod_max,
             border,
         )
+        if subsampled:
+            return Sampler(_create(_lib.compushady_device_create_sampler3, self, ctypes.byref(desc), _SAMPLER_SUBSAMPLED))
         return Sampler(_create(_lib.compushady_device_create_sampler2, self, ctypes.byref(desc)))
 
     def sample_counts(self, format):
@@ -1641,10 +1737,19 @@ class Device(_Handle):
         dynamic_cbv=(),
         samples=0,
         views=0,
+        alpha_to_coverage=False,
+        depth_clamp=False,
+        depth_bounds=False,
+        density_map=False,
+        hs=None,
+        ds=None,
+        control_points=0,
     ):
         """``blend``: one ((src, dst, op), (src, dst, op), write_mask) per colour target (colour,
         then alpha); ``depth``: (compare, write, bias constant, bias slope, bias clamp) or None
-        for the default (Less, write, no bias). Enums use the C numbering."""
+        for the default (Less, write, no bias). Enums use the C numbering. With ``hs`` and
+        ``ds`` (hull and domain shader blobs) it is a tessellation pipeline of
+        ``control_points`` vertices a patch."""
 
         def blob(shader):
             code, length, keep = _readable(shader)
@@ -1664,6 +1769,9 @@ class Device(_Handle):
 
         vs_args, vs_keep = blob(vs)
         ps_args, ps_keep = blob(ps)
+        if hs or ds:
+            hs_args, hs_keep = blob(hs if hs else b"")
+            ds_args, ds_keep = blob(ds if ds else b"")
         desc = _RasterizerDesc()
         desc.rtv, desc.rtv_count = handles(rtv)
         desc.dsv = handle(dsv)
@@ -1694,13 +1802,22 @@ class Device(_Handle):
         desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
         desc2.samples = samples
         desc2.views = views
-        rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer3, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc2),))))
+        desc2.alpha_to_coverage = 1 if alpha_to_coverage else 0
+        desc2.depth_clamp = 1 if depth_clamp else 0
+        desc2.depth_bounds = 1 if depth_bounds else 0
+        desc2.density_map = 1 if density_map else 0
+        if hs or ds:
+            stages = tuple(vs_args + hs_args + ds_args + ps_args)
+            rasterizer = Rasterizer(_create(_lib.compushady_device_create_tessellation_rasterizer, self, *(stages + (control_points, ctypes.byref(desc2)))))
+        else:
+            rasterizer = Rasterizer(_create(_lib.compushady_device_create_rasterizer3, self, *(tuple(vs_args + ps_args) + (ctypes.byref(desc2),))))
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
         rasterizer._heap = heap
         return rasterizer
 
     def create_mesh_rasterizer(
-        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None, dynamic_cbv=(), samples=0
+        self, amplification, ms, ps, rtv=(), dsv=None, cbv=(), srv=(), uav=(), samplers=(), push_size=0, wireframe=False, ccw=False, bindless=0, heap=None, dynamic_cbv=(), samples=0,
+        alpha_to_coverage=False, depth_clamp=False, depth_bounds=False, density_map=False
     ):
         """A mesh pipeline: ``amplification`` (may be None), ``ms`` and ``ps`` shader blobs."""
 
@@ -1744,6 +1861,10 @@ class Device(_Handle):
         desc.heap = heap._as_parameter_ if heap is not None else None
         desc2.dynamic_cbv, desc2.dynamic_cbv_count = _u32_array(dynamic_cbv)
         desc2.samples = samples
+        desc2.alpha_to_coverage = 1 if alpha_to_coverage else 0
+        desc2.depth_clamp = 1 if depth_clamp else 0
+        desc2.depth_bounds = 1 if depth_bounds else 0
+        desc2.density_map = 1 if density_map else 0
         handle = _create(_lib.compushady_device_create_mesh_rasterizer2, self, *(tuple(as_args + ms_args + ps_args) + (ctypes.byref(desc2),)))
         rasterizer = Rasterizer(handle)
         rasterizer._keep = [list(rtv), [dsv], list(cbv), list(srv), list(uav), list(samplers)]
@@ -1887,6 +2008,70 @@ class Device(_Handle):
     def upload_shading_rates(self, image, rates):
         data = bytes(bytearray(rates))
         _check(_lib.compushady_device_upload_shading_rates(self, image, data, len(data)))
+
+    @property
+    def has_depth_clamp(self):
+        """Pipelines can clamp depth instead of clipping at the near and far planes
+        (``Capabilities::depth_clamp``)."""
+        return bool(_lib.compushady_device_has_depth_clamp(self))
+
+    @property
+    def has_depth_bounds(self):
+        """The depth bounds test (``Capabilities::depth_bounds``): D3D12 and Vulkan devices
+        with it."""
+        return bool(_lib.compushady_device_has_depth_bounds(self))
+
+    @property
+    def has_occlusion_queries(self):
+        """Occlusion queries (``Capabilities::occlusion_queries``): D3D12 and Vulkan."""
+        return bool(_lib.compushady_device_has_occlusion_queries(self))
+
+    @property
+    def has_pipeline_statistics(self):
+        """Pipeline statistics queries (``Capabilities::pipeline_statistics``): D3D12, and
+        Vulkan with ``pipelineStatisticsQuery``."""
+        return bool(_lib.compushady_device_has_pipeline_statistics(self))
+
+    @property
+    def has_tessellation(self):
+        """Tessellation pipelines (``Capabilities::tessellation``): D3D12, and Vulkan with
+        ``tessellationShader``."""
+        return bool(_lib.compushady_device_has_tessellation(self))
+
+    @property
+    def has_density_map(self):
+        """Fragment density maps (``Capabilities::density_map``): Vulkan with
+        ``VK_EXT_fragment_density_map``."""
+        return bool(_lib.compushady_device_has_density_map(self))
+
+    @property
+    def density_map_limits(self):
+        """What fragment density maps can do (``DensityMapLimits``), None without them."""
+        limits = _DensityMapLimitsC()
+        if _lib.compushady_device_density_map_limits(self, ctypes.byref(limits)) != 0:
+            return None
+        return DensityMapLimits((limits.min_texel_width, limits.min_texel_height), (limits.max_texel_width, limits.max_texel_height), bool(limits.plain_targets))
+
+    def create_density_map(self, width, height):
+        return Resource(_create(_lib.compushady_device_create_density_map, self, width, height), None)
+
+    def upload_densities(self, map, densities):
+        """``densities``: one (across, down) pair of floats per texel of ``map``."""
+        flat = [float(v) for pair in densities for v in pair]
+        if len(flat) % 2:
+            raise ValueError("a density is an (across, down) pair")
+        data = (ctypes.c_float * max(len(flat), 1))(*flat)
+        _check(_lib.compushady_device_upload_densities(self, map, data, len(flat) // 2))
+
+    def create_queries(self, kind, count):
+        """``count`` queries of ``kind`` (``QUERY_OCCLUSION`` or ``QUERY_PIPELINE_STATISTICS``);
+        NotImplementedError where the device has none of that kind."""
+        queries = Queries(_create(_lib.compushady_device_create_queries, self, kind, count))
+        queries.kind, queries.count = kind, count
+        return queries
+
+    def compress_texture(self, source, format):
+        return Resource(_create(_lib.compushady_device_compress_texture, self, source, format), None)
 
     @property
     def has_heap_acceleration_structures(self):
@@ -2139,6 +2324,11 @@ class Resource(_Labelled):
 
     def resolve_to_submit(self, destination):
         return Fence(_create(_lib.compushady_resource_resolve_to_submit, self, destination))
+
+    def generate_mips(self, submit=False):
+        fence = _vp()
+        _check(_lib.compushady_resource_generate_mips(self, ctypes.byref(fence) if submit else None))
+        return Fence(fence.value) if submit else None
 
     def export_native(self):
         """This resource as the 40 bytes of a NativeResource, for the adopt methods of another copy
@@ -2946,6 +3136,24 @@ class CommandList(_Handle):
     def set_shading_rate_image(self, image):
         _check(_lib.compushady_command_list_set_shading_rate_image(self, image))
 
+    def set_depth_bounds(self, min_depth, max_depth):
+        _check(_lib.compushady_command_list_set_depth_bounds(self, min_depth, max_depth))
+
+    def set_density_map(self, map):
+        _check(_lib.compushady_command_list_set_density_map(self, map))
+
+    def generate_mips(self, texture):
+        _check(_lib.compushady_command_list_generate_mips(self, texture))
+
+    def begin_query(self, queries, index):
+        _check(_lib.compushady_command_list_begin_query(self, queries, index))
+
+    def end_query(self, queries, index):
+        _check(_lib.compushady_command_list_end_query(self, queries, index))
+
+    def resolve_queries(self, queries, start, stop, buffer, offset=0):
+        _check(_lib.compushady_command_list_resolve_queries(self, queries, start, stop, buffer, offset))
+
     def set_index_buffer(self, buffer, offset=0, format=1):
         _check(_lib.compushady_command_list_set_index_buffer(self, buffer, offset, format))
 
@@ -3381,8 +3589,18 @@ def compile_hlsl(source, entry_point, binary_type, target="cs_6_0", options=None
     return shader
 
 
-def compile_wgsl(source, entry_point, binary_type):
-    shader = _shader(_create(_lib.compushady_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+def compile_wgsl(source, entry_point, binary_type, overrides=None):
+    """``overrides``: {name (or the number of its ``@id``): value} for the ``override``
+    declarations of the source, given their values now."""
+    if overrides is None:
+        shader = _shader(_create(_lib.compushady_compile_wgsl, source.encode("utf8"), entry_point.encode("utf8"), binary_type))
+    else:
+        pairs = list(overrides.items()) if isinstance(overrides, dict) else list(overrides)
+        names = (_cstr * max(len(pairs), 1))(*[str(name).encode("utf8") for name, _ in pairs])
+        values = (ctypes.c_double * max(len(pairs), 1))(*[float(value) for _, value in pairs])
+        shader = _shader(
+            _create(_lib.compushady_compile_wgsl_overrides, source.encode("utf8"), entry_point.encode("utf8"), binary_type, names, values, len(pairs))
+        )
     shader._source = ("wgsl", source, entry_point)
     return shader
 

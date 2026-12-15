@@ -129,3 +129,45 @@ fn test() {
 
         u0.copy_to(u0_readback)
         self.assertEqual(struct.unpack("<I", u0_readback.readback(4))[0], 9)
+
+
+OVERRIDES = """
+override scale: f32 = 2.0;
+@id(7) override bonus: bool = false;
+override count: u32;
+const BASE: f32 = 1.0;
+
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    out[0] = f32(count) * scale + BASE + select(0.0, 100.0, bonus);
+}
+"""
+
+
+class WGSLOverridesTests(unittest.TestCase):
+    def run_with(self, overrides):
+        out = Buffer(16, stride=4)
+        Compute(wgsl.compile(OVERRIDES, "main", overrides=overrides), uav=[out]).dispatch(1, 1, 1)
+        readback = Buffer(16, HEAP_READBACK)
+        out.copy_to(readback)
+        return struct.unpack("<f", readback.readback(4))[0]
+
+    def test_overrides_take_values_and_defaults(self):
+        self.assertEqual(self.run_with({"count": 3}), 7.0)
+        # by name, and by the number of an @id
+        self.assertEqual(self.run_with({"count": 3, "scale": 0.5, 7: True}), 102.5)
+        self.assertEqual(self.run_with([("count", 1), ("7", 1.0)]), 103.0)
+
+    def test_override_mistakes(self):
+        with self.assertRaises(compushady.ShaderError):
+            wgsl.compile(OVERRIDES, "main", overrides={})  # count has no default
+        with self.assertRaises(compushady.ShaderError):
+            wgsl.compile(OVERRIDES, "main", overrides={"count": 1, "missing": 2})
+        with self.assertRaises(compushady.ShaderError):
+            wgsl.compile(OVERRIDES, "main", overrides={"count": 1, "bonus": 1})  # named by its @id
+        with self.assertRaises(compushady.ShaderError):
+            wgsl.compile(OVERRIDES, "main", overrides={"count": -1})  # not a u32
+        with self.assertRaises(ValueError):
+            wgsl.compile(OVERRIDES, "main", overrides={"count": "three"})
