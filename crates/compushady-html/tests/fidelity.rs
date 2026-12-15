@@ -1,0 +1,194 @@
+//! The GPU painter against the CPU reference renderer, document by document.
+#![cfg(feature = "reference")]
+
+mod gpu_common;
+
+use std::time::Duration;
+
+use compushady_html::{DrawDesc, HtmlDesc, HtmlView};
+use gpu_common::{clean, devices, read, target};
+
+const BASE: &str = "<style>html,body{margin:0;background:#101820}div{position:absolute}</style>";
+const SIZE: (u32, u32) = (256, 192);
+
+struct Difference {
+    max: u8,
+    mean: f64,
+    /// Pixels where a channel differs by more than 32.
+    far: usize,
+    worst: (u32, u32),
+}
+
+fn difference(a: &[u8], b: &[u8], width: u32) -> Difference {
+    let (mut max, mut sum, mut far, mut worst) = (0u8, 0u64, 0usize, (0, 0));
+    for (i, (pa, pb)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        let d = pa
+            .iter()
+            .zip(pb)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap();
+        sum += d as u64;
+        if d > 32 {
+            far += 1;
+        }
+        if d > max {
+            max = d;
+            worst = (i as u32 % width, i as u32 / width);
+        }
+    }
+    Difference {
+        max,
+        mean: sum as f64 / (a.len() / 4) as f64,
+        far,
+        worst,
+    }
+}
+
+/// Draws `body` with both painters. `max` bounds any channel of any pixel, `mean` the average
+/// difference, `far` the number of pixels allowed to be more than 32 away (edge pixels).
+fn compare(name: &str, body: &str, scale: f32, max: u8, mean: f64, far: usize) {
+    for device in devices() {
+        let backend = device.backend();
+        let mut view = HtmlView::new(
+            &device,
+            HtmlDesc {
+                width: SIZE.0,
+                height: SIZE.1,
+                scale,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        view.load_html(&format!("{BASE}{body}"));
+        assert!(view.update(Duration::ZERO));
+        let reference = view.render_reference();
+        let texture = target(&device, SIZE.0, SIZE.1);
+        view.render_to(
+            &texture,
+            DrawDesc {
+                clear: Some([0.0; 4]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gpu = read(&device, &texture);
+        let d = difference(&gpu, &reference, SIZE.0);
+        println!(
+            "fidelity: {backend:?} {name}: max {} mean {:.3} far {} worst at {:?}",
+            d.max, d.mean, d.far, d.worst
+        );
+        clean(&device);
+        assert!(
+            d.max <= max && d.mean <= mean && d.far <= far,
+            "{backend:?} {name}: max {} (allowed {max}), mean {:.3} (allowed {mean}), far {} (allowed {far}), worst at {:?}",
+            d.max,
+            d.mean,
+            d.far,
+            d.worst
+        );
+    }
+}
+
+#[test]
+fn rectangles() {
+    compare(
+        "rectangles",
+        "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040'></div>\
+         <div style='left:60.5px;top:40.25px;width:80.5px;height:50.5px;background:rgba(64,160,255,0.6)'></div>\
+         <div style='left:150px;top:100px;width:90.75px;height:70.75px;background:#40c060'></div>",
+        1.0,
+        3,
+        0.05,
+        0,
+    );
+}
+
+#[test]
+fn rounded_rectangles() {
+    compare(
+        "rounded",
+        "<div style='left:10px;top:10px;width:100px;height:60px;background:#e04040;border-radius:12px'></div>\
+         <div style='left:130px;top:10px;width:100px;height:60px;background:#40c060;border-radius:30px 4px 20px 0'></div>\
+         <div style='left:10px;top:90px;width:80px;height:80px;background:rgba(255,255,255,0.7);border-radius:40px'></div>",
+        1.0,
+        40,
+        0.15,
+        0,
+    );
+}
+
+#[test]
+fn borders() {
+    compare(
+        "borders",
+        "<div style='left:10px;top:10px;width:100px;height:60px;border:4px solid #ffd040'></div>\
+         <div style='left:130px;top:10px;width:90px;height:60px;border:3px solid #40c0ff;border-radius:14px'></div>\
+         <div style='left:10px;top:100px;width:100px;height:50px;border-bottom:2px solid #fff;border-left:6px solid #e04040'></div>\
+         <div style='left:130px;top:100px;width:90px;height:50px;border:5px solid;border-color:#e04040 #40c060 #40c0ff #ffd040'></div>",
+        1.0,
+        48,
+        0.25,
+        0,
+    );
+}
+
+#[test]
+fn clips() {
+    compare(
+        "clips",
+        "<div style='left:10px;top:10px;width:100px;height:80px;overflow:hidden'>\
+           <div style='left:-20px;top:-20px;width:90px;height:90px;background:#e04040'></div>\
+           <div style='left:50px;top:40px;width:120px;height:120px;background:#40c060'></div></div>\
+         <div style='left:130px;top:10px;width:100px;height:100px;overflow:hidden;border-radius:24px;background:#203040'>\
+           <div style='left:-10px;top:-10px;width:70px;height:70px;background:#40c0ff'></div>\
+           <div style='left:50px;top:50px;width:80px;height:80px;background:#ffd040'></div></div>",
+        1.0,
+        40,
+        0.15,
+        0,
+    );
+}
+
+#[test]
+fn paths() {
+    // The CSS triangle, and an ellipse: neither is a rectangle or a round-cornered box.
+    compare(
+        "paths",
+        "<div style='left:20px;top:20px;width:0;height:0;border-left:50px solid transparent;border-right:50px solid transparent;border-bottom:80px solid #e04040'></div>\
+         <div style='left:140px;top:30px;width:100px;height:50px;background:#40c0ff;border-radius:50%'></div>\
+         <div style='left:20px;top:120px;width:200px;height:40px;border:3px dashed #ffd040'></div>",
+        1.0,
+        48,
+        0.3,
+        0,
+    );
+}
+
+#[test]
+fn text() {
+    compare(
+        "text",
+        "<div style='left:8px;top:8px;color:#fff;font-size:32px'>Speed 312 km/h</div>\
+         <div style='left:8px;top:60px;color:#40c0ff;font-size:14px'>The quick brown fox jumps over the lazy dog 0123456789</div>\
+         <div style='left:8px;top:90px;color:#ffd040;font-size:11px;font-weight:bold'>ALT 10400 ft / HDG 271 / FUEL 62%</div>\
+         <div style='left:8px;top:120px;color:#e04040;font-size:48px;font-style:italic'>Agy</div>",
+        1.0,
+        96,
+        1.0,
+        60,
+    );
+}
+
+#[test]
+fn scale_two() {
+    compare(
+        "scale2",
+        "<div style='left:5px;top:5px;width:50px;height:30px;background:#e04040;border-radius:6px;border:2px solid #fff'></div>\
+         <div style='left:5px;top:45px;color:#fff;font-size:16px'>Scale 2.0</div>",
+        2.0,
+        96,
+        0.6,
+        30,
+    );
+}
