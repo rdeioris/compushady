@@ -1,4 +1,4 @@
-# compushady-html: HTML/CSS drawn into compushady textures
+# compushady::html: HTML/CSS drawn into compushady textures
 
 Date: 2026-12-15. Status: stages 1 and 2 implemented (headless page; GPU painter for rectangles, borders, clips, text and paths). Layers, gradients, shadows and images are not drawn yet.
 
@@ -10,7 +10,7 @@ change every frame, and the result is composited over a frame the application al
 
 Requirements from the user:
 
-- a new crate in the workspace;
+- a new crate in the workspace (it became a feature-gated module of compushady: see Decisions);
 - all pixel work goes through compushady (no CPU rasterizer at run time, no upload of frames);
 - it draws directly on textures that already exist.
 
@@ -29,6 +29,8 @@ supported by the engine and is out of scope.
 - **Masks on the GPU**: glyphs and arbitrary paths are rasterized by compushady into a mask
   atlas, so shapes that change every frame (needles, horizons, arcs) cost no CPU raster and no
   texture upload.
+- 2026-12-15: lives in the compushady crate as the feature-gated module `compushady::html`, like
+  `compushady::utils` (was planned as a separate crate `compushady-html`).
 
 ## Measurements behind the design (throwaway spike, Blitz + `vello_cpu`)
 
@@ -50,12 +52,17 @@ changing per frame, one thread.
   gradients), 8 rounded-rectangle fills, 6 rounded-rectangle strokes, 6 rounded clips,
   8 opacity groups. No arbitrary paths, shadows, images or filters.
 
-## Crate
+## Module
 
-`crates/compushady-html`, a workspace member, not a default member until it builds on every CI
-target. Blitz needs Rust 1.96, so the crate sets its own `rust-version` (the workspace's is 1.88). Depends on `compushady` (workspace, with `naga` for WGSL), the four Blitz crates,
-`anyrender` and `kurbo`. `vello_cpu` (through `anyrender_vello_cpu`) is a dev-dependency only,
-as the reference renderer in tests.
+`compushady::html` (`crates/compushady/src/html/`), declared next to `compushady::utils` and
+built only with the `html` feature, never on wasm32. `html` is not a default feature: it turns on
+the optional Blitz dependencies (the four Blitz crates, `anyrender`, `peniko`, `kurbo`, `skrifa`,
+`parley` and their helpers) plus `naga`, `dxc` and `spirv-cross`, since the painter's WGSL needs
+naga everywhere, DXC on D3D12 and SPIRV-Cross on Metal. Blitz needs Rust 1.96, so the feature
+does too; compushady's `rust-version` stays the workspace's 1.88 and nothing from Blitz is built
+without the feature. `html-reference` adds `vello_cpu` (through `anyrender_vello_cpu`) as the
+reference renderer for the tests; it is not for run time. The tests are
+`crates/compushady/tests/html_*.rs`, each built only with its feature.
 
 Modules, each with one job:
 
@@ -107,7 +114,7 @@ view.resize(width, height, scale);
 - **`update` and `draw` are separate** so the HUD can be updated at a lower rate than the scene.
   `draw` with nothing changed since the last `update` re-records the same draws: no CPU paint,
   no buffer writes.
-- **Errors**: `compushady_html::Error`; compushady's errors arrive as `Error::Gpu`.
+- **Errors**: `compushady::html::Error`; compushady's errors (`compushady::Error`) arrive as `Error::Gpu`.
 
 ## Painter
 
@@ -188,7 +195,7 @@ atlas.
 
 - Input methods build Blitz `UiEvent`s (`PointerMove`, `PointerDown`, `PointerUp`, `Wheel`,
   `KeyDown`, `KeyUp`, text) in view pixels and run them through an `EventDriver` with the
-  crate's handler. Blitz does hit testing, hover, focus, `:hover`/`:active`, text editing,
+  module's handler. Blitz does hit testing, hover, focus, `:hover`/`:active`, text editing,
   checkbox/radio/label behaviour and scrolling.
 - The handler walks the ancestor chain of each DOM event and queues `HtmlEvent`s:
   `Click { node, id }` (nearest ancestor with an `id`), `Input { node, id, value }` (text
@@ -207,7 +214,7 @@ atlas.
   directory. Anything else fails the request (logged), never the document.
 - System fonts through Blitz's default, plus `add_font(bytes)`.
 
-## C ABI and Python (after the Rust crate works)
+## C ABI and Python (after the Rust module works)
 
 Blitz is large (the spike executable was 24 MB), so it does not go into `compushady_native`.
 A separate cdylib and optional Python package share the caller's device through the native
