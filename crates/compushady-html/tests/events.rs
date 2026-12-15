@@ -109,3 +109,18 @@ fn the_wheel_scrolls_what_is_under_the_pointer() {
     assert_ne!(before, scrolled, "a negative wheel delta scrolls the content");
     assert_eq!(before, back, "the opposite delta scrolls it back");
 }
+
+#[test]
+fn the_wheel_moves_the_pointer_to_its_own_position() {
+    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    page.load_html("<html><body style='margin:0'><div style='position:absolute;left:0;top:0;width:200px;height:100px;overflow:auto'>\
+<div id='inner' style='height:1000px'></div></div></body></html>");
+    page.update(Duration::ZERO);
+    let inner = page.query("#inner").unwrap().unwrap();
+    let before = page.bounds(inner).unwrap().unwrap()[1];
+    page.pointer_move(500.0, 500.0);
+    page.wheel(50.0, 50.0, 0.0, -120.0);
+    page.update(Duration::from_millis(16));
+    let after = page.bounds(inner).unwrap().unwrap()[1];
+    assert_ne!(before, after, "the wheel scrolls what is at its own position, not what was hovered");
+}

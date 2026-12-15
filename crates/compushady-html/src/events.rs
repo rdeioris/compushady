@@ -161,7 +161,15 @@ impl Page {
 
 impl Page {
     /// A wheel or trackpad scroll at a position, by `dx`, `dy` view pixels.
+    ///
+    /// The pointer is moved to `(x, y)` first (the buttons held stay as they are), because
+    /// Blitz scrolls what is hovered: the wheel acts on what is at that position.
+    ///
+    /// The sign is the wheel convention of winit, SDL and GLFW, the opposite of the web's
+    /// `deltaY`: a positive `dy` scrolls toward the top of the page, a negative `dy` scrolls
+    /// down. Likewise a positive `dx` scrolls toward the left edge, a negative one to the right.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.pointer_move(x, y);
         let s = self.desc.scale as f64;
         let event = BlitzWheelEvent {
             delta: BlitzWheelDelta::Pixels(dx as f64 / s, dy as f64 / s),
