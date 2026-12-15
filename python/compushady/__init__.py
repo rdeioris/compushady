@@ -1643,6 +1643,23 @@ class DensityMap(Texture2D):
         self.format = DENSITY_MAP_FORMAT
         self.handle = self.device.create_density_map(width, height)
 
+    @classmethod
+    def adopt(cls, image, width, height, device=None, owner=None):
+        """The density map someone else made and owns: ``image`` is the ``VkImage`` handle (an
+        int) of ``width`` x ``height`` texels an OpenXR runtime hands out for a foveated
+        swapchain (``XrSwapchainImageFoveationVulkanFB``), in
+        ``VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT``, where it stays. A pass takes it
+        with ``CommandList.set_density_map`` like any other map; it is never written or copied
+        here (``upload_densities`` raises ValueError), and it must outlive this object and the
+        lists that use it. ``owner`` is kept referenced. NotImplementedError without
+        ``device.has_density_map``."""
+        self = cls.__new__(cls)
+        self.device = device if device else get_current_device()
+        self.heap = None
+        self.format = DENSITY_MAP_FORMAT
+        self.handle = self.device.adopt_density_map(image, width, height, owner)
+        return self
+
     def upload_densities(self, densities):
         """Write one ``(across, down)`` pair per texel, row by row from the top left
         (``width * height`` of them), or a single pair for every texel: each from just above 0

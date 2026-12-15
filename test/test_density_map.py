@@ -62,6 +62,8 @@ class DensityMapTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             DensityMap(8, 8)
         with self.assertRaises(NotImplementedError):
+            DensityMap.adopt(1, 8, 8)
+        with self.assertRaises(NotImplementedError):
             raster(density_map=True)
         with self.assertRaises(NotImplementedError):
             Texture2D(SIZE, SIZE, R8G8B8A8_UNORM, subsampled=True)

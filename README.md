@@ -1354,12 +1354,19 @@ commands.end_render()
   addressing, no anisotropy, no comparison), which puts the regions back where they belong. It
   cannot be copied, read back, presented or bound as a UAV.
 * Densities are a hint: a device rounds them to what it can do.
+* An OpenXR runtime that foveates a swapchain (`XR_FB_foveation`) hands out the density map of
+  each image (`XrSwapchainImageFoveationVulkanFB`): `DensityMap.adopt(image, width, height)`
+  wraps that `VkImage` (an int), and passes take it like a map of your own. It stays the
+  runtime's: it is never written or copied here, and it rests in
+  `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT`. The colour images of such a swapchain are adopted
+  subsampled when the runtime created them so.
 
-In Rust: `Device::density_map_limits`, `create_density_map`, `upload_densities`,
+In Rust: `Device::density_map_limits`, `create_density_map`, `adopt_density_map`, `upload_densities`,
 `CommandList::set_density_map`, `RasterizerDesc::density_map`, `TextureDesc::subsampled` and
 `SamplerDesc::subsampled`; a device adopted from another Vulkan application says it enabled the
 extension with `NATIVE_VULKAN_FRAGMENT_DENSITY_MAP` (and `..._PLAIN_TARGETS`). In C:
 `compushady_device_density_map_limits`, `compushady_device_create_density_map`,
+`compushady_device_adopt_density_map`,
 `compushady_device_upload_densities`, `compushady_command_list_set_density_map`, `density_map`
 in `CompushadyRasterizerDesc2`, `COMPUSHADY_RESOURCE_SUBSAMPLED` and
 `compushady_device_create_sampler3` with `COMPUSHADY_SAMPLER_SUBSAMPLED`.

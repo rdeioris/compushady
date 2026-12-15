@@ -790,6 +790,7 @@ _sig("compushady_command_list_resolve_queries", [_vp, _vp, _u32, _u32, _vp, _u64
 _sig("compushady_device_has_density_map", [_vp], _u32)
 _sig("compushady_device_density_map_limits", [_vp, _vp])
 _sig("compushady_device_create_density_map", [_vp, _u32, _u32, _out])
+_sig("compushady_device_adopt_density_map", [_vp, ctypes.POINTER(_NativeResource), _u32, _u32, _out])
 _sig("compushady_device_upload_densities", [_vp, _vp, ctypes.POINTER(ctypes.c_float), _usize])
 _sig("compushady_command_list_set_density_map", [_vp, _vp])
 _sig("compushady_device_has_tessellation", [_vp], _u32)
@@ -2054,6 +2055,13 @@ class Device(_Handle):
 
     def create_density_map(self, width, height):
         return Resource(_create(_lib.compushady_device_create_density_map, self, width, height), None)
+
+    def adopt_density_map(self, image, width, height, owner=None):
+        # version 1, the VkImage alone, NATIVE_STATE_DENSITY_MAP
+        native = _NativeResource(1, (ctypes.c_uint64 * 2)(image, 0), 0, 3)
+        resource = Resource(_create(_lib.compushady_device_adopt_density_map, self, ctypes.byref(native), width, height), None)
+        resource._owner = owner
+        return resource
 
     def upload_densities(self, map, densities):
         """``densities``: one (across, down) pair of floats per texel of ``map``."""

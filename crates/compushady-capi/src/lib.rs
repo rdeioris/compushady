@@ -917,6 +917,33 @@ pub unsafe extern "C" fn compushady_device_adopt_texture(
     })
 }
 
+/// A density map someone else made and owns, of `width` x `height` texels: the image an OpenXR
+/// runtime hands out for a foveated swapchain (`XrSwapchainImageFoveationVulkanFB`). `native`
+/// is filled by hand: `version` 1, `handles[0]` the `VkImage` (R8G8_UNORM, FRAGMENT_DENSITY_MAP
+/// usage), `handles[1]` and `offset` 0, `state` `COMPUSHADY_NATIVE_STATE_DENSITY_MAP`: the image
+/// is in FRAGMENT_DENSITY_MAP_OPTIMAL_EXT and stays there. Render passes take the result with
+/// `compushady_command_list_set_density_map`; it is never written or copied here. The image
+/// outlives the result and every submission that uses it. Vulkan devices with density maps
+/// only (`COMPUSHADY_ERROR_UNSUPPORTED` otherwise).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_adopt_density_map(
+    device: *const CompushadyDevice,
+    native: *const cs::NativeResource,
+    width: u32,
+    height: u32,
+    resource: *mut *mut CompushadyResource,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let n = unsafe { native.as_ref() }.ok_or_else(|| value_error("NULL native resource".into()))?;
+        let r = unsafe { d.0.adopt_density_map(n, width, height) }.check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// `state` of a native resource handed to `compushady_device_adopt_density_map`.
+pub const COMPUSHADY_NATIVE_STATE_DENSITY_MAP: u32 = cs::NATIVE_STATE_DENSITY_MAP;
+
 /// Writes the memory of `resource`, created shared, as a `SharedMemory` (80 bytes: version,
 /// handle_type, handle, size, offset, dedicated, memory_type, dimension, format, width, height,
 /// depth, slices, mips, mutable_format, resource_size) for another API or device to import:
@@ -7373,6 +7400,9 @@ float4 ps() : SV_Target0 { return 1; }
             } else {
                 assert_eq!(unsafe { compushady_device_density_map_limits(&d, &mut limits) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
                 assert_eq!(unsafe { compushady_device_create_density_map(&d, 4, 4, &mut map) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                let native = cs::NativeResource { version: cs::NATIVE_VERSION, handles: [1, 0], offset: 0, state: COMPUSHADY_NATIVE_STATE_DENSITY_MAP };
+                assert_eq!(unsafe { compushady_device_adopt_density_map(&d, &native, 4, 4, &mut map) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                assert_eq!(unsafe { compushady_device_adopt_density_map(&d, ptr::null(), 4, 4, &mut map) }, COMPUSHADY_ERROR_VALUE, "{backend:?}");
                 assert_eq!(unsafe { compushady_device_create_sampler3(&d, &s, COMPUSHADY_SAMPLER_SUBSAMPLED, &mut sampler) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
                 assert_eq!(unsafe { compushady_device_create_texture2(&d, &subsampled, ptr::null(), 0, &mut map) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
             }
