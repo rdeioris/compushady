@@ -135,6 +135,23 @@ pub fn to_spirv_with(module: &Module, entry_point: &str, options: crate::shaders
     Ok((bytes, ep.name.clone(), ep.workgroup_size))
 }
 
+/// `source` with every `override` replaced by a value: the one in `overrides` (by name, or by
+/// the decimal number of its `@id`), else its default. What is left has no overrides, so every
+/// compile of it (SPIR-V, HLSL, MSL, wgpu) is the ordinary one.
+pub fn resolve_overrides(source: &str, overrides: &[(&str, f64)]) -> Result<String> {
+    let module = parse_wgsl(source)?;
+    let info = validate(&module)?;
+    for (name, _) in overrides {
+        let id: Option<u16> = name.parse().ok();
+        if !module.overrides.iter().any(|(_, o)| if o.id.is_some() { o.id == id } else { o.name.as_deref() == Some(*name) }) {
+            return Err(shader_error(format!("the shader has no override `{name}` (an override with an @id is named by its number)"), Vec::new()));
+        }
+    }
+    let constants: naga::back::PipelineConstants = overrides.iter().map(|(name, value)| (name.to_string(), *value)).collect();
+    let (module, info) = naga::back::pipeline_constants::process_overrides(&module, &info, None, &constants).map_err(|e| shader_error(format!("{e}"), Vec::new()))?;
+    naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).map_err(|e| shader_error(format!("{e}"), Vec::new()))
+}
+
 /// WGSL text for a module (used by the wgpu/WebGPU path and for debugging).
 pub fn to_wgsl(module: &Module) -> Result<String> {
     let info = validate(module)?;

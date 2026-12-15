@@ -838,6 +838,25 @@ pub fn wgsl_with(source: impl Into<String>, entry_point: &str, options: WgslOpti
     Shader::new(Source::Wgsl { source: source.into(), entry_point: entry_point.into(), options })
 }
 
+/// WGSL source with `override` declarations, each given its value now: `overrides` by name (or
+/// by the decimal number of its `@id`), the others their defaults. This is WGSL's pipeline
+/// constants, resolved when the shader is made: one source gives a [`Shader`] per set of
+/// values, each compiled and cached like any other (HLSL has `CompileOptions::defines` for the
+/// same purpose). An override without a value or a default, a name the shader does not
+/// declare, or a value its type cannot hold is `Error::Shader`. `Error::Unsupported` without
+/// the `naga` feature.
+pub fn wgsl_overrides(source: &str, entry_point: &str, options: WgslOptions, overrides: &[(&str, f64)]) -> Result<Shader> {
+    #[cfg(feature = "naga")]
+    {
+        Ok(wgsl_with(naga_compile::resolve_overrides(source, overrides)?, entry_point, options))
+    }
+    #[cfg(not(feature = "naga"))]
+    {
+        let _ = (source, entry_point, options, overrides);
+        Err(unsupported("WGSL overrides", ShaderBinaryType::Spirv))
+    }
+}
+
 /// GLSL compute shader source.
 pub fn glsl(source: impl Into<String>, entry_point: &str) -> Shader {
     Shader::new(Source::Glsl { source: source.into(), entry_point: entry_point.into() })
