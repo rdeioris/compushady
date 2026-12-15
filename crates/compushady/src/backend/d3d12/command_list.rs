@@ -1113,6 +1113,10 @@ fn compute(p: &dyn Any) -> Result<&D3d12Compute> {
     p.downcast_ref::<D3d12Compute>().ok_or_else(|| Error::Value("Expected a d3d12 pipeline".into()))
 }
 
+fn queries(q: &dyn crate::backend::QueriesImpl) -> Result<&super::D3d12Queries> {
+    q.as_any().downcast_ref::<super::D3d12Queries>().ok_or_else(|| Error::Value("Expected d3d12 queries".into()))
+}
+
 fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<&super::D3d12Timestamps> {
     q.as_any().downcast_ref::<super::D3d12Timestamps>().ok_or_else(|| Error::Value("Expected d3d12 timestamps".into()))
 }
@@ -1402,6 +1406,21 @@ impl CommandListImpl for D3d12CommandList {
                 self.list()?.RSSetScissorRects(&[RECT { left: r.x as i32, top: r.y as i32, right: (r.x + r.width) as i32, bottom: (r.y + r.height) as i32 }]);
             },
             Op::SetBlendConstant(c) => unsafe { self.list()?.OMSetBlendFactor(Some(&c)) },
+            // A D3D12 query is ready to begin again as it is.
+            Op::ResetQuery { .. } => {}
+            Op::BeginQuery { queries: q, index } => {
+                let q = queries(q)?;
+                unsafe { self.list()?.BeginQuery(&q.heap, q.query_type(), index) };
+            }
+            Op::EndQuery { queries: q, index } => {
+                let q = queries(q)?;
+                unsafe { self.list()?.EndQuery(&q.heap, q.query_type(), index) };
+            }
+            Op::ResolveQueries { queries: q, first, count, dst, offset } => {
+                let q = queries(q)?;
+                unsafe { self.list()?.ResolveQueryData(&q.heap, q.query_type(), first, count, &resource(dst)?.resource, offset) };
+                self.content = true;
+            }
             Op::SetDepthBounds(min, max) => {
                 let list1: ID3D12GraphicsCommandList1 = self.list()?.cast().map_err(|_| Error::Unsupported("the depth bounds test (ID3D12GraphicsCommandList1)".into()))?;
                 unsafe { list1.OMSetDepthBounds(min, max) };

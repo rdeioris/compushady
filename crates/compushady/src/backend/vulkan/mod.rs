@@ -2743,6 +2743,31 @@ impl Logical {
     }
 }
 
+/// An occlusion or pipeline statistics query pool.
+pub(crate) struct VulkanQueries {
+    logical: Arc<Logical>,
+    pub(crate) pool: vk::QueryPool,
+    pub(crate) kind: crate::QueryKind,
+    /// Occlusion queries count samples (`occlusionQueryPrecise`).
+    pub(crate) precise: bool,
+}
+
+impl Drop for VulkanQueries {
+    fn drop(&mut self) {
+        // Lists and fences keep this object alive until their work is done.
+        unsafe { self.logical.device.destroy_query_pool(self.pool, None) };
+    }
+}
+
+impl super::QueriesImpl for VulkanQueries {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn set_label(&self, label: &str) {
+        self.logical.name(self.pool, label);
+    }
+}
+
 /// A timestamp query pool.
 pub(crate) struct VulkanTimestamps {
     logical: Arc<Logical>,
@@ -3041,6 +3066,8 @@ impl DeviceImpl for VulkanDevice {
             vertex_buffers: l.is_some(),
             depth_clamp: l.as_ref().is_some_and(|l| l.features.depth_clamp != 0),
             depth_bounds: l.as_ref().is_some_and(|l| l.features.depth_bounds != 0),
+            occlusion_queries: l.is_some(),
+            pipeline_statistics: l.as_ref().is_some_and(|l| l.features.pipeline_statistics_query != 0),
         }
     }
     fn shader_binary_type(&self) -> ShaderBinaryType {
@@ -3175,6 +3202,31 @@ impl DeviceImpl for VulkanDevice {
         let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(count);
         let pool = unsafe { logical.device.create_query_pool(&info, None) }.map_err(lost_or("unable to create a timestamp query pool"))?;
         Ok(Arc::new(VulkanTimestamps { logical, pool }))
+    }
+    fn create_queries(&self, kind: crate::QueryKind, count: u32) -> Result<Arc<dyn super::QueriesImpl>> {
+        let logical = self.logical()?;
+        use vk::QueryPipelineStatisticFlags as S;
+        let info = match kind {
+            crate::QueryKind::Occlusion => vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION),
+            // Every counter, in the order of `PipelineStatistics`.
+            crate::QueryKind::PipelineStatistics => vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).pipeline_statistics(
+                S::INPUT_ASSEMBLY_VERTICES
+                    | S::INPUT_ASSEMBLY_PRIMITIVES
+                    | S::VERTEX_SHADER_INVOCATIONS
+                    | S::GEOMETRY_SHADER_INVOCATIONS
+                    | S::GEOMETRY_SHADER_PRIMITIVES
+                    | S::CLIPPING_INVOCATIONS
+                    | S::CLIPPING_PRIMITIVES
+                    | S::FRAGMENT_SHADER_INVOCATIONS
+                    | S::TESSELLATION_CONTROL_SHADER_PATCHES
+                    | S::TESSELLATION_EVALUATION_SHADER_INVOCATIONS
+                    | S::COMPUTE_SHADER_INVOCATIONS,
+            ),
+        }
+        .query_count(count);
+        let pool = unsafe { logical.device.create_query_pool(&info, None) }.map_err(lost_or("unable to create a query pool"))?;
+        let precise = logical.features.occlusion_query_precise != 0;
+        Ok(Arc::new(VulkanQueries { logical, pool, kind, precise }))
     }
     /// Read fresh on every call: MoltenVK updates `timestampPeriod` at run time.
     fn timestamp_period_ns(&self) -> f64 {

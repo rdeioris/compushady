@@ -34,6 +34,14 @@ pub(crate) struct Written {
 }
 
 impl Written {
+    /// The record of a new set of `count` slots of `device`, all unwritten.
+    pub(crate) fn new(device: &Device, count: u32) -> Arc<Self> {
+        let written = Arc::new(Written { slots: Mutex::new(vec![Slot::Unwritten; count as usize]), state: Arc::downgrade(&device.state) });
+        // Whatever an object freed at this address left is not this set's.
+        device.state.lock().unwrap_or_else(|e| e.into_inner()).forget(written.key());
+        written
+    }
+
     /// The tracker key of the set.
     pub(crate) fn key(self: &Arc<Self>) -> crate::tracker::ResourceKey {
         Arc::as_ptr(self) as usize
@@ -96,9 +104,7 @@ impl Device {
             return Err(Error::Value("a TimestampQueries needs at least one slot".into()));
         }
         let inner = self.observe(self.inner.create_timestamps(count))?;
-        let written = Arc::new(Written { slots: Mutex::new(vec![Slot::Unwritten; count as usize]), state: Arc::downgrade(&self.state) });
-        // Whatever an object freed at this address left is not this set's.
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).forget(written.key());
+        let written = Written::new(self, count);
         Ok(TimestampQueries { inner, count, device: self.clone(), written })
     }
 

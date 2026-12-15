@@ -1965,6 +1965,9 @@ impl CommandList {
         if self.pass.is_none() {
             return Err(Error::Value("end_render without begin_render".into()));
         }
+        if self.pass.as_ref().is_some_and(|p| !p.queries_open.is_empty()) {
+            return Err(Error::Value("end_render with a query open: end_query first".into()));
+        }
         // On an open group the pass stays open: the caller can still pop it.
         self.groups.leave_pass()?;
         let mut pass = self.pass.take().expect("checked above");
@@ -1997,6 +2000,11 @@ impl CommandList {
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store, resolve)| ColorTargetImpl { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil, resolve)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil, resolve: resolve.as_ref() });
         let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
+        for c in &pass.commands {
+            if let PassCommand::BeginQuery { queries, index } = c {
+                self.inner.record(Op::ResetQuery { queries: &**queries, index: *index })?;
+            }
+        }
         self.inner.record(Op::BeginRender { pass: &rp })?;
         for c in &pass.commands {
             match c {
@@ -2054,6 +2062,119 @@ impl CommandList {
             self.log.push(LoggedOp::SetBlendConstant(c));
         }
         Ok(())
+    }
+
+    /// This list's record of the queries of `q`, created (and `q` kept alive) on first use.
+    fn list_queries(&mut self, q: &crate::Queries) -> &mut ListTimestamps {
+        let i = match self.timestamps.iter().position(|t| Arc::ptr_eq(&t.written, &q.written)) {
+            Some(i) => i,
+            None => {
+                self.timestamps.push(ListTimestamps { written: q.written.clone(), local: vec![Slot::Unwritten; q.count() as usize] });
+                if self.kept.insert(Arc::as_ptr(&q.inner) as *const () as usize) {
+                    self.keep.push(keep(q.inner.clone()));
+                }
+                self.timestamps.len() - 1
+            }
+        };
+        &mut self.timestamps[i]
+    }
+
+    /// Count the following draws of the open render pass into query `index` of `queries`,
+    /// until [`end_query`](Self::end_query). One query of a kind is open at a time, and a
+    /// query is begun once in a pass. Not in multiview passes (`Error::Unsupported`).
+    pub fn begin_query(&mut self, queries: &crate::Queries, index: u32) -> Result<()> {
+        let result = self.begin_query_now(queries, index);
+        self.logged(result, || LoggedOp::BeginQuery { queries: queries.clone(), index })
+    }
+
+    fn begin_query_now(&mut self, queries: &crate::Queries, index: u32) -> Result<()> {
+        self.usable()?;
+        self.check_device(&queries.device)?;
+        if index >= queries.count() {
+            return Err(Error::Value(format!("query {index} is outside the {} queries", queries.count())));
+        }
+        let (key, kind) = (queries.written.key(), queries.kind());
+        let pass = self.open_pass("begin_query")?;
+        if pass.views > 1 {
+            return Err(Error::Unsupported("queries in a multiview render pass".into()));
+        }
+        if pass.queries_open.iter().any(|(_, _, k)| *k == kind) {
+            return Err(Error::Value(format!("a {kind:?} query is already open: one at a time")));
+        }
+        if pass.queries_begun.contains(&(key, index)) {
+            return Err(Error::Value(format!("query {index} was already begun in this render pass")));
+        }
+        pass.queries_open.push((key, index, kind));
+        pass.queries_begun.push((key, index));
+        pass.commands.push(PassCommand::BeginQuery { queries: queries.inner.clone(), index });
+        self.list_queries(queries);
+        Ok(())
+    }
+
+    /// Stop counting into query `index` of `queries` (open in this render pass).
+    pub fn end_query(&mut self, queries: &crate::Queries, index: u32) -> Result<()> {
+        let result = self.end_query_now(queries, index);
+        self.logged(result, || LoggedOp::EndQuery { queries: queries.clone(), index })
+    }
+
+    fn end_query_now(&mut self, queries: &crate::Queries, index: u32) -> Result<()> {
+        self.usable()?;
+        let key = queries.written.key();
+        let pass = self.open_pass("end_query")?;
+        let Some(open) = pass.queries_open.iter().position(|(k, i, _)| *k == key && *i == index) else {
+            return Err(Error::Value(format!("end_query of query {index}, which is not open in this render pass")));
+        };
+        pass.queries_open.remove(open);
+        pass.commands.push(PassCommand::EndQuery { queries: queries.inner.clone(), index });
+        self.list_queries(queries).local[index as usize] = Slot::Written;
+        Ok(())
+    }
+
+    /// Write the results of queries `range` into `buffer` at `offset` (a multiple of 8),
+    /// [`QueryKind::result_size`](crate::QueryKind::result_size) bytes each: a u64 for
+    /// occlusion, a [`PipelineStatistics`](crate::PipelineStatistics) for statistics. Outside
+    /// render passes, on a main list. Every query of the range must have been written, in this
+    /// list or by a list already submitted (`Error::Value` otherwise).
+    pub fn resolve_queries(&mut self, queries: &crate::Queries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
+        let result = self.resolve_queries_now(queries, range.clone(), buffer, offset);
+        self.logged(result, || LoggedOp::ResolveQueries { queries: queries.clone(), range, buffer: buffer.clone(), offset })
+    }
+
+    fn resolve_queries_now(&mut self, queries: &crate::Queries, range: std::ops::Range<u32>, buffer: &Buffer, offset: u64) -> Result<()> {
+        self.usable()?;
+        self.not_in_pass("resolve_queries")?;
+        if self.kind != QueueKind::Main {
+            return Err(Error::Value("resolve_queries on a main command list only".into()));
+        }
+        self.check_device(&queries.device)?;
+        self.check_device(&buffer.device)?;
+        if !buffer.info().is_buffer() || buffer.inner.is_view() || buffer.inner.is_acceleration_structure() {
+            return Err(Error::Value("resolve_queries writes into a Buffer".into()));
+        }
+        if buffer.info().heap_type == HeapType::Upload {
+            return Err(Error::Value("resolve_queries cannot write an Upload buffer: use a Default or Readback one".into()));
+        }
+        if range.start >= range.end || range.end > queries.count() {
+            return Err(Error::Value(format!("query range {range:?} is empty or outside the {} queries", queries.count())));
+        }
+        if offset % 8 != 0 {
+            return Err(Error::Value(format!("resolve offset {offset} is not a multiple of 8")));
+        }
+        let n = range.end - range.start;
+        let end = offset.checked_add(queries.kind().result_size() * n as u64);
+        if !end.is_some_and(|end| end <= buffer.size()) {
+            return Err(Error::Value(format!("resolving {n} queries at offset {offset} does not fit the {} bytes of the buffer", buffer.size())));
+        }
+        let committed = queries.written.slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let local = self.list_queries(queries).local.clone();
+        if let Some(i) = range.clone().find(|i| local[*i as usize] == Slot::Unwritten && committed[*i as usize] == Slot::Unwritten) {
+            return Err(Error::Value(format!("query {i} was never written: a resolve reads queries ended in this list or in a submitted one")));
+        }
+        let mut uses = self.take_uses();
+        self.resource_use(&mut uses, buffer, Access::CopyDst, Stages::TRANSFER)?;
+        let result = self.run(&uses, false, Op::ResolveQueries { queries: queries.inner.as_ref(), first: range.start, count: n, dst: buffer.inner.as_ref(), offset });
+        self.uses = uses;
+        result
     }
 
     /// The range of the depth bounds test for the following draws of the open render pass

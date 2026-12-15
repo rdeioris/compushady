@@ -309,6 +309,7 @@ impl CommandListImpl for WgpuCommandList {
             Op::SetShadingRate(_) => return Err(Error::Unsupported("variable rate shading on the wgpu backend".into())),
             Op::SetVertexBuffer { .. } => return Err(Error::Unsupported("vertex buffers on the wgpu backend".into())),
             Op::SetDepthBounds(..) => return Err(Error::Unsupported("the depth bounds test on the wgpu backend".into())),
+            Op::ResetQuery { .. } | Op::BeginQuery { .. } | Op::EndQuery { .. } | Op::ResolveQueries { .. } => return Err(Error::Unsupported("queries on the wgpu backend".into())),
             Op::SetBlendConstant([r, g, b, a]) => self.render()?.set_blend_constant(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
             Op::SetIndexBuffer { buffer, offset, format } => {
                 let b = as_wgpu(buffer)?.buffer().ok_or_else(|| Error::Value("index buffers must be Buffers".into()))?;

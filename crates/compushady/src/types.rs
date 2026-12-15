@@ -212,6 +212,13 @@ pub struct Capabilities {
     /// and [`CommandList::set_depth_bounds`](crate::CommandList::set_depth_bounds)): D3D12 with
     /// `DepthBoundsTestSupported`, Vulkan with `depthBounds`.
     pub depth_bounds: bool,
+    /// Occlusion queries ([`Device::create_queries`](crate::Device::create_queries) with
+    /// [`QueryKind::Occlusion`](crate::QueryKind::Occlusion)): D3D12 and Vulkan.
+    pub occlusion_queries: bool,
+    /// Pipeline statistics queries
+    /// ([`QueryKind::PipelineStatistics`](crate::QueryKind::PipelineStatistics)): D3D12, and
+    /// Vulkan with `pipelineStatisticsQuery`.
+    pub pipeline_statistics: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline

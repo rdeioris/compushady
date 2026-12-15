@@ -219,6 +219,8 @@ pub(crate) enum PassCommand {
     SetScissor(Rect),
     SetBlendConstant([f32; 4]),
     SetDepthBounds(f32, f32),
+    BeginQuery { queries: Arc<dyn crate::backend::QueriesImpl>, index: u32 },
+    EndQuery { queries: Arc<dyn crate::backend::QueriesImpl>, index: u32 },
     SetShadingRate(crate::ShadingRate),
     SetIndexBuffer { buffer: Arc<dyn ResourceImpl>, offset: u64, format: IndexFormat },
     SetVertexBuffer { slot: u32, buffer: Arc<dyn ResourceImpl>, offset: u64 },
@@ -241,6 +243,8 @@ impl PassCommand {
             Self::SetScissor(r) => Op::SetScissor(*r),
             Self::SetBlendConstant(c) => Op::SetBlendConstant(*c),
             Self::SetDepthBounds(min, max) => Op::SetDepthBounds(*min, *max),
+            Self::BeginQuery { queries, index } => Op::BeginQuery { queries: &**queries, index: *index },
+            Self::EndQuery { queries, index } => Op::EndQuery { queries: &**queries, index: *index },
             Self::SetShadingRate(r) => Op::SetShadingRate(*r),
             Self::SetIndexBuffer { buffer, offset, format } => Op::SetIndexBuffer { buffer: &**buffer, offset: *offset, format: *format },
             Self::SetVertexBuffer { slot, buffer, offset } => Op::SetVertexBuffer { slot: *slot, buffer: &**buffer, offset: *offset },
@@ -310,6 +314,10 @@ pub(crate) struct OpenPass {
     pub shading_rate_set: bool,
     /// A draw or mesh dispatch was recorded in the pass.
     pub drawn: bool,
+    /// The queries open now: (set, index, kind).
+    pub queries_open: Vec<(usize, u32, crate::QueryKind)>,
+    /// Every query begun in the pass: (set, index).
+    pub queries_begun: Vec<(usize, u32)>,
     pub commands: Vec<PassCommand>,
     /// The distinct pipelines and binding versions of the commands, which name them by index:
     /// a draw repeating the last ones copies no `Arc` (the list holds them all anyway).
@@ -329,7 +337,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
+        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
     }
 
     /// The index of `p` among the pass's pipelines, added if it is not the last one.

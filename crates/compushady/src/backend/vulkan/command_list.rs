@@ -222,6 +222,10 @@ fn pipeline(p: &dyn Any) -> Result<&VulkanCompute> {
     p.downcast_ref::<VulkanCompute>().ok_or_else(|| Error::Value("Expected a vulkan pipeline".into()))
 }
 
+fn queries(q: &dyn crate::backend::QueriesImpl) -> Result<&super::VulkanQueries> {
+    q.as_any().downcast_ref::<super::VulkanQueries>().ok_or_else(|| Error::Value("Expected vulkan queries".into()))
+}
+
 fn timestamps(q: &dyn crate::backend::TimestampsImpl) -> Result<vk::QueryPool> {
     Ok(q.as_any().downcast_ref::<super::VulkanTimestamps>().ok_or_else(|| Error::Value("Expected vulkan timestamps".into()))?.pool)
 }
@@ -703,6 +707,25 @@ impl CommandListImpl for VulkanCommandList {
                 let d = &logical.device;
                 let rect = vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.width, height: r.height } };
                 unsafe { d.cmd_set_scissor(cmd, 0, &[rect]) };
+            }
+            Op::ResetQuery { queries: q, index } => {
+                let q = queries(q)?;
+                unsafe { self.logical.device.cmd_reset_query_pool(cmd, q.pool, index, 1) };
+            }
+            Op::BeginQuery { queries: q, index } => {
+                let q = queries(q)?;
+                let flags = if q.precise && q.kind == crate::QueryKind::Occlusion { vk::QueryControlFlags::PRECISE } else { vk::QueryControlFlags::empty() };
+                unsafe { self.logical.device.cmd_begin_query(cmd, q.pool, index, flags) };
+            }
+            Op::EndQuery { queries: q, index } => {
+                let q = queries(q)?;
+                unsafe { self.logical.device.cmd_end_query(cmd, q.pool, index) };
+            }
+            Op::ResolveQueries { queries: q, first, count, dst, offset } => {
+                let q = queries(q)?;
+                let buffer = resource(dst)?.buffer().ok_or_else(|| Error::Value("resolve_queries writes into a Buffer".into()))?;
+                let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+                unsafe { self.logical.device.cmd_copy_query_pool_results(cmd, q.pool, first, count, buffer, offset, q.kind.result_size(), flags) };
             }
             Op::SetDepthBounds(min, max) => {
                 let logical = self.logical.clone();

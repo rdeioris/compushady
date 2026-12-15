@@ -1060,6 +1060,33 @@ impl D3d12Timestamps {
     }
 }
 
+/// An occlusion or pipeline statistics query heap.
+pub(crate) struct D3d12Queries {
+    pub(crate) heap: ID3D12QueryHeap,
+    pub(crate) kind: crate::QueryKind,
+}
+
+impl D3d12Queries {
+    pub(crate) fn query_type(&self) -> D3D12_QUERY_TYPE {
+        match self.kind {
+            crate::QueryKind::Occlusion => D3D12_QUERY_TYPE_OCCLUSION,
+            crate::QueryKind::PipelineStatistics => D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+        }
+    }
+}
+
+unsafe impl Send for D3d12Queries {}
+unsafe impl Sync for D3d12Queries {}
+
+impl super::QueriesImpl for D3d12Queries {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn set_label(&self, label: &str) {
+        set_name(&self.heap, label);
+    }
+}
+
 unsafe impl Send for D3d12Timestamps {}
 unsafe impl Sync for D3d12Timestamps {}
 
@@ -1385,6 +1412,8 @@ impl DeviceImpl for D3d12Device {
             max_views: if l.as_ref().is_some_and(|l| l.view_instancing) { D3D12_MAX_VIEW_INSTANCE_COUNT } else { 0 },
             depth_clamp: true,
             depth_bounds: l.as_ref().is_some_and(|l| l.depth_bounds),
+            occlusion_queries: true,
+            pipeline_statistics: true,
         }
     }
     fn int64_ops(&self) -> bool {
@@ -1650,6 +1679,17 @@ impl DeviceImpl for D3d12Device {
         let mut heap: Option<ID3D12QueryHeap> = None;
         unsafe { l.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 }, &mut heap) }.map_err(hr("Unable to create a timestamp query heap"))?;
         Ok(Arc::new(D3d12Timestamps { heap: heap.ok_or_else(|| Error::Backend("Unable to create a timestamp query heap".into()))?, copy: Mutex::default(), label: Mutex::default(), count }))
+    }
+
+    fn create_queries(&self, kind: crate::QueryKind, count: u32) -> Result<Arc<dyn super::QueriesImpl>> {
+        let l = self.logical()?;
+        let ty = match kind {
+            crate::QueryKind::Occlusion => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+            crate::QueryKind::PipelineStatistics => D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { l.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: ty, Count: count, NodeMask: 0 }, &mut heap) }.map_err(hr("Unable to create a query heap"))?;
+        Ok(Arc::new(D3d12Queries { heap: heap.ok_or_else(|| Error::Backend("Unable to create a query heap".into()))?, kind }))
     }
 
     fn timestamp_period_ns(&self) -> f64 {

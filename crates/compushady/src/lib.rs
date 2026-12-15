@@ -34,6 +34,7 @@ mod micromap;
 mod mips;
 mod native;
 mod oplog;
+mod queries;
 mod queue;
 mod groups;
 #[cfg(any(test, all(windows, feature = "d3d12")))]
@@ -85,6 +86,7 @@ pub use format::{Format, Plane, PlaneInfo};
 pub use rasterizer::{DISPATCH_MESH_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE, DispatchMeshIndirect, DrawIndirect, Rasterizer, RasterizerDesc, Shading};
 pub use raster_state::{BlendComponent, BlendFactor, BlendOp, BlendState, ColorWrites, CompareOp, CullMode, DepthBias, DepthState, Topology};
 pub use raytracer::{DISPATCH_RAYS_ARGS_SIZE, HitGroup, RayTracer, RayTracerDesc};
+pub use queries::{PipelineStatistics, Queries, QueryKind};
 pub use queue::Queue;
 pub use shared::{
     SHARED_FENCE_D3D12_FENCE, SHARED_FENCE_METAL_EVENT, SHARED_FENCE_OPAQUE_FD, SHARED_HANDLE_IOSURFACE, SHARED_FENCE_OPAQUE_WIN32, SHARED_FENCE_VERSION, SHARED_HANDLE_D3D11_TEXTURE, SHARED_HANDLE_D3D12_RESOURCE, SHARED_HANDLE_OPAQUE_FD,

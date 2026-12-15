@@ -400,6 +400,10 @@ pub trait DeviceImpl: Send + Sync {
     fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
         Err(crate::Error::Unsupported(format!("timestamps on the {} backend", self.backend().name())))
     }
+    /// `count` queries of `kind` (the core checks `count > 0` and the capability).
+    fn create_queries(&self, kind: crate::QueryKind, _count: u32) -> Result<Arc<dyn QueriesImpl>> {
+        Err(crate::Error::Unsupported(format!("{kind:?} queries on the {} backend", self.backend().name())))
+    }
     /// `resolve_timestamps` writes its destination only after the list's work (Metal): the core
     /// refuses the destination later in the same list.
     fn resolves_at_submit(&self) -> bool {
@@ -618,6 +622,16 @@ pub enum Op<'a> {
     SetViewport(Viewport),
     SetScissor(Rect),
     SetBlendConstant([f32; 4]),
+    /// Before `BeginRender`: query `index` will be begun in the pass (Vulkan resets it here,
+    /// which it cannot do inside a pass).
+    ResetQuery { queries: &'a dyn QueriesImpl, index: u32 },
+    /// Inside a pass: start and stop counting into query `index` (the core checked the index,
+    /// that one query of a kind is open at a time, and that the pass has one view).
+    BeginQuery { queries: &'a dyn QueriesImpl, index: u32 },
+    EndQuery { queries: &'a dyn QueriesImpl, index: u32 },
+    /// Outside a pass: the results of `count` written queries from `first` into `dst` at
+    /// `offset`, `QueryKind::result_size` bytes each.
+    ResolveQueries { queries: &'a dyn QueriesImpl, first: u32, count: u32, dst: &'a dyn ResourceImpl, offset: u64 },
     /// The range of the depth bounds test of the following draws (the core checked the
     /// capability and that 0 <= min <= max <= 1); every pass opens at 0..=1.
     SetDepthBounds(f32, f32),
@@ -901,6 +915,13 @@ pub trait RecordedImpl: Send + Sync {
     /// earlier submissions of the body are in flight, after the GPU `waits` (see
     /// `CommandListImpl::submit`). It never waits for the GPU (spec 2026-12-02-async-queues §4.9).
     fn submit(&self, fixups: &[BarrierImpl<'_>], full: bool, waits: &[Wait]) -> Result<Arc<dyn FenceImpl>>;
+}
+
+/// A backend's occlusion or pipeline statistics queries.
+pub trait QueriesImpl: Any + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    /// Name the object in the backend (no-op where the API has no setter).
+    fn set_label(&self, _label: &str) {}
 }
 
 /// A backend's timestamp slots.

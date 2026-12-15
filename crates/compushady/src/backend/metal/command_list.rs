@@ -933,6 +933,7 @@ impl MetalCommandList {
             // The core refuses it first (`Capabilities::shading_rate` is false).
             Op::SetShadingRate(_) => Err(Error::Unsupported("Metal has no shading rates".into())),
             Op::SetDepthBounds(..) => Err(Error::Unsupported("Metal has no depth bounds test".into())),
+            Op::ResetQuery { .. } | Op::BeginQuery { .. } | Op::EndQuery { .. } | Op::ResolveQueries { .. } => Err(Error::Unsupported("queries on the Metal backend".into())),
             Op::SetBlendConstant([r, g, b, a]) => {
                 self.pass_encoder()?.setBlendColorRed_green_blue_alpha(r, g, b, a);
                 Ok(())

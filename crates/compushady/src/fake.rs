@@ -279,6 +279,10 @@ impl CommandListImpl for FakeList {
             }
             Op::EndRender => "EndRender",
             Op::SetDepthBounds(..) => "SetDepthBounds",
+            Op::ResetQuery { .. } => "ResetQuery",
+            Op::BeginQuery { .. } => "BeginQuery",
+            Op::EndQuery { .. } => "EndQuery",
+            Op::ResolveQueries { .. } => "ResolveQueries",
             Op::Draw { .. } => "Draw",
             Op::DrawIndexed { .. } => "DrawIndexed",
             Op::SetIndexBuffer { .. } => "SetIndexBuffer",
@@ -612,6 +616,8 @@ impl DeviceImpl for FakeDevice {
             max_views: 0,
             depth_clamp: true,
             depth_bounds: true,
+            occlusion_queries: true,
+            pipeline_statistics: true,
             ..Default::default()
         }
     }
@@ -722,6 +728,9 @@ impl DeviceImpl for FakeDevice {
     fn create_timestamps(&self, _count: u32) -> Result<Arc<dyn TimestampsImpl>> {
         Ok(Arc::new(FakeTimestamps))
     }
+    fn create_queries(&self, _kind: crate::QueryKind, _count: u32) -> Result<Arc<dyn crate::backend::QueriesImpl>> {
+        Ok(Arc::new(FakeTimestamps))
+    }
     fn timestamp_period_ns(&self) -> f64 {
         if self.log.lock().unwrap().timestamps { 1.0 } else { 0.0 }
     }
@@ -766,6 +775,12 @@ impl crate::backend::DescriptorHeapImpl for FakeDescriptorHeap {
 struct FakeTimestamps;
 
 impl TimestampsImpl for FakeTimestamps {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl crate::backend::QueriesImpl for FakeTimestamps {
     fn as_any(&self) -> &dyn Any {
         self
     }
