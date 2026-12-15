@@ -18,6 +18,7 @@ use crate::{NodeHandle, Page};
 
 /// Something the page did in response to input.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum HtmlEvent {
     /// A click. `id` is the `id` attribute of the clicked element or of its nearest ancestor
     /// that has one.

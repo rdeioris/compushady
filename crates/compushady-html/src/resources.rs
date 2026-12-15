@@ -100,11 +100,17 @@ pub(crate) fn font_context(fonts: &[Vec<u8>]) -> Option<FontContext> {
 impl Page {
     /// Serve these bytes for `name` (an image, stylesheet or font URL relative to the page).
     /// Affects documents loaded afterwards and resources not fetched yet.
+    ///
+    /// Names match exactly, with no query string or fragment removed: `hud.css` does not
+    /// serve `hud.css?v=2` or `hud.css#a`. Register the name as the HTML writes it.
     pub fn add_resource(&mut self, name: &str, bytes: Vec<u8>) {
         self.net.register(name, bytes);
     }
 
     /// Resolve relative URLs against this directory and allow reading files inside it.
+    ///
+    /// Call it before `load_html`: resources are fetched while the document loads, so those
+    /// of a document already loaded were resolved against the previous base.
     pub fn set_base_dir(&mut self, dir: impl AsRef<Path>) -> Result<()> {
         self.net.set_base_dir(dir.as_ref())?;
         self.doc.set_base_url(&self.net.base_url());

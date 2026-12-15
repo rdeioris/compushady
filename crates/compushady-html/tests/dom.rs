@@ -216,3 +216,10 @@ fn time_never_goes_backwards() {
     page.update(Duration::from_secs(1));
     page.update(Duration::ZERO);
 }
+
+#[test]
+fn node_handles_can_be_hashed() {
+    let page = page(1.0);
+    let rows: std::collections::HashSet<_> = page.query_all(".row").unwrap().into_iter().collect();
+    assert_eq!(rows.len(), 2);
+}

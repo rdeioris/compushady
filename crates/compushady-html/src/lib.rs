@@ -18,6 +18,7 @@ pub use keyboard_types::{Code, Key, Modifiers};
 pub use events::HtmlEvent;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("invalid selector: {0}")]
     Selector(String),

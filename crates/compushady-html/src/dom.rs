@@ -3,7 +3,7 @@ use blitz_dom::{LocalName, Namespace, NodeData, NodeId, QualName};
 use crate::{Error, Page, Result};
 
 /// A node of the page's current document. Stale once `Page::load_html` replaces the document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeHandle {
     pub(crate) id: NodeId,
     pub(crate) generation: u32,
