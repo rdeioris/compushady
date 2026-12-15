@@ -757,6 +757,12 @@ pub const COMPUSHADY_RESOURCE_SPARSE: u32 = 1;
 /// Bit of the `sparse` argument and field of the create functions: a shared resource, whose
 /// memory `compushady_resource_export_shared` exports.
 pub const COMPUSHADY_RESOURCE_SHARED: u32 = 2;
+/// Bit of the `sparse` field of `CompushadyTextureDesc`: a subsampled texture, the target of
+/// render passes with a density map (`compushady_device_create_density_map`) on devices
+/// without `CompushadyDensityMapLimits.plain_targets`. A 2D texture of one mip and one sample,
+/// read as an SRV through a subsampled sampler (`compushady_device_create_sampler3`);
+/// `COMPUSHADY_ERROR_UNSUPPORTED` without `compushady_device_has_density_map`.
+pub const COMPUSHADY_RESOURCE_SUBSAMPLED: u32 = 4;
 
 /// What every buffer view offset is a multiple of (`Limits::min_buffer_view_offset_alignment`);
 /// 0 for a NULL device.
@@ -795,7 +801,8 @@ pub unsafe extern "C" fn compushady_device_create_buffer(
 }
 
 /// A texture description for `compushady_device_create_texture2`. `dimension` is 1, 2 or 3;
-/// `sparse` is a combination of `COMPUSHADY_RESOURCE_SPARSE` (1) and `COMPUSHADY_RESOURCE_SHARED`.
+/// `sparse` is a combination of `COMPUSHADY_RESOURCE_SPARSE` (1), `COMPUSHADY_RESOURCE_SHARED`
+/// (2) and `COMPUSHADY_RESOURCE_SUBSAMPLED` (4).
 #[repr(C)]
 pub struct CompushadyTextureDesc {
     pub dimension: u32,
@@ -820,6 +827,7 @@ unsafe fn texture_desc(desc: *const CompushadyTextureDesc) -> Result<cs::Texture
     desc.slices = t.slices;
     desc.sparse = t.sparse & COMPUSHADY_RESOURCE_SPARSE != 0;
     desc.shared = t.sparse & COMPUSHADY_RESOURCE_SHARED != 0;
+    desc.subsampled = t.sparse & COMPUSHADY_RESOURCE_SUBSAMPLED != 0;
     desc.mips = t.mips;
     desc.mutable_format = t.mutable_format != 0;
     Ok(desc)
@@ -1391,7 +1399,23 @@ pub struct CompushadySamplerDesc {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn compushady_device_create_sampler2(device: *const CompushadyDevice, desc: *const CompushadySamplerDesc, sampler: *mut *mut CompushadySampler) -> i32 {
+    unsafe { compushady_device_create_sampler3(device, desc, 0, sampler) }
+}
+
+/// Bit of the `flags` of `compushady_device_create_sampler3`: the sampler reads subsampled
+/// textures (`COMPUSHADY_RESOURCE_SUBSAMPLED`) and only those: both filters alike, `filter_mip`
+/// Point, Clamp or Border addressing, no anisotropy, no comparison.
+/// `COMPUSHADY_ERROR_UNSUPPORTED` without `compushady_device_has_density_map`.
+pub const COMPUSHADY_SAMPLER_SUBSAMPLED: u32 = 1;
+
+/// `compushady_device_create_sampler2` with `flags` (`COMPUSHADY_SAMPLER_*`; 0: the same
+/// call). Unknown bits are a value error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_sampler3(device: *const CompushadyDevice, desc: *const CompushadySamplerDesc, flags: u32, sampler: *mut *mut CompushadySampler) -> i32 {
     guard(|| {
+        if flags & !COMPUSHADY_SAMPLER_SUBSAMPLED != 0 {
+            return Err(value_error(format!("invalid sampler flags {flags:#x}")));
+        }
         let d = unsafe { obj(device)? };
         let s = unsafe { desc.as_ref() }.ok_or_else(|| value_error("NULL sampler description".into()))?;
         let address = |m: u32| match m {
@@ -1424,7 +1448,7 @@ pub unsafe extern "C" fn compushady_device_create_sampler2(device: *const Compus
             lod_min: s.lod_min,
             lod_max: s.lod_max,
             border,
-            subsampled: false,
+            subsampled: flags & COMPUSHADY_SAMPLER_SUBSAMPLED != 0,
         };
         let r = d.0.create_sampler(desc).check()?;
         unsafe { out(sampler, CompushadySampler(r)) }
@@ -1834,6 +1858,30 @@ pub unsafe extern "C" fn compushady_compile_wgsl(source: *const c_char, entry_po
         let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
         let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
         unsafe { shader_out(shader, cs::shaders::compile_wgsl(s, e, t)) }
+    })
+}
+
+/// `compushady_compile_wgsl` of a source with `override` declarations, each given its value
+/// now: `count` of them, `names[i]` (the override's name, or the decimal number of its `@id`)
+/// taking `values[i]`, the others their defaults. An override left without a value, a name
+/// the shader does not declare or a value its type cannot hold is `COMPUSHADY_ERROR_SHADER`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_compile_wgsl_overrides(
+    source: *const c_char,
+    entry_point: *const c_char,
+    binary_type: u32,
+    names: *const *const c_char,
+    values: *const f64,
+    count: u32,
+    shader: *mut *mut CompushadyShader,
+) -> i32 {
+    guard(|| {
+        let t = cs::ShaderBinaryType::from_u32(binary_type).ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, format!("invalid shader binary type {binary_type}")))?;
+        let (s, e) = unsafe { (str_arg(source)?, str_arg(entry_point)?) };
+        let (names, values) = unsafe { (array_arg(names, count, "override names")?, array_arg(values, count, "override values")?) };
+        let overrides = names.iter().zip(values).map(|(n, v)| Ok((unsafe { str_arg(*n)? }, *v))).collect::<Result<Vec<_>, i32>>()?;
+        let blob = cs::shaders::wgsl_overrides(s, e, cs::shaders::WgslOptions::default(), &overrides).and_then(|shader| shader.compile(t)).map(|blob| (*blob).clone());
+        unsafe { shader_out(shader, blob) }
     })
 }
 
@@ -3452,8 +3500,20 @@ unsafe fn array_arg<'a, T>(p: *const T, count: u32, what: &str) -> Result<&'a [T
     }
 }
 
-/// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `dynamic_cbv`.
-unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, (dynamic_cbv, samples, views): (&[u32], u32, u32), create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
+/// What `CompushadyRasterizerDesc2` adds to its `CompushadyRasterizerDesc` (the default: nothing).
+#[derive(Clone, Copy, Default)]
+struct RasterExtra<'a> {
+    dynamic_cbv: &'a [u32],
+    samples: u32,
+    views: u32,
+    alpha_to_coverage: bool,
+    depth_clamp: bool,
+    depth_bounds: bool,
+    density_map: bool,
+}
+
+/// Run `create` with the `cs::RasterizerDesc` of `x` (None: all zero) and `extra`.
+unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, extra: RasterExtra<'_>, create: impl FnOnce(cs::RasterizerDesc<'_>) -> cs::Result<cs::Rasterizer>) -> Result<cs::Rasterizer, i32> {
     // SAFETY: every field is an integer, a float or a nullable pointer: all zeros is valid.
     let zeroed: CompushadyRasterizerDesc = unsafe { std::mem::zeroed() };
     let x = x.unwrap_or(&zeroed);
@@ -3472,9 +3532,13 @@ unsafe fn with_raster_desc(x: Option<&CompushadyRasterizerDesc>, (dynamic_cbv, s
         depth,
         cull: cull_mode(x.cull)?,
         topology: topology(x.topology)?,
-        dynamic_cbv,
-        samples,
-        views,
+        dynamic_cbv: extra.dynamic_cbv,
+        samples: extra.samples,
+        views: extra.views,
+        alpha_to_coverage: extra.alpha_to_coverage,
+        depth_clamp: extra.depth_clamp,
+        depth_bounds: extra.depth_bounds,
+        density_map: extra.density_map,
         ..lists.desc(x.push_size, x.wireframe, x.ccw, x.bindless)
     };
     create(desc).check()
@@ -3501,7 +3565,7 @@ pub unsafe extern "C" fn compushady_device_create_rasterizer2(
         let d = unsafe { obj(device)? };
         let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
-        let r = unsafe { with_raster_desc(desc.as_ref(), (&[], 0, 0), |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
+        let r = unsafe { with_raster_desc(desc.as_ref(), RasterExtra::default(), |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
@@ -3522,13 +3586,29 @@ pub struct CompushadyRasterizerDesc2 {
     /// The views each draw renders to (multiview, `compushady_device_max_views`); 0 and 1: one.
     /// Added after `samples`: a `struct_size` that stops before it is read as 0.
     pub views: u32,
+    /// The padding that followed `views` in the struct as it was then: never read.
+    pub reserved: u32,
+    /// Non-zero: the alpha the pixel shader writes to target 0 becomes a coverage mask over
+    /// the samples of a multisampled target. This field and the ones below were added after
+    /// `views`: a `struct_size` that stops before one of them reads it as 0.
+    pub alpha_to_coverage: u32,
+    /// Non-zero: fragments beyond the near and far planes are drawn at depth 0 or 1 instead of
+    /// clipped (`compushady_device_has_depth_clamp`).
+    pub depth_clamp: u32,
+    /// Non-zero: the depth bounds test, its range set by
+    /// `compushady_command_list_set_depth_bounds` (`compushady_device_has_depth_bounds`; needs
+    /// a depth target).
+    pub depth_bounds: u32,
+    /// Non-zero: the pipeline draws in render passes with a density map
+    /// (`compushady_command_list_set_density_map`), and only in those
+    /// (`compushady_device_has_density_map`).
+    pub density_map: u32,
 }
 
-/// The `CompushadyRasterizerDesc` of `desc` (NULL: all zero), with its dynamic constant buffers
-/// and sample count.
-unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, (&'a [u32], u32, u32)), i32> {
+/// The `CompushadyRasterizerDesc` of `desc` (NULL: all zero), with what the struct adds to it.
+unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Option<&'a CompushadyRasterizerDesc>, RasterExtra<'a>), i32> {
     if desc.is_null() {
-        return Ok((None, (&[], 0, 0)));
+        return Ok((None, RasterExtra::default()));
     }
     // The struct as it was before `samples`: the same call, with no sample count.
     let first = std::mem::offset_of!(CompushadyRasterizerDesc2, samples);
@@ -3539,8 +3619,15 @@ unsafe fn raster_desc2<'a>(desc: *const CompushadyRasterizerDesc2) -> Result<(Op
     let samples = if size >= first + std::mem::size_of::<u32>() { unsafe { (&raw const (*desc).samples).read_unaligned() } } else { 0 };
     let views_at = std::mem::offset_of!(CompushadyRasterizerDesc2, views);
     let views = if size >= views_at + std::mem::size_of::<u32>() { unsafe { (&raw const (*desc).views).read_unaligned() } } else { 0 };
+    // A u32 field at `at`, 0 when the caller's struct stops before its end.
+    let flag = |at: usize| size >= at + std::mem::size_of::<u32>() && unsafe { (desc as *const u8).add(at).cast::<u32>().read_unaligned() } != 0;
+    let alpha_to_coverage = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, alpha_to_coverage));
+    let depth_clamp = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, depth_clamp));
+    let depth_bounds = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, depth_bounds));
+    let density_map = flag(std::mem::offset_of!(CompushadyRasterizerDesc2, density_map));
     let (inner, dynamic_cbv, count) = unsafe { (&(*desc).desc, (*desc).dynamic_cbv, (*desc).dynamic_cbv_count) };
-    Ok((Some(inner), (unsafe { dynamic_cbv_arg(dynamic_cbv, count)? }, samples, views)))
+    let dynamic_cbv = unsafe { dynamic_cbv_arg(dynamic_cbv, count)? };
+    Ok((Some(inner), RasterExtra { dynamic_cbv, samples, views, alpha_to_coverage, depth_clamp, depth_bounds, density_map }))
 }
 
 /// `compushady_device_create_rasterizer2` with a size-prefixed `desc` (NULL: all zero), which
@@ -3565,6 +3652,54 @@ pub unsafe extern "C" fn compushady_device_create_rasterizer3(
         let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
         let (x, dynamic_cbv) = unsafe { raster_desc2(desc)? };
         let r = unsafe { with_raster_desc(x, dynamic_cbv, |desc| d.0.create_rasterizer(&vs, &ps, desc))? };
+        unsafe { out(rasterizer, CompushadyRasterizer(r)) }
+    })
+}
+
+/// 1 when the device has tessellation pipelines (`Capabilities::tessellation`): D3D12, and
+/// Vulkan with `tessellationShader`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_tessellation(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().tessellation) as u32
+}
+
+/// A tessellation pipeline: a vertex shader that outputs control points, a hull (tessellation
+/// control) shader, a domain (tessellation evaluation) shader and a pixel shader, blobs as in
+/// `compushady_device_create_rasterizer3`. The vertices of every draw are patches of
+/// `control_points` (1 to 32) each; `desc` (NULL: all zero) is that of
+/// `compushady_device_create_rasterizer3`, its `topology` left 0 and its `views` 0 or 1.
+/// `COMPUSHADY_ERROR_UNSUPPORTED` without `compushady_device_has_tessellation`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_tessellation_rasterizer(
+    device: *const CompushadyDevice,
+    vs_code: *const u8,
+    vs_len: usize,
+    vs_binary_type: u32,
+    vs_entry_point: *const c_char,
+    hs_code: *const u8,
+    hs_len: usize,
+    hs_binary_type: u32,
+    hs_entry_point: *const c_char,
+    ds_code: *const u8,
+    ds_len: usize,
+    ds_binary_type: u32,
+    ds_entry_point: *const c_char,
+    ps_code: *const u8,
+    ps_len: usize,
+    ps_binary_type: u32,
+    ps_entry_point: *const c_char,
+    control_points: u32,
+    desc: *const CompushadyRasterizerDesc2,
+    rasterizer: *mut *mut CompushadyRasterizer,
+) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let vs = unsafe { blob_arg(vs_code, vs_len, vs_binary_type, vs_entry_point)? };
+        let hs = unsafe { blob_arg(hs_code, hs_len, hs_binary_type, hs_entry_point)? };
+        let ds = unsafe { blob_arg(ds_code, ds_len, ds_binary_type, ds_entry_point)? };
+        let ps = unsafe { blob_arg(ps_code, ps_len, ps_binary_type, ps_entry_point)? };
+        let (x, extra) = unsafe { raster_desc2(desc)? };
+        let r = unsafe { with_raster_desc(x, extra, |desc| d.0.create_tessellation_rasterizer(&vs, &hs, &ds, &ps, control_points, desc))? };
         unsafe { out(rasterizer, CompushadyRasterizer(r)) }
     })
 }
@@ -4148,6 +4283,249 @@ pub unsafe extern "C" fn compushady_command_list_set_shading_rate_image(list: *m
     guard(|| {
         let image = unsafe { obj(image)? };
         unsafe { with_list(list, |l| l.set_shading_rate_image(&image.0).check()) }
+    })
+}
+
+/// 1 when pipelines can clamp depth instead of clipping at the near and far planes
+/// (`CompushadyRasterizerDesc2.depth_clamp`, `Capabilities::depth_clamp`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_depth_clamp(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().depth_clamp) as u32
+}
+
+/// 1 when the device has the depth bounds test (`CompushadyRasterizerDesc2.depth_bounds`,
+/// `Capabilities::depth_bounds`): D3D12 and Vulkan devices with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_depth_bounds(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().depth_bounds) as u32
+}
+
+/// The range of the depth bounds test for the following draws of the open pass (pipelines with
+/// `depth_bounds`): `0 <= min <= max <= 1`. Every pass opens at 0..1.
+/// `COMPUSHADY_ERROR_UNSUPPORTED` without `compushady_device_has_depth_bounds`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_depth_bounds(list: *mut CompushadyCommandList, min: f32, max: f32) -> i32 {
+    guard(|| unsafe { with_list(list, |l| l.set_depth_bounds(min, max).check()) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mip generation and block compression
+
+/// Fill every mip of `texture` below the first from the one above it, each texel the linear
+/// average of the texels it covers: 2D textures of one sample (arrays and cubes slice by
+/// slice) in a format the device draws into and filters; depth, integer and compressed formats
+/// are a value error. `fence` may be NULL: then it waits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_resource_generate_mips(texture: *const CompushadyResource, fence: *mut *mut CompushadyFence) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(texture)? };
+        if fence.is_null() {
+            return t.0.generate_mips().check();
+        }
+        let f = t.0.generate_mips_submit().check()?;
+        unsafe { out(fence, CompushadyFence(f)) }
+    })
+}
+
+/// Record `compushady_resource_generate_mips` in `list`: a texture drawn earlier in the list
+/// gets its mips in the same submit. Outside render passes; not on reusable lists.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_generate_mips(list: *mut CompushadyCommandList, texture: *const CompushadyResource) -> i32 {
+    guard(|| {
+        let t = unsafe { obj(texture)? };
+        unsafe { with_list(list, |l| l.generate_mips(&t.0).check()) }
+    })
+}
+
+/// A block-compressed copy of `src`, encoded on the GPU: a new texture of `format` (BC1, BC3,
+/// BC7 or ASTC 4x4, UNORM or SRGB, BC4 or BC5 UNORM) with the size, mips and slices of `src`,
+/// a 2D texture of one sample that shaders read as floats. Fast encoders: BC7 mode 6 only,
+/// ASTC one partition. `COMPUSHADY_ERROR_UNSUPPORTED` for a format the device lacks, or a
+/// library built without naga. Waits for the result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_compress_texture(device: *const CompushadyDevice, src: *const CompushadyResource, format: u32, resource: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let (d, src) = unsafe { (obj(device)?, obj(src)?) };
+        let r = d.0.compress_texture(&src.0, cs::Format(format)).check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Occlusion and pipeline statistics queries
+
+/// `compushady_device_create_queries`: the samples of the draws that passed the depth and
+/// stencil tests, one little-endian u64 a query.
+pub const COMPUSHADY_QUERY_OCCLUSION: u32 = 0;
+/// `compushady_device_create_queries`: what the pipeline ran for the draws, 88 bytes a query:
+/// eleven little-endian u64 (input vertices, input primitives, vertex invocations, geometry
+/// invocations, geometry primitives, clip invocations, clip primitives, pixel invocations,
+/// hull invocations, domain invocations, compute invocations).
+pub const COMPUSHADY_QUERY_PIPELINE_STATISTICS: u32 = 1;
+
+pub struct CompushadyQueries(cs::Queries);
+
+fn query_kind(kind: u32) -> Result<cs::QueryKind, i32> {
+    match kind {
+        COMPUSHADY_QUERY_OCCLUSION => Ok(cs::QueryKind::Occlusion),
+        COMPUSHADY_QUERY_PIPELINE_STATISTICS => Ok(cs::QueryKind::PipelineStatistics),
+        _ => Err(value_error(format!("invalid query kind {kind} (0 occlusion, 1 pipeline statistics)"))),
+    }
+}
+
+/// 1 when the device has occlusion queries (`Capabilities::occlusion_queries`): D3D12 and Vulkan.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_occlusion_queries(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().occlusion_queries) as u32
+}
+
+/// 1 when the device has pipeline statistics queries (`Capabilities::pipeline_statistics`):
+/// D3D12, and Vulkan with `pipelineStatisticsQuery`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_pipeline_statistics(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().pipeline_statistics) as u32
+}
+
+/// `count` queries of `kind` (`COMPUSHADY_QUERY_*`); `COMPUSHADY_ERROR_UNSUPPORTED` where the
+/// device has none of that kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_queries(device: *const CompushadyDevice, kind: u32, count: u32, out_queries: *mut *mut CompushadyQueries) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(device)? }.0.create_queries(query_kind(kind)?, count).check()?;
+        unsafe { out(out_queries, CompushadyQueries(q)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_queries_free(queries: *mut CompushadyQueries) {
+    unsafe { free(queries) }
+}
+
+/// Bytes one query of `kind` resolves to (8, or 88 for pipeline statistics); 0 for an invalid kind.
+#[unsafe(no_mangle)]
+pub extern "C" fn compushady_query_result_size(kind: u32) -> u64 {
+    match kind {
+        COMPUSHADY_QUERY_OCCLUSION => cs::QueryKind::Occlusion.result_size(),
+        COMPUSHADY_QUERY_PIPELINE_STATISTICS => cs::QueryKind::PipelineStatistics.result_size(),
+        _ => 0,
+    }
+}
+
+/// Count the following draws of the open render pass into query `index`, until
+/// `compushady_command_list_end_query`. One query of a kind is open at a time, and a query is
+/// begun once in a pass. Not in multiview passes (`COMPUSHADY_ERROR_UNSUPPORTED`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_begin_query(list: *mut CompushadyCommandList, queries: *const CompushadyQueries, index: u32) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(queries)? };
+        unsafe { with_list(list, |l| l.begin_query(&q.0, index).check()) }
+    })
+}
+
+/// Stop counting into query `index` (open in this render pass).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_end_query(list: *mut CompushadyCommandList, queries: *const CompushadyQueries, index: u32) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(queries)? };
+        unsafe { with_list(list, |l| l.end_query(&q.0, index).check()) }
+    })
+}
+
+/// Write the results of queries `start..end` into `buffer` at `offset` (a multiple of 8),
+/// `compushady_query_result_size` bytes each. Outside render passes, on a main list; every
+/// query of the range was ended in this list or in a submitted one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_resolve_queries(
+    list: *mut CompushadyCommandList,
+    queries: *const CompushadyQueries,
+    start: u32,
+    end: u32,
+    buffer: *const CompushadyResource,
+    offset: u64,
+) -> i32 {
+    guard(|| {
+        let q = unsafe { obj(queries)? };
+        let b = unsafe { obj(buffer)? };
+        unsafe { with_list(list, |l| l.resolve_queries(&q.0, start..end, &b.0, offset).check()) }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fragment density maps (foveated rendering)
+
+/// What fragment density maps can do (`compushady_device_density_map_limits`).
+#[repr(C)]
+pub struct CompushadyDensityMapLimits {
+    /// The smallest region of the targets a texel of a map may cover, in pixels.
+    pub min_texel_width: u32,
+    pub min_texel_height: u32,
+    /// The largest region of the targets a texel of a map may cover.
+    pub max_texel_width: u32,
+    pub max_texel_height: u32,
+    /// 1 when any texture can be a target of a pass with a density map; 0: the targets are
+    /// subsampled textures (`COMPUSHADY_RESOURCE_SUBSAMPLED`).
+    pub plain_targets: u32,
+}
+
+/// 1 when the device has fragment density maps (`Capabilities::density_map`): Vulkan with
+/// `VK_EXT_fragment_density_map`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_has_density_map(device: *const CompushadyDevice) -> u32 {
+    unsafe { device.as_ref() }.is_some_and(|d| d.0.capabilities().density_map) as u32
+}
+
+/// The density map limits of the device; COMPUSHADY_ERROR_UNSUPPORTED without density maps.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_density_map_limits(device: *const CompushadyDevice, limits: *mut CompushadyDensityMapLimits) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let l = d.0.density_map_limits().ok_or_else(|| set_error(COMPUSHADY_ERROR_UNSUPPORTED, format!("fragment density maps on {}", d.0.info().name)))?;
+        let out = unsafe { limits.as_mut() }.ok_or_else(|| set_error(COMPUSHADY_ERROR_VALUE, "limits is NULL".into()))?;
+        *out = CompushadyDensityMapLimits {
+            min_texel_width: l.min_texel_size.0,
+            min_texel_height: l.min_texel_size.1,
+            max_texel_width: l.max_texel_size.0,
+            max_texel_height: l.max_texel_size.1,
+            plain_targets: l.plain_targets as u32,
+        };
+        Ok(())
+    })
+}
+
+/// A density map of `width` x `height` texels: an R8G8_UNORM 2D texture (red the horizontal
+/// density of a region, green the vertical one, 255 full resolution) that render passes take
+/// with `compushady_command_list_set_density_map`. It starts undefined.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_create_density_map(device: *const CompushadyDevice, width: u32, height: u32, resource: *mut *mut CompushadyResource) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let r = d.0.create_density_map(width, height).check()?;
+        unsafe { out(resource, CompushadyResource(r)) }
+    })
+}
+
+/// Write `count` densities into a density map and wait: `densities` holds `count` pairs of
+/// floats (across, down), one per texel, row by row from the top left, each from just above 0
+/// (coarsest) to 1 (every pixel).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_device_upload_densities(device: *const CompushadyDevice, map: *const CompushadyResource, densities: *const f32, count: usize) -> i32 {
+    guard(|| {
+        let d = unsafe { obj(device)? };
+        let map = unsafe { obj(map)? };
+        let densities: &[[f32; 2]] = if densities.is_null() || count == 0 { &[] } else { unsafe { slice::from_raw_parts(densities as *const [f32; 2], count) } };
+        d.0.upload_densities(&map.0, densities).check()
+    })
+}
+
+/// Shade the open render pass by a density map: once in a pass, before its draws, whose
+/// pipelines all have `CompushadyRasterizerDesc2.density_map`. The map covers the whole of the
+/// targets, and its contents are read when the pass is recorded
+/// (`compushady_command_list_end_render`): they are there by then.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compushady_command_list_set_density_map(list: *mut CompushadyCommandList, map: *const CompushadyResource) -> i32 {
+    guard(|| {
+        let map = unsafe { obj(map)? };
+        unsafe { with_list(list, |l| l.set_density_map(&map.0).check()) }
     })
 }
 
@@ -5474,6 +5852,7 @@ set_label_fn!(compushady_blas_set_label, CompushadyBlas);
 set_label_fn!(compushady_recorded_list_set_label, CompushadyRecordedList);
 set_label_fn!(compushady_queue_set_label, CompushadyQueue);
 set_label_fn!(compushady_timestamps_set_label, CompushadyTimestamps);
+set_label_fn!(compushady_queries_set_label, CompushadyQueries);
 
 /// What `compushady_resource_set_label` stored; NULL for none (free with `compushady_string_free`).
 #[unsafe(no_mangle)]
@@ -6876,6 +7255,126 @@ float4 ps() : SV_Target0 { return 1; }
                 compushady_rasterizer_free(four);
                 compushady_rasterizer_free(one);
                 compushady_resource_free(multi);
+            }
+        }
+    }
+
+    /// The fields `CompushadyRasterizerDesc2` got after `views` are read by the caller's
+    /// `struct_size`: the struct as it was (its padding included) leaves them off, whatever
+    /// its bytes say.
+    #[test]
+    fn later_raster_fields_follow_struct_size() {
+        const RGBA: u32 = cs::Format::R8G8B8A8_UNORM.0;
+        let old = std::mem::offset_of!(CompushadyRasterizerDesc2, reserved) + 4;
+        assert_eq!(old, std::mem::offset_of!(CompushadyRasterizerDesc2, alpha_to_coverage));
+        assert_eq!(old % std::mem::align_of::<CompushadyRasterizerDesc2>(), 0, "the old struct ended at its padding");
+        for d in c_devices() {
+            let backend = d.0.backend();
+            let caps = d.0.capabilities();
+            if !caps.rasterizer || d.0.create_command_list().is_err() {
+                continue;
+            }
+            assert_eq!(unsafe { compushady_device_has_depth_clamp(&d) }, caps.depth_clamp as u32);
+            assert_eq!(unsafe { compushady_device_has_depth_bounds(&d) }, caps.depth_bounds as u32);
+            assert_eq!(unsafe { compushady_device_has_density_map(&d) }, caps.density_map as u32);
+            assert_eq!(unsafe { compushady_device_has_tessellation(&d) }, caps.tessellation as u32);
+            let (vs, ps) = (CShader::new(&d, MSAA_EDGE, c"vs", c"vs_6_0"), CShader::new(&d, MSAA_EDGE, c"ps", c"ps_6_0"));
+            let formats = [RGBA];
+            let pipeline = |struct_size: usize, set: &dyn Fn(&mut CompushadyRasterizerDesc2)| {
+                // SAFETY: integers, floats and nullable pointers.
+                let mut desc: CompushadyRasterizerDesc2 = unsafe { std::mem::zeroed() };
+                desc.struct_size = struct_size;
+                (desc.desc.rtv_formats, desc.desc.rtv_formats_count) = (formats.as_ptr(), 1);
+                set(&mut desc);
+                let (v, p) = unsafe { (&(*vs.0).blob, &(*ps.0).blob) };
+                let entry = |b: &cs::ShaderBlob| b.entry_point.as_ref().map(|e| CString::new(e.as_str()).unwrap());
+                let (ve, pe) = (entry(v), entry(p));
+                let name = |e: &Option<CString>| e.as_ref().map_or(ptr::null(), |e| e.as_ptr());
+                let mut r = ptr::null_mut();
+                let code = unsafe {
+                    compushady_device_create_rasterizer3(&d, v.code.as_ptr(), v.code.len(), v.binary_type as u32, name(&ve), p.code.as_ptr(), p.code.len(), p.binary_type as u32, name(&pe), &desc, &mut r)
+                };
+                unsafe { compushady_rasterizer_free(r) };
+                code
+            };
+            let full = std::mem::size_of::<CompushadyRasterizerDesc2>();
+            assert_eq!(pipeline(full, &|d| d.alpha_to_coverage = 1), COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            // The depth bounds test needs a depth target: the refusal shows the field was read.
+            let bounds = if caps.depth_bounds { COMPUSHADY_ERROR_VALUE } else { COMPUSHADY_ERROR_UNSUPPORTED };
+            assert_eq!(pipeline(full, &|d| d.depth_bounds = 1), bounds, "{backend:?}: {}", last_error());
+            assert_eq!(pipeline(old, &|d| d.depth_bounds = 1), COMPUSHADY_OK, "{backend:?}: the old struct: {}", last_error());
+            assert_eq!(pipeline(full, &|d| d.reserved = 0xdead_beef), COMPUSHADY_OK, "{backend:?}: the old padding: {}", last_error());
+            if !caps.density_map {
+                assert_eq!(pipeline(full, &|d| d.density_map = 1), COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                assert_eq!(pipeline(std::mem::offset_of!(CompushadyRasterizerDesc2, density_map), &|d| d.density_map = 1), COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            }
+            if !caps.depth_clamp {
+                assert_eq!(pipeline(full, &|d| d.depth_clamp = 1), COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+            }
+        }
+    }
+
+    /// Queries, density maps and the sampler flags from C: what a device lacks is
+    /// `COMPUSHADY_ERROR_UNSUPPORTED`, and bad arguments are value errors.
+    #[test]
+    fn queries_and_density_maps_from_c() {
+        assert_eq!(compushady_query_result_size(COMPUSHADY_QUERY_OCCLUSION), 8);
+        assert_eq!(compushady_query_result_size(COMPUSHADY_QUERY_PIPELINE_STATISTICS), 88);
+        assert_eq!(compushady_query_result_size(2), 0);
+        for d in c_devices() {
+            let backend = d.0.backend();
+            let caps = d.0.capabilities();
+            assert_eq!(unsafe { compushady_device_has_occlusion_queries(&d) }, caps.occlusion_queries as u32);
+            assert_eq!(unsafe { compushady_device_has_pipeline_statistics(&d) }, caps.pipeline_statistics as u32);
+            let mut q = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_queries(&d, 2, 1, &mut q) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: kind");
+            for (kind, has) in [(COMPUSHADY_QUERY_OCCLUSION, caps.occlusion_queries), (COMPUSHADY_QUERY_PIPELINE_STATISTICS, caps.pipeline_statistics)] {
+                if !has {
+                    assert_eq!(unsafe { compushady_device_create_queries(&d, kind, 2, &mut q) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                    continue;
+                }
+                assert_eq!(unsafe { compushady_device_create_queries(&d, kind, 0, &mut q) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: none");
+                assert_eq!(unsafe { compushady_device_create_queries(&d, kind, 2, &mut q) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+                assert_eq!(unsafe { compushady_queries_set_label(q, c"visibility".as_ptr()) }, COMPUSHADY_OK);
+                let rb = CompushadyResource(d.0.create_buffer(cs::BufferDesc { size: 256, heap_type: cs::HeapType::Readback, ..Default::default() }).unwrap());
+                let list = c_list(&d);
+                // Outside a render pass, and never written.
+                assert_eq!(unsafe { compushady_command_list_begin_query(list, q, 0) }, COMPUSHADY_ERROR_VALUE, "{backend:?}");
+                assert_eq!(unsafe { compushady_command_list_end_query(list, q, 0) }, COMPUSHADY_ERROR_VALUE, "{backend:?}");
+                assert_eq!(unsafe { compushady_command_list_resolve_queries(list, q, 0, 2, &rb, 0) }, COMPUSHADY_ERROR_VALUE, "{backend:?}");
+                assert!(last_error().contains("never written"), "{}", last_error());
+                assert_eq!(unsafe { compushady_command_list_resolve_queries(list, ptr::null(), 0, 2, &rb, 0) }, COMPUSHADY_ERROR_VALUE);
+                unsafe {
+                    compushady_command_list_free(list);
+                    compushady_queries_free(q);
+                }
+            }
+
+            // SAFETY: integers and floats.
+            let mut s: CompushadySamplerDesc = unsafe { std::mem::zeroed() };
+            (s.address_mode_u, s.address_mode_v, s.address_mode_w, s.lod_max) = (2, 2, 2, f32::MAX);
+            let mut sampler = ptr::null_mut();
+            assert_eq!(unsafe { compushady_device_create_sampler3(&d, &s, 2, &mut sampler) }, COMPUSHADY_ERROR_VALUE, "{backend:?}: flags");
+            assert_eq!(unsafe { compushady_device_create_sampler3(&d, &s, 0, &mut sampler) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+            unsafe { compushady_sampler_free(sampler) };
+
+            let mut limits: CompushadyDensityMapLimits = unsafe { std::mem::zeroed() };
+            let mut map = ptr::null_mut();
+            let subsampled = CompushadyTextureDesc { dimension: 2, width: 16, height: 16, depth: 1, slices: 1, mips: 1, format: cs::Format::R8G8B8A8_UNORM.0, sparse: COMPUSHADY_RESOURCE_SUBSAMPLED, mutable_format: 0 };
+            if caps.density_map {
+                assert_eq!(unsafe { compushady_device_density_map_limits(&d, &mut limits) }, COMPUSHADY_OK);
+                assert!(limits.min_texel_width >= 1 && limits.max_texel_width >= limits.min_texel_width, "{backend:?}");
+                assert_eq!(unsafe { compushady_device_create_density_map(&d, 0, 4, &mut map) }, COMPUSHADY_ERROR_VALUE);
+                assert_eq!(unsafe { compushady_device_create_density_map(&d, 4, 4, &mut map) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+                let densities = [1.0f32; 32];
+                assert_eq!(unsafe { compushady_device_upload_densities(&d, map, densities.as_ptr(), 15) }, COMPUSHADY_ERROR_VALUE);
+                assert_eq!(unsafe { compushady_device_upload_densities(&d, map, densities.as_ptr(), 16) }, COMPUSHADY_OK, "{backend:?}: {}", last_error());
+                unsafe { compushady_resource_free(map) };
+            } else {
+                assert_eq!(unsafe { compushady_device_density_map_limits(&d, &mut limits) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                assert_eq!(unsafe { compushady_device_create_density_map(&d, 4, 4, &mut map) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                assert_eq!(unsafe { compushady_device_create_sampler3(&d, &s, COMPUSHADY_SAMPLER_SUBSAMPLED, &mut sampler) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
+                assert_eq!(unsafe { compushady_device_create_texture2(&d, &subsampled, ptr::null(), 0, &mut map) }, COMPUSHADY_ERROR_UNSUPPORTED, "{backend:?}");
             }
         }
     }
