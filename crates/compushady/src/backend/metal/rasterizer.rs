@@ -54,6 +54,9 @@ pub struct MetalRasterizer {
     dynamic: usize,
     /// A target is placed in a heap (untracked by Metal).
     targets_untracked: bool,
+    /// The views of a draw (above 1: multiview, each primitive amplified into that many
+    /// slices of the pass's targets).
+    views: u32,
 }
 
 /// The geometry stages of a graphics pipeline.
@@ -279,6 +282,10 @@ impl MetalRasterizer {
                 unsafe { pd.setInputPrimitiveTopology(topology(state.topology).1) };
                 pd.setRasterSampleCount(state.samples.max(1) as usize);
                 pd.setAlphaToCoverageEnabled(state.alpha_to_coverage);
+                if state.views > 1 {
+                    // Multiview: the draws amplify each primitive once per view (`prepare`).
+                    unsafe { pd.setMaxVertexAmplificationCount(state.views as usize) };
+                }
                 let pipeline = gpu
                     .device
                     .newRenderPipelineStateWithDescriptor_error(&pd)
@@ -349,6 +356,7 @@ impl MetalRasterizer {
             sizes,
             dynamic: b.dynamic_cbv.len(),
             targets_untracked,
+            views: state.views.max(1),
         })
     }
 
@@ -363,6 +371,14 @@ impl MetalRasterizer {
         let b = self.bias;
         let clamp = if b.constant != 0 || b.slope != 0.0 { b.clamp } else { 0.0 };
         enc.setDepthBias_slopeScale_clamp(b.constant as f32, b.slope, clamp);
+        if self.views > 1 {
+            // Multiview: view `i` of every primitive goes to slice `i` of the pass's targets (the
+            // vertex function leaves the slice at 0) and reads `i` as its `[[amplification_id]]`.
+            // Every pipeline of such a pass has the pass's views (the core checks it), and the
+            // others never amplify, so nothing has to set the count back.
+            let mappings: Vec<MTLVertexAmplificationViewMapping> = (0..self.views).map(|i| MTLVertexAmplificationViewMapping { viewportArrayIndexOffset: 0, renderTargetArrayIndexOffset: i }).collect();
+            unsafe { enc.setVertexAmplificationCount_viewMappings(mappings.len(), mappings.as_ptr()) };
+        }
         self.bind_all(enc, resources, push, offsets, residency);
     }
 

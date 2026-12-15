@@ -314,6 +314,10 @@ pub(crate) const QUEUES: usize = 3;
 /// from a command buffer of `Gpu::sync` that waits for the other queues first.
 pub(crate) type Gate = (Retained<ProtocolObject<dyn MTLSharedEvent>>, u64);
 
+/// The most views asked of a device (`supportsVertexAmplificationCount:`); an M2 Pro
+/// amplifies to 8.
+const MAX_VIEWS: u32 = 8;
+
 /// Whether `device` has 64-bit atomic min and max on device memory: Apple8 GPUs (M2) and later
 /// with MSL 3.1 (macOS 14), checked by compiling a kernel that uses them.
 fn int64_min_max(device: &MtlDevice) -> bool {
@@ -894,7 +898,10 @@ impl DeviceImpl for MetalDevice {
             draw_indirect_count: false, vertex_buffers: false,
             // Rasterization rate maps scale regions of the target and need a resolve pass: not
             // the same thing as a shading rate, so neither is mapped.
-            shading_rate: false, shading_rate_image: false, max_views: 0, depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false, tessellation: false }
+            shading_rate: false, shading_rate_image: false,
+            // Multiview is vertex amplification: as many views as the device amplifies to.
+            max_views: (2..=MAX_VIEWS).take_while(|n| self.gpu.device.supportsVertexAmplificationCount(*n as usize)).last().unwrap_or(0),
+            depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false, tessellation: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

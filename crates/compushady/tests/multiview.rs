@@ -283,3 +283,88 @@ fn multisampled_views() {
         clean(&device);
     }
 }
+
+/// A half-target triangle per instance and view: the view's tint (red in view 0, blue in view
+/// 1), and green from the second instance on.
+const KINDS: &str = r#"
+struct Eyes { tint: array<vec4<f32>, 2>, depth: array<vec4<f32>, 2> }
+@group(0) @binding(0) var<uniform> eyes: Eyes;
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) tint: vec3<f32> }
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(instance_index) instance: u32, @builtin(view_index) view: u32) -> Out {
+    var corners = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0));
+    return Out(vec4<f32>(corners[id], 0.5, 1.0), eyes.tint[view].rgb + vec3<f32>(0.0, f32(instance), 0.0));
+}
+@fragment
+fn ps(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(in.tint, 1.0); }
+"#;
+
+/// Every kind of draw goes to every view, the indirect ones included, and the views leave the
+/// instances alone: two instances of a triangle, the second (green) over the first, in both
+/// slices.
+#[test]
+fn every_draw_kind_by_view() {
+    for device in multiview() {
+        if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let b = device.backend();
+        let s = |entry| shaders::wgsl(KINDS, entry);
+        let r = device.create_rasterizer(&s("vs"), &s("ps"), RasterizerDesc { rtv_formats: &[RGBA], cbv: &[&eyes(&device)], cull: CullMode::None, views: 2, ..Default::default() }).unwrap_or_else(|e| panic!("{b:?}: {e}"));
+        let indices = gpu_buffer(&device, &bytes(&[0u32, 1, 2]), 4);
+        let args = gpu_buffer(&device, &bytes(&[3u32, 2, 0, 0]), 4);
+        let indexed_args = gpu_buffer(&device, &bytes(&[3u32, 2, 0, 0, 0]), 4);
+        for kind in ["draw", "draw_indexed", "draw_indirect", "draw_indexed_indirect"] {
+            let out = array(&device, RGBA);
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true, resolve: None }], depth: None }).unwrap();
+            list.set_index_buffer(&indices, 0, IndexFormat::U32).unwrap();
+            let drawn = match kind {
+                "draw" => list.draw(&r, 3, 2, 0, 0, &[]),
+                "draw_indexed" => list.draw_indexed(&r, 3, 2, 0, 0, 0, &[]),
+                "draw_indirect" => list.draw_indirect(&r, DrawIndirect::new(&args, 0), &[]),
+                _ => list.draw_indexed_indirect(&r, DrawIndirect::multi(&indexed_args, 0, 1, DRAW_INDEXED_INDIRECT_ARGS_SIZE), &[]),
+            };
+            drawn.unwrap_or_else(|e| panic!("{b:?} {kind}: {e}"));
+            list.end_render().unwrap();
+            device.submit(list).unwrap().wait().unwrap();
+            for (slice, inside) in [(0, [255, 255, 0, 255]), (1, [0, 255, 255, 255])] {
+                let p = pixels(&device, &out, slice);
+                // Bottom-left (the image's last row, first column) is inside; top-right outside.
+                assert_eq!(p[((SIZE - 1) * SIZE) as usize], inside, "{b:?} {kind}: slice {slice} inside");
+                assert_eq!(p[(SIZE - 1) as usize], [0, 0, 0, 255], "{b:?} {kind}: slice {slice} outside");
+            }
+        }
+        clean(&device);
+    }
+}
+
+/// A shader that reads the view draws as view 0 in a pipeline and a pass without views.
+#[test]
+fn view_zero_without_views() {
+    for device in multiview() {
+        if device.backend() == BackendKind::D3D12 && !shaders::dxc::available() {
+            continue;
+        }
+        let b = device.backend();
+        let s = |entry| shaders::wgsl(HALF, entry);
+        let out = device.create_texture(TextureDesc::d2(SIZE, SIZE, RGBA)).unwrap();
+        let r = match device.create_rasterizer(&s("vs"), &s("ps"), RasterizerDesc { rtv_formats: &[RGBA], cull: CullMode::None, ..Default::default() }) {
+            Err(Error::Unsupported(e)) => {
+                println!("{b:?}: skipped ({e})");
+                continue;
+            }
+            r => r.unwrap_or_else(|e| panic!("{b:?}: {e}")),
+        };
+        let mut list = device.create_command_list().unwrap();
+        list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &out, load: Load::Clear([0.0, 0.0, 0.0, 1.0]), store: true, resolve: None }], depth: None }).unwrap();
+        list.draw(&r, 3, 1, 0, 0, &[]).unwrap();
+        list.end_render().unwrap();
+        device.submit(list).unwrap().wait().unwrap();
+        let p = pixels(&device, &out, 0);
+        assert_eq!(p[((SIZE - 1) * SIZE) as usize], [255, 0, 0, 255], "{b:?}: inside");
+        assert_eq!(p[(SIZE - 1) as usize], [0, 0, 0, 255], "{b:?}: outside");
+        clean(&device);
+    }
+}

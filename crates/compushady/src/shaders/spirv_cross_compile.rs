@@ -281,6 +281,10 @@ fn graphics_msl(
     if bindless {
         msl = heap_accel_views(&msl);
     }
+    // Multiview is vertex amplification on Metal (not with mesh shaders: theirs stays zero).
+    if !mesh {
+        msl = crate::shaders::msl_view_index::patch(&msl, &entry)?;
+    }
     Ok((msl, entry, workgroup))
 }
 

@@ -1183,6 +1183,11 @@ impl MetalCommandList {
                 s.setStoreAction(MTLStoreAction::Store);
             }
         }
+        if pass.views > 1 {
+            // Multiview: a layered pass over the slices of its targets (2D arrays, or views of
+            // that many slices), which the draws reach by vertex amplification.
+            rpd.setRenderTargetArrayLength(pass.views as usize);
+        }
         if self.open.is_some() && self.hazard {
             self.barriers_emitted += 1;
         }

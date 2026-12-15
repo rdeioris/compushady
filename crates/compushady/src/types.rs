@@ -202,7 +202,8 @@ pub struct Capabilities {
     /// The most views one draw renders to (multiview: a render pass on the slices of 2D array
     /// targets, a pipeline with [`RasterizerDesc::views`](crate::RasterizerDesc::views), the
     /// shader reading `SV_ViewID`). 0: none. D3D12 with view instancing (4), Vulkan with
-    /// `multiview` (the device's `maxMultiviewViewCount`).
+    /// `multiview` (the device's `maxMultiviewViewCount`), Metal with vertex amplification
+    /// (what `supportsVertexAmplificationCount:` takes, up to 8).
     pub max_views: u32,
     /// Pipelines can clamp depth instead of clipping at the near and far planes
     /// ([`RasterizerDesc::depth_clamp`](crate::RasterizerDesc::depth_clamp)): D3D12, and Vulkan
