@@ -982,6 +982,11 @@ impl DeviceImpl for MetalDevice {
     fn can_resolve(&self, format: Format) -> bool {
         self::format_caps(&self.gpu.device, format).render
     }
+    /// A colour attachment's resolve texture (`MTLStoreActionMultisampleResolve`): on Apple's
+    /// GPUs the samples are averaged in tile memory.
+    fn resolves_in_pass(&self) -> bool {
+        true
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Arc<dyn SamplerImpl>> {
         Ok(Arc::new(compute::MetalSampler::new(&self.gpu, desc)?))
     }

@@ -1097,7 +1097,18 @@ impl MetalCommandList {
                 }
                 Load::DontCare => a.setLoadAction(MTLLoadAction::DontCare),
             }
-            a.setStoreAction(if c.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+            match c.resolve {
+                // Resolved as the pass ends: on Apple's GPUs the samples are averaged in tile
+                // memory, and never written out unless the pass keeps them.
+                Some(dst) => {
+                    let d = resource(dst.as_ref())?;
+                    let dt = d.texture.as_ref().ok_or_else(|| Error::Value("a resolve target must be a texture".into()))?;
+                    touches |= d.is_untracked();
+                    a.setResolveTexture(Some(dt));
+                    a.setStoreAction(if c.store { MTLStoreAction::StoreAndMultisampleResolve } else { MTLStoreAction::MultisampleResolve });
+                }
+                None => a.setStoreAction(if c.store { MTLStoreAction::Store } else { MTLStoreAction::DontCare }),
+            }
         }
         if let Some(d) = &pass.depth {
             let r = resource(d.view.as_ref())?;
