@@ -346,7 +346,12 @@ impl SceneBuilder<'_> {
                 }
             }
         } else {
-            self.warned.once(Unsupported::PathClip);
+            // A path may still be a rectangle (the clip of a dashed border side whose
+            // neighbours have no width); anything else is clipped by its bounding box.
+            let path = shape.to_path(tolerance(transform));
+            if masks::as_rect(&masks::polygons(&path)).is_none() {
+                self.warned.once(Unsupported::PathClip);
+            }
             clip.rect = intersect(clip.rect, to_page(rect_of(shape.bounding_box())));
         }
         self.clips.push(clip);
@@ -795,6 +800,32 @@ mod tests {
         );
         assert_eq!(builder.count, 2);
         assert!(masks.segments.is_empty(), "the ellipse made no mask");
+    }
+
+    #[test]
+    fn a_path_clip_that_is_a_rectangle_is_not_reported() {
+        let paint_warned = |html: &str| {
+            let mut page = Page::new(PageDesc {
+                width: 400,
+                height: 300,
+                scale: 1.0,
+            });
+            page.load_html(html);
+            page.update(Duration::ZERO);
+            let mut masks = MaskCache::new(1024);
+            let (mut warned, mut out) = (Warned::default(), Vec::new());
+            masks.begin_frame();
+            build(&mut page, &mut masks, &mut warned, &mut out);
+            warned.0 & (1 << Unsupported::PathClip as u32) != 0
+        };
+        // Each dashed side is clipped to its trapezoid: a rectangle when the sides next to it
+        // have no width, a true trapezoid when they have.
+        assert!(!paint_warned(&format!(
+            "{BASE}<div style='left:10px;top:10px;width:100px;height:40px;border-top:3px dashed #fff'></div>"
+        )));
+        assert!(paint_warned(&format!(
+            "{BASE}<div style='left:10px;top:10px;width:100px;height:40px;border:3px dashed #fff'></div>"
+        )));
     }
 
     #[test]
