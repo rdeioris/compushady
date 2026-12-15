@@ -31,6 +31,7 @@ mod heap;
 mod layout;
 mod lost;
 mod micromap;
+mod compress;
 mod mips;
 mod native;
 mod oplog;
