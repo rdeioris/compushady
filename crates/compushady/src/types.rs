@@ -224,6 +224,11 @@ pub struct Capabilities {
     /// ([`Device::create_tessellation_rasterizer`](crate::Device::create_tessellation_rasterizer)):
     /// D3D12, and Vulkan with `tessellationShader`.
     pub tessellation: bool,
+    /// Fragment density maps: foveated rendering on tile-based mobile GPUs
+    /// ([`Device::create_density_map`](crate::Device::create_density_map)). Vulkan with
+    /// `VK_EXT_fragment_density_map` (Quest headsets, most Adreno and Mali devices); desktop
+    /// GPUs have variable rate shading instead (`shading_rate_image`).
+    pub density_map: bool,
 }
 
 /// Most dynamic constant buffers a pipeline can have (`dynamic_cbv` of the pipeline
@@ -423,6 +428,36 @@ impl ShadingRate {
     }
 }
 
+/// The format of a density map ([`Device::create_density_map`](crate::Device::create_density_map)):
+/// red is the horizontal density of a region, green the vertical one, 1.0 (255) full resolution.
+pub const DENSITY_MAP_FORMAT: crate::Format = crate::Format::R8G8_UNORM;
+
+/// What fragment density maps can do on a device
+/// ([`Device::density_map_limits`](crate::Device::density_map_limits)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DensityMapLimits {
+    /// The smallest region of the targets a texel of a map may cover, in pixels (width, height).
+    pub min_texel_size: (u32, u32),
+    /// The largest region of the targets a texel of a map may cover.
+    pub max_texel_size: (u32, u32),
+    /// Any texture can be a target of a pass with a density map. Without it (most mobile
+    /// GPUs) the targets are subsampled textures
+    /// ([`TextureDesc::subsampled`](crate::TextureDesc::subsampled)): the device keeps them
+    /// at the densities they were drawn with.
+    pub plain_targets: bool,
+}
+
+impl DensityMapLimits {
+    /// The smallest map (width, height in texels) for targets of `width` x `height` pixels.
+    pub fn min_size(&self, width: u32, height: u32) -> (u32, u32) {
+        (width.div_ceil(self.max_texel_size.0.max(1)).max(1), height.div_ceil(self.max_texel_size.1.max(1)).max(1))
+    }
+    /// The largest map for targets of `width` x `height` pixels.
+    pub fn max_size(&self, width: u32, height: u32) -> (u32, u32) {
+        (width.div_ceil(self.min_texel_size.0.max(1)).max(1), height.div_ceil(self.min_texel_size.1.max(1)).max(1))
+    }
+}
+
 /// The format of shading rate images: one byte per tile ([`ShadingRate::image_value`]).
 pub const SHADING_RATE_IMAGE_FORMAT: crate::Format = crate::Format::R8_UINT;
 
@@ -531,6 +566,16 @@ pub struct TextureDesc {
     /// frame drawn into one costs its full size in memory traffic at every pass. Vulkan makes
     /// the image without STORAGE usage; the other backends make it as they would otherwise.
     pub no_storage: bool,
+    /// A target of render passes with a density map
+    /// ([`Device::create_density_map`](crate::Device::create_density_map)) that the device
+    /// keeps at the densities it was drawn with: what such passes draw into on devices without
+    /// [`DensityMapLimits::plain_targets`](crate::DensityMapLimits::plain_targets). A 2D
+    /// texture (or array) of one mip and one sample that is drawn into and read as an SRV
+    /// through a sampler made with [`SamplerDesc::subsampled`], which puts the regions back
+    /// where they belong; it cannot be copied, read back, presented or bound as a UAV, and
+    /// reading it any other way gives the device's packed pixels. Needs
+    /// [`Capabilities::density_map`](crate::Capabilities::density_map).
+    pub subsampled: bool,
 }
 
 /// The sample counts a texture can have ([`TextureDesc::samples`]).
@@ -538,17 +583,22 @@ pub const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
 impl TextureDesc {
     pub fn d1(width: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false }
+        Self { dimension: TextureDimension::D1, width, height: 1, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false }
     }
     pub fn d2(width: u32, height: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false }
+        Self { dimension: TextureDimension::D2, width, height, depth: 1, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false }
     }
     pub fn d3(width: u32, height: u32, depth: u32, format: Format) -> Self {
-        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false }
+        Self { dimension: TextureDimension::D3, width, height, depth, slices: 1, format, sparse: false, mips: 1, mutable_format: false, shared: false, samples: 1, no_storage: false, subsampled: false }
     }
     /// `samples` samples per pixel (see [`samples`](Self::samples)).
     pub fn with_samples(mut self, samples: u32) -> Self {
         self.samples = samples;
+        self
+    }
+    /// A target of passes with a density map (see [`subsampled`](Self::subsampled)).
+    pub fn with_subsampled(mut self, subsampled: bool) -> Self {
+        self.subsampled = subsampled;
         self
     }
     /// Never a UAV (see [`no_storage`](Self::no_storage)).
@@ -622,6 +672,11 @@ pub struct SamplerDesc {
     pub lod_max: f32,
     /// Read by `AddressMode::Border`.
     pub border: BorderColor,
+    /// The sampler reads subsampled textures ([`TextureDesc::subsampled`]) and only those:
+    /// both filters alike, `filter_mip` `Point`, `Clamp` or `Border` addressing, no
+    /// anisotropy, no comparison (the LOD range is ignored: such textures have one mip).
+    /// Needs [`Capabilities::density_map`](crate::Capabilities::density_map).
+    pub subsampled: bool,
 }
 
 impl Default for SamplerDesc {
@@ -638,14 +693,16 @@ impl Default for SamplerDesc {
             lod_min: 0.0,
             lod_max: f32::MAX,
             border: BorderColor::TransparentBlack,
+            subsampled: false,
         }
     }
 }
 
 impl SamplerDesc {
     /// Everything but the floats, plus the floats' bits: the identity of `Eq` and `Hash`.
-    fn key(&self) -> (AddressMode, AddressMode, AddressMode, Filter, Filter, Filter, u32, Option<crate::CompareOp>, u32, u32, BorderColor) {
+    fn key(&self) -> (bool, AddressMode, AddressMode, AddressMode, Filter, Filter, Filter, u32, Option<crate::CompareOp>, u32, u32, BorderColor) {
         (
+            self.subsampled,
             self.address_mode_u,
             self.address_mode_v,
             self.address_mode_w,
@@ -675,6 +732,12 @@ impl SamplerDesc {
         }
         if self.anisotropy > 1 && !(self.filter_min == Filter::Linear && self.filter_mag == Filter::Linear && self.filter_mip == Filter::Linear) {
             return Err(crate::Error::Sampler("anisotropy needs filter_min, filter_mag and filter_mip all Linear".into()));
+        }
+        if self.subsampled {
+            let clamped = [self.address_mode_u, self.address_mode_v].iter().all(|m| matches!(m, AddressMode::Clamp | AddressMode::Border));
+            if !clamped || self.filter_min != self.filter_mag || self.filter_mip != Filter::Point || self.anisotropy > 1 || self.compare.is_some() {
+                return Err(crate::Error::Sampler("a subsampled sampler has filter_min and filter_mag alike, filter_mip Point, Clamp or Border addressing, no anisotropy and no comparison".into()));
+            }
         }
         if !(self.lod_min >= 0.0 && self.lod_max >= 0.0 && self.lod_min <= self.lod_max) {
             return Err(crate::Error::Sampler(format!("the LOD range must be non-negative with lod_min <= lod_max ({}..{} given)", self.lod_min, self.lod_max)));

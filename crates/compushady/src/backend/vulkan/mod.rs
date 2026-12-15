@@ -681,6 +681,9 @@ pub(crate) struct Logical {
     /// every graphics pipeline takes its rate as dynamic state. Images
     /// (attachmentFragmentShadingRate) only with dynamic rendering.
     pub shading_rate: Option<(ash::khr::fragment_shading_rate::Device, crate::ShadingRateLimits)>,
+    /// Fragment density maps (VK_EXT_fragment_density_map): the attachment of a render pass,
+    /// with or without dynamic rendering.
+    pub density_map: Option<crate::DensityMapLimits>,
     /// Render passes without render pass objects (VK_KHR_dynamic_rendering; off with
     /// `COMPUSHADY_VULKAN_NO_DYNAMIC_RENDERING=1`).
     pub dynamic_rendering: Option<ash::khr::dynamic_rendering::Device>,
@@ -1112,6 +1115,8 @@ chosen!(
     shading_rate_image,
     multiview,
     external_semaphore,
+    density_map,
+    density_map_plain,
 );
 
 /// What VK_KHR_fragment_shading_rate (present on `physical`) offers: `None` without
@@ -1536,6 +1541,19 @@ impl VulkanDevice {
                 i.get_physical_device_features2(self.physical, &mut f2);
                 m.multiview != 0
             };
+            // Fragment density maps: VK_EXT_fragment_density_map (its dependency is Vulkan 1.1 core).
+            let mut density_map_plain = false;
+            let density_map = vulkan11 && has(ash::ext::fragment_density_map::NAME) && {
+                let mut f = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+                i.get_physical_device_features2(self.physical, &mut f2);
+                density_map_plain = f.fragment_density_map_non_subsampled_images != 0;
+                f.fragment_density_map != 0
+            };
+            let density_map_plain = density_map && density_map_plain;
+            if density_map {
+                extensions.push(ash::ext::fragment_density_map::NAME);
+            }
             // Portability devices (MoltenVK): views with other components or bit sizes than their
             // image (NV12's R8 and R8G8 plane views) need imageViewFormatReinterpretation, enabled
             // when the device has it. Without the extension there is no such restriction.
@@ -1608,6 +1626,8 @@ impl VulkanDevice {
                 astc_hdr,
                 ycbcr,
                 multiview,
+                density_map,
+                density_map_plain,
                 view_reinterpretation,
                 shader_16bit,
                 push_constant16,
@@ -1707,7 +1727,11 @@ impl VulkanDevice {
                 .shader_buffer_int64_atomics(c.int64_atomics)
                 .shader_shared_int64_atomics(c.int64_atomics_shared);
             let mut shading_rate_features = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default().pipeline_fragment_shading_rate(true).attachment_fragment_shading_rate(c.shading_rate_image);
+            let mut density_map_features = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default().fragment_density_map(true).fragment_density_map_non_subsampled_images(c.density_map_plain);
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(features);
+            if c.density_map {
+                features2 = features2.push_next(&mut density_map_features);
+            }
             if c.shading_rate {
                 features2 = features2.push_next(&mut shading_rate_features);
             }
@@ -1757,7 +1781,7 @@ impl VulkanDevice {
             }
             let extensions: Vec<*const std::ffi::c_char> = c.extensions.iter().map(|e| e.as_ptr()).collect();
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate {
+            if c.bindless || c.timeline || c.raytracing || c.mesh || c.dynamic_rendering || c.astc_hdr || c.ycbcr || c.multiview || reinterpretation_on || c.shader_16bit || c.fault || c.int64_atomics || c.shading_rate || c.density_map {
                 info = info.push_next(&mut features2);
             } else {
                 info = info.enabled_features(&features);
@@ -1922,6 +1946,17 @@ impl VulkanDevice {
                 }
                 (ash::khr::fragment_shading_rate::Device::new(i, &device), l)
             });
+            let density_map = chosen.density_map.then(|| {
+                let mut p = vk::PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
+                i.get_physical_device_properties2(self.physical, &mut p2);
+                let (min, max) = (p.min_fragment_density_texel_size, p.max_fragment_density_texel_size);
+                crate::DensityMapLimits {
+                    min_texel_size: (min.width.max(1), min.height.max(1)),
+                    max_texel_size: (max.width.max(1), max.height.max(1)),
+                    plain_targets: chosen.density_map_plain,
+                }
+            });
             let debug_utils = self.instance.debug_utils.then(|| ash::ext::debug_utils::Device::new(i, &device));
             // Breadcrumbs are the creator's (D8): an adopted device has none.
             let fault = (owned && chosen.fault).then(|| ash::ext::device_fault::Device::new(i, &device));
@@ -1987,6 +2022,7 @@ impl VulkanDevice {
                 scratch_alignment,
                 mesh,
                 shading_rate,
+                density_map,
                 dynamic_rendering,
                 shader_16bit: chosen.shader_16bit,
                 timestamps,
@@ -3066,6 +3102,7 @@ impl DeviceImpl for VulkanDevice {
             vertex_buffers: l.is_some(),
             depth_clamp: l.as_ref().is_some_and(|l| l.features.depth_clamp != 0),
             depth_bounds: l.as_ref().is_some_and(|l| l.features.depth_bounds != 0),
+            density_map: l.as_ref().is_some_and(|l| l.density_map.is_some()),
             tessellation: l.as_ref().is_some_and(|l| l.features.tessellation_shader != 0),
             occlusion_queries: l.is_some(),
             pipeline_statistics: l.as_ref().is_some_and(|l| l.features.pipeline_statistics_query != 0),
@@ -3467,6 +3504,12 @@ impl DeviceImpl for VulkanDevice {
     fn shading_rate_limits(&self) -> Option<crate::ShadingRateLimits> {
         self.logical().ok().and_then(|l| l.shading_rate.as_ref().map(|(_, limits)| *limits))
     }
+    fn density_map_limits(&self) -> Option<crate::DensityMapLimits> {
+        self.logical().ok().and_then(|l| l.density_map)
+    }
+    fn create_density_map(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Ok(Arc::new(VulkanResource::new_density_map(self.logical()?, width, height)?))
+    }
     fn create_shading_rate_image(&self, width: u32, height: u32) -> Result<Arc<dyn ResourceImpl>> {
         Ok(Arc::new(VulkanResource::new_shading_rate_image(self.logical()?, width, height)?))
     }
@@ -3848,5 +3891,6 @@ mod queue_lock_tests {
         assert_eq!(only(crate::NATIVE_VULKAN_TIMELINE_SEMAPHORE), super::Chosen { timeline: true, ..Default::default() });
         assert_eq!(only(crate::NATIVE_VULKAN_DYNAMIC_RENDERING), super::Chosen { dynamic_rendering: true, ..Default::default() });
         assert_eq!(only(crate::NATIVE_VULKAN_MULTIVIEW), super::Chosen { multiview: true, ..Default::default() });
+        assert_eq!(only(crate::NATIVE_VULKAN_FRAGMENT_DENSITY_MAP), super::Chosen { density_map: true, ..Default::default() });
     }
 }

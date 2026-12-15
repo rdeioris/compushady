@@ -254,6 +254,10 @@ fn vk_stages(logical: &Logical, s: Stages) -> vk::PipelineStageFlags {
         if logical.shading_rate.as_ref().is_some_and(|(_, l)| l.image) {
             out |= vk::PipelineStageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
         }
+        // Where a pass's density map is read.
+        if logical.density_map.is_some() {
+            out |= vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT;
+        }
     }
     if has(Stages::RAY_TRACING) {
         out |= vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
@@ -277,7 +281,7 @@ fn vk_stages(logical: &Logical, s: Stages) -> vk::PipelineStageFlags {
 }
 
 /// The access mask of a single shader, indirect, transfer or acceleration structure access.
-fn vk_access(access: Access) -> vk::AccessFlags {
+fn vk_access(logical: &Logical, access: Access) -> vk::AccessFlags {
     match access {
         Access::ShaderRead => vk::AccessFlags::SHADER_READ,
         Access::Storage => vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
@@ -290,7 +294,12 @@ fn vk_access(access: Access) -> vk::AccessFlags {
         Access::CopyWithin => vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
         Access::Index => vk::AccessFlags::INDEX_READ,
         Access::Vertex => vk::AccessFlags::VERTEX_ATTRIBUTE_READ,
-        Access::ShadingRate => vk::AccessFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR,
+        // Also a pass's density map: only the accesses of the extensions the device has.
+        Access::ShadingRate => {
+            let rate = if logical.shading_rate.as_ref().is_some_and(|(_, l)| l.image) { vk::AccessFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR } else { vk::AccessFlags::empty() };
+            let density = if logical.density_map.is_some() { vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT } else { vk::AccessFlags::empty() };
+            rate | density
+        }
         Access::ColorTarget | Access::DepthTarget | Access::Common | Access::Reads(_) => unreachable!("handled by vk_stage_access"),
     }
 }
@@ -312,7 +321,7 @@ fn vk_stage_access(logical: &Logical, s: State) -> (vk::PipelineStageFlags, vk::
         }
         Access::Common => return (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
         // Reads of several kinds: every kind's access (each is supported by one of the stages).
-        a => a.kinds().fold(vk::AccessFlags::empty(), |all, k| all | vk_access(k)),
+        a => a.kinds().fold(vk::AccessFlags::empty(), |all, k| all | vk_access(logical, k)),
     };
     let stages = vk_stages(logical, s.stages);
     if stages.is_empty() {
@@ -533,9 +542,10 @@ fn pass_targets(logical: &Logical, pass: &RenderPassImpl<'_>) -> Result<PassTarg
         }
         None => None,
     };
+    let density = pass.density_map.map(|map| resource(&**map)?.attachment_view().map(|(view, _)| view)).transpose()?;
     let tile = logical.shading_rate.as_ref().map_or(0, |(_, l)| l.image_tile_size);
     let shading_rate = pass.shading_rate.map(|image| resource(&**image)?.attachment_view().map(|(view, _)| (view, tile))).transpose()?;
-    Ok(PassTargets { color, resolve, depth, depth_resolve, stencil, width: pass.width, height: pass.height, samples: pass.samples, views: pass.views, shading_rate })
+    Ok(PassTargets { color, resolve, depth, depth_resolve, stencil, width: pass.width, height: pass.height, samples: pass.samples, views: pass.views, shading_rate, density })
 }
 
 impl CommandListImpl for VulkanCommandList {

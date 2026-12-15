@@ -102,6 +102,8 @@ pub(crate) struct RasterState {
     pub alpha_to_coverage: bool,
     pub depth_clamp: bool,
     pub depth_bounds: bool,
+    /// Draws in passes with a density map (and only in those).
+    pub density_map: bool,
     /// Control points a patch of a tessellation pipeline (0: no tessellation).
     pub patch_control_points: u32,
     /// The vertex buffer slots (`RasterizerDesc::vertex_buffers`); empty: none.
@@ -167,7 +169,7 @@ pub(crate) fn resolve(desc: &RasterizerDesc<'_>, targets: (&[Format], Option<For
     if mesh && !vertex.is_empty() {
         return Err(Error::Value("mesh pipelines have no vertex buffers".into()));
     }
-    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1, views: 1, alpha_to_coverage: desc.alpha_to_coverage, depth_clamp: desc.depth_clamp, depth_bounds: desc.depth_bounds, patch_control_points: 0, vertex };
+    let state = RasterState { rtv_formats, dsv_format, blend, depth: desc.depth, cull: desc.cull, topology: desc.topology, samples: 1, views: 1, alpha_to_coverage: desc.alpha_to_coverage, depth_clamp: desc.depth_clamp, depth_bounds: desc.depth_bounds, density_map: desc.density_map, patch_control_points: 0, vertex };
     if state.uses_dual_source() {
         if state.rtv_formats.len() != 1 {
             return Err(Error::Value("dual-source blending (Src1 factors) needs exactly one colour target".into()));

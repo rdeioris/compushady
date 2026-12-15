@@ -1424,6 +1424,7 @@ pub unsafe extern "C" fn compushady_device_create_sampler2(device: *const Compus
             lod_min: s.lod_min,
             lod_max: s.lod_max,
             border,
+            subsampled: false,
         };
         let r = d.0.create_sampler(desc).check()?;
         unsafe { out(sampler, CompushadySampler(r)) }

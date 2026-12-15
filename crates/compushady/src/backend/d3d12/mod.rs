@@ -1415,6 +1415,7 @@ impl DeviceImpl for D3d12Device {
             occlusion_queries: true,
             pipeline_statistics: true,
             tessellation: true,
+            density_map: false,
         }
     }
     fn int64_ops(&self) -> bool {

@@ -310,6 +310,8 @@ pub(crate) struct OpenPass {
     pub declared: bool,
     /// The shading rate image of the pass (`CommandList::set_shading_rate_image`).
     pub shading_rate_image: Option<Arc<dyn ResourceImpl>>,
+    /// The density map of the pass (`CommandList::set_density_map`).
+    pub density_map: Option<Arc<dyn ResourceImpl>>,
     /// `CommandList::set_shading_rate` was called in the pass.
     pub shading_rate_set: bool,
     /// A draw or mesh dispatch was recorded in the pass.
@@ -337,7 +339,7 @@ impl OpenPass {
         size: (u32, u32),
         target_uses: Vec<Use>,
     ) -> Self {
-        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
+        Self { color, resolves_after: Vec::new(), depth, formats, size, samples: 1, views: 1, index: None, vertex: Vec::new(), untracked: false, declared: false, shading_rate_image: None, density_map: None, shading_rate_set: false, drawn: false, queries_open: Vec::new(), queries_begun: Vec::new(), commands: Vec::new(), pipelines: Vec::new(), binding_versions: Vec::new(), uses: target_uses, last: Vec::new() }
     }
 
     /// The index of `p` among the pass's pipelines, added if it is not the last one.

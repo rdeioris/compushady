@@ -37,6 +37,12 @@ pub const NATIVE_VULKAN_DYNAMIC_RENDERING: u64 = 1 << 7;
 /// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: the `multiview` feature (Vulkan 1.1), which counts
 /// only with [`NATIVE_VULKAN_DYNAMIC_RENDERING`].
 pub const NATIVE_VULKAN_MULTIVIEW: u64 = 1 << 29;
+/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: `VK_EXT_fragment_density_map` and its
+/// `fragmentDensityMap` feature.
+pub const NATIVE_VULKAN_FRAGMENT_DENSITY_MAP: u64 = 1 << 31;
+/// As [`NATIVE_VULKAN_TIMELINE_SEMAPHORE`]: the `fragmentDensityMapNonSubsampledImages` feature
+/// (with [`NATIVE_VULKAN_FRAGMENT_DENSITY_MAP`]).
+pub const NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS: u64 = 1 << 32;
 
 /// The queue lock of a device, shared by every copy that uses the device: whoever calls a queue
 /// (submit, sparse bind, present, wait idle) holds it for the call. `lock`/`unlock` are never

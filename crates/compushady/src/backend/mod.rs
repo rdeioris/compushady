@@ -247,6 +247,15 @@ pub trait DeviceImpl: Send + Sync {
     fn mesh_shader_limits(&self) -> Option<crate::MeshShaderLimits> {
         None
     }
+    /// What fragment density maps can do, `None` without them.
+    fn density_map_limits(&self) -> Option<crate::DensityMapLimits> {
+        None
+    }
+    /// A density map of `width` x `height` texels (the core checked the capability): an
+    /// `R8G8_UNORM` 2D texture a pass takes as `RenderPassImpl::density_map`.
+    fn create_density_map(&self, _width: u32, _height: u32) -> Result<Arc<dyn ResourceImpl>> {
+        Err(crate::Error::Unsupported(format!("fragment density maps on the {} backend", self.backend().name())))
+    }
     /// What variable rate shading can do, `None` without it.
     fn shading_rate_limits(&self) -> Option<crate::ShadingRateLimits> {
         None
@@ -710,6 +719,10 @@ pub struct RenderPassImpl<'a> {
     /// of the size of the pass's targets in tiles): each draw is shaded at its tile's rate.
     /// The core sends none to a backend without `Capabilities::shading_rate_image`.
     pub shading_rate: Option<&'a Arc<dyn ResourceImpl>>,
+    /// The density map of the whole pass (from `DeviceImpl::create_density_map`): every
+    /// pipeline drawn in it has `RasterState::density_map`. None to a backend without
+    /// `Capabilities::density_map`.
+    pub density_map: Option<&'a Arc<dyn ResourceImpl>>,
     /// A draw of the pass reaches resources the tracker cannot see (a heap or bindless slots):
     /// the core put a full barrier before the pass and treats everything as unknown after it.
     /// Backends that split their work around such operations split around the whole pass
@@ -1273,6 +1286,10 @@ pub trait ResourceImpl: Any + Send + Sync {
     fn hold_blases(&self, _blases: crate::tracker::TlasBlases) {}
     /// Made by `DeviceImpl::create_shading_rate_image`.
     fn is_shading_rate_image(&self) -> bool {
+        false
+    }
+    /// Made by `DeviceImpl::create_density_map`.
+    fn is_density_map(&self) -> bool {
         false
     }
     /// A texture created as a colour or depth attachment (render pass target). The core asks

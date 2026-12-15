@@ -901,7 +901,7 @@ impl DeviceImpl for MetalDevice {
             shading_rate: false, shading_rate_image: false,
             // Multiview is vertex amplification: as many views as the device amplifies to.
             max_views: (2..=MAX_VIEWS).take_while(|n| self.gpu.device.supportsVertexAmplificationCount(*n as usize)).last().unwrap_or(0),
-            depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false, tessellation: false }
+            depth_clamp: false, depth_bounds: false, occlusion_queries: false, pipeline_statistics: false, tessellation: false, density_map: false }
     }
     fn timestamp_period_ns(&self) -> f64 {
         if self.gpu.timestamp_set.is_none() {

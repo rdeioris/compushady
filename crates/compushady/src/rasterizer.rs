@@ -163,6 +163,10 @@ pub struct RasterizerDesc<'a> {
     /// whole `0..=1` when a pass opens. Light volumes skip the pixels they cannot reach. Needs a
     /// depth target and [`Capabilities::depth_bounds`](crate::Capabilities::depth_bounds).
     pub depth_bounds: bool,
+    /// The pipeline draws in render passes with a density map
+    /// ([`CommandList::set_density_map`](crate::CommandList::set_density_map)), and only in
+    /// those. Needs [`Capabilities::density_map`](crate::Capabilities::density_map).
+    pub density_map: bool,
     /// The vertex buffers the vertex shader's `@location` inputs read, by slot (empty: none, the
     /// shader reads its vertices itself). Only with
     /// [`Capabilities::vertex_buffers`](crate::Capabilities::vertex_buffers) (`Error::Unsupported`
@@ -441,6 +445,72 @@ impl Device {
         self.inner.shading_rate_limits()
     }
 
+    /// What fragment density maps can do on this device, `None` without
+    /// [`Capabilities::density_map`](crate::Capabilities::density_map).
+    ///
+    /// # Foveated rendering with density maps
+    ///
+    /// A density map is a small texture laid over the targets of a render pass: each texel
+    /// says at what fraction of the resolution its region is shaded (red across, green down;
+    /// 255 is every pixel, 64 a quarter of them). Tile-based GPUs then render the region's
+    /// tiles smaller and stretch them, which saves the pixel shader's work and the tile's
+    /// memory: the fixed foveated rendering of standalone headsets, whose lenses blur the
+    /// edges of each eye anyway.
+    ///
+    /// - make a map with [`create_density_map`](Self::create_density_map) and write it
+    ///   ([`upload_densities`](Self::upload_densities), or any copy into it);
+    /// - create the pipelines of the pass with [`RasterizerDesc::density_map`];
+    /// - give the map to the pass:
+    ///   [`CommandList::set_density_map`](crate::CommandList::set_density_map).
+    ///
+    /// The device reads the map when the pass is recorded: its contents must be there by then
+    /// (written and waited for), and a map is not written again while lists that use it wait
+    /// to be submitted. Densities are a hint: a device rounds them to what it can do.
+    pub fn density_map_limits(&self) -> Option<crate::DensityMapLimits> {
+        self.inner.density_map_limits()
+    }
+
+    /// A density map of `width` x `height` texels: a 2D texture of
+    /// [`DENSITY_MAP_FORMAT`](crate::DENSITY_MAP_FORMAT) (`R8G8_UNORM`) that render passes take
+    /// as their density map. For targets of a given size it has between
+    /// [`DensityMapLimits::min_size`](crate::DensityMapLimits::min_size) and
+    /// [`max_size`](crate::DensityMapLimits::max_size) texels. It starts undefined.
+    pub fn create_density_map(&self, width: u32, height: u32) -> Result<Texture> {
+        self.alive()?;
+        if self.density_map_limits().is_none() {
+            return Err(Error::Unsupported(format!("fragment density maps on this {} device", self.backend().name())));
+        }
+        if width == 0 || height == 0 {
+            return Err(Error::Value("a density map has at least 1 x 1 texels".into()));
+        }
+        let texture = self.new_resource(self.observe(self.inner.create_density_map(width, height))?, None);
+        if self.inner.needs_texture_init() {
+            let mut list = self.create_command_list()?;
+            list.init_texture(&texture)?;
+            Device::finish(self.submit(list)?)?;
+        }
+        Ok(texture)
+    }
+
+    /// Write `densities` into a density map and wait: one `[across, down]` pair per texel, row
+    /// by row from the top left, each from just above 0 (coarsest) to 1 (every pixel).
+    pub fn upload_densities(&self, map: &Texture, densities: &[[f32; 2]]) -> Result<()> {
+        self.alive()?;
+        if !map.backend_impl().is_density_map() {
+            return Err(Error::Value("not a density map: create it with Device::create_density_map".into()));
+        }
+        let (width, height) = (map.info().width(), map.info().height());
+        if densities.len() as u64 != width as u64 * height as u64 {
+            return Err(Error::Value(format!("{} densities for a density map of {width} x {height} texels", densities.len())));
+        }
+        // Zero is no density at all: the coarsest a byte can say is 1/255.
+        let byte = |d: f32| ((d.clamp(0.0, 1.0) * 255.0).round() as u8).max(1);
+        let bytes: Vec<u8> = densities.iter().flat_map(|d| [byte(d[0]), byte(d[1])]).collect();
+        let staging = self.create_buffer(crate::BufferDesc { size: map.size(), heap_type: crate::HeapType::Upload, ..Default::default() })?;
+        staging.upload2d(&bytes, map.row_pitch(), width, height, 2)?;
+        staging.copy_to(map, &crate::CopyRegion::default())
+    }
+
     /// `Error::Unsupported` unless draws can be shaded at `rate`.
     pub(crate) fn check_shading_rate(&self, rate: ShadingRate) -> Result<()> {
         let Some(limits) = self.shading_rate_limits() else {
@@ -570,6 +640,14 @@ impl Device {
             }
             if state.dsv_format.is_none() {
                 return Err(Error::Value("the depth bounds test needs a depth target".into()));
+            }
+        }
+        if desc.density_map {
+            if !self.capabilities().density_map {
+                return Err(Error::Unsupported(format!("fragment density maps on this {} device", self.backend().name())));
+            }
+            if !targets.is_empty() {
+                return Err(Error::Value("a density map pipeline draws in a render pass: give formats, not baked targets".into()));
             }
         }
         if desc.depth_clamp && !self.capabilities().depth_clamp {

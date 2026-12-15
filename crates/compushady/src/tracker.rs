@@ -129,7 +129,7 @@ pub(crate) enum Access {
     Index,
     /// A vertex buffer of a render pass (a read).
     Vertex,
-    /// The shading rate image of a render pass (a read).
+    /// The shading rate image or the density map of a render pass (a read).
     ShadingRate,
     /// Reads of more than one kind by one operation (an indirect arguments buffer the pipeline
     /// also binds, a buffer bound as CBV and SRV): the `read_bit`s of each kind. Every one of

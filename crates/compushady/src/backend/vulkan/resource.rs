@@ -253,6 +253,8 @@ pub struct VulkanResource {
     imported: bool,
     /// A shading rate image (`DeviceImpl::create_shading_rate_image`).
     shading_rate: bool,
+    /// A density map (`DeviceImpl::create_density_map`).
+    density_map: bool,
 }
 
 fn heap_of(heap: &Arc<dyn HeapImpl>) -> Result<&VulkanHeap> {
@@ -349,13 +351,18 @@ fn texture_usage(logical: &Logical, desc: &TextureDesc) -> Result<(vk::ImageUsag
         // Cube views (ViewDesc::cube) need it at creation; it costs nothing otherwise.
         flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
+    if desc.subsampled {
+        // A target and an SRV, nothing else (no copies of a subsampled image).
+        usage &= vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        flags |= vk::ImageCreateFlags::SUBSAMPLED_EXT;
+    }
     Ok((usage, flags))
 }
 
 /// The images `texture_usage` creates CUBE_COMPATIBLE: square 2D textures of at least 6 slices,
 /// single-sampled, not sparse.
 fn cube_compatible(desc: &TextureDesc) -> bool {
-    desc.dimension == TextureDimension::D2 && desc.width == desc.height && desc.slices >= 6 && desc.samples <= 1 && !desc.sparse
+    desc.dimension == TextureDimension::D2 && desc.width == desc.height && desc.slices >= 6 && desc.samples <= 1 && !desc.sparse && !desc.subsampled
 }
 
 /// `DeviceImpl::sample_counts`: the counts among 2, 4 and 8 an image of `format` created as
@@ -521,7 +528,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         };
         if desc.sparse {
             res.tiles = TileInfo {
@@ -621,6 +628,15 @@ impl VulkanResource {
         Ok(image)
     }
 
+    /// A density map of `width` x `height` texels: an R8G8_UNORM image that is also a fragment
+    /// density map attachment.
+    pub fn new_density_map(logical: Arc<Logical>, width: u32, height: u32) -> Result<Self> {
+        let desc = TextureDesc::d2(width, height, crate::DENSITY_MAP_FORMAT);
+        let mut image = Self::build_texture(logical, &desc, None, None, vk::ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT)?;
+        image.density_map = true;
+        Ok(image)
+    }
+
     /// As `build_buffer`, for a texture.
     pub(crate) fn build_texture(logical: Arc<Logical>, desc: &TextureDesc, heap: Option<(&Arc<dyn HeapImpl>, u64)>, import: Option<&crate::SharedMemory>, extra_usage: vk::ImageUsageFlags) -> Result<Self> {
         let d = &logical.device;
@@ -701,7 +717,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: import.is_some(),
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         };
         if desc.sparse {
             let reqs = unsafe { d.get_image_sparse_memory_requirements(image) };
@@ -778,7 +794,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         };
         // As `new_buffer`: a typed buffer gets its texel view (none past maxTexelBufferElements).
         let format = match desc.format {
@@ -857,7 +873,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         })
     }
 
@@ -902,7 +918,7 @@ impl VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         })
     }
 
@@ -1345,6 +1361,10 @@ impl ResourceImpl for VulkanResource {
         self.shading_rate
     }
 
+    fn is_density_map(&self) -> bool {
+        self.density_map
+    }
+
     fn can_be_target(&self) -> bool {
         match (self.info.texture, &self.kind) {
             (Some(t), Kind::Image { format, .. }) => !attachment_usage(&t, self.logical.format_features(*format)).is_empty(),
@@ -1417,7 +1437,7 @@ impl ResourceImpl for VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         }))
     }
 
@@ -1456,7 +1476,7 @@ impl ResourceImpl for VulkanResource {
             memory_type: u32::MAX,
             shared_handle: std::sync::OnceLock::new(),
             imported: false,
-            shading_rate: false,
+            shading_rate: false, density_map: false,
         }))
     }
 

@@ -74,7 +74,7 @@ pub use heap::{DescriptorHeap, DescriptorHeapDesc};
 pub use layout::SubresourceLayout;
 pub use lost::{DeviceLostReport, LostCandidate};
 pub use native::{
-    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_MULTIVIEW,
+    NATIVE_BACKEND_D3D12, NATIVE_BACKEND_METAL, NATIVE_BACKEND_VULKAN, NATIVE_STATE_COMMON, NATIVE_STATE_DEPTH_WRITE, NATIVE_STATE_RENDER_TARGET, NATIVE_VERSION, NATIVE_VULKAN_DYNAMIC_RENDERING, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP, NATIVE_VULKAN_FRAGMENT_DENSITY_MAP_PLAIN_TARGETS, NATIVE_VULKAN_MULTIVIEW,
     NATIVE_VULKAN_TIMELINE_SEMAPHORE, NativeDevice, NativeLock, NativeResource,
 };
 #[cfg_attr(not(any(feature = "vulkan", test)), allow(unused_imports))]
@@ -553,8 +553,8 @@ impl Device {
         if desc.shared {
             self.check_shared(desc.sparse, heap.is_some())?;
         }
-        if desc.samples > 1 && heap.is_some() {
-            return Err(Error::Unsupported("multisampled textures placed in a heap".into()));
+        if (desc.samples > 1 || desc.subsampled) && heap.is_some() {
+            return Err(Error::Unsupported("multisampled and subsampled textures placed in a heap".into()));
         }
         let texture = self.new_resource(self.observe(self.inner.create_texture(&desc, heap.map(|(h, o)| (&h.inner, o))))?, heap.map(|(h, _)| h));
         if self.inner.needs_texture_init() {
@@ -589,6 +589,14 @@ impl Device {
             return Err(Error::Value("invalid pixel format".into()));
         }
         layout::check_texture(desc)?;
+        if desc.subsampled {
+            if !self.capabilities().density_map {
+                return Err(Error::Unsupported(format!("subsampled textures on this {} device (Capabilities::density_map)", self.backend().name())));
+            }
+            if desc.dimension != TextureDimension::D2 || desc.mips != 1 || desc.samples > 1 || desc.sparse || desc.shared || desc.format.is_planar() || desc.format.is_compressed() {
+                return Err(Error::Value("a subsampled texture is a 2D texture of one mip and one sample, not sparse, shared, planar or compressed".into()));
+            }
+        }
         if desc.shared && desc.format.is_planar() {
             return Err(Error::Unsupported("shared planar textures".into()));
         }
@@ -752,6 +760,9 @@ impl Device {
         if desc.sparse || desc.samples > 1 {
             return Err(Error::Unsupported("adopting a sparse or multisampled texture".into()));
         }
+        if desc.subsampled && native.state != NATIVE_STATE_RENDER_TARGET && native.state != NATIVE_STATE_DEPTH_WRITE {
+            return Err(Error::Value("a subsampled texture is adopted as a render target (NATIVE_STATE_RENDER_TARGET or NATIVE_STATE_DEPTH_WRITE)".into()));
+        }
         let rest = match native.state {
             NATIVE_STATE_RENDER_TARGET | NATIVE_STATE_DEPTH_WRITE => {
                 let depth = native.state == NATIVE_STATE_DEPTH_WRITE;
@@ -842,6 +853,9 @@ impl Device {
     pub fn create_sampler(&self, desc: SamplerDesc) -> Result<Sampler> {
         self.alive()?;
         desc.validate()?;
+        if desc.subsampled && !self.capabilities().density_map {
+            return Err(Error::Unsupported(format!("subsampled samplers on this {} device (Capabilities::density_map)", self.backend().name())));
+        }
         Ok(Sampler { inner: self.observe(self.inner.create_sampler(&desc))? })
     }
 
@@ -1108,6 +1122,9 @@ impl Swapchain {
         if texture.info().texture.is_none_or(|t| t.dimension != TextureDimension::D2) {
             return Err(Error::Value("Expected a Texture2D object".into()));
         }
+        if texture.info().texture.is_some_and(|t| t.subsampled) {
+            return Err(Error::Value("a subsampled texture cannot be presented: draw it into an ordinary one through a subsampled sampler".into()));
+        }
         if texture.samples() > 1 {
             return Err(Error::Value("a multisampled texture cannot be presented: resolve it first (resolve_to) and present the resolved texture".into()));
         }
@@ -1363,8 +1380,8 @@ impl Resource {
         if self.inner.is_view() || self.inner.is_acceleration_structure() || sparse {
             return Err(Error::Unsupported("exporting a view, sparse resource or acceleration structure".into()));
         }
-        if self.samples() > 1 {
-            return Err(Error::Unsupported("exporting a multisampled texture".into()));
+        if self.samples() > 1 || info.texture.is_some_and(|t| t.subsampled) {
+            return Err(Error::Unsupported("exporting a multisampled or subsampled texture".into()));
         }
         if self.device.state.lock().unwrap_or_else(|e| e.into_inner()).rest_target(tracked_key(&self.inner)).is_some() {
             return Err(Error::Unsupported("exporting a swapchain image or a texture adopted as a render target".into()));
@@ -1636,6 +1653,9 @@ impl Resource {
         }
         if self.inner.is_view() || dst.inner.is_view() {
             return Err(Error::Value("views cannot be copied: copy the texture with src_mip/src_slice/src_plane, or the buffer with offsets".into()));
+        }
+        if [self, dst].iter().any(|r| r.info().texture.is_some_and(|t| t.subsampled)) {
+            return Err(Error::Value("a subsampled texture cannot be copied, uploaded or read back: draw into it, and read it as an SRV through a subsampled sampler".into()));
         }
         if self.samples() > 1 {
             return Err(Error::Value(format!(

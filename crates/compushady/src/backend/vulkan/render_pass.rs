@@ -38,6 +38,8 @@ pub(crate) struct PassTargets {
     pub views: u32,
     /// The shading rate image's view and the side of its tiles (dynamic rendering only).
     pub shading_rate: Option<(vk::ImageView, u32)>,
+    /// The density map's view.
+    pub density: Option<vk::ImageView>,
 }
 
 /// Open a pass on `t` and reset the dynamic state.
@@ -86,6 +88,10 @@ pub(crate) fn begin(logical: &Logical, cmd: vk::CommandBuffer, t: &PassTargets) 
             if let Some(rate) = rate.as_mut() {
                 info = info.push_next(rate);
             }
+            let mut density = t.density.map(|view| vk::RenderingFragmentDensityMapAttachmentInfoEXT::default().image_view(view).image_layout(vk::ImageLayout::GENERAL));
+            if let Some(density) = density.as_mut() {
+                info = info.push_next(density);
+            }
             unsafe { dr.cmd_begin_rendering(cmd, &info) };
         }
         None if t.shading_rate.is_some() || t.views > 1 => return Err(crate::Error::Unsupported("shading rate images and multiview without VK_KHR_dynamic_rendering".into())),
@@ -112,6 +118,8 @@ pub(crate) struct RenderPassKey {
     /// The layout of each colour target's resolve attachment (one sample, the target's
     /// format), attached after the depth target in the order of the colour targets.
     pub resolve: Vec<Option<vk::ImageLayout>>,
+    /// A density map (R8G8_UNORM, GENERAL) is attached last.
+    pub density: bool,
 }
 
 /// A framebuffer: its render pass, the views it attaches (colour targets, then depth) and size.
@@ -147,12 +155,15 @@ impl Logical {
         let resolves = key.color.iter().zip(&key.resolve).filter_map(|(c, r)| {
             r.map(|layout| attachment(c.0, dont_load, vk::AttachmentStoreOp::STORE, dont_load, dont_store, layout).samples(vk::SampleCountFlags::TYPE_1))
         });
+        // Loaded, never stored (what the extension asks of its attachment).
+        let density = key.density.then(|| attachment(vk::Format::R8G8_UNORM, vk::AttachmentLoadOp::LOAD, dont_store, dont_load, dont_store, vk::ImageLayout::GENERAL).samples(vk::SampleCountFlags::TYPE_1));
         let attachments: Vec<vk::AttachmentDescription> = key
             .color
             .iter()
             .map(|&(f, l, s, layout)| attachment(f, l, s, dont_load, dont_store, layout))
             .chain(key.depth.iter().map(|&(f, l, s, sl, ss, layout)| attachment(f, l, s, sl, ss, layout)))
             .chain(resolves)
+            .chain(density)
             .collect();
         let color_refs: Vec<vk::AttachmentReference> = key.color.iter().enumerate().map(|(i, c)| vk::AttachmentReference { attachment: i as u32, layout: c.3 }).collect();
         let depth_ref = vk::AttachmentReference { attachment: key.color.len() as u32, layout: key.depth.map_or(vk::ImageLayout::GENERAL, |d| d.5) };
@@ -176,7 +187,12 @@ impl Logical {
             subpass = subpass.depth_stencil_attachment(&depth_ref);
         }
         let subpasses = [subpass];
-        let info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses);
+        let mut info = vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses);
+        let mut density_info = vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
+            .fragment_density_map_attachment(vk::AttachmentReference { attachment: attachments.len() as u32 - 1, layout: vk::ImageLayout::GENERAL });
+        if key.density {
+            info = info.push_next(&mut density_info);
+        }
         let p = unsafe { self.device.create_render_pass(&info, None) }.map_err(vkerr)?;
         cache.insert(key.clone(), p);
         Ok(p)
@@ -185,7 +201,7 @@ impl Logical {
     /// For pipeline creation: a render pass of these formats that loads and stores (render
     /// passes that differ only in load and store ops are compatible, so the pipeline draws in
     /// every pass on these formats).
-    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>, samples: u32) -> Result<vk::RenderPass> {
+    pub(crate) fn compatible_render_pass(&self, colors: &[vk::Format], depth: Option<vk::Format>, samples: u32, density: bool) -> Result<vk::RenderPass> {
         // Layouts are no part of compatibility.
         let general = vk::ImageLayout::GENERAL;
         let ops = |f: vk::Format| (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, general);
@@ -194,7 +210,7 @@ impl Logical {
             (f, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, sl, ss, general)
         });
         // A one-subpass render pass is compatible with one that adds resolve attachments.
-        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples, resolve: Vec::new() })
+        self.render_pass_for(&RenderPassKey { color: colors.iter().copied().map(ops).collect(), depth, samples, resolve: Vec::new(), density })
     }
 
     /// The framebuffer of `key` (cached), one layer.
@@ -234,6 +250,7 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
         }),
         samples: t.samples,
         resolve: t.resolve.iter().map(|r| r.map(|(_, layout, _)| layout)).collect(),
+        density: t.density.is_some(),
     };
     let render_pass = logical.render_pass_for(&key)?;
     if t.depth_resolve.is_some() {
@@ -242,7 +259,7 @@ pub(crate) fn begin_fallback(logical: &Logical, cmd: vk::CommandBuffer, t: &Pass
     if t.resolve.iter().flatten().any(|r| r.2) {
         return Err(crate::Error::Unsupported("an integer target's resolve without VK_KHR_dynamic_rendering".into()));
     }
-    let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).chain(t.resolve.iter().flatten().map(|r| r.0)).collect();
+    let views: Vec<vk::ImageView> = t.color.iter().map(|c| c.0).chain(t.depth.map(|d| d.0)).chain(t.resolve.iter().flatten().map(|r| r.0)).chain(t.density).collect();
     let framebuffer = logical.framebuffer_for(&FramebufferKey { render_pass, views, width: t.width, height: t.height })?;
     let clears: Vec<vk::ClearValue> = t.color.iter().map(|c| c.4).chain(t.depth.map(|d| d.4)).collect();
     let info = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(area).clear_values(&clears);

@@ -41,7 +41,10 @@ impl VulkanSampler {
     /// level is clamped to maxSamplerAnisotropy.
     pub fn new(logical: Arc<Logical>, desc: &SamplerDesc) -> Result<Self> {
         let anisotropy = desc.anisotropy > 1 && logical.features.sampler_anisotropy != 0;
+        // A subsampled sampler has no LOD range.
+        let (flags, lod) = if desc.subsampled { (vk::SamplerCreateFlags::SUBSAMPLED_EXT, (0.0, 0.0)) } else { (vk::SamplerCreateFlags::empty(), (desc.lod_min, if desc.lod_max == f32::MAX { vk::LOD_CLAMP_NONE } else { desc.lod_max })) };
         let info = vk::SamplerCreateInfo::default()
+            .flags(flags)
             .address_mode_u(address(desc.address_mode_u))
             .address_mode_v(address(desc.address_mode_v))
             .address_mode_w(address(desc.address_mode_w))
@@ -52,8 +55,8 @@ impl VulkanSampler {
             .max_anisotropy(if anisotropy { (desc.anisotropy as f32).min(logical.max_anisotropy) } else { 1.0 })
             .compare_enable(desc.compare.is_some())
             .compare_op(desc.compare.map_or(vk::CompareOp::NEVER, super::render_pass::compare_op))
-            .min_lod(desc.lod_min)
-            .max_lod(if desc.lod_max == f32::MAX { vk::LOD_CLAMP_NONE } else { desc.lod_max })
+            .min_lod(lod.0)
+            .max_lod(lod.1)
             .border_color(match desc.border {
                 BorderColor::TransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
                 BorderColor::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
@@ -733,7 +736,7 @@ impl VulkanCompute {
 
         let dynamic = logical.dynamic_rendering.is_some();
         // Owned by the device's cache, so nothing to destroy with the pipeline.
-        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format, state.samples)? };
+        let render_pass = if dynamic { vk::RenderPass::null() } else { logical.compatible_render_pass(&color_formats, depth_format, state.samples, state.density_map)? };
         let graphics = Graphics { width, height, rtv, dsv, samples: state.samples };
         let (wireframe, ccw) = (desc.wireframe, desc.ccw);
         let stages: Vec<(&ShaderBlob, vk::ShaderStageFlags)> = match geometry {
@@ -839,9 +842,15 @@ impl VulkanCompute {
                 .layout(layout);
             info = if dynamic { info.push_next(&mut rendering) } else { info.render_pass(render_pass).subpass(0) };
             // A pass with a shading rate image (dynamic rendering only) takes only such pipelines.
+            let mut flags = vk::PipelineCreateFlags::empty();
             if dynamic && logical.shading_rate.as_ref().is_some_and(|(_, l)| l.image) {
-                info = info.flags(vk::PipelineCreateFlags::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_KHR);
+                flags |= vk::PipelineCreateFlags::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_KHR;
             }
+            // As is a pass with a density map.
+            if dynamic && state.density_map {
+                flags |= vk::PipelineCreateFlags::RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_EXT;
+            }
+            info = info.flags(flags);
             unsafe { d.create_graphics_pipelines(pipeline_cache, &[info], None) }
                 .map(|p| p[0])
                 .map_err(|(_, e)| Error::Value(format!("Unable to create Graphics Pipeline: {e}")))
@@ -1539,7 +1548,7 @@ impl VulkanCompute {
         }
         let load = |t: &Target| (t.3, t.1, vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ClearValue::default(), t.5);
         let stencil = g.dsv.as_ref().filter(|t| super::render_pass::has_stencil(t.1)).map(|_| vk::AttachmentLoadOp::LOAD);
-        let targets = super::render_pass::PassTargets { views: 1, resolve: Vec::new(), depth_resolve: None, color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
+        let targets = super::render_pass::PassTargets { views: 1, density: None, resolve: Vec::new(), depth_resolve: None, color: g.rtv.iter().map(load).collect(), depth: g.dsv.as_ref().map(load), stencil, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
         super::render_pass::begin(&self.logical, cmd, &targets)?;
         f();
         super::render_pass::end(&self.logical, cmd);
@@ -1731,7 +1740,7 @@ impl VulkanCompute {
         if !in_pass.is_empty() {
             // An attachment write, as the tracker records it: no barrier of its own.
             let clear = |t: &&Target| (t.3, t.1, vk::AttachmentLoadOp::CLEAR, vk::AttachmentStoreOp::STORE, vk::ClearValue { color: super::render_pass::clear_color(t.1, color) }, t.5);
-            let targets = super::render_pass::PassTargets { views: 1, resolve: Vec::new(), depth_resolve: None, color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
+            let targets = super::render_pass::PassTargets { views: 1, density: None, resolve: Vec::new(), depth_resolve: None, color: in_pass.iter().map(clear).collect(), depth: None, stencil: None, width: g.width, height: g.height, samples: g.samples, shading_rate: None };
             super::render_pass::begin(&self.logical, cmd, &targets)?;
             super::render_pass::end(&self.logical, cmd);
         }

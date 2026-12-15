@@ -1575,6 +1575,12 @@ impl CommandList {
                 r.state.views, pass.views, pass.views
             )));
         }
+        if r.state.density_map != pass.density_map.is_some() {
+            return Err(Error::Value(
+                if r.state.density_map { "the pipeline draws in passes with a density map: set_density_map comes before the draws" } else { "the render pass has a density map: create the pipeline with density_map: true" }
+                    .into(),
+            ));
+        }
         let mut uses = self.take_uses();
         // These register their resources before `add_uses` decides: a refused draw leaves map
         // entries (and kept mip views) behind, which `resolve` simply never looks up.
@@ -1999,7 +2005,7 @@ impl CommandList {
         self.barriers_before(pass.uses(), pass.untracked)?;
         let color: Vec<ColorTargetImpl<'_>> = pass.color.iter().map(|(view, load, store, resolve)| ColorTargetImpl { view, load: *load, store: *store, resolve: resolve.as_ref() }).collect();
         let depth = pass.depth.as_ref().map(|(view, load, store, stencil, resolve)| DepthTargetImpl { view, load: *load, store: *store, stencil: *stencil, resolve: resolve.as_ref() });
-        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), untracked: pass.untracked };
+        let rp = RenderPassImpl { color: &color, depth, width: pass.size.0, height: pass.size.1, samples: pass.samples, views: pass.views, shading_rate: pass.shading_rate_image.as_ref(), density_map: pass.density_map.as_ref(), untracked: pass.untracked };
         for c in &pass.commands {
             if let PassCommand::BeginQuery { queries, index } = c {
                 self.inner.record(Op::ResetQuery { queries: &**queries, index: *index })?;
@@ -2263,6 +2269,45 @@ impl CommandList {
         let pass = self.pass.as_mut().unwrap();
         pass.add_uses(&uses)?;
         pass.shading_rate_image = Some(image.backend_impl().clone());
+        Ok(())
+    }
+
+    /// Shade the open render pass by a density map
+    /// ([`Device::create_density_map`](crate::Device::create_density_map), where foveated
+    /// rendering is explained): once in a pass, before its draws, whose pipelines all have
+    /// [`RasterizerDesc::density_map`](crate::RasterizerDesc::density_map). The map covers the
+    /// whole of the targets. Its contents are read as the pass is recorded
+    /// ([`end_render`](Self::end_render)): they are there by then.
+    pub fn set_density_map(&mut self, map: &Texture) -> Result<()> {
+        let result = self.set_density_map_now(map);
+        self.logged(result, || LoggedOp::SetDensityMap(map.clone()))
+    }
+
+    fn set_density_map_now(&mut self, map: &Texture) -> Result<()> {
+        self.usable()?;
+        let limits = self.device.density_map_limits().ok_or_else(|| Error::Unsupported(format!("fragment density maps on this {} device", self.device.backend().name())))?;
+        self.check_device(&map.device)?;
+        let pass = self.open_pass("set_density_map")?;
+        if !map.backend_impl().is_density_map() {
+            return Err(Error::Value("not a density map: create it with Device::create_density_map".into()));
+        }
+        if pass.density_map.is_some() || pass.drawn {
+            return Err(Error::Value("set_density_map comes once in a render pass, before its draws".into()));
+        }
+        let size = (map.info().width(), map.info().height());
+        let (min, max) = (limits.min_size(pass.size.0, pass.size.1), limits.max_size(pass.size.0, pass.size.1));
+        if size.0 < min.0 || size.1 < min.1 || size.0 > max.0 || size.1 > max.1 {
+            return Err(Error::Value(format!(
+                "a {} x {} density map for {} x {} targets: from {} x {} to {} x {} texels on this device",
+                size.0, size.1, pass.size.0, pass.size.1, min.0, min.1, max.0, max.1
+            )));
+        }
+        let mut uses = Vec::new();
+        self.touch(&mut uses, map.backend_impl(), Access::ShadingRate, Stages::GRAPHICS);
+        self.not_resolved_late(&uses)?;
+        let pass = self.pass.as_mut().unwrap();
+        pass.add_uses(&uses)?;
+        pass.density_map = Some(map.backend_impl().clone());
         Ok(())
     }
 
