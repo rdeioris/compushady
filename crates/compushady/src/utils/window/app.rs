@@ -70,6 +70,9 @@ pub struct Window {
     /// A size `set_size` got at once (Wayland applies it without a resize event): reported as
     /// RESIZED at the next frame's start.
     granted: std::cell::Cell<Option<(u32, u32)>>,
+    /// The size a granted RESIZED reported: the window system's own Resized of that size, if
+    /// one follows (macOS inside `run`), is not reported again.
+    echo: Option<(u32, u32)>,
 }
 
 /// The apps theme of the Windows settings (Personalization > Colors).
@@ -96,7 +99,7 @@ fn handle_err(e: HandleError) -> Error {
 impl Window {
     fn new(id: WindowId, window: winit::window::Window, device: Device, desc: WindowDesc) -> Result<Window> {
         let s = window.inner_size();
-        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default(), theme: std::cell::Cell::new(None), granted: std::cell::Cell::new(None) };
+        let mut w = Window { swapchain: None, scale: window.scale_factor(), window, id, device, desc, size: (s.width, s.height), open: true, input: Input::default(), theme: std::cell::Cell::new(None), granted: std::cell::Cell::new(None), echo: None };
         w.rebuild_swapchain()?;
         Ok(w)
     }
@@ -124,7 +127,12 @@ impl Window {
     /// once the window system took it (it may give another size, or none, as tiling window
     /// managers and phones do).
     pub fn set_size(&self, width: u32, height: u32) {
-        if let Some(s) = self.window.request_inner_size(winit::dpi::PhysicalSize::new(width, height)) {
+        let granted = self.window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+        // AppKit resizes at once, and winit drops its Resized when set_size runs outside the
+        // event loop's callbacks (App::poll, App::wait): the size the window has now is granted.
+        #[cfg(target_os = "macos")]
+        let granted = granted.or_else(|| Some(self.window.inner_size()));
+        if let Some(s) = granted {
             self.granted.set(Some((s.width, s.height)));
         }
     }
@@ -311,11 +319,15 @@ impl State {
         self.delivered = 0;
         let granted: Vec<(WindowId, (u32, u32))> = self.windows.iter().filter_map(|w| w.granted.take().map(|s| (w.id, s))).collect();
         for (id, (width, height)) in granted {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-                w.size = (width, height);
-                if let Some(sc) = &w.swapchain {
-                    sc.set_size(width, height);
-                }
+            let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else { continue };
+            if w.size == (width, height) {
+                // Already the window's size (its Resized came first): nothing to report.
+                continue;
+            }
+            w.size = (width, height);
+            w.echo = Some((width, height));
+            if let Some(sc) = &w.swapchain {
+                sc.set_size(width, height);
             }
             self.emit(Event::new(EventKind::RESIZED, id).at(width as f32, height as f32));
         }
@@ -413,6 +425,10 @@ impl ApplicationHandler for State {
         let ev = |kind| Event::new(kind, id);
         match event {
             WindowEvent::Resized(s) => {
+                if self.windows[i].echo.take() == Some((s.width, s.height)) && self.windows[i].size == (s.width, s.height) {
+                    // The size begin_frame reported as granted.
+                    return;
+                }
                 self.windows[i].size = (s.width, s.height);
                 if let Some(sc) = &self.windows[i].swapchain {
                     sc.set_size(s.width, s.height);

@@ -133,6 +133,11 @@ harness = false
 required-features = ["utils-window"]
 
 [[test]]
+name = "window_resize"
+harness = false
+required-features = ["utils-window"]
+
+[[test]]
 name = "window_utils"
 harness = false
 required-features = ["utils-window"]
