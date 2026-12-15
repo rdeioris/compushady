@@ -350,6 +350,14 @@ fn vk_barrier(logical: &Logical, queue: QueueIndex, b: &BarrierImpl<'_>) -> (vk:
     // A widening of the same access already reaches `before.stages`: only the new stages.
     let after = if !b.hazard() && b.before.access == b.after.access { State { stages: b.after.stages.minus(b.before.stages), ..b.after } } else { b.after };
     let (mut dst_stage, mut dst_access) = masked(supported, vk_stage_access(logical, after));
+    // After an acceleration structure build, everything waits for it: NVIDIA 621.47 lets a ray
+    // query read the structure as it was before the build when the barrier names only the
+    // reading stage and acceleration structure access, and the command buffer has another
+    // compute dispatch (tests/reusable_tlas.rs, write_while_in_flight_is_refused).
+    if b.holder == queue && !b.before.dirty && matches!(b.before.access, Access::AccelWrite) {
+        dst_stage = vk::PipelineStageFlags::ALL_COMMANDS;
+        dst_access |= vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+    }
     let image = match b.resource.as_any().downcast_ref::<VulkanResource>() {
         Some(r) => r.image(),
         None => None,
