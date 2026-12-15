@@ -8,11 +8,50 @@
 //! [`HtmlView::render_to`] draws it at once). A command list that `draw` recorded into must
 //! be submitted, in order, since it carries the buffer copies and mask draws of that repaint.
 //!
+//! The `html` feature needs Rust 1.96 (Blitz does) and is not for wasm32. It turns on
+//! compushady's `naga`, `dxc` and `spirv-cross` features: the painter's WGSL goes through
+//! naga on every backend, DXC on D3D12 and SPIRV-Cross on Metal. SPIRV-Cross is C++, built from
+//! source, so a C++ compiler is needed even where Metal is not used.
+//!
+//! # Repaints
+//!
+//! A `draw` after an [`update`](Page::update) that returned true paints the page again; other
+//! draws record the same draws again, with no work on the CPU. A page changed since its last
+//! `update` (`load_html`, `resize`, a DOM mutation, input) is not painted, since its layout is
+//! out of date: the draw records what was last painted.
+//!
 //! At most three repaints may be pending on the GPU. A `draw` repaints when the page changed
 //! since the last one, and its list then copies from one of three staging buffers that the
 //! CPU rewrites in turn: before a draw that repaints, wait for the submission of the list
 //! drawn three repaints earlier. Draws without a change write nothing and do not count;
 //! `render_to` waits for its own list.
+//!
+//! When `draw` returns an error, discard its command list: it may hold part of the frame.
+//! When a list that `draw` recorded into is dropped without being submitted, or its submission
+//! fails, call [`HtmlView::invalidate`]: the page and its masks are painted again.
+//!
+//! # Colour
+//!
+//! CSS colours are sRGB. On `R8G8B8A8_UNORM` and `B8G8R8A8_UNORM` targets the page is blended
+//! in sRGB-encoded space, as a browser does. On their sRGB variants and on
+//! `R16G16B16A16_FLOAT` the shader writes linear colours, multiplied by
+//! [`DrawDesc::white_scale`] (the paper white of an HDR target), and the blending is linear:
+//! translucent colours and anti-aliased edges come out differently from a browser's.
+//!
+//! # Not drawn in this version
+//!
+//! What is left out is drawn without the effect, and each kind is logged once per view through
+//! `log::warn!`:
+//!
+//! - gradients: the colour of their first stop, as a solid fill;
+//! - opacity and blend modes (layers): ignored, so a panel with `opacity: 0.5` is drawn
+//!   opaque (translucent colours such as `rgba()` are drawn translucent);
+//! - box shadows, images, CSS filters and backdrop filters, mask layers: not drawn;
+//! - a clip by a path that is not a rectangle (for example the corner trapezoids of dashed
+//!   borders), or by a rotated or skewed box: its bounding box clips instead;
+//! - nested rounded clips: only the outermost applies;
+//! - stroked text: filled;
+//! - synthetic bold (a bold weight the font does not have): drawn regular.
 
 mod dom;
 mod events;
@@ -31,18 +70,25 @@ pub use keyboard_types::{Code, Key, Modifiers};
 pub use page::{Page, PageDesc};
 pub use view::{DrawDesc, HtmlDesc, HtmlView};
 
+/// What can go wrong in `compushady::html`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// A CSS selector given to `query` or `query_all` does not parse.
     #[error("invalid selector: {0}")]
     Selector(String),
+    /// The node handle belongs to a document that `load_html` replaced.
     #[error("the node belongs to a document that was replaced")]
     StaleNode,
+    /// The call needs an element (attributes, style, inner HTML) and the node is not one.
     #[error("the node is not an element")]
     NotElement,
+    /// A resource (font, image, stylesheet, base directory) could not be read or used.
     #[error("resource: {0}")]
     Resource(String),
-    /// A compushady error (device, pipeline, target format).
+    /// A compushady error: the device cannot run the painter, a pipeline or buffer could not be
+    /// made, the target's format is not one the painter draws to, a submission failed, or the
+    /// page needs more masks than the largest atlas holds.
     #[error(transparent)]
     Gpu(#[from] crate::Error),
 }

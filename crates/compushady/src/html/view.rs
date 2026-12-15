@@ -164,6 +164,13 @@ impl Pending {
 }
 
 /// A page drawn by the GPU. It derefs to [`Page`] for the document, input and events.
+///
+/// This version leaves some CSS out (gradients are drawn in their first stop's colour,
+/// `opacity` is ignored, shadows, images, filters and mask layers are not drawn, path clips
+/// clip by their bounding box, only the outermost of nested rounded clips applies, stroked
+/// text is filled, synthetic bold is regular); each kind is logged once with `log::warn!`.
+/// The [module documentation](crate::html) has the details, and the colour behaviour of
+/// each target format.
 pub struct HtmlView {
     page: Page,
     gpu: Gpu,

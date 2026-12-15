@@ -1093,7 +1093,8 @@ mod tests {
              {path_masks} path masks, unsupported {:?}",
             warned.kinds()
         );
-        // Measured on Windows: 454 instances, 413 mask instances, 91 glyph masks, no path mask.
+        // Measured: 454 instances, 413 of them glyph mask instances, no path mask; 91 glyph
+        // masks on Windows, 78 on Linux, 75 on macOS (the machines' fonts).
         assert!(count > 300 && mask_instances > 250, "the HUD is mostly text");
         assert_eq!(out.len(), count as usize * INSTANCE_FLOATS);
         assert_eq!(path_masks, 0, "no path masks other than glyphs");

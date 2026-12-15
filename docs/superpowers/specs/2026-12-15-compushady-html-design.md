@@ -75,15 +75,15 @@ Modules, each with one job:
 | `resources` | local loading of images, fonts and stylesheets (Blitz `NetProvider`) |
 | `painter::scene` | `PaintScene` implementation: turns paint commands into instances and layers |
 | `painter::masks` | mask atlas: allocation, cache, segment generation for glyphs and paths |
-| `painter::gradients` | gradient ramp texture |
-| `painter::images` | image atlas and standalone image textures |
+| `painter::gradients` | gradient ramp texture (later: not in stages 1 and 2) |
+| `painter::images` | image atlas and standalone image textures (later: not in stages 1 and 2) |
 | `painter::gpu` | pipelines, buffers, shaders, recording draws into a command list |
 
 ## Public API
 
 ```rust
 let mut view = HtmlView::new(&device, HtmlDesc { width, height, scale, ..Default::default() })?;
-view.load_html(html)?;                      // replaces the document
+view.load_html(html);                       // replaces the document
 view.add_font(bytes);                       // optional; system fonts are on by default
 view.set_base_dir(path);                    // where relative image/css/font URLs resolve
 
@@ -95,8 +95,9 @@ view.set_inner_html(node, "<b>x</b>");
 
 let changed = view.update(now);             // style + layout if anything is dirty
 
-view.draw(&mut command_list, &target, DrawDesc { x, y, clear: None })?;
-view.render_to(&target)?;                   // own command list, submit, wait
+view.draw(&mut command_list, &target, DrawDesc { x, y, clear: None, white_scale: 1.0 })?;
+view.render_to(&target, DrawDesc::default())?; // own command list, submit, wait
+view.invalidate();                          // a list from `draw` was dropped or not submitted
 
 view.pointer_move(x, y); view.pointer_down(x, y, button); view.pointer_up(x, y, button);
 view.wheel(x, y, dx, dy); view.key(key, code, pressed, modifiers); view.text_input("a");
@@ -108,12 +109,27 @@ view.resize(width, height, scale);
   blends the page over them (premultiplied alpha, source over). `clear: Some(color)` clears
   first, for a standalone HUD texture.
 - **Formats**: `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`, their sRGB variants, and
-  `R16G16B16A16_FLOAT` with `HtmlDesc::white_scale` (linear multiplier, for HDR targets).
-  CSS colours are sRGB; the shader writes linear values to sRGB and float targets and encoded
-  values to plain UNORM targets. One pipeline per target format, created on first use.
+  `R16G16B16A16_FLOAT`. `DrawDesc::white_scale` (default 1.0; not finite or negative is taken
+  as 1.0) multiplies the linear colour on sRGB and float targets: the paper white of an HDR
+  target, which changes at run time and may differ between the targets one view draws to, so
+  it is per draw (a push constant), not per view. CSS colours are sRGB; the shader writes
+  linear values to sRGB and float targets (blended in linear space, so translucency and
+  anti-aliased edges differ from a browser) and encoded values to plain UNORM targets (blended
+  in sRGB-encoded space, like a browser). One pipeline per target format, created on first use.
 - **`update` and `draw` are separate** so the HUD can be updated at a lower rate than the scene.
-  `draw` with nothing changed since the last `update` re-records the same draws: no CPU paint,
-  no buffer writes.
+  A `draw` after an `update` that returned true repaints; a `draw` with nothing changed since
+  the last `update` re-records the same draws: no CPU paint, no buffer writes. A page changed
+  since its last `update` (`load_html`, `resize`, a mutation, input: `Page` is dirty or Blitz
+  asked for a redraw) is never painted, since its layout is out of date: the draw records what
+  was last painted, as if `update` had returned false.
+- **Submission**: lists recorded by `draw` are submitted in the order they were drawn. A repaint
+  writes one of three staging buffers that its list copies from, so at most three repainting
+  lists may be pending on the GPU; draws without a change do not count. `render_to` waits.
+- **Failures**: when `draw` returns an error the caller discards that list (it may hold part of
+  the frame); the next draw records the whole frame again. When a list from `draw` is dropped
+  or its submission fails, the caller calls `invalidate()`: every mask is forgotten and the
+  page is painted again at the next draw that may paint it (`render_to` does this itself);
+  until then nothing is drawn.
 - **Errors**: `compushady::html::Error`; compushady's errors (`compushady::Error`) arrive as `Error::Gpu`.
 
 ## Painter
@@ -122,9 +138,13 @@ view.resize(width, height, scale);
 
 Blitz paints through `PaintScene`. The scene implementation appends one fixed-size instance per
 primitive to a CPU vector, in paint order, and uploads the vector to a GPU buffer when the frame
-changed. An instance holds: bounding rectangle, corner radii, border widths, 2x3 transform,
-colour, kind, paint reference (solid, gradient row, image rectangle), mask atlas rectangle, clip
-rectangle and rounded clip.
+changed. An instance is 36 floats: rectangle (in its own space; page pixels for masks), corner
+radii, 2x3 transform to page pixels, stroke width, kind (fill, stroke, mask), premultiplied
+sRGB colour, clip rectangle, rounded clip rectangle and its radii, and the mask's atlas
+position with its fill rule. The instance buffer starts at 256 instances and the segment
+buffer at 4096 segments; each doubles to the next power of two that holds a repaint, and the
+new buffers (and the pipelines that bind them) replace the old ones only once all of them
+were made.
 
 The vertex shader reads instances from the buffer by instance index and emits a quad (no vertex
 buffers, so no dependence on `Capabilities::vertex_buffers`). Every draw starts at instance 0,
@@ -142,15 +162,18 @@ target size, the page origin and the output encoding.
 | Glyph, arbitrary path | coverage from the mask atlas |
 | Image | image atlas or the image's own texture |
 
-Shapes are recognised from the `impl Shape` Blitz passes (`as_rect`, `as_rounded_rect`, or a
-path matching a rounded rectangle); everything else is an arbitrary path and goes to the mask
-atlas.
+Shapes are recognised from the `impl Shape` Blitz passes (`as_rect`, `as_rounded_rect`); among
+paths only plain axis-aligned rectangles are recognised (not rounded ones). Everything else is
+an arbitrary path and goes to the mask atlas.
 
 ### Mask atlas (GPU)
 
-- An `R16_FLOAT` render target, with a shelf allocator and a cache keyed by content: for glyphs
-  (font id, glyph id, size, subpixel bin, variation coordinates, embolden), for paths (hash of
-  the elements, scale and rotation part of the transform, fill rule, stroke style).
+- An `R16_FLOAT` render target (`R32_FLOAT` where that does not blend), with a shelf allocator
+  and a cache keyed by content: for glyphs (font id and index, glyph id, size, hash of the
+  variation coordinates, the linear part of the transform and the glyph transform, sub-pixel
+  bin, hinting; no embolden: synthetic bold is drawn regular and logged), for paths (hash of the
+  flattened polygon geometry relative to the mask's integer origin, fill rule, mask size).
+  Strokes that are not drawn by signed distance are expanded to fills before.
 - CPU: extract the outline, flatten curves to line segments at the device scale (`kurbo`),
   expand strokes to fills, append the segments to a segment buffer.
 - Flattening follows the CPU reference: masks (glyphs, path fills, and strokes that fall back to
@@ -163,7 +186,8 @@ atlas.
   accumulation method). The instance that uses the mask reads `abs` (non-zero) or the even-odd
   fold of the accumulated value.
 - A cache hit costs nothing. A miss costs segment generation and its quads. A path that changes
-  every frame is redrawn into its slot every frame.
+  every frame gets a new slot every frame (its old ones stay) until the atlas overflows and is
+  reset.
 - The atlas only fills up: when a repaint does not fit, every mask is forgotten and the page is
   painted again into the empty atlas; if it still does not fit, the atlas doubles (up to the
   device's 2D texture limit, at most 8192, then an error (`Error::Gpu`)). Per-entry eviction and a separate area for paths that change every frame are
@@ -229,7 +253,34 @@ with node handles as integers and events as a polled array. The Python module is
   radii, borders, gradients, shadows, text sizes, clips, opacity, images, arbitrary and animated
   paths) plus the HUD page.
 - **Coverage**: the HUD page produces no arbitrary-path masks other than glyphs, and no layers
-  beyond its opacity groups.
+  beyond its opacity groups. Measured (headless `the_hud_paints`, the fixture with 24 telemetry
+  rows at 1920 x 1080): 454 instances, 413 of them glyph mask instances, no path mask; 91 glyph
+  masks on Windows, 78 on Linux, 75 on macOS (the machines' fonts). Reported as not drawn: `Layer` (the `opacity` of `.label` and `.unit`),
+  `Gradient` (the bars) and `NestedRoundedClip` (a gradient background is painted under its
+  own rounded clip, inside the bar's rounded `overflow: hidden`; both have the same radius).
+  Synthetic bold may be reported where the system font has no bold face.
+- **Linear output** (`tests/html_view.rs`): a box of `rgba(255,128,0,0.5)` over a target
+  cleared to linear `(0, 0, 0.25, 1)`. Expected from first principles (the CSS colour made
+  linear, times the white scale, composited with alpha 0.5 in linear space) and by the shader's
+  own steps (premultiplied sRGB, divided by alpha, made linear, times white scale and alpha,
+  blended `One, OneMinusSrcAlpha`): the two agree. Measured identically on Linux (Vulkan,
+  wgpu) and macOS (Metal, Vulkan, wgpu), every format renderable and blendable on all five:
+
+  | format | white scale | expected | measured |
+  |---|---|---|---|
+  | `R8G8B8A8_UNORM_SRGB` | 1.0 | 188, 92, 99, 255 | 188, 92, 99, 255 |
+  | `R8G8B8A8_UNORM_SRGB` | 2.0 | 255, 128, 99, 255 | 255, 128, 99, 255 |
+  | `R16G16B16A16_FLOAT` | 1.0 | 0.5, 0.10793, 0.125, 1.0 | 0.5, 0.10791, 0.125, 1.0 |
+  | `R16G16B16A16_FLOAT` | 2.0 | 1.0, 0.21586, 0.125, 1.0 | 1.0, 0.21582, 0.125, 1.0 |
+  | `B8G8R8A8_UNORM` (bytes in memory) | ignored | 32, 64, 128, 255 | 32, 64, 128, 255 |
+
+  The float differences are half-float rounding.
+- **Repaints and growth** (`tests/html_fidelity.rs`): four frames drawn into the caller's own
+  command lists, each submitted and waited for: 205 instances, then 355 after the third
+  frame's mutation (the instance buffer grows from 256 while the staging ring is in use), the
+  text changed every frame (the ring wraps). Every frame against the reference: max 1 or 2,
+  mean 0.003 to 0.004, nothing more than 32 away, on all five backend/machine pairs. A draw of
+  the mutated page before its `update` draws the previous frame exactly.
 - **Mask accumulation**: known shapes (rectangle, triangle, circle, self-intersecting path)
   against analytic coverage.
 - **DOM and events**: headless (no GPU): mutation dirties only what it should, click on a
