@@ -112,3 +112,19 @@ fn mutating_a_stale_handle_fails() {
     page.load_html(HTML);
     assert!(matches!(page.set_text(a, "x"), Err(Error::StaleNode)));
 }
+
+#[test]
+fn resize_relayouts() {
+    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    page.load_html("<html><body style='margin:0'><div id='half' style='width:50%;height:10px'></div></body></html>");
+    page.update(Duration::ZERO);
+    let half = page.query("#half").unwrap().unwrap();
+    assert_eq!(page.bounds(half).unwrap().unwrap()[2], 400.0);
+    page.resize(1000, 600, 1.0);
+    assert!(page.update(Duration::from_millis(16)));
+    assert_eq!(page.bounds(half).unwrap().unwrap()[2], 500.0);
+    assert_eq!(page.desc(), PageDesc { width: 1000, height: 600, scale: 1.0 });
+    page.resize(1000, 600, 2.0);
+    page.update(Duration::from_millis(32));
+    assert_eq!(page.bounds(half).unwrap().unwrap()[2], 500.0, "half of 1000 view pixels at any scale");
+}

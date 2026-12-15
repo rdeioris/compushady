@@ -78,3 +78,34 @@ fn input_marks_the_page_changed() {
     page.pointer_move(30.0, 30.0);
     assert!(page.update(Duration::from_millis(32)));
 }
+
+#[test]
+fn typing_into_a_focused_field_reports_its_value() {
+    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    page.load_html("<html><body style='margin:0'><input id='name' type='text' style='position:absolute;left:10px;top:10px;width:200px;height:30px'></body></html>");
+    page.update(Duration::ZERO);
+    click(&mut page, 50.0, 25.0);
+    page.text_input("a");
+    page.text_input("b");
+    let values: Vec<_> = page.poll_events().into_iter().filter_map(|e| match e { HtmlEvent::Input { id, value, .. } => Some((id, value)), _ => None }).collect();
+    assert_eq!(values, [(Some("name".to_string()), "a".to_string()), (Some("name".to_string()), "ab".to_string())]);
+}
+
+#[test]
+fn the_wheel_scrolls_what_is_under_the_pointer() {
+    let mut page = Page::new(PageDesc { width: 800, height: 600, scale: 1.0 });
+    page.load_html("<html><body style='margin:0'><div style='position:absolute;left:0;top:0;width:200px;height:100px;overflow:auto'>\
+<div id='inner' style='height:1000px'></div></div></body></html>");
+    page.update(Duration::ZERO);
+    let inner = page.query("#inner").unwrap().unwrap();
+    let before = page.bounds(inner).unwrap().unwrap()[1];
+    page.pointer_move(50.0, 50.0);
+    page.wheel(50.0, 50.0, 0.0, -120.0);
+    page.update(Duration::from_millis(16));
+    let scrolled = page.bounds(inner).unwrap().unwrap()[1];
+    page.wheel(50.0, 50.0, 0.0, 120.0);
+    page.update(Duration::from_millis(32));
+    let back = page.bounds(inner).unwrap().unwrap()[1];
+    assert_ne!(before, scrolled, "a negative wheel delta scrolls the content");
+    assert_eq!(before, back, "the opposite delta scrolls it back");
+}

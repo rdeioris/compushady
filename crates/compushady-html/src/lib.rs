@@ -12,6 +12,7 @@ pub use dom::NodeHandle;
 pub use page::{Page, PageDesc};
 pub use blitz_traits::events::MouseEventButton as PointerButton;
 pub use cursor_icon::CursorIcon;
+pub use keyboard_types::{Code, Key, Modifiers};
 pub use events::HtmlEvent;
 
 #[derive(Debug, thiserror::Error)]

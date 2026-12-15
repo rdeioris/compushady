@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use blitz_dom::{Document, EventDriver, EventHandler, LocalName, NodeId};
 use blitz_traits::events::{
-    BlitzPointerEvent, BlitzPointerId, DomEvent, DomEventData, EventState, MouseEventButton, MouseEventButtons, PointerCoords, UiEvent, UiEventData,
+    BlitzKeyEvent, BlitzPointerEvent, KeyState, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, DomEvent, DomEventData, EventState, MouseEventButton, MouseEventButtons, PointerCoords,
+    UiEvent, UiEventData,
 };
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
 use blitz_traits::shell::ShellProvider;
 use cursor_icon::CursorIcon;
+use keyboard_types::{Code, Key, Location, Modifiers};
 
 use crate::{NodeHandle, Page};
 
@@ -154,5 +156,51 @@ impl Page {
     /// What happened since the last call, oldest first.
     pub fn poll_events(&mut self) -> Vec<HtmlEvent> {
         self.queue.drain()
+    }
+}
+
+impl Page {
+    /// A wheel or trackpad scroll at a position, by `dx`, `dy` view pixels.
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let s = self.desc.scale as f64;
+        let event = BlitzWheelEvent {
+            delta: BlitzWheelDelta::Pixels(dx as f64 / s, dy as f64 / s),
+            phase: Default::default(),
+            source: Default::default(),
+            coords: self.coords(x, y),
+            buttons: self.buttons,
+            mods: Default::default(),
+            element: Default::default(),
+        };
+        self.dispatch(UiEventData::Wheel(event));
+    }
+
+    fn key_event(key: Key, code: Code, pressed: bool, modifiers: Modifiers, text: Option<&str>) -> BlitzKeyEvent {
+        BlitzKeyEvent {
+            key,
+            code,
+            modifiers,
+            location: Location::Standard,
+            is_auto_repeating: false,
+            is_composing: false,
+            state: if pressed { KeyState::Pressed } else { KeyState::Released },
+            text: text.map(Into::into),
+        }
+    }
+
+    /// A key press or release, for the focused element (Tab, Enter, arrows, shortcuts).
+    /// Printable characters go through [`Page::text_input`].
+    pub fn key(&mut self, key: Key, code: Code, pressed: bool, modifiers: Modifiers) {
+        let event = Self::key_event(key, code, pressed, modifiers, None);
+        self.dispatch(if pressed { UiEventData::KeyDown(event) } else { UiEventData::KeyUp(event) });
+    }
+
+    /// Typed text, for the focused element.
+    pub fn text_input(&mut self, text: &str) {
+        let key = Key::Character(text.into());
+        let down = Self::key_event(key.clone(), Code::Unidentified, true, Modifiers::empty(), Some(text));
+        self.dispatch(UiEventData::KeyDown(down));
+        let up = Self::key_event(key, Code::Unidentified, false, Modifiers::empty(), None);
+        self.dispatch(UiEventData::KeyUp(up));
     }
 }

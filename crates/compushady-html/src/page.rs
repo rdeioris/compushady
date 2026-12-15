@@ -91,6 +91,13 @@ impl Page {
         self.dirty = true;
     }
 
+    /// Change the size in pixels and the scale. The document is kept and laid out again.
+    pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
+        self.desc = PageDesc { width, height, scale };
+        self.doc.set_viewport(viewport(&self.desc));
+        self.dirty = true;
+    }
+
     /// Bring style and layout up to date for time `now` (since the page was created).
     /// Returns whether the page may look different from the last call.
     pub fn update(&mut self, now: Duration) -> bool {
