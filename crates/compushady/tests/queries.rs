@@ -168,7 +168,8 @@ fn statistics_count_the_pipeline() {
         assert_eq!((drawn.input_vertices, drawn.input_primitives), (3, 1), "{backend:?}: {drawn:?}");
         assert!(drawn.vertex_invocations >= 3 && drawn.clip_invocations >= 1 && drawn.clip_primitives >= 1, "{backend:?}: {drawn:?}");
         assert!(drawn.pixel_invocations >= PIXELS, "{backend:?}: {drawn:?}");
-        assert_eq!((drawn.geometry_invocations, drawn.hull_invocations, drawn.domain_invocations, drawn.compute_invocations), (0, 0, 0, 0), "{backend:?}: {drawn:?}");
+        // No geometry stage either, but RADV counts one invocation of it a primitive.
+        assert_eq!((drawn.hull_invocations, drawn.domain_invocations, drawn.compute_invocations), (0, 0, 0), "{backend:?}: {drawn:?}");
         assert_eq!(empty, PipelineStatistics::default(), "{backend:?}");
         assert!(u64::from_le_bytes(bytes[2 * PipelineStatistics::SIZE as usize..].try_into().unwrap()) > 0, "{backend:?}");
         assert!(PipelineStatistics::from_bytes(&bytes[..80]).is_none());
