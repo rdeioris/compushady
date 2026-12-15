@@ -301,6 +301,7 @@ impl MetalRasterizer {
                     pd.setFragmentFunction(Some(&ff));
                 }
                 unsafe { pd.setRasterSampleCount(state.samples.max(1) as usize) };
+                pd.setAlphaToCoverageEnabled(state.alpha_to_coverage);
                 // Mesh pipelines are TriangleList (the core checks it): no topology class.
                 if let Some(d) = set_targets(&pd.colorAttachments(), state)? {
                     pd.setDepthAttachmentPixelFormat(d);
