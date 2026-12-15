@@ -14,7 +14,6 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use super::atlas::Shelves;
 
 /// Floats per segment in the segment buffer (two `vec4<f32>` in the shader).
-#[allow(dead_code)] // used from Task 5
 pub(crate) const SEGMENT_FLOATS: usize = 8;
 
 /// Curves are flattened to within this many pixels, like the CPU reference.
@@ -186,7 +185,7 @@ pub(crate) fn glyph_path(
 /// of the part of the segment inside the pixel's row, times the share of the pixel to the right
 /// of it, signed by the segment's direction. Summed over a closed outline this is the winding
 /// number weighted by coverage. The mask shader computes exactly this.
-#[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
+#[cfg(test)]
 pub(crate) fn contribution(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2]) -> f32 {
     let (y0, y1) = (p0[1], p1[1]);
     if y0 == y1 {
@@ -241,7 +240,7 @@ pub(crate) fn accumulate_segments(segments: &[f32], size: u32) -> Vec<f32> {
     out
 }
 
-#[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
+#[cfg(test)]
 pub(crate) fn accumulate(lines: &[[f32; 4]], width: u32, height: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; (width * height) as usize];
     for line in lines {
@@ -256,7 +255,7 @@ pub(crate) fn accumulate(lines: &[[f32; 4]], width: u32, height: u32) -> Vec<f32
 }
 
 /// Coverage from an accumulated value.
-#[allow(dead_code)] // used from Task 5 (the CPU mirror of the mask shader)
+#[cfg(test)]
 pub(crate) fn coverage(acc: f32, even_odd: bool) -> f32 {
     if even_odd {
         (acc - 2.0 * (acc * 0.5).round()).abs()
@@ -338,12 +337,10 @@ pub(crate) struct MaskCache {
     /// A mask did not fit since `begin_frame`.
     pub(crate) overflow: bool,
     /// The atlas texture must be cleared before the next mask pass.
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fresh: bool,
 }
 
 impl MaskCache {
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fn new(size: u32) -> Self {
         Self {
             shelves: Shelves::new(size),
@@ -354,20 +351,17 @@ impl MaskCache {
         }
     }
 
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fn size(&self) -> u32 {
         self.shelves.size()
     }
 
     /// Starts collecting the segments of one repaint.
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fn begin_frame(&mut self) {
         self.segments.clear();
         self.overflow = false;
     }
 
     /// Forgets every mask; the atlas is cleared at the next mask pass.
-    #[allow(dead_code)] // used from Task 5
     pub(crate) fn reset(&mut self, size: u32) {
         self.shelves.reset(size);
         self.map.clear();

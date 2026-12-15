@@ -1,11 +1,11 @@
 //! The GPU painter: Blitz paint commands turned into instances and masks, drawn by compushady.
 
 pub(crate) mod atlas;
+pub(crate) mod gpu;
 pub(crate) mod masks;
 pub(crate) mod scene;
 
 /// Floats per instance in the instance buffer (nine `vec4<f32>` in the shader).
-#[allow(dead_code)] // used from Task 5
 pub(crate) const INSTANCE_FLOATS: usize = 36;
 
 /// A filled rounded rectangle.

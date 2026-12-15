@@ -2,6 +2,11 @@
 //!
 //! [`Page`] is the headless part: it loads a document, changes it, takes input and reports
 //! events. It needs no GPU. No JavaScript runs and nothing is fetched from the network.
+//!
+//! [`HtmlView`] draws a [`Page`] with the GPU: it derefs to its page, and
+//! [`HtmlView::draw`] records the page into a compushady command list (or
+//! [`HtmlView::render_to`] draws it at once). A command list that `draw` recorded into must
+//! be submitted, in order, since it carries the buffer copies and mask draws of that repaint.
 
 mod dom;
 mod events;
@@ -10,6 +15,7 @@ mod painter;
 #[cfg(feature = "reference")]
 mod reference;
 mod resources;
+mod view;
 
 pub use blitz_traits::events::MouseEventButton as PointerButton;
 pub use cursor_icon::CursorIcon;
@@ -17,6 +23,7 @@ pub use dom::NodeHandle;
 pub use events::HtmlEvent;
 pub use keyboard_types::{Code, Key, Modifiers};
 pub use page::{Page, PageDesc};
+pub use view::{DrawDesc, HtmlDesc, HtmlView};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

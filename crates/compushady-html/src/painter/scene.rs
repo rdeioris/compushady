@@ -33,7 +33,6 @@ struct SceneBuilder<'a> {
 }
 
 /// Paints `page` into `out`; returns the number of instances.
-#[allow(dead_code)] // used from Task 5
 pub(crate) fn build(
     page: &mut Page,
     masks: &mut MaskCache,

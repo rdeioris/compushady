@@ -1,0 +1,559 @@
+//! The GPU side: the mask atlas, the two pipelines, the buffers, and recording the passes.
+
+use std::collections::HashMap;
+
+use compushady::shaders;
+use compushady::{
+    BlendComponent, BlendFactor, BlendOp, BlendState, Buffer, BufferDesc, ColorTarget, ColorWrites,
+    CommandList, CopyRegion, CullMode, Device, Format, HeapType, Load, Rasterizer, RasterizerDesc,
+    RenderPassDesc, Shader, Texture, TextureDesc,
+};
+
+use super::INSTANCE_FLOATS;
+use super::masks::SEGMENT_FLOATS;
+
+/// The CPU writes a staging buffer that an earlier, still running frame may be copying from:
+/// the staging buffers rotate, so that takes more frames in flight than there are buffers.
+const RING: usize = 3;
+
+/// The atlas never grows past this side, whatever the device takes (8192 x 8192 x 2 bytes is
+/// already 128 MiB).
+const ATLAS_CAP: u32 = 8192;
+
+const MASK_WGSL: &str = r#"
+struct Push { atlas: vec2<f32>, pad: vec2<f32> }
+var<immediate> push: Push;
+
+struct Segment { points: vec4<f32>, extra: vec4<f32> }
+@group(0) @binding(0) var<storage, read> segments: array<Segment>;
+
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) index: u32,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Varyings {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0));
+    let s = segments[instance];
+    // Everything to the right of the segment, up to the right edge of its mask.
+    let low = vec2<f32>(floor(min(s.points.x, s.points.z)), floor(min(s.points.y, s.points.w)));
+    let high = vec2<f32>(s.extra.x, ceil(max(s.points.y, s.points.w)));
+    let p = mix(low, high, corners[vertex]);
+    var out: Varyings;
+    out.position = vec4<f32>(2.0 * p.x / push.atlas.x - 1.0, 1.0 - 2.0 * p.y / push.atlas.y, 0.0, 1.0);
+    out.index = instance;
+    return out;
+}
+
+fn g(t: f32) -> f32 {
+    if (t <= 0.0) { return t; }
+    if (t >= 1.0) { return 0.5; }
+    return t - 0.5 * t * t;
+}
+
+// The same as `masks::contribution` on the CPU.
+@fragment
+fn ps(in: Varyings) -> @location(0) vec4<f32> {
+    let s = segments[in.index];
+    let pixel = floor(in.position.xy);
+    let y0 = s.points.y;
+    let y1 = s.points.w;
+    let ya = max(min(y0, y1), pixel.y);
+    let yb = min(max(y0, y1), pixel.y + 1.0);
+    if (yb <= ya) { return vec4<f32>(0.0); }
+    let slope = (s.points.z - s.points.x) / (y1 - y0);
+    let ta = s.points.x + (ya - y0) * slope - pixel.x;
+    let tb = s.points.x + (yb - y0) * slope - pixel.x;
+    var share = clamp(1.0 - ta, 0.0, 1.0);
+    if (abs(tb - ta) >= 0.0001) { share = (g(tb) - g(ta)) / (tb - ta); }
+    return vec4<f32>((yb - ya) * share * sign(y1 - y0), 0.0, 0.0, 0.0);
+}
+"#;
+
+const PAGE_WGSL: &str = r#"
+struct Push {
+    target_size: vec2<f32>,
+    origin: vec2<f32>,
+    // 1.0 when the target wants linear values (sRGB and float formats).
+    linear: f32,
+    white: f32,
+    pad: vec2<f32>,
+}
+var<immediate> push: Push;
+
+struct Instance {
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+    // a, b, c, d of the transform to page pixels.
+    lin: vec4<f32>,
+    // e, f, stroke width, kind.
+    misc: vec4<f32>,
+    color: vec4<f32>,
+    clip: vec4<f32>,
+    rclip: vec4<f32>,
+    rclip_radii: vec4<f32>,
+    // Atlas x, y, even-odd.
+    mask: vec4<f32>,
+}
+@group(0) @binding(0) var<storage, read> instances: array<Instance>;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+
+struct Varyings {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) index: u32,
+}
+
+// Pixels per unit of the instance's own space.
+fn scale_of(i: Instance) -> f32 {
+    return sqrt(abs(i.lin.x * i.lin.w - i.lin.y * i.lin.z));
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Varyings {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0));
+    let i = instances[instance];
+    // Room for the stroke and for one pixel of anti-aliasing; masks are exact.
+    var grow = i.misc.z * 0.5 + 1.0 / max(scale_of(i), 0.000001);
+    if (i.misc.w > 1.5) { grow = 0.0; }
+    let local = mix(i.rect.xy - vec2<f32>(grow), i.rect.zw + vec2<f32>(grow), corners[vertex]);
+    let page = vec2<f32>(i.lin.x * local.x + i.lin.z * local.y + i.misc.x, i.lin.y * local.x + i.lin.w * local.y + i.misc.y);
+    let p = page + push.origin;
+    var out: Varyings;
+    out.position = vec4<f32>(2.0 * p.x / push.target_size.x - 1.0, 1.0 - 2.0 * p.y / push.target_size.y, 0.0, 1.0);
+    out.local = local;
+    out.index = instance;
+    return out;
+}
+
+// Signed distance to a rounded rectangle centred on the origin; radii: top left, top right,
+// bottom right, bottom left; y points down.
+fn rounded(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let right = select(radii.x, radii.y, p.x > 0.0);
+    let right_low = select(radii.w, radii.z, p.x > 0.0);
+    let r = select(right, right_low, p.y > 0.0);
+    let q = abs(p) - half_size + vec2<f32>(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+}
+
+fn to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn ps(in: Varyings) -> @location(0) vec4<f32> {
+    let i = instances[in.index];
+    let page = in.position.xy - push.origin;
+    var coverage = 1.0;
+    if (i.misc.w > 1.5) {
+        let texel = vec2<i32>(floor(page - i.rect.xy) + i.mask.xy);
+        let acc = textureLoad(atlas, texel, 0).r;
+        coverage = min(abs(acc), 1.0);
+        if (i.mask.z > 0.5) { coverage = abs(acc - 2.0 * round(acc * 0.5)); }
+    } else {
+        let s = scale_of(i);
+        let centre = (i.rect.xy + i.rect.zw) * 0.5;
+        let half_size = (i.rect.zw - i.rect.xy) * 0.5;
+        let p = in.local - centre;
+        if (i.misc.w > 0.5) {
+            let w = i.misc.z * 0.5;
+            // A sharp corner stays sharp on the outside (miter join).
+            let outer_radii = select(vec4<f32>(0.0), i.radii + vec4<f32>(w), i.radii > vec4<f32>(0.0));
+            let outer = clamp(0.5 - rounded(p, half_size + vec2<f32>(w), outer_radii) * s, 0.0, 1.0);
+            let inner = clamp(0.5 - rounded(p, half_size - vec2<f32>(w), max(i.radii - vec4<f32>(w), vec4<f32>(0.0))) * s, 0.0, 1.0);
+            coverage = outer * (1.0 - inner);
+        } else {
+            coverage = clamp(0.5 - rounded(p, half_size, i.radii) * s, 0.0, 1.0);
+        }
+    }
+    // The clip rectangle, by the area of the pixel inside it.
+    let inside = clamp(min(page + vec2<f32>(0.5), i.clip.zw) - max(page - vec2<f32>(0.5), i.clip.xy), vec2<f32>(0.0), vec2<f32>(1.0));
+    coverage = coverage * inside.x * inside.y;
+    if (i.rclip.z > i.rclip.x) {
+        let centre = (i.rclip.xy + i.rclip.zw) * 0.5;
+        let half_size = (i.rclip.zw - i.rclip.xy) * 0.5;
+        coverage = coverage * clamp(0.5 - rounded(page - centre, half_size, i.rclip_radii), 0.0, 1.0);
+    }
+    var color = i.color * coverage;
+    if (push.linear > 0.5 && color.a > 0.0) {
+        color = vec4<f32>(to_linear(color.rgb / color.a) * push.white * color.a, color.a);
+    }
+    return color;
+}
+"#;
+
+pub(crate) struct Gpu {
+    device: Device,
+    mask_format: Format,
+    atlas: Texture,
+    atlas_size: u32,
+    max_atlas_size: u32,
+    shaders: [Shader; 4],
+    mask_pipeline: Rasterizer,
+    page_pipelines: HashMap<Format, Rasterizer>,
+    instances: Buffer,
+    instance_staging: Vec<Buffer>,
+    instance_capacity: usize,
+    segments: Buffer,
+    segment_staging: Vec<Buffer>,
+    segment_capacity: usize,
+    ring: usize,
+    white_scale: f32,
+}
+
+fn buffers(
+    device: &Device,
+    floats: usize,
+    count: usize,
+) -> compushady::Result<(Buffer, Vec<Buffer>)> {
+    let size = (floats * count * 4) as u64;
+    let gpu = device.create_buffer(BufferDesc {
+        size,
+        stride: (floats * 4) as u32,
+        ..Default::default()
+    })?;
+    let mut staging = Vec::new();
+    for _ in 0..RING {
+        staging.push(device.create_buffer(BufferDesc {
+            size,
+            heap_type: HeapType::Upload,
+            ..Default::default()
+        })?);
+    }
+    Ok((gpu, staging))
+}
+
+/// The two stages of the mask shader, then the two of the page shader.
+fn make_shaders() -> [Shader; 4] {
+    [
+        shaders::wgsl(MASK_WGSL, "vs"),
+        shaders::wgsl(MASK_WGSL, "ps"),
+        shaders::wgsl(PAGE_WGSL, "vs"),
+        shaders::wgsl(PAGE_WGSL, "ps"),
+    ]
+}
+
+fn mask_pipeline(
+    device: &Device,
+    shaders: &[Shader; 4],
+    format: Format,
+    segments: &Buffer,
+) -> compushady::Result<Rasterizer> {
+    let add = BlendComponent {
+        src: BlendFactor::One,
+        dst: BlendFactor::One,
+        op: BlendOp::Add,
+    };
+    device.create_rasterizer(
+        &shaders[0],
+        &shaders[1],
+        RasterizerDesc {
+            rtv_formats: &[format],
+            srv: &[segments],
+            push_size: 16,
+            blend: &[BlendState {
+                color: add,
+                alpha: add,
+                write_mask: ColorWrites::ALL,
+            }],
+            cull: CullMode::None,
+            ..Default::default()
+        },
+    )
+}
+
+/// Whether the shader writes linear values to targets of this format; `None` when the format
+/// is not one the painter draws to.
+fn wants_linear(format: Format) -> Option<bool> {
+    if format == Format::R8G8B8A8_UNORM || format == Format::B8G8R8A8_UNORM {
+        Some(false)
+    } else if format == Format::R8G8B8A8_UNORM_SRGB
+        || format == Format::B8G8R8A8_UNORM_SRGB
+        || format == Format::R16G16B16A16_FLOAT
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+impl Gpu {
+    /// `atlas_size` is clamped to what the device takes.
+    pub(crate) fn new(
+        device: &Device,
+        atlas_size: u32,
+        white_scale: f32,
+    ) -> compushady::Result<Self> {
+        let capabilities = device.capabilities();
+        if !capabilities.rasterizer || !capabilities.push_constants {
+            return Err(compushady::Error::Unsupported(
+                "compushady-html needs a rasterizer with push constants".into(),
+            ));
+        }
+        let blendable = |format| {
+            let caps = device.format_caps(format);
+            caps.render && caps.blend
+        };
+        let mask_format = if blendable(Format::R16_FLOAT) {
+            Format::R16_FLOAT
+        } else if blendable(Format::R32_FLOAT) {
+            Format::R32_FLOAT
+        } else {
+            return Err(compushady::Error::Unsupported(
+                "no float render target that blends, for the mask atlas".into(),
+            ));
+        };
+        let max_atlas_size = device.limits().max_texture_2d.min(ATLAS_CAP);
+        let atlas_size = atlas_size.clamp(1, max_atlas_size);
+        let atlas = device.create_texture(TextureDesc::d2(atlas_size, atlas_size, mask_format))?;
+        let (instances, instance_staging) = buffers(device, INSTANCE_FLOATS, 256)?;
+        let (segments, segment_staging) = buffers(device, SEGMENT_FLOATS, 4096)?;
+        let shaders = make_shaders();
+        let mask_pipeline = mask_pipeline(device, &shaders, mask_format, &segments)?;
+        Ok(Self {
+            device: device.clone(),
+            mask_format,
+            atlas,
+            atlas_size,
+            max_atlas_size,
+            shaders,
+            mask_pipeline,
+            page_pipelines: HashMap::new(),
+            instances,
+            instance_staging,
+            instance_capacity: 256,
+            segments,
+            segment_staging,
+            segment_capacity: 4096,
+            ring: 0,
+            white_scale,
+        })
+    }
+
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(crate) fn atlas_size(&self) -> u32 {
+        self.atlas_size
+    }
+
+    /// The largest atlas side this device takes.
+    pub(crate) fn max_atlas_size(&self) -> u32 {
+        self.max_atlas_size
+    }
+
+    /// A new, empty atlas of another size.
+    pub(crate) fn resize_atlas(&mut self, size: u32) -> compushady::Result<()> {
+        self.atlas = self
+            .device
+            .create_texture(TextureDesc::d2(size, size, self.mask_format))?;
+        self.atlas_size = size;
+        self.page_pipelines.clear();
+        Ok(())
+    }
+
+    /// Stages the instances and the new segments of a repaint.
+    pub(crate) fn upload(&mut self, instances: &[f32], segments: &[f32]) -> compushady::Result<()> {
+        self.ring = (self.ring + 1) % RING;
+        let needed = instances.len() / INSTANCE_FLOATS;
+        if needed > self.instance_capacity {
+            self.instance_capacity = needed.next_power_of_two();
+            (self.instances, self.instance_staging) =
+                buffers(&self.device, INSTANCE_FLOATS, self.instance_capacity)?;
+            self.page_pipelines.clear();
+        }
+        let needed = segments.len() / SEGMENT_FLOATS;
+        if needed > self.segment_capacity {
+            self.segment_capacity = needed.next_power_of_two();
+            (self.segments, self.segment_staging) =
+                buffers(&self.device, SEGMENT_FLOATS, self.segment_capacity)?;
+            self.mask_pipeline = mask_pipeline(
+                &self.device,
+                &self.shaders,
+                self.mask_format,
+                &self.segments,
+            )?;
+        }
+        if !instances.is_empty() {
+            self.instance_staging[self.ring].upload(bytemuck::cast_slice(instances), 0)?;
+        }
+        if !segments.is_empty() {
+            self.segment_staging[self.ring].upload(bytemuck::cast_slice(segments), 0)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the page pipeline for targets of `format`, once.
+    fn ensure_page_pipeline(&mut self, format: Format) -> compushady::Result<()> {
+        if !self.page_pipelines.contains_key(&format) {
+            let over = BlendComponent {
+                src: BlendFactor::One,
+                dst: BlendFactor::OneMinusSrcAlpha,
+                op: BlendOp::Add,
+            };
+            let pipeline = self.device.create_rasterizer(
+                &self.shaders[2],
+                &self.shaders[3],
+                RasterizerDesc {
+                    rtv_formats: &[format],
+                    srv: &[&self.instances, &self.atlas],
+                    push_size: 32,
+                    blend: &[BlendState {
+                        color: over,
+                        alpha: over,
+                        write_mask: ColorWrites::ALL,
+                    }],
+                    cull: CullMode::None,
+                    ..Default::default()
+                },
+            )?;
+            self.page_pipelines.insert(format, pipeline);
+        }
+        Ok(())
+    }
+
+    /// Records one frame. `staged` is what `upload` staged and has not been copied yet:
+    /// `(instance floats, segment floats)`; `clear_atlas` empties the atlas before its pass.
+    /// Nothing is recorded when the target is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        list: &mut CommandList,
+        target: &Texture,
+        origin: [i32; 2],
+        clear: Option<[f32; 4]>,
+        instance_count: u32,
+        staged: Option<(usize, usize)>,
+        clear_atlas: bool,
+    ) -> compushady::Result<()> {
+        let info = target.info();
+        let format = info
+            .texture
+            .as_ref()
+            .map(|t| t.format)
+            .ok_or_else(|| compushady::Error::Value("the target is not a texture".into()))?;
+        let linear = wants_linear(format).ok_or_else(|| {
+            compushady::Error::Value(format!("compushady-html does not draw to {format:?}"))
+        })?;
+        let (width, height) = (info.width() as f32, info.height() as f32);
+        self.ensure_page_pipeline(format)?;
+
+        let mut segment_count = 0u32;
+        if let Some((instance_floats, segment_floats)) = staged {
+            if instance_floats > 0 {
+                list.copy(
+                    &self.instance_staging[self.ring],
+                    &self.instances,
+                    &CopyRegion {
+                        size: (instance_floats * 4) as u64,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            if segment_floats > 0 {
+                list.copy(
+                    &self.segment_staging[self.ring],
+                    &self.segments,
+                    &CopyRegion {
+                        size: (segment_floats * 4) as u64,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            segment_count = (segment_floats / SEGMENT_FLOATS) as u32;
+        }
+
+        if segment_count > 0 || clear_atlas {
+            let load = if clear_atlas {
+                Load::Clear([0.0; 4])
+            } else {
+                Load::Load
+            };
+            list.begin_render(&RenderPassDesc {
+                color: &[ColorTarget::new(&self.atlas, load, true)],
+                depth: None,
+            })?;
+            if segment_count > 0 {
+                let size = self.atlas_size as f32;
+                let push: [f32; 4] = [size, size, 0.0, 0.0];
+                list.draw(
+                    &self.mask_pipeline,
+                    6,
+                    segment_count,
+                    0,
+                    0,
+                    bytemuck::cast_slice(&push),
+                )?;
+            }
+            list.end_render()?;
+        }
+
+        let pipeline = &self.page_pipelines[&format];
+        let load = match clear {
+            Some(color) => Load::Clear(color),
+            None => Load::Load,
+        };
+        list.begin_render(&RenderPassDesc {
+            color: &[ColorTarget::new(target, load, true)],
+            depth: None,
+        })?;
+        if instance_count > 0 {
+            let push: [f32; 8] = [
+                width,
+                height,
+                origin[0] as f32,
+                origin[1] as f32,
+                if linear { 1.0 } else { 0.0 },
+                self.white_scale,
+                0.0,
+                0.0,
+            ];
+            list.draw(
+                pipeline,
+                6,
+                instance_count,
+                0,
+                0,
+                bytemuck::cast_slice(&push),
+            )?;
+        }
+        list.end_render()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compushady::ShaderBinaryType;
+
+    /// Both shaders go through naga for the backend languages this build has (no device
+    /// needed). SPIR-V is in every build.
+    #[test]
+    fn the_shaders_compile() {
+        for (source, name) in [(MASK_WGSL, "mask"), (PAGE_WGSL, "page")] {
+            for entry in ["vs", "ps"] {
+                for target in [
+                    ShaderBinaryType::Spirv,
+                    ShaderBinaryType::Msl,
+                    ShaderBinaryType::Wgsl,
+                ] {
+                    match shaders::compile_wgsl(source, entry, target) {
+                        Ok(_) => {}
+                        Err(compushady::Error::Unsupported(_))
+                            if target != ShaderBinaryType::Spirv => {}
+                        Err(e) => panic!("{name} {entry} {target:?}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+}
