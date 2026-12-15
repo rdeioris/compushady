@@ -16,7 +16,7 @@ publish = false
 reference = ["dep:anyrender_vello_cpu"]
 
 [dependencies]
-compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "naga", "spirv-cross", "dxc", "dxc-download"] }
+compushady = { workspace = true, features = ["vulkan", "d3d12", "metal", "wgpu", "naga", "dxc", "dxc-download"] }
 blitz-dom = "=0.3.0-beta.7"
 blitz-html = "=0.3.0-beta.7"
 blitz-traits = "=0.3.0-beta.7"
@@ -35,3 +35,7 @@ bytes = "1"
 data-url = "0.3"
 thiserror.workspace = true
 log.workspace = true
+
+# Metal makes MSL from the painter's WGSL through SPIR-V and SPIRV-Cross.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+compushady = { workspace = true, features = ["spirv-cross"] }
